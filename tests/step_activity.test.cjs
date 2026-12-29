@@ -66,6 +66,31 @@ const ended = sandbox.taskNode(step({ status: "failed", finished_ms: 9, card: { 
 assert.equal(ended.querySelector(".activity-line").className, "activity-line failed");
 assert.equal(ended.querySelector(".activity-mark").textContent, "✗");
 assert.ok(ended.querySelector("button[data-activity]"));
+// A call skipped because another of its batch was refused (#4456) says so on the card and in
+// the dialog, not as a failure, also when an older worker logged it as one. The refused call, and
+// a command that failed with those words in it, stay failures.
+const skippedWords = "skipped: another call in its batch was refused";
+const batch = [
+  line(1, "ran `git grep x`: failed", { ok: false }),
+  line(2, `tool view ${skippedWords}`, { kind: "other" }),
+  line(3, "tool view failed: This tool call was not run because the user rejected another tool call in the same batch. User feedback: denied by proofkin: \\ is…",
+    { kind: "tool", ok: false }),
+  line(4, `ran \`echo ${skippedWords}\`: failed`, { ok: false }),
+];
+for (const node of [
+  sandbox.taskNode(step({ status: "running", card: { activity: { latest: batch, rounds: [] } } })),
+  sandbox.activityRoundNode({ attempt: 1, lines: batch }, true),
+]) {
+  const drawn = node.querySelectorAll(".activity-line");
+  assert.deepEqual(texts(drawn), [
+    "T1✗ran `git grep x`: failed",
+    `T2»tool view ${skippedWords}`, `T3»tool view ${skippedWords}`,
+    `T4✗ran \`echo ${skippedWords}\`: failed`,
+  ]);
+  assert.deepEqual(drawn.map((n) => n.className), [
+    "activity-line failed", "activity-line skipped", "activity-line skipped", "activity-line failed",
+  ]);
+}
 // Before it logged anything, nothing shows.
 assert.equal(sandbox.taskNode(step({ status: "running", card: {} })).querySelector(".step-log"), null);
 assert.equal(sandbox.taskNode(step({ status: "running", card: undefined })).querySelector(".step-log"), null);

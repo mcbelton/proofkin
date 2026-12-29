@@ -1274,16 +1274,29 @@ as `.proofkin` only where the path goes on into `profiles`, and `ls src/*` still
 workspace's `.proofkin/` from its top, not by its absolute path.
 
 The path check skips a word that is a regex pattern: Select-String's `-Pattern` value, the
-pattern argument of `rg`, `grep` and `findstr`, and on Windows, where the shell is PowerShell,
-the operand of `-replace`, `-match`, `-notmatch` and `-split` (and their `-c` and `-i` forms)
+pattern argument of `rg`, `grep` and `findstr`, the pattern of `git grep` (the value of `-e`, or
+without one its first argument that isn't an option), the `-G` and `-S` value of `git log` and
+the `-G` value of `git diff` (their revisions, paths and git's own options, such as `-C`, are
+still checked), and on Windows, where the shell is PowerShell, the operand of `-replace`,
+`-match`, `-notmatch` and `-split` (and their `-c` and `-i` forms)
 in an expression such as `$x -replace '\s+', ' '`. On Windows a word that starts with a regex
 escape (`\s`, `\S`, `\d`, `\w`, `\b`) followed by regex characters (`+](){}|^$`), with no `..`
 and no wildcard (`*`, `?`, `[`), isn't taken for a path from the drive's root either while
-nothing by that name is there (issue #3220). A real root path such as `\Windows\win.ini`, a
+nothing by that name is there (issue #3220). Nor is a word of only backslashes inside a quoted
+string (single or double quotes) that a `|`, `(`, `)`, `{` or `}` follows there: the `\` of
+`'then\(\|\|'` escapes the next character, so it is part of a regex (issue #4456). So a quoted
+path to a file right in the drive's root whose name starts with one of those isn't caught.
+Outside quotes, whatever follows it, and standing alone (`Get-ChildItem \`), a lone `\` still
+names the drive's root and is refused. So is one in quotes where the check can't be sure what
+the quotes hold (a quote over several lines or in a comment, `$(...)`, a curly quote), or in a
+command that names `cmd`, `powershell`, `pwsh`, `iex`, `Invoke-Expression`, `$env:ComSpec` or
+`[scriptblock]`, which may run the string (`cmd /c '(cd \)'`). A real root path such as
+`\Windows\win.ini`, a
 wildcard such as `\w*\win.ini`, the files those commands search and the pattern files they read
 (`-f`, `/G:`) are still checked. So is every word of a command the check may read otherwise than
 its shell: one with a here-document or here-string, a quote over several lines, an escaped or
-doubled quote, an escaped separator, a line that goes on to the next, a redirection's target or
+doubled quote, an empty argument (`''`, which Windows PowerShell leaves out) in a search, an
+escaped separator, a line that goes on to the next, a redirection's target or
 its `&` (`>&rg`), a `{ ... }` handed to another command as text, an option name cut short, a
 pattern a shell may expand (`*`, `$p`), a search whose arguments a variable, splat, value in
 parentheses or words past a redirection may give other roles (`grep -m $opts x`), a search
@@ -1321,10 +1334,11 @@ Limits to know:
 - **Without worktrees, the `.proofkin/` rule binds only the file tools and patches.** At
   `full`, a shell command may write any file in the workspace, as its sandbox allows: the
   scan of its text refuses URLs, credential files and paths outside the workspace that it
-  names (not the regex pattern of `rg`, `grep`, `findstr` or `Select-String -Pattern`, nor on
-  Windows that of PowerShell's `-replace`, `-match` and `-split`, or a word that starts as only
-  a regex does, such as `\s+`, which Windows would read from the drive's root; #3220), but can't
-  tell what it writes, and Codex writes under its own sandbox. In a
+  names (not the regex pattern of `rg`, `grep`, `findstr`, `Select-String -Pattern`, `git grep`,
+  `git log -G` or `-S`, or `git diff -G`, nor on Windows that of PowerShell's `-replace`,
+  `-match` and `-split`, or a word that starts as only a regex does, such as `\s+`, or that
+  escapes a separator in quotes, such as `'\|'`, which Windows would read from the drive's root;
+  #3220, #4456), but can't tell what it writes, and Codex writes under its own sandbox. In a
   `--worktrees` folder, what they wrote is checked before the task's work is committed
   ([What tasks may do](#what-tasks-may-do)); in a folder without worktrees, it stays in the
   folder with no commit to check. However a change got there, the boss leaves you the merge
