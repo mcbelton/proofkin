@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "STEP-ACTIVITY-FAILED-COMMAND-4447",
+      "area": "plans",
+      "claim": "A failed command's line in a step's activity log keeps why it failed (issue #4447), from the Copilot event through the peer's progress and the boss's runs/<run>/activity.json to the JSON the web page reads: its whole command, and either its exit code and the last 30 lines of its output, also when it ran in the background or its output was too long for the model to read whole (then from the end of the file the Copilot CLI saved it in, and no output, preview or path when that file can't be read), or the tool's error when the shell call itself failed or was refused. Each text is redacted, terminal color codes removed first, and only then cut to 4 KB between characters, the output keeping its end and the command and error their start, so no part of a secret across a cut is kept. One attempt keeps at most 32 KB of them in all, for its newest failed commands; an older failed line then keeps only its text. A step's summary in GET /api/state leaves them out, for the task's own read. The boss redacts and bounds what a peer sends again. A command that ended well and every other line have none of these fields, a line of an older peer reads as before, and an older boss reads a line that has them.",
+      "tests": [
+        "lib::llm::copilot::a_command_that_exits_non_zero_keeps_its_exit_code_the_end_of_its_output_and_all_of_it",
+        "lib::llm::copilot::a_failed_command_with_a_long_output_keeps_its_end_and_not_the_models_preview",
+        "lib::llm::copilot::a_background_command_that_fails_keeps_why_from_the_read_that_ends_it",
+        "lib::llm::copilot::a_failed_and_a_refused_shell_call_keep_the_tools_error",
+        "lib::step_activity::a_failed_commands_long_texts_are_cut_to_4_kb_between_characters",
+        "lib::step_activity::a_failed_commands_secrets_are_redacted_before_its_texts_are_cut",
+        "lib::step_activity::an_attempts_newest_failed_commands_keep_at_most_32_kb_in_all_and_older_ones_their_lines",
+        "lib::ui::live::the_state_keeps_a_steps_plan_view_card_and_latest_events_but_not_its_whole_log",
+        "lib::step_activity::a_line_without_why_it_failed_reads_as_before_and_an_older_boss_reads_one_with_it"
+      ]
+    }
+  ]
+}
