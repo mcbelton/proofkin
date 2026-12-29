@@ -1343,8 +1343,9 @@ function developPickProject() {
     developUnwant("folder");
     return developSayProject("");
   }
-  // This agent's folders load on their own: until then, whether it has one isn't known.
-  if (lead.where === "local" && !github) return developSayProject("");
+  // This agent's folders load on their own: until then, when it is ready, whether it has the
+  // one to choose isn't known, wherever the lead is now.
+  if (!own && !github && lead.targets.some((t) => t.value === "local" && !t.disabled)) return developSayProject("");
   const pick = own ?? developLinkedTo(project, developReadyAgents(lead.provider));
   if (pick && chose.where === null && chose.folder === null) return developRunLeadIn(pick);
   // Nor is whether any agent has one, until the peers are listed too.

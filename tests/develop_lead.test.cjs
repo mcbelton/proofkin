@@ -471,6 +471,23 @@ async function whatLoadsLateNeitherMovesTheLeadNorClaimsAnything() {
   await sandbox.loadGithub();
   assert.deepEqual([runs(), beside()], [["worker-1", "app"], ["", false]]);
 
+  // The last session ran on a peer without one: the lead waits for this agent's folders there
+  // too, as this agent has the first repository's and a-site only the second's.
+  const landing = { name: "acme", repos: [repo("acme/api"), repo("acme/site")] };
+  for (const theirs of [false, true]) {
+    await newForm([peer("a-site", { site: "acme/site" }), peer("worker-x", { docs: "acme/docs" })], [landing]);
+    stored.set("proofkin-develop-lead", JSON.stringify({ provider: "claude", where: "worker-x", folder: "docs" }));
+    sandbox.github = null;
+    await fire($("#develop-new"), "click");
+    if (theirs) await pick("#develop-where", "worker-x");
+    await pick("#develop-project", "acme");
+    assert.deepEqual([runs(), beside()], [["worker-x", "docs"], ["", false]], "neither moved nor offered a-site's yet");
+    await sandbox.loadGithub();
+    assert.deepEqual([runs(), beside()], theirs
+      ? [["worker-x", "docs"], ["worker-x has no folder linked to acme's repositories: this agent has api.", true]]
+      : [["local", "api"], ["", false]]);
+  }
+
   // The last session's peer is listed after the owner chose a folder here: theirs stays.
   await newForm([peer("worker-x", { docs: "acme/docs" })]);
   stored.set("proofkin-develop-lead", JSON.stringify({ provider: "claude", where: "worker-x", folder: "docs" }));
