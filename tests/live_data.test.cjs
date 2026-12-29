@@ -88,7 +88,7 @@ const sandbox = Object.assign(loadApp({ document, Node }), {
   syncAskTurns: (tasks) => seen.askTurns.push((tasks ?? sandbox.state.tasks).map((t) => `${t.id}:${t.status}`)),
   renderMe: noop, renderPlanDraftModels: noop, renderPeers: noop, renderApprovals: noop,
   catchUpPrivateChat: noop, loadSkills: async () => {}, loadChats: noop, loadChatSettings: noop,
-  loadChatMemory: noop, loadAudit: noop, loadOps: noop, loadSchedules: noop, loadAutoResume: noop,
+  loadChatMemory: noop, loadAudit: noop, loadOps: noop, loadSchedules: noop, liveScheduleSettings: noop, loadAutoResume: noop,
   loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
   loadMergeFreezeSetting: noop, loadLessonsPulls: noop, loadDepsPulls: noop, loadCancelCiSetting: noop,
   loadChecksSetting: noop, loadUpgradeSettings: noop, loadKeepAwake: noop, loadAgentLimits: noop,

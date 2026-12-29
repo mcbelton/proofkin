@@ -63,7 +63,7 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     // The chat's Ask conversation and kept conversations (tests/chat_conversations.test.cjs and
     // tests/chat_workiq.test.cjs), the private chat and the skills aren't on this page.
     syncAskTurns: noop, loadChats: noop, loadChatSettings: noop, catchUpPrivateChat: noop, loadSkills: async () => {},
-    renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop,
+    renderApprovals: noop, loadAudit: noop, loadRuns: noop, loadOps: noop, loadSchedules: noop, liveScheduleSettings: noop,
     loadAutoResume: noop, loadDelegateSetting: noop, loadMergeSetting: noop, loadMergeQueueSetting: noop,
     loadMergeFreezeSetting: noop, loadLessonsPulls: noop, loadDepsPulls: noop, loadCancelCiSetting: noop,
     loadChecksSetting: noop, loadUpgradeSettings: noop,

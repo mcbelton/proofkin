@@ -38,8 +38,9 @@ async function savePlanSetting(path, options) {
 
 async function loadPlanSettings() {
   planSnapshot.values = null;
-  // Before the first visit only Tasks (Resume) and the feed (Keep awake) use this read.
-  if (settingsTemplate()) return Promise.all([loadAutoResume(), loadKeepAwake()]);
+  // Before the first visit only Tasks (Resume), Schedules (Resume and sign-offs) and the feed
+  // (Keep awake) use this read.
+  if (settingsTemplate()) return Promise.all([loadAutoResume(), loadDelegateSetting(), loadKeepAwake()]);
   return Promise.all([loadAutoResume(), loadDelegateSetting(), loadMergeSetting(), loadMergeQueueSetting(),
     loadCancelCiSetting(), loadChecksSetting(), loadUpgradeSettings(), loadKeepAwake(), loadAgentLimits()]);
 }
@@ -48,6 +49,7 @@ let autoResumeEnabled;
 let savingAutoResume = false;
 
 function renderAutoResume() {
+  if (typeof renderScheduleSettings === "function") renderScheduleSettings();
   if (deferUntilSettings(renderAutoResume)) return;
   const btn = $("#plan-auto-resume");
   // Busy, it keeps its focus and says "Saving…" (busyButton, #2670).
@@ -96,6 +98,8 @@ let delegateSetting;
 let savingDelegate = false;
 
 function renderDelegateSetting() {
+  if (typeof renderScheduleSettings === "function") renderScheduleSettings();
+  if (deferUntilSettings(renderDelegateSetting)) return;
   const button = $("#plan-delegate");
   button.disabled = delegateSetting === undefined;
   if (buttonBusy(button)) return;
@@ -107,9 +111,9 @@ async function loadDelegateSetting() {
   try {
     const { enabled } = await planSetting("delegate");
     if (!savingDelegate) delegateSetting = enabled;
-    $("#plan-delegate-error").textContent = "";
+    settingReadMessage("#plan-delegate-error", "");
   } catch (err) {
-    $("#plan-delegate-error").textContent = err.message;
+    settingReadMessage("#plan-delegate-error", err.message);
   }
   renderDelegateSetting();
 }

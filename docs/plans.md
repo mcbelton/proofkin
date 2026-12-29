@@ -3665,7 +3665,11 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   **Schedules** panel shows each schedule in plain words ("Weekdays at 08:30"), when it
   runs next ("in 3 hours"), its last run's result with a link to the evidence run, and
   **Run now**, **Pause**/**Resume**, **Edit** and **Delete**. Steps of scheduled runs
-  appear as tasks, like any plan.
+  appear as tasks, like any plan. The panel also shows whether failed runs resume on
+  their own and who answers your sign-offs, each linked to its setting
+  (`#settings/agent/auto-resume`, `#settings/agent/delegate`). When sign-offs aren't
+  delegated, a scheduled plan that waits for your sign-off skips its next runs until you
+  answer.
 - **Last run.** For a plan without `claim:` lines, the result comes from its steps:
 
   | The run ended with | The card shows | `proofkin schedule list` shows |
