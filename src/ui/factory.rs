@@ -155,8 +155,64 @@ pub(super) async fn match_agents(
     Ok(Json(matches_json(&found)))
 }
 
+/// Something that starts in a task of its own, and what stops it. Dropped before it started,
+/// it still starts to its end and is then stopped, so nothing it began is left running.
+struct Starting<T, S>
+where
+    T: Send + 'static,
+    S: Future<Output = ()> + Send + 'static,
+{
+    running: Option<tokio::task::JoinHandle<anyhow::Result<T>>>,
+    stop: fn(T) -> S,
+}
+
+impl<T, S> Starting<T, S>
+where
+    T: Send + 'static,
+    S: Future<Output = ()> + Send + 'static,
+{
+    fn new(
+        start: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+        stop: fn(T) -> S,
+    ) -> Self {
+        Self {
+            running: Some(tokio::spawn(start)),
+            stop,
+        }
+    }
+
+    /// What started, now the caller's to stop.
+    async fn started(mut self) -> anyhow::Result<T> {
+        let running = self.running.as_mut().expect("it is starting");
+        let started = running.await;
+        self.running = None;
+        started.context("the start ended unexpectedly")?
+    }
+}
+
+impl<T, S> Drop for Starting<T, S>
+where
+    T: Send + 'static,
+    S: Future<Output = ()> + Send + 'static,
+{
+    fn drop(&mut self) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        let stop = self.stop;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Ok(Ok(started)) = running.await {
+                    stop(started).await;
+                }
+            });
+        }
+    }
+}
+
 /// An executor that runs `provider`: the agent's, when it serves it, else one started for
-/// the purpose (`true`: stop it when done).
+/// the purpose (`true`: stop it when done). When this is dropped while one starts, that one is
+/// stopped once it has started.
 pub(super) async fn executor_for(
     s: &Shared,
     provider: Provider,
@@ -166,15 +222,18 @@ pub(super) async fn executor_for(
     {
         return Ok((executor.clone(), None));
     }
-    let started = SdkExecutor::start(ExecutorConfig {
+    let start = SdkExecutor::start(ExecutorConfig {
         providers: vec![provider],
         bridge_script: crate::setup::resolve_bridge(
             crate::profile::env_setting_os("BRIDGE").map(std::path::PathBuf::from),
         ),
         profile: s.profile_now(),
-    })
-    .await
-    .map_err(|e| internal(format!("starting {provider}: {e:#}")))?;
+    });
+    let stop = |executor: Arc<SdkExecutor>| async move { executor.stop().await };
+    let started = Starting::new(start, stop)
+        .started()
+        .await
+        .map_err(|e| internal(format!("starting {provider}: {e:#}")))?;
     Ok((started.clone(), Some(started)))
 }
 
@@ -1677,7 +1736,38 @@ async fn write_improvement(
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::oneshot;
+
     use super::*;
+
+    /// #4403: a start given up on halfway goes on to its end, and what it started is then
+    /// stopped. One waited for is the caller's, and isn't stopped.
+    #[tokio::test]
+    async fn an_executor_given_up_on_while_it_starts_is_stopped_once_it_started() {
+        // What starts says so on this channel when it is stopped.
+        let stop = |stopped: oneshot::Sender<()>| async move { stopped.send(()).unwrap() };
+
+        let (go, ready) = oneshot::channel::<()>();
+        let (stops, stopped) = oneshot::channel();
+        let start = async move {
+            ready.await?;
+            Ok(stops)
+        };
+        let waiting = Starting::new(start, stop).started();
+        let gave_up = tokio::time::timeout(Duration::from_millis(20), waiting).await;
+        assert!(gave_up.is_err(), "it is still starting");
+        go.send(()).expect("it goes on starting");
+        tokio::time::timeout(Duration::from_secs(60), stopped)
+            .await
+            .expect("it is stopped")
+            .expect("it is stopped, not just dropped");
+
+        let (stops, mut stopped) = oneshot::channel();
+        let started = Starting::new(async move { Ok(stops) }, stop).started();
+        let _started = started.await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(stopped.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
 
     #[test]
     fn the_page_never_gets_the_canary_tasks_or_evidence() {

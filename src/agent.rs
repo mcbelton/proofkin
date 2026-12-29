@@ -341,6 +341,10 @@ pub struct AgentConfig {
     /// The profile whose runs it tells its workers of: what they still need of the branches
     /// their steps' tasks left there (see [`crate::branch_needs`]). None: it tells none.
     pub branch_needs: Option<crate::profile::Profile>,
+    /// The profile of a digital worker, whose owner's folders say what they offer now of the MCP
+    /// servers it was given from them (see [`crate::mcp::McpServer::given_from`]). None: its
+    /// tasks can't use such a server.
+    pub offers_profile: Option<crate::profile::Profile>,
 }
 
 impl AgentConfig {
@@ -413,6 +417,7 @@ impl AgentConfig {
             repo_link_profile: None,
             housekeeping: None,
             branch_needs: None,
+            offers_profile: None,
         }
     }
 }
@@ -1406,6 +1411,8 @@ struct Inner {
     serve_checks: bool,
     audit: Option<Arc<AuditLog>>,
     shares: Mutex<ShareStore>,
+    /// See [`AgentConfig::offers_profile`].
+    offers_profile: Option<crate::profile::Profile>,
     repos_path: Option<PathBuf>,
     /// The owner's own besides the allowlist's marks (see [`AgentConfig::own`]).
     owners_own: crate::trust::Own,
@@ -1738,6 +1745,7 @@ impl Agent {
             executor: config.executor,
             audit: config.audit,
             shares: Mutex::new(config.shares),
+            offers_profile: config.offers_profile,
             repos_path: config.repos_path,
             owners_own: config.own,
             squads_path: config.squads_path,

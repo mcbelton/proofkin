@@ -1,5 +1,6 @@
 use super::cached::{Cached, Refresh};
 use super::*;
+use crate::plan_draft::running::{Draft, Stoppable, Stopped};
 
 /// How long the health dashboard's state is answered before a request works it out again: the
 /// page asks on each `ops` event, and every 5 minutes while it shows (#3181).
@@ -576,21 +577,160 @@ pub(super) async fn plan_draft_options(State(shared): State<AppState>) -> Json<P
     })
 }
 
+/// `GET /api/plans/draft/defaults`: the model (null: the agent's default) and reasoning effort
+/// a draft that names none takes (#4403), the same on each provider the profile is signed in to
+/// (first the one a draft that names no provider runs on), and how long drafts usually take
+/// (see [`crate::plan_draft::times`]).
+pub(super) async fn plan_draft_defaults(State(s): State<AppState>) -> Json<Value> {
+    draft_defaults_json(&s, &s.profile_now())
+}
+
+fn draft_defaults_json(s: &Shared, profile: &crate::profile::Profile) -> Json<Value> {
+    use crate::plan_draft::DraftDefaults;
+    let (model, effort) = DraftDefaults::in_use(profile);
+    let providers: Vec<Value> = crate::plan_draft::signed_in(profile)
+        .into_iter()
+        .map(|provider| {
+            let (model, effort) = DraftDefaults::in_use_on(profile, provider);
+            json!({ "provider": provider, "model": model, "effort": effort })
+        })
+        .collect();
+    let usual =
+        crate::plan_draft::times::usual(&profile.draft_times_path()).unwrap_or_else(|error| {
+            s.system(
+                "warn",
+                format!("Couldn't read how long plan drafts usually take: {error:#}"),
+            );
+            Vec::new()
+        });
+    Json(json!({ "model": model, "effort": effort, "providers": providers, "usual": usual }))
+}
+
+#[derive(Deserialize)]
+struct DraftDefaultsBody {
+    #[serde(default)]
+    model: Option<String>,
+    effort: String,
+}
+
+/// `POST /api/plans/draft/defaults`: saves both, and answers as the GET does. One it refuses
+/// changes nothing.
+pub(super) async fn set_plan_draft_defaults(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let body: DraftDefaultsBody =
+        serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
+    let me = s.info.profile.reload().map_err(internal)?;
+    let defaults =
+        crate::plan_draft::DraftDefaults::checked(&me, body.model.as_deref(), &body.effort)
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+    me.set_plan_drafting(defaults).map_err(internal)?;
+    let me = me.reload().map_err(internal)?;
+    let (model, effort) = crate::plan_draft::DraftDefaults::in_use(&me);
+    s.system(
+        "info",
+        format!(
+            "Plan drafting defaults changed: {} at {effort} reasoning",
+            model.as_deref().unwrap_or("this agent's default model")
+        ),
+    );
+    Ok(draft_defaults_json(&s, &me))
+}
+
+/// The longest id a page may give a draft, in characters.
+const MAX_DRAFT_ID: usize = 200;
+
+/// The answer to a draft that was stopped (see [`cancel_plan_draft`]).
+fn draft_stopped() -> ApiError {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "error": "The draft was stopped.", "cancelled": true })),
+    )
+}
+
+/// The `id` a request about a draft names, if any.
+fn draft_id(body: &Value) -> Result<Option<&str>, ApiError> {
+    match body.get("id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.trim().is_empty() && id.chars().count() <= MAX_DRAFT_ID => {
+            Ok(Some(id))
+        }
+        Some(_) => Err(bad_request(format!(
+            "a draft's id is a string of 1 to {MAX_DRAFT_ID} characters"
+        ))),
+    }
+}
+
+/// `POST /api/plans/draft`: the owner's own draft in the Plan box. It is registered by its `id`
+/// (made here if the page names none) before any other work, until it ends, so the page can stop
+/// it at any point (#4403, see [`cancel_plan_draft`]).
 pub(super) async fn draft_plan_route(
     State(s): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<crate::plan_draft::Drafted>, ApiError> {
+    let started = SystemTime::now();
+    let id = match draft_id(&body)? {
+        Some(id) => id.to_owned(),
+        None => uuid::Uuid::new_v4().simple().to_string(),
+    };
+    let draft = s
+        .drafts
+        .begin(&id)
+        .ok_or_else(|| super::chat_actions::conflict("a draft with this id is already running"))?;
+    let drafted = draft_for_page(&s, body, &draft, started).await;
+    // It may have failed just as it was stopped: the page was told that it stops.
+    if draft.finish() {
+        return Err(draft_stopped());
+    }
+    drafted.map(Json)
+}
+
+async fn draft_for_page(
+    s: &Shared,
+    body: Value,
+    draft: &Draft,
+    started: SystemTime,
+) -> Result<crate::plan_draft::Drafted, ApiError> {
     let mut ask: crate::plan_draft::Ask =
         serde_json::from_value(body).map_err(|e| bad_request(format!("{e}")))?;
     ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
-    let by = factory::owner(&s);
+    let by = factory::owner(s);
     // The draft holds this agent busy until it is written (#1800).
     let _work = super::new_work(&s.agent, crate::agent::WorkKind::PlanDraft)?;
     // What the owner attached in the Plan box, read here before the model is asked (#1840).
-    let attached = super::tasks::gather(&s, std::mem::take(&mut ask.attachments)).await?;
-    draft_plan_attached(&s, ask, &by, false, attached, true, None)
-        .await
-        .map(Json)
+    let attachments = std::mem::take(&mut ask.attachments);
+    let gathering = Box::pin(super::tasks::gather(s, attachments));
+    let page = PageDraft {
+        attached: unless_stopped(Some(draft), gathering).await??,
+        draft,
+        started,
+    };
+    draft_plan_attached(s, ask, &by, false, None, Some(page)).await
+}
+
+/// `POST /api/plans/draft/cancel`: stops the draft with this `id` (#4403). Its model's run ends
+/// on this agent, no other starts, and its own request answers [`draft_stopped`].
+pub(super) async fn cancel_plan_draft(
+    State(s): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let id = draft_id(&body)?.ok_or_else(|| bad_request("give the id of the draft to stop"))?;
+    Ok(Json(json!({ "cancelled": s.drafts.cancel(id) })))
+}
+
+/// What `work` gives, unless `draft` is stopped first (none: nothing stops it).
+async fn unless_stopped<T>(
+    draft: Option<&Draft>,
+    work: impl Future<Output = T>,
+) -> Result<T, ApiError> {
+    match draft {
+        Some(draft) => draft
+            .unless_stopped(work)
+            .await
+            .map_err(|Stopped| draft_stopped()),
+        None => Ok(work.await),
+    }
 }
 
 /// The plan `ask` asks for, which `by` asked for: drafted by the profile's own model (see
@@ -605,7 +745,7 @@ pub(super) async fn draft_plan(
     by: &str,
     for_peer: bool,
 ) -> Result<crate::plan_draft::Drafted, ApiError> {
-    draft_plan_attached(s, ask, by, for_peer, Vec::new(), false, None).await
+    draft_plan_attached(s, ask, by, for_peer, None, None).await
 }
 
 /// [`draft_plan`] for the Inbox's handlers (see [`crate::inbox::actions::Planner`]): with
@@ -619,15 +759,24 @@ pub(super) async fn draft_plan_read(
     read: Option<crate::tracker::IssueForDraft>,
     by: &str,
 ) -> Result<crate::plan_draft::Drafted, ApiError> {
-    draft_plan_attached(s, ask, by, false, Vec::new(), false, read).await
+    draft_plan_attached(s, ask, by, false, read, None).await
 }
 
-/// [`draft_plan`], with `attached`, the text of what the owner attached to the request (see
-/// [`super::tasks::gather`]): the model that writes the plan reads it as external content,
-/// and may give a step one only through the knowledge topic it would be saved as (see
-/// [`crate::plan_draft::Offer`]). With `related`, as for the owner's own draft in the Plan box,
-/// the model is also told the tracker's open issues that no plan running here works on, to take
-/// in those that touch the same work (#2309, see [`crate::plan_draft::open_issues`]).
+/// The owner's own draft in the Plan box, as its route took it.
+struct PageDraft<'a> {
+    /// The text of what the owner attached to the request (see [`super::tasks::gather`]).
+    attached: Vec<crate::attachments::AttachedText>,
+    /// What the page can stop it by.
+    draft: &'a Draft,
+    started: SystemTime,
+}
+
+/// [`draft_plan`], or with `page` the owner's own draft in the Plan box: the model that writes
+/// the plan then reads what the owner attached as external content, and may give a step one
+/// only through the knowledge topic it would be saved as (see [`crate::plan_draft::Offer`]). It
+/// is also told the tracker's open issues that no plan running here works on, to take in those
+/// that touch the same work (#2309, see [`crate::plan_draft::open_issues`]), and the page can
+/// stop the draft (#4403).
 /// With `read`, the drafter uses the issue or work item already read by the handler
 /// (see [`draft_plan_read`]). An issue that could be in several of the project's repositories is
 /// asked about before a model runs (see [`crate::plan_draft::read_issue`]).
@@ -636,12 +785,106 @@ async fn draft_plan_attached(
     ask: crate::plan_draft::Ask,
     by: &str,
     for_peer: bool,
+    read: Option<crate::tracker::IssueForDraft>,
+    page: Option<PageDraft<'_>>,
+) -> Result<crate::plan_draft::Drafted, ApiError> {
+    use crate::plan_draft;
+    let related = page.is_some();
+    let (attached, draft, started) = match page {
+        Some(page) => (page.attached, Some(page.draft), page.started),
+        None => (Vec::new(), None, SystemTime::now()),
+    };
+    let gathering = Box::pin(gather_for_draft(s, ask, for_peer, attached, related, read));
+    let Gathered {
+        profile,
+        model,
+        images,
+        request,
+        available,
+    } = unless_stopped(draft, gathering).await??;
+    // Stopped while an executor starts for it, the draft ends at once, and `executor_for` stops
+    // that executor; one that has started is stopped below.
+    let starting = Box::pin(factory::executor_for(s, model.provider));
+    let (executor, own) = unless_stopped(draft, starting).await??;
+    let stoppable = Stoppable {
+        of: executor.as_ref(),
+        draft,
+    };
+    let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
+    let writing = Box::pin(plan_draft::write(
+        &stoppable, model, &request, &available, &progress,
+    ));
+    let drafted = unless_stopped(draft, writing).await;
+    if let Some(own) = own {
+        own.stop().await;
+    }
+    let drafted = drafted?.map_err(|e| match e.downcast_ref::<plan_draft::TooLong>() {
+        Some(late) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "error": late.to_string() })),
+        ),
+        None => internal(format!("{e:#}")),
+    })?;
+    // It is written: from here on nothing stops it.
+    if draft.is_some_and(Draft::finish) {
+        return Err(draft_stopped());
+    }
+    let drafted = crate::plan_draft::Drafted { images, ..drafted };
+    plan_draft::record(&profile, &drafted, by, &s.agent.id().to_string(), started);
+    keep_draft_time(s, &profile, &drafted, started).await;
+    s.system("info", plan_draft::activity(&drafted, by));
+    Ok(drafted)
+}
+
+/// Keeps how long `drafted`, asked for at `started`, took at its effort (see
+/// [`crate::plan_draft::times`]); nothing for a model that takes no effort, or for a draft whose
+/// last try ran past its bound.
+async fn keep_draft_time(
+    s: &Shared,
+    profile: &crate::profile::Profile,
+    drafted: &crate::plan_draft::Drafted,
+    started: SystemTime,
+) {
+    if drafted.cut_off() {
+        return;
+    }
+    let (Some(effort), Ok(took)) = (drafted.effort.clone(), started.elapsed()) else {
+        return;
+    };
+    let path = profile.draft_times_path();
+    let keep = move || crate::plan_draft::times::keep(&path, &effort, took);
+    let kept = match tokio::task::spawn_blocking(keep).await {
+        Ok(kept) => kept,
+        Err(error) => Err(error.into()),
+    };
+    if let Err(error) = kept {
+        s.system(
+            "warn",
+            format!("Couldn't keep how long a plan draft took: {error:#}"),
+        );
+    }
+}
+
+/// What a draft is written from, before its model is asked.
+struct Gathered {
+    profile: crate::profile::Profile,
+    model: crate::factory::draft::DraftModel,
+    images: Vec<crate::images::ImageRef>,
+    request: crate::plan_draft::Request,
+    available: crate::plan_draft::Available,
+}
+
+/// Checks `ask` and reads what its draft is written from (see [`draft_plan_attached`]). With
+/// `related`, that includes the tracker's open issues.
+async fn gather_for_draft(
+    s: &Shared,
+    ask: crate::plan_draft::Ask,
+    for_peer: bool,
     attached: Vec<crate::attachments::AttachedText>,
     related: bool,
     read: Option<crate::tracker::IssueForDraft>,
-) -> Result<crate::plan_draft::Drafted, ApiError> {
+) -> Result<Gathered, ApiError> {
     use crate::plan_draft;
-    let started = SystemTime::now();
     ask.validate().map_err(|e| bad_request(format!("{e:#}")))?;
     if !ask.attachments.is_empty() {
         return Err(bad_request(
@@ -709,35 +952,22 @@ async fn draft_plan_attached(
     let unstarted = s.starting.lock().unwrap().clone();
     available.read_overlaps(running_plans(s)).await;
     available.conventions.unstarted = unstarted;
-    let (executor, own) = factory::executor_for(s, provider).await?;
-    let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));
     let offers = plan_draft::offers(&attached, &available.knowledge);
-    let drafted = plan_draft::write(
-        executor.as_ref(),
-        model,
-        &plan_draft::Request {
-            project,
-            for_peer,
-            attached,
-            offers,
-            open_issues,
-            ..ask.request_found(found)
-        },
-        &available,
-        &progress,
-    )
-    .await;
-    if let Some(own) = own {
-        own.stop().await;
-    }
-    let drafted = drafted.map_err(|e| internal(format!("{e:#}")))?;
-    let drafted = crate::plan_draft::Drafted {
-        images: told,
-        ..drafted
+    let request = plan_draft::Request {
+        project,
+        for_peer,
+        attached,
+        offers,
+        open_issues,
+        ..ask.request_found(found)
     };
-    plan_draft::record(&profile, &drafted, by, &s.agent.id().to_string(), started);
-    s.system("info", plan_draft::activity(&drafted, by));
-    Ok(drafted)
+    Ok(Gathered {
+        profile,
+        model,
+        images: told,
+        request,
+        available,
+    })
 }
 
 /// Changes the profile's own model suggests to a plan (see [`crate::plan_improve`]), having

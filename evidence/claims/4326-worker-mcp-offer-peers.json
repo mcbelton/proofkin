@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-MCP-OFFER-PEERS-4326",
+      "area": "digital workers",
+      "claim": "Another person's peer uses an MCP server a digital worker was given from its owner's folder only while that folder's offer lets it too, by the owner's allowlist and squads when the task starts (issue #4326): once the owner stops naming the peer, or takes it out of the squad the offer names, its task is refused, though the worker's copy of the offer still names it. A peer the owner's allowlist has as the owner's own may use it, and so may one that only the worker knows, as its owner's own.",
+      "tests": [
+        "workers::a_peer_its_owner_no_longer_names_cant_use_a_workers_server"
+      ]
+    },
+    {
+      "id": "WORKER-MCP-GONE-EVERY-TOOL-4326",
+      "area": "digital workers",
+      "claim": "For a digital worker given all of Work IQ's tools with none listed, mcp_gone names the tools its owner's folder has stopped offering (issue #4326). For any other server given with every tool, whose tools only the server knows, it names none.",
+      "tests": [
+        "workers::a_worker_given_every_work_iq_tool_is_told_which_of_them_are_gone"
+      ]
+    },
+    {
+      "id": "WORKER-DIALOG-NARROWED-OFFER-4326",
+      "area": "digital workers",
+      "claim": "In a digital worker's Edit…, Work IQ tools that make changes and are no longer offered are among the tools of the changes choice, so unticking it takes them off too (issue #4326). An offer that narrows while the dialog is open doesn't count as a change of the worker's MCP servers: saving something else sends only that.",
+      "tests": [
+        "ui::a_digital_workers_dialog_offers_work_iq_mcp_servers_skills_and_factory_agents"
+      ]
+    }
+  ]
+}

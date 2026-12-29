@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-MCP-OFFER-QUEUED-4326",
+      "area": "digital workers",
+      "claim": "A digital worker's task that waits for a slot is held to what its owner's folder offers once it has one, not when it came (issue #4326): a tool taken off while it waited is gone, and a task whose MCP server was paused meanwhile, or no longer names the task's peer, is refused before its model runs.",
+      "tests": [
+        "workers::a_queued_task_of_a_worker_gets_only_what_is_still_offered_when_it_starts"
+      ]
+    },
+    {
+      "id": "WORKER-DIALOG-EVERY-TOOL-GONE-4326",
+      "area": "digital workers",
+      "claim": "In a digital worker's Edit…, Work IQ's server given with every tool shows also the tools its folder has stopped offering, ticked and marked as not offered now, so each can be taken off (issue #4326). An MCP server unticked while the save that gave it is on its way is taken off by the next Save.",
+      "tests": [
+        "ui::a_digital_workers_dialog_offers_work_iq_mcp_servers_skills_and_factory_agents"
+      ]
+    }
+  ]
+}

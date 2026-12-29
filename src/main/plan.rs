@@ -225,10 +225,11 @@ pub(super) struct PlanDraftArgs {
     /// in to).
     #[arg(long, value_enum)]
     using: Option<Provider>,
-    /// The model that writes it (default: the profile's default for the provider).
+    /// The model that writes it (default: the profile's drafting model, else its default for
+    /// the provider).
     #[arg(long, value_name = "NAME")]
     model: Option<String>,
-    /// Its reasoning effort (default: the profile's default for the provider).
+    /// Its reasoning effort (default: the profile's drafting effort, high unless changed).
     #[arg(long, value_name = "LEVEL")]
     effort: Option<String>,
     /// A plan file to change, as --note says.

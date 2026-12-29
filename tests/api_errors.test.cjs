@@ -98,14 +98,12 @@ async function heldBackPastItsLimit() {
   assert.equal(timers.size, 0);
 
   // The model may still be drafting when the page stops waiting (#3496).
-  for (const path of ["/api/factory/drafts", "/api/plans/draft"]) {
-    held = await holdBack(path, 10 * 60 * 1000 - 1, "POST");
-    assert.equal(held.ended, null, `${path} still waits just before its limit`);
-    await advance(1);
-    assert.equal(held.signal.aborted, true);
-    assert.match(held.ended.message, /^The draft took longer than 10 minutes\b/);
-    assert.doesNotMatch(held.ended.message, /tabs|free connection/i);
-  }
+  held = await holdBack("/api/factory/drafts", 10 * 60 * 1000 - 1, "POST");
+  assert.equal(held.ended, null, "a factory draft still waits just before its limit");
+  await advance(1);
+  assert.equal(held.signal.aborted, true);
+  assert.match(held.ended.message, /^The draft took longer than 10 minutes\b/);
+  assert.doesNotMatch(held.ended.message, /tabs|free connection/i);
 
   // Requests known to do slow work wait 10 minutes; checks tried once wait as long as they run.
   for (const path of ["/api/repos/app/sync", "/api/tracker/items?state=open",
@@ -123,6 +121,11 @@ async function heldBackPastItsLimit() {
   }
   held = await holdBack("/api/shares/app/checks/try", 60 * 60 * 1000);
   assert.equal(held.ended, null, "checks tried once keep no limit");
+  // The agent bounds each try of a plan's draft, and Stop ends it (#4403).
+  held = await holdBack("/api/plans/draft", 60 * 60 * 1000, "POST");
+  assert.equal(held.ended, null, "a plan's draft keeps no limit");
+  held = await holdBack("/api/plans/draft/cancel", 15000, "POST");
+  assert.equal(held.ended?.message, shortWait, "Stop doesn't wait as long as the draft");
   assert.equal(timers.size, 0);
 
   // A request that fails sooner says its own error, and one that answers clears its limit.

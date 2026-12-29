@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-MCP-GIVEN-4326",
+      "area": "digital workers",
+      "claim": "A digital worker has an MCP server of its owner's folder only when its owner gives it that server (issue #4326). POST /api/workers and PATCH /api/workers/{name} take mcp, a list of folder, server, tools and changes, and the worker's entry in the API has it in the same form. The worker gets just the servers listed, each in the folder named, with the tools named, or all the folder offers of it when tools is left out, and otherwise as the owner's folder has it. A worker created without mcp has none; an edit without it keeps those the worker has in the folders that stay, and an empty list takes them all away. Work IQ's server is given for reading, without its change tools, unless changes is true and the folder offers changes. The worker's audit log says what was given, changed or taken away.",
+      "tests": [
+        "workers::a_worker_gets_only_the_servers_and_tools_it_is_given_in_each_folder",
+        "workers::a_worker_gets_work_iqs_server_for_reading_unless_changes_is_asked"
+      ]
+    },
+    {
+      "id": "WORKER-MCP-REFUSED-4326",
+      "area": "digital workers",
+      "claim": "Creating or editing a digital worker is refused, naming the field in the error, when mcp names a folder that isn't the worker's, a server or tool its owner's folder doesn't offer (a paused server too), no tools, changes that the folder or server doesn't offer, a server of a folder twice, or Work IQ's server while its owner isn't signed in to Work IQ (issue #4326). A worker that would have a folder's Work IQ server without using its owner's Work IQ sign-in is refused naming both mcp and workiq, judged for an edit by what the worker would have after it, so also when only one of the two is sent, and when workiq is turned off on a worker that runs a factory agent's release. After a refusal no worker was created, and one being edited has every file as it was.",
+      "tests": [
+        "workers::servers_a_worker_cant_have_are_refused_on_create_and_edit_and_change_nothing",
+        "workers::a_deployed_workers_edit_is_refused_for_what_its_release_sets"
+      ]
+    },
+    {
+      "id": "WORKER-MCP-OFFERS-4326",
+      "area": "digital workers",
+      "claim": "GET /api/workers gives what its owner can choose from for a digital worker (issue #4326): the MCP servers each of the owner's folders offers now, without paused ones, with their tools (none listed when only the server knows them; Work IQ's are always listed), whether a server is Work IQ's and offers changes there, and whether Work IQ is signed in. No server's command or secret is in the answer.",
+      "tests": [
+        "workers::the_workers_list_says_what_each_folder_offers_and_if_work_iq_is_signed_in"
+      ]
+    }
+  ]
+}

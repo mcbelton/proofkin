@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-SKILLS-DEPLOYED-4326",
+      "area": "digital workers",
+      "claim": "For a digital worker that runs a factory agent's release, GET /api/workers and the answer to an edit name in skills the skills its pinned release was built with (issue #4326). They don't depend on the skills its owner has now: one its owner has deleted or made private since stays in skills, and skills_gone is empty.",
+      "tests": [
+        "workers::a_deployed_workers_skills_are_its_releases_whatever_its_owner_has_now"
+      ]
+    }
+  ]
+}
