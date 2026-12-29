@@ -50,6 +50,13 @@ const developState = {
   projectKey: "",
   // The new session's lead as last drawn (developLead).
   lead: null,
+  // Where the lead runs and its folder, as the owner chose them in this form: each while the
+  // form still shows it, and null when the page chose it (developPickProject).
+  chose: { where: null, folder: null },
+  // The agent and folder ({ where, folder }) that Use it, beside Project, chooses, or null.
+  offer: null,
+  // The agent has listed the peers a lead may run on (developDrawList).
+  listed: false,
   // The open session whose settings the owner opened with Change (null: they fold into its
   // summary line).
   unfolded: null,
@@ -196,6 +203,11 @@ function developFolders(repos, trackerRepo) {
   return { folders, preferred: preferred?.name ?? "" };
 }
 
+/** The folders peer `p` (as the agent lists it for a lead) shares, as developFolders takes them. */
+function developPeerFolders(p) {
+  return (p?.folders ?? []).map((f) => ({ name: f.name, slug: f.slug ?? f.repo, host: f.host }));
+}
+
 /** Providers as a lead may use them: Codex can't (its tasks get no MCP servers). */
 function developProviders(providers) {
   return (providers ?? []).map((p) => ({ value: p, usable: p !== "codex", why: p === "codex" ? DEVELOP_NO_CODEX : "" }));
@@ -237,7 +249,7 @@ function developLead({ provider, where, here, local, peers, known, repos, tracke
   const ready = targets.filter((t) => !t.disabled);
   const target = ready.find((t) => t.value === where) ?? ready[0];
   const peer = target && target.value !== "local" ? (peers ?? []).find((p) => p.name === target.value) : null;
-  const linked = peer ? (peer.folders ?? []).map((f) => ({ name: f.name, slug: f.slug ?? f.repo, host: f.host })) : repos;
+  const linked = peer ? developPeerFolders(peer) : repos;
   return {
     here: mine, providers, provider: chosen?.value ?? "", targets, where: target?.value ?? "", peer: peer?.name ?? null,
     ...developFolders(linked, trackerRepo),
@@ -319,9 +331,11 @@ function developRememberLead(lead) {
   }
 }
 
-/** A new session's lead starts with the settings the last session started with. */
+/** A new session's lead starts with the settings the last session started with, none of them
+ * chosen in this form. */
 function developStartNew() {
   const last = developLastLead();
+  developState.chose = { where: null, folder: null };
   developState.want = last && {
     provider: last.provider, where: last.where, folder: last.folder,
     pick: { provider: last.provider, model: last.model, effort: last.effort },
@@ -866,6 +880,7 @@ function developDrawList(list) {
   developState.limits = list.limits;
   developState.peers = list.peers ?? [];
   developState.here = list.here ?? null;
+  developState.listed = true;
 }
 
 /** Opens session `id`, or a new one (null). */
@@ -980,6 +995,12 @@ function onDevelopEvent(msg) {
 /** Whether the Lead tab isn't chosen, so a load reads only the sessions' list (#3182). */
 function developHidden() {
   return $("#develop-view")?.hidden === true;
+}
+
+/** This agent's linked repositories (`github`) loaded: a new session's Folder lists them, and
+ * its project may have waited for them (developPickProject). */
+function developFoldersLoaded() {
+  if (!developHidden() && typeof updateComposer === "function") updateComposer();
 }
 
 // ---------- drawing ----------
@@ -1231,6 +1252,7 @@ function renderDevelopLead() {
       developRenderModels();
     }
     developRenderProjects();
+    developPickProject();
   }
   const mode = session?.mode ?? developState.newMode;
   for (const radio of document.querySelectorAll('input[name="develop-mode"]')) radio.checked = radio.value === mode;
@@ -1277,36 +1299,116 @@ function developRenderProjects() {
   $("#develop-project-hint").hidden = !projects.length;
 }
 
-/** A project chosen for the new session: the lead reads a folder linked to one of its
- * repositories, the first in the order their changes land, unless it reads one already. */
-function developPickProject() {
-  const project = (state.projects ?? []).find((p) => p.name === $("#develop-project").value);
-  const folders = developState.lead?.folders ?? [];
-  if (!project || !folders.length) return;
-  const linked = (f) => project.repos.some((r) => projectRepoIs(r, f.slug, f.host));
-  const folder = $("#develop-folder");
-  if (folders.some((f) => f.name === folder.value && linked(f))) return;
-  const first = project.repos.map((r) => folders.find((f) => projectRepoIs(r, f.slug, f.host))).find(Boolean);
-  if (first) {
-    folder.value = first.name;
-    developUnwant("folder");
+/** The agents ready for a lead with `provider`, as Runs on lists them, each with its folders
+ * linked to a repository: { where, folders }. */
+function developReadyAgents(provider) {
+  const here = developHere(developState.here, state.me?.providers);
+  return developTargets(provider, here, developState.peers, state.peers).filter((t) => !t.disabled).map((t) => {
+    const linked = t.value === "local" ? github?.repos
+      : developPeerFolders(developState.peers.find((p) => p.name === t.value));
+    return { where: t.value, folders: developFolders(linked).folders };
+  });
+}
+
+/** The first of `agents` with a folder linked to one of `project`'s repositories, which are
+ * tried in the order their changes land: { where, folder }, or null. */
+function developLinkedTo(project, agents) {
+  for (const repo of project.repos) {
+    for (const { where, folders } of agents) {
+      const folder = folders.find((f) => projectRepoIs(repo, f.slug, f.host));
+      if (folder) return { where, folder: folder.name };
+    }
   }
+  return null;
+}
+
+/** Puts the new session's lead in a folder linked to its project, when the project is chosen
+ * and each time the lead is drawn: the folder it has, else one where it runs, else one of a
+ * ready agent. What the owner chose in this form stays: when that isn't linked, or no ready
+ * agent has such a folder, it says so beside Project. */
+function developPickProject() {
+  const { lead, chose } = developState;
+  const folder = $("#develop-folder");
+  if (chose.where !== lead?.where) chose.where = null;
+  if (chose.folder !== folder.value) chose.folder = null;
+  const project = (state.projects ?? []).find((p) => p.name === $("#develop-project")?.value);
+  if (!project || !lead) return developSayProject("");
+  // With none ready, the folders listed are this agent's, where the lead can't run.
+  const folders = lead.where === "" ? [] : lead.folders;
+  const linked = (list) => developLinkedTo(project, [{ where: lead.where, folders: list }]);
+  if (linked(folders.filter((f) => f.name === folder.value))) return developSayProject("");
+  const own = linked(folders);
+  if (own && chose.folder === null) {
+    folder.value = own.folder;
+    developUnwant("folder");
+    return developSayProject("");
+  }
+  // This agent's folders load on their own: until then, when it is ready, whether it has the
+  // one to choose isn't known, wherever the lead is now.
+  if (!own && !github && lead.targets.some((t) => t.value === "local" && !t.disabled)) return developSayProject("");
+  const pick = own ?? developLinkedTo(project, developReadyAgents(lead.provider));
+  if (pick && chose.where === null && chose.folder === null) return developRunLeadIn(pick);
+  // Nor is whether any agent has one, until the peers are listed too.
+  if (!pick && !(developState.listed && github)) return developSayProject("");
+  return developSayProject(developProjectWords(project, lead, folder.value, pick), pick);
+}
+
+/** Chooses agent `where` in Runs on and its `folder` in Folder, for the page. */
+function developRunLeadIn({ where, folder }) {
+  developState.chose = { where: null, folder: null };
+  developState.want = { ...developState.want, where, folder };
+  developState.leadKey = "";
+  renderDevelopLead();
+}
+
+/** Why the lead isn't in a folder linked to `project`: its agent (`lead`) or the `folder`
+ * chosen there has none, and `pick` ({ where, folder }) is the one to use; or no ready agent
+ * has one, and what to do. A ready agent that has one but runs only another provider isn't in
+ * Runs on, so it is named with that provider. */
+function developProjectWords(project, lead, folder, pick) {
+  const linked = `linked to ${project.name}'s repositories`;
+  const has = (p) => `${p.where === "local" ? "this agent" : p.where} has ${p.folder}`;
+  if (pick?.where === lead.where) return `${folder} isn't ${linked}: ${has(pick)}.`;
+  if (pick) return `${lead.where === "local" ? "This agent" : lead.where} has no folder ${linked}: ${has(pick)}.`;
+  for (const { value, usable } of lead.providers) {
+    const other = usable && value !== lead.provider ? developLinkedTo(project, developReadyAgents(value)) : null;
+    if (other) {
+      return `No ready agent that runs ${providerLabel(lead.provider)} has a folder ${linked}. With `
+        + `${providerLabel(value)}, ${has(other)}: choose ${providerLabel(value)} in Provider to use it.`;
+    }
+  }
+  return `No ready agent has a folder ${linked}: share one, or start a peer that has one.`;
+}
+
+/** Says `words` beside Project ("" for nothing), with Use it when there is an `offer` for it
+ * to choose. Project takes the focus from a Use it that hides. */
+function developSayProject(words, offer = null) {
+  const use = $("#develop-project-use");
+  if (!use) return;
+  developState.offer = offer;
+  developSetText($("#develop-project-note"), words);
+  if (!offer && document.activeElement === use) $("#develop-project").focus();
+  use.hidden = !offer;
 }
 
 /** Develop on project `name` (its card in Settings): leaves Settings for a new session on the
- * Develop tab with the project chosen, and a folder linked to it. */
+ * Develop tab with the project chosen, on an agent with a folder linked to it. */
 function developOnProject(name) {
   if (typeof settingsRoute === "function" && settingsRoute(location.hash).open) {
     location.hash = "";
     if (typeof settingsApply === "function") settingsApply(location.hash, false);
   }
   document.querySelector('[data-mode="develop"]')?.click();
-  developOpen(null);
-  developRenderProjects();
   const select = $("#develop-project");
+  // The last form's project chooses nothing in this one.
+  if (select) select.value = "";
+  developOpen(null);
+  // Opening it dropped what the tab was still loading, such as the peers a lead may run on.
+  loadDevelop();
   if (!select || !(state.projects ?? []).some((p) => p.name === name)) return;
   select.value = name;
   developPickProject();
+  if (typeof updateComposer === "function") updateComposer();
   select.focus();
 }
 
@@ -3012,14 +3114,32 @@ function initDevelop() {
   for (const id of ["#develop-provider", "#develop-where"]) {
     $(id).addEventListener("change", () => {
       developUnwant(id === "#develop-provider" ? "provider" : "where", "pick");
+      if (id === "#develop-where") developState.chose.where = $(id).value;
       renderDevelopLead();
       if (typeof updateComposer === "function") updateComposer();
     });
   }
-  $("#develop-folder").addEventListener("change", () => developUnwant("folder"));
+  $("#develop-folder").addEventListener("change", () => {
+    // It is a folder of the agent shown: the last session's, listed later, doesn't replace it.
+    developUnwant("where", "folder");
+    developState.chose.folder = $("#develop-folder").value;
+    developPickProject();
+  });
   for (const id of ["#develop-model", "#develop-effort"]) $(id).addEventListener("change", () => developUnwant("pick"));
   $("#develop-model-name").addEventListener("input", () => developUnwant("pick"));
-  $("#develop-project")?.addEventListener("change", developPickProject);
+  $("#develop-project")?.addEventListener("change", () => {
+    developPickProject();
+    if (typeof updateComposer === "function") updateComposer();
+  });
+  $("#develop-project-use")?.addEventListener("click", () => {
+    const { offer } = developState;
+    if (offer) {
+      developRunLeadIn(offer);
+      // Taking the offer is the owner's choice: another project doesn't replace it.
+      developState.chose = { where: offer.where, folder: offer.folder };
+    }
+    if (typeof updateComposer === "function") updateComposer();
+  });
   for (const radio of document.querySelectorAll('input[name="develop-mode"]')) {
     radio.addEventListener("change", () => (radio.checked ? developSetMode(radio.value) : null));
   }

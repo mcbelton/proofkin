@@ -147,7 +147,8 @@ That holds only while nothing else failed. The issue doesn't say `No other job f
 the boss reads the jobs of the failed attempt from GitHub: each failed job must have failed at a
 step the issue names, with GitHub's annotation on that job saying the step timed out, or be the
 job that fails with it (`test` or `test-windows` for one of its parts or `fmt-clippy`, `test` for
-`test-build`) at the step that reports the jobs it needs, not at its own checkout or download.
+`test-build`, `test-windows` for `test-windows-build`) at the step that reports the jobs it needs,
+not at its own checkout or download.
 That goes for every step that failed in the job: `clippy` runs though `fmt` timed out, so its own
 failure counts as another. Only a later step that lacks the files the timed-out one didn't leave,
 as the upload of a part's results, doesn't.
@@ -177,14 +178,15 @@ GitHub's time limit or a person. A job a person cancelled is not reported: GitHu
 "exceeded the maximum execution time" tells the two apart, and without it no issue opens. In
 `windows` and `ux`, whose `test-windows` and `ux` jobs fail when a part or shard was cancelled
 or skipped, `report-failure` looks at the parts and shards themselves: only when one of them,
-or `fmt-clippy`, failed is the run a failure of its own.
+the Windows tests' build or `fmt-clippy`, failed is the run a failure of its own.
 
 The boss re-runs such a job once, as in step 3. Since no job failed, a re-run that passes is
 not **Flaky** as above: the issue gets no `flaky` label and no plan, and just closes. The boss
 drafts a plan, as for **Real**, only if the re-run fails too.
 
 A step that times out in a job, as a Windows test part does at its 50-minute step timeout, is
-reported by name instead (see **GitHub's failure** above). The Windows tests run in 5 parts to
+reported by name instead (see **GitHub's failure** above). The Windows tests are built once, in a
+job of their own (#4567), and run in 5 parts to
 keep each well inside its timeout, and a main run's summary says so when its slowest part took
 over 80% of its timeout.
 

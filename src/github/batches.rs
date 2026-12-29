@@ -925,6 +925,7 @@ mod tests {
         let windows_jobs = [
             "fmt-clippy",
             "test-windows-times",
+            "test-windows-build",
             "test-windows-part",
             "wait-for-test-windows",
             "test-windows",

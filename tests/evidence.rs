@@ -985,6 +985,141 @@ fn a_part_split_by_time_runs_exactly_its_tests_and_without_times_the_split_is_by
     assert!(text.contains("could not compile"), "{text}");
 }
 
+/// Issue #4567: `--split N --archive DIR` lists the tests once and leaves in DIR what each part
+/// needs besides the archive: its nextest config, by the recorded times as `--partition time:K/N
+/// --times` writes it, none without times, and the debug information of the test binary whose
+/// test reads a backtrace, not of the others (on Windows, 10 GiB together). When the tests can't
+/// be listed, it fails with the reason and leaves nothing.
+#[test]
+fn splitting_a_shared_build_writes_each_parts_tests_and_the_debug_information_one_needs() {
+    let list_args = "nextest list --locked --profile evidence --color never --message-format json";
+    let args = [
+        "--split",
+        "3",
+        "--archive",
+        "shared",
+        "--times",
+        "times.json",
+    ];
+    let listing = NEXTEST_LIST
+        .replace(
+            r#""binary-id": "proofkin::agents","#,
+            r#""binary-id": "proofkin::agents", "binary-path": "target/debug/deps/agents-1.exe","#,
+        )
+        .replace(
+            r#""rust-suites": {"#,
+            r#""rust-suites": {"proofkin::build_profiles": {"binary-id": "proofkin::build_profiles",
+               "binary-path": "target/debug/deps/build_profiles-2.exe", "testcases": {}},"#,
+        );
+    let files = [
+        ("list.json", listing.as_str()),
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("target/debug/deps/agents-1.pdb", "not needed"),
+        ("target/debug/deps/build_profiles-2.pdb", "the symbols"),
+        (".config/nextest.toml", NEXTEST_CONFIG),
+        ("times.json", SAVED_TIMES),
+    ];
+    let Some((out, repo)) = gate_in(&files, &args, Some(true)) else {
+        return;
+    };
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(cargo_args(repo.path()), [list_args], "{text}");
+    let shared = repo.path().join("shared");
+    for (part, names) in [
+        (1, vec!["a_slow_one"]),
+        (2, vec!["a_quick_one"]),
+        (
+            3,
+            vec!["shares::tests::a_share_is_listed", "tests::parses_args"],
+        ),
+    ] {
+        let config =
+            std::fs::read_to_string(shared.join(format!("part-{part}-of-3.toml"))).unwrap();
+        assert_eq!(config.matches("test(=").count(), names.len(), "{config}");
+        for name in names {
+            assert!(config.contains(&format!("test(={name})")), "{config}");
+        }
+    }
+    let symbols = shared.join("symbols/target/debug/deps");
+    assert_eq!(
+        std::fs::read_to_string(symbols.join("build_profiles-2.pdb")).unwrap(),
+        "the symbols"
+    );
+    assert_eq!(std::fs::read_dir(&symbols).unwrap().count(), 1);
+
+    // Without times, the parts split by name: no config says otherwise, nor one that an earlier
+    // split of the same folder left.
+    let mut untimed = files[..5].to_vec();
+    untimed.push(("shared/part-1-of-3.toml", NEXTEST_CONFIG));
+    let (out, repo) = gate_in(&untimed, &args, Some(true)).unwrap();
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert!(repo.path().join("shared/symbols").is_dir());
+    assert!(!repo.path().join("shared/part-1-of-3.toml").exists());
+
+    let (out, repo) = gate_in(&files[1..], &args, Some(true)).unwrap();
+    let text = stdout(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("could not compile"), "{text}");
+    assert!(!repo.path().join("shared").exists(), "{text}");
+}
+
+/// Issue #4567: `--partition time:K/N --archive DIR` runs part K from the tests built in DIR,
+/// unpacked into the repository with their debug information: by the config --split wrote for
+/// it, else by name. It never lists the tests, nor passes nextest the Cargo options that would
+/// have it build them, though they wouldn't build here.
+#[test]
+fn a_part_of_a_shared_build_runs_from_it_without_listing_or_compiling_the_tests() {
+    let args = [
+        "--no-gates",
+        "--partition",
+        "time:2/3",
+        "--archive",
+        "shared",
+    ];
+    let files = [
+        ("evidence/claims.json", FOUR_TESTS_CLAIM),
+        ("junit.xml", FIRST_HALF_JUNIT),
+        (
+            "shared/symbols/target/debug/deps/agents-1.pdb",
+            "the symbols",
+        ),
+        ("shared/part-2-of-3.toml", NEXTEST_CONFIG),
+    ];
+    for (files, split) in [
+        (&files[..], "--config-file"),
+        (&files[..3], "--partition count:2/3"),
+    ] {
+        let Some((out, repo)) = gate_in(files, &args, Some(true)) else {
+            return;
+        };
+        let text = stdout(&out);
+        assert!(out.status.success(), "{text}");
+        let called = cargo_args(repo.path());
+        assert_eq!(called.len(), 2, "{called:?}");
+        assert_eq!(called[0], "nextest --version");
+        let run = "nextest run --no-fail-fast --profile evidence --color never --archive-file ";
+        assert!(called[1].starts_with(run), "{called:?}");
+        for given in [
+            "tests.tar.zst --extract-to ",
+            " --extract-overwrite ",
+            split,
+        ] {
+            assert!(called[1].contains(given), "{given:?} in {called:?}");
+        }
+        assert_eq!(
+            called[1].ends_with("part-2-of-3.toml"),
+            split == "--config-file",
+            "{called:?}"
+        );
+        assert!(!called[1].contains("--locked"), "{called:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("target/debug/deps/agents-1.pdb")).unwrap(),
+            "the symbols"
+        );
+    }
+}
+
 /// Issue #2883: as test-windows runs it, `--save-times FILE` with every part's JUnit file
 /// writes each test's time to FILE, by nextest's binary ids and test names, which `--times`
 /// reads back. When a part's file is missing, it writes nothing, so a run that lost a part's

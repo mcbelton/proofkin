@@ -24,10 +24,11 @@ const MAX_STEPS: usize = 20;
 /// The jobs that make another fail with them, besides the parts of a matrix job (see
 /// [`sums_up`]), as this repository's ci.yml and windows.yml name them: each with the job that
 /// sums it up.
-const SUMMED: [(&str, &str); 3] = [
+const SUMMED: [(&str, &str); 4] = [
     ("fmt-clippy", "test"),
     ("fmt-clippy", "test-windows"),
     ("test-build", "test"),
+    ("test-windows-build", "test-windows"),
 ];
 
 /// The steps at which a job that sums up others fails because one of them didn't pass, as this
@@ -498,6 +499,20 @@ mod tests {
         let built = || stopped(failed("test-build", "Build the Linux tests once"));
         let evidence = |name: &str| failed(name, "Evidence (gates, tests, claims)");
         assert!(explain(&[built(), evidence("test")], &build, &[], 1));
+        for other in ["windows / test", "test-windows", "image"] {
+            assert!(
+                !explain(&[built(), evidence(other)], &build, &[], 1),
+                "{other}"
+            );
+        }
+        let build = steps("Build the Windows tests once timed out after 50 minutes");
+        let built = || {
+            stopped(failed(
+                "windows / test-windows-build",
+                "Build the Windows tests once",
+            ))
+        };
+        assert!(explain(&[built(), sum()], &build, &[], 1));
         for other in ["windows / test", "test-windows", "image"] {
             assert!(
                 !explain(&[built(), evidence(other)], &build, &[], 1),

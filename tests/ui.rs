@@ -22950,7 +22950,9 @@ fn the_develop_session_list_renames_pins_deletes_with_undo_searches_and_says_wha
 /// The Develop tab's lead settings: New session starts with those the last session started
 /// with (Provider, Runs on, Model, Reasoning, Folder and Changes), kept in the browser; Runs
 /// on marks the peers paused or offline and never chooses one, even the one the last session
-/// ran on. Pausing or resuming a plan or a step while Lead shows names the Lead page (#4359)
+/// ran on. A project's lead runs on a ready agent with a folder linked to it, unless the owner
+/// chose otherwise, and the form says beside Project when it doesn't (#4577). Pausing or
+/// resuming a plan or a step while Lead shows names the Lead page (#4359)
 /// (tests/develop_lead.test.cjs, run in node, with ui/models.js's model picker).
 #[test]
 fn new_develop_sessions_keep_the_last_lead_settings_and_never_default_to_a_paused_peer() {

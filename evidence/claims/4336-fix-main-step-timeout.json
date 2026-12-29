@@ -23,7 +23,7 @@
     {
       "id": "FIX-MAIN-STEP-TIMEOUT-ONLY-4336",
       "area": "fix main first",
-      "claim": "Issue #4336: a step that timed out doesn't make a failure GitHub's or a slow runner's when the issue also lists failing tests, when GitHub's list of the attempt's jobs shows another job that really failed, also one that failed after the boss took the issue, or when only a comment on the issue has the line: when its re-run passes it is flaky, labeled so, with a plan at priority high, as any other failure. The job of the same workflow that fails with a timed-out job because it needs it (`test` or `test-windows` for one of its parts or `fmt-clippy`, `test` for `test-build`) doesn't count as another failure when it fails at the step that reports the jobs it needs.",
+      "claim": "Issue #4336: a step that timed out doesn't make a failure GitHub's or a slow runner's when the issue also lists failing tests, when GitHub's list of the attempt's jobs shows another job that really failed, also one that failed after the boss took the issue, or when only a comment on the issue has the line: when its re-run passes it is flaky, labeled so, with a plan at priority high, as any other failure. The job of the same workflow that fails with a timed-out job because it needs it (`test` or `test-windows` for one of its parts or `fmt-clippy`, `test` for `test-build`, `test-windows` for `test-windows-build`) doesn't count as another failure when it fails at the step that reports the jobs it needs.",
       "tests": [
         "fix_main::an_issue_with_failing_tests_besides_a_timed_out_step_is_flaky",
         "fix_main::a_job_that_really_failed_besides_a_timed_out_step_is_flaky",

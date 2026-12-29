@@ -907,8 +907,8 @@ of `test-build` to the end of `test` in the pull request's `ci` run, not just th
 claims step. For a Windows CI comparison, add the `windows`
 label to the pull request or run the [`windows` workflow](../.github/workflows/windows.yml)
 manually from Actions: [How long CI takes](#how-long-ci-takes) says when it runs and how it
-splits the tests in five parts, each part's `Tests (part K of 5)` step building all the tests
-and running a fifth of them.
+splits the tests in five parts. `test-windows-build` builds all the tests, and each part's
+`Tests (part K of 5)` step runs a fifth of them.
 
 Measured on one worker (16 logical processors, 64 GiB of memory; no sccache or rust-lld, other
 agents' work running too), Proofkin's `claims` check through the agent's checks tool:
@@ -1025,34 +1025,45 @@ each job does to stay short (issue #1120):
   none in progress (GitHub still lists a run for it, named **Windows tests: …**, with its jobs
   skipped). A push cancels the Windows tests of the commit before it. The `windows` workflow
   also runs on `main`, nightly at 03:00 UTC and by hand.
-- **The Windows tests in five parts, split by time** (#2059, #2883, #4336). Wherever
-  `windows.yml` runs them, on its own or in `ci`'s call, it runs them as five jobs at once,
-  `test-windows (part 1)` to `test-windows (part 5)`, and fmt and clippy once, in
-  `fmt-clippy`. The parts split the tests by the time each took in `main`'s latest run
-  (`scripts/evidence.py --partition time:K/5 --times`): the longest first, each to the part
+- **The Windows tests built once and run in five parts, split by time** (#2059, #2883, #4336,
+  #4567). Wherever
+  `windows.yml` runs them, on its own or in `ci`'s call, `test-windows-build` builds them
+  once, as a nextest archive, and five jobs run them at once,
+  `test-windows (part 1)` to `test-windows (part 5)`, with fmt and clippy once, in
+  `fmt-clippy`. The build splits the tests by the time each took in `main`'s latest run
+  (`scripts/evidence.py --split 5 --archive DIR --times FILE`): the longest first, each to the part
   with the least time so far, and a new test, without a recorded time, counts the median. So
   the parts have about the same work, and how long each takes depends on how fast its runner
-  is. Five, not three: the three parts of one run took 28.8 to 48.2 minutes, close to the
-  50-minute timeout of a part's `Tests` step. The run's summary has a **Time of each part**
-  table, on pull requests too: how long each part's `Tests` step took, building included, and
+  is. Each part used to compile, link and list all the tests itself, within the 50-minute
+  timeout of its `Tests` step: part 3 once ran out of it before its first test, twice in one run
+  (#4567). Now the build, the list and the upload each have a time limit of their own in
+  `test-windows-build`, a slow one is named in the failure, and a part only unpacks the archive
+  and runs its share (`--partition time:K/5 --archive DIR`). A part starts later than it did, as
+  it waits for the build. The build compiles the library's unit tests first, on their own, as
+  their compiler takes the most memory: with 4 Cargo jobs on a Windows worker that took the
+  build's peak from 26 GiB of committed memory to 17 GiB. Five parts, not three: the three parts of one run took 28.8 to 48.2
+  minutes, close to that timeout. The run's summary has a **Time of each part**
+  table, on pull requests too: how long each part's `Tests` step took, unpacking included, and
   how much of its timeout that is, or `not recorded` for a part whose tests never started. On
   `main`, a **Close to the timeout** line below it names the slowest part when it took over 80%
-  of its timeout (40 minutes): time to add a part or make the slowest tests faster. Each part
-  lists the tests (`cargo nextest list`)
-  and runs its own through a copy of `.config/nextest.toml` whose `default-filter` names
-  them. `test-windows` saves every test's time from the parts' JUnit files (`--save-times`)
+  of its timeout (40 minutes): time to add a part or make the slowest tests faster. The build
+  lists the tests (`cargo nextest list`) and writes each part a copy of `.config/nextest.toml`
+  whose `default-filter` names its own. It also adds the debug information (`.pdb` file) of the
+  one test binary that checks a backtrace's file and line, which nextest's archive leaves out:
+  all of them together take 10 GiB, so in a part other tests' backtraces have no lines (a
+  panic's message still names its own). `test-windows` saves every test's time from the parts' JUnit files (`--save-times`)
   and uploads them as `windows-test-times`; on `main`, `save-test-times` keeps them in the
   Actions cache, and `test-windows-times` restores the latest of them at the next run's start
-  and hands the same file to every part. Pull requests and batch branches read `main`'s
+  and hands them to the build. Pull requests and batch branches read `main`'s
   times but never save their own. Until a run on `main` has saved them, or when the cache
   can't be read, the parts split the tests by name (`count:K/5`). A push to a pull request or
-  batch branch cancels the older run's `test-windows-times`, and that run's parts then don't
-  start: started after the newer run's, they would cancel them. Then its `test-windows`
+  batch branch cancels the older run's `test-windows-times`, and that run's build and parts then
+  don't start: started after the newer run's, they would cancel them. Then its `test-windows`
   job checks the claims on every part's JUnit files (`--test-output` once for each), with
   fmt and clippy's results as its gates (`--gate`), and keeps the report, summary and
   `evidence-report-windows` artifact the one job had. It is the one required check: it runs
-  whatever the parts and `fmt-clippy` ended with, and passes only when every part and fmt
-  and clippy passed. It fails naming any test that failed in any part, and when a part left
+  whatever the build, the parts and `fmt-clippy` ended with, and passes only when all of them
+  passed. It fails naming any test that failed in any part, and when a part left
   no results or a job it needs failed, was cancelled or was skipped, so it is never skipped
   for a part that didn't finish. It runs on pushes to
   `main`, on the merge queue's `proofkin/queue/**` batch branches, nightly, by hand, and on

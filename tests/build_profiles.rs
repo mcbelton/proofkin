@@ -153,7 +153,11 @@ fn job_block<'a>(job: &'a str, key: &str) -> Vec<&'a str> {
 fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_with_nextest() {
     for (file, name, run) in [
         ("ci.yml", "test-build", "cargo nextest archive --locked"),
-        ("windows.yml", "test-windows-part", "scripts/evidence.py"),
+        (
+            "windows.yml",
+            "test-windows-build",
+            "cargo nextest archive --locked",
+        ),
     ] {
         let text = workflow(file);
         // Every job that installs Rust caches what it compiles.
@@ -315,6 +319,7 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
         "skill-tests",
         "fmt-clippy",
         "test-windows-times",
+        "test-windows-build",
         "test-windows-part",
         "wait-for-test-windows",
         "test-windows",
@@ -359,9 +364,14 @@ fn a_push_to_a_pull_request_makes_one_run_with_the_windows_job_called_from_ci() 
     // A workflow-wide group would let a run for another label cancel the tests in progress.
     assert!(!header.contains("\nconcurrency:"), "{header}");
 
-    // The jobs that start a run, fmt and clippy, the test times and the parts of the tests, run
-    // for the `windows` label only; test-windows runs after them.
-    for name in ["fmt-clippy", "test-windows-times", "test-windows-part"] {
+    // The jobs that start a run, fmt and clippy, the test times, the build and the parts of the
+    // tests, run for the `windows` label only; test-windows runs after them.
+    for name in [
+        "fmt-clippy",
+        "test-windows-times",
+        "test-windows-build",
+        "test-windows-part",
+    ] {
         let starts = job(&windows, name);
         for condition in [
             "github.event_name != 'pull_request'",
@@ -599,8 +609,8 @@ fn concurrency_group(job: &str) -> String {
 
 /// Issues #2059, #2883 and #4336: the Windows tests run in five parts at once, each a job of its
 /// own on Windows, wherever the one test job ran them (the test above checks the events): split by
-/// the latest times main recorded (`--partition time:K/5 --times`), which test-windows-times
-/// hands every part as one artifact, through the claims gate as before, with its nextest
+/// the latest times main recorded (`--split 5 --times`), which test-windows-times hands
+/// test-windows-build as one artifact, through the claims gate as before, with its nextest
 /// profile and as many tests at once (nextest's default). Every part runs to the end though one
 /// fails, and each uploads its nextest JUnit file. fmt and clippy run once, in a job of their
 /// own, with the gate's commands. Each job asks only to read the repository, and has a
@@ -609,6 +619,7 @@ fn concurrency_group(job: &str) -> String {
 fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_clippy_once() {
     let windows = workflow("windows.yml");
     let lint = job(&windows, "fmt-clippy");
+    let build = job(&windows, "test-windows-build");
     let parts = job(&windows, "test-windows-part");
     let claims = job(&windows, "test-windows");
     let times = job(&windows, "test-windows-times");
@@ -621,9 +632,16 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
     assert!(
         parts.contains(
             "\n        run: python scripts/evidence.py --no-gates --partition \
-             time:${{ matrix.part }}/5 --times test-times/windows.json\n"
+             time:${{ matrix.part }}/5 --archive \"$RUNNER_TEMP/windows-tests\"\n"
         ),
         "{parts}"
+    );
+    assert!(
+        build.contains(
+            "\n        run: python scripts/evidence.py --split 5 --archive \
+             \"$RUNNER_TEMP/windows-tests\" --times test-times/windows.json\n"
+        ),
+        "{build}"
     );
     assert!(
         parts.contains("- name: Tests (part ${{ matrix.part }} of 5)\n"),
@@ -635,11 +653,12 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
         assert!(!nextest.contains(threads), "{nextest}");
     }
 
-    // Every part splits by the same file: main's latest times, restored once from the Actions
-    // cache by test-windows-times, which never fails the run, and handed on as one artifact.
+    // The build splits them once for every part, by main's latest times, restored from the
+    // Actions cache by test-windows-times, which never fails the run, and handed on as one
+    // artifact.
     assert!(
-        parts.contains("\n    needs: [changes, test-windows-times]\n"),
-        "{parts}"
+        build.contains("\n    needs: [changes, test-windows-times]\n"),
+        "{build}"
     );
     let restore = &times[times
         .find("uses: actions/cache/restore@v5\n")
@@ -670,16 +689,16 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
         "{times}"
     );
     assert!(
-        parts.contains(
+        build.contains(
             "        if: needs.test-windows-times.outputs.found == 'true'\n        \
              uses: actions/download-artifact@v8\n        with:\n          \
              name: windows-test-times-from-main\n          path: test-times\n"
         ),
-        "{parts}"
+        "{build}"
     );
     assert!(
-        parts.find("name: windows-test-times-from-main") < parts.find("scripts/evidence.py"),
-        "{parts}"
+        build.find("name: windows-test-times-from-main") < build.find("scripts/evidence.py"),
+        "{build}"
     );
 
     // Its JUnit file, where nextest writes it under CARGO_TARGET_DIR, by the part's name, though
@@ -720,10 +739,11 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
         lint.contains("        id: clippy\n        if: ${{ !cancelled() }}\n"),
         "{lint}"
     );
-    // The fast path's skill-tests checks only the claims' ids (#4473).
+    // The fast path's skill-tests checks only the claims' ids (#4473), and --split only lists
+    // the tests: it runs no gates.
     let (ids_only, gate_runs): (Vec<&str>, Vec<&str>) = windows
         .lines()
-        .filter(|line| line.contains("python scripts/evidence.py"))
+        .filter(|line| line.contains("python scripts/evidence.py") && !line.contains(" --split "))
         .partition(|line| line.ends_with(" --ids-only"));
     assert_eq!(ids_only.len(), 1, "{ids_only:?}");
     assert!(job(&windows, "skill-tests").contains(ids_only[0]));
@@ -742,6 +762,7 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
     for (job, end) in [
         (lint, "-fmt-clippy"),
         (times, "-times"),
+        (build, "-build"),
         (parts, "-part-${{ matrix.part }}"),
         (claims, "-claims"),
         (job(&windows, "skill-tests"), "-skill-tests"),
@@ -758,6 +779,105 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
     assert_eq!(concurrency_group(changes), format!("{run}-changes"));
     let save = job(&windows, "save-test-times");
     assert_eq!(job_block(save, "permissions"), ["contents: read"], "{save}");
+}
+
+/// Issue #4567: part 3's 50 minutes ran out, twice, before its first test, as every part compiled,
+/// linked and listed all the tests within them. test-windows-build does it once, each step under
+/// a time limit of its own, and hands the parts its folder as one artifact, though a download
+/// needs a second try. The parts start only once it passed, install no Rust, restore no cache
+/// and run from that folder, in the target/ the tests were built in.
+#[test]
+fn the_windows_parts_run_the_tests_one_job_built_and_compile_none_within_their_time() {
+    let windows = workflow("windows.yml");
+    let build = job(&windows, "test-windows-build");
+    let parts = job(&windows, "test-windows-part");
+    let step = |job: &str, start: &str| {
+        job.split("\n      - ")
+            .find(|step| step.starts_with(start))
+            .unwrap_or_else(|| panic!("a step {start:?} in {job}"))
+            .to_string()
+    };
+    let minutes = |text: &str| -> u32 {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix("timeout-minutes: "))
+            .unwrap_or_else(|| panic!("a time limit in {text}"))
+            .parse()
+            .unwrap()
+    };
+
+    // Built, listed and shared once, in that order, each within its own time.
+    assert_eq!(windows.matches("cargo nextest archive ").count(), 1);
+    assert_eq!(windows.matches(" --split ").count(), 1);
+    let steps = [
+        (
+            "name: Build the Windows tests once\n",
+            "cargo nextest archive --locked --archive-file \
+             \"$RUNNER_TEMP/windows-tests/tests.tar.zst\"",
+        ),
+        (
+            "name: List the tests and split them by time\n",
+            "scripts/evidence.py --split 5 --archive \"$RUNNER_TEMP/windows-tests\"",
+        ),
+        (
+            "name: Share the tests with the parts\n",
+            "name: windows-test-build\n          path: ${{ runner.temp }}/windows-tests/\n",
+        ),
+    ];
+    let mut limits = 0;
+    let mut after = 0;
+    for (name, does) in steps {
+        let each = step(build, name);
+        assert!(each.contains(does), "{does:?} in {each}");
+        limits += minutes(&each);
+        let at = build.find(name).unwrap();
+        assert!(at > after, "{name:?} in its order in {build}");
+        after = at;
+    }
+    assert!(
+        minutes(build) > limits,
+        "the job's limit leaves its steps their {limits} minutes: {build}"
+    );
+    // The library's unit tests take the most memory to compile: nothing compiles beside them.
+    let compile = step(build, "name: Build the Windows tests once\n");
+    let first = compile.find("cargo test --locked --no-run --lib\n");
+    assert!(
+        first.is_some() && first < compile.find("cargo nextest archive "),
+        "{compile}"
+    );
+
+    // The parts wait for it, and have nothing to compile or list with.
+    assert!(
+        parts.contains("\n    needs: test-windows-build\n"),
+        "{parts}"
+    );
+    for builds in ["rust-toolchain", "rust-cache", "cargo ", "--times"] {
+        assert!(!parts.contains(builds), "{builds:?} in {parts}");
+    }
+    let download = "uses: actions/download-artifact@v8\n        with:\n          \
+                    name: windows-test-build\n          path: ${{ runner.temp }}/windows-tests";
+    let first = step(parts, "name: Download the tests\n");
+    assert!(first.contains(download), "{first}");
+    assert!(
+        first.contains("        id: archive\n") && first.contains("continue-on-error: true\n"),
+        "{first}"
+    );
+    let again = step(parts, "name: Download the tests again\n");
+    assert!(again.contains(download), "{again}");
+    assert!(
+        again.contains("        if: steps.archive.outcome == 'failure'\n"),
+        "{again}"
+    );
+    let tests = step(parts, "name: Tests (part ");
+    assert!(
+        tests.contains(" --archive \"$RUNNER_TEMP/windows-tests\""),
+        "{tests}"
+    );
+    assert_eq!(minutes(&tests), 50, "{tests}");
+    // Test binaries name files by where they were built.
+    for job in [build, parts] {
+        assert!(job.contains("\n      CARGO_TARGET_DIR: target\n"), "{job}");
+        assert!(job.contains("\n    runs-on: windows-latest\n"), "{job}");
+    }
 }
 
 /// Issue #4336: each part records how long its Tests step took, from just before it to just
@@ -813,7 +933,10 @@ fn test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_t
     let windows = workflow("windows.yml");
     let claims = job(&windows, "test-windows");
     assert!(
-        claims.contains("\n    needs: [changes, skill-tests, fmt-clippy, test-windows-part]\n"),
+        claims.contains(
+            "\n    needs: [changes, skill-tests, fmt-clippy, test-windows-build, \
+             test-windows-part]\n"
+        ),
         "{claims}"
     );
     assert_eq!(
@@ -915,7 +1038,11 @@ fn test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_t
     for line in [
         "if: always()",
         "FMT_CLIPPY: ${{ needs.fmt-clippy.result }}",
+        "BUILD: ${{ needs.test-windows-build.result }}",
         "PARTS: ${{ needs.test-windows-part.result }}",
+        "if [ \"$BUILD\" != success ]; then",
+        // The job the failure is about: the parts were only skipped.
+        "echo \"::error::the build of the tests (test-windows-build) ended: $BUILD\"",
         "if [ \"$PARTS\" != success ]; then",
         "exit \"$failed\"",
     ] {
@@ -944,7 +1071,9 @@ fn test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_t
         "{report}"
     );
     assert!(
-        report.contains("\n    needs: [fmt-clippy, test-windows-part, test-windows]\n"),
+        report.contains(
+            "\n    needs: [fmt-clippy, test-windows-build, test-windows-part, test-windows]\n"
+        ),
         "{report}"
     );
     assert!(
@@ -1216,11 +1345,12 @@ struct WindowsEvent {
 }
 
 /// Issue #2883: with the tests in parts split by main's times, the Windows jobs still run
-/// for the events they ran for: test-windows-times, the parts and fmt-clippy run alike on pushes
-/// to main and batch branches, nightly, by hand, and on pull requests labeled `windows` (as the
-/// label is added or from ci's call), and not for another label or without it. A part runs
-/// though test-windows-times failed (then it splits by name), and not once the run is
-/// cancelled, nor once a newer run cancelled test-windows-times. test-windows, the one
+/// for the events they ran for: test-windows-times, the build, the parts and fmt-clippy run alike
+/// on pushes to main and batch branches, nightly, by hand, and on pull requests labeled `windows`
+/// (as the label is added or from ci's call), and not for another label or without it. The build
+/// runs though test-windows-times failed (then it splits by name), and not once the run is
+/// cancelled, nor once a newer run cancelled test-windows-times. The parts run only once the
+/// build passed (#4567). test-windows, the one
 /// aggregate, runs on the same events whatever fmt-clippy and
 /// the parts ended with, also once the run is cancelled, so a failed, cancelled or skipped part
 /// fails it rather than skip it, and every job needs exactly the jobs it reads. Its last step
@@ -1322,25 +1452,36 @@ fn the_windows_jobs_run_for_the_same_events_and_times_are_kept_only_from_main() 
                 Value::List(event.labels.iter().map(|label| text(label)).collect()),
             );
         }
-        for name in ["fmt-clippy", "test-windows-times", "test-windows-part"] {
+        for name in ["fmt-clippy", "test-windows-times", "test-windows-build"] {
             assert_eq!(
                 holds(&condition(name), &context, false),
                 event.runs,
                 "{name} on {what}"
             );
         }
-        assert!(
-            !holds(&condition("test-windows-part"), &context, true),
-            "no part once {what}'s run is cancelled"
-        );
-        // A part splits by name though test-windows-times failed, and doesn't start once a
-        // newer run cancelled that job: it would cancel the newer run's parts.
+        // The build splits by name though test-windows-times failed, and doesn't start once a
+        // newer run cancelled that job: it would cancel the newer run's build.
         for times in ["success", "failure", "cancelled"] {
             context.insert("needs.test-windows-times.result", text(times));
             assert_eq!(
-                holds(&condition("test-windows-part"), &context, false),
+                holds(&condition("test-windows-build"), &context, false),
                 event.runs && times != "cancelled",
-                "the parts on {what} after test-windows-times {times}"
+                "the build on {what} after test-windows-times {times}"
+            );
+        }
+        for build in results {
+            context.insert("needs.test-windows-build.result", text(build));
+            assert_eq!(
+                holds(&condition("test-windows-part"), &context, false),
+                event.runs && build == "success",
+                "the parts on {what} after test-windows-build {build}"
+            );
+        }
+        context.insert("needs.test-windows-build.result", text("success"));
+        for name in ["test-windows-build", "test-windows-part"] {
+            assert!(
+                !holds(&condition(name), &context, true),
+                "no {name} once {what}'s run is cancelled"
             );
         }
         assert_eq!(
@@ -1375,13 +1516,21 @@ fn the_windows_jobs_run_for_the_same_events_and_times_are_kept_only_from_main() 
             }
         }
     }
-    // A part waits on test-windows-times only for its cancellation: !cancelled() makes GitHub
-    // run it though that job failed.
-    let part = condition("test-windows-part");
-    assert!(
-        part.starts_with("!cancelled() && needs.test-windows-times.result != 'cancelled' && ("),
-        "{part}"
-    );
+    // !cancelled() makes GitHub run the build though test-windows-times failed, and then the
+    // parts, which a failure earlier in the chain would skip too.
+    for (name, start) in [
+        (
+            "test-windows-build",
+            "!cancelled() && needs.test-windows-times.result != 'cancelled' && (",
+        ),
+        (
+            "test-windows-part",
+            "!cancelled() && needs.test-windows-build.result == 'success' && (",
+        ),
+    ] {
+        let condition = condition(name);
+        assert!(condition.starts_with(start), "{condition}");
+    }
 
     // Each job needs every job whose results or outputs it reads.
     let jobs = &windows[workflow_header(&windows).len()..];
@@ -1504,10 +1653,10 @@ fn a_pull_requests_windows_checks_keep_running_until_test_windows_is_on_the_run(
         .collect();
     assert_eq!(exits, ["exit 0", "exit 0"], "{script}");
     assert!(
-        script.contains("deadline=$((SECONDS + 110 * 60))"),
+        script.contains("deadline=$((SECONDS + 170 * 60))"),
         "{script}"
     );
-    assert!(wait.contains("\n    timeout-minutes: 120\n"), "{wait}");
+    assert!(wait.contains("\n    timeout-minutes: 180\n"), "{wait}");
     let last = script.trim_end().lines().last().unwrap_or_default().trim();
     assert!(last.starts_with("echo \"::warning::"), "{script}");
 }
@@ -2116,8 +2265,13 @@ fn report_failure_on_main_looks_into_cancelled_jobs_and_stops_when_a_person_canc
         ),
         (
             "windows.yml",
-            &["fmt-clippy", "test-windows-part", "test-windows"],
-            &["fmt-clippy", "test-windows-part"],
+            &[
+                "fmt-clippy",
+                "test-windows-build",
+                "test-windows-part",
+                "test-windows",
+            ],
+            &["fmt-clippy", "test-windows-build", "test-windows-part"],
         ),
         ("ux.yml", &["ux-shard", "ux"], &["ux-shard"]),
         ("whole-page.yml", &["whole-page"], &["whole-page"]),
