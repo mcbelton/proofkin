@@ -1243,7 +1243,8 @@ fn move_target(shared: &Shared, to: &str) -> Result<crate::plan::Target, ApiErro
 /// 409, #1519). Moved once its attempt or round ends, it goes on on its peer until then; a step
 /// on its last attempt, which ends it, only moves now (a 409). Moved now to the peer it runs
 /// on, it starts again there (#4360): its attempt stops first, as for any move, and what that
-/// attempt still answers changes nothing.
+/// attempt still answers changes nothing. A peer whose release doesn't say when that attempt
+/// has stopped is refused (a 409).
 fn move_plan_step(
     shared: &Shared,
     plan: u64,
@@ -1442,6 +1443,13 @@ fn move_step_of(
     // Started again on the peer it runs on (#4360): a step that isn't running goes on below, and
     // is refused as already going there.
     if let (Some(peer), true) = (&started, again) {
+        // An older release answers the stop while the old attempt may still work in the folder.
+        if !shared.agent.confirms_stops(peer) {
+            return Err(conflict(format!(
+                "step {step} can't start again on {peer}: its Proofkin release doesn't say when \
+                 the old attempt has stopped; upgrade {peer}, or move the step to another peer"
+            )));
+        }
         control.moves.start_again_for(step, to.clone(), ask);
         let goes_on = match pull.filter(|_| defined.pr) {
             Some(pull) => format!(

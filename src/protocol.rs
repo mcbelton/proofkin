@@ -114,6 +114,11 @@ pub enum Message {
         /// peers don't: the steps start their own, as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relays_events: bool,
+        /// The sender answers a `task_cancel` only once the task's model session has stopped, or
+        /// was given its time to (#4360), so the receiver may start a step again there after that
+        /// answer. Older peers answer while it may still run, and aren't sent the step again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirms_stops: bool,
         /// The sender's owner's recovery key: a revocation it signs drops the sender's key
         /// on the receiver (see [`crate::keys::Revocation`]). The receiver keeps the first
         /// one a peer tells it. Absent when its owner made none, and on older peers.
@@ -3647,6 +3652,7 @@ mod tests {
             ranks: true,
             reviews: Vec::new(),
             relays_events: true,
+            confirms_stops: true,
             recovery: None,
             os: Some("linux".into()),
             display_name: Some("Belton Albert".into()),
@@ -3720,6 +3726,7 @@ mod tests {
             .replace(r#","images":true"#, "")
             .replace(r#","ranks":true"#, "")
             .replace(r#","relays_events":true"#, "")
+            .replace(r#","confirms_stops":true"#, "")
             .replace(r#","os":"linux""#, "")
             .replace(r#","display_name":"Belton Albert""#, "")
             .replace(r#","tasks":[12,40]"#, "")
@@ -3746,6 +3753,7 @@ mod tests {
             images,
             ranks,
             relays_events,
+            confirms_stops,
             version,
             os,
             display_name,
@@ -3773,6 +3781,7 @@ mod tests {
                 && !images
                 && !ranks
                 && !relays_events
+                && !confirms_stops
                 && version.is_none()
                 && os.is_none()
                 && display_name.is_none()

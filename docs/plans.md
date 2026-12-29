@@ -1136,6 +1136,9 @@ with the request above, naming that peer (`{"to": "@w1"}`), now:
   attempt stopped, or came back from a lost connection without it. If the peer is away, the
   step waits for it as a running step does; moving it to another peer meanwhile ends that wait.
   Its timeout and a pause don't, as the old attempt may still run there.
+- A peer on an older release may answer while the old attempt still works in the folder, so
+  starting again there is refused (409): upgrade that peer, or move the step to another one. A
+  newer peer's hello says `"confirms_stops": true`.
 - What the old attempt still answers changes nothing, even a result that was on its way: the
   step ends with its new attempt. A pull request step whose pull request merged meanwhile is
   done, though; otherwise its peer takes its open pull request over again.

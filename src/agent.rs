@@ -932,6 +932,8 @@ struct PeerHandle {
     /// It holds the webhook forward of its pull request steps' repositories and sends this
     /// agent's steps their events (#2803).
     relays_events: bool,
+    /// It answers a task's cancellation only once the task's model session stopped (#4360).
+    confirms_stops: bool,
     /// This agent's tasks waiting for its slots, in the order they start, as its load last
     /// said (#1839); none from older peers.
     queue: Vec<crate::protocol::QueuedTask>,
@@ -2112,6 +2114,15 @@ impl Agent {
             .values()
             .find(|(peer, _)| peer == name)
             .map(|(_, departure)| departure.clone())
+    }
+
+    /// Whether connected peer `name` answers a stopped task only once its model session stopped,
+    /// so that a step may start again there after that answer (#4360). Older peers answer sooner.
+    pub(crate) fn confirms_stops(&self, name: &str) -> bool {
+        let peers = self.inner.peers.lock().unwrap();
+        peers
+            .values()
+            .any(|peer| peer.name == name && peer.confirms_stops)
     }
 
     #[cfg(test)]

@@ -440,6 +440,7 @@ impl ReleasePeer {
             });
             if let Some(version) = version {
                 hello["version"] = json!(version);
+                hello["confirms_stops"] = json!(version == env!("CARGO_PKG_VERSION"));
             }
             writer
                 .write_all(hello.to_string().as_bytes())
@@ -8914,6 +8915,58 @@ async fn a_late_result_of_the_attempt_a_restart_stopped_changes_nothing() {
     let output = detail["output"].as_str().unwrap();
     assert!(output.starts_with("the new attempt's result"), "{output}");
     assert!(!output.contains("old attempt"), "{output}");
+    boss.agent.shutdown().await;
+}
+
+/// Issue #4360: a step doesn't start again on a peer whose release answers a stop while the old
+/// attempt may still work in the folder: that is refused, saying why, and the step runs on.
+#[tokio::test]
+async fn a_step_isnt_started_again_on_a_peer_that_doesnt_say_when_it_stopped() {
+    use proofkin::Message;
+    use proofkin::protocol::{Phase, Progress};
+
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let (boss, _server) = signoff_page(profile, None).await;
+    let mut older = ReleasePeer::connect(&boss, "older", Some("0.56.41")).await;
+    let text = "retro: off\nbuild @older:app Build it";
+    let started = boss
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(started.status, 200, "{}", started.body);
+    let plan = started.json()["plan"].as_u64().unwrap();
+    let (task_id, _) = older.task().await;
+    older
+        .send(Message::TaskProgress {
+            task_id,
+            progress: Progress::new(Phase::Running, "it works"),
+        })
+        .await;
+    until_step(&boss, "build", "it runs on older", |build| {
+        build["progress"]["phase"] == "running"
+    })
+    .await;
+
+    let path = format!("/api/plans/{plan}/steps/build/move");
+    let refused = boss
+        .call("POST", &path, Some(json!({ "to": "@older" })))
+        .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        "step build can't start again on older: its Proofkin release doesn't say when the old \
+         attempt has stopped; upgrade older, or move the step to another peer"
+    );
+    let stopped = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let line = older.reader.next_line().await.unwrap().expect("boss left");
+            if let Ok(Message::TaskCancel { .. }) = serde_json::from_str(&line) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(stopped.is_err(), "its attempt goes on");
     boss.agent.shutdown().await;
 }
 
