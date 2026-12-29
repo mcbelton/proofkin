@@ -439,6 +439,7 @@ mod tests {
             arguments: json!({}),
             result: result.to_string(),
             error: false,
+            read: Vec::new(),
         };
         Message::decided(id, "Ran plan 999.", Some(call), 10)
     }
@@ -556,6 +557,7 @@ mod tests {
                             })
                             .to_string(),
                             error: false,
+                            read: Vec::new(),
                         }],
                         11,
                     ),
@@ -790,6 +792,7 @@ mod tests {
             arguments: json!({}),
             result: result.to_string(),
             error: false,
+            read: Vec::new(),
         };
         store
             .update(&id, |session| {
@@ -854,6 +857,7 @@ mod tests {
             arguments: json!({}),
             result: serde_json::to_string_pretty(&result).unwrap(),
             error: false,
+            read: Vec::new(),
         };
         let long = "x".repeat(develop::MAX_TOOL_RESULT);
         let run = call(
@@ -931,6 +935,7 @@ mod tests {
                         arguments: json!({ "why": i }),
                         result: "ok".to_owned(),
                         error: false,
+                        read: Vec::new(),
                     }];
                     session.answer(Message::answer("Done.", None, tools, i * 10 + 1));
                 }

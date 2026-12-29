@@ -8,7 +8,8 @@
 //! - `owner/repo#N` that names a repository of the project is that repository on its host. Any
 //!   other is on the run's tracker's host, else on the profile's: in a draft or a message in a
 //!   project, on that of the tracker its plans go to. In one without a project it is on the
-//!   profile's, wherever the linked tracker is.
+//!   profile's, wherever the linked tracker is, and so is the issue a run works on (`track:`) in
+//!   a plan with neither a project nor a `tracker:`: it says where the run is tracked.
 //! - `#N` in a project is in the tracker the project names, else in its only repository. The
 //!   plan's own tracker says which only when it is the project's tracker or one of its
 //!   repositories. Without a project it is in the run's tracker.
@@ -260,7 +261,8 @@ pub struct IssueResolver<'a> {
     /// Why where the project's plans are tracked isn't known, when it isn't.
     unsettled: Option<String>,
     /// Whether a repository named without a host is on the profile's, not `default`'s: people
-    /// write a draft's or a message's outside a project, before any run has a tracker.
+    /// write a draft's or a message's outside a project, before any run has a tracker, and a
+    /// run's own issue names its tracker (see [`super::linking::named_tracker`]).
     on_own_host: bool,
 }
 
@@ -314,6 +316,7 @@ impl<'a> IssueResolver<'a> {
         Ok(Self {
             named,
             default,
+            on_own_host: false,
             ..Self::for_run_issue(profile, plan, repos)?
         })
     }
@@ -347,11 +350,11 @@ impl<'a> IssueResolver<'a> {
         };
         Ok(Self {
             profile,
+            on_own_host: project.is_none() && named.is_none(),
             project,
             named,
             default,
             unsettled: None,
-            on_own_host: false,
         })
     }
 
@@ -1400,6 +1403,40 @@ mod tests {
             steps.resolve_text("acme/app#497").unwrap().to_string(),
             format!("{CORP}#497")
         );
+    }
+
+    /// A run's own issue named without a host is where the run is tracked, on the profile's host,
+    /// though the linked tracker is on another: the plan check refuses it as a step's.
+    #[test]
+    fn a_runs_own_issue_is_where_the_run_is_tracked_wherever_the_linked_tracker_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = two_hosts_profile(dir.path());
+        let mut config = TrackerConfig::load(&profile.tracker_path())
+            .unwrap()
+            .unwrap();
+        config.host = "corp.ghe.com".into();
+        config.save(&profile.tracker_path()).unwrap();
+        for (header, expected) in [
+            ("track: acme/app#497", PUBLIC),
+            ("track: #497", CORP),
+            ("tracker: corp.ghe.com/acme/app\ntrack: acme/app#497", CORP),
+        ] {
+            let on_step = |number: u64| {
+                let step = format!("work @dev:app issue={expected}#{number} Fix it");
+                let plan = Plan::parse(&format!("{header}\n{step}"))?;
+                check_plan(&profile, &plan, &works(&profile, &plan))
+            };
+            let plan = Plan::parse(&format!("{header}\nwork @dev:app Fix it")).unwrap();
+            let repos = works(&profile, &plan);
+            let run = IssueResolver::for_run_issue(&profile, &plan, &repos).unwrap();
+            let found = run.resolve(plan.run_issue().unwrap()).unwrap();
+            assert_eq!(found.to_string(), format!("{expected}#497"), "{header}");
+            let tracker = run_tracker(&profile, &plan, &repos).unwrap().unwrap();
+            assert!(same_repo(&found.repo, &tracker), "{header}: {tracker}");
+            let err = format!("{:#}", on_step(497).unwrap_err());
+            assert!(err.contains("the run's own issue"), "{header}: {err}");
+            on_step(498).unwrap();
+        }
     }
 
     #[test]

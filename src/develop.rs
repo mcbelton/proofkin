@@ -1006,6 +1006,11 @@ pub struct ToolCall {
     pub result: String,
     #[serde(default)]
     pub error: bool,
+    /// The issues whose text or titles its answer gave the lead, one of each repository
+    /// (`host/owner/repo#N`), whole though `result` is cut (#4430). Empty for a call that read
+    /// none or failed, and in a session kept before this was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
 }
 
 impl ToolCall {
@@ -2611,6 +2616,7 @@ mod tests {
                 arguments: serde_json::json!({ "number": 1 }),
                 result: "y".repeat(MAX_TOOL_RESULT * 2),
                 error: false,
+                read: Vec::new(),
             })
             .collect();
         let answer = Message::answer(&"z".repeat(MAX_ANSWER_CHARS + 10), None, calls, 0);
@@ -2836,6 +2842,7 @@ mod tests {
             arguments: json!({}),
             result: result.to_string(),
             error,
+            read: Vec::new(),
         };
         // Before `made`, the deferred start was saved only as a followed run.
         store

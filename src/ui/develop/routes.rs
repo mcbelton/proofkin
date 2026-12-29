@@ -1108,6 +1108,7 @@ fn made_call(tool: &str, arguments: &Value, outcome: Result<&Done, &anyhow::Erro
         arguments: arguments.clone(),
         result: develop::cut(&crate::redact::redact(&text).0, develop::MAX_TOOL_RESULT),
         error,
+        read: Vec::new(),
     }
 }
 

@@ -838,6 +838,7 @@ mod tests {
                 arguments: json!({ "issue": issue }),
                 result: format!("{{\n  \"issue\": \"{issue}\",\n  \"title\": \"Rotate\"\n}}"),
                 error: false,
+                read: Vec::new(),
             };
             Sessions::of(&profile)
                 .update(&id, |session| {

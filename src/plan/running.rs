@@ -1282,13 +1282,13 @@ pub(crate) async fn run_plan_reporting(
         let squads = live.now();
         let own = super::own_peer::kept(plan, step);
         let peers = agent.peers();
-        let untracked = super::managed::untracked_issue(plan, &peers, &squads, &recipients);
+        let in_words = super::managed::issue_in_words(plan, &peers, &squads, &recipients);
         let carries = super::managed::Carries {
             own,
             m365: own || sent_labels(ctx, plan, states, step, &kept_labels).is_some(),
             work: super::managed::work_given(plan, step, &peers, &recipients, |id| {
                 super::managed::work_issue(&ctx.issue_texts.get(id), &recipients)
-                    .or_else(|| untracked.clone())
+                    .or_else(|| in_words.clone())
             }),
         };
         let pr_routes = PullRequestRoutes::new(plan, &squads);
@@ -2110,7 +2110,7 @@ pub(crate) async fn run_plan_reporting(
                                             false => fresh_recipients(agent, ctx),
                                         };
                                         let peers = agent.peers();
-                                        let untracked = super::managed::untracked_issue(
+                                        let in_words = super::managed::issue_in_words(
                                             plan,
                                             &peers,
                                             &live.now(),
@@ -2131,7 +2131,7 @@ pub(crate) async fn run_plan_reporting(
                                                         &ctx.issue_texts.get(id),
                                                         &recipients,
                                                     )
-                                                    .or_else(|| untracked.clone())
+                                                    .or_else(|| in_words.clone())
                                                 },
                                             ),
                                         };

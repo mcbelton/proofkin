@@ -202,7 +202,9 @@ plan, the plan check says so before the run starts (*…, and the step is given 
 acme/app#497, a work repository's (…): work repositories stay on managed machines*). An
 untracked plan (`track: off`) gives no step the issue's text, but the steps' own words may tell
 it, so in one that names a work repository's issue every step and sign-off is held back the same
-way (*…, and the step is given words that may tell of issue acme/app#497, …*). The plan check tells an
+way (*…, and the step is given words that may tell of issue acme/app#497, …*). So is every one
+in a plan that works on such an issue itself (`track: corp.ghe.com/acme/app#497`), which splits
+it in its steps' own words. The plan check tells an
 issue's host as [the plan's project](plans.md#projects-an-app-of-several-repositories) does, so
 github.com's issue of the same name and number goes to every member.
 

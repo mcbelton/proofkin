@@ -493,12 +493,15 @@ repository. `read_issue`, `close_issue` and `run_plan_after` take each form:
   text and comments out of the issues it files and the plans it tracks there, and to name the
   issue instead. Once it has read such an issue, filing an issue in one of those trackers, or
   running a plan, posting a review or closing an issue with a note there, waits for your
-  approval, even in a session acting on its own. The approval names the private issue. Proofkin
-  doesn't compare the words themselves: check that they say nothing of it before you approve.
-  The board (`board_items`) and a draft count as `read_issue` does: once the lead has seen a
-  private issue's title on the board, or had a plan drafted for one, these wait too.
+  approval, even in a session acting on its own. So does running a plan with a step whose issue
+  (`issue=`) is in such a repository, wherever the plan is tracked. The approval names the private
+  issue. Proofkin doesn't compare the words themselves: check that they say nothing of it before
+  you approve. The board (`board_items`) and a draft count as `read_issue` does: once the lead has
+  seen a private issue's title on the board, or had a plan drafted for one, these wait too. So do
+  the sub-issues and needs `read_issue` lists with an issue, whichever repositories they are in.
 - When the turn runs [on a peer](#a-lead-on-a-peer) whose machine may not have the issue's
-  text, `read_issue` is refused there, and so is `board_items` when the tracker's issues may not go there. A session
+  text, or the title of a sub-issue or need of it, `read_issue` is refused there, and so is
+  `board_items` when the tracker's issues may not go there. A session
   that has read such an issue runs no more turns on that peer, as each turn sends the session's
   messages: the turn is refused, naming the issue, before anything is sent. Run it on this agent
   or on a peer that may have it, or start a new session.

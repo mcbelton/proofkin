@@ -594,22 +594,25 @@ pub(super) async fn checked_plan(
 }
 
 /// Why the owner sees `change` before it is made, even in a session that acts on its own: its
-/// words go to a tracker that the text of a private issue the session read may not go to
-/// (#4430, see [`ResolvedIssue::kept_out_of`]). None for other changes. Whether they tell of
-/// the issue is the owner's to judge.
+/// words go to a tracker, any its plan's run writes to included, that the text of a private
+/// issue the session read may not go to (#4430, see [`ResolvedIssue::kept_out_of`]). None for
+/// other changes. Whether they tell of the issue is the owner's to judge.
 async fn private_words(s: &Shared, tools: &ToolSession, change: &Change) -> Result<Option<String>> {
     let profile = s.profile_now();
-    let Some(tracker) = writes_in(s, tools, &profile, change) else {
+    let trackers = writes_in(s, tools, &profile, change);
+    if trackers.is_empty() {
         return Ok(None);
-    };
+    }
     let github = s.develop.github();
     for issue in issues_read(tools, &profile)? {
-        if let Some(why) = github.kept_out_of(&profile, &issue, &tracker).await {
-            return Ok(Some(format!(
-                "This session read {issue}, whose text may not go to {tracker}: {why}. Approve \
-                 this only if it says nothing of that issue; it waits for you even in a session \
-                 that acts on its own."
-            )));
+        for tracker in &trackers {
+            if let Some(why) = github.kept_out_of(&profile, &issue, tracker).await {
+                return Ok(Some(format!(
+                    "This session read {issue}, whose text may not go to {tracker}: {why}. \
+                     Approve this only if it says nothing of that issue; it waits for you even in \
+                     a session that acts on its own."
+                )));
+            }
         }
     }
     Ok(None)
@@ -627,42 +630,45 @@ fn issues_read(tools: &ToolSession, profile: &Profile) -> Result<Vec<ResolvedIss
     ))
 }
 
-/// Where `change` posts the lead's words: the tracker a new issue goes to or its plan's run is
-/// tracked in, or the repository of the issue it closes with a note or of the pull request it
-/// reviews. None when it posts none, or that isn't known.
+/// Where `change` posts the lead's words: the tracker a new issue goes to, those its plan's run
+/// writes to (see [`crate::tracker::trackers_written`]), or the repository of the issue it closes
+/// with a note or of the pull request it reviews. Empty when it posts none, or that isn't known.
 fn writes_in(
     s: &Shared,
     tools: &ToolSession,
     profile: &Profile,
     change: &Change,
-) -> Option<TrackerRef> {
-    let (host, repo) = match change {
+) -> Vec<TrackerRef> {
+    let place = match change {
         Change::FileIssue(issue) => {
-            let config = TrackerConfig::for_kind(profile, issue.kind).ok()??;
-            (config.host, config.repo)
+            let config = TrackerConfig::for_kind(profile, issue.kind).ok().flatten();
+            config.map(|config| (config.host, config.repo))
         }
         Change::RunPlan(text) | Change::RunPlanAfter(text, _) => {
-            let plan = Plan::parse(text).ok()?;
+            let Ok(plan) = Plan::parse(text) else {
+                return Vec::new();
+            };
             let squads = s.squads.lock().unwrap().clone();
             let peers = s.agent.peers();
             let repos = crate::tracker::work_repositories(profile, &plan, &peers, &squads);
-            return crate::tracker::tracked_in(profile, &plan, &repos).ok()?;
+            return crate::tracker::trackers_written(profile, &plan, &repos).unwrap_or_default();
         }
         Change::ReviewPullRequest { repo, .. } => {
-            let repo = github::linked(profile, &tools.folder, repo.as_deref()).ok()?;
-            (repo.host, repo.slug)
+            let repo = github::linked(profile, &tools.folder, repo.as_deref()).ok();
+            repo.map(|repo| (repo.host, repo.slug))
         }
         Change::Upkeep(upkeep::Upkeep::Close {
             repo,
             note: Some(_),
             ..
         }) => {
-            let repo = github::issue_repository(profile, repo.as_deref())?;
-            (repo.host, repo.slug)
+            let repo = github::issue_repository(profile, repo.as_deref());
+            repo.map(|repo| (repo.host, repo.slug))
         }
-        _ => return None,
+        _ => None,
     };
-    Some(TrackerRef::Github { host, repo })
+    let tracker = place.map(|(host, repo)| TrackerRef::Github { host, repo });
+    tracker.into_iter().collect()
 }
 
 /// Makes `approval` the change `tools`' turn asks the owner to approve: refused when it asked
@@ -1465,6 +1471,43 @@ mod tests {
         );
         let read: Vec<String> = read.iter().map(ToString::to_string).collect();
         assert_eq!(read, ["github.com/acme/app#7", "github.com/acme/vault#3"]);
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: a plan writes to its steps' own issues (`issue=`) too, so one tracked where a
+    /// private issue's text may go waits for the owner when a step's issue is where it may not.
+    #[tokio::test]
+    async fn after_a_private_issue_a_lead_on_its_own_asks_before_a_plan_writes_to_a_public_one() {
+        let f = fixture(false).await;
+        crate::tracker::testing::link_app(&f.server.shared.info.profile);
+        f.github
+            .kept_out
+            .lock()
+            .unwrap()
+            .push("github.com/acme/public".to_owned());
+        let w = f.worker(false).await;
+        f.agent.allow(TrustedPeer {
+            own: true,
+            ..trusted("worker", w.agent.id(), Vec::new())
+        });
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let plan = "look @worker:app issue=acme/public#12 Read the README";
+        f.script(vec![vec![
+            ("read_issue", json!({ "number": 7 })),
+            ("run_plan", json!({ "plan": plan })),
+        ]]);
+        let _ = f.ask(&id, "Run it").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let approval = &session["messages"][1]["approval"];
+        assert_eq!(approval["tool"], "run_plan", "{session}");
+        assert!(
+            approval["why"].as_str().unwrap().starts_with(
+                "This session read github.com/acme/app#7, whose text may not go to \
+                 github.com/acme/public"
+            ),
+            "{approval}"
+        );
+        w.agent.shutdown().await;
         f.agent.shutdown().await;
     }
 

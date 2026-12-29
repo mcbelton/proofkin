@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "ISSUE-HOST-SPLIT-WORK-4430",
+      "area": "work repositories",
+      "claim": "In a plan that works on a work repository's issue itself (track:), or that names one while track: off sits beside a tracker:, every step stays on managed machines, as its words may tell the issue: the plan check refuses one pinned to a personal member (issue #4430).",
+      "tests": [
+        "lib::plan::managed::plan_check_refuses_a_step_of_a_split_work_issue_pinned_to_personal_member",
+        "lib::plan::managed::plan_check_refuses_a_work_issues_text_pinned_to_personal_member"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-RUN-ISSUE-4430",
+      "area": "plans",
+      "claim": "Without a project or a tracker: line, a run's own issue written owner/repo#N is on the profile's GitHub host, where the run is tracked, whichever host the linked tracker is on, so the plan check refuses it as a step's issue there (issue #4430).",
+      "tests": [
+        "lib::tracker::issue_refs::a_runs_own_issue_is_where_the_run_is_tracked_wherever_the_linked_tracker_is"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-LEAD-WRITES-4430",
+      "area": "develop",
+      "claim": "Once a lead session has read a private issue, running a plan with a step whose issue is in a repository its text may not go to waits for the owner's approval, even in a session acting on its own and when the plan is tracked elsewhere (issue #4430).",
+      "tests": [
+        "lib::ui::develop::changes::after_a_private_issue_a_lead_on_its_own_asks_before_a_plan_writes_to_a_public_one"
+      ]
+    },
+    {
+      "id": "ISSUE-HOST-LEAD-READ-4430",
+      "area": "develop",
+      "claim": "A lead session keeps every repository whose issues it was given, however long their list, those of the sub-issues and needs read with an issue included, and a turn on a peer that may not have one of them isn't given the issue (issue #4430).",
+      "tests": [
+        "lib::ui::develop::tools::a_long_list_of_the_repositories_read_is_kept_whole",
+        "lib::ui::develop::tools::an_issue_read_counts_the_repositories_of_its_sub_issues_and_needs"
+      ]
+    }
+  ]
+}

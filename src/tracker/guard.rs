@@ -549,18 +549,24 @@ pub(super) fn run_place(
     Ok(Slot::for_run(profile, plan, repos)?.map(|(_, config)| Place::of_config(&config)))
 }
 
-/// The tracker [`run_place`] says.
-pub(crate) fn tracked_in(
+/// The trackers `plan`'s run, which works in `repos`, writes to: the one [`run_place`] says, then
+/// each other repository of its steps' issues (see [`written`]). Empty when nothing tracks it.
+pub(crate) fn trackers_written(
     profile: &Profile,
     plan: &Plan,
     repos: &WorkRepos,
-) -> Result<Option<TrackerRef>> {
-    Ok(run_place(profile, plan, repos)?.map(|place| match place {
+) -> Result<Vec<TrackerRef>> {
+    let Some(place) = run_place(profile, plan, repos)? else {
+        return Ok(Vec::new());
+    };
+    let places = written(&step_issues(plan, repos, &place), &place);
+    let tracker = |place: Place| match place {
         Place::Github { host, repo } => TrackerRef::Github { host, repo },
         Place::Boards { project, .. } => TrackerRef::Boards {
             project: project.to_string(),
         },
-    }))
+    };
+    Ok(places.into_iter().map(tracker).collect())
 }
 
 /// The tracker the plan check holds `plan`'s run to.

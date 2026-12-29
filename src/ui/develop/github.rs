@@ -142,9 +142,10 @@ pub(super) fn issue_repository(profile: &Profile, repo: Option<&str>) -> Option<
     Some(config.repository())
 }
 
-/// The issue that `call`, as its turn's list keeps it, read with `read_issue`: the one its
-/// answer names first (see [`read_on_host`]), else the one its arguments name (see
-/// [`read_here`]). None for any other call, and for one that failed.
+/// The issue that `call`, kept before its turn's list said what it read (see
+/// [`ToolCall::read`]), read with `read_issue`: the one its answer names first (see
+/// [`read_on_host`]), else the one its arguments name (see [`read_here`]). None for any other
+/// call, and for one that failed.
 fn issue_read(profile: &Profile, call: &ToolCall) -> Option<ResolvedIssue> {
     if call.name != "read_issue" || call.error {
         return None;
@@ -152,8 +153,7 @@ fn issue_read(profile: &Profile, call: &ToolCall) -> Option<ResolvedIssue> {
     let first = call.result.trim_start().strip_prefix('{')?.trim_start();
     if let Some(issue) = first.strip_prefix("\"issue\":") {
         let issue = String::deserialize(&mut serde_json::Deserializer::from_str(issue)).ok()?;
-        let (repo, number) = issue.rsplit_once('#')?;
-        return on_host(Some(repo), number.parse().ok()?);
+        return whole(&issue);
     }
     let args = &call.arguments;
     let given = ["issue", "number"]
@@ -162,9 +162,9 @@ fn issue_read(profile: &Profile, call: &ToolCall) -> Option<ResolvedIssue> {
     read_here(profile, &named_issue(given, args).ok()?)
 }
 
-/// Under this, the answers of `board_items` and `draft_plan` name the issues whose text they give
-/// the lead, or a draft will: one of each repository, with its host. It comes first, so a long
-/// answer can't push it out of what the session keeps.
+/// Under this, the answers of `board_items`, `read_issue` and `draft_plan` name the issues whose
+/// text or titles they give the lead, or a draft will: one of each repository, with its host. It
+/// comes first, and the session keeps it whole beside the answer it cuts (see [`read_in`]).
 const READ: &str = "read_from";
 
 /// `answer`, naming first the `issues` it is from (see [`READ`]).
@@ -177,9 +177,16 @@ pub(super) fn read_from(issues: &[ResolvedIssue], answer: Value) -> Value {
     Value::Object(said)
 }
 
-/// The issues and pull requests whose titles `board`, `board_items`' answer, has, their
-/// sub-issues and needs among them: the first of each repository. One without an address is in
-/// `tracker`, or in the repository it names on its host.
+/// The issues whose text or titles `answer`, `read_issue`'s of `issue`, has: `issue`, then the
+/// first of each other repository its sub-issues and needs are in.
+pub(super) fn with_related(issue: Option<ResolvedIssue>, answer: &Value) -> Vec<ResolvedIssue> {
+    let titled = on_board(issue.as_ref().map(|issue| &issue.repo), answer);
+    first_of_each(issue.into_iter().chain(titled))
+}
+
+/// The issues and pull requests whose titles `board`, `board_items`' or `read_issue`'s answer,
+/// has, their sub-issues and needs among them: the first of each repository. One without an
+/// address is in `tracker`, or in the repository it names, on its host unless it names another.
 pub(super) fn on_board(tracker: Option<&RepoRef>, board: &Value) -> Vec<ResolvedIssue> {
     let mut found = Vec::new();
     let mut unseen = vec![board];
@@ -193,9 +200,11 @@ pub(super) fn on_board(tracker: Option<&RepoRef>, board: &Value) -> Vec<Resolved
                     let text = |key: &str| fields.get(key).and_then(Value::as_str);
                     let repo = text("url").and_then(repo_of_address).or_else(|| {
                         let tracker = tracker?;
+                        let named = text("repo").unwrap_or(&tracker.slug);
+                        let (host, slug) = crate::plan::split_tracker_host(named);
                         Some(RepoRef {
-                            host: tracker.host.clone(),
-                            slug: text("repo").unwrap_or(&tracker.slug).to_owned(),
+                            host: host.unwrap_or(&tracker.host).to_owned(),
+                            slug: slug.to_owned(),
                         })
                     });
                     found.extend(repo.map(|repo| ResolvedIssue { repo, number }));
@@ -229,8 +238,8 @@ fn first_of_each(issues: impl IntoIterator<Item = ResolvedIssue>) -> Vec<Resolve
 }
 
 /// The issues whose text session `session` was given by its lead tools, in an earlier turn or
-/// by `this_turn`'s calls: those it read with `read_issue`, saw on the board, or had a plan
-/// drafted for. The first of each repository.
+/// by `this_turn`'s calls: those it read with `read_issue`, their sub-issues and needs, those it
+/// saw on the board, and those it had a plan drafted for. The first of each repository.
 pub(super) fn session_read<'a>(
     profile: &Profile,
     session: Option<&'a Session>,
@@ -239,13 +248,32 @@ pub(super) fn session_read<'a>(
     let earlier = session.into_iter().flat_map(|session| &session.messages);
     let calls = earlier.flat_map(|message| &message.tools).chain(this_turn);
     first_of_each(calls.flat_map(|call| match call.name.as_str() {
+        _ if !call.error && !call.read.is_empty() => {
+            call.read.iter().filter_map(|issue| whole(issue)).collect()
+        }
+        // Kept before the list said what each call read.
         "board_items" | "draft_plan" if !call.error => named_first(&call.result),
         _ => issue_read(profile, call).into_iter().collect(),
     }))
 }
 
-/// The issues `result`, as its turn's list keeps it, names under [`READ`]: those before the cut
-/// of one cut there.
+/// What [`ToolCall::read`] keeps of tool `tool`'s answer `result`, given uncut: the issues it
+/// names under [`READ`].
+pub(super) fn read_in(tool: &str, result: &str) -> Vec<String> {
+    if !matches!(tool, "board_items" | "read_issue" | "draft_plan") {
+        return Vec::new();
+    }
+    let read = named_first(result);
+    read.iter().map(ToString::to_string).collect()
+}
+
+/// The issue `text` names whole: `host/owner/repo#N`.
+fn whole(text: &str) -> Option<ResolvedIssue> {
+    let (repo, number) = text.rsplit_once('#')?;
+    on_host(Some(repo), number.parse().ok()?)
+}
+
+/// The issues `result` names under [`READ`]: those before the cut of one cut there.
 fn named_first(result: &str) -> Vec<ResolvedIssue> {
     let list = result
         .trim_start()
@@ -253,12 +281,7 @@ fn named_first(result: &str) -> Vec<ResolvedIssue> {
         .and_then(|fields| fields.trim_start().strip_prefix(&format!("\"{READ}\":")))
         .and_then(|list| list.split(']').next());
     let named = list.unwrap_or_default().split('"').skip(1).step_by(2);
-    named
-        .filter_map(|issue| {
-            let (repo, number) = issue.rsplit_once('#')?;
-            on_host(Some(repo), number.parse().ok()?)
-        })
-        .collect()
+    named.filter_map(whole).collect()
 }
 
 /// Refuses plan `text`, written in a session of `project`, when it has no `project:` line and an

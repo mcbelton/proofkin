@@ -790,6 +790,7 @@ impl Calls {
                 arguments,
                 result: String::new(),
                 error: false,
+                read: Vec::new(),
             },
             request: request.cloned(),
             started: Instant::now(),
@@ -811,7 +812,8 @@ impl Calls {
     }
 
     /// Call `at` answered `result`, or failed with it (`error`). One the model stopped waiting
-    /// for keeps why, and says what it answered later, which the model didn't read.
+    /// for keeps why, and says what it answered later, which the model didn't read. The issues an
+    /// answer gave the model are kept whole, though `result` is cut (see [`ToolCall::read`]).
     fn answered(&mut self, at: usize, result: &str, error: bool) {
         let Some(called) = self.live(at) else {
             return;
@@ -829,6 +831,9 @@ impl Calls {
             ),
             _ => {
                 called.call.error = error;
+                if !error {
+                    called.call.read = github::read_in(&called.call.name, result);
+                }
                 result.to_owned()
             }
         };
@@ -1178,11 +1183,25 @@ async fn run_tool(s: &Arc<Shared>, tools: &ToolSession, name: &str, args: &Value
         }
         "read_issue" => {
             let (args, issue) = named_issue(s, tools, &profile, name, args)?;
-            if let (Some(issue), Some(peer)) = (&issue, &tools.peer) {
-                issue.may_go_to_peer(&profile, &running_on(s, peer)?.id)?;
+            let peer = tools.peer.as_deref().map(|peer| running_on(s, peer));
+            let peer = peer.transpose()?.map(|peer| peer.id);
+            if let (Some(issue), Some(peer)) = (&issue, &peer) {
+                issue.may_go_to_peer(&profile, peer)?;
             }
             let (repo, number) = (github::issue_repo_arg(&args)?, number_arg(&args)?);
-            s.develop.github().read_issue(&profile, repo, number).await
+            let answer = s
+                .develop
+                .github()
+                .read_issue(&profile, repo, number)
+                .await?;
+            // It has the titles of its sub-issues and needs, which may be in other repositories.
+            let read = github::with_related(issue, &answer);
+            for issue in &read {
+                if let Some(peer) = &peer {
+                    issue.may_go_to_peer(&profile, peer)?;
+                }
+            }
+            Ok(github::read_from(&read, answer))
         }
         "read_pull_request" => {
             let (repo, number) = (repo_arg(args)?, number_arg(args)?);
@@ -1471,6 +1490,93 @@ mod tests {
         );
         worker.agent.shutdown().await;
         f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: an issue's sub-issues and needs come with their titles, so the session keeps
+    /// their repositories as read too, and a turn on a member's machine not known to be managed
+    /// doesn't get a public issue with a sub-issue in a work repository.
+    #[tokio::test]
+    async fn an_issue_read_counts_the_repositories_of_its_sub_issues_and_needs() {
+        let f = fixture(false).await;
+        let profile = f.shared().info.profile.clone();
+        crate::tracker::testing::link_app(&profile);
+        let corp = crate::repo_account::RepoRef {
+            host: "corp.ghe.com".into(),
+            slug: "acme/app".into(),
+        };
+        crate::tracker::testing::connect(&profile, corp, "alice_corp");
+        f.github.issues.lock().unwrap().insert(
+            7,
+            json!({
+                "number": 7,
+                "title": "Ship the album page",
+                "repo": "acme/app",
+                "listed_sub_issues": [{
+                    "number": 497,
+                    "title": "Rotate the signing keys",
+                    "url": "https://corp.ghe.com/acme/app/issues/497",
+                }],
+                "needs": [{ "number": 3, "title": "Pick a vault", "repo": "acme/vault" }],
+            }),
+        );
+        let id = f.session().await;
+        let tools = tools_of(&f, &id, Mode::AskFirst);
+        let (failed, said) = use_tool(&f, &tools, "read_issue", json!({ "number": 7 })).await;
+        assert!(!failed, "{said}");
+        assert!(said.contains("Rotate the signing keys"), "{said}");
+        let read: Vec<String> = {
+            let calls = tools.calls();
+            let read = github::session_read(&profile, None, calls.so_far());
+            read.iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            read,
+            [
+                "github.com/acme/app#7",
+                "corp.ghe.com/acme/app#497",
+                "github.com/acme/vault#3"
+            ]
+        );
+
+        let worker = f.worker(false).await;
+        let mut on_worker = tools_of(&f, &id, Mode::AskFirst);
+        on_worker.peer = Some("worker".to_owned());
+        let (failed, said) = use_tool(&f, &on_worker, "read_issue", json!({ "number": 7 })).await;
+        assert!(failed, "{said}");
+        assert!(
+            said.contains("corp.ghe.com/acme/app is a work repository")
+                && said.contains(crate::work_guard::WORK_REPOS_STAY)
+                && !said.contains("Rotate"),
+            "{said}"
+        );
+        worker.agent.shutdown().await;
+        f.agent.shutdown().await;
+    }
+
+    /// Issue #4430: a turn's list keeps every repository a board was from, though it cuts the
+    /// board's answer before their list ends.
+    #[test]
+    fn a_long_list_of_the_repositories_read_is_kept_whole() {
+        let issues: Vec<_> = (1..=300)
+            .map(|number| crate::tracker::ResolvedIssue {
+                repo: crate::repo_account::RepoRef {
+                    host: "github.com".into(),
+                    slug: format!("acme/part-{number}"),
+                },
+                number,
+            })
+            .collect();
+        let board = github::read_from(&issues, json!({ "items": [] }));
+        let mut calls = Calls::default();
+        let at = calls.begin("board_items", json!({}), None).unwrap();
+        calls.answered(at, &serde_json::to_string_pretty(&board).unwrap(), false);
+        let made = calls.close();
+        assert!(!made[0].result.contains("acme/part-300#300"));
+        let kept: Vec<ToolCall> =
+            serde_json::from_str(&serde_json::to_string(&made).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::tracker::testing::two_hosts_profile(dir.path());
+        assert_eq!(github::session_read(&profile, None, &kept), issues);
     }
 
     /// Waits until session `id`'s running turn says `status`.
