@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SAVED-OUTPUT-NOTE-FORGED-4447",
+      "area": "plans",
+      "claim": "A failed command that prints the Copilot CLI's note about a saved long output itself (#4447) can't have Proofkin read another file for its activity line. The file a note names is read only from the temp folder, when it is named as the CLI's, is a regular file and not a link, and starts with what the note shows of it, at least 500 characters. Otherwise the line has no output.",
+      "tests": [
+        "lib::llm::copilot::a_forged_saved_output_note_reads_no_other_output_and_follows_no_link"
+      ]
+    }
+  ]
+}

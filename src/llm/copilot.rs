@@ -1272,38 +1272,72 @@ fn shell_output(result: &Value, said: &str) -> Option<String> {
     let said = command_output(said);
     let detailed = result["detailedContent"].as_str().map(command_output);
     match saved_in(said).or_else(|| detailed.and_then(saved_in)) {
-        Some(path) => saved_end(path),
+        Some((path, start)) => saved_end(path, start),
         None => Some(said.to_owned()),
     }
 }
 
-/// The file that the CLI says it saved an output in, when `text` is only the output's start: a
-/// preview after the CLI's note (`content`), or cut with the note at its end (`detailedContent`).
-fn saved_in(text: &str) -> Option<&str> {
-    let text = text.trim();
-    if let Some(note) = text.strip_prefix("Output too large to read at once") {
-        return Some(note.lines().next()?.split_once("Saved to: ")?.1);
+/// The file that the CLI says it saved an output in, with the output's start, when `text` has
+/// only that: a preview after the CLI's note (`content`), or cut with the note at its end
+/// (`detailedContent`).
+fn saved_in(text: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(note) = text
+        .trim_start()
+        .strip_prefix("Output too large to read at once")
+    {
+        let path = note.lines().next()?.split_once("Saved to: ")?.1;
+        let preview = note.split_once("\nPreview (first ");
+        let start = preview.and_then(|(_, preview)| preview.split_once(":\n"));
+        return Some((path, start.map(|(_, start)| start)));
     }
-    let note = text[text.rfind("[Truncated")?..].strip_suffix(']')?;
-    Some(note.split_once("temporarily saved to ")?.1)
+    let (start, note) = text.trim_end().split_at(text.rfind("[Truncated")?);
+    let path = note
+        .strip_suffix(']')?
+        .split_once("temporarily saved to ")?
+        .1;
+    Some((path, Some(start.trim_end())))
 }
 
-/// The end of the output that the CLI saved in `path`. A command can print the CLI's note too,
-/// so only a file named as the CLI's, in the temp folder it shares with Proofkin, is read.
-fn saved_end(path: &str) -> Option<String> {
-    use std::io::Read;
+/// How much of a saved output's start the CLI's note shows at least, in UTF-16 units.
+const SAVED_START: usize = 500;
+
+/// The end of the output that the CLI saved in `path`, which starts with `start`. A command can
+/// print the CLI's note too, so only a file named as the CLI's, in the temp folder it shares with
+/// Proofkin, is read. The name doesn't say whose output it is, so the file must also start as the
+/// note shows, which a command can only print of a file it could read itself.
+fn saved_end(path: &str, start: Option<&str>) -> Option<String> {
+    use std::io::{Read, Seek};
     /// How many bytes of it are read at once: more than [`OUTPUT_END`].
     const SAVED_PART: u64 = 1024 * 1024;
     let name = Path::new(path.trim()).file_name()?.to_str()?;
+    let start = start.filter(|start| start.encode_utf16().count() >= SAVED_START)?;
     if !name.contains("-copilot-tool-output-") {
         return None;
     }
-    let path = std::env::temp_dir().join(name);
-    let found = std::fs::metadata(&path).ok()?;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    // A link is opened itself, not what it points to, and is then no file. A FIFO doesn't block.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let mut file = options.open(std::env::temp_dir().join(name)).ok()?;
+    let found = file.metadata().ok()?;
     if !found.is_file() {
         return None;
     }
-    let mut file = std::fs::File::open(&path).ok()?;
+    let mut starts = vec![0; start.len()];
+    file.read_exact(&mut starts).ok()?;
+    if starts != start.as_bytes() {
+        return None;
+    }
+    file.rewind().ok()?;
     // All of it is read, as a private key can start long before the end. The first part is the
     // short one, so that no character in the end that is kept is split between two parts.
     let mut left = found.len();
@@ -1485,9 +1519,14 @@ impl ActivityEvents {
                     } else {
                         let ok = code.map_or(success != Some(false), |code| code == 0);
                         let error = said_text(&data["error"]).filter(|_| code.is_none());
-                        let said = error
-                            .map(str::to_owned)
-                            .or_else(|| said.and_then(|said| shell_output(&data["result"], said)));
+                        // Only a failed command's output is kept: a long one's file is slow to read.
+                        let said = if ok {
+                            None
+                        } else {
+                            error.map(str::to_owned).or_else(|| {
+                                said.and_then(|said| shell_output(&data["result"], said))
+                            })
+                        };
                         command_ended(activity, &command, ok, code, said);
                     }
                 } else {
@@ -1496,10 +1535,13 @@ impl ActivityEvents {
                         && let Some(Background { command, output }) = self.shells.get_mut(&shell)
                     {
                         let code = said.and_then(exit_code);
-                        // After output that can't be read, the earlier one isn't the end.
-                        match shell_output(&data["result"], said.unwrap_or_default()) {
-                            Some(more) => output.add(&more),
-                            None => *output = ReadOutput::default(),
+                        // Not read once the command ended well or was stopped: it isn't kept then.
+                        if code.map_or(!stop, |code| code != 0) {
+                            // After output that can't be read, the earlier one isn't the end.
+                            match shell_output(&data["result"], said.unwrap_or_default()) {
+                                Some(more) => output.add(&more),
+                                None => *output = ReadOutput::default(),
+                            }
                         }
                         if code.is_some() {
                             let ok = code == Some(0);
@@ -2943,6 +2985,52 @@ mod tests {
         drop(file);
         assert_eq!(kept(&preview, None), json!(null));
         assert_eq!(kept(&preview, Some(&cut)), json!(null));
+    }
+
+    /// Issue #4447: a command that prints the CLI's note itself can't have a file read that isn't
+    /// its own output, though it is named as the CLI's: another session's, or a link.
+    #[test]
+    fn a_forged_saved_output_note_reads_no_other_output_and_follows_no_link() {
+        let private: String = (1..=2000).map(|n| format!("private {n}\n")).collect();
+        let kept = |said: &str| {
+            let said = format!("{said}\n<exited with exit code 1>");
+            let end = json!({"success": true, "result": {"content": said}});
+            shell_line("cat note", end)["output"].clone()
+        };
+        let (file, real) = saved_output(&private);
+        assert_ne!(kept(&real), json!(null));
+        let (note, preview) = real.split_once("chars):\n").unwrap();
+        let guess = "guess ".repeat(100);
+        for start in ["", "private 1\n", &guess] {
+            assert_eq!(kept(&format!("{note}chars):\n{start}")), json!(null));
+        }
+        assert_eq!(kept(note.lines().next().unwrap()), json!(null));
+        let path = file.path().display();
+        let cut = format!("{guess}\n[Truncated — full output (9 KB) temporarily saved to {path}]");
+        assert_eq!(kept(&cut), json!(null));
+
+        // A link named as the CLI's file isn't followed, even with its target's own start.
+        let target = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(target.path(), &private).unwrap();
+        let link = tempfile::Builder::new()
+            .prefix("1798556363938-copilot-tool-output-")
+            .suffix(".txt")
+            .make_in(std::env::temp_dir(), |link| {
+                #[cfg(unix)]
+                return std::os::unix::fs::symlink(target.path(), link);
+                #[cfg(windows)]
+                return std::os::windows::fs::symlink_file(target.path(), link);
+            });
+        // Windows makes links only in developer mode or for an administrator.
+        assert!(link.is_ok() || cfg!(windows), "{link:?}");
+        if let Ok(link) = link {
+            let said = format!(
+                "Output too large to read at once (9 KB). Saved to: {}\n\n\
+                 Preview (first 500 chars):\n{preview}",
+                link.path().display()
+            );
+            assert_eq!(kept(&said), json!(null));
+        }
     }
 
     /// Issue #4447: a command run in the background keeps the same, from the read that says how
