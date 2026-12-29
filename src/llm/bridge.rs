@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
@@ -125,7 +125,7 @@ pub struct Bridge {
     next_id: AtomicU64,
     /// Cancel lines, written by a background task (`Drop` can't await the stdin lock).
     cancels: mpsc::UnboundedSender<Vec<u8>>,
-    child: Child,
+    child: Arc<Child>,
     /// What the bridge can do, once asked (see [`Bridge::features`]).
     features: tokio::sync::OnceCell<Vec<String>>,
     /// It answered no probe after the machine slept, or didn't say that a run it was told to
@@ -222,7 +222,7 @@ impl Bridge {
             pending,
             next_id: AtomicU64::new(1),
             cancels,
-            child,
+            child: Arc::new(child),
             features: tokio::sync::OnceCell::new(),
             frozen: Arc::default(),
         })
@@ -475,6 +475,25 @@ fn forget(pending: &Pending, id: u64) {
     }
 }
 
+/// Ends the bridge `child` with every process it started, its models' sessions among them, and
+/// says whether they ended.
+fn end_with_sessions(child: &Child) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let Some(pid) = child.id().map(Pid::from_u32) else {
+        return true;
+    };
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    let protected = HashSet::from([Pid::from_u32(std::process::id())]);
+    crate::evidence::end_process_trees(&mut system, &[pid], &protected, |_| true)
+}
+
 /// Cancels a bridge request whose future was dropped before the reply arrived.
 struct CancelOnDrop<'a> {
     bridge: &'a Bridge,
@@ -498,11 +517,23 @@ impl Drop for CancelOnDrop<'_> {
         };
         // The bridge answers a cancelled run once its model stopped, or exits with it.
         let frozen = self.bridge.frozen.clone();
+        // Weak: a bridge that is dropped meanwhile ends at once.
+        let child = Arc::downgrade(&self.bridge.child);
         activity.stopping(runtime.spawn(async move {
-            if crate::awake::timeout(CANCEL_WAIT, reply).await.is_none() {
-                forget(&pending, id);
-                frozen.store(true, Ordering::SeqCst);
-                eprintln!("  bridge: task cancelled, its run doesn't stop");
+            if crate::awake::timeout(CANCEL_WAIT, reply).await.is_some() {
+                return;
+            }
+            forget(&pending, id);
+            frozen.store(true, Ordering::SeqCst);
+            eprintln!("  bridge: task cancelled, its run doesn't stop: ending the bridge");
+            // Other runs may keep this bridge, and only it knows which session is this run's.
+            // They all end with it, so that this one can't write beside the next attempt.
+            let Some(child) = child.upgrade() else {
+                return;
+            };
+            let ended = tokio::task::spawn_blocking(move || end_with_sessions(&child)).await;
+            if !matches!(ended, Ok(true)) {
+                eprintln!("  bridge: could not end it with its sessions");
             }
         }));
     }
@@ -650,6 +681,55 @@ createInterface({ input: process.stdin }).on("line", (line) => {
             }
             assert_eq!(bridge.is_frozen(), !stops);
         }
+    }
+
+    /// #4360: a dropped run whose session doesn't stop has it ended, also while another run
+    /// keeps the bridge: once its attempt goes on, nothing of it works in its folder.
+    #[tokio::test]
+    async fn a_dropped_runs_session_that_doesnt_stop_is_ended_with_its_bridge() {
+        const NEVER_STOPS: &str = r#"import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const { cwd } = JSON.parse(line);
+  if (cwd) spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd, stdio: "ignore" });
+});
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("never.mjs");
+        std::fs::write(&script, NEVER_STOPS).unwrap();
+        let bridge = Bridge::spawn_node(&script, Vec::new()).expect("node must be installed");
+        let task = LlmTask::new(Provider::Claude, "hang");
+        let mcp = BTreeMap::new();
+        let (ws, others) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let activity = ActivityReporter::default();
+        let dropped = async {
+            let (ws, all) = (ws.path(), Access::Full);
+            let run = bridge.run_task(&task, ws, all, &mcp, false, None, Some(&activity));
+            let works = async {
+                while crate::evidence::processes_in(ws).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            tokio::select! {
+                _ = run => panic!("it never ends by itself"),
+                works = tokio::time::timeout(Duration::from_secs(60), works) => {
+                    works.expect("its session starts");
+                }
+            }
+            tokio::time::pause();
+            while !bridge.is_frozen() {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            }
+            // Ending the processes takes real time.
+            tokio::time::resume();
+            activity.stopped().await;
+            crate::evidence::processes_in(ws)
+        };
+        let other = bridge.run(&task, others.path(), Access::Full);
+        let (other, left) = tokio::join!(other, dropped);
+        assert_eq!(left, Vec::<String>::new());
+        let error = other.err().unwrap().to_string();
+        assert_eq!(error, "bridge process exited");
     }
 
     /// #3975: a review round needs the edits its policy denied, so Claude doesn't run for one

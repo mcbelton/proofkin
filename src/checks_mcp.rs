@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -586,7 +588,7 @@ pub(crate) fn phases_of(server: &McpServer) -> Option<PathBuf> {
 }
 
 /// What a call of the tool does now: it waits for a check slot, which its timeout leaves out,
-/// or runs. Each time that changes, its `number` does.
+/// or runs. Each time that changes, its `number` goes up, and goes on in the server's next call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CallPhase {
     pub(crate) number: u64,
@@ -610,17 +612,18 @@ pub(crate) fn phase(file: &Path) -> Option<CallPhase> {
 /// Keeps a call's phase in its file, which goes when the call ends or is dropped.
 struct Phases {
     file: Option<PathBuf>,
-    now: CallPhase,
+    /// The number of the last phase of all the server's calls: those queued behind this one
+    /// read the same file, so none may repeat.
+    last: Arc<AtomicU64>,
+    waiting: bool,
 }
 
 impl Phases {
-    fn new(runs: Option<&Path>) -> Self {
+    fn new(runs: Option<&Path>, last: Arc<AtomicU64>) -> Self {
         Self {
             file: runs.map(phase_file),
-            now: CallPhase {
-                number: 0,
-                waiting: false,
-            },
+            last,
+            waiting: false,
         }
     }
 
@@ -631,16 +634,14 @@ impl Phases {
             CheckProgress::CargoLock(_) => return,
         };
         // A wait is reported again and again; each start is a run of its own.
-        if waiting && self.now.waiting {
+        if waiting && self.waiting {
             return;
         }
-        self.now = CallPhase {
-            number: self.now.number + 1,
-            waiting,
-        };
+        self.waiting = waiting;
+        let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let Some(file) = &self.file else { return };
         let state = if waiting { "wait" } else { "run" };
-        if let Err(error) = std::fs::write(file, format!("{} {state}", self.now.number)) {
+        if let Err(error) = std::fs::write(file, format!("{number} {state}")) {
             eprintln!("could not note the check's phase: {error}");
         }
     }
@@ -1628,6 +1629,8 @@ pub struct Checks {
     runs: u32,
     /// Where the task's runs are counted with those of its earlier model runs ([`TaskRuns`]).
     runs_file: Option<PathBuf>,
+    /// The number of its calls' last phase ([`Phases`]).
+    last_phase: Arc<AtomicU64>,
     slots: Result<CheckSlots>,
     /// The longest a call's runs may take: [`RUN_TIMEOUT`], or less ([`Checks::with_run_timeout`]).
     timeout: Duration,
@@ -1645,6 +1648,7 @@ impl Checks {
             env: Vec::new(),
             runs: 0,
             runs_file: None,
+            last_phase: Arc::default(),
             slots: CheckSlots::for_user(),
             timeout: RUN_TIMEOUT,
             left_out: Vec::new(),
@@ -2030,7 +2034,7 @@ impl Checks {
         let timeout = self.timeout;
         let mut started = false;
         let runs_file = self.runs_file.as_deref();
-        let mut phases = Phases::new(runs_file);
+        let mut phases = Phases::new(runs_file, self.last_phase.clone());
         let mut count = |state: CheckProgress| {
             phases.note(&state);
             if matches!(state, CheckProgress::Starting) && !std::mem::replace(&mut started, true) {
@@ -4984,7 +4988,8 @@ pub(crate) mod tests {
 
     /// #4360: while a call waits for a check slot, and once it runs, its server says so in the
     /// file the worker reads, so that the wait isn't taken for a silent model. The file goes
-    /// with the call.
+    /// with the call. The next call's phases go on from its last one, so that a call queued
+    /// behind another tells its own run from that one's.
     #[tokio::test]
     async fn a_call_says_whether_it_waits_for_a_check_slot_or_runs() {
         let dir = tempfile::tempdir().unwrap();
@@ -5029,5 +5034,7 @@ pub(crate) mod tests {
         assert_eq!(seen, Some(waiting));
         assert!(text_of(&ran).ends_with("2 run"), "{ran}");
         assert_eq!(phase(&file), None);
+        let next = call(&mut server, "phase").await;
+        assert!(text_of(&next).ends_with("3 run"), "{next}");
     }
 }

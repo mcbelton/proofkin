@@ -2856,14 +2856,34 @@ function restartAsks() {
   return restartAsks.byStep;
 }
 
+/** When the silence plan step `t`'s peer last reported began, in ms, or null if it reports none.
+ * It counts back from when that report was first seen: counted from now, the silence of a peer
+ * that stopped reporting would begin later each time its card is drawn. */
+function stepSilentSince(t) {
+  stepSilentSince.byStep ??= new Map();
+  const key = `${t.plan}:${t.step}`;
+  const { attempt, activity } = t.progress ?? {};
+  if (typeof activity?.silent_secs !== "number") {
+    stepSilentSince.byStep.delete(key);
+    return null;
+  }
+  const report = JSON.stringify([attempt, activity]);
+  let seen = stepSilentSince.byStep.get(key);
+  if (seen?.report !== report) {
+    seen = { report, since: Date.now() - activity.silent_secs * 1000 };
+    stepSilentSince.byStep.set(key, seen);
+  }
+  return seen.since;
+}
+
 /** Since when running plan step `t` has been silent for long enough to restart its attempt, in
  * ms; null when it hasn't. Only its peer's `silent_secs` says so: a long `idle_secs` alone may
  * be a tool call at work. */
 function restartSilentSince(t) {
-  const silent = t.progress?.activity?.silent_secs;
-  if (typeof silent !== "number" || silent < RESTART_ATTEMPT_SILENT_SECS) return null;
+  const since = stepSilentSince(t);
+  if (since === null || t.progress.activity.silent_secs < RESTART_ATTEMPT_SILENT_SECS) return null;
   if (!stepMovable(t) || !stepStarted(t) || shownStatus(t) !== "running" || t.target.startsWith("#")) return null;
-  return Date.now() - silent * 1000;
+  return since;
 }
 
 /** Whether plan step `t`'s card offers Restart attempt. A silence that began before a restart

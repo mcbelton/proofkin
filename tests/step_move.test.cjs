@@ -266,6 +266,7 @@ const settled = () => new Promise((resolve) => setImmediate(resolve));
   // Last, as it moves the page's clock on.
   const now = Date.now;
   shared.Date = class extends Date { static now() { return now() + 700_000; } };
+  assert.equal(restart(JSON.parse(JSON.stringify(stuck))), undefined, "the stopped attempt's last report, read and drawn again later");
   assert.ok(restart(silent(650)), "the new attempt went silent too");
 
   console.log("ok: a running step's card moves it, restarts its silent attempt, and pausing a pull request step's round asks first");

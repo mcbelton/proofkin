@@ -2406,6 +2406,11 @@ pub struct Activity {
     /// left out of the step's timeout. None when it didn't sleep, and from an older worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slept_secs: Option<u64>,
+    /// Which count `slept_secs` is the total of, sent with it (#4360): the same one as long as
+    /// that total goes on, whatever the step does then, and another one for each count from
+    /// zero, also in a round tried again under the same name and attempt number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_count: Option<u32>,
 }
 
 impl Activity {

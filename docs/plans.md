@@ -474,7 +474,10 @@ report after api,tests @helper Write a one-paragraph status report
     and its attempt starts over from the work it left, once per attempt without using a try
     (*the machine slept and the model session didn't answer; attempt 1 of 3 goes on in a new
     session*). A second freeze in the same attempt, found by a probe or by the 25 minutes of
-    silence, uses one.
+    silence, uses one. A Claude or Codex session that doesn't stop within 30 seconds of being
+    told to is ended with the process that runs the peer's Claude and Codex sessions, so it
+    can't write beside the next attempt. The other tasks running there lose their session too,
+    and that try fails.
   - **One timeout clock.** The `timeout=` counts from the first start of the step's task on its
     peer, leaving out the time the peer's machine slept, whatever the step did then: its model
     or its checks ran, or its pull request waited. A restart of the boss, which sends the

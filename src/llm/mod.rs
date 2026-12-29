@@ -867,7 +867,8 @@ const REPLACE_TRIES: u32 = 6;
 const REPLACE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A provider's process, which all runs share. One that stopped answering, after a sleep of the
-/// machine or not, is replaced for the runs after it (#4360); it ends with its last run.
+/// machine or not, is replaced for the runs after it (#4360); it ends with its last run, or, a
+/// bridge that doesn't stop a run it was told to, at once with all of them.
 struct Shared<T> {
     current: std::sync::RwLock<Arc<T>>,
     replacing: tokio::sync::Mutex<()>,

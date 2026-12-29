@@ -25,8 +25,8 @@
 //! what the step did when it was last kept. If its peer came back without the task, as when it
 //! restarted too, the task starts from the beginning there, and so does its clock. Nor does the
 //! time the peer's machine slept count, which its model's activity says
-//! ([`crate::protocol::Activity::slept_secs`], the attempt's
-//! total so far): each growth of that total is taken back once, from the time since the activity
+//! ([`crate::protocol::Activity::slept_secs`], the attempt's total so far, in the count it
+//! names): each growth of that total is taken back once, from the time since the activity
 //! before it, and what of that time already didn't count, as while this machine slept too, isn't
 //! taken back again. A peer that was away may have slept: its step isn't cancelled until its
 //! activity after it is back says how long, or [`HEARD_WITHIN`] passes without any.
@@ -114,11 +114,10 @@ struct Clock {
     checked: Duration,
     /// The part of the time it waited that its pull request was ready and its merge held.
     held: Duration,
-    /// The pull request round, if any, and the attempt whose activity its peer told last, and
-    /// how long that said the peer's machine slept in it so far, in seconds (#4360).
-    round: Option<String>,
-    attempt: Option<u32>,
+    /// How long its peer said last that its machine slept, in seconds, and which count that is
+    /// the total of ([`Activity::sleep_count`], #4360).
     slept: u64,
+    sleep_count: Option<u32>,
     /// What the time since that activity was, in order: only that can have been the peer
     /// asleep. `gone`: the part until the peer was last back, whose end is when it woke.
     gone: Vec<(Time, Duration)>,
@@ -243,17 +242,10 @@ impl Clock {
         let Some(activity) = &progress.activity else {
             return;
         };
-        let round = match &progress.log {
-            Some(log) => log.round.clone(),
-            None => self.round.clone(),
-        };
-        if (&round, progress.attempt) != (&self.round, self.attempt) {
-            (self.round, self.attempt) = (round, progress.attempt);
-            self.slept = 0;
-        }
+        // A count still at zero says neither.
         let total = activity.slept_secs.unwrap_or(0);
-        // It only falls where its activity began anew, as in a round tried again.
-        if total < self.slept {
+        if activity.sleep_count != self.sleep_count {
+            self.sleep_count = activity.sleep_count;
             self.slept = 0;
         }
         let grew = total.saturating_sub(self.slept);
@@ -269,7 +261,7 @@ impl Clock {
     }
 
     /// What decides how the time from now on counts, and what its peer said of its sleep.
-    fn doing(&self) -> ([bool; 6], u64) {
+    fn doing(&self) -> ([bool; 6], u64, Option<u32>) {
         let doing = [
             self.runs,
             self.started,
@@ -278,7 +270,7 @@ impl Clock {
             self.ready,
             self.held(),
         ];
-        (doing, self.slept)
+        (doing, self.slept, self.sleep_count)
     }
 }
 
@@ -1507,7 +1499,8 @@ mod tests {
     }
 
     /// What a peer says while attempt `attempt`'s model works: its activity, with `note` as
-    /// what it does, and `slept` as how long the peer's machine slept in the attempt so far.
+    /// what it does, and `slept` as how long the peer's machine slept in the attempt so far, in
+    /// a count of its own.
     fn working(attempt: u32, note: &str, slept: Option<u64>) -> Progress {
         Progress {
             attempt: Some(attempt),
@@ -1515,6 +1508,7 @@ mod tests {
             activity: Some(Activity {
                 note: Some(note.into()),
                 slept_secs: slept,
+                sleep_count: slept.map(|_| attempt),
                 ..Activity::default()
             }),
             ..Progress::new(Phase::Running, "the model is working")
@@ -1844,6 +1838,31 @@ mod tests {
         clock.tally(minutes(15), true);
         clock.saw(&working(1, "edits the code", Some(300)));
         assert_eq!(ran(&clock), "ran 20 min of its 1 h");
+    }
+
+    /// Issue #4360: a step that commits after its model says no attempt but goes on with the
+    /// same count, so only what its peer slept since is left out. A round tried again under the
+    /// same name and attempt number counts anew: its first sleep is left out whole, also when
+    /// it is longer than all the first try's.
+    #[test]
+    fn a_sleep_is_left_out_by_its_count_not_by_its_attempts_number() {
+        let clock = StepClock::at_member(Some(3600));
+        clock.saw(&working(1, "reads the code", None));
+        clock.tally(minutes(40), true);
+        clock.saw(&working(1, "edits the code", Some(600)));
+        assert_eq!(ran(&clock), "ran 30 min of its 1 h");
+        clock.tally(minutes(10), true);
+        clock.saw(&Progress {
+            attempt: None,
+            ..working(1, "edits the code", Some(900))
+        });
+        assert_eq!(ran(&clock), "ran 35 min of its 1 h");
+
+        clock.tally(minutes(20), true);
+        let mut again = working(1, "reads the code", Some(1200));
+        again.activity.as_mut().unwrap().sleep_count = Some(2);
+        clock.saw(&again);
+        assert_eq!(ran(&clock), "ran 35 min of its 1 h");
     }
 
     /// Issue #4360: a peer back from a sleep longer than its step had left doesn't have the

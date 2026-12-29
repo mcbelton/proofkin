@@ -205,6 +205,17 @@ struct Kept {
     started_over: bool,
 }
 
+/// Names a count of the machine's sleeps ([`Activity::sleep_count`]): at random, so that it
+/// differs from those before this agent restarted too.
+#[derive(Clone, Copy)]
+struct SleepCount(u32);
+
+impl Default for SleepCount {
+    fn default() -> Self {
+        Self(uuid::Uuid::new_v4().as_fields().0)
+    }
+}
+
 /// A model attempt's activity, kept even when the attempt returns an error, and when it starts
 /// over because its session didn't answer after a sleep (#4360).
 #[derive(Clone, Default)]
@@ -212,6 +223,8 @@ pub struct ActivityReporter {
     state: watch::Sender<State>,
     /// How long the machine slept since the attempt's first start.
     slept: watch::Sender<Duration>,
+    /// Which count `slept` is.
+    sleep_count: SleepCount,
     /// Tells the machine's sleeps: one for all that look, so each sleep counts once.
     clocks: Arc<Mutex<Clocks>>,
     kept: Arc<Mutex<Kept>>,
@@ -236,7 +249,10 @@ impl ActivityReporter {
     /// A reporter for the next run of the same attempt, logging to `log`: the attempt still
     /// slept as long, and still starts over at most once.
     pub(crate) fn going_on(&self, log: AttemptLog) -> Self {
-        let next = Self::logging(log);
+        let next = Self {
+            sleep_count: self.sleep_count,
+            ..Self::logging(log)
+        };
         next.slept.send_replace(*self.slept.borrow());
         next.kept.lock().unwrap().started_over = self.kept.lock().unwrap().started_over;
         next
@@ -440,6 +456,7 @@ impl ActivityReporter {
             None => summary.silent_secs.unwrap_or(0),
         };
         summary.slept_secs = Some(self.slept.borrow().as_secs()).filter(|&secs| secs > 0);
+        summary.sleep_count = summary.slept_secs.map(|_| self.sleep_count.0);
         summary
     }
 
@@ -466,6 +483,12 @@ impl ActivityReporter {
                     let state = changes.borrow_and_update();
                     (state.last_event.is_some(), state.silence.is_some())
                 };
+                // What is sent first after a sleep says it, as the boss takes a report without
+                // it for the peer's word that it didn't sleep. Only a limited run is looked at
+                // often enough between its reports.
+                if limited {
+                    self.look();
+                }
                 let slept = *sleeps.borrow_and_update();
                 if events || silent || slept != told {
                     told = slept;
@@ -530,6 +553,8 @@ impl ActivityReporter {
             }
             state.last_event = state.last_event.map(|_| now);
         });
+        // Nobody may have looked since the reporter was made or its last run ended.
+        *self.clocks.lock().unwrap() = Clocks::start();
         // Dropped once its session stopped answering, the run stops it.
         let run = Box::pin(self.during(run, send));
         let ran = tokio::select! {
@@ -550,8 +575,6 @@ impl ActivityReporter {
     /// the machine slept. A silence that reached its limit waits for a probe going on, so a
     /// sleep never ends a run by itself.
     async fn stalled(&self) -> ModelSilent {
-        // Nobody may have looked since the reporter was made or its last run ended.
-        *self.clocks.lock().unwrap() = Clocks::start();
         let mut known = *self.slept.borrow();
         let mut probing: Option<(Instant, Answer)> = None;
         loop {
@@ -1016,6 +1039,61 @@ mod tests {
                 assert!(about(slept, 10 * HOUR, 3), "both clocks: {both}: {slept:?}");
             }
         }
+    }
+
+    /// #4360: the first report after a sleep says how long it was, whether the model's event or
+    /// its silence is what is reported, and its session is still probed, once.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_report_after_a_sleep_says_it_and_the_session_is_still_probed() {
+        for (both, event) in [(false, false), (false, true), (true, false), (true, true)] {
+            let activity = ActivityReporter::default();
+            let probes = Arc::new(Mutex::new(0));
+            let woke = Mutex::new(None);
+            let run = async {
+                let asked = probes.clone();
+                let _probed = activity.probed_by(move || {
+                    *asked.lock().unwrap() += 1;
+                    async { true }
+                });
+                activity.record(None, |_| {});
+                // A second before its silence is reported.
+                tokio::time::sleep(HEARTBEAT - Duration::from_secs(1)).await;
+                *woke.lock().unwrap() = Some(Vec::new());
+                machine_sleeps(both, HOUR).await;
+                if event {
+                    activity.record(None, |_| {});
+                }
+                tokio::time::sleep(MINUTE).await;
+                Ok(())
+            };
+            let send = |activity: Activity| {
+                if let Some(sent) = woke.lock().unwrap().as_mut() {
+                    sent.push(activity.slept_secs);
+                }
+            };
+            activity.during_limited(run, send).await.unwrap();
+            let sent = woke.lock().unwrap().take().unwrap();
+            let case = format!("both clocks: {both}, an event: {event}: {sent:?}");
+            assert!(!sent.is_empty(), "{case}");
+            assert!(sent.iter().all(|&slept| about(slept, HOUR, 1)), "{case}");
+            assert_eq!(*probes.lock().unwrap(), 1, "{case}");
+        }
+    }
+
+    /// #4360: the total an attempt slept keeps the name of its count in the attempt's next run,
+    /// and a total that starts from zero has another.
+    #[test]
+    fn a_total_slept_names_its_count_and_one_from_zero_another() {
+        let activity = ActivityReporter::default();
+        assert_eq!(activity.summary().sleep_count, None);
+        activity.add_sleep(MINUTE);
+        let count = activity.summary().sleep_count;
+        assert!(count.is_some());
+        let next = activity.going_on(AttemptLog::new(None, Some(1)));
+        assert_eq!(next.without_events().summary().sleep_count, count);
+        let anew = ActivityReporter::default();
+        anew.add_sleep(MINUTE);
+        assert_ne!(anew.summary().sleep_count, count);
     }
 
     #[test]
