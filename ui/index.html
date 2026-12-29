@@ -4099,32 +4099,45 @@
         </div>
         <fieldset class="field">
           <legend>Where its text comes from</legend>
-          <div class="kb-import-sources" id="kb-new-from">
-            <label class="check"><input type="radio" name="kb-new-from" value="write" checked><span>Write</span></label>
-            <label class="check"><input type="radio" name="kb-new-from" value="file"><span>A file</span></label>
-            <label class="check"><input type="radio" name="kb-new-from" value="link"><span>A link</span></label>
+          <div class="md-switch radio-switch" id="kb-new-from">
+            <label class="md-switch-option"><input type="radio" name="kb-new-from" value="write" checked><span>Write it</span></label>
+            <label class="md-switch-option"><input type="radio" name="kb-new-from" value="file"><span>A file</span></label>
+            <label class="md-switch-option"><input type="radio" name="kb-new-from" value="link"><span>A link</span></label>
           </div>
         </fieldset>
-        <div id="kb-new-write"></div>
-        <div class="field" id="kb-new-file-part" hidden>
-          <label for="kb-new-file">File</label>
-          <input id="kb-new-file" type="file" accept=".md,.txt,.pdf,.docx" aria-describedby="kb-new-file-hint">
-          <p class="muted small" id="kb-new-file-hint">Markdown, text, PDF or Word (.docx), at most 10 MB. The topic keeps its text only.</p>
-        </div>
-        <div class="field" id="kb-new-link-part" hidden>
-          <label for="kb-new-link">Link</label>
-          <input id="kb-new-link" type="text" inputmode="url" maxlength="2000" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="https://…" aria-describedby="kb-new-link-hint">
-          <p class="muted small" id="kb-new-link-hint">A web page or a file on GitHub. The agent fetches it once, as you save: later changes to the page don't reach the topic.</p>
+        <div class="kb-new-source">
+          <div id="kb-new-write"></div>
+          <div class="field" id="kb-new-file-part" hidden>
+            <label for="kb-new-file-choose" id="kb-new-file-label">File</label>
+            <input id="kb-new-file" type="file" accept=".md,.txt,.pdf,.docx" hidden tabindex="-1">
+            <div class="file-drop" id="kb-new-drop">
+              <p class="muted small">Drop a file here, or</p>
+              <button type="button" class="btn" id="kb-new-file-choose" aria-labelledby="kb-new-file-label kb-new-file-choose" aria-describedby="kb-new-file-hint">Choose a file</button>
+              <div class="file-drop-chosen">
+                <p id="kb-new-file-chosen" role="status"></p>
+                <button type="button" class="btn small" id="kb-new-file-remove" data-icon="trash" aria-describedby="kb-new-file-chosen" hidden>Remove</button>
+              </div>
+            </div>
+            <p class="muted small" id="kb-new-file-hint">Markdown, text, PDF or Word (.docx), at most 10 MB. The topic keeps its text only.</p>
+          </div>
+          <div class="field" id="kb-new-link-part" hidden>
+            <label for="kb-new-link">Link</label>
+            <input id="kb-new-link" type="text" inputmode="url" maxlength="2000" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="https://…" aria-describedby="kb-new-link-hint">
+            <p class="muted small" id="kb-new-link-hint">A web page or a file on GitHub. The agent fetches it once, as you save: later changes to the page don't reach the topic.</p>
+          </div>
         </div>
       </div>
       <div class="sharing" id="kb-new-sharing"></div>
       <div class="dialog-footer">
         <div class="kb-import-outcome">
           <p class="small" id="kb-new-result" role="status"></p>
+          <p class="small kb-new-problems" id="kb-new-problems" role="status"></p>
           <p class="form-error" id="kb-new-error" role="alert"></p>
         </div>
         <div class="dialog-actions">
           <button type="button" class="btn" id="kb-new-cancel">Cancel</button>
+          <button type="button" class="btn" id="kb-new-another" hidden>New topic</button>
+          <button type="button" class="btn primary" id="kb-new-open" hidden>Open topic</button>
           <button type="submit" class="btn primary" id="kb-new-submit" data-icon="save">Save topic</button>
         </div>
       </div>

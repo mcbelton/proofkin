@@ -652,13 +652,13 @@ test.describe("stale approvals (rule 14)", () => {
   });
 });
 
-/** The message box as ui/index.html and ui/md-preview.js build it, in Chat: Write | Preview
+/** The message box as ui/index.html and ui/md-preview.js build it, in Chat: Edit | Preview
  * over the text box, its hint under it, and Send, laid out by the page's own stylesheet. */
 const APP_CSS = fileURLToPath(new URL("../../ui/app.css", import.meta.url));
 const COMPOSER = `<form class="composer" id="composer" data-mode="chat"><div class="input-row">
   <label for="chat-input" class="visually-hidden">Message</label>
-  <div class="md-box"><div class="md-switch-bar"><div class="md-switch" role="radiogroup" aria-label="Write or preview your message">
-    <button type="button" role="radio" class="md-switch-option" aria-checked="true">Write</button>
+  <div class="md-box"><div class="md-switch-bar"><div class="md-switch" role="radiogroup" aria-label="Edit or preview your message">
+    <button type="button" role="radio" class="md-switch-option" aria-checked="true">Edit</button>
     <button type="button" role="radio" class="md-switch-option" aria-checked="false" tabindex="-1">Preview</button></div></div>
     <textarea id="chat-input" rows="2"></textarea>
     <p class="muted small md-hint">Markdown: **bold**, *italic*, \`code\` · @ mentions a peer · Ctrl+Shift+P previews</p></div>
@@ -674,11 +674,11 @@ async function composerRows(page, extra = "") {
 }
 
 test.describe("the message box's Send (the conversation, Develop)", () => {
-  test("catches Send beside a Write | Preview box, lined up with neither the switch nor the text", async ({ page }) => {
+  test("catches Send beside an Edit | Preview box, lined up with neither the switch nor the text", async ({ page }) => {
     const failures = await composerRows(page, ".input-row:has(> .md-box) { flex-direction: row !important; align-items: flex-end !important; }");
     expect(failures).toHaveLength(1);
     expect(failures[0].element).toContain("button#send-btn");
-    expect(failures[0].measurement).toContain('in a row with button.md-switch-option "Write"');
+    expect(failures[0].measurement).toContain('in a row with button.md-switch-option "Edit"');
   });
 
   test("leaves Send alone under the box on the right, as the page's stylesheet lays it out", async ({ page }) => {

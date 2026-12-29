@@ -42,6 +42,9 @@ export default defineConfig({
     // The confirm dialog's contract and closing a changed form (#2565, rules 8 and 9), with
     // friction by recoverability (#2672).
     { name: "dialogs", testMatch: /dialog-contract\.spec\.mjs/, use: { colorScheme: "light" } },
+    // New topic (#4594): it fits a 961 × 920 window, one height for its sources, its drop area.
+    { name: "kb-new-dialog-light", testMatch: /kb-new-dialog\.spec\.mjs/, use: { colorScheme: "light" } },
+    { name: "kb-new-dialog-dark", testMatch: /kb-new-dialog\.spec\.mjs/, use: { colorScheme: "dark" } },
     // The live data (#2565 rules 5 and 11, #2619): Pause live updates, and the stale and lost
     // states, on an agent of its own, as its tests drop the page's stream and hold its updates.
     { name: "live-data", testMatch: /live-data\.spec\.mjs/, use: { colorScheme: "light" } },

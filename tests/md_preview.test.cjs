@@ -1,17 +1,20 @@
-// Cases for Write / Preview on the web UI's Markdown text boxes (ui/md-preview.js), in five
+// Cases for Edit / Preview on the web UI's Markdown text boxes (ui/md-preview.js), in six
 // sections that tests/ui.rs runs one by one (or all, with no argument):
 // - boxes: the chat composer, a sign-off's note, the skill editor and the plan editor's
 //   Describe tab each have the switch, and each preview is what the page shows later, run
 //   through the page's own code (auditNote, openSkill, promptNode, the feed's bubble).
-// - toggle: the switch is Write | Preview, a radio group at the box's top left whose
+// - toggle: the switch is Edit | Preview, a radio group at the box's top left whose
 //   aria-checked says which shows, the preview is a region in the tab order, and both
 //   themes meet WCAG AA.
 // - keys: Ctrl+Shift+P switches while the box, its preview or the switch has the focus, and
-//   nothing else; the arrow keys move between Write and Preview.
+//   nothing else; the arrow keys move between Edit and Preview.
 // - keeps: switching keeps the text, the cursor and the scroll position.
 // - hints: under each box a muted hint says what it takes (Markdown, @ and # only where they
 //   suggest, Ctrl+Shift+P), and in Plan mode and the plan editor's Text view, that the plan
 //   is colored as you type and @, # and key= suggest; each describes its box.
+// - topic: a knowledge topic's box starts at 8 lines and grows, with its hint and size on one
+//   line; its preview's headings have their own sizes, its code no ligatures, and a note says
+//   that Mermaid diagrams show as code.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -311,11 +314,11 @@ async function boxCases() {
       ["md-switch-bar", input.className, "md-preview", "muted small md-hint"], what);
     assert.equal(c.box.firstChild.firstChild, c.choice);
     assert.equal(p.mdPreview.boxOf(input), c.box);
-    // Write | Preview: two labeled options, in that order, Write checked first.
+    // Edit | Preview: two labeled options, in that order, Edit checked first.
     assert.equal(c.choice.getAttribute("role"), "radiogroup", what);
     assert.ok(c.choice.children.length === 2 && c.choice.children[0] === c.writeOption
       && c.choice.children[1] === c.previewOption, what);
-    assert.deepEqual(c.choice.children.map((o) => o.textContent), ["Write", "Preview"], what);
+    assert.deepEqual(c.choice.children.map((o) => o.textContent), ["Edit", "Preview"], what);
     for (const option of c.choice.children) {
       assert.equal(option.tagName, "BUTTON", what);
       assert.equal(option.getAttribute("type"), "button", `${what}: the switch never submits its form`);
@@ -400,7 +403,7 @@ function toggleCases() {
   p.document.activeElement = null;
   // One control, a radio group named for what it switches; each option says what it shows,
   // aria-checked which one shows, and only the checked one is in the tab order.
-  assert.equal(c.choice.getAttribute("aria-label"), "Write or preview your message");
+  assert.equal(c.choice.getAttribute("aria-label"), "Edit or preview your message");
   for (const option of [c.writeOption, c.previewOption]) {
     assert.equal(option.getAttribute("aria-keyshortcuts"), "Control+Shift+P");
     assert.match(option.getAttribute("title"), /Ctrl\+Shift\+P/);
@@ -414,7 +417,7 @@ function toggleCases() {
     assert.equal(c.previewing(), on, "a click on the checked option keeps it");
     assert.equal(c.preview.hidden, !on);
     assert.equal(input.hidden, on, "one of the two shows, in the same place");
-    assert.deepEqual([c.writeOption.textContent, c.previewOption.textContent], ["Write", "Preview"], "the labels stay");
+    assert.deepEqual([c.writeOption.textContent, c.previewOption.textContent], ["Edit", "Preview"], "the labels stay");
     assert.equal(p.document.activeElement, null, "a click leaves the focus on the switch");
   }
   c.show(true);
@@ -435,7 +438,7 @@ function toggleCases() {
   for (const group of groups) {
     assert.equal(group.className, "md-switch");
     assert.ok(ids.includes(group.children[1].getAttribute("aria-controls")));
-    assert.ok(/^Write or preview /.test(group.getAttribute("aria-label")));
+    assert.ok(/^Edit or preview /.test(group.getAttribute("aria-label")));
   }
   assert.deepEqual(walk(p.$("#approvals-list"), (n) => n.className === "md-preview").map((n) => n.getAttribute("aria-label")),
     ["Preview of the note for request 1", "Preview of the note for request 2"]);
@@ -762,7 +765,83 @@ function hintCases() {
   return `hints (${boxes.length} boxes and 2 plan boxes, ${count()} color pairs)`;
 }
 
-const sections = { boxes: boxCases, toggle: toggleCases, keys: keyCases, keeps: keepCases, hints: hintCases };
+function topicCases() {
+  const p = page();
+  const { node, input } = p.run('topicEditor("kb-text", () => "releases", (text) => text)');
+  p.document.body.append(node);
+  const c = p.mdPreview.attach(input, {});
+  const { rule } = themeColors();
+  const px = (value) => Number(/^([\d.]+)px$/.exec(value)?.[1]);
+
+  // One line under the box: the hint, then the size, which counts as the text changes.
+  input.value = "Ship it";
+  const foot = c.box.lastChild;
+  assert.deepEqual(foot.children.map((n) => n.textContent),
+    [`${MARKDOWN_HINT} · Ctrl+Shift+P previews`, "Size: 7 characters"]);
+  assert.equal(foot.className, "md-foot");
+  assert.equal(rule(".md-foot").display, "flex");
+  assert.equal(rule(".md-foot")["justify-content"], "space-between", "the size is at the line's right end");
+  assert.equal(walk(node, (n) => /^Size: /.test(n.textContent ?? "") && n.tagName === "P").length, 1, "the size shows once");
+  assert.equal(input.getAttribute("aria-describedby"), "kb-text-size kb-text-md-hint", "both describe the box");
+
+  // 8 lines, then as many as the text has: by field-sizing, or by its rows without it.
+  assert.equal(input.getAttribute("rows"), "8");
+  assert.equal(input.rows, 8, "a short text keeps 8 lines");
+  input.value = "line\n".repeat(19);
+  assert.equal(input.rows, 20, "a longer one gets its own");
+  input.value = "short";
+  assert.equal(input.rows, 8);
+  assert.ok(input.classList.contains("topic-text"));
+  const box = rule(".md-box > .topic-text");
+  assert.equal(box["field-sizing"], "content");
+  assert.match(box["min-height"], /\b8lh\b/);
+  assert.equal(box["max-height"], rule(".md-preview")["max-height"], "its preview has room for as much");
+
+  // The preview's headings are headings, each level smaller than the one above it, the last
+  // no smaller than the text.
+  const preview = (text) => {
+    input.value = text;
+    c.show(true);
+    return c.preview;
+  };
+  const heads = walk(preview("# One\n\n## Two\n\n### Three\n\n#### Four\n\nText"), (n) => /^H\d$/.test(n.tagName));
+  assert.deepEqual(heads.map((n) => [n.tagName, n.textContent]), [["H3", "One"], ["H4", "Two"], ["H5", "Three"], ["H6", "Four"]]);
+  const sizes = [...heads.map((n) => px(rule(`.md ${n.tagName.toLowerCase()}`)["font-size"])), px(rule(".md")["font-size"])];
+  for (let i = 1; i < 4; i++) assert.ok(sizes[i - 1] > sizes[i], `heading sizes ${sizes.join()}`);
+  assert.ok(sizes[3] >= sizes[4], `heading sizes ${sizes.join()}`);
+
+  // --> stays three characters, in the preview's code and in every box with the switch, also
+  // a sign-off's note, whose own rule resets its font.
+  for (const sel of [".md code", ".md-box > textarea", ".task.approval .approval-note"]) {
+    assert.equal(rule(sel)["font-variant-ligatures"], "none", sel);
+  }
+
+  // A Mermaid block shows as code under a note that says so, wherever it is; other blocks,
+  // and Mermaid only written about, get no note.
+  const notes = () => walk(c.preview, (n) => n.className === "muted small md-preview-note").map((n) => n.textContent);
+  const NOTE = ["Mermaid diagrams show as code here."];
+  for (const text of ["```mermaid\ngraph TD\n  a --> b\n```", "Flow:\n\n```Mermaid\ngraph TD\n  a --> b\n```\n\n```mermaid\npie\n```"]) {
+    preview(text);
+    assert.deepEqual(notes(), NOTE, text);
+    assert.equal(c.preview.firstChild.textContent, NOTE[0], "above what it is about");
+    assert.ok(find(c.preview, (n) => n.tagName === "CODE").textContent.includes("a --> b"), "the diagram's code shows");
+  }
+  for (const text of ["```sh\nmermaid --help\n```", "Use `mermaid`.", "````md\n```mermaid\npie\n```\n````"]) {
+    preview(text);
+    assert.deepEqual(notes(), [], text);
+  }
+  // The other boxes' previews say it too.
+  p.markdownBoxes();
+  for (const id of ["#chat-input", "#plan-draft-goal"]) {
+    const other = p.mdPreview.attach(p.$(id), {});
+    p.$(id).value = "```mermaid\npie\n```";
+    other.show(true);
+    assert.equal(other.preview.firstChild.textContent, NOTE[0], id);
+  }
+  return "topic";
+}
+
+const sections = { boxes: boxCases, toggle: toggleCases, keys: keyCases, keeps: keepCases, hints: hintCases, topic: topicCases };
 const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
 (async () => {
   const done = [];
@@ -770,7 +849,7 @@ const chosen = process.argv[2] ? [process.argv[2]] : Object.keys(sections);
     assert.ok(sections[name], `no section ${name}`);
     done.push(await sections[name]());
   }
-  console.log(`ok: Write / Preview: ${done.join(", ")}`);
+  console.log(`ok: Edit / Preview: ${done.join(", ")}`);
 })().catch((error) => {
   console.error(error);
   process.exit(1);

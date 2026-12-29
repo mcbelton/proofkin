@@ -25092,7 +25092,7 @@ fn hovering_or_focusing_a_plan_part_shows_what_it_means() {
     plan_colors_cases("meanings");
 }
 
-/// Runs one section of Write / Preview's cases (tests/md_preview.test.cjs) in node, which
+/// Runs one section of Edit / Preview's cases (tests/md_preview.test.cjs) in node, which
 /// loads ui/markdown.js, ui/md-preview.js and the code of ui/app.js and ui/tools.js that
 /// makes and shows the Markdown text boxes, on a small fake page.
 fn md_preview_cases(section: &str) {
@@ -25101,7 +25101,7 @@ fn md_preview_cases(section: &str) {
         .arg(&cases)
         .arg(section)
         .output()
-        .expect("node must be installed to run Write / Preview's tests");
+        .expect("node must be installed to run Edit / Preview's tests");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
@@ -25111,7 +25111,7 @@ fn md_preview_cases(section: &str) {
 }
 
 /// The chat composer, a sign-off's note, the skill editor and the plan editor's Describe
-/// tab (its goal and its note) each have a Write / Preview switch, and each preview is
+/// tab (its goal and its note) each have an Edit / Preview switch, and each preview is
 /// what the page shows of that text later, drawn by the page's own code (the audit log's
 /// note, View skill without its front matter, a task's card, a message's bubble), all
 /// through markdownShown and renderMarkdown, the one renderer. Labels still name the boxes.
@@ -25120,7 +25120,7 @@ fn markdown_text_boxes_have_a_preview_switch_that_shows_the_text_as_it_is_shown_
     md_preview_cases("boxes");
 }
 
-/// The switch is Write | Preview at the box's top left: one radio group named for what it
+/// The switch is Edit | Preview at the box's top left: one radio group named for what it
 /// previews, its two labeled options' aria-checked saying which shows (by click or
 /// script), one of them in the tab order, each naming Ctrl+Shift+P; the preview is a named
 /// region in the tab order with its own id; the checked option differs from the other in
@@ -25133,7 +25133,7 @@ fn the_write_preview_switch_is_a_radio_group_with_its_state_and_meets_wcag_aa_co
 
 /// Ctrl+Shift+P switches to the preview from the box and back from the preview (and from
 /// either option), moving the focus and keeping the browser's own shortcut from running,
-/// whatever the keyboard layout; the arrow keys move between Write and Preview; other keys,
+/// whatever the keyboard layout; the arrow keys move between Edit and Preview; other keys,
 /// other modifiers and typing with an input method don't switch, and only the box with the
 /// focus switches.
 #[test]
@@ -25160,6 +25160,15 @@ fn switching_to_the_preview_and_back_keeps_the_text_cursor_and_scroll_position()
 #[test]
 fn markdown_and_plan_boxes_say_what_they_take_in_a_muted_hint() {
     md_preview_cases("hints");
+}
+
+/// A knowledge topic's text box starts at 8 lines and grows with its text, its Markdown hint
+/// and its size on one line under it. In its preview, `#` to `####` are headings of
+/// decreasing sizes, code has no ligatures (`-->` stays three characters, as in the box), and
+/// a note says that Mermaid diagrams show as code, only when the text has one.
+#[test]
+fn a_topics_editor_grows_and_its_preview_shows_headings_code_and_a_diagram_note() {
+    md_preview_cases("topic");
 }
 
 /// Runs one section of the chat Markdown cases (tests/chat_markdown.test.cjs) in node, which
@@ -25216,7 +25225,7 @@ fn html_in_a_chat_message_stays_text() {
     chat_markdown_cases("html");
 }
 
-/// The chat composer's Write / Preview shows the message as the feed will: the same bubble,
+/// The chat composer's Edit / Preview shows the message as the feed will: the same bubble,
 /// chips and issue links, drawn by the same code.
 #[test]
 fn the_chat_composers_preview_matches_the_message_in_the_feed() {
@@ -25276,7 +25285,7 @@ fn choosing_a_chat_suggestion_inserts_it_without_sending_the_message() {
     chat_compose_cases("choosing");
 }
 
-/// Ctrl+B (Cmd+B) in every text box with Write / Preview wraps the selection in ** and
+/// Ctrl+B (Cmd+B) in every text box with Edit / Preview wraps the selection in ** and
 /// unwraps it again, keeping the words selected and spaces outside; with nothing selected
 /// it types the marks around the caret; undo takes it back; the preview shows it bold; other
 /// keys, an input method and a read-only box are left alone.
@@ -25285,7 +25294,7 @@ fn ctrl_b_wraps_the_selection_in_bold_marks_in_every_markdown_box() {
     chat_compose_cases("bold");
 }
 
-/// Ctrl+I (Cmd+I) in every text box with Write / Preview wraps the selection in * and
+/// Ctrl+I (Cmd+I) in every text box with Edit / Preview wraps the selection in * and
 /// unwraps it again, apart from bold's marks; the preview shows it in italics, and stars
 /// between words stay text.
 #[test]
@@ -25293,7 +25302,7 @@ fn ctrl_i_wraps_the_selection_in_italic_marks_in_every_markdown_box() {
     chat_compose_cases("italic");
 }
 
-/// Ctrl+K (Cmd+K) in every text box with Write / Preview makes the selected text a Markdown
+/// Ctrl+K (Cmd+K) in every text box with Edit / Preview makes the selected text a Markdown
 /// link with its address selected to type over, or a selected address a link to it; the
 /// preview shows a link opening a new tab; only web addresses become links.
 #[test]
@@ -25301,7 +25310,7 @@ fn ctrl_k_makes_the_selection_a_markdown_link() {
     chat_compose_cases("link");
 }
 
-/// Pasting a web address over selected text in a box with Write / Preview makes the text a
+/// Pasting a web address over selected text in a box with Edit / Preview makes the text a
 /// link to it, with the browser's undo; any other paste is the browser's own.
 #[test]
 fn pasting_a_url_over_selected_text_makes_a_link() {
@@ -31635,6 +31644,31 @@ fn kb_new_cases(part: &str) {
 #[test]
 fn new_topic_saves_text_a_file_or_a_link_with_its_size_and_sharing() {
     kb_new_cases("topic");
+}
+
+/// New topic's source is one switch of native radios (#4594), no two of its controls sharing
+/// their words. A file is chosen with Choose a file or dropped on its area, shows its name and
+/// size, and Remove takes it back; one dropped beside the area, or while the topic saves, isn't
+/// taken, nor opened by the browser.
+#[test]
+fn new_topic_chooses_its_source_in_one_switch_and_a_file_in_a_drop_area() {
+    kb_new_cases("source");
+}
+
+/// New topic checks a field as it is left and all of them on Save (#4594): a problem takes the
+/// hint's place until it is fixed, without its label again, and more than one are counted in the
+/// footer with a link to each. A field left empty waits for Save, one left by a press of the
+/// mouse for the click, and nothing is checked on the way to Cancel.
+#[test]
+fn new_topic_checks_a_field_as_it_is_left_and_links_each_problem() {
+    kb_new_cases("messages");
+}
+
+/// Once New topic saved a topic (#4594), Open topic opens it, New topic starts an empty form and
+/// Close goes back to Knowledge, which lists it; not while its sharing is still to save.
+#[test]
+fn new_topic_opens_what_it_saved_starts_another_or_closes() {
+    kb_new_cases("saved");
 }
 
 /// New topic asks, on Cancel, before it replaces a topic, which keeps its sharing; shows a
@@ -40022,7 +40056,7 @@ async fn the_open_skills_list_shows_a_skill_written_from_a_terminal_on_its_next_
 
 /// Plugins & tools › Skills edits your own skills and customizes built-in ones (#2021;
 /// tests/skill_edit.test.cjs, on the page's own scripts against the owner's web UI): Edit,
-/// beside Remove and in the skill's dialog, fills the form with the skill's text in Write mode,
+/// beside Remove and in the skill's dialog, fills the form with the skill's text to edit,
 /// says "Editing name", keeps the name and focuses the instructions; Save changes replaces the
 /// text and keeps the sharing scope; Cancel empties the form and leaves the skill unchanged;
 /// removing the skill being edited empties the form too; Customize fills a built-in skill's

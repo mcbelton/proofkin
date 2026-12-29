@@ -943,7 +943,7 @@ function approvalItem(a) {
     placeholder: pull ? "Note (optional, sent with a decline)"
       : a.changes ? "Note (required to ask for changes or reject)" : "Note (required to reject)",
   });
-  // Its note is Markdown: Write / Preview shows it as it will look.
+  // Its note is Markdown: Edit / Preview shows it as it will look.
   const noteBox = mdPreview.attach(note, { name: `the note for request ${a.id}`, shown: "note" }).box;
   const error = el("p", { class: "form-error", role: "alert" });
   // approve: true, "changes" or false (reject). Approve sends an idempotency key, so that a

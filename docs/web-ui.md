@@ -520,7 +520,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 
   The box is one bordered card. Its text box is 1 row when empty, grows with its text up to
   about 40% of the main pane, then scrolls inside itself, and shrinks back after you send.
-  In Chat, the footer holds **Write | Preview**, **?** and **Send** at the right, even at
+  In Chat, the footer holds **Edit | Preview**, **?** and **Send** at the right, even at
   390 px. **Ask an agent** adds **+** (attach) and, for model responders, **Look up context**.
   Images and documents you paste, drop or attach show as chips inside the
   card. Enter sends and Shift+Enter adds a line, as before. The hints that used to sit in rows of
@@ -1092,9 +1092,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   skills from before scopes keep **Any peer** (a new topic starts as **Own peers**) and that
   Microsoft 365 labels still apply on top. Open a topic or skill to change its scope under
   **Sharing** (`PUT /api/scopes/topics/{topic}` or `/api/scopes/skills/{name}`, only with
-  the page's access token): **Named peers** picks from the peers on your allowlist and your
-  squads, and **Personal** marks a topic personal, which makes it private until you give it
-  another scope. On an agent that runs other people's tasks, the knowledge their agents sent
+  the page's access token): the choices are in
+  [Seeing and changing a scope](knowledge-sharing.md#2-seeing-and-changing-a-scope). On an
+  agent that runs other people's tasks, the knowledge their agents sent
   waits under **Shared with this agent**, each topic and skill by its name, size and hash:
   **Keep selected** keeps the topics you check, under the names you give (asking first
   before it replaces one of yours), and the lesson this agent's memory held back from the
@@ -1102,24 +1102,43 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   [Sharing your knowledge with peers](knowledge-sharing.md) has the details.
   - **New topic**, beside **Import from Microsoft 365**, does what `proofkin kb add` does, and
     more. **Name** is checked as `kb add` checks it; a name that exists asks before it
-    replaces that topic, as an import's **Replace** does. The text comes from **Write**
-    (Markdown, with a preview),
-    **A file** (Markdown, text, PDF or Word, at most 10 MB, read as a
-    [stand-in](stand-in.md#a-topics-sources) file source is) or **A link** (a web page or a
-    GitHub file, fetched once under the stand-in's link rules: `http` or `https` only, never
-    a private, loopback or link-local address, at most 5 redirects, 2 MB and 30 seconds,
-    text only). Of a longer file or page it keeps the first 64,000 characters, and the topic
+    replaces that topic, as an import's **Replace** does. One row, **Write it**, **A file**
+    and **A link**, says where the text comes from, and the dialog keeps its height
+    whichever you choose:
+    - **Write it** is Markdown in a box that starts at about 8 lines and grows with its
+      text. **Edit** and **Preview** switch between the text and how it will look
+      (**Ctrl+Shift+P** too): headings show as headings, code has no ligatures, and a note
+      says that diagrams (Mermaid) show as code, not drawn as in Documents. One line under
+      the box has the Markdown hint on the left and the size on the right.
+    - **A file** (Markdown, text, PDF or Word, at most 10 MB, read as a
+      [stand-in](stand-in.md#a-topics-sources) file source is) is chosen in a drop area:
+      drop it there or press **Choose a file**. The area then shows the file's name and
+      size, with **Remove**.
+    - **A link** is a web page or a GitHub file, fetched once under the stand-in's link
+      rules: `http` or `https` only, never a private, loopback or link-local address, at
+      most 5 redirects, 2 MB and 30 seconds, text only.
+
+    Of a longer file or page it keeps the first 64,000 characters, and the topic
     ends with a line saying so. A file's or page's own front matter stays part of its text: it
     never becomes the topic's, so it can't mark the topic as a troubleshooting guide or as
     Microsoft 365 content; and neither replaces a topic from Microsoft 365, whose origin and
     labels it would remove. **Sharing** is **Own peers** unless you pick another scope or
-    **Personal**; a topic that is replaced keeps the sharing it has.
-    The dialog shows the size the topic will keep as you write it (a file's or a link's once
-    it is saved), and says when the topic, with the heading and the envelope a step's prompt
-    puts around it, is over the 24,000 characters a step's `context=` takes, so
-    `context=` leaves it out. Secrets are redacted
+    **Personal** (see [Seeing and changing a scope](knowledge-sharing.md#2-seeing-and-changing-a-scope));
+    a topic that is replaced keeps the sharing it has.
+    The text box, here and in **Edit**, starts at 8 lines and grows with the text to 60% of
+    the window's height, then scrolls. Beside its hint it shows the size the topic will keep
+    as you write it (a file's or a link's once it is saved), and it says when the topic, with
+    the heading and the envelope a step's prompt puts around it, is over the 24,000
+    characters a step's `context=` takes, so `context=` leaves it out. Secrets are redacted
     as `kb add` redacts them, and the topic keeps where its text came from: *added in the
     web UI*, the file's name or the link.
+
+    A field's problem replaces its hint while it stands, and is checked when you leave the
+    field and on **Save**; a field left empty waits for **Save**, and nothing is checked on the
+    way to **Cancel**. When more than one field has a problem, the footer says how many
+    and links each (*2 problems: Name, Who gets it*); a link scrolls to its field. After
+    **Save**, the dialog stays with **Open topic**, **New topic** (an empty form for
+    another) and **Close**.
   - Topics another feature writes say so, and point to their own way to change them:
     `plan-lessons` and `owner-decisions` have their editors (above); a stand-in source's
     topic (`<topic>-source-N`) is replaced by its next refresh, so change it under the
@@ -1376,7 +1395,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   without their brackets, lists, paragraphs; markup in the text stays text). A long prompt
   is cut at about four lines
   with a fade until **Show all**.
-- **Write / Preview**: in Chat and Lead, **Write | Preview** sits in the card's footer
+- **Edit / Preview**: in Chat and Lead, **Edit | Preview** sits in the card's footer
   with **Send** at the right. In a sign-off's note, **Add a skill** and the plan editor's
   **Describe** tab (both its goal and its **What should change?** note), it sits at the
   top left. It's one radio group, so screen readers announce which option is checked;
@@ -1384,7 +1403,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Preview** shows
   the text in the box's place as it will look
   (a message in its bubble, a note as the audit log shows it, a skill without its front
-  matter, a task's text as its card shows it). **Ctrl+Shift+P** switches while the box,
+  matter, a task's text as its card shows it). `#` to `####` headings each have their own
+  size, and code keeps its characters (`-->` never turns into an arrow). A Mermaid diagram
+  shows as its code, and a note above the preview says so. **Ctrl+Shift+P** switches while the box,
   its preview or the switch has the focus; switching back keeps the text, the cursor and
   where the box was scrolled. The preview is in the tab order, so it can be scrolled and
   read by keyboard and screen reader. A short hint (under **?** in the composer) says what it
@@ -2592,6 +2613,20 @@ when it can't be undone, and that Escape and Cancel each close without doing any
 merge held. Rule 9 opens each form dialog: unchanged, Escape and its Cancel close it at once;
 changed, each asks "Discard …?" with **Keep editing** focused, Keep editing goes back to the
 field with the edit kept, and **Discard** closes it.
+The `kb-new-dialog-light` and `kb-new-dialog-dark` projects
+(`e2e/tests/kb-new-dialog.spec.mjs`, #4594) check Knowledge's **New topic** at 961 × 920: the
+empty form shows whole with nothing to scroll and its buttons covering none of it; its source
+is one row, moved through with the arrow keys, and no control is called just "Write"; the
+dialog's height stays within 16 px whichever source is chosen; and a file chosen with the
+keyboard or dropped on the area shows its name and size until **Remove**, while one dropped
+beside the area is neither chosen nor opened. They also check that a bad name says so in its
+hint's place as the field is left, and never holds up **Cancel**; that two problems on **Save**
+are counted in the footer, each link showing and focusing its field; that **Personal** says the
+scope became **Private**; the preview's heading sizes and its code without ligatures; and
+**New topic**, **Open topic** and **Close** once a topic is saved. The empty form's screenshots
+are attached to the test results as `new-topic-empty-961x920-light` and
+`new-topic-empty-961x920-dark`: in CI, they are in the HTML report of the `ux` workflow's
+`ux-report` artifact.
 The `recoverable-light` and `recoverable-dark` projects (`e2e/tests/recoverable.spec.mjs`)
 check an Undo and busy buttons (#2672, #2670) in Settings › Inbox, on agents of their own.
 **Remove** on a handler removes it at once, with no confirm; an **Undo** shows on the Inbox
@@ -2697,6 +2732,7 @@ npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
 npx playwright test --project page-scroll    # the page never scrolls past its panes
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
+npx playwright test --project kb-new-dialog-light --project kb-new-dialog-dark    # New topic's fit, file, messages and what follows Save
 npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
 npx playwright test --project inbox-settings-light --project inbox-settings-dark    # Inbox settings and Assigned work

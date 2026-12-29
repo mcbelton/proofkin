@@ -4,7 +4,7 @@
 // ui/app/ (openKbNew, submitKbNew, topicEditor, loadOps, api...). The agent is a fake one here
 // (`agent`), which keeps topics in memory and answers as the API's contract says.
 //
-//   node tests/kb_new.test.cjs [topic|refusals|filter]
+//   node tests/kb_new.test.cjs [topic|source|messages|refusals|saved|filter]
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -105,6 +105,8 @@ Element.prototype.setSelectionRange = function setSelectionRange(start, end) {
 };
 
 const toasts = [];
+// The topics Open topic opened.
+const opened = [];
 // The filter waits a moment as the owner types: a test ends that wait itself.
 const waits = new Map();
 let timers = 0;
@@ -124,6 +126,8 @@ const sandbox = Object.assign(loadApp({}), {
   setTimeout: (run, ms) => {
     timers += 1;
     if (ms === 250) waits.set(timers, run);
+    // What waits only for the browser to be done with an event.
+    if (ms === 0) setImmediate(run);
     return timers;
   },
   clearTimeout: (id) => waits.delete(id),
@@ -132,7 +136,7 @@ const sandbox = Object.assign(loadApp({}), {
     trusted: [{ name: "alice" }, { name: "bob" }],
     squads: [{ name: "devboxes", members: [{ name: "alice", online: true }] }],
   },
-  openTopic: () => assert.fail("no topic is opened here"),
+  openTopic: (topic) => opened.push({ topic, closed: !dialog.open, focus: document.activeElement }),
   stamp: (ms) => new Date(ms).toISOString(),
   console,
   Intl,
@@ -201,24 +205,39 @@ async function pick(name, value) {
   await fire(picked, "change");
 }
 
+/// Picks `file` as the browser's picker does: the file input has it, then says so.
 async function choose(file) {
   $("#kb-new-file").files = [file];
-  $("#kb-new-file").focus();
   await fire($("#kb-new-file"), "input");
   await fire($("#kb-new-file"), "change");
 }
+
+/// Drags `files` over `node`, then drops them there: whether the page took both, so that the
+/// browser doesn't open them, and what it said it would do with them (`dropEffect`).
+async function drop(node, files, types = ["Files"]) {
+  const dataTransfer = { types, files, dropEffect: "move" };
+  const over = await fire(node, "dragover", { dataTransfer });
+  const lit = $("#kb-new-drop").matches(".image-drop");
+  const dropped = await fire(node, "drop", { dataTransfer });
+  assert.ok(!$("#kb-new-drop").matches(".image-drop"), "dropped, the area is no longer lit");
+  return { taken: over.defaultPrevented && dropped.defaultPrevented, lit, effect: dataTransfer.dropEffect };
+}
+
+/// The file the drop area shows, and whether it can be removed.
+const chosenFile = () => [said("#kb-new-file-chosen"), !$("#kb-new-file-remove").hidden];
 
 /// Saves with Enter in the form: its button is busy and says so while it runs, and keeps the
 /// focus for it.
 async function saving() {
   const done = fire($("#kb-new-form"), "submit");
+  const fields = [$("#kb-new-name"), text(), $("#kb-new-file-choose"), $("#kb-new-file-remove")];
   if (submit().hasAttribute("data-busy")) {
     assert.equal(submit().textContent, "Saving…");
-    assert.ok($("#kb-new-name").disabled && text().disabled, "what was sent can't be changed while it saves");
+    assert.ok(fields.every((f) => f.disabled), "what was sent can't be changed while it saves");
   }
   await done;
   assert.ok(!submit().hasAttribute("data-busy") && !submit().hasAttribute("aria-disabled"));
-  assert.ok(!$("#kb-new-name").disabled && !text().disabled);
+  assert.ok(fields.every((f) => !f.disabled));
 }
 
 /// Answers the question the page asks: with its action, or Cancel.
@@ -303,10 +322,11 @@ async function topicCases() {
   assert.deepEqual([$("#kb-new-write").hidden, $("#kb-new-file-part").hidden, $("#kb-new-link-part").hidden], [true, false, true]);
   await choose({ name: "handbook.pdf", size: 10 * 1024 * 1024 + 1, text: "" });
   await saving();
-  assert.equal(problem("kb-new-file"), "File: This file is over 10 MB: choose a smaller one.");
+  assert.equal(problem("kb-new-file-choose"), "This file is over 10 MB: choose a smaller one.");
+  assert.equal(document.activeElement, $("#kb-new-file-choose"), "on the button that chooses another");
   assert.equal(agent.sent.length, 1, "nothing was sent");
   await choose({ name: "handbook.pdf", size: 5000, text: "y".repeat(30000) });
-  assert.equal(problem("kb-new-file"), "", "another file clears it");
+  assert.equal(problem("kb-new-file-choose"), "", "another file clears it");
   await saving();
   const file = agent.sent.at(-1);
   assert.deepEqual([file.method, file.path, file.type], ["POST", "/api/kb/handbook/from", undefined], "the browser names a form's type");
@@ -331,7 +351,7 @@ async function topicCases() {
   await pick("kb-new-from", "link");
   await type($("#kb-new-link"), "example.com/guide");
   await saving();
-  assert.equal(problem("kb-new-link"), "Link: Give the whole address, starting with https:// or http://.");
+  assert.equal(problem("kb-new-link"), "Give the whole address, starting with https:// or http://.");
   assert.equal(document.activeElement, $("#kb-new-link"));
   await type($("#kb-new-link"), "https://example.com/guide");
   $("#kb-new-sharing-personal").checked = true;
@@ -368,6 +388,295 @@ async function topicCases() {
   console.log("ok: New topic saves what is written, a file and a link, with the size kept and its sharing");
 }
 
+async function sourceCases() {
+  await start();
+  await open();
+  // One switch of native radios: the arrow keys, one Tab stop and the group's name are theirs.
+  const options = $("#kb-new-from").querySelectorAll("label");
+  assert.deepEqual(options.map((o) => o.textContent), ["Write it", "A file", "A link"]);
+  assert.deepEqual(options.map((o) => o.querySelector("input").getAttribute("type")), ["radio", "radio", "radio"]);
+  assert.equal($("#kb-new-from").closest("fieldset").querySelector("legend").textContent, "Where its text comes from");
+  const words = dialog.querySelectorAll("button, label").map((n) => n.textContent.trim());
+  assert.deepEqual(words.filter((w, i) => words.indexOf(w) !== i), [], "no two controls share their words");
+
+  // The browser's own file input isn't shown: Choose a file opens its picker.
+  await type($("#kb-new-name"), "handbook");
+  await pick("kb-new-from", "file");
+  const input = $("#kb-new-file");
+  const button = $("#kb-new-file-choose");
+  // A browser takes the file back as a script empties the input's value.
+  Object.defineProperty(input, "value", { configurable: true, get: () => "", set: () => { delete input.files; } });
+  assert.ok(input.hidden);
+  let pickers = 0;
+  input.addEventListener("click", () => { pickers += 1; });
+  await fire(button, "click");
+  assert.equal(pickers, 1);
+  assert.deepEqual(chosenFile(), ["", false]);
+  await saving();
+  assert.equal(problem("kb-new-file-choose"), "Choose the file the text comes from.");
+  assert.equal(document.activeElement, button);
+
+  // Chosen, it shows by its name, as text, and its size; Remove takes it back.
+  await choose({ name: "<b>notes</b>.md", size: 2048, text: "Notes" });
+  assert.deepEqual(chosenFile(), ["<b>notes</b>.md, 2 KiB", true]);
+  assert.equal($("#kb-new-file-chosen").querySelector("b"), null);
+  assert.equal($("#kb-new-file-chosen").getAttribute("role"), "status");
+  assert.equal(problem("kb-new-file-choose"), "");
+  $("#kb-new-file-remove").focus();
+  await fire($("#kb-new-file-remove"), "click");
+  assert.deepEqual(chosenFile(), ["", false]);
+  assert.equal(document.activeElement, button, "Remove is gone: the focus goes to Choose a file");
+  await saving();
+  assert.equal(problem("kb-new-file-choose"), "Choose the file the text comes from.", "nothing is left to send");
+
+  // Beside the area a file is refused, not opened by the browser; words dragged are its own.
+  const area = $("#kb-new-drop");
+  const dropped = { name: "handbook.docx", size: 3 * 2 ** 20, text: "Dropped" };
+  assert.deepEqual(await drop($("#kb-new-name"), [dropped]), { taken: true, lit: false, effect: "none" });
+  assert.deepEqual(await drop(area, [], ["text/plain"]), { taken: false, lit: false, effect: "move" });
+  assert.deepEqual(chosenFile(), ["", false]);
+  // On it, the file is chosen as if picked.
+  assert.deepEqual(await drop(button, [dropped]), { taken: true, lit: true, effect: "copy" });
+  assert.deepEqual(chosenFile(), ["handbook.docx, 3.0 MiB", true]);
+  assert.equal(problem("kb-new-file-choose"), "", "and clears the problem");
+
+  // Another source keeps the file, and closing asks: Keep editing goes back to the dialog.
+  await pick("kb-new-from", "link");
+  await pick("kb-new-from", "file");
+  assert.deepEqual(chosenFile(), ["handbook.docx, 3.0 MiB", true]);
+  await type($("#kb-new-name"), "");
+  await drop(area, [dropped]);
+  await fire(dialog, "keydown", { key: "Escape" });
+  assert.equal(said("#confirm-h"), "Discard this topic?");
+  await answerConfirm(false);
+  await settle();
+  assert.equal(document.activeElement, button, "on the control last used");
+
+  // While it saves, no other file is taken; the one dropped is what is sent.
+  await type($("#kb-new-name"), "handbook");
+  let sent;
+  agent.next.set("POST /api/kb/handbook/from", (request) => new Promise((resolve) => {
+    sent = () => resolve(save("handbook", request.body.get("file").text, false));
+  }));
+  const done = saving();
+  await settle();
+  assert.deepEqual(await drop(area, [{ name: "late.md", size: 1, text: "Late" }]), { taken: true, lit: false, effect: "none" });
+  assert.deepEqual(chosenFile(), ["handbook.docx, 3.0 MiB", true]);
+  sent();
+  await done;
+  assert.equal(agent.sent.at(-1).body.fileName, "handbook.docx");
+  assert.equal(agent.topics.get("handbook").text, "Dropped");
+  await fire($("#kb-new-cancel"), "click");
+  await open();
+  assert.deepEqual(chosenFile(), ["", false], "opened again, no file is chosen");
+  delete input.value;
+  console.log("ok: New topic's source is one switch, and a file is chosen, dropped, shown and removed in its drop area");
+}
+
+/// What `field` is described by, as a screen reader reads it: nothing hidden, nothing missing.
+const described = (field) => field.getAttribute("aria-describedby").split(" ").map((id) => {
+  const node = $(`#${id}`);
+  assert.ok(node && !node.hidden, `${id} shows`);
+  return node.textContent;
+}).join(" ");
+
+/// Moves the focus from `field` to `to`, as Tab does, or a press of the mouse with `mouse`: the
+/// click then follows, unless the test is to see what shows before it (`mouse` "down").
+async function leave(field, to, mouse) {
+  assert.equal(document.activeElement, field);
+  if (mouse) await fire(to, "mousedown");
+  to.focus();
+  await fire(field, "focusout", { relatedTarget: to });
+  if (mouse) await settle();
+  if (mouse === "down") return;
+  if (mouse) {
+    await fire(to, "mouseup");
+    await fire(to, "click");
+  }
+  await settle();
+}
+
+async function messageCases() {
+  await start();
+  await open();
+  const name = $("#kb-new-name");
+  const personal = $("#kb-new-sharing-personal");
+  const cancel = $("#kb-new-cancel");
+  const footer = $("#kb-new-problems");
+  const rule = "Use letters, digits, '-', '_' and '.', not starting with '.'.";
+  const nameHint = said("#kb-new-name-hint");
+  assert.equal(described(name), nameHint);
+
+  // Left empty, a field waits for Save.
+  await leave(name, personal);
+  assert.equal(problem("kb-new-name"), "");
+
+  // Left with a bad name, its problem takes the hint's place, without its label again; it goes,
+  // and the hint is back, the moment the name is good.
+  await type(name, "my topic");
+  assert.equal(problem("kb-new-name"), "", "not while it is typed");
+  await leave(name, personal);
+  assert.equal(problem("kb-new-name"), rule);
+  assert.equal(described(name), rule);
+  assert.ok($("#kb-new-name-hint").hidden);
+  assert.equal(name.getAttribute("aria-invalid"), "true");
+  assert.equal(said("#kb-new-problems"), "", "one problem needs no list");
+  await type(name, "my-topic");
+  assert.equal(problem("kb-new-name"), "");
+  assert.equal(described(name), nameHint);
+  assert.equal(name.getAttribute("aria-invalid"), null);
+
+  // Left by a press of the mouse, nothing moves until the click is done.
+  await type(name, "my topic");
+  await leave(name, personal, "down");
+  assert.equal(problem("kb-new-name"), "");
+  await fire(personal, "mouseup");
+  await settle();
+  assert.equal(problem("kb-new-name"), rule);
+
+  // On the way to Cancel nothing is checked, by the keyboard or the mouse; closing asks at once.
+  await type(name, "");
+  await type(name, "bad name");
+  await fire(name, "keydown", { key: "Escape" });
+  await answerConfirm(true);
+  await settle();
+  assert.ok(!dialog.open);
+  await open();
+  assert.deepEqual([problem("kb-new-name"), described(name)], ["", nameHint], "opened again, it starts over");
+  await type(name, "bad name");
+  await leave(name, cancel);
+  assert.equal(problem("kb-new-name"), "");
+  name.focus();
+  await leave(name, cancel, "mouse");
+  assert.equal(problem("kb-new-name"), "");
+  await answerConfirm(true);
+  await settle();
+  assert.ok(!dialog.open);
+  await open();
+  await leave(name, cancel, "mouse");
+  assert.ok(!dialog.open && !confirm.open, "left empty, it closes at once");
+
+  // A link is checked as it is left too; a file too big, as it is chosen.
+  await open();
+  await pick("kb-new-from", "link");
+  await type($("#kb-new-link"), "example.com");
+  await leave($("#kb-new-link"), personal);
+  assert.equal(described($("#kb-new-link")), "Give the whole address, starting with https:// or http://.");
+  await pick("kb-new-from", "file");
+  assert.equal(problem("kb-new-link"), "", "another source has no such problem");
+  await choose({ name: "big.pdf", size: 10 * 1024 * 1024 + 1, text: "" });
+  assert.equal(described($("#kb-new-file-choose")), "This file is over 10 MB: choose a smaller one.");
+  await choose({ name: "small.pdf", size: 5, text: "Small" });
+  assert.ok(described($("#kb-new-file-choose")).startsWith("Markdown, text, PDF or Word"));
+
+  // Save says all that is missing at once, who gets it too: how many, politely, with a link to
+  // each, which goes to its field.
+  await pick("kb-new-from", "write");
+  await pick("kb-new-sharing-scope", "peers");
+  await saving();
+  assert.equal(said("#kb-new-problems"), "3 problems: Name, Text, Who gets it");
+  assert.equal(footer.getAttribute("role"), "status");
+  assert.deepEqual([problem("kb-new-name"), problem("kb-new-text")], [rule, "Write the topic's text."]);
+  assert.equal(described(text()), "Size: 0 characters Write the topic's text.", "its size stays");
+  assert.equal(said("#kb-new-sharing-error"), "Pick at least one peer or squad, or choose another scope.");
+  assert.equal(document.activeElement, name);
+  assert.deepEqual(agent.sent, []);
+  const alice = $("#kb-new-sharing-peers").querySelector("input");
+  const scrolled = [];
+  Element.prototype.scrollIntoView = function scrollIntoView() { scrolled.push(this); };
+  // The text box is in its preview: its link brings it back.
+  await fire(text(), "keydown", { key: "P", code: "KeyP", ctrlKey: true, shiftKey: true });
+  assert.ok(text().hidden);
+  const fields = { Name: name, Text: text(), "Who gets it": alice };
+  for (const link of footer.querySelectorAll("a")) {
+    scrolled.length = 0;
+    const click = await fire(link, "click");
+    assert.ok(click.defaultPrevented, "the page's address stays");
+    assert.equal(document.activeElement, fields[link.textContent], link.textContent);
+    assert.ok(scrolled.length === 1 && scrolled[0] === fields[link.textContent], `${link.textContent} is scrolled to`);
+  }
+  assert.ok(!text().hidden);
+  delete Element.prototype.scrollIntoView;
+
+  // Each goes from the list once it is fixed; with one left, the list goes.
+  await type(text(), "Some text");
+  assert.equal(said("#kb-new-problems"), "2 problems: Name, Who gets it");
+  const link = footer.querySelector("a");
+  await type(text(), "Some text more");
+  assert.ok(footer.querySelector("a") === link, "the same list isn't said again");
+  alice.checked = true;
+  await fire(alice, "input");
+  await fire(alice, "change");
+  assert.equal(said("#kb-new-problems"), "");
+  assert.equal(problem("kb-new-name"), rule);
+  // After Save, a field left empty says so again.
+  await type(text(), "");
+  await leave(text(), personal);
+  assert.equal(problem("kb-new-text"), "Write the topic's text.");
+  assert.equal(said("#kb-new-problems"), "2 problems: Name, Text");
+  await fire(cancel, "click");
+  await answerConfirm(true);
+  await settle();
+  await open();
+  assert.deepEqual([said("#kb-new-problems"), problem("kb-new-name"), problem("kb-new-text")], ["", "", ""]);
+  dialog.close();
+  console.log("ok: New topic checks a field as it is left and on Save, in its hint's place, and links each problem");
+}
+
+async function savedCases() {
+  await start({ notes: "Old notes" });
+  const choices = () => dialog.querySelector(".dialog-actions").querySelectorAll("button")
+    .filter((b) => !b.hidden).map((b) => b.textContent);
+  /// Saves `body` as topic `name`.
+  const keep = async (name, body) => {
+    await type($("#kb-new-name"), name);
+    await type(text(), body);
+    await saving();
+  };
+  await open();
+  assert.deepEqual(choices(), ["Cancel", "Save topic"]);
+  await pick("kb-new-sharing-scope", "any");
+  await keep("release", "Ship it");
+  assert.ok(said("#kb-new-result").startsWith("Saved release: "), said("#kb-new-result"));
+  assert.deepEqual(choices(), ["Close", "New topic", "Open topic"]);
+  assert.equal(document.activeElement, $("#kb-new-cancel"));
+
+  // New topic: the form again, empty, with Own peers.
+  await fire($("#kb-new-another"), "click");
+  assert.ok(dialog.open);
+  assert.equal(document.activeElement, $("#kb-new-name"));
+  assert.deepEqual([$("#kb-new-name").value, text().value, said("#kb-new-result")], ["", "", ""]);
+  assert.deepEqual(scope(), ["own"]);
+  assert.ok(!$("#kb-new-fields").hidden && !$("#kb-new-sharing").hidden);
+  assert.deepEqual(choices(), ["Cancel", "Save topic"]);
+
+  // Open topic: the dialog closes, then the topic just saved opens.
+  await keep("rollback", "Undo it");
+  await fire($("#kb-new-open"), "click");
+  assert.deepEqual(opened, [{ topic: "rollback", closed: true, focus: $("#kb-new-btn") }]);
+  assert.ok(!confirm.open, "nothing is lost: nothing asks");
+
+  // Close: back to Knowledge, which lists it.
+  await open();
+  await keep("style", "Tabs");
+  await fire($("#kb-new-cancel"), "click");
+  assert.ok(!dialog.open && !confirm.open);
+  assert.equal(document.activeElement, $("#kb-new-btn"));
+  assert.deepEqual(lines(), ["notes", "release", "rollback", "style"]);
+  assert.equal(opened.length, 1);
+
+  // Saved without its sharing, there is still something to save: no such choice yet.
+  await open();
+  await pick("kb-new-sharing-scope", "any");
+  agent.next.set("PUT /api/scopes/topics/secret", () => reply(500, { error: "the profile is locked" }));
+  await keep("secret", "Hush");
+  assert.deepEqual(choices(), ["Close", "Save sharing"]);
+  await saving();
+  assert.deepEqual(choices(), ["Close", "New topic", "Open topic"]);
+  dialog.close();
+  console.log("ok: once it saved a topic, New topic opens it, starts another or closes");
+}
+
 async function refusalCases() {
   await start({ notes: "Old notes" });
   agent.topics.get("notes").sharing = { scope: "private", why: "chosen" };
@@ -376,12 +685,12 @@ async function refusalCases() {
   // Nothing filled in: each field says what it needs, and the first has the focus.
   await open();
   await saving();
-  assert.ok(problem("kb-new-name").startsWith("Name: Name the topic with letters"));
-  assert.equal(problem("kb-new-text"), "Text: Write the topic's text.");
+  assert.ok(problem("kb-new-name").startsWith("Use letters, digits"));
+  assert.equal(problem("kb-new-text"), "Write the topic's text.");
   assert.equal(document.activeElement, $("#kb-new-name"));
   assert.equal($("#kb-new-name").getAttribute("aria-invalid"), "true");
   await type($("#kb-new-name"), "owner-decisions");
-  assert.ok(problem("kb-new-name").startsWith("Name: owner-decisions is kept for"));
+  assert.ok(problem("kb-new-name").startsWith("owner-decisions is kept for"));
   assert.deepEqual(agent.sent, [], "nothing was sent");
 
   // A name that exists: its own sharing shows, and it asks before replacing, on Cancel.
@@ -413,7 +722,7 @@ async function refusalCases() {
   await type(text(), "The plan");
   agent.topics.set("plan", { text: "Another", sharing: { scope: "any", why: "chosen" } });
   await saving();
-  assert.equal(problem("kb-new-name"), "Name: There is a topic plan already. Save again to replace it, or choose another name.");
+  assert.equal(problem("kb-new-name"), "There is a topic plan already. Save again to replace it, or choose another name.");
   assert.equal(document.activeElement, $("#kb-new-name"));
   assert.equal(agent.topics.get("plan").text, "Another");
   done = saving();
@@ -429,7 +738,7 @@ async function refusalCases() {
   await type($("#kb-new-link"), "https://example.com/gone");
   agent.next.set("POST /api/kb/my-file/from", () => reply(400, { error: "The link can't be used: HTTP 404 <b>gone</b>", field: "link" }));
   await saving();
-  assert.equal(problem("kb-new-link"), "Link: The link can't be used: HTTP 404 <b>gone</b>");
+  assert.equal(problem("kb-new-link"), "The link can't be used: HTTP 404 <b>gone</b>");
   assert.equal($("#kb-new-link-problem").children.length, 0, "inert text");
   assert.deepEqual([$("#kb-new-name").value, $("#kb-new-link").value], ["my-file", "https://example.com/gone"]);
   assert.equal(document.activeElement, $("#kb-new-link"));
@@ -441,7 +750,7 @@ async function refusalCases() {
     field: "origin",
   }));
   await saving();
-  assert.ok(problem("kb-new-name").startsWith("Name: 'my-file' comes from Microsoft 365"), problem("kb-new-name"));
+  assert.ok(problem("kb-new-name").startsWith("'my-file' comes from Microsoft 365"), problem("kb-new-name"));
   assert.equal(problem("kb-new-link"), "");
   assert.equal(document.activeElement, $("#kb-new-name"));
   // Words that name no field show above the buttons.
@@ -498,7 +807,7 @@ async function refusalCases() {
   assert.deepEqual(toasts, ["error: Topic draft wasn't saved: The guide's fix is 'reboot', which isn't a known check."]);
   await open();
   assert.deepEqual([$("#kb-new-name").value, text().value], ["draft", "A draft"]);
-  assert.equal(problem("kb-new-text"), "Text: The guide's fix is 'reboot', which isn't a known check.");
+  assert.equal(problem("kb-new-text"), "The guide's fix is 'reboot', which isn't a known check.");
   console.log("ok: New topic asks before it replaces, shows a refusal by its field and says when only the sharing failed");
 }
 
@@ -584,7 +893,7 @@ async function filterCases() {
   console.log("ok: the Knowledge list's filter keeps its words, drops late answers and says when nothing matches");
 }
 
-const cases = { topic: topicCases, refusals: refusalCases, filter: filterCases };
+const cases = { topic: topicCases, source: sourceCases, messages: messageCases, refusals: refusalCases, saved: savedCases, filter: filterCases };
 const wanted = process.argv[2] ? [process.argv[2]] : Object.keys(cases);
 (async () => {
   for (const name of wanted) {
