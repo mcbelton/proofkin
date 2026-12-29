@@ -171,7 +171,7 @@ async function openGuide(id, name, route) {
   assert.equal(document.activeElement, $("#setup-guide-h"), "focus goes to the guided steps");
   if (route.startsWith("#settings/")) {
     assert.equal($("#settings").hidden, false);
-    assert.equal($(`#${route.slice(1).replace("/", "-")}`).hidden, false, `${route}'s section shows under the steps`);
+    assert.equal($(`#settings-${route.split("/")[1]}`).hidden, false, `${route}'s section shows under the steps`);
   } else {
     assert.equal($("#settings").hidden, true);
     assert.equal($(".layout").hidden, false);
@@ -371,7 +371,7 @@ async function main() {
     S.renderPeerReviews();
     redraw();
     expectItem("approvals", name, false, "Off", "a peer on the allowlist to review for and a repository it reviews, with Approve chosen");
-    await openGuide("approvals", name, "#settings/agent");
+    await openGuide("approvals", name, "#settings/agent/pull-request-reviews");
     assert.equal(stepGo("approvals", 3).disabled, true, "Review for lists the allowlist's peers");
     listen("#add-peer-btn", "add peer");
     await doStep("approvals", 1);
@@ -384,7 +384,7 @@ async function main() {
     redraw();
     assert.equal(guideSteps()[0].getAttribute("data-done"), "true");
     await doStep("approvals", 2);
-    assert.equal(hash, "#settings/agent");
+    assert.equal(hash, "#settings/agent/pull-request-reviews");
     assert.equal(document.activeElement, $("#peer-reviews-repo"));
     await doStep("approvals", 3);
     assert.equal(document.activeElement.getAttribute("value"), "carol");

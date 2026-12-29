@@ -95,7 +95,10 @@ not from a standard; where a number is WCAG's, it says so.
 - Configuration lives on the **Settings** page (ui/settings.js, `#settings`), not on the
   main page: the main page is for the peers, the feed, the composer and the tasks. Where
   the main page needs a setting it links to its section (`<a href="#settings/github">Set
-  up GitHub</a>`), never to a copy of the control. A new setting goes in its section's
+  up GitHub</a>`), or to one setting's card in it when it means that one
+  (`#settings/agent/delegate`: the section, then the card's `data-setting`), never to a copy
+  of the control. Leaving Settings gives the focus back to the link that opened it. A new
+  setting goes in its section's
   `.settings-section` in ui/index.html as a box with `data-setting="<id>"`, an `h3` that
   names it and a `.setting-about` slot, plus an entry in `SETTINGS` (ui/settings.js) with
   its section, name, what it does in one plain sentence, words a search should find it by

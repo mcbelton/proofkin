@@ -986,8 +986,8 @@ function settingRead(key, read, shown = false) {
   return read();
 }
 
-/** A task card needs this setting even outside Settings. Follow its events from now on,
- * sharing the current visit's read if it already started (#3182). */
+/** A task card or the Schedules panel needs this setting even outside Settings. Follow its
+ * events from now on, sharing the current visit's read if it already started (#3182). */
 function settingWanted(key, read, value) {
   const tasks = (settingRead.tasks ??= new Map());
   const before = tasks.get(key);
