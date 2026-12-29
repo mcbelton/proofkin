@@ -577,7 +577,9 @@ async fn provider_failure_resumes_on_an_evaluated_route_and_signs_and_audits_the
 
     assert_eq!(model.called_routes(), passing_pair());
     let calls = model.calls.lock().unwrap();
-    assert!(calls[0].activity && !calls[1].activity);
+    // Claude's run has a reporter too: it counts the machine's sleeps, and a stopped run's
+    // session is waited for through it (#4360).
+    assert!(calls[0].activity && calls[1].activity);
     let resumed = &calls[1].task.prompt;
     for text in [
         "Your previous attempt at this task stopped before you finished",
