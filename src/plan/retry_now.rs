@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -224,23 +225,114 @@ impl Retried {
 
 type KeepRetries = Arc<dyn Fn(&Retries, &[String]) + Send + Sync>;
 
-/// A step asked to be tried again now, with where its run answers: what it is tried again
-/// with, once that is kept, or why not.
-pub(super) type Asked = (
-    String,
-    tokio::sync::oneshot::Sender<Result<Retried, NotEligible>>,
-);
+/// What came of an ask to try a step again now: what it is tried again with, once that is
+/// kept, or why not.
+type Outcome = Result<Retried, NotEligible>;
+
+/// A step asked to be tried again now, with where its run answers.
+pub(super) type Asked = (String, Answer);
+
+/// A step asked to be tried again now, until its run answers. Each ask for it meanwhile joins
+/// it, so its run tries it again once.
+struct Waiting {
+    run: String,
+    step: String,
+    /// When its run took it.
+    taken: Option<SystemTime>,
+    /// When each ask came, with where it is answered. One whose request ended stays.
+    asks: Vec<(SystemTime, tokio::sync::oneshot::Sender<Outcome>)>,
+}
+
+/// Where a run answers the asks for a step it took. Dropped unanswered, they are refused: its
+/// run ended.
+#[derive(Debug)]
+pub(super) struct Answer {
+    retries: RunRetries,
+    step: Option<String>,
+}
+
+impl Answer {
+    /// Answers with `outcome`: true when a request still waited for it.
+    pub(super) fn send(mut self, outcome: Outcome) -> bool {
+        self.answer(outcome)
+    }
+
+    fn answer(&mut self, outcome: Outcome) -> bool {
+        let Some(step) = self.step.take() else {
+            return false;
+        };
+        let waiting = {
+            let mut asks = self.retries.asks.lock().unwrap();
+            asks.as_mut().and_then(|asks| {
+                let at = asks.iter().position(|waiting| waiting.step == step)?;
+                Some(asks.remove(at))
+            })
+        };
+        waiting.is_some_and(|waiting| self.retries.settle(waiting, &outcome))
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        self.answer(Err(NotEligible::RunEnded));
+    }
+}
+
+/// The boss's log line of an ask to try step `step` of run `run` again now, which came at
+/// `came`, which the run took at `taken`, if it did, and which was answered with `answer`. The
+/// names are as the request gave them, so they are escaped to stay on the line.
+fn log_line(
+    run: &str,
+    step: &str,
+    came: SystemTime,
+    taken: Option<SystemTime>,
+    answer: &str,
+) -> String {
+    let time = |at: SystemTime| {
+        chrono::DateTime::<chrono::Local>::from(at).format("%Y-%m-%d %H:%M:%S%.3f")
+    };
+    let taken = match taken {
+        Some(at) => format!("taken {}", time(at)),
+        None => "never taken".to_owned(),
+    };
+    format!(
+        "try again now, run {} step {}: asked {}, {taken}, answer: {answer}",
+        run.escape_debug(),
+        step.escape_debug(),
+        time(came)
+    )
+}
+
+/// What [`log_line`] says the answer was.
+fn answer_text(outcome: &Outcome) -> String {
+    match outcome {
+        Ok(retried) => format!("tried again with timeout={}", timeout_text(retried.timeout)),
+        Err(why) => format!("refused: {why}"),
+    }
+}
+
+/// The boss's log line of an ask refused with `why`, which the run never took.
+pub(crate) fn refused_line(
+    run: &str,
+    step: &str,
+    came: SystemTime,
+    why: &dyn std::fmt::Display,
+) -> String {
+    log_line(run, step, came, None, &format!("refused: {why}"))
+}
 
 /// A plan run's [`Retries`]: its owner asks to try a step again now, its runner does it. Each
 /// change is handed to the function [`RunRetries::set_keep`] gave, with the steps it made wait
-/// again, if any, so both are kept at once.
+/// again, if any, so both are kept at once. Each ask is logged once its outcome is known.
 #[derive(Clone)]
 pub struct RunRetries {
     tx: Arc<tokio::sync::watch::Sender<Retries>>,
     changing: Arc<Mutex<()>>,
     keep: Arc<Mutex<Option<KeepRetries>>>,
-    /// The steps asked to be tried again now, not taken yet; none once its run takes no more.
-    asks: Arc<Mutex<Option<Vec<Asked>>>>,
+    /// The steps asked to be tried again now, not answered yet; none once its run takes no
+    /// more.
+    asks: Arc<Mutex<Option<Vec<Waiting>>>>,
+    log: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl std::fmt::Debug for RunRetries {
@@ -263,6 +355,7 @@ impl RunRetries {
             changing: Arc::default(),
             keep: Arc::default(),
             asks: Arc::new(Mutex::new(Some(Vec::new()))),
+            log: Arc::new(|line| eprintln!("{line}")),
         }
     }
 
@@ -280,30 +373,98 @@ impl RunRetries {
         *self.keep.lock().unwrap() = Some(Arc::new(keep));
     }
 
-    /// Asks its run to try step `id` again now: the run does it if the step is eligible then
-    /// (see [`eligible`]). Answered once the run took it: what it is tried again with, that
-    /// kept, or why not; [`NotEligible::RunEnded`] once the run takes no more asks.
-    pub async fn ask(&self, id: &str) -> Result<Retried, NotEligible> {
+    /// Asks its run, `run`, to try step `id` again now: the run does it if the step is eligible
+    /// then (see [`eligible`]). Answered once the run took it: what it is tried again with,
+    /// that kept, or why not; [`NotEligible::RunEnded`] once the run takes no more asks. None
+    /// when the run didn't answer within `wait`: the ask stays, and the run takes it at its
+    /// next look. An ask for a step already asked for joins that one.
+    pub async fn ask_within(
+        &self,
+        run: &str,
+        id: &str,
+        wait: Duration,
+    ) -> Result<Option<Retried>, NotEligible> {
+        let came = SystemTime::now();
         let (answer, answered) = tokio::sync::oneshot::channel();
-        {
-            let mut asks = self.asks.lock().unwrap();
-            let Some(asks) = asks.as_mut() else {
-                return Err(NotEligible::RunEnded);
-            };
-            asks.push((id.to_owned(), answer));
+        let open = match self.asks.lock().unwrap().as_mut() {
+            Some(asks) => {
+                match asks.iter_mut().find(|waiting| waiting.step == id) {
+                    Some(waiting) => waiting.asks.push((came, answer)),
+                    None => asks.push(Waiting {
+                        run: run.to_owned(),
+                        step: id.to_owned(),
+                        taken: None,
+                        asks: vec![(came, answer)],
+                    }),
+                }
+                true
+            }
+            None => false,
+        };
+        if !open {
+            let refused = NotEligible::RunEnded;
+            (self.log)(&refused_line(run, id, came, &refused));
+            return Err(refused);
         }
         self.tx.send_modify(|_| {});
-        answered.await.unwrap_or(Err(NotEligible::RunEnded))
+        match tokio::time::timeout(wait, answered).await {
+            Ok(outcome) => outcome.unwrap_or(Err(NotEligible::RunEnded)).map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// [`RunRetries::ask_within`], for as long as the run takes.
+    #[cfg(test)]
+    pub(super) async fn ask(&self, id: &str) -> Outcome {
+        let answered = self.ask_within("run-1", id, Duration::MAX).await?;
+        Ok(answered.expect("the wait never ends"))
+    }
+
+    /// Takes the asks as a look of the run of `plan` does, its steps in `states`: how many
+    /// steps it tried again.
+    #[cfg(test)]
+    pub(crate) fn look(&self, plan: &Plan, states: &mut BTreeMap<String, StepState>) -> usize {
+        let mut tried = 0;
+        for (id, answer) in self.take_asks() {
+            let outcome = retry(plan, states, &self.now(), &id);
+            if let Ok(retried) = &outcome {
+                self.retried(&id, retried.clone());
+                tried += 1;
+            }
+            answer.send(outcome);
+        }
+        tried
     }
 
     /// The steps asked to be tried again now, once.
     pub(super) fn take_asks(&self) -> Vec<Asked> {
-        self.asks
-            .lock()
-            .unwrap()
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default()
+        let now = SystemTime::now();
+        let mut asks = self.asks.lock().unwrap();
+        asks.iter_mut()
+            .flatten()
+            .filter(|waiting| waiting.taken.is_none())
+            .map(|waiting| {
+                waiting.taken = Some(now);
+                let answer = Answer {
+                    retries: self.clone(),
+                    step: Some(waiting.step.clone()),
+                };
+                (waiting.step.clone(), answer)
+            })
+            .collect()
+    }
+
+    /// Logs and answers each ask of `waiting` with `outcome`: true when a request still waited
+    /// for it.
+    fn settle(&self, waiting: Waiting, outcome: &Outcome) -> bool {
+        let mut heard = false;
+        let said = answer_text(outcome);
+        for (came, answer) in waiting.asks {
+            let (run, step) = (&waiting.run, &waiting.step);
+            (self.log)(&log_line(run, step, came, waiting.taken, &said));
+            heard |= answer.send(outcome.clone()).is_ok();
+        }
+        heard
     }
 
     /// Its run takes no more asks, if none waits to be taken: true then. Each asked later is
@@ -320,8 +481,8 @@ impl RunRetries {
     /// Its run takes no more asks: those not taken yet are refused, its run having ended.
     pub(super) fn close(&self) {
         let left = self.asks.lock().unwrap().take();
-        for (_, answer) in left.into_iter().flatten() {
-            let _ = answer.send(Err(NotEligible::RunEnded));
+        for waiting in left.into_iter().flatten() {
+            self.settle(waiting, &Err(NotEligible::RunEnded));
         }
     }
 
@@ -374,7 +535,7 @@ mod tests {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|asks| asks.iter().any(|(step, _)| step == id))
+            .is_some_and(|asks| asks.iter().any(|waiting| waiting.step == id))
         {
             tokio::task::yield_now().await;
         }
@@ -397,7 +558,7 @@ mod tests {
         };
         let [(step, answer)] = <[Asked; 1]>::try_from(retries.take_asks()).unwrap();
         assert_eq!(step, "a");
-        answer.send(Ok(tried.clone())).unwrap();
+        assert!(answer.send(Ok(tried.clone())), "its request waits for it");
         assert_eq!(first.await.unwrap(), Ok(tried));
 
         let left = asking(&retries, "b").await;
@@ -409,5 +570,175 @@ mod tests {
         assert!(idle.close_if_none_asked());
         assert_eq!(idle.ask("a").await, Err(NotEligible::RunEnded));
         assert!(idle.take_asks().is_empty());
+    }
+
+    /// How long an ask waits for its run in these tests, and the page's own limit.
+    const WAIT: Duration = Duration::from_secs(3);
+    const PAGE_LIMIT: Duration = Duration::from_secs(15);
+
+    /// A run whose step a its timeout=1h cancelled after 3 edits, b skipped behind it, with the
+    /// lines its retries log and the steps each change it kept made wait again.
+    struct FakeRun {
+        plan: Plan,
+        states: BTreeMap<String, StepState>,
+        retries: RunRetries,
+        lines: Arc<Mutex<Vec<String>>>,
+        kept: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl FakeRun {
+        fn new() -> Self {
+            let states = serde_json::json!({
+                "a": {
+                    "status": "failed",
+                    "peer": "w",
+                    "error": "cancelled: it took longer than its timeout=1h",
+                },
+                "b": { "status": "skipped", "reason": "a failed" },
+            });
+            let work = CutWork {
+                peer: "w".into(),
+                task_id: Some(7),
+                edits: 3,
+                files: Vec::new(),
+            };
+            let mut retries = RunRetries::new(Retries {
+                cut: BTreeMap::from([("a".to_owned(), work)]),
+                ..Retries::default()
+            });
+            let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+            let log = lines.clone();
+            retries.log = Arc::new(move |line| log.lock().unwrap().push(line.to_owned()));
+            let kept: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+            let keep = kept.clone();
+            retries.set_keep(move |_, again| keep.lock().unwrap().push(again.to_vec()));
+            Self {
+                plan: Plan::parse("a @w:app timeout=1h Build it\nb after a @w:app Then").unwrap(),
+                states: serde_json::from_value(states).unwrap(),
+                retries,
+                lines,
+                kept,
+            }
+        }
+
+        fn look(&mut self) -> usize {
+            self.retries.look(&self.plan, &mut self.states)
+        }
+
+        /// The one line logged since the last look at them.
+        fn line(&self) -> String {
+            let mut lines = self.lines.lock().unwrap();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            lines.remove(0)
+        }
+    }
+
+    /// The time after `word` in log line `line`.
+    fn time_after(line: &str, word: &str) -> chrono::NaiveDateTime {
+        let (_, rest) = line.split_once(word).unwrap_or_else(|| panic!("{line}"));
+        let time = rest.split(',').next().unwrap();
+        chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S%.3f")
+            .unwrap_or_else(|e| panic!("{e}: {line}"))
+    }
+
+    /// Issue #4431: a run busy for longer than the page waits doesn't keep an ask's request
+    /// waiting: it is told in time that the ask waits. The ask stays with the run, which takes
+    /// it at its next look, tries the step again once and keeps that.
+    #[tokio::test(start_paused = true)]
+    async fn an_ask_a_busy_run_takes_late_is_told_so_in_time_and_retried_once() {
+        let mut run = FakeRun::new();
+        let retries = run.retries.clone();
+        let busy = tokio::spawn(async move {
+            tokio::time::sleep(PAGE_LIMIT * 2).await;
+            (run.look(), run.look(), run)
+        });
+        let asked = tokio::time::Instant::now();
+        assert_eq!(retries.ask_within("run-1", "a", WAIT).await, Ok(None));
+        assert!(asked.elapsed() < PAGE_LIMIT, "{:?}", asked.elapsed());
+        assert_eq!(retries.of("a"), None, "the run is still busy");
+
+        let (first, second, run) = busy.await.unwrap();
+        assert_eq!((first, second), (1, 0));
+        assert_eq!(*run.kept.lock().unwrap(), [["a", "b"]]);
+        assert_eq!(retries.of("a").unwrap().timeout, 7200);
+        assert!(matches!(run.states["a"], StepState::Waiting));
+        run.line();
+    }
+
+    /// Issue #4431: asks for a step already asked for join that ask, whether its request was
+    /// told that it waits, still waits, or the run took it and hasn't answered yet: the run
+    /// tries the step again once, and each request still waiting gets its one answer.
+    #[tokio::test(start_paused = true)]
+    async fn asks_for_a_step_already_asked_for_join_it_and_retry_it_once() {
+        let mut run = FakeRun::new();
+        let retries = run.retries.clone();
+        let ask = || retries.ask_within("run-1", "a", WAIT);
+        assert_eq!(ask().await, Ok(None));
+        let (second, third, tried) = tokio::join!(ask(), ask(), async { run.look() });
+        assert_eq!(tried, 1);
+        assert_eq!(second.unwrap().unwrap().timeout, 7200);
+        assert_eq!(third.unwrap(), retries.of("a"));
+        assert_eq!(run.look(), 0);
+        assert_eq!(run.kept.lock().unwrap().len(), 1);
+        assert_eq!(run.lines.lock().unwrap().len(), 3, "a line for each ask");
+
+        let mut run = FakeRun::new();
+        let retries = run.retries.clone();
+        let first = asking(&retries, "a").await;
+        let [(_, answer)] = <[Asked; 1]>::try_from(retries.take_asks()).unwrap();
+        let (joined, ()) = tokio::join!(retries.ask("a"), async {
+            assert_eq!(run.look(), 0, "it is taken already");
+            answer.send(Err(NotEligible::NoProgress));
+        });
+        assert_eq!(joined, Err(NotEligible::NoProgress));
+        assert_eq!(first.await.unwrap(), Err(NotEligible::NoProgress));
+        assert!(retries.close_if_none_asked());
+    }
+
+    /// Issue #4431: the boss logs a line for each ask once its outcome is known, its request
+    /// over or not: its run and step, when it came, when the run took it, and the answer: that
+    /// the step is tried again, a refusal, or that the run ended before it took it.
+    #[tokio::test(start_paused = true)]
+    async fn each_ask_is_logged_with_when_it_came_when_it_was_taken_and_its_answer() {
+        let mut run = FakeRun::new();
+        let retries = run.retries.clone();
+        let ask = || retries.ask_within("run-1", "a", WAIT);
+        assert_eq!(ask().await, Ok(None));
+        assert!(run.lines.lock().unwrap().is_empty(), "no outcome yet");
+        // The logged times are the real clock's, to the millisecond.
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(run.look(), 1);
+        let tried = run.line();
+        assert!(
+            tried.starts_with("try again now, run run-1 step a: asked "),
+            "{tried}"
+        );
+        let (came, taken) = (time_after(&tried, "asked "), time_after(&tried, "taken "));
+        assert!(came < taken, "{tried}");
+        assert!(
+            tried.ends_with(", answer: tried again with timeout=2h"),
+            "{tried}"
+        );
+
+        // It already waits to run again: a late refusal.
+        assert_eq!(ask().await, Ok(None));
+        assert_eq!(run.look(), 0);
+        let refused = run.line();
+        time_after(&refused, "asked ");
+        time_after(&refused, "taken ");
+        assert!(
+            refused.contains(", answer: refused: it didn't time out"),
+            "{refused}"
+        );
+
+        let never = ", never taken, answer: refused: its run already ended";
+        assert_eq!(ask().await, Ok(None));
+        retries.close();
+        let ended = run.line();
+        time_after(&ended, "asked ");
+        assert!(ended.contains(never), "{ended}");
+        assert_eq!(ask().await, Err(NotEligible::RunEnded));
+        let late = run.line();
+        assert!(late.contains(never), "{late}");
     }
 }

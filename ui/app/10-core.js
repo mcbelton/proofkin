@@ -1273,7 +1273,8 @@ async function openNewLink(e) {
  * approval (#2349), under /api/develop/approvals/ or /api/approvals/, is too: a lead's approval
  * answers at once, its change made by the agent, but rejecting one, or answering a peer's,
  * reaches it. Cancelling a task or a plan's run, DELETE /api/tasks/{id}, is too: it answers once
- * the peers told to stop its work confirm it, up to 20 s (#2620). */
+ * the peers told to stop its work confirm it, up to 20 s (#2620). So is Try again now (#4431):
+ * the boss answers within a few seconds, but the request may wait in the browser first. */
 function requestLimit(path) {
   const route = path.split("?")[0];
   if (/^\/api\/(shares\/[^/]+\/checks\/try|checks\/run)$/.test(route)) return 0;
@@ -1288,6 +1289,7 @@ function requestLimit(path) {
     /^\/api\/(develop\/)?approvals\//,
     /^\/api\/(repos|new-repo|repo-connect|repo-accounts|tracker|github|sign-in|pr|plugins|plugin-preview|mcp|workiq|kb\/import|attachments|documents|previews|connect)(\/|$)/,
     /^\/api\/runs\/[^/]+\/(pull-request|perf\/issues|resume)$/, /^\/api\/start\/(repos|folder)$/,
+    /^\/api\/runs\/[^/]+\/steps\/[^/]+\/retry-now$/,
     /^\/api\/kb\/[^/]+\/from$/, /^\/api\/shares\/[^/]+\/checks\/proposed$/, /^\/api\/workers(\/[^/]+\/(start|models))?$/, /^\/api\/peers\/upgrade$/,
   ];
   return slow.some((re) => re.test(route)) ? 10 * 60 * 1000 : 15000;
@@ -1308,8 +1310,8 @@ function requestTimeoutMessage(path, limit) {
 /** fetch(path, options) for a request a button waits on (#2020): past `limit` (in ms; 0 for
  * none) it is cancelled, so the browser never sends it later, and reports what waited and for
  * how long. A factory job may already be running independently of the request, so the report
- * never blames a connection (#3496). One no answer came back to fails with UNREACHABLE, and
- * one the page cancelled (options.signal) stays cancelled. */
+ * never blames a connection (#3496), and its error is marked `late`. One no answer came back to
+ * fails with UNREACHABLE, and one the page cancelled (options.signal) stays cancelled. */
 async function limitedFetch(path, options = {}, limit = requestLimit(path)) {
   const { signal, ...rest } = options;
   const controller = new AbortController();
@@ -1321,7 +1323,7 @@ async function limitedFetch(path, options = {}, limit = requestLimit(path)) {
   try {
     return await fetch(path, { ...rest, signal: controller.signal });
   } catch (err) {
-    if (late) throw new Error(requestTimeoutMessage(path, limit));
+    if (late) throw Object.assign(new Error(requestTimeoutMessage(path, limit)), { late: true });
     if (err?.name === "AbortError") throw err;
     throw new Error(UNREACHABLE);
   } finally {

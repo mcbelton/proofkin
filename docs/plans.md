@@ -1266,7 +1266,12 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
     cancelled. A step that failed for another reason, such as a check that found a problem, or
     one that timed out with nothing done, doesn't offer it, and the action refuses it with the
     reason, which the card shows; use **Try again when the run stops** or resume it by hand for
-    those.
+    those. The boss answers **Try again now** within a few seconds (#4431); where the run's
+    files already decide the refusal, it refuses at once, as above. When the run hasn't taken
+    the ask yet, the card says the step was asked and changes when the run takes it. The page
+    waits up to 10 minutes for the boss's answer. If it stops waiting, the card says the boss
+    may still try the step again, without the button, until the step's state changes (#4431).
+    The boss logs one line for each ask: when it came, when the run took it and its answer.
 - While a run goes on, a step of it that failed can't run again yet, but you can queue its
   resume (#2961): `POST /api/runs/{id}/queued-resume` takes the same body as
   `POST /api/runs/{id}/resume` and names at least one failed step. It is refused for a step
@@ -1292,8 +1297,13 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
 - While a run goes on, `POST /api/runs/{id}/steps/{step}/retry-now` tries its failed step
   again now, in the run (#2962): the step runs again from the work its member kept, with
   twice the timeout that cancelled it, and the steps skipped behind it wait again. It
-  answers once the run has taken the step and kept that, with the `timeout_secs` that
-  cancelled it and the `next_timeout_secs` it runs with.
+  answers within a few seconds (#4431). Once the run has taken the step and kept that, the
+  answer has the `timeout_secs` that cancelled it and the `next_timeout_secs` it runs with.
+  When the run doesn't take it within those seconds, the answer is 202 with
+  `{"asked": true, "message": "Asked: the run takes it at its next look"}`: the ask stays
+  with the run, which takes it at its next look, and asking again meanwhile joins it. The
+  boss's log has a line for each ask, refused ones too, with when it came, when the run took
+  it (or `never taken`) and the answer.
   It is refused with an `error` that says why and a `reason`: `not_timed_out` or
   `no_progress` (400) for a step that failed another way or made no progress first,
   `run_ended` (409) once the run has stopped, or stops before it takes the step (resume it

@@ -2,8 +2,11 @@
 // made progress (its `retry.now`), offers Try again now next to Try again when the run stops.
 // It says it runs the step with twice its time, and POSTs /api/runs/ID/steps/STEP/retry-now;
 // the agent's refusal shows on the card, in its words. A step that failed its check doesn't
-// offer it. app.js's taskNode runs on the small fake page of tests/fake-page.cjs, with the
-// agent's answers played by a fake fetch. tests/ui.rs runs this with node.
+// offer it. The page waits as long as the boss may take (#4431); when the run hasn't taken the
+// ask yet (202), or the page stopped waiting, the card says so, without the button, until the
+// step's state changes. app.js's taskNode runs on the small fake page of tests/fake-page.cjs,
+// with the agent's answers played by a fake fetch and the time by a fake clock. tests/ui.rs
+// runs this with node.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -20,7 +23,28 @@ const toasts = [];
 let answer = () => assert.fail("no request was expected");
 const list = document.createElement("ol");
 list.setAttribute("id", "task-list");
-const sandbox = Object.assign(loadApp({}, statement("const STATUS_TEXT ="), statement("const WAITING_ON =")), {
+// Timers that run only as the test moves the time on.
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+let now = 0;
+let nextTimer = 1;
+const timers = new Map();
+const clock = {
+  setTimeout: (fn, ms) => {
+    timers.set(nextTimer, { fn, at: now + ms });
+    return nextTimer++;
+  },
+  clearTimeout: (id) => timers.delete(id),
+};
+async function advance(ms) {
+  await settle();
+  now += ms;
+  for (const [id, timer] of [...timers].sort(([, a], [, b]) => a.at - b.at)) {
+    if (timer.at > now || !timers.delete(id)) continue;
+    timer.fn();
+  }
+  await settle();
+}
+const sandbox = Object.assign(loadApp({ ...clock }, statement("const STATUS_TEXT ="), statement("const WAITING_ON =")), {
   document, Node, HTMLElement: Element, CSS: { escape: (s) => s },
   signIn: Promise.resolve(), authLost: false, token: "token",
   SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
@@ -32,7 +56,7 @@ const sandbox = Object.assign(loadApp({}, statement("const STATUS_TEXT ="), stat
   },
   toast: (text) => toasts.push(text),
   state: { tasks: [], runs: [], peers: [] },
-  openResults: new Map(), stepRetryRequests: new Set(), stepRetryErrors: new Map(),
+  openResults: new Map(), stepRetryRequests: new Set(), stepRetryErrors: new Map(), pauseRequests: new Map(),
   stamp: (ms) => `T${ms}`, duration: () => "1 h 15 min", providerLabel: () => "Copilot",
   promptNode: () => null, reviewText: () => "", icon: () => null, ICONS: {}, openRun: () => {},
   // The failed steps' cards of the plan, its run going on, as Tasks draws them.
@@ -185,8 +209,196 @@ async function lastActionAndNewerWordCases() {
   assert.equal(nowButton().textContent, "Try again now, with twice the time");
 }
 
-offeredCases().then(notOfferedCases).then(refusedCases).then(lastActionAndNewerWordCases).then(() => {
-  console.log("ok: Try again now shows for a step its timeout cancelled after progress, asks the agent, and shows its refusal");
+// ---------- a boss that answers late (#4431) ----------
+const PATH = "/api/runs/r5/steps/close/retry-now";
+const MINUTES = 60 * 1000;
+const ASKED = "Asked: the run takes it at its next look";
+const MAY_STILL = "The boss may still try step close again: its card changes when it does";
+const said = (id = 2) => card(id).querySelector(".step-retry-asked");
+
+/** Plays the boss from here on: Try again now waits for `reply(status, body)`, and fails once
+ * the page cancels it, as fetch does; a read of step close answers `reads.step`. */
+function slowBoss() {
+  const boss = { reads: { step: null }, signal: null, reply: null };
+  requests.length = 0;
+  sandbox.stepRetryErrors.clear();
+  sandbox.fetch = (p, options = {}) => {
+    const method = options.method ?? "GET";
+    requests.push({ method, path: p });
+    const answered = (status, body) => ({ ok: status < 400, status, statusText: "", json: async () => body });
+    if (method === "GET") {
+      assert.equal(p, "/api/tasks/2");
+      return Promise.resolve(answered(200, structuredClone(boss.reads.step)));
+    }
+    return new Promise((resolve, reject) => {
+      boss.signal = options.signal;
+      boss.reply = (status, body) => resolve(answered(status, body));
+      options.signal.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
+    });
+  };
+  return boss;
+}
+
+/** The boss's live update of step close, drawn with the page's next frame. */
+async function liveUpdate(more = {}) {
+  sandbox.applyEvent({ type: "task", task: { ...structuredClone(sandbox.state.tasks[1]), ...more } });
+  await advance(20);
+}
+const again = { status: "running", started_ms: 10, finished_ms: null, output: null, retry: null };
+const failedAgain = { status: "failed", started_ms: 10, finished_ms: 20, output: timedOut };
+
+function shownRunning() {
+  assert.ok(card().matches(".running"), "the card shows the step running again");
+  assert.match(card().textContent, /Running/);
+  assert.equal(card().querySelector(".step-retry-going"), null);
+  assert.equal(said(), null);
+  assert.equal(card().querySelector(".form-error"), null);
+}
+
+async function answeredLateCase() {
+  const boss = slowBoss();
+  plan(retry("offer", { now: true }));
+  const asking = fire(nowButton(), "click");
+  await advance(20 * 1000);
+  assert.equal(boss.signal.aborted, false, "the page still waits after 20 s");
+  assert.equal(nowButton().textContent, "Trying again…");
+  assert.equal(error(), "");
+  boss.reply(200, { message: "Trying step close again now, from its kept work, with timeout=150m." });
+  await asking;
+  assert.equal(error(), "");
+  assert.equal(said(), null);
+  assert.equal(nowButton(), null);
+  await liveUpdate(again);
+  shownRunning();
+  assert.deepEqual(requests.map((r) => [r.method, r.path]), [["POST", PATH]]);
+}
+
+async function abandonedCase() {
+  const boss = slowBoss();
+  plan(retry("offer", { now: true }));
+  boss.reads.step = { ...structuredClone(sandbox.state.tasks[1]), prompt: "Close the issue" };
+  nowButton().focus();
+  const asking = fire(nowButton(), "click");
+  await advance(10 * MINUTES - 1);
+  assert.equal(boss.signal.aborted, false, "the page waits as long as for other slow requests");
+  await advance(1);
+  await asking;
+  assert.equal(boss.signal.aborted, true);
+  const kept = () => {
+    assert.equal(said().textContent, MAY_STILL);
+    assert.equal(said().getAttribute("role"), "status");
+    assert.equal(error(), "", "not an error");
+    assert.equal(nowButton(), null, "no Try again now while the boss may still do it");
+  };
+  kept();
+  assert.deepEqual(requests.map((r) => [r.method, r.path]), [["POST", PATH], ["GET", "/api/tasks/2"]],
+    "the page reads the step again");
+  assert.equal(sandbox.state.tasks[1].prompt, "Close the issue", "and shows what it read");
+
+  // The same state again, as when another step of the run ends: the line stays.
+  await liveUpdate();
+  kept();
+  await liveUpdate({ retry: retry("offer", { now: true, waits_for: [] }) });
+  kept();
+  await liveUpdate({ retry: retry("automatic", { now: true, automatic_n: 1, automatic_of: 2 }) });
+  kept();
+
+  await liveUpdate(again);
+  shownRunning();
+  // Put back as it was, as when it couldn't start: a new state too, offered again.
+  await liveUpdate({ status: "failed", started_ms: 1, finished_ms: 3, output: timedOut, retry: retry("offer", { now: true }) });
+  assert.equal(said(), null);
+  assert.equal(nowButton().textContent, "Try again now, with twice the time");
+  // It times out again: offered again, as its new state says; not where that doesn't offer it.
+  await liveUpdate({ ...failedAgain, retry: retry("offer", { now: true }) });
+  assert.equal(said(), null);
+  assert.equal(nowButton().textContent, "Try again now, with twice the time");
+  await liveUpdate({ ...failedAgain, retry: retry("offer") });
+  assert.equal(said(), null);
+  assert.equal(nowButton(), null);
+}
+
+async function abandonedThenReadCases() {
+  // The step read again runs already: the line goes at once, with no live update.
+  let boss = slowBoss();
+  plan(retry("offer", { now: true }));
+  boss.reads.step = { ...structuredClone(sandbox.state.tasks[1]), ...again };
+  let asking = fire(nowButton(), "click");
+  await advance(10 * MINUTES);
+  await asking;
+  shownRunning();
+
+  // It ran and timed out again while the page waited: that is a new state, offered again.
+  boss = slowBoss();
+  plan(retry("offer", { now: true }));
+  asking = fire(nowButton(), "click");
+  await liveUpdate({ ...failedAgain, retry: retry("offer", { now: true }) });
+  boss.reads.step = structuredClone(sandbox.state.tasks[1]);
+  await advance(10 * MINUTES);
+  await asking;
+  assert.equal(said(), null);
+  assert.equal(nowButton().textContent, "Try again now, with twice the time");
+}
+
+async function askedCase() {
+  const boss = slowBoss();
+  plan(retry("offer", { now: true }));
+  const toasted = toasts.length;
+  const asking = fire(nowButton(), "click");
+  await advance(5000);
+  // The owner moved on to another control meanwhile: the focus stays there.
+  const elsewhere = document.createElement("button");
+  document.body.append(elsewhere);
+  elsewhere.focus();
+  boss.reply(202, { asked: true, message: ASKED });
+  await asking;
+  assert.equal(document.activeElement, elsewhere);
+  elsewhere.remove();
+  const kept = () => {
+    assert.equal(said().textContent, ASKED);
+    assert.equal(said().getAttribute("role"), "status");
+    assert.equal(error(), "");
+    assert.equal(nowButton(), null);
+  };
+  kept();
+  assert.equal(toasts.length, toasted, "said once, on the card");
+  await liveUpdate();
+  kept();
+  await liveUpdate(again);
+  shownRunning();
+  assert.deepEqual(requests.map((r) => [r.method, r.path]), [["POST", PATH]]);
+}
+
+async function refusedLateCase() {
+  // A refusal shows as ever, however late, with the button and no other line.
+  for (const status of [400, 404, 409]) {
+    const boss = slowBoss();
+    plan(retry("offer", { now: true }));
+    const asking = fire(nowButton(), "click");
+    await advance(20 * 1000);
+    boss.reply(status, { error: `refused with ${status}` });
+    await asking;
+    assert.equal(error(), `refused with ${status}`);
+    assert.equal(said(), null);
+    assert.equal(nowButton().textContent, "Try again now, with twice the time");
+    assert.deepEqual(requests.map((r) => [r.method, r.path]), [["POST", PATH]]);
+  }
+}
+
+async function lateBossCases() {
+  // The other cards as before, and step close's whatever its state.
+  sandbox.renderTasks = () => list.replaceChildren(...sandbox.state.tasks
+    .filter((t) => t.id === 2 || t.status === "failed").map((t) => sandbox.taskNode(t, true)));
+  sandbox.renderLive = () => {};
+  await answeredLateCase();
+  await abandonedCase();
+  await abandonedThenReadCases();
+  await askedCase();
+  await refusedLateCase();
+}
+
+offeredCases().then(notOfferedCases).then(refusedCases).then(lastActionAndNewerWordCases).then(lateBossCases).then(() => {
+  console.log("ok: Try again now shows for a step its timeout cancelled after progress, asks the agent, shows its refusal, and says when the boss may still do it");
 }, (err) => {
   console.error(err);
   process.exit(1);
