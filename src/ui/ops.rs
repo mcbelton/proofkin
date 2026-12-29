@@ -332,12 +332,17 @@ pub(super) async fn apply_plan_conventions(
     let tracker_repo = tracker::plans_repository(&profile, &plan, &repos)
         .ok()
         .flatten();
-    let conventions = crate::plan::conventions::Linked::of(&profile);
+    let conventions = crate::plan::conventions::Linked::of_plan(&profile, &plan);
     let applied = conventions.apply_all(&text, "", &peers, &squads, tracker_repo.as_deref());
     let mut notes = applied.notes;
-    for why in &conventions.left_out {
-        notes.push(format!("Plan conventions left out: {why}"));
+    // For a plan in a project, these have what was left out too.
+    let unread = conventions.unread_notes();
+    if unread.is_empty() {
+        for left in &conventions.left_out {
+            notes.push(format!("Plan conventions left out: {}", left.why));
+        }
     }
+    notes.extend(unread.into_iter().map(|problem| problem.message));
     // A plan they change nothing in comes back as it was sent.
     let text = if applied.text == text {
         body.text
@@ -425,6 +430,13 @@ impl<'a> PlanCheck<'a> {
         // read below, as the repositories have them now (#1576).
         let clones = match shared {
             Some(s) => plan_clones(s, profile, plan, peers, squads).await,
+            // With no web UI, only for a plan in a project, whose repositories' copies may be
+            // long out of date (#4421).
+            None if plan.project.is_some() => {
+                crate::github::clones::Clones::of(profile)
+                    .update_plan(plan, peers, squads)
+                    .await
+            }
             None => Default::default(),
         };
         let skills = profile.skills();
@@ -479,7 +491,7 @@ impl<'a> PlanCheck<'a> {
         // conventions make a plan wait for them. A plan that hasn't started makes none wait (#1593).
         // It includes its steps that run the whole suite where the conventions leave it to CI
         // (#2835), and the pull requests it doesn't open where they ship through them.
-        let mut conventions = crate::plan::conventions::Linked::of(profile);
+        let mut conventions = crate::plan::conventions::Linked::of_plan(profile, plan);
         if let Some(s) = shared {
             conventions.unstarted = s.starting.lock().unwrap().clone();
         }
@@ -491,10 +503,12 @@ impl<'a> PlanCheck<'a> {
             &|folder| profile.config.plan_checks_in(folder),
             tracker_repo.as_deref(),
         ));
+        // Its project's repositories whose conventions weren't read (#4421).
+        problems.extend(conventions.unread_notes());
         // Its steps that change a shared doc their repository's branch doesn't have (#2487).
-        if let Ok(store) = crate::github::RepoStore::load(&profile.repos_path()) {
-            conventions.read_missing_docs(&store).await;
-        }
+        let project = crate::project::named_by(profile, plan);
+        let (store, _) = crate::plan::conventions::Linked::repos_of(profile, project.as_ref());
+        conventions.read_missing_docs(&store).await;
         problems.extend(conventions.missing_doc_notes(plan, peers, squads));
         if let Some(s) = shared {
             let overlaps = plan_overlaps(s, plan, None, tracker_repo.as_deref()).await;
@@ -677,8 +691,16 @@ async fn draft_plan_attached(
             Vec::new()
         }
     };
+    let planned_in = ask.planned_in(&profile, project.as_ref());
     let (mut available, open_issues) = tokio::join!(
-        plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients, &linked),
+        plan_draft::Available::of(
+            &profile,
+            s.agent.peers(),
+            squads,
+            recipients,
+            &linked,
+            planned_in.as_ref(),
+        ),
         open_issues,
     );
     tell_kept_clones(s, &available.clones);
@@ -757,8 +779,16 @@ pub(super) async fn improve_plan(
     let squads = s.squads.lock().unwrap().clone();
     let recipients = crate::plan::Recipients::of(&s.agent, &profile);
     let linked = linked_clones(&s, &profile);
-    let available =
-        plan_draft::Available::of(&profile, s.agent.peers(), squads, recipients, &linked).await;
+    let project = crate::project::named_by(&profile, &Plan::parse_lines(&ask.plan).0);
+    let available = plan_draft::Available::of(
+        &profile,
+        s.agent.peers(),
+        squads,
+        recipients,
+        &linked,
+        project.as_ref(),
+    )
+    .await;
     tell_kept_clones(&s, &available.clones);
     let (executor, own) = factory::executor_for(&s, provider).await?;
     let progress = |line: String| s.send(json!({ "type": "plan-draft", "progress": line }));

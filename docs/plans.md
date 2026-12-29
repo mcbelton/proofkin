@@ -2424,6 +2424,8 @@ lists those that make it wait first, then the shared docs, apart.
   - the playbooks, including `brief` as an example of work outside a code repository.
 - **Plan conventions** of the linked repositories that keep them, which the drafter also
   applies to the plan the model writes ([docs/plan-conventions.md](plan-conventions.md)).
+  A plan in a project gets only those of that project's repositories, including those only
+  peers hold when Connect a repository has a copy of them.
 - **Repository maps** for step folders: one per linked repository, even when several
   folders share it. Each map lists tracked paths, never file contents, at the
   [commit Proofkin checks for plan conventions](plan-conventions.md#where-the-drafter-finds-them),
@@ -2526,21 +2528,23 @@ answers need too. This applies in the editor, in `proofkin plan draft --from FIL
 for changes to a team plan.
 
 Before approval, the draft check compares the result with the last plan you read. It
-names each missing step, claim or `wait:` line and shows both values for each step's
-lower `attempts=` or shorter `timeout=`. It counts default attempts too: one, or two for
-a model joining several steps. A step without a `timeout=` has no time limit, so giving
+names each missing step, claim, `wait:` line or `project:` line and shows both values for
+each step's lower `attempts=` or shorter `timeout=`. It counts default attempts too: one,
+or two for a model joining several steps. A step without a `timeout=` has no time limit, so giving
 it one counts as shortening it, and removing one doesn't. Copilot's own limit doesn't
 count: it is on each attempt, not the whole step.
 
 To ask for one of these changes, name it directly, for example: “Drop step docs,
 claim C-2 and `wait: plan 42`. Set fix attempts=2. Lower review's timeout to 45m.”
-Those changes alone add no warning. Your answers to the model's questions count as your
-note does, and a plain “Yes” asks for the one change its question proposes, as in “Should
-I drop step docs?” Parts you say to keep still warn if they are
+Those changes alone add no warning. A redraft stays in the plan's
+[project](#projects-an-app-of-several-repositories): Proofkin puts back a `project:` line the
+model left out, unless you ask to drop it (“Drop the project line”, “Take it out of project
+shop”). Your answers to the model's questions count as your note does, and a plain “Yes”
+asks for the one change its question proposes, as in “Should I drop step docs?” Parts you say to keep still warn if they are
 missing, as in “Drop step docs and keep step fix and step review.” If the check can't tell you asked for a change,
 it warns rather than guessing. As you edit the draft, the editor compares it again: each
-`dropped_part` warning stays until you restore that step, claim, `wait:` line or limit.
-What you remove yourself adds none. A team plan shows them in the approval request. They don't cause
+`dropped_part` warning stays until you restore that step, claim, `wait:` or `project:`
+line, or limit. What you remove yourself adds none. A team plan shows them in the approval request. They don't cause
 a retry or block **Run plan**. The separate `// decision:` check above still reports
 changed decisions, even ones you asked to change.
 
@@ -2551,7 +2555,11 @@ them and writes the whole plan again, at most 3 tries in all.
 Warnings are kept and shown. The plan starts with a comment naming the model and the
 goal's first line (redacted): `// Drafted by copilot (claude-opus-5.5): <goal>`. Under it, a
 line for each linked repository whose plan conventions the drafter read names the commit it
-read them at: `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`.
+read them at: `// Drafted with the plan conventions of acme/app at 1a2b3c4 (origin/main)`. For a
+[project](#projects-an-app-of-several-repositories) it reads those of the project's
+repositories only ([docs/plan-conventions.md](plan-conventions.md#in-a-project)). In a project,
+a line names each of its repositories whose conventions
+[weren't read](plan-conventions.md#where-the-drafter-finds-them), and why.
 
 Before a draft is returned, Proofkin tidies it (issue #2277). A draft with no claims, or
 with a placeholder, goes back to the model once more with what is missing named, and if what
