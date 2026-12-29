@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-GIT-SEARCH-PATTERNS-4456",
+      "area": "security",
+      "claim": "A Copilot task's shell command isn't refused for the regex of a git search: the pattern of git grep (the values of -e, or without one its first argument that isn't an option), the -G and -S values of git log and the -G value of git diff, past git's own options, are not checked as paths. Their revisions, pathspecs, pattern and order files, the folders of git's own options and any command after them still are, and so is every word where an option may take the one before it for its value (git diff -pS -G x, git --shallow-file, an empty argument Windows PowerShell leaves out), git reads it as a path (git diff --no-index --end-of-options -G x, git grep '(' x, git grep --not x) or git may be something else (Set-Alias git gc, Set-Alias -Name ('git') gc, Set-Alias $name gc, $function:git = { ... }, $alias:git = 'gc'). On Windows a word of only backslashes that a |, (, ), { or } follows inside the quoted regex of Select-String, sls, rg, grep, findstr, git grep, git log or git diff is an escape, not the drive's root, so Select-String '\\(' runs, while one in a file a search reads (rg . '\\(x\\..\\Windows\\win.ini', Select-String -Path, findstr, git grep x -- path), in a pattern with a .. that a variable or a splat may make a file, outside quotes (Get-ChildItem \\, (Get-ChildItem \\), Get-ChildItem \\|Select-Object Name), before anything else, in a quote that may open no string, in one after a backtick (Set-Alias r`g iex), in a string of any other command, which may run it (cmd /c, also by its whole path, Invoke-Expression, ScriptBlock.Create, InvokeScript, python -c, npx -c, git submodule foreach), or in a git option that names a program (git -c, git grep -O, or a git grep whose variable may give it that option), is refused (issue #4456).",
+      "tests": [
+        "lib::llm::policy::patterns::finds_the_pattern_of_gits_searches_and_none_of_their_other_operands",
+        {
+          "test": "lib::llm::policy::a_git_searchs_pattern_is_no_path_but_its_other_operands_are",
+          "os": "windows"
+        },
+        {
+          "test": "lib::llm::policy::a_quoted_backslash_that_escapes_a_separator_is_no_path",
+          "os": "windows"
+        }
+      ]
+    },
+    {
+      "id": "STEP-ACTIVITY-SKIPPED-CALLS-4456",
+      "area": "plans",
+      "claim": "When Proofkin refuses one tool call and Copilot skips the others of its batch, the step's activity log and its card in Tasks show each skipped call, check or edit as 'skipped: another call in its batch was refused', with no failure mark and not counted as a failure, also a tool an older worker logged as failed in Copilot's words. The refused call and calls that failed still show as failed (issue #4456).",
+      "tests": [
+        "lib::llm::copilot::a_batchs_calls_skipped_for_a_refused_one_are_logged_as_skipped_not_failed",
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round"
+      ]
+    }
+  ]
+}

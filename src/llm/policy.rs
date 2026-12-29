@@ -1410,7 +1410,10 @@ impl Workspace {
     /// isn't checked as a path, nor on Windows one that starts as only a regex does
     /// ([`patterns::regex_word`], `\s+`), which Windows would read from the drive's root, while
     /// nothing by its name is there ([`Self::names_nothing`]), nor a word of a quoted program's
-    /// path with spaces ([`Self::quoted_programs`]).
+    /// path with spaces ([`Self::quoted_programs`]), nor the backslashes that escape a separator
+    /// in a quoted string ([`escapes_separator`]) of a search's regex
+    /// ([`patterns::likely_regexes`]): the search may read any other argument as a file, and
+    /// another command may run the string.
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
@@ -1458,10 +1461,18 @@ impl Workspace {
         }
         let regexes = patterns::spans(text);
         let programs = self.quoted_programs(text);
+        let likely = patterns::likely_regexes(text);
+        let mut strings = quoted_strings(text);
+        strings.retain(|s| {
+            likely
+                .iter()
+                .any(|regex| regex.start <= s.start && s.end <= regex.end)
+        });
         spans
             .into_iter()
             .filter(|(at, _)| !regexes.iter().any(|regex| regex.contains(at)))
             .filter(|(at, _)| !programs.iter().any(|program| program.contains(at)))
+            .filter(|&(at, t)| !escapes_separator(&strings, text, at, t))
             .map(|(_, t)| t)
             .filter(|t| !t.starts_with('-'))
             .filter(|t| !(cfg!(windows) && (t.starts_with('/') || self.names_nothing(t))))
@@ -1530,6 +1541,55 @@ impl Workspace {
             .map_err(|_| outside())?;
         Ok((resolved, rel))
     }
+}
+
+/// Where `text`, a PowerShell command, surely has the inside of a quoted string (`'…'`, `"…"`).
+/// It stops at the first it can't be sure of, as every quote after it may then open or close
+/// another string: one over several lines, which a comment's quote may open too, and a `"` with a
+/// command of its own (`$(...)`) or an escape. It stops at an escape outside quotes too, which
+/// may hide a command's name (`` Set-Alias r`g iex ``) or a quote. A command with a block
+/// comment, a curly quote, `--%` or `${...}`, any of which may hold a quote that opens no string,
+/// has none.
+fn quoted_strings(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    if text.contains(patterns::CURLY_QUOTES) || ["<#", "--%", "${"].iter().any(|s| text.contains(s))
+    {
+        return found;
+    }
+    let mut open = None;
+    for (at, c) in text.char_indices() {
+        match open {
+            None if c == '`' => break,
+            None if matches!(c, '\'' | '"') => open = Some((at + 1, c)),
+            None => {}
+            Some((start, quote)) if c == quote => {
+                found.push(start..at);
+                open = None;
+            }
+            Some((_, quote)) => {
+                let expands = quote == '"' && (c == '`' || text[at..].starts_with("$("));
+                if expands || matches!(c, '\n' | '\r') {
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether `word`, at `at` in the shell command `text`, is only the backslashes before a `|`, a
+/// parenthesis or a brace in one of its quoted `strings`: what is left of a regex's escape
+/// (`'a\|\(b'`) where [`Workspace::check_command`] splits it, not the drive's root (#4456).
+fn escapes_separator(
+    strings: &[std::ops::Range<usize>],
+    text: &str,
+    at: usize,
+    word: &str,
+) -> bool {
+    let end = at + word.len();
+    word.chars().all(|c| c == '\\')
+        && text[end..].starts_with(['|', '(', ')', '{', '}'])
+        && strings.iter().any(|s| s.start <= at && end < s.end)
 }
 
 fn slash_path(rel: &Path) -> String {
@@ -2347,6 +2407,178 @@ pub(crate) mod tests {
             r"Get-Content '\w*\win.ini'",
             r"Get-Content @('rg', '\Windows\win.ini')",
             r"Select-String -- -Pattern '\Windows\win.ini'",
+        ] {
+            let why = w.check_command(bad).unwrap_or_default();
+            assert!(why.contains("is outside the workspace"), "{bad}: {why}");
+        }
+    }
+
+    /// #4456: the pattern of a git search isn't checked as a path from the drive's root, while its
+    /// revisions, pathspecs, folders and pattern files are, and so is the command after it.
+    #[cfg(windows)]
+    #[test]
+    fn a_git_searchs_pattern_is_no_path_but_its_other_operands_are() {
+        let (ws, _outside, w) = setup();
+        let temp = ws.path().join(".proofkin-tmp");
+        let temp = temp.display();
+        let reported = format!(
+            concat!(
+                "$null = New-Item -ItemType Directory -Force -Path '{temp}'; ",
+                "$env:TMP = '{temp}'; $env:TEMP = '{temp}'; ",
+                r"git --no-pager grep -n -E 'then\(\|\| (ran\.own\.passed|passed as f64|ok as f64)",
+                r"|^mod tests \{{|^pub\(super\) struct ImprovementBody' 45b376e9 863c09c3 ",
+                "-- src/main.rs",
+            ),
+            temp = temp
+        );
+        for ok in [
+            reported.as_str(),
+            r"git grep -E 'a\|b'",
+            r"git grep -P '\.x\(' src",
+            r"git grep -n -e '\.x' -e '\.y' -- src",
+            r"git grep --regexp '\.x' src",
+            r"git grep --regexp='\.x' src",
+            r"git -C src -c color.ui=never grep '\.x'",
+            r"git log -G 'x\(y'",
+            r"git log -G '\.x' -- src",
+            r"git log -S '\.x\(' HEAD",
+            r"git log -S'\.x'",
+            r"git diff -G '\.x' HEAD -- src",
+        ] {
+            assert_eq!(w.check_command(ok), None, "{ok} should run");
+        }
+        for bad in [
+            r"git grep -e x -- \Windows\win.ini",
+            r"git grep x -- \Windows\win.ini",
+            r"git grep x \Windows\win.ini",
+            r"git grep -f \Windows\win.ini",
+            r"git -C \Windows grep x",
+            r"git log -G x -- \Windows\win.ini",
+            r"git diff --no-index -G x \Windows\win.ini src\main.rs",
+            r"git grep -e '\.x' \Windows\win.ini",
+            r"git grep -f'\Windows\win.ini' x",
+            r"git --git-dir=\Windows grep x",
+            r"git diff -O \Windows\win.ini -G x",
+            // Past `--end-of-options`, `-G` is a path, and past an operator of `git grep`'s no
+            // argument is the pattern.
+            r"git diff --no-index --end-of-options -G ..\..",
+            r"git diff --no-index --end-of-options -G \Windows\win.ini",
+            r"git grep '(' ..\..\x",
+            r"git grep --not ..\..\x",
+            r"git grep --end-of-options -e ..\..\x",
+            // What takes the option before a path for its value: `-S` after `-p`, `-S` once
+            // Windows PowerShell leaves out the empty argument, and `--shallow-file`.
+            r"git diff --no-index -pS -G \Windows\win.ini src\main.rs",
+            r"git diff --no-index -S '' -G \Windows\win.ini src\main.rs",
+            r"rg -e x -g '' -e \Windows\win.ini",
+            r"git --shallow-file log blame -S \Windows\win.ini src\main.rs",
+            r"git grep '\.x' src; Get-Content \Windows\win.ini",
+            r"git grep '\.x' src | Get-Content \Windows\win.ini",
+            r"Set-Alias git gc; git grep '\Windows\win.ini'",
+            r"Set-Alias -Name ('git') -Value Copy-Item; git grep '\outside.txt'",
+            r"Set-Alias -Name ('g' + 'it') -Value Copy-Item; git grep '\outside.txt'",
+            r"$function:git = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
+            r"${function:git} = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
+            r"$alias:git = 'gc'; git grep '\Windows\win.ini'",
+        ] {
+            let why = w.check_command(bad).unwrap_or_default();
+            assert!(why.contains("is outside the workspace"), "{bad}: {why}");
+        }
+    }
+
+    /// #4456: a backslash before a `|`, a parenthesis or a brace in the quoted regex of a search
+    /// is an escape, while one outside quotes, before anything else, in a file the search reads,
+    /// or in a string of another command, which may run it, is the drive's root.
+    #[cfg(windows)]
+    #[test]
+    fn a_quoted_backslash_that_escapes_a_separator_is_no_path() {
+        let (_ws, _outside, w) = setup();
+        for ok in [
+            r"Select-String -Pattern '\('",
+            r"Select-String '\(\)' src\main.rs",
+            r#"Select-String "\{\}|\|" src\main.rs"#,
+            r"Get-ChildItem src | ForEach-Object { sls '\(' $_ }",
+            r"git log --grep='\(x\)'",
+            r"git log --grep='\(x\)' $branch",
+            r"rg '\(' $folder; cmd /c ver",
+            r"rg 'foo\(bar'",
+            r#"git grep -n "a\|b""#,
+            r"git log --author '\(x\)' -- src",
+            r"Select-String -Path src\main.rs -CaseSensitive '\(', '\)'",
+        ] {
+            assert_eq!(w.check_command(ok), None, "{ok} should run");
+        }
+        for bad in [
+            r"Get-Content \Windows\win.ini",
+            r"Get-ChildItem \",
+            r"(Get-ChildItem \)",
+            r"Get-ChildItem \|Select-Object Name",
+            r"Get-ChildItem \ | Select-Object Name",
+            r"Get-ChildItem '\'",
+            r"Get-ChildItem '\'|Select-Object Name",
+            r"Get-ChildItem '\ |'",
+            r"Get-ChildItem '\,|'",
+            // Quotes that open no string, and a command in one.
+            r"echo `'; Get-ChildItem \|Select-Object Name; echo `'",
+            "# don't\nGet-ChildItem \\|Select-Object Name # '",
+            "# don't\necho 'a'; Get-ChildItem \\|Select-Object Name; echo 'b'",
+            r"<# ' #> Get-ChildItem \|Select-Object Name # '",
+            "echo \u{2018}a'; Get-ChildItem \\|Select-Object Name; echo 'b\u{2019}",
+            // Strings that run as commands.
+            r"cmd /c '(cd \)&type Windows\win.ini'",
+            r#"powershell.exe -Command "(Set-Location \); Get-Content Windows\win.ini""#,
+            r"& $env:ComSpec /c 'dir \|more'",
+            r"iex '(Set-Location \)'",
+            // Their runners named past a module or a folder of the workspace.
+            r"Microsoft.PowerShell.Utility\Invoke-Expression '(Set-Location \); gc Windows\win.ini'",
+            r"& .\tools\pwsh.exe -Command '(Set-Location \); Get-Content Windows\win.ini'",
+            r"tools/cmd.exe /c '(cd \)&type Windows\win.ini'",
+            r"& ([scriptblock]::Create('(Set-Location \)'))",
+            r#"& "$env:windir\System32\cmd.exe" /c '(cd \)&type Windows\win.ini'"#,
+            concat!(
+                r"& ([System.Management.Automation.ScriptBlock]::Create(",
+                r"'(Set-Location \); gc Windows\win.ini'))",
+            ),
+            r"$ExecutionContext.InvokeCommand.InvokeScript('(cd \); gc Windows\win.ini')",
+            r#"python -c "import os; os.system('(cd \\)&type Windows\\win.ini')""#,
+            r#"npx -c "(cd \)&type Windows\win.ini""#,
+            r"npx -c {rg x '&(cd \)&type Windows\win.ini'}",
+            r"function rg { npx -c $args[0] }; rg '(cd \)&type Windows\win.ini'",
+            // PowerShell drops an escape's backtick from a name, and opens no string at the quote
+            // after one.
+            r"i`ex '(Set-Location \); Get-Content Windows\win.ini'",
+            r"Set-Alias r`g iex; rg '(cd \); gc Windows\win.ini'",
+            r"i`ex $env:DEFINES; rg '(cd \); gc Windows\win.ini'",
+            r#"rg `" ; iex '(cd \); gc Windows\win.ini' ; rg `""#,
+            // What git runs: another subcommand's command, an option's, and a pager.
+            r"git submodule foreach '(cd \)&type Windows\win.ini'",
+            r"git -c diff.external='(cd \)&type Windows\win.ini' diff",
+            r"git grep -O'(cd \)&type Windows\win.ini' x",
+            r"git grep --open-files-in-pager='(cd \)&type Windows\win.ini' x",
+            concat!(
+                r#"$pager = '-O'; git grep "$pager powershell -NoProfile -Command "#,
+                r#"'(cd \); gc Windows\win.ini'" x"#,
+            ),
+            // The files a search reads, which `..` may lead anywhere on the drive.
+            r"rg . '\(x\..\Windows\win.ini'",
+            r"rg -f '\{x\..\Windows\win.ini' src",
+            r"grep x '\)x\..\Windows\win.ini'",
+            r"findstr x '\(x\..\Windows\win.ini'",
+            r"git grep x -- '\|x\..\Windows\win.ini'",
+            r"git log -- '\(x\..\Windows\win.ini'",
+            r"git diff --no-index x '\(x\..\Windows\win.ini'",
+            r"Select-String -Pattern x -Path '\(x\..\Windows\win.ini'",
+            r"Select-String x '\(x\..\Windows\win.ini'",
+            r"Select-String -Path: '\(x\..\Windows\win.ini' x",
+            r"Select-String '\(x\..\Windows\win.ini' -Pattern x",
+            "Select-String '\\(x\\..\\Windows\\win.ini' \u{2013}Pattern x",
+            "Select-String '\\(x\\..\\Windows\\win.ini',\n'y' -Pattern x",
+            // A pattern that what the shell expands may make a file.
+            r"rg '\(x\..\Windows\win.ini' $options",
+            r"Select-String '\(x\..\Windows\win.ini' @options",
+            r"Select-String '\(x\..\Windows\win.ini' (gci) -Pattern x",
+            r#"echo "$(Get-ChildItem \)""#,
+            r#"echo "$(echo "a"; Get-ChildItem \|Select-Object Name; echo "b")""#,
         ] {
             let why = w.check_command(bad).unwrap_or_default();
             assert!(why.contains("is outside the workspace"), "{bad}: {why}");

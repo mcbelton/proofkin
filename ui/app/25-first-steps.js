@@ -1335,9 +1335,27 @@ function activityCheckResult(line, leftToCi) {
   return { ...line, ok: null, text: line.text.replace(/^(check \S+) passed[ ,;:]*/, "$1 ") };
 }
 
+/** The line of a tool call that never ran because another call of its batch was refused
+ * (#4456), as skipped; null for any other line. A worker on an older release logs one as a
+ * failed tool, in Copilot's words. */
+function activitySkippedLine(line) {
+  const how = "skipped: another call in its batch was refused";
+  if (line.ok == null && line.text.endsWith(` ${how}`)) return line;
+  const older = line.ok === false && line.text.match(
+    /^(tool \S+) failed: This tool call was not run because the user rejected another tool call in the same batch/);
+  return older ? { ...line, ok: null, text: `${older[1]} ${how}` } : null;
+}
+
 /** One event of a step's activity log (#2783): when, how it ended (the text says it too, so
  * the mark is only for the eye), and what happened. */
 function activityLineNode(line) {
+  const skipped = activitySkippedLine(line);
+  if (skipped) {
+    return el("li", { class: "activity-line skipped" },
+      el("span", { class: "activity-when", text: stamp(line.at_ms) }),
+      el("span", { class: "muted", "aria-hidden": "true", text: "»" }),
+      el("span", { class: "activity-text" }, ...wholeWords(skipped.text)));
+  }
   return el("li", { class: `activity-line${line.ok === false ? " failed" : ""}` },
     el("span", { class: "activity-when", text: stamp(line.at_ms) }),
     line.ok == null ? null

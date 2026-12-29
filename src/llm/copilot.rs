@@ -1031,6 +1031,31 @@ fn said_text(value: &Value) -> Option<&str> {
     }
 }
 
+/// How Copilot's result of a tool call starts when it didn't run it, because another call of
+/// its batch was refused (#4456). The refused call's reason follows it.
+const SKIPPED_CALL: &str = "This tool call was not run because the user rejected another tool \
+                            call in the same batch";
+/// What the attempt's log says of such a call. The page knows it by these words
+/// (`activitySkippedLine` in ui/app/25-first-steps.js).
+const SKIPPED: &str = "skipped: another call in its batch was refused";
+
+/// Whether the tool call that completed with `data` never ran, because another call of its
+/// batch was refused.
+fn was_skipped(data: &Value) -> bool {
+    data["success"] != true
+        && [&data["error"], &data["result"]]
+            .into_iter()
+            .filter_map(said_text)
+            .any(|said| said.trim_start().starts_with(SKIPPED_CALL))
+}
+
+/// Logs that `call` was skipped. It neither ran nor failed, so its line has no result, and a
+/// kind that the attempt's summary doesn't count as a command, a check or a tool problem.
+fn log_skipped(activity: &ActivityReporter, call: &str) {
+    let text = format!("{call} {SKIPPED}");
+    activity.log(crate::step_activity::EventKind::Other, None, &text);
+}
+
 /// The exit code a shell tool's result says its command ended with.
 fn exit_code(result: &str) -> Option<i64> {
     let (_, after) = result.rsplit_once("exit code ")?;
@@ -1139,6 +1164,19 @@ impl ActivityEvents {
                         None => tool.to_owned(),
                     };
                     self.tools.insert(id.to_owned(), name);
+                }
+            }
+            "tool.execution_complete" if was_skipped(data) => {
+                self.reads.remove(id);
+                let call = if let Some((command, _)) = self.commands.remove(id) {
+                    Some(format!("command `{command}`"))
+                } else {
+                    let edit = self.edits.remove(id).map(|(tool, _)| tool);
+                    edit.or_else(|| self.tools.remove(id))
+                        .map(|tool| format!("tool {tool}"))
+                };
+                if let Some(call) = call {
+                    log_skipped(activity, &call);
                 }
             }
             "tool.execution_complete" => {
@@ -1268,7 +1306,9 @@ impl ActivityEvents {
             }
             _ => {}
         });
-        if let Some((name, status)) = checked {
+        if let Some((name, _)) = checked.as_ref().filter(|_| was_skipped(data)) {
+            log_skipped(activity, &format!("the model's check {name}"));
+        } else if let Some((name, status)) = checked {
             let (ok, how) = match status {
                 ActivityCheckStatus::Passed => (Some(true), "passed"),
                 ActivityCheckStatus::Failed => (Some(false), "failed"),
@@ -2126,6 +2166,112 @@ mod tests {
         // A log sent again, or an older copy of it, changes nothing.
         report(Phase::Committing, &second);
         check(&ledger.activity());
+    }
+
+    /// Issue #4456: Copilot runs none of a batch's calls once one of them is refused. The log
+    /// has the refused one as failed, as before, and the others as skipped, not as failures.
+    #[test]
+    fn a_batchs_calls_skipped_for_a_refused_one_are_logged_as_skipped_not_failed() {
+        use crate::step_activity::{AttemptLog, EventKind, RoundLog};
+        const START: &str = "tool.execution_start";
+        const END: &str = "tool.execution_complete";
+        const REASON: &str = "\\ is outside the workspace";
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        // A batch whose call `refused` was refused, then a view that ran and failed.
+        let batch = |refused: &str| -> RoundLog {
+            let log = AttemptLog::new(None, Some(1));
+            let activity = ActivityReporter::logging(log.clone());
+            let mut events = ActivityEvents::default();
+            let mut note = |kind, data| events.note(&activity, &workspace, kind, &data);
+            let shell = |id: &str, command: &str| {
+                json!({"toolCallId": id, "toolName": "powershell",
+                       "arguments": {"command": command}})
+            };
+            note(START, shell("grep", "git grep 'a\\|b'"));
+            note(START, shell("status", "git status"));
+            note(START, json!({"toolCallId": "view", "toolName": "view"}));
+            note(
+                START,
+                json!({"toolCallId": "edit", "toolName": "edit", "arguments": {
+                    "path": "src/lib.rs", "old_str": "a", "new_str": "b"}}),
+            );
+            note(
+                START,
+                json!({"toolCallId": "check", "mcpServerName": "mcp-proofkin-checks",
+                       "mcpToolName": "run_check", "arguments": {"name": "fmt"}}),
+            );
+            for id in ["grep", "status", "view", "edit", "check"] {
+                let said = if id == refused {
+                    "The user rejected this tool call."
+                } else {
+                    "This tool call was not run because the user rejected another tool call in \
+                     the same batch."
+                };
+                let message = format!("{said} User feedback: denied by proofkin: {REASON}");
+                note(
+                    END,
+                    json!({"toolCallId": id, "success": false, "error": {"message": message}}),
+                );
+            }
+            note(START, json!({"toolCallId": "gone", "toolName": "view"}));
+            note(
+                END,
+                json!({"toolCallId": "gone", "success": false,
+                       "error": {"message": "Path does not exist"}}),
+            );
+            serde_json::from_str(&serde_json::to_string(&log.snapshot()).unwrap()).unwrap()
+        };
+        let lines = |log: &RoundLog| -> Vec<(EventKind, Option<bool>, String)> {
+            log.lines
+                .iter()
+                .map(|line| (line.kind, line.ok, line.text.clone()))
+                .collect()
+        };
+        let skipped = |call: &str| {
+            let text = format!("{call} skipped: another call in its batch was refused");
+            (EventKind::Other, None, text)
+        };
+        let failed = |kind, text: String| (kind, Some(false), text);
+        let missing = || {
+            failed(
+                EventKind::Tool,
+                "tool view failed: Path does not exist".into(),
+            )
+        };
+
+        let log = batch("grep");
+        assert_eq!(
+            lines(&log),
+            [
+                failed(EventKind::Command, "ran `git grep 'a\\|b'`: failed".into(),),
+                skipped("command `git status`"),
+                skipped("tool view"),
+                skipped("tool edit"),
+                skipped("the model's check fmt"),
+                missing(),
+            ]
+        );
+        assert_eq!(log.summary(), "1 command (1 failed), 1 tool problem");
+
+        // A refused call of another tool keeps its line as it was.
+        assert_eq!(
+            lines(&batch("view")),
+            [
+                skipped("command `git grep 'a\\|b'`"),
+                skipped("command `git status`"),
+                failed(
+                    EventKind::Tool,
+                    format!(
+                        "tool view failed: The user rejected this tool call. User feedback: \
+                         denied by proofkin: {REASON}"
+                    ),
+                ),
+                skipped("tool edit"),
+                skipped("the model's check fmt"),
+                missing(),
+            ]
+        );
     }
 
     #[test]

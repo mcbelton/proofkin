@@ -1296,22 +1296,45 @@ as `.proofkin` only where the path goes on into `profiles`, and `ls src/*` still
 workspace's `.proofkin/` from its top, not by its absolute path.
 
 The path check skips a word that is a regex pattern: Select-String's `-Pattern` value, the
-pattern argument of `rg`, `grep` and `findstr`, and on Windows, where the shell is PowerShell,
-the operand of `-replace`, `-match`, `-notmatch` and `-split` (and their `-c` and `-i` forms)
+pattern argument of `rg`, `grep` and `findstr`, the pattern of `git grep` (the value of `-e`, or
+without one its first argument that isn't an option), the `-G` and `-S` value of `git log` and
+the `-G` value of `git diff` (their revisions, paths and git's own options, such as `-C`, are
+still checked), and on Windows, where the shell is PowerShell, the operand of `-replace`,
+`-match`, `-notmatch` and `-split` (and their `-c` and `-i` forms)
 in an expression such as `$x -replace '\s+', ' '`. On Windows a word that starts with a regex
 escape (`\s`, `\S`, `\d`, `\w`, `\b`) followed by regex characters (`+](){}|^$`), with no `..`
 and no wildcard (`*`, `?`, `[`), isn't taken for a path from the drive's root either while
-nothing by that name is there (issue #3220). A real root path such as `\Windows\win.ini`, a
-wildcard such as `\w*\win.ini`, the files those commands search and the pattern files they read
-(`-f`, `/G:`) are still checked. So is every word of a command the check may read otherwise than
+nothing by that name is there (issue #3220). Nor is a word of only backslashes that a `|`, `(`,
+`)`, `{` or `}` follows inside the quoted regex (single or double quotes) of a search: the `\` of
+`'then\(\|\|'` escapes the next character (issue #4456). Besides the patterns above, that covers
+the first unnamed argument of `Select-String` and `sls`, and the `--grep`, `--author`,
+`--committer` and `--grep-reflog` values of `git log`. The files a search reads aren't covered:
+`rg . '\(x\..\Windows\win.ini'` is refused. Where a variable, splat, value in parentheses or words
+past a redirection may make the pattern a file (`rg '\(' $folder`), its `\` is skipped only if the
+pattern has no `..`. There, a path to a file or folder right in the drive's root whose name starts
+with one of those characters isn't caught.
+Outside quotes, whatever follows it, and standing alone (`Get-ChildItem \`), a lone `\` still
+names the drive's root and is refused. So is one in quotes where the check can't be sure what
+the quotes hold (a quote over several lines or in a comment, `$(...)`, a curly quote, any after
+a backtick), in a
+string of any other command, which may run it (`cmd /c '(cd \)'`, `python -c`, `npx -c`,
+`git submodule foreach`), in a git option that names a program (`git -c`, `git grep -O`), or in a
+`git grep` with a variable or a splat, which may give it that option (`git grep "$pager x"`). A
+real root path such as `\Windows\win.ini`, a wildcard such as `\w*\win.ini`, the files those
+commands search and the pattern files they read (`-f`, `/G:`) are still checked. So is every word of a command the check may read otherwise than
 its shell: one with a here-document or here-string, a quote over several lines, an escaped or
-doubled quote, an escaped separator, a line that goes on to the next, a redirection's target or
+doubled quote, an empty argument (`''`, which Windows PowerShell leaves out) in a search, an
+escaped separator, a line that goes on to the next, a redirection's target or
 its `&` (`>&rg`), a `{ ... }` handed to another command as text, an option name cut short, a
 pattern a shell may expand (`*`, `$p`), a search whose arguments a variable, splat, value in
 parentheses or words past a redirection may give other roles (`grep -m $opts x`), a search
 named in quotes rather than run (`gc @('rg', ...)`) or by a folder (`./rg`), Select-String's
-`-Pattern` after `--`, and one that names a search command as an argument, as `function rg` or
-`Set-Alias rg gc` do, changes `PATH` or loads code (`. ./x.ps1`, `iex`). On Linux and macOS a
+`-Pattern` after `--`, what git reads as a path past `--end-of-options` or after `(`, `)`,
+`--and` or `--not` in `git grep`, and one that names a search command or `git` as an argument, as
+`function rg`, `Set-Alias rg gc` or `Set-Alias ('git') gc` do, defines an alias or a function by a
+name the check can't read (`Set-Alias $name gc`), assigns one (`$function:rg = { ... }`,
+`$alias:git = 'gc'`),
+changes `PATH` or loads code (`. ./x.ps1`, `iex`). On Linux and macOS a
 backslash outside quotes or a wildcard that starts a word does too, and a comma stays in its
 word.
 
@@ -1343,10 +1366,11 @@ Limits to know:
 - **Without worktrees, the `.proofkin/` rule binds only the file tools and patches.** At
   `full`, a shell command may write any file in the workspace, as its sandbox allows: the
   scan of its text refuses URLs, credential files and paths outside the workspace that it
-  names (not the regex pattern of `rg`, `grep`, `findstr` or `Select-String -Pattern`, nor on
-  Windows that of PowerShell's `-replace`, `-match` and `-split`, or a word that starts as only
-  a regex does, such as `\s+`, which Windows would read from the drive's root; #3220), but can't
-  tell what it writes, and Codex writes under its own sandbox. In a
+  names (not the regex pattern of `rg`, `grep`, `findstr`, `Select-String -Pattern`, `git grep`,
+  `git log -G` or `-S`, or `git diff -G`, nor on Windows that of PowerShell's `-replace`,
+  `-match` and `-split`, or a word that starts as only a regex does, such as `\s+`, or that
+  escapes a separator in a search's quoted argument, such as `'\|'`, which Windows would read
+  from the drive's root; #3220, #4456), but can't tell what it writes, and Codex writes under its own sandbox. In a
   `--worktrees` folder, what they wrote is checked before the task's work is committed
   ([What tasks may do](#what-tasks-may-do)); in a folder without worktrees, it stays in the
   folder with no commit to check. However a change got there, the boss leaves you the merge
