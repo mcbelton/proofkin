@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "CUT-COMMAND-OUTPUT-REDACTED-4447",
+      "area": "plans",
+      "claim": "A failed command's output that is cut or read in parts before it is redacted for its activity line (#4447) has its secrets redacted all the same. A token split between any number of reads of a background command's shell is redacted whole, also right after a terminal color code. A private key block longer than the 64 KB kept is redacted, whether or not it ended, in those reads and in the file the Copilot CLI saved a long output in. A last line longer than 64 KB keeps its end.",
+      "tests": [
+        "lib::llm::copilot::a_secret_split_between_any_number_of_reads_is_redacted",
+        "lib::llm::copilot::a_private_key_longer_than_the_kept_output_is_redacted",
+        "lib::llm::copilot::a_failed_command_whose_last_line_is_very_long_keeps_its_end"
+      ]
+    }
+  ]
+}

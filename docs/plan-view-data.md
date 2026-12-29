@@ -59,7 +59,7 @@ sign-offs or checks.
 | What it waited for, with times | `card.waits`, oldest first, each `{ kind, since_ms, until_ms }`. `until_ms` is left out while it still waits. `kind` is `slot` (a free task slot on its peer), `folder` (a free folder), `ci` (its pull request's CI to finish or start), `github` (a review, or what GitHub reports), `merge`, `person`, `signoff`, `retry`, `peer` (its peer to finish its work), `peer_paused` (its peer to resume), `holder` (the member that holds its pull request's branch to come back, #4013), `upgrade` (its peer to upgrade, #4163), `approval` (a sign-off's answer) or `other`. It keeps the last 50. |
 | Its place in line | `card.line`, while it waits in the boss's line for room ([plan priority](plans.md#plan-priority)): `{ place, of, priority, raised }`. `place` is its place among the steps that wait for one of its members, 1 next. `of` is what it waits for: `#squad`, or its peer. `priority` is the priority it waits at, and `raised` is true when waiting past the limit moved it up. Left out otherwise. A step queued at a peer for a slot has its place in that peer's `queue` (`GET /api/state`, `peers`). |
 | Its checks | The checks it asks for are `shape.checks`. Once it ended, `card.checks` has each one that ran as its signed record says: `{ name, passed, millis }` with the optional `toolchain` (`rustc`, `clippy`). `card.left_to_ci` names checks left to CI. A timeout left to CI also has `timed_out_to_ci: true`, a warning rather than a failure. A pull request step's `note` keeps the [first push warning](pull-request-steps.md#the-first-push-follows-the-rounds-rules) while it waits and after it ends; `progress.opening_warning` has it while the step is under way, and the graph's card shows it then. `card.not_affected` has each check its worker didn't run because its change touches none of the check's files: `{ name, why }` ([checks a change doesn't affect](evidence-driven-development.md#checks-not-affected), #2884). Its card shows those on a line of their own, in italics, as `clippy: not affected (Markdown only)`, never as passed; a forced check ran, so it shows as passed or failed. While it runs, `progress.activity.checks` says how each is going. |
-| Its activity log | `card.activity` (#2783), once its member logged something: `latest`, its newest 3 events, newest last, and `rounds`, its whole log by round and attempt, oldest first, each `{ round, attempt, peer, started_ms, summary, left_out, lines }`. `round` names a pull request step's round ("review round 1 of 3"); `summary` is one line such as `3 edits, 1 command (1 failed), 2 checks (1 failed), pushed; 12 earlier lines left out`; `left_out` counts the older lines it dropped, as each keeps its newest 200. Each line is `{ at_ms, kind, ok, text }`: `kind` is `edit` (a file and its `+n/−m`), `command` (a command or test and how it ended), `check`, `tool` (one missing or failed), `commit` or `push`, and `ok` how one that can fail ended. No diffs nor output, and redacted. `rounds_left_out` counts older attempts left out past 30. The boss keeps it in `runs/<run>/activity.json`, apart from the run's record, so it stays once the step ended, after a restart and in a run that resumes it. Tasks shows `latest` on the step's card, and `rounds` in its **Activity…** dialog, newest first, each attempt's newest 20 lines open. |
+| Its activity log | `card.activity` (#2783), once its member logged something: `latest`, its newest 3 events, newest last, and `rounds`, its whole log by round and attempt, oldest first, each `{ round, attempt, peer, started_ms, summary, left_out, lines }`. `round` names a pull request step's round ("review round 1 of 3"); `summary` is one line such as `3 edits, 1 command (1 failed), 2 checks (1 failed), pushed; 12 earlier lines left out`; `left_out` counts the older lines it dropped, as each keeps its newest 200. Each line is `{ at_ms, kind, ok, text }`: `kind` is `edit` (a file and its `+n/−m`), `command` (a command or test and how it ended), `check`, `tool` (one missing or failed), `commit` or `push`, and `ok` how one that can fail ended. A failed command's line also has [why it failed](#why-a-command-failed): `command`, and `exit_code` with `output`, or `error`. No diffs nor other output, and redacted. `rounds_left_out` counts older attempts left out past 30. The boss keeps it in `runs/<run>/activity.json`, apart from the run's record, so it stays once the step ended, after a restart and in a run that resumes it. Tasks shows `latest` on the step's card, and `rounds` in its **Activity…** dialog, newest first, each attempt's newest 20 lines open. |
 | Its issue | `issue` (`{ number, url }`). The issue the plan's record is kept on is `plan_issue`. |
 | Its pull request | `pull` (`{ number, url }`) once it is open, and for a done step the one it ended with, which the step's finished state and its run's record keep (#2468), so a step a resumed run reuses has it too (none for a run saved before). `card.pull`: `state` is `not_open`, `open`, `merged` or `closed` (without being merged). `ci` is how CI stands on its head as its agent last read it from GitHub (or the boss, when it follows the pull request itself): `not_started`, `pending`, `passing`, `failing`, or `other` from a newer agent. It is passing once its agent found the head ready to merge. It is left out until an agent says. |
 
@@ -83,8 +83,25 @@ the checks start; the log is not.
 Edits, commands and tool failures come from Copilot's events; checks, a missing checks tool,
 commits and pushes are logged for every provider.
 
-**What it leaves out.** No diffs and no full command or check output: only the one line. Secrets
-are redacted from every line before it is cut, shown or saved ([trust](trust.md)).
+<a id="why-a-command-failed"></a>
+**Why a command failed**
+([#4447](https://github.com/mcbelton/proofkin/issues/4447)). A failed command's line also has
+these fields, each only when there is something to say:
+
+| Field | What it holds |
+| --- | --- |
+| `command` | The whole command, at most its first 4 KB. |
+| `exit_code` | What the command exited with, when it ran. |
+| `output` | With `exit_code`: the last 30 lines of its output, at most their last 4 KB. For a command in the background, that is the output of every read of its shell, not only the last. Copilot saves an output too long for its model in a temp file: its end is read from there, and left out when it can't be read. As a command can print Copilot's note about that file itself, it is also left out when the file is a link or doesn't start as the note shows. |
+| `error` | When the shell call itself failed or was refused: the tool's error, at most its first 4 KB. |
+
+One attempt keeps at most 32 KB of them in all, for its newest failed commands: an older failed
+line then has only its text. A line from an older peer has none of them. The task's own read
+(`GET /api/tasks/{id}`) has them; its summary in `GET /api/state` leaves them out.
+
+**What it leaves out.** No diffs and no full command or check output: only the one line, and
+why a command failed. Secrets are redacted from all of it before it is cut, shown or saved
+([trust](trust.md)).
 
 **The cap.** Each attempt keeps its newest 200 lines. Older lines go first, and the attempt
 counts them, so its summary says how many it left out (`12 earlier lines left out`). The boss
@@ -117,6 +134,10 @@ stopped.
   lines. It works with the keyboard and a screen reader, and it isn't a live region, so a screen
   reader doesn't repeat every edit as it comes. It follows the log while open and keeps the
   folds you opened.
+- In that dialog, a failed command's line opens to why it failed
+  ([#4447](https://github.com/mcbelton/proofkin/issues/4447)): the whole command, then the tool's
+  error, or the exit code and the last lines of the output. Its tooltip has the whole command. A
+  line from an older peer, without these, doesn't open.
 - The card's status line says each fact once, such as *CI fix 3 (asked for) · attempt 1 of 2 ·
   fixing `test` and 3 Windows checks · on cpc3-peer2 (moved by you from belton-devbox) for
   14 min*. *Moved by you* appears once, with the peer it moved from, and not again in the lines

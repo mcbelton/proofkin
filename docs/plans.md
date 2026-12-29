@@ -3105,7 +3105,8 @@ Every peer working for you says what it is doing, and the UI and CLI show it as 
 - **Activity log** (#2783): each step keeps a short log by round and attempt, one timestamped
   line per key event: a file edited (its path, `+n/−m`), a command or test and how it ended, a
   check and its result, a missing or failed tool (such as the checks tool), and a commit made
-  or pushed. Never diffs or output, and redacted like the run record. Each attempt keeps its
+  or pushed. A failed command also keeps [why it failed](plan-view-data.md#why-a-command-failed).
+  Never diffs or other output, and redacted like the run record. Each attempt keeps its
   newest 200 lines and says how many it left out. The boss keeps it in
   `runs/<run>/activity.json`, so it stays through the step's checks, after it ends, after a
   restart and in a run that resumes it. The step's card shows its latest 3 events, newest
