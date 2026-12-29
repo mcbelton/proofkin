@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use super::compaction;
 use super::merge::{fails, links, split};
 use super::proposals::{BRANCH, SECTION, lesson_said, paired};
 use super::{Lesson, MAX_LESSON};
@@ -113,6 +114,47 @@ pub fn refusal(
     after: &str,
     lessons: &[Lesson],
 ) -> Option<Refusal> {
+    refused(file, changed, before, after, lessons, paired)
+}
+
+/// As [`refusal`], for a compaction whose rewritten lines in `before` are `lessons`
+/// ([`compaction::rewritten`]): the round may reword or drop only those exact lines, never one
+/// the compaction left as it was that cites the same evidence or says nearly the same (#4460).
+pub fn compaction_refusal(
+    file: &str,
+    changed: &[String],
+    before: &str,
+    after: &str,
+    lessons: &[Lesson],
+) -> Option<Refusal> {
+    refused(file, changed, before, after, lessons, exact)
+}
+
+/// Which of `lines` each of `lessons` is, by the exact line its id names.
+fn exact(lessons: &[Lesson], lines: &[&str]) -> Vec<Option<usize>> {
+    let mut ids: Vec<Option<String>> = lines
+        .iter()
+        .map(|line| Some(compaction::line_id(line)))
+        .collect();
+    lessons
+        .iter()
+        .map(|lesson| {
+            let on = ids.iter().position(|id| id.as_ref() == Some(&lesson.id))?;
+            ids[on] = None;
+            Some(on)
+        })
+        .collect()
+}
+
+/// [`refusal`], where `own` says which of the lines a round removes each lesson is.
+fn refused(
+    file: &str,
+    changed: &[String],
+    before: &str,
+    after: &str,
+    lessons: &[Lesson],
+    own: fn(&[Lesson], &[&str]) -> Vec<Option<usize>>,
+) -> Option<Refusal> {
     let others: Vec<&str> = changed
         .iter()
         .map(String::as_str)
@@ -145,7 +187,7 @@ pub fn refusal(
     }
     let removed = minus(&section_before, &section_after);
     let added = minus(&section_after, &section_before);
-    let was = paired(lessons, &removed);
+    let was = own(lessons, &removed);
     if was.iter().flatten().count() < removed.len() {
         return Some(Refusal::scope(
             "it changes or removes lines of the Lessons section that aren't this pull \
@@ -359,6 +401,35 @@ mod tests {
         let dropped = skill(&[line_of(&all[1])]);
         assert_eq!(refusal(FILE, &only_file(), &before(), &dropped, &all), None);
         assert_eq!(refusal(FILE, &[], &before(), &before(), &all), None);
+    }
+
+    /// #4460: a line the compaction left as it was isn't one of its own, though it cites the
+    /// same pull request and round as one it rewrote.
+    #[test]
+    fn a_compaction_round_may_change_only_the_exact_lines_the_compaction_rewrote() {
+        let original = "- Always run cargo fmt before you commit any Rust change. \
+                        (evidence: #21 ci-1)";
+        let short = "- Run cargo fmt before committing. (evidence: #21 ci-1)";
+        let kept = "- Run cargo clippy before pushing. (evidence: #21 ci-1)";
+        let at = |lines: &[&str]| skill(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+        let before = at(&[short, kept]);
+        let own = compaction::rewritten(&at(&[original, kept]), &before);
+        assert_eq!(own.len(), 1);
+        let check =
+            |lines: &[&str]| compaction_refusal(FILE, &only_file(), &before, &at(lines), &own);
+
+        let reworded = short.replace("committing", "each commit");
+        assert_eq!(check(&[&reworded, kept]), None);
+        assert_eq!(check(&[kept]), None);
+        let theirs = kept.replace("pushing", "each push");
+        for lines in [vec![short], vec![short, &theirs], vec![]] {
+            let refused = check(&lines).unwrap();
+            assert_eq!(refused.kind, RefusalKind::Scope);
+            assert!(
+                refused.why.contains("aren't this pull request's lessons"),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]

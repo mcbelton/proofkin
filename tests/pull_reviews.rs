@@ -22516,6 +22516,7 @@ fn lessons_repair_task(head: &str) -> LlmTask {
             head: head.to_owned(),
             round: 1,
             lessons: proposed_lessons(),
+            exact: false,
             last_refusal: None,
             asked: false,
         })),
@@ -22888,6 +22889,88 @@ fn a_lessons_repair_leaves_a_base_that_conflicts_at_push_to_the_boss() {
                 )),
                 "{summary}"
             );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4460: a repair of a compaction may change only the exact lines the compaction rewrote, as
+/// they are at the head the boss verified: a round that drops a lesson citing the same pull
+/// request and round as a rewritten one pushes nothing.
+#[test]
+fn a_compactions_repair_that_drops_a_lesson_it_left_as_it_was_is_refused() {
+    with_fake_gh(
+        "a_compactions_repair_that_drops_a_lesson_it_left_as_it_was_is_refused",
+        async |gh| {
+            let kept = proposed_line(WRONG_LESSON).replace("#22 review-1", "#21 ci-1");
+            let model = LessonsModel::new(vec![(format!("\n{kept}"), String::new())], Vec::new());
+            let threads = vec![lessons_thread("wrong", 9, "This lesson is wrong.")];
+            let mut f = Fixture::for_lessons(gh, threads, model.clone()).await;
+            let opened = f.open_lessons_pull();
+            let skill = f
+                .skill_at(&opened)
+                .replace(&proposed_line(WRONG_LESSON), &kept);
+            let head = f.push_to_lessons(LESSONS_SKILL, &format!("{}\n", skill.trim_end()));
+            let mut task = lessons_repair_task(&head);
+            let ask = task.pull_request.as_mut().unwrap();
+            let repair = ask.lessons.as_mut().unwrap();
+            repair.exact = true;
+            repair.lessons.truncate(1);
+            let line = proposed_line(LINKED_LESSON);
+            repair.lessons[0].id = proofkin::evidence::sha256_hex(line.as_bytes())[..16].into();
+
+            let (done, _) = repaired(f.send(task)).await;
+            assert!(!done.ok, "{}", done.output);
+            assert!(
+                done.output.contains(LESSONS_BLOCKED)
+                    && done.output.contains("aren't this pull request's lessons"),
+                "{}",
+                done.output
+            );
+            assert_eq!(model.prompts().len(), 1);
+            assert_eq!(f.lessons_head(), head);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4460: one repair step of a compaction pushes twice: its CI fix rewords a line the
+/// compaction rewrote, and its review round may reword that line again.
+#[test]
+fn a_compactions_repair_may_reword_the_same_line_in_two_rounds() {
+    with_fake_gh(
+        "a_compactions_repair_may_reword_the_same_line_in_two_rounds",
+        async |gh| {
+            let edit = |from: &str, to: &str| vec![(from.to_owned(), to.to_owned())];
+            let model = LessonsModel::by_runs(
+                vec![
+                    edit(BROKEN_LINK, ":"),
+                    edit("refuse the new calls", "reject new calls"),
+                ],
+                Vec::new(),
+            );
+            let mut f = Fixture::for_lessons(gh, Vec::new(), model.clone()).await;
+            let head = f.open_lessons_pull();
+            f.fail_skill_links();
+            let mut task = lessons_repair_task(&head);
+            let ask = task.pull_request.as_mut().unwrap();
+            let repair = ask.lessons.as_mut().unwrap();
+            repair.exact = true;
+            repair.lessons.truncate(1);
+            let line = proposed_line(LINKED_LESSON);
+            repair.lessons[0].id = proofkin::evidence::sha256_hex(line.as_bytes())[..16].into();
+
+            let run = f.send(task);
+            // GitHub reports the thread as CI turns green on the first push.
+            f.state["threads"] = json!([lessons_thread("words", 8, "Say reject.")]);
+            let first = f.pass_ci_once_pushed(&head).await;
+            let second = f.pass_ci_once_pushed(&first).await;
+            let (done, _) = repaired(run).await;
+            assert!(done.ok, "{}", done.output);
+            assert_eq!(f.lessons_head(), second);
+            assert_eq!(model.prompts().len(), 2);
+            let reworded = reworded_line().replace("refuse the new calls", "reject new calls");
+            assert!(f.skill_at(&second).contains(&reworded));
             f.shutdown().await;
         },
     );

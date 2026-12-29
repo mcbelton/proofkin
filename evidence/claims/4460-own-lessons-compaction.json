@@ -12,7 +12,7 @@
     {
       "id": "REPO-LESSONS-4460-2",
       "area": "pull-requests",
-      "claim": "A lessons compaction recorded without its commit is followed again when its branch carries this boss's digest and its head is the commit the boss pushed, known from the boss's store or its clone's record of the push (#4460).",
+      "claim": "A lessons compaction recorded without its commit is followed again when the boss has a record of pushing its branch, in its store or its clone, and its head is the commit the boss pushed (#4460).",
       "tests": [
         "lib::repo_lessons::proposals::a_compaction_without_its_commit_is_followed_again_at_the_commit_the_boss_pushed"
       ]
@@ -20,7 +20,7 @@
     {
       "id": "REPO-LESSONS-4460-3",
       "area": "pull-requests",
-      "claim": "The boss doesn't follow its own compaction by itself at a head it can't show it pushed: the lessons data says whether the head moved or the pushed commit is no longer known, and that the branch is the boss's. Asked by its owner, the boss follows the current head, which still needs the owner's approval to merge (#4460).",
+      "claim": "The boss doesn't follow its own compaction by itself at a head it can't show it pushed: the lessons data says that the head moved, and that the branch is the boss's. Asked by its owner, the boss follows the current head, which still needs the owner's approval to merge (#4460).",
       "tests": [
         "lib::repo_lessons::proposals::an_own_compaction_at_another_head_says_why_and_is_followed_only_when_its_owner_asks"
       ]
@@ -28,7 +28,7 @@
     {
       "id": "REPO-LESSONS-4460-4",
       "area": "pull-requests",
-      "claim": "A compaction whose branch doesn't carry this boss's digest as a whole, or that the boss has none of its own to compare with, stays foreign with that reason, gets no repair round, and can't be followed at its owner's request (#4460).",
+      "claim": "A compaction whose branch doesn't carry this boss's digest as a whole, or carries it without a record that this boss pushed that branch, or that the boss has none of its own to compare with, stays foreign with that reason, gets no repair round, and can't be followed at its owner's request (#4460).",
       "tests": [
         "lib::repo_lessons::proposals::another_bosss_compaction_stays_foreign_and_cannot_be_followed"
       ]

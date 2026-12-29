@@ -462,9 +462,10 @@ the same branch before this attempt doesn't count.
 
 **If the boss has no commit recorded for an open compaction**
 ([#4460](https://github.com/mcbelton/proofkin/issues/4460)), it follows the pull request again
-by itself only when the branch carries this boss's digest and the branch head is the commit the
-boss pushed. It knows that commit from its own store or from its clone's record of the push,
-never from GitHub. Otherwise it only watches the pull request and doesn't ask for approval. Its
+by itself only when it has a record of pushing that branch and the branch head is the commit it
+pushed. That record is in its own store or is its clone's record of the push, never GitHub's. The
+digest in the branch's name isn't enough: it names the skill, so another boss that compacts the
+same skill has it too. Otherwise it only watches the pull request and doesn't ask for approval. Its
 row under **Settings › GitHub and the tracker › Merging › Lessons pull requests** says why,
 in one of these sentences, each followed by ": review it on GitHub, or decline it here" and then
 what happens to new lessons (below):
@@ -475,23 +476,26 @@ what happens to new lessons (below):
   pushed none;
 - "The branch is this boss's, but its head isn't the commit the boss pushed" (`head_moved`):
   someone pushed to it since;
-- "The branch is this boss's, but the boss no longer knows which commit it pushed"
-  (`commit_unknown`): neither its store nor its clone's record of the push has it;
+- "Another boss's compaction, or the boss can't tell whose: it has no record of pushing this
+  branch" (`commit_unknown`): the digest is the same, but neither its store nor its clone has a
+  push of that branch;
 - "The branch is this boss's, but it shares no history with the linked branch" (`unrelated`).
 
 Before the boss has looked at the branch, the row says "The branch is this boss's, but its head
 isn't checked yet" instead.
 
-**Follow it** shows in the row, beside **Decline…**, only when the branch carries this boss's
-digest, and not once GitHub says the pull request merged or while lessons are off. It has the
-boss fetch the branch's current head and, if the head shares history with the linked branch, take
-it as the commit to follow. The pull request then gets repair rounds as the
+**Follow it** shows in the row, beside **Decline…**, only when the boss has a record of pushing
+the branch, and not once GitHub says the pull request merged or while lessons are off. It has the
+boss fetch the branch's current head and check it as it checks a compaction it drafts: only the
+skill's `## Lessons` section changes, the file shrinks, and each changed line passes the lesson
+checks and cites only evidence of the lessons it replaces. If the head passes and shares history
+with the linked branch, the boss takes it as the commit to follow. The pull request then gets repair rounds as the
 [repair mode](#the-repair-mode-and-address-now) says, and the boss asks for your approval of that
 commit and merges it as above. Nothing is approved by following it, and the audit says who asked.
 The boss checks the pull request first: if it was closed or retargeted meanwhile, or the head
-shares no history with the linked branch, **Follow it** refuses, and the row shows the reason
-(the sentences above, for a branch that isn't this boss's or shares no history), changing
-nothing. Once followed, the row stops saying why and shows the pull request as any lessons pull
+fails those checks or shares no history with the linked branch, **Follow it** refuses, and the row
+shows the reason (the sentences above, for a branch that isn't this boss's or shares no history),
+changing nothing. Once followed, the row stops saying why and shows the pull request as any lessons pull
 request. For another boss's compaction there is no **Follow it**: review it on GitHub or decline
 it.
 
@@ -997,7 +1001,8 @@ closes. The page uses
 with `{"head": "<the commit asked about>"}`,
 `POST /api/repos/{name}/lessons/decline` with `{"url": "<the pull request URL>"}` when
 `pull_request.can_decline` is true (`pull_request.unfollowed` then gives the reason, as named
-above, and `pull_request.own_branch` is true when the compaction's branch is this boss's),
+above, and `pull_request.own_branch` is true when the boss has a record of pushing the
+compaction's branch),
 `POST /api/repos/{name}/lessons/follow` with the same body when `pull_request.can_follow` is true
 (it answers 409 with the reason in `error` when the boss can't follow it),
 `PUT /api/repos/{name}/lessons/hold` with `{"held": true}` or `{"held": false}`,

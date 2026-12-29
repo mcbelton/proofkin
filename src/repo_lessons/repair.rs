@@ -1338,6 +1338,7 @@ pub(crate) fn request(
             } else {
                 pull.lessons.clone()
             },
+            exact: pull.compaction,
             last_refusal,
             asked,
         })),

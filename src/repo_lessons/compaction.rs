@@ -38,7 +38,8 @@ pub enum Unfollowed {
     NothingToCompare,
     /// Its branch is this boss's, but its head isn't the commit the boss pushed.
     HeadMoved,
-    /// Its branch is this boss's, but the boss no longer knows the commit it pushed.
+    /// Its branch carries this boss's digest, which anyone who compacts or reads the same skill
+    /// can produce, but the boss has no record of pushing it.
     CommitUnknown,
     /// Its branch is this boss's, but shares no history with the linked branch.
     Unrelated,
@@ -55,7 +56,8 @@ impl Unfollowed {
                 "The branch is this boss's, but its head isn't the commit the boss pushed"
             }
             Self::CommitUnknown => {
-                "The branch is this boss's, but the boss no longer knows which commit it pushed"
+                "Another boss's compaction, or the boss can't tell whose: it has no record of \
+                 pushing this branch"
             }
             Self::Unrelated => {
                 "The branch is this boss's, but it shares no history with the linked branch"
@@ -228,8 +230,9 @@ impl State {
     }
 
     /// Whether `branch` carries the digest of this boss's last compaction, as
-    /// [`branch`](Self::branch) names it; None when it has pushed none.
-    pub(super) fn own_branch(&self, branch: &str) -> Option<bool> {
+    /// [`branch`](Self::branch) names it; None when it has pushed none. The digest names the
+    /// skill, not the boss: it never shows that the branch is this boss's.
+    fn own_digest(&self, branch: &str) -> Option<bool> {
         let own = self.local.as_deref()?.get(..16)?;
         let named = branch
             .strip_prefix(BRANCH)
@@ -238,17 +241,28 @@ impl State {
         Some(named.is_some_and(|(hash, attempt)| hash == own && !attempt.is_empty()))
     }
 
+    /// Why compaction branch `branch` doesn't count as this boss's: None only when the boss
+    /// recorded that it pushed it.
+    pub(super) fn not_own(&self, branch: &str) -> Option<Unfollowed> {
+        match self.own_digest(branch) {
+            None => Some(Unfollowed::NothingToCompare),
+            Some(false) => Some(Unfollowed::OtherBoss),
+            Some(true) => self
+                .pushed
+                .as_ref()
+                .is_none_or(|pushed| pushed.branch != branch)
+                .then_some(Unfollowed::CommitUnknown),
+        }
+    }
+
     /// Why this boss doesn't follow foreign compaction `pull`, as far as it knows without
     /// asking GitHub: None when it has yet to look at a branch of its own.
     pub(super) fn unfollowed(&self, pull: &LessonsPull) -> Option<Unfollowed> {
-        match self.own_branch(&pull.branch) {
-            None => Some(Unfollowed::NothingToCompare),
-            Some(false) => Some(Unfollowed::OtherBoss),
-            Some(true) => pull
-                .following
+        self.not_own(&pull.branch).or_else(|| {
+            pull.following
                 .unfollowed
-                .filter(|why| !matches!(why, Unfollowed::NothingToCompare | Unfollowed::OtherBoss)),
-        }
+                .filter(|why| matches!(why, Unfollowed::HeadMoved | Unfollowed::Unrelated))
+        })
     }
 
     /// The boss's last commit on compaction branch `branch` is `commit`.
@@ -284,7 +298,7 @@ impl State {
     fn opening_for(&self, branch: &str, file: &str) -> Option<&Opening> {
         self.opening
             .as_ref()
-            .filter(|opening| self.own_branch(branch) == Some(true) && opening.file == file)
+            .filter(|opening| self.own_digest(branch) == Some(true) && opening.file == file)
     }
 }
 
@@ -495,12 +509,13 @@ pub(super) async fn existing(
         } else {
             None
         };
+        let own = checked.is_none() && pushed_commit(repo, &state, &branch).await?.is_some();
         // Another pull can hold the same rewrite. Prefer the branch we recorded, then the
         // first checked one, then the first on a branch of ours, then the first foreign one.
         let (rank, last) = match &state.opening {
             Some(opening) if checked.is_some() && opening.branch == branch => (3, true),
             Some(_) if checked.is_some() => (2, false),
-            opening if state.own_branch(&branch) == Some(true) => (1, opening.is_none()),
+            opening if own => (1, opening.is_none()),
             _ => (0, false),
         };
         if Some(rank) > best {
@@ -594,8 +609,12 @@ pub(super) enum Matched {
 
 /// The commit this boss last pushed to compaction branch `branch`, from what it holds itself:
 /// its record, or its clone's own push. A fetch moves the clone's branch to whatever head
-/// GitHub has, so only the reflog entry that `git push` writes counts.
+/// GitHub has, so only the reflog entry that `git push` writes counts. None when it has neither,
+/// or the branch carries another digest.
 async fn pushed_commit(repo: &Repo, state: &State, branch: &str) -> Result<Option<String>> {
+    if state.own_digest(branch) != Some(true) {
+        return Ok(None);
+    }
     if let Some(pushed) = state.pushed.as_ref().filter(|p| p.branch == branch) {
         return Ok(Some(pushed.commit.clone()));
     }
@@ -612,36 +631,49 @@ async fn pushed_commit(repo: &Repo, state: &State, branch: &str) -> Result<Optio
         .map(|(commit, _)| commit.to_owned()))
 }
 
+/// The boss's compaction state, once it holds the boss's push of `branch` if only the clone
+/// recorded that.
+pub(super) async fn state_for(profile: &Profile, repo: &Repo, branch: &str) -> Result<State> {
+    let state = Store::read(&profile.dir, repo)?.compaction;
+    if state.not_own(branch) != Some(Unfollowed::CommitUnknown) {
+        return Ok(state);
+    }
+    let Some(commit) = pushed_commit(repo, &state, branch).await? else {
+        return Ok(state);
+    };
+    Store::update(&profile.dir, repo, |store| {
+        if store.compaction == state {
+            store.compaction.pushed(branch, &commit);
+        }
+    })?;
+    Ok(Store::read(&profile.dir, repo)?.compaction)
+}
+
 /// Follows `pull`, an open compaction recorded without its commit, to its merge again if it is
-/// this boss's own: its branch carries the boss's digest, and its head is the commit the boss
-/// knows it pushed. Otherwise saves why not.
+/// this boss's own: the boss recorded that it pushed its branch, and its head is the commit it
+/// pushed. Otherwise saves why not.
 pub(super) async fn match_back(
     github: &dyn Github,
     profile: &Profile,
     repo: &Repo,
     pull: &LessonsPull,
 ) -> Result<Matched> {
-    let state = Store::read(&profile.dir, repo)?.compaction;
-    let why = match state.own_branch(&pull.branch) {
-        None => Unfollowed::NothingToCompare,
-        Some(false) => Unfollowed::OtherBoss,
-        Some(true) => match pushed_commit(repo, &state, &pull.branch).await? {
-            None => Unfollowed::CommitUnknown,
-            Some(commit) => {
-                let head = github.fetch_branch(repo, &pull.branch).await?;
-                if head != commit {
-                    Unfollowed::HeadMoved
-                } else if follow_at(github, profile, repo, pull, &state, &head).await? {
-                    return Ok(Matched::Followed(format!(
-                        "Lessons compaction {} is this boss's own, at the commit it pushed: the \
-                         boss follows it again, for its owner to approve",
-                        pull.url
-                    )));
-                } else {
-                    Unfollowed::Unrelated
-                }
-            }
-        },
+    let state = state_for(profile, repo, &pull.branch).await?;
+    let why = if let Some(why) = state.not_own(&pull.branch) {
+        why
+    } else {
+        let head = github.fetch_branch(repo, &pull.branch).await?;
+        if state.pushed.as_ref().is_none_or(|p| p.commit != head) {
+            Unfollowed::HeadMoved
+        } else if follow_at(github, profile, repo, pull, &state, &head, false).await? {
+            return Ok(Matched::Followed(format!(
+                "Lessons compaction {} is this boss's own, at the commit it pushed: the boss \
+                 follows it again, for its owner to approve",
+                pull.url
+            )));
+        } else {
+            Unfollowed::Unrelated
+        }
     };
     let words = why.words();
     if pull.following.unfollowed != Some(why) || pull.following.waiting.as_ref() != Some(&words) {
@@ -660,7 +692,9 @@ pub(super) async fn match_back(
 
 /// Records `head` as the boss's commit on foreign compaction `pull`, so that its repairs, its
 /// owner's approval and its merge apply to it. False when it shares no history with the linked
-/// branch. `state` is what its branch was checked against: it must still be the store's.
+/// branch. `state` is what its branch was checked against: it must still be the store's. When
+/// its owner `asked`, the head may be anyone's: an error says why its change isn't one the boss
+/// could have drafted ([`check_rewrite`]).
 pub(super) async fn follow_at(
     github: &dyn Github,
     profile: &Profile,
@@ -668,6 +702,7 @@ pub(super) async fn follow_at(
     pull: &LessonsPull,
     state: &State,
     head: &str,
+    asked: bool,
 ) -> Result<bool> {
     let base = github.fetch(repo).await?;
     let Some(fork) = merge::common_ancestor(repo, head, &base).await? else {
@@ -675,6 +710,12 @@ pub(super) async fn follow_at(
     };
     let before = file_at(&repo.path, &fork, &pull.file).await?;
     let after = file_at(&repo.path, head, &pull.file).await?;
+    if asked {
+        let changed = merge::changed_files(repo, &fork, head).await?;
+        if let Err(why) = check_rewrite(&pull.file, &changed, &before, &after) {
+            bail!("The boss can't follow this compaction at its current commit: {why:#}: {REVIEW}");
+        }
+    }
     Store::update(&profile.dir, repo, |store| {
         let open = store.pull.as_mut();
         let Some(open) = open
@@ -700,6 +741,11 @@ pub(super) async fn follow_at(
     })?
 }
 
+/// The id [`rewritten`] gives the lesson of line `line`: it names that exact line.
+pub(super) fn line_id(line: &str) -> String {
+    digest(line)[..16].to_owned()
+}
+
 /// The lines compacted skill `after` has in its Lessons section that `before` hasn't, as
 /// lessons with the evidence each cites: a repair round may reword or drop only those.
 pub(super) fn rewritten(before: &str, after: &str) -> Vec<Lesson> {
@@ -712,7 +758,7 @@ pub(super) fn rewritten(before: &str, after: &str) -> Vec<Lesson> {
                 .map(cited_piece)
                 .collect::<Option<Vec<_>>>()?;
             Some(Lesson {
-                id: digest(line)[..16].to_owned(),
+                id: line_id(line),
                 text: lesson_said(line).to_owned(),
                 evidence,
                 run: String::new(),
@@ -981,6 +1027,50 @@ fn cited(line: &str) -> Result<&str> {
         .context("the original lesson has no evidence")
 }
 
+/// Checks a compaction the boss didn't draft, which changes the files `changed` and makes `file`
+/// say `after` where it said `before`, as [`Rewrite::checked`] checks one it did: it only makes
+/// the Lessons section smaller, and each line it adds passes [`replacement`] and cites only
+/// evidence of the lessons it replaces.
+fn check_rewrite(file: &str, changed: &[String], before: &str, after: &str) -> Result<()> {
+    ensure!(
+        changed == [file],
+        "it must change the development skill ({file}) and no other file"
+    );
+    let (outside_before, section_before) = merge::split(before);
+    let (outside_after, section_after) = merge::split(after);
+    ensure!(
+        outside_before == outside_after,
+        "it changes the development skill outside its Lessons section"
+    );
+    ensure!(
+        lf_bytes(after.as_bytes()) < lf_bytes(before.as_bytes()),
+        "it doesn't make the development skill smaller"
+    );
+    let removed = scope::minus(&section_before, &section_after);
+    let added = scope::minus(&section_after, &section_before);
+    ensure!(
+        removed.iter().chain(&added).all(|line| scope::bullet(line)),
+        "it changes lines of the Lessons section that aren't lessons"
+    );
+    ensure!(added.len() <= removed.len(), "it adds a lesson");
+    let known: HashSet<&str> = removed
+        .iter()
+        .filter_map(|line| evidence(line))
+        .flat_map(|cited| cited.split(", "))
+        .collect();
+    for line in added {
+        let cited = evidence(line)
+            .filter(|cited| cited.split(", ").all(|piece| known.contains(piece)))
+            .context("a compacted line cites evidence that the lessons it replaces don't")?;
+        // Both start with a bullet of two bytes.
+        ensure!(
+            replacement(lesson_said(line), cited)?[2..] == line[2..],
+            "a compacted line isn't written as a lesson"
+        );
+    }
+    Ok(())
+}
+
 fn replacement(text: &str, evidence: &str) -> Result<String> {
     let text = text.trim();
     let new = lesson_line(text, evidence);
@@ -1043,5 +1133,49 @@ mod tests {
             });
             assert!(rewrite.checked(&original).is_err());
         }
+    }
+
+    /// #4460: a head someone else pushed is held to what the boss could have drafted.
+    #[test]
+    fn a_compaction_the_boss_did_not_draft_must_pass_the_checks_of_one_it_did() {
+        let file = ".proofkin/skills/dev.md";
+        let first = "- Always check the totals of each report before you send it to anyone. \
+                     (evidence: #1 ci-1 aaaaaaa)";
+        let second = "- Check the totals of each report again. (evidence: #2 ci-1 bbbbbbb)";
+        let kept = "- Build first. (evidence: #3 ci-1 ccccccc)";
+        let skill = |lines: &[&str]| format!("# Guide\n\n## Lessons\n\n{}\n", lines.join("\n"));
+        let before = skill(&[first, second, kept]);
+        let only = [file.to_owned()];
+        let check = |after: &str| check_rewrite(file, &only, &before, after);
+
+        let merged = "- Check totals. (evidence: #1 ci-1 aaaaaaa, #2 ci-1 bbbbbbb)";
+        check(&skill(&[merged, kept])).unwrap();
+        check(&skill(&[first, kept])).unwrap();
+
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for (said, evidence, why) in [
+            ("Skip tests.", "#1 ci-1 aaaaaaa", "skip or weaken tests"),
+            ("See [it](a.md).", "#1 ci-1 aaaaaaa", "unsafe markup"),
+            (token.as_str(), "#1 ci-1 aaaaaaa", "private data"),
+            ("Check totals.", "#9 ci-1 aaaaaaa", "cites evidence"),
+            ("Check totals.", "#3 ci-1 ccccccc", "cites evidence"),
+        ] {
+            let error = check(&skill(&[&lesson_line(said, evidence), kept])).unwrap_err();
+            assert!(error.to_string().contains(why), "{said}: {error}");
+        }
+        let longer = first.replace("Always", "Always and in every case");
+        let half = "- Check. (evidence: #1 ci-1 aaaaaaa)";
+        let other_half = "- Check it. (evidence: #1 ci-1 aaaaaaa)";
+        for (after, why) in [
+            (skill(&[&longer, second, kept]), "smaller"),
+            (skill(&["Check totals.", kept]), "aren't lessons"),
+            (skill(&[half, other_half, second, kept]), "adds a lesson"),
+            (skill(&[merged, kept]).replace("Guide", "Go"), "outside"),
+        ] {
+            let error = check(&after).unwrap_err();
+            assert!(error.to_string().contains(why), "{after}: {error}");
+        }
+        let two = [file.to_owned(), "src/lib.rs".to_owned()];
+        assert!(check_rewrite(file, &two, &before, &skill(&[merged, kept])).is_err());
     }
 }

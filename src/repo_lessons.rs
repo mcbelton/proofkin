@@ -99,7 +99,8 @@ pub use repair::{
     waited as waited_repairs,
 };
 pub use scope::{
-    Refusal as RepairRefusal, RefusalKind as RepairRefusalKind, lessons_branch,
+    Refusal as RepairRefusal, RefusalKind as RepairRefusalKind,
+    compaction_refusal as compaction_repair_refusal, lessons_branch,
     line_rules as repair_line_rules, refusal as repair_refusal, skill_file,
 };
 

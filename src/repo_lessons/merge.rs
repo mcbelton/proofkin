@@ -47,7 +47,7 @@ use super::proposals::{
 };
 use super::{
     Github, Lesson, MAX_SKILL_BYTES, RepairState, Store, development_skill, git, git_output,
-    git_stdout, lf_bytes, line, scope,
+    git_stdout, has_commit, lf_bytes, line, scope,
 };
 use crate::Profile;
 use crate::github::Repo;
@@ -509,6 +509,13 @@ pub(super) async fn follow(
     let mode = mode.for_pull(pull.compaction);
     // A round sent before a restart goes on, whether or not a repair is still needed (#2848).
     super::repair::recover(profile, repo, &pull, workers, now)?;
+    // That may have ended the round.
+    let Some(pull) = Store::read(&profile.dir, repo)?
+        .pull
+        .filter(|open| open.number == pull.number)
+    else {
+        return Ok(Followed::default());
+    };
     let follow = Follow {
         github,
         profile,
@@ -968,9 +975,10 @@ impl Follow<'_> {
         ))
     }
 
-    /// Whether a repair round moved this compaction's head from the boss's commit to `head`,
-    /// whose skill says `after`, changing only the compaction's own lines as a round may
-    /// ([`scope::refusal`]). Once no round runs, `head` is the boss's commit.
+    /// Whether a repair round, or a push after one that stopped, moved this compaction's head
+    /// from the boss's commit to `head`, whose skill says `after`, changing only the
+    /// compaction's own lines as a round may ([`scope::compaction_refusal`]). Once no round
+    /// runs, `head` is the boss's commit.
     async fn repaired(&self, head: &str, after: &str) -> Result<bool> {
         let (repo, pull) = (self.repo, self.pull);
         let Some(repair) = &pull.repair else {
@@ -979,9 +987,13 @@ impl Follow<'_> {
         let running = matches!(repair.state, RepairState::Assigned | RepairState::Running);
         let by_round = match repair.state {
             RepairState::Assigned | RepairState::Running => true,
-            RepairState::Ended => repair.head == pull.commit,
-            RepairState::Blocked => repair.head == head || repair.head == pull.commit,
-            RepairState::Waiting => false,
+            RepairState::Ended | RepairState::Waiting => repair.head == pull.commit,
+            // Its head may be one the round pushed since the last look, or one gone since.
+            RepairState::Blocked => {
+                has_commit(&repo.path, &repair.head).await
+                    && common_ancestor(repo, head, &repair.head).await?.as_ref()
+                        == Some(&repair.head)
+            }
         };
         if !by_round
             || common_ancestor(repo, head, &pull.commit).await?.as_ref() != Some(&pull.commit)
@@ -989,15 +1001,16 @@ impl Follow<'_> {
             return Ok(false);
         }
         let changed = changed_files(repo, &pull.commit, head).await?;
+        let before = file_at(&repo.path, &pull.base, &pull.file).await?;
         let from = file_at(&repo.path, &pull.commit, &pull.file).await?;
-        if scope::refusal(&pull.file, &changed, &from, after, &pull.rewritten).is_some() {
+        let own = compaction::rewritten(&before, &from);
+        if scope::compaction_refusal(&pull.file, &changed, &from, after, &own).is_some() {
             return Ok(false);
         }
         if running {
             // Each look at a running round compares with the commit it started from.
             return Ok(true);
         }
-        let before = file_at(&repo.path, &pull.base, &pull.file).await?;
         Store::update(&self.profile.dir, repo, |store| {
             let open = store.pull.as_mut();
             if let Some(open) =
