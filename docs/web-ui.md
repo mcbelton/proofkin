@@ -2572,6 +2572,16 @@ wide the page ends with the pane it shows: a long conversation with a question s
 then the Tasks pane. Text only a screen reader hears (`.visually-hidden`) is positioned, so a
 new pane that scrolls in itself needs `position: relative` in its stylesheet (`ui/app.css`, or
 `ui/docs-reader.css` for the Documents reader), or that text stretches the page.
+It also checks that the page stays where it is behind a modal dialog (#4551), at 961 × 600 with
+the page scrolled down: behind a digital worker's **Edit…** and an inbox handler's **Change…**,
+the wheel and a swipe over the backdrop and Page Down, Page Up, End and Home don't scroll it,
+while the wheel over the dialog's content scrolls that content. With the lock turned off, the
+same wheel and swipe do scroll the page behind the worker's dialog (behind the handler's they
+don't even then). Closing "Discard …?" over a dialog keeps the page still,
+closing both lets it scroll, and an open menu never holds it. In a 600 px wide window, the wheel
+doesn't scroll the Documents reader behind a diagram's **Open large**, and does with the lock
+turned off. With scrollbars that take space, opening a dialog moves nothing on a page that
+scrolls, one shorter than its window and a wide window.
 The `live-data` project (`e2e/tests/live-data.spec.mjs`) checks rules 5 and 11 on the test
 agent at 1440 px: it presses **Pause live updates**, brings the page a peer's message, a step
 that finished and new evidence runs on its event stream, and resumes; then it drops the
@@ -2695,7 +2705,7 @@ npx playwright install chromium     # once; on Linux add --with-deps
 npx playwright test                 # all: the self-test and every screen in both themes
 npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
-npx playwright test --project page-scroll    # the page never scrolls past its panes
+npx playwright test --project page-scroll    # the page never scrolls past its panes, or behind a dialog
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
 npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here

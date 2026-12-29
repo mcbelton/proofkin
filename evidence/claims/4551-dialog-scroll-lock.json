@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "UI-DIALOG-SCROLL-LOCK-4551",
+      "area": "web ui",
+      "claim": "The page behind an open modal dialog stays where it is (#4551). With the page scrolled down at 961 × 600, the wheel or a swipe over the backdrop of a digital worker's Edit… or an inbox handler's Change…, and Page Down, Page Up, End and Home in it, don't scroll the page, while the wheel over the dialog's content scrolls that content. The page is where it was once the dialog closes, and scrolls again. Closing a dialog over another keeps the page still until the last one closes. An open menu doesn't hold the page. In a 600 px wide window, the wheel doesn't scroll the Documents reader's own page behind a diagram's Open large, and does once that closes. Opening a dialog changes neither the page's width nor where its content sits, on a page that scrolls, one shorter than its window and a wide window.",
+      "live": [
+        {
+          "check": "e2e/tests/page-scroll.spec.mjs behind a modal dialog*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

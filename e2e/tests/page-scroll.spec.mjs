@@ -4,8 +4,15 @@
 // pane's scrolling and stretches the page past the panes, into blank space. Both tests put such
 // text far down a pane: the Tasks pane's status lines after its long lists, and the status line of
 // a question still running at the end of a long conversation.
+//
+// And that it stays where it is behind a modal dialog (#4551), in a window where the page itself
+// scrolls (1180 px or less), with a page made long and scrolled down before the dialog opens.
 import { test, expect } from "../ux/fixtures.mjs";
 import { PAGED, servePages } from "../ux/pages.mjs";
+
+// Playwright hides the scrollbars of a headless browser, and hidden ones take no space: a page
+// that moves as its scrollbar goes would look still.
+test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } });
 
 const CONVERSATION = "36940000c0ffee01";
 const TURNS = 20;
@@ -112,4 +119,329 @@ test.describe("on a phone", () => {
     await expect(page.locator("#tasks-pane")).toBeVisible();
     expect(Math.abs(await pastTheEnd(page, "#tasks-pane")), "px from the Tasks pane's end to the page's").toBeLessThanOrEqual(1);
   });
+});
+
+test.describe("behind a modal dialog", () => {
+  test.use({ viewport: { width: 961, height: 600 } });
+
+  const WORKER = "scroll-tester";
+  /** A point left of every dialog here, and of the page's own panes once it is made long. */
+  const EDGE = { x: 8, y: 8 };
+  /** Where a swipe up starts, below it. */
+  const SWIPE = { x: 8, y: 450 };
+  const KEYS = ["PageDown", "PageUp", "End", "Home"];
+
+  /** Lists a digital worker of the test's own: the test agent has none. */
+  async function serveWorker(page) {
+    await page.route((url) => url.pathname === "/api/workers", async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      const response = await route.fetch();
+      const worker = {
+        name: WORKER, id: null, role: "test engineer", providers: [], models: {}, folders: [], folder_shares: [],
+        mcp: [], mcp_gone: [], workiq: false, skills: [], skills_gone: [],
+        memory: { context: [], lessons: null, retention_days: null }, squads: [], start_with_owner: false,
+        paused: false, release: null, process: { state: "off" }, online: false, data_folder: "/data",
+      };
+      return route.fulfill({ response, json: { ...await response.json(), can_own: true, workers: [worker] } });
+    });
+    await page.reload();
+    await expect(page.locator("#me-name")).toHaveText("boss");
+  }
+
+  /** Each dialog: `ready` shows its opener and returns it; `title`, `content` (in what scrolls),
+   * `field` and `cancel` are parts of it. `needsLock`: whether the wheel or a swipe over its
+   * backdrop scrolls the page without the lock. Measured in Edge, the handler's doesn't, probably
+   * as the dialog itself is `overflow: hidden`: there, only the worker's shows the lock at work. */
+  const WORKER_DIALOG = {
+    name: "Edit… of a digital worker", id: "worker-dialog", title: "#worker-h", content: 'label[for="worker-role"]',
+    field: "#worker-role", cancel: "#worker-cancel", needsLock: true,
+    async ready(page) {
+      await serveWorker(page);
+      await page.evaluate(() => { location.hash = "#settings/workers"; });
+      return page.locator(`#worker-edit-${WORKER}`);
+    },
+  };
+  const HANDLER_DIALOG = {
+    name: "Change… of an inbox handler", id: "inbox-handler-dialog", title: "#inbox-handler-h", content: "#inbox-handler-kind-h",
+    field: "#inbox-handler-about", cancel: "#inbox-handler-cancel", needsLock: false,
+    async ready(page) {
+      await page.evaluate(() => { location.hash = "#settings/inbox"; });
+      await expect(page.locator("#inbox-handlers .inbox-handler")).toHaveCount(2);
+      return page.locator('#inbox-handlers [data-handler="review"] [data-handler-change]');
+    },
+  };
+
+  /** How far the page has scrolled, and what is in the open dialogs in all. */
+  const positions = (page) => page.evaluate(() => ({
+    page: window.scrollY,
+    dialog: [...document.querySelectorAll("dialog[open], dialog[open] *")].reduce((sum, el) => sum + el.scrollTop, 0),
+  }));
+
+  /** `positions` once a wheel or a key had the time to scroll, and nothing moves any more. */
+  async function settled(page) {
+    await page.waitForTimeout(500);
+    let last = await positions(page);
+    for (;;) {
+      await page.waitForTimeout(100);
+      const now = await positions(page);
+      if (now.page === last.page && now.dialog === last.dialog) return now;
+      last = now;
+    }
+  }
+
+  /** Makes the page long, with a margin of its own at its left, and scrolls it to have `opener` in
+   * the middle of the window. Returns how far it scrolled. */
+  async function scrollDownTo(page, opener) {
+    await expect(opener).toBeVisible();
+    await page.evaluate(() => {
+      Object.assign(document.body.style, {
+        paddingTop: "800px", paddingBottom: "2000px", paddingLeft: "40px", paddingRight: "40px",
+      });
+    });
+    await settled(page);
+    await opener.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    const { page: at } = await settled(page);
+    expect(at, "the page is scrolled down").toBeGreaterThan(300);
+    const left = await page.evaluate(() => document.scrollingElement.scrollHeight - window.innerHeight - window.scrollY);
+    expect(left, "the page has room to scroll further").toBeGreaterThan(600);
+    return at;
+  }
+
+  async function wheelAtEdge(page) {
+    await page.mouse.move(EDGE.x, EDGE.y);
+    await page.mouse.wheel(0, 300);
+  }
+
+  /** Swipes a finger 300 px up from `SWIPE`. Only touch events do: Input.synthesizeScrollGesture
+   * scrolls nothing here, even with no dialog open. */
+  async function swipeAtEdge(page) {
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type, ...touchPoints) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
+    await touch("touchStart", SWIPE);
+    for (let up = 20; up <= 300; up += 20) await touch("touchMove", { x: SWIPE.x, y: SWIPE.y - up });
+    await touch("touchEnd");
+    await cdp.detach();
+  }
+
+  /** Checks that `point` is on the backdrop of dialog `id`, the topmost. */
+  async function expectBackdropAt(page, id, point) {
+    const hit = await page.evaluate(({ x, y }) => {
+      const dialog = document.elementFromPoint(x, y)?.closest("dialog");
+      return { id: dialog?.id, inside: dialog?.getBoundingClientRect().left <= x };
+    }, point);
+    expect(hit, "the pointer is over the dialog's backdrop, not the dialog").toEqual({ id, inside: false });
+  }
+
+  /** Turns the wheel over the backdrop of dialog `id`, the topmost. */
+  async function wheelOverBackdrop(page, id) {
+    await expectBackdropAt(page, id, EDGE);
+    await wheelAtEdge(page);
+  }
+
+  /** Turns the lock off, and checks that `move` then scrolls the page from `at`: it is the lock
+   * that kept it still. Then puts both back. */
+  async function expectScrollsUnlocked(page, at, move) {
+    await page.evaluate(() => document.documentElement.style.setProperty("overflow", "visible", "important"));
+    await move();
+    await expect.poll(() => page.evaluate(() => window.scrollY), "the page scrolls without the lock").toBeGreaterThan(at);
+    await settled(page);
+    await page.evaluate((y) => {
+      document.documentElement.style.removeProperty("overflow");
+      window.scrollTo(0, y);
+    }, at);
+    expect((await settled(page)).page, "back where it was").toBe(at);
+  }
+
+  /** The wheel over the page, with no modal dialog open, scrolls it from `at`. */
+  async function expectPageScrolls(page, at) {
+    await wheelAtEdge(page);
+    await expect.poll(() => page.evaluate(() => window.scrollY), "the wheel scrolls the page").toBeGreaterThan(at);
+  }
+
+  for (const dialog of [WORKER_DIALOG, HANDLER_DIALOG]) {
+    test(`the page stays where it is behind ${dialog.name}, by the wheel or a key, and scrolls again once it closes`, async ({ signedIn: page }) => {
+      const opener = await dialog.ready(page);
+      const at = await scrollDownTo(page, opener);
+      const box = page.locator(`#${dialog.id}`);
+      await opener.click();
+      await expect(box).toBeVisible();
+      expect((await settled(page)).page, "once the dialog opened").toBe(at);
+
+      await wheelOverBackdrop(page, dialog.id);
+      expect((await settled(page)).page, "after the wheel over the backdrop").toBe(at);
+
+      await box.locator(dialog.content).hover();
+      const before = await settled(page);
+      await page.mouse.wheel(0, 150);
+      const after = await settled(page);
+      expect(after.dialog, "the wheel over the dialog's content scrolls it").toBeGreaterThan(before.dialog);
+      expect(after.page, "after the wheel over the dialog's content").toBe(at);
+
+      // From a field, from a button, and after a click on text, which leaves the focus nowhere.
+      const from = {
+        "a field": () => box.locator(dialog.field).focus(),
+        "a button": () => box.locator(dialog.cancel).focus(),
+        "the title": () => box.locator(dialog.title).click(),
+      };
+      for (const [where, go] of Object.entries(from)) {
+        await go();
+        for (const key of KEYS) {
+          await page.keyboard.press(key);
+          expect((await settled(page)).page, `after ${key} from ${where}`).toBe(at);
+        }
+      }
+
+      if (dialog.needsLock) await expectScrollsUnlocked(page, at, () => wheelOverBackdrop(page, dialog.id));
+
+      await box.locator(dialog.cancel).click();
+      await expect(box).toBeHidden();
+      expect((await settled(page)).page, "once the dialog closed").toBe(at);
+      await expectPageScrolls(page, at);
+    });
+  }
+
+  test.describe("on a touch screen", () => {
+    test.use({ hasTouch: true });
+
+    for (const dialog of [WORKER_DIALOG, HANDLER_DIALOG]) {
+      test(`a swipe over the backdrop of ${dialog.name} leaves the page where it is`, async ({ signedIn: page }) => {
+        const opener = await dialog.ready(page);
+        const at = await scrollDownTo(page, opener);
+        await opener.click();
+        await expect(page.locator(`#${dialog.id}`)).toBeVisible();
+        const swipe = async () => {
+          await expectBackdropAt(page, dialog.id, SWIPE);
+          await swipeAtEdge(page);
+        };
+        await swipe();
+        expect((await settled(page)).page, "after a swipe over the backdrop").toBe(at);
+        if (dialog.needsLock) await expectScrollsUnlocked(page, at, swipe);
+
+        await page.locator(dialog.cancel).click();
+        await expect(page.locator(`#${dialog.id}`)).toBeHidden();
+        await swipeAtEdge(page);
+        await expect.poll(() => page.evaluate(() => window.scrollY), "a swipe scrolls the page").toBeGreaterThan(at);
+      });
+    }
+  });
+
+  test("closing a dialog over another keeps the page where it is, and closing both lets it scroll", async ({ signedIn: page }) => {
+    const opener = await WORKER_DIALOG.ready(page);
+    const at = await scrollDownTo(page, opener);
+    const outer = page.locator("#worker-dialog");
+    const inner = page.locator("#confirm-dialog");
+    await opener.click();
+    await expect(outer).toBeVisible();
+    await page.locator("#worker-role").fill("release manager");
+    await page.keyboard.press("Escape");
+    await expect(inner).toBeVisible();
+    await wheelOverBackdrop(page, "confirm-dialog");
+    expect((await settled(page)).page, "with both open").toBe(at);
+
+    await page.locator("#confirm-cancel").click();
+    await expect(inner).toBeHidden();
+    await expect(outer).toBeVisible();
+    await wheelOverBackdrop(page, "worker-dialog");
+    expect((await settled(page)).page, "with the inner one closed").toBe(at);
+
+    await page.locator("#worker-cancel").click();
+    await page.locator("#confirm-ok").click();
+    await expect(inner).toBeHidden();
+    await expect(outer).toBeHidden();
+    expect((await settled(page)).page, "with both closed").toBe(at);
+    await expectPageScrolls(page, at);
+  });
+
+  test("an open menu, which isn't a modal dialog, leaves the page free to scroll", async ({ signedIn: page }) => {
+    await WORKER_DIALOG.ready(page);
+    const more = page.locator(`#worker-more-${WORKER}`);
+    await scrollDownTo(page, more);
+    await more.click();
+    await expect(page.locator(".menu-pop:popover-open")).toBeVisible();
+    await expectPageScrolls(page, (await settled(page)).page);
+  });
+
+  // The Documents reader is a page of its own, in a frame or a tab (ui/docs-reader.css), and
+  // scrolls when it is 640 px wide or less.
+  test("the Documents reader's page stays where it is behind a diagram's large view, and scrolls again once it closes", async ({ signedIn: page }) => {
+    await page.setViewportSize({ width: 600, height: 800 });
+    await page.waitForFunction(() => typeof github !== "undefined" && (github?.repos?.length ?? 0) > 0);
+    await page.locator("#docs-open").click();
+    await page.locator("#docs-source").selectOption("repo");
+    await expect(page.locator("#docs-repo")).toHaveValue("app");
+    await page.locator("#docs-submit").click();
+    const reader = page.frameLocator("#docs-frame");
+    await reader.locator('.doc-link[data-path$="docs/architecture.md"]').click();
+    const opener = reader.getByRole("button", { name: "Open large" });
+    await expect(opener).toBeEnabled();
+    const root = reader.locator("html");
+    await root.evaluate(() => {
+      Object.assign(document.body.style, { height: "auto", paddingTop: "400px", paddingBottom: "2000px" });
+    });
+    await opener.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    const look = () => root.evaluate(() => ({ at: window.scrollY, width: document.body.clientWidth }));
+    const before = await look();
+    expect(before.at, "the reader is scrolled down").toBeGreaterThan(100);
+
+    await opener.click();
+    const large = reader.locator(".diagram-dialog");
+    await expect(large).toBeVisible();
+    const frame = await page.locator("#docs-frame").boundingBox();
+    expect((await large.boundingBox()).x, "the pointer is left of the large view").toBeGreaterThan(frame.x + EDGE.x);
+    const wheel = async () => {
+      await page.mouse.move(frame.x + EDGE.x, frame.y + frame.height / 2);
+      await page.mouse.wheel(0, 300);
+    };
+    await wheel();
+    await page.waitForTimeout(500);
+    expect(await look(), "after the wheel over the backdrop").toEqual(before);
+
+    await root.evaluate((el) => el.style.setProperty("overflow", "visible", "important"));
+    await wheel();
+    await expect.poll(async () => (await look()).at, "the reader scrolls without the lock").toBeGreaterThan(before.at);
+    await page.waitForTimeout(500);
+    await root.evaluate((el, y) => {
+      el.style.removeProperty("overflow");
+      window.scrollTo(0, y);
+    }, before.at);
+
+    await large.getByRole("button", { name: "Close" }).click();
+    await expect(large).toBeHidden();
+    expect(await look(), "once the large view closed").toEqual(before);
+    await wheel();
+    await expect.poll(async () => (await look()).at, "the wheel scrolls the reader").toBeGreaterThan(before.at);
+  });
+
+  // `scrolls`: whether the page is taller than its window, so its scrollbar shows.
+  for (const { name, width, height, scrolls } of [
+    { name: "a page that scrolls", width: 961, height: 600, scrolls: true },
+    { name: "a page shorter than its window", width: 961, height: 3000, scrolls: false },
+    { name: "a wide window, where the page never scrolls", width: 1440, height: 900, scrolls: false },
+  ]) {
+    test(`opening a dialog moves nothing on ${name}`, async ({ signedIn: page }) => {
+      await page.setViewportSize({ width, height });
+      const opener = await WORKER_DIALOG.ready(page);
+      await expect(opener).toBeVisible();
+      // The body's width: html.clientWidth leaves out a scrollbar, but not the space kept for one.
+      const layout = () => page.evaluate(() => ({
+        width: document.body.clientWidth,
+        parts: [".topbar .brand", ".topbar .theme-switch", ".settings-top"].map((selector) => {
+          const { left, top, width: wide } = document.querySelector(selector).getBoundingClientRect();
+          return { selector, left, top, width: wide };
+        }),
+      }));
+      await opener.scrollIntoViewIfNeeded();
+      await settled(page);
+      expect(await page.evaluate(() => document.scrollingElement.scrollHeight > window.innerHeight), "the page scrolls").toBe(scrolls);
+      const before = await layout();
+      if (scrolls) expect(before.width, "the page's scrollbar takes space").toBeLessThan(width);
+      await opener.click();
+      await expect(page.locator("#worker-dialog")).toBeVisible();
+      await settled(page);
+      expect(await layout(), "with the dialog open").toEqual(before);
+      await page.locator("#worker-cancel").click();
+      await expect(page.locator("#worker-dialog")).toBeHidden();
+      expect(await layout(), "with the dialog closed").toEqual(before);
+    });
+  }
 });
