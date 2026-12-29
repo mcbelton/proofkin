@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "WINDOWS-SHARED-BUILD-4567-1",
+      "area": "evidence",
+      "claim": "windows.yml builds the Windows tests once, in test-windows-build, not in each of the five parts within the 50 minutes of its tests: that job compiles the library's unit tests, which take the most memory, before the rest, makes one nextest archive, lists and splits the tests, and shares both as one artifact, each step under a time limit of its own. The parts start only once it passed, install no Rust, restore no cache, and run their share from the artifact, whose download is tried twice (issue #4567).",
+      "tests": [
+        "build_profiles::the_windows_parts_run_the_tests_one_job_built_and_compile_none_within_their_time"
+      ]
+    },
+    {
+      "id": "WINDOWS-SHARED-BUILD-4567-2",
+      "area": "evidence",
+      "claim": "`scripts/evidence.py --split N --archive DIR --times FILE` lists the tests once and writes to DIR each part's nextest config, whose default-filter names exactly its tests by the recorded times (none without times, though an earlier split left some in DIR), and the debug information (.pdb file) of the one test binary that checks a backtrace, build_profiles, not of the others: nextest's archive leaves them all out. When the tests can't be listed it fails with the end of the list's log and writes nothing (issue #4567).",
+      "tests": [
+        "evidence::splitting_a_shared_build_writes_each_parts_tests_and_the_debug_information_one_needs"
+      ]
+    },
+    {
+      "id": "WINDOWS-SHARED-BUILD-4567-3",
+      "area": "evidence",
+      "claim": "`scripts/evidence.py --partition time:K/N --archive DIR` runs part K from DIR's tests.tar.zst, unpacked into the repository with the debug information --split saved, by the config --split wrote for the part, or by name (count:K/N) without one. It never lists the tests and passes nextest no Cargo options, so it compiles nothing (issue #4567).",
+      "tests": [
+        "evidence::a_part_of_a_shared_build_runs_from_it_without_listing_or_compiling_the_tests"
+      ]
+    }
+  ]
+}

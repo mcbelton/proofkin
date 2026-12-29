@@ -4,12 +4,13 @@ name: windows
 # queue's batch branches (proofkin/queue/**), nightly, by hand and when a pull request gets the
 # `windows` label.
 #
-# The tests run in five parts at once, each in a job of its own, and fmt and clippy once, in
-# another; then test-windows checks the claims on every part's results (#2059). It has the name
-# of the one job that ran them all before, so a check named test-windows still stands for all
-# of the Windows tests. The parts split the tests by the times main's last run recorded (#2883):
-# test-windows records each test's time, save-test-times keeps them in the Actions cache from
-# main, and test-windows-times hands the latest to every part. On a pull request and a batch
+# test-windows-build builds the tests once (#4567). They run in five parts at once, each in a
+# job of its own, and fmt and clippy once, in another; then test-windows checks the claims on
+# every part's results (#2059). It has the name of the one job that ran them all before, so a
+# check named test-windows still stands for all of the Windows tests. The build splits the tests
+# by the times main's last run recorded (#2883): test-windows records each test's time,
+# save-test-times keeps them in the Actions cache from main, and test-windows-times hands the
+# latest to the build. On a pull request and a batch
 # branch, wait-for-test-windows keeps a check running until test-windows starts, so the head's
 # checks never all look finished before it.
 run-name: >-
@@ -87,10 +88,9 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
   # The latest per-test times a run on main recorded, which save-test-times keeps in the Actions
-  # cache, for the parts below to split the tests by (#2883). Pushes to main, pull requests and
-  # batch branches all read main's caches. One job restores them and hands the same file to
-  # every part, so a save on main while the parts start can't give two parts different splits.
-  # It never fails a run: without times (found isn't true) the parts split the tests by name.
+  # cache, for test-windows-build to split the tests by (#2883). Pushes to main, pull requests
+  # and batch branches all read main's caches. It never fails a run: without times (found isn't
+  # true) the tests split by name.
   test-windows-times:
     if: >-
       github.event_name != 'pull_request'
@@ -98,8 +98,8 @@ jobs:
       || (github.event.action != 'labeled'
       && contains(github.event.pull_request.labels.*.name, 'windows'))
     # A group of its own, keyed as the parts' are: a newer run's cancels an older run's still
-    # restoring, whose parts then don't start, so they can't start after the newer run's parts
-    # and cancel them.
+    # restoring, whose build and parts then don't start, so they can't start after the newer
+    # run's and cancel them.
     concurrency:
       group: >-
         windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
@@ -125,7 +125,7 @@ jobs:
           path: test-times
           key: windows-test-times-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: windows-test-times-
-      - name: Hand them to the parts
+      - name: Hand them to the build
         id: hand
         if: steps.restore.outputs.cache-matched-key != ''
         continue-on-error: true
@@ -135,19 +135,94 @@ jobs:
           path: test-times/windows.json
           if-no-files-found: error
 
-  # The tests in five parts at once, each in a job of its own, split by main's latest test
-  # times: the longest test first, each to the part with the least time so far, and a test
-  # without a time counts the median (scripts/evidence.py --partition time:K/5). Without times,
-  # as until main's first run records them, by name: nextest's count:K/5. Five, not three: the
-  # three parts of one run took 28.8 to 48.2 minutes of their 50, too near the timeout for a
-  # slow runner (#4336).
-  test-windows-part:
-    name: test-windows (part ${{ matrix.part }})
+  # The tests, built once for the five parts below, as ci.yml's test-build does for Linux. Each
+  # part built all of them itself, within the 50 minutes of its tests: on a slow runner part 3
+  # ran out of them before its first test, twice (#4567). Building, listing and sharing have
+  # time limits of their own here, so a slow one is named, and never takes a part's time.
+  test-windows-build:
     needs: test-windows-times
-    # Though test-windows-times failed: then the parts split the tests by name. Not when a newer
-    # run cancelled it: this run is superseded, and its parts would cancel the newer run's.
+    # Though test-windows-times failed: then the tests split by name. Not when a newer run
+    # cancelled it: this run is superseded, and its build would cancel the newer run's.
     if: >-
       !cancelled() && needs.test-windows-times.result != 'cancelled'
+      && (github.event_name != 'pull_request'
+      || (github.event.action == 'labeled' && github.event.label.name == 'windows')
+      || (github.event.action != 'labeled'
+      && contains(github.event.pull_request.labels.*.name, 'windows')))
+    concurrency:
+      group: >-
+        windows-${{ github.event.action == 'labeled' && github.event.label.name != 'windows'
+        && github.run_id || github.event.pull_request.number
+        || (startsWith(github.ref, 'refs/heads/proofkin/queue/') && github.ref_name)
+        || github.sha }}-build
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request'
+        || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    # Cargo's usual target/, which the cache below keeps, instead of evidence.py's split one.
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # Compiled dependencies, keyed by Cargo.lock and the toolchain: saved from main,
+      # restored on pull requests (docs/troubleshooting.md, "How long CI takes").
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Main's latest test times
+        if: needs.test-windows-times.outputs.found == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-test-times-from-main
+          path: test-times
+      # The library's unit tests first, on their own: their compiler takes the most memory. With 4
+      # jobs the build then peaks at 17 GiB, against 26 GiB when the library compiles beside them
+      # (#4567), so a runner with less memory than that swaps less.
+      - name: Build the Windows tests once
+        timeout-minutes: 50
+        run: |
+          cargo test --locked --no-run --lib
+          mkdir -p "$RUNNER_TEMP/windows-tests"
+          cargo nextest archive --locked --archive-file "$RUNNER_TEMP/windows-tests/tests.tar.zst"
+      # Split by main's latest test times: the longest test first, each to the part with the
+      # least time so far, and a test without a time counts the median. Without times, as until
+      # main's first run records them, by name: nextest's count:K/5. It lists the binaries built
+      # above, and adds the debug information a backtrace test needs, which nextest's archive
+      # leaves out.
+      - name: List the tests and split them by time
+        timeout-minutes: 15
+        run: python scripts/evidence.py --split 5 --archive "$RUNNER_TEMP/windows-tests" --times test-times/windows.json
+      - name: Share the tests with the parts
+        timeout-minutes: 15
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-test-build
+          path: ${{ runner.temp }}/windows-tests/
+          compression-level: 1
+          retention-days: 7
+          if-no-files-found: error
+
+  # The tests in five parts at once, each in a job of its own, which only runs its share of
+  # test-windows-build's. Five, not three: the three parts of one run took 28.8 to 48.2 minutes
+  # of their 50, too near the timeout for a slow runner (#4336).
+  test-windows-part:
+    name: test-windows (part ${{ matrix.part }})
+    needs: test-windows-build
+    # !cancelled(), as test-windows-build passes though test-windows-times failed, which would
+    # skip the parts.
+    if: >-
+      !cancelled() && needs.test-windows-build.result == 'success'
       && (github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
@@ -173,41 +248,41 @@ jobs:
     defaults:
       run:
         shell: bash
-    # Cargo's usual target/, which the cache below keeps, instead of evidence.py's split one.
+    # The target/ the tests were built in, instead of evidence.py's split one.
     env:
       CARGO_TARGET_DIR: target
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      # Compiled dependencies, keyed by Cargo.lock and the toolchain: saved from main,
-      # restored on pull requests (docs/troubleshooting.md, "How long CI takes"). Every part
-      # builds the same tests, so they share one cache, under the key of the job that ran them
-      # all before.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: test-windows
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-      - name: Main's latest test times
-        if: needs.test-windows-times.outputs.found == 'true'
+      # A slow download gets one more try, as in ci.yml's test-part.
+      - name: Download the tests
+        id: archive
+        timeout-minutes: 10
+        continue-on-error: true
         uses: actions/download-artifact@v8
         with:
-          name: windows-test-times-from-main
-          path: test-times
+          name: windows-test-build
+          path: ${{ runner.temp }}/windows-tests
+      - name: Download the tests again
+        if: steps.archive.outcome == 'failure'
+        timeout-minutes: 10
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-test-build
+          path: ${{ runner.temp }}/windows-tests
       - name: When the tests start
         run: echo "TESTS_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       # The part's tests, as evidence.py runs them all: nextest's evidence profile, as many at
-      # once as before. test-windows matches the claims on every part's results.
+      # once as before, unpacked where they were built. It compiles and lists nothing.
+      # test-windows matches the claims on every part's results.
       - name: Tests (part ${{ matrix.part }} of 5)
         timeout-minutes: 50
-        run: python scripts/evidence.py --no-gates --partition time:${{ matrix.part }}/5 --times test-times/windows.json
+        run: python scripts/evidence.py --no-gates --partition time:${{ matrix.part }}/5 --archive "$RUNNER_TEMP/windows-tests"
       # How long the step above took, though it failed or timed out, for test-windows's summary
       # (#4336). TIMEOUT_MINUTES is that step's timeout-minutes: tests/build_profiles.rs checks
       # that the two agree.
@@ -239,7 +314,7 @@ jobs:
   # head has finished: a boss on a release before #2059, which doesn't wait for a job yet to
   # start, or a merge that reads only the head's checks (a merge-queue batch, or one without
   # the step's peer) could merge then, without the claims. It ends once GitHub lists test-windows on the run (queued, running,
-  # finished or skipped). It never fails: after 110 minutes, or when GitHub doesn't list the
+  # finished or skipped). It never fails: after 170 minutes, or when GitHub doesn't list the
   # run's jobs within 60 s 10 times in a row, it ends with a warning.
   wait-for-test-windows:
     if: >-
@@ -261,7 +336,8 @@ jobs:
     permissions:
       actions: read
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # The build's limit and a part's, one after the other, and time for each to get a runner.
+    timeout-minutes: 180
     steps:
       - name: Until test-windows is on the run
         shell: bash
@@ -272,7 +348,7 @@ jobs:
           jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
           status='.jobs[] | select(.name == "test-windows" or (.name | endswith(" / test-windows"))) | .status'
           unread=0
-          deadline=$((SECONDS + 110 * 60))
+          deadline=$((SECONDS + 170 * 60))
           while [ "$SECONDS" -lt "$deadline" ]; do
             if found=$(timeout 60 gh api "$jobs" --jq "$status"); then
               unread=0
@@ -291,7 +367,7 @@ jobs:
             fi
             sleep 30
           done
-          echo "::warning::test-windows wasn't on the run after 110 minutes: no longer waiting for it"
+          echo "::warning::test-windows wasn't on the run after 170 minutes: no longer waiting for it"
 
   # The claims on every part's results, with the report, summary and artifact the one job that
   # ran all the tests had. It runs on every event the parts run for, whatever they and
@@ -301,7 +377,7 @@ jobs:
   # gives a matrix job's needs result success only when every part passed. It also records
   # each test's time for the next runs' split.
   test-windows:
-    needs: [fmt-clippy, test-windows-part]
+    needs: [fmt-clippy, test-windows-build, test-windows-part]
     if: >-
       always() && (github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
@@ -378,11 +454,16 @@ jobs:
         if: always()
         env:
           FMT_CLIPPY: ${{ needs.fmt-clippy.result }}
+          BUILD: ${{ needs.test-windows-build.result }}
           PARTS: ${{ needs.test-windows-part.result }}
         run: |
           failed=0
           if [ "$FMT_CLIPPY" != success ]; then
             echo "::error::fmt-clippy ended: $FMT_CLIPPY"
+            failed=1
+          fi
+          if [ "$BUILD" != success ]; then
+            echo "::error::the build of the tests (test-windows-build) ended: $BUILD"
             failed=1
           fi
           if [ "$PARTS" != success ]; then
@@ -447,9 +528,9 @@ jobs:
   # request: opens the issue, or comments on it if it is open. A job GitHub cancelled at its
   # time limit is reported too, and a person's cancellation is not, as in ci.yml (#3120).
   # test-windows fails when a part was cancelled or skipped, so CANCELLED_ONLY reads the jobs
-  # it needs: no part and not fmt-clippy failed, and one was cancelled or skipped.
+  # it needs: no part, not the build and not fmt-clippy failed, and one was cancelled or skipped.
   report-failure:
-    needs: [fmt-clippy, test-windows-part, test-windows]
+    needs: [fmt-clippy, test-windows-build, test-windows-part, test-windows]
     if: >-
       always() && (failure() || contains(needs.*.result, 'cancelled'))
       && (github.ref == 'refs/heads/main' || github.event_name == 'schedule')
@@ -484,7 +565,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CANCELLED_ONLY: >-
-            ${{ needs.fmt-clippy.result != 'failure' && needs.test-windows-part.result != 'failure'
+            ${{ needs.fmt-clippy.result != 'failure' && needs.test-windows-build.result != 'failure'
+            && needs.test-windows-part.result != 'failure'
             && (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')) }}
         run: |
           if ! cancelled=$(python3 scripts/ci_cancelled.py); then

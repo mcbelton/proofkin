@@ -31,8 +31,9 @@ run of another app than GitHub Actions, or of a workflow run GitHub doesn't list
 can't be told apart by its job: no other run replaces it, and it replaces none.
 
 windows.yml runs the Windows tests in five parts at once, `test-windows (part 1)` to
-`test-windows (part 5)`, with fmt and clippy in `fmt-clippy`, and then its `test-windows` job
-checks the claims on every part's results (#2059, #2883). Each part is a job of its own: `ci`'s
+`test-windows (part 5)`, once `test-windows-build` built them, with fmt and clippy in
+`fmt-clippy`, and then its `test-windows` job
+checks the claims on every part's results (#2059, #2883, #4567). Each part is a job of its own: `ci`'s
 `windows / test-windows (part 1)` and windows.yml's own `test-windows (part 1)` are two runs
 of one job, and parts 2 to 5 are others. `test-windows` runs whatever the parts ended with
 and fails unless every part passed, and the UX check's `ux` aggregate does the same for its
