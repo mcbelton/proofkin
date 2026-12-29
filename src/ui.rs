@@ -1511,7 +1511,7 @@ impl Shared {
         let display_names = self.agent.peer_display_names();
         // The plan conventions of the linked repositories, as the plan check reads them: each
         // folder of theirs gets its defaults from them (#2551).
-        let conventions = crate::plan::conventions::Linked::of(&self.info.profile);
+        let conventions = crate::plan::conventions::Linked::of(&self.info.profile, None);
         let ci = crate::toolchain::CiHistory::for_display(&self.info.profile);
         let mut peers_json: Vec<Value> = peers
             .iter()

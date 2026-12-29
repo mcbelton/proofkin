@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-CONVENTIONS-DRAFT-4421",
+      "area": "plans",
+      "claim": "A draft for a project (proofkin plan draft --project, or the project the plan to change names) uses the plan conventions of that project's repositories only: with a linked repository that has conventions outside the project, the model's prompt, the draft's first lines and its steps have none of them, even when a step's folder has that repository's folder name, and a project whose repository has conventions gets those alone. A plan the model puts in a project itself is given that project's conventions only, and its first lines name only that project's repositories, with those whose conventions weren't read, as do its warnings of conventions that can't be used. A draft for no project is told every linked repository's, as before (issue #4421).",
+      "tests": [
+        "plan_draft::a_draft_for_a_project_without_conventions_has_none_of_the_other_linked_repositories",
+        "plan_draft::a_draft_for_a_project_follows_the_conventions_of_its_own_repository_only",
+        "plan_draft::a_draft_for_no_project_is_told_the_conventions_of_every_linked_repository",
+        "lib::plan_draft::a_draft_the_model_puts_in_a_project_follows_that_projects_conventions_only"
+      ]
+    },
+    {
+      "id": "PROJECT-CONVENTIONS-CHECK-4421",
+      "area": "plans",
+      "claim": "The plan check warns where a plan in a project departs from the plan conventions of that project's repositories, and says nothing of another linked repository's; it checks a plan in no project against every linked repository's, as before. The conventions a plan's squad, forced checks, waits for overlapping work and pull request labels are read from are its project's only, by host and name, and none for a project the profile doesn't have (issue #4421).",
+      "tests": [
+        "plan_draft::the_check_of_a_plan_uses_the_conventions_of_its_projects_repositories_only",
+        "lib::plan::conventions::a_plan_in_a_project_takes_its_rules_from_that_projects_repositories_only"
+      ]
+    }
+  ]
+}
