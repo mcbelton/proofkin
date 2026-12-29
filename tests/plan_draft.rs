@@ -876,13 +876,16 @@ fn requests(home: &Path) -> Vec<(String, String)> {
 /// However the issue is named, with or without a project, the model reads the one of that host
 /// (never the other host's of the same repository and number), and the plan names that same one
 /// in `track:` or `issue=`, whichever way the model wrote it. Each host is asked with its own
-/// account.
+/// account. No copy of the project's repository is here, so a draft for the project first says
+/// that its plan conventions weren't read.
 #[test]
 fn a_draft_reads_its_issue_where_it_is_and_its_plan_names_that_one() {
     let home = tempfile::tempdir().unwrap();
     let profile = two_hosts_profile(home.path());
     save_project(&profile, "shop", &["corp.ghe.com/acme/app"]);
     let short = "corp.ghe.com/acme/app#497";
+    let unread = "// Drafted without the plan conventions of acme/app, which weren't read: no clone \
+                  of it is linked here, and Connect a repository has no copy of it";
     for (issue, in_shop, corp) in [
         (ADDRESS, false, true),
         (short, false, true),
@@ -905,7 +908,9 @@ fn a_draft_reads_its_issue_where_it_is_and_its_plan_names_that_one() {
             let (drafted, prompts) = draft_for_issue(home.path(), &args, &plan);
             let at = format!("{issue} {in_shop} {body}\n{}", drafted.stderr);
             assert_eq!(drafted.code, Some(code), "{at}");
-            assert_eq!(plan_lines(&drafted), [&project[..], lines].concat(), "{at}");
+            let first: Vec<String> = in_shop.then(|| unread.to_owned()).into_iter().collect();
+            let expected = [&first[..], &project[..], lines].concat();
+            assert_eq!(plan_lines(&drafted), expected, "{at}");
             let prompts = prompts.expect("a model ran");
             assert!(prompts.contains(title), "{at}");
             assert!(!prompts.contains(other), "{at}");

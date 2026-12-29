@@ -620,7 +620,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let profile = crate::tracker::testing::two_hosts_profile(dir.path());
         let mut members = members("acme/app");
-        members.recipients.owner = Some(profile.clone());
+        members.recipients.owner = Some(profile.clone().into());
         let project = |repo: &str| crate::project::tests::save_shop(&profile, &[repo], None);
         let text = "the text of issue acme/app#497, a work repository's (it is on GitHub \
                     Enterprise, corp.ghe.com)";
@@ -721,7 +721,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut members = members("acme/app");
         let profile = crate::tracker::testing::two_hosts_profile(dir.path());
-        members.recipients.owner = Some(profile);
+        members.recipients.owner = Some(profile.into());
         let words = "the step is given words that may tell of issue acme/app#497, a work \
                      repository's (it is on GitHub Enterprise, corp.ghe.com)";
         for header in [

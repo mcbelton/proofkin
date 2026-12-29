@@ -1376,8 +1376,9 @@ pub struct Recipients {
     /// repositories. Without them, only Azure Repos and GitHub Enterprise ones are.
     pub work: crate::work_guard::WorkAccounts,
     /// The owner's profile, for the plan check to say which issues' text the steps get (see
-    /// [`preflight`]). Without it, that is checked as each step is sent.
-    pub owner: Option<crate::profile::Profile>,
+    /// [`preflight`]). Without it, that is checked as each step is sent. On the heap: a plan run
+    /// has several of these in its stack frame, which a test thread's 2 MiB stack must fit.
+    pub owner: Option<Arc<crate::profile::Profile>>,
 }
 
 impl Recipients {
@@ -1419,7 +1420,7 @@ impl Recipients {
             github_host: profile.github_host(),
             runs_dir: Some(profile.runs_dir()),
             work: crate::work_guard::WorkAccounts::or_strict(profile),
-            owner: Some(profile.clone()),
+            owner: Some(Arc::new(profile.clone())),
         }
     }
 
