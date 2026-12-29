@@ -105,6 +105,7 @@ async function settingsReads() {
   answer("GET /api/tunnel", { ready: "ready", tunnel: null });
   answer("GET /api/devices", { devices: [] });
   answer("GET /api/chat/settings", { settings: {}, limits: {} });
+  answer("GET /api/plans/draft/defaults", { model: "opus", effort: "high", usual: [] });
   answer("GET /api/standin", {
     active: false, inactive: [], away: { setting: "auto" }, polls: { gaps: [] }, topics: [], label: { text: "Ada" },
     retention: { days: 30 },
@@ -172,7 +173,8 @@ async function settingsReads() {
   assert.match($("#tools-summary").textContent, /1 skill/);
   await open("#settings/folders", []);
   await open("#settings/workiq", []);
-  await open("#settings/models", []);
+  await open("#settings/models", ["/api/plans/draft/defaults"]);
+  assert.equal($("#setting-draft-plans-value .setting-now-value").textContent, "opus · high reasoning");
   await open("#settings/peers", ["/api/invites", "/api/settings/history"]);
   await open("#settings/inbox", ["/api/inbox/actions", "/api/inbox/assigned-work", "/api/inbox/standing-approvals"]);
   // Both sections ask for the same stand-in before the first answer arrives.

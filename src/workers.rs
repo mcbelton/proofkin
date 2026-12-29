@@ -9,7 +9,7 @@
 //! takes over one that starts with its owner but runs outside its owner's agent
 //! without connecting to it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -38,6 +38,11 @@ use crate::store::{FileLock, KeptLock, write_atomic_private};
 use crate::trust::{OWN_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
 
 pub mod follow;
+mod mcp;
+mod skills;
+
+pub use mcp::{WorkerMcp, WorkerMcpGone, servers, servers_gone};
+pub use skills::{WorkerSkills, instructions, skills_left_out, skills_of};
 
 /// Longest role, in characters (it goes into every task's prompt).
 pub const MAX_ROLE_CHARS: usize = 200;
@@ -75,6 +80,12 @@ pub struct WorkerSpec {
     /// It uses its owner's Work IQ account.
     #[serde(default)]
     pub workiq: bool,
+    /// The MCP servers it gets in its folders, of those its owner's folders offer.
+    #[serde(default)]
+    pub mcp: Vec<WorkerMcp>,
+    /// The skills of its owner's, by name, that it follows in every task.
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 /// A worker just created, and the entry for its owner's allowlist (added by the
@@ -89,9 +100,10 @@ pub struct Created {
 /// Creates `owner`'s digital worker `spec.name`. `owner_addr` is where the owner's
 /// agent is (its id is enough), `allowlist` the owner's allowlist. The worker
 /// shares each folder in `spec.folders` as its owner does (path, most access,
-/// checks, worktrees) and lets its owner give it tasks there and in its own data
-/// folder; the owner's allowlist gets the worker, chat only. Nothing is left behind
-/// when it fails.
+/// checks, worktrees), but only with the MCP servers in `spec.mcp`, and lets its owner
+/// give it tasks there and in its own data folder; the owner's allowlist gets the
+/// worker, chat only. Of its owner's skills it gets those in `spec.skills`. Nothing is left
+/// behind when it fails.
 pub fn create(
     owner: &Profile,
     owner_addr: EndpointAddr,
@@ -110,7 +122,7 @@ pub fn create(
     }
     let role = role_given(spec.role.as_deref())?;
     let providers = providers_given(owner, &spec.providers)?;
-    check_workiq(owner, spec.workiq)?;
+    check_workiq(owner, spec.workiq).map_err(|e| anyhow!("workiq: {e:#}"))?;
     // Held until the worker has its copies: a change of the owner's folders reaches them before
     // or after, not in between. (A deployment, which gives no folders here, holds it already.)
     let _folders = if spec.folders.is_empty() {
@@ -118,8 +130,12 @@ pub fn create(
     } else {
         Some(KeptLock::acquire(&owner.shares_path())?)
     };
-    let folders = folders_given(owner, &spec.folders)?;
-    let worker = owner.create_digital_worker(name, role)?;
+    let mut folders = folders_given(owner, &spec.folders)?;
+    mcp::give(owner, &mut folders, &spec.mcp).context("mcp")?;
+    mcp::check_sign_in(&folders, spec.workiq).context("mcp, workiq")?;
+    let skills = skills::given(owner, &spec.skills).context("skills")?;
+    let mut worker = owner.create_digital_worker(name, role)?;
+    worker.config.skills = skills;
     follow::forget(owner, name)
         .and_then(|()| {
             finish(
@@ -179,7 +195,7 @@ fn check_workiq(owner: &Profile, workiq: bool) -> Result<()> {
     Ok(())
 }
 
-/// The folders `owner` shares that `names` names, each once.
+/// The folders `owner` shares that `names` names, each once and without its MCP servers.
 fn folders_given(owner: &Profile, names: &[String]) -> Result<Vec<Share>> {
     let shares = owner.shares()?;
     let mut folders: Vec<Share> = Vec::new();
@@ -191,13 +207,17 @@ fn folders_given(owner: &Profile, names: &[String]) -> Result<Vec<Share>> {
             .get(folder)
             .ok_or_else(|| anyhow!("you share no folder '{folder}'"))?;
         if !folders.iter().any(|f| f.name == share.name) {
-            folders.push(share.clone());
+            folders.push(Share {
+                mcp: BTreeMap::new(),
+                ..share.clone()
+            });
         }
     }
     Ok(folders)
 }
 
-/// Shares its owner's folder `folder` on a worker, as its owner does.
+/// Shares its owner's folder `folder` on a worker, as its owner does, with the MCP servers the
+/// worker is given there (see [`folders_given`] and [`mcp::give`]).
 fn share_as_owner(shares: &mut ShareStore, folder: &Share) -> Result<()> {
     shares.add_with(
         &folder.name,
@@ -206,7 +226,11 @@ fn share_as_owner(shares: &mut ShareStore, folder: &Share) -> Result<()> {
         folder.checks.clone(),
         folder.worktrees,
     )?;
-    shares.set_task_limit(&folder.name, folder.task_limit)
+    shares.set_task_limit(&folder.name, folder.task_limit)?;
+    for (name, server) in &folder.mcp {
+        shares.add_mcp(&folder.name, name, server.clone())?;
+    }
+    Ok(())
 }
 
 fn finish(
@@ -291,6 +315,12 @@ pub struct WorkerEdit {
     pub folders: Option<Vec<String>>,
     #[serde(default)]
     pub workiq: Option<bool>,
+    /// All the MCP servers it has in its folders.
+    #[serde(default)]
+    pub mcp: Option<Vec<WorkerMcp>>,
+    /// All the skills of its owner's that it follows.
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
     #[serde(default)]
     pub memory: Option<MemoryEdit>,
     #[serde(default)]
@@ -335,9 +365,9 @@ pub struct Edited {
 /// [`memory::configure`] hold it to. All of it is checked first: a refusal names the field,
 /// and nothing has changed. What is saved is put back when the rest can't be. Edits of a worker
 /// take turns, so the folders of one replace those of the one before. A folder that stays keeps
-/// its settings and MCP servers, also one its owner no longer shares. The role, providers,
-/// folders and memory of a worker that runs a factory agent's release come from that release,
-/// so they are refused.
+/// its settings, and its MCP servers unless `edit` lists them, also one its owner no longer
+/// shares. The role, providers, folders, MCP servers, skills and memory of a worker that runs a
+/// factory agent's release come from that release, so they are refused.
 pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
     let found = worker_of(owner, name)?;
     // Held from the first read to the last save.
@@ -348,6 +378,8 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
         ("role", edit.role.is_some()),
         ("providers", edit.providers.is_some()),
         ("folders", edit.folders.is_some()),
+        ("mcp", edit.mcp.is_some()),
+        ("skills", edit.skills.is_some()),
         ("memory", edit.memory.is_some()),
     ]
     .into_iter()
@@ -368,6 +400,9 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
     if let Some(workiq) = edit.workiq {
         check_workiq(owner, workiq).context("workiq")?;
         now.workiq_from_owner = workiq;
+    }
+    if let Some(names) = &edit.skills {
+        now.skills = skills::given(owner, names).context("skills")?;
     }
     if let Some(start) = edit.start_with_owner {
         now.start_with_owner = start;
@@ -400,10 +435,19 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
             }
         }
     }
+    let had = worker.shares()?;
+    let mut shares = had.clone();
     let folders = match &edit.folders {
-        Some(names) => folder_changes(owner, &worker, names).context("folders")?,
+        Some(names) => folder_changes(owner, &mut shares, names).context("folders")?,
         None => None,
     };
+    if let Some(asked) = &edit.mcp {
+        mcp::give(owner, &mut shares.shares, asked).context("mcp")?;
+    }
+    // A deployed worker may have the server without the sign-in, and still changes the rest.
+    if edit.mcp.is_some() || edit.workiq.is_some() {
+        mcp::check_sign_in(&shares.shares, now.workiq_from_owner).context("mcp, workiq")?;
+    }
 
     worker.config = now.clone();
     let mut files = vec![worker.shares_path(), worker.config_path()];
@@ -415,8 +459,8 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
     let _topics = memory::lock_topics(&worker, &topics)?;
     let before = Before::read(files)?;
     let save = || {
-        if let Some(folders) = &folders {
-            folders.shares.save(&worker.shares_path())?;
+        if shares != had {
+            shares.save(&worker.shares_path())?;
         }
         memory::copy_topics(&worker, &topics)?;
         if now != was {
@@ -429,7 +473,7 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
         // records its change only once the rest is there.
         Some(folders) => worker
             .update_trust(|trust| {
-                folders.grant(trust, &owner.name);
+                folders.grant(trust, &owner.name, &shares);
                 save()
             })
             .map(|_| ()),
@@ -441,9 +485,9 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
         .unwrap_or_default();
     Ok(Edited {
         worker,
-        changes: changes(&was, &now, &added, &removed),
+        changes: changes(&was, &now, &added, &removed, mcp::changes(&had, &shares)),
         // Its shared folders are watched while it runs, but its allowlist, which lets its
-        // owner give it tasks in a new one, isn't.
+        // owner give it tasks in a new one, isn't. Its skills are read for each task.
         read_on_start: now.role != was.role
             || now.providers != was.providers
             || now.memory != was.memory
@@ -452,7 +496,8 @@ pub fn edit(owner: &Profile, name: &str, edit: &WorkerEdit) -> Result<Edited> {
 }
 
 /// Refuses a change to what a factory agent's release sets on `worker` (its role, providers,
-/// models, folders and memory) while it runs one, also when its release can't be read.
+/// models, folders, MCP servers, skills and memory) while it runs one, also when its release
+/// can't be read.
 pub fn not_set_by_release(worker: &Profile) -> Result<()> {
     if let Some(pin) = crate::factory::deploy::saved_pin(worker)? {
         bail!(
@@ -510,14 +555,12 @@ impl Before {
 struct FolderChanges {
     added: Vec<Share>,
     removed: Vec<String>,
-    /// All it shares then, to save.
-    shares: ShareStore,
 }
 
 impl FolderChanges {
-    /// Has `owner` give the worker tasks in the folders it shares then, with the most access its
-    /// owner had and one of them allows.
-    fn grant(&self, trust: &mut TrustStore, owner: &str) {
+    /// Has `owner` give the worker tasks in the folders it shares then, `shares`, with the most
+    /// access its owner had and one of them allows.
+    fn grant(&self, trust: &mut TrustStore, owner: &str, shares: &ShareStore) {
         let most = |folders: &[Share]| {
             folders
                 .iter()
@@ -538,18 +581,17 @@ impl FolderChanges {
         entry.access = entry
             .access
             .max(most(&self.added))
-            .min(most(&self.shares.shares));
+            .min(most(&shares.shares));
     }
 }
 
-/// What changes for `worker` to work in `names`; none when it does already. The caller holds
-/// the lock of its shares until they are saved.
+/// Changes a worker's `shares` for it to work in `names`, and returns what changed; none when it
+/// does already. The caller holds their lock until they are saved.
 fn folder_changes(
     owner: &Profile,
-    worker: &Profile,
+    shares: &mut ShareStore,
     names: &[String],
 ) -> Result<Option<FolderChanges>> {
-    let mut shares = worker.shares()?;
     let has: Vec<String> = shares
         .shares
         .iter()
@@ -573,21 +615,18 @@ fn folder_changes(
         shares.remove(name)?;
     }
     for folder in &added {
-        share_as_owner(&mut shares, folder)?;
+        share_as_owner(shares, folder)?;
     }
-    Ok(Some(FolderChanges {
-        added,
-        removed,
-        shares,
-    }))
+    Ok(Some(FolderChanges { added, removed }))
 }
 
-/// What changed on a worker from `was` to `now`, in words.
+/// What changed on a worker from `was` to `now`, in words; `mcp` is that for its MCP servers.
 fn changes(
     was: &ProfileConfig,
     now: &ProfileConfig,
     added: &[Share],
     removed: &[String],
+    mcp: Vec<String>,
 ) -> Vec<String> {
     let mut changes = Vec::new();
     if now.role != was.role {
@@ -602,9 +641,13 @@ fn changes(
     }
     changes.extend(added.iter().map(|f| format!("folder {} added", f.name)));
     changes.extend(removed.iter().map(|name| format!("folder {name} removed")));
+    changes.extend(mcp);
     if now.workiq_from_owner != was.workiq_from_owner {
         let on = if now.workiq_from_owner { "on" } else { "off" };
         changes.push(format!("Work IQ turned {on}"));
+    }
+    if now.skills != was.skills {
+        changes.push(format!("skills set to {}", listed(&now.skills)));
     }
     if now.memory.context != was.memory.context {
         let topics = listed(&now.memory.context);

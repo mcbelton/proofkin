@@ -493,7 +493,7 @@ async function draftCases() {
   editor.setAttribute("id", "plan-editor-text");
   body.append(editor);
   // The page's own Describe wiring: Draft plan, and the issue field's hint as it is typed in.
-  const page = { document, Node, HTMLElement: Element, console, setTimeout, clearTimeout,
+  const page = { document, Node, HTMLElement: Element, console, setTimeout, clearTimeout, setInterval, clearInterval,
     Event: function Event(type) {
       return newEvent(type);
     } };
@@ -503,11 +503,20 @@ async function draftCases() {
     slice('$("#plan-draft-issue").addEventListener("input"', '$("#plan-editor-text").addEventListener("input"'));
   // The agent: each request as `METHOD path` with its body; `answer` answers it.
   const requests = [];
+  const ids = [];
   let answer = (request) => assert.fail(`no request was expected: ${request.at}`);
   const toasts = [];
   Object.assign(sandbox, {
     api: async (url, options = {}) => {
       const request = { at: `${options.method ?? "GET"} ${url}`, body: options.body ? JSON.parse(options.body) : null };
+      // Drafting's own defaults and each draft's id (#4403) are tests/plan_draft_run.test.cjs's.
+      if (request.at === "GET /api/plans/draft/defaults") return { model: null, effort: "high", usual: [] };
+      if (request.at === "POST /api/plans/draft") {
+        const { id, ...rest } = request.body;
+        assert.ok(id && !ids.includes(id), "each draft goes with a new id");
+        ids.push(id);
+        request.body = rest;
+      }
       requests.push(request);
       const { status = 200, body: answered } = await answer(request);
       if (status >= 400) throw Object.assign(new Error(answered.error), { status, body: answered });
@@ -515,7 +524,7 @@ async function draftCases() {
     },
     toast: (text, kind) => toasts.push(kind ? `${kind}: ${text}` : text),
     confirmDialog: async () => true,
-    draftModelPicker: { selected: () => ({ model: "planner-1", effort: null }) },
+    draftModelPicker: { selected: () => ({ model: "planner-1", effort: null }), runsAt: () => null },
     renderPlanDraftModels() {}, syncPlanDraftImages() {}, planDraftImages: () => null, showPlanDraftOffers() {},
     planBuilder: { view: () => "text", setView() {} },
     state: { me: null, playbook: null },

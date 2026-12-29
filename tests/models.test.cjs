@@ -97,6 +97,23 @@ assert.deepStrictEqual(fixed.efforts, [{ value: "", text: "None for this model" 
 // A model typed by name also changes Reasoning, even when it happens to be listed.
 assert.strictEqual(pick(local, "copilot", OTHER_MODEL, "low", " GPT-5-MINI ").fixed, true);
 
+// Describe's first choices are plan drafting's own defaults (#4403), not the agent's (opus at max),
+// which stay to be picked; `runsAt` is the level the draft runs at.
+const drafting = (defaults, provider = "copilot", model = "", effort = "") =>
+  modelPickerOptions([local], provider, { model, effort, name: "" }, true, false, false, defaults);
+const drafts = drafting({ model: "GPT-5.5", effort: "medium" });
+assert.strictEqual(drafts.models[0].text, "gpt-5.5 (drafting default)");
+assert.deepStrictEqual(drafts.models.flatMap((o) => o.options ?? [o]).map((o) => o.value),
+  ["", "claude-opus-5.5", "claude-sonnet-5.5", "gpt-5-mini", OTHER_MODEL]);
+assert.deepStrictEqual(drafts.efforts.map((o) => o.text), ["medium (drafting default)", "low", "high", "xhigh"]);
+assert.deepStrictEqual([drafts.effort, drafts.runsAt], ["", "medium"]);
+assert.strictEqual(drafting({ model: "gpt-5.5", effort: "medium" }, "copilot", "", "high").runsAt, "high");
+// No model of its own: the agent's. A level the model lacks: the nearest below it.
+assert.deepStrictEqual([drafting({ model: null, effort: "xhigh" })].map((d) => [d.models[0].text, d.efforts[0].text, d.runsAt]),
+  [["claude-opus-5.5 (drafting default)", "high (nearest to the drafting default, xhigh)", "high"]]);
+assert.deepStrictEqual([drafting({ model: "gpt-5-mini", effort: "high" })].map((d) => [d.efforts[0].text, d.runsAt]),
+  [["None for this model", null]]);
+
 // Refreshed settings keep what is still allowed, but drop the rest, including a free name.
 const limited = {
   ...local,
@@ -472,4 +489,109 @@ async function checkChatSubmit() {
   assert.match(sendId, /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/, "a message to all goes with its send_id (#2670)");
   console.log("ok: model lists and chat composer");
 }
-checkChatSubmit().catch((error) => { console.error(error); process.exitCode = 1; });
+
+// Settings › Drafting plans (#4403): plan drafting's own defaults, on the fake page.
+async function checkDraftDefaults() {
+  const { Element, Node, document, $, fire, mountSettings } = require("./fake-page.cjs");
+  const ui = path.join(__dirname, "..", "ui");
+  mountSettings(fs.readFileSync(path.join(ui, "index.html"), "utf8"));
+  const requests = [];
+  let answer = () => ({ model: "claude-opus-5.5", effort: "high", usual: [] });
+  const page = loadApp({ document, Node, HTMLElement: Element, console,
+    state: { me: { ...local, providers: ["copilot"] } } });
+  vm.runInContext(code, page, { filename: "models.js" });
+  page.api = async (url, options = {}) => {
+    requests.push([options.method ?? "GET", url, options.body ? JSON.parse(options.body) : null]);
+    return answer();
+  };
+  page.initDraftDefaults();
+  const [model, name, effort, save, cancel, status, error] = ["default-model", "default-model-name", "default-effort",
+    "defaults-save", "defaults-cancel", "defaults-status", "defaults-error"].map((id) => $(`#draft-${id}`));
+  const box = $('[data-setting="draft-plans"]');
+  const shown = () => [model.value, effort.value, save.disabled, cancel.disabled];
+  const pick = (field, value, type = "change") => {
+    field.value = value;
+    return fire(field, type);
+  };
+  const submit = () => fire($("#draft-defaults-form"), "submit");
+  const value = () => vm.runInContext("draftDefaultsValue(draftDefaults)", page);
+
+  // Nothing can be changed until the agent says what is saved, and a failed read says why.
+  assert.deepStrictEqual([model.disabled, effort.disabled, save.disabled, status.textContent], [true, true, true, "Loading…"]);
+  const works = answer;
+  answer = () => { throw new Error("the agent is busy"); };
+  await page.loadDraftDefaults();
+  assert.deepStrictEqual([error.textContent, status.textContent, model.disabled, value()], ["the agent is busy", "", true, "Couldn't be read"]);
+
+  answer = works;
+  await page.loadDraftDefaults();
+  assert.deepStrictEqual(requests.at(-1), ["GET", "/api/plans/draft/defaults", null]);
+  assert.deepStrictEqual(shown(), ["claude-opus-5.5", "high", true, true]);
+  assert.strictEqual(error.textContent, "");
+  assert.strictEqual(value(), "claude-opus-5.5 · high reasoning");
+  assert.deepStrictEqual(model.querySelectorAll("option").map((o) => o.value),
+    ["", "gpt-5.5", "gpt-5-mini", "claude-opus-5.5", "claude-sonnet-5.5", OTHER_MODEL]);
+  assert.deepStrictEqual(effort.querySelectorAll("option").map((o) => o.value), ["minimal", "low", "medium", "high", "xhigh", "max"]);
+  assert.match(box.querySelector(".setting-what").textContent, /default for tasks is separate/);
+
+  // Cancel puts back what is saved; reading again, or a live update, keeps what isn't saved yet.
+  await pick(effort, "low");
+  assert.deepStrictEqual(shown(), ["claude-opus-5.5", "low", false, false]);
+  await page.loadDraftDefaults();
+  page.renderDraftDefaults();
+  assert.strictEqual(effort.value, "low");
+  await fire(cancel, "click");
+  assert.deepStrictEqual(shown(), ["claude-opus-5.5", "high", true, true]);
+
+  // Saving sends both, null for the agent's own default, with Save busy meanwhile.
+  await pick(model, "");
+  await pick(effort, "medium");
+  let reply;
+  answer = () => new Promise((resolve) => { reply = resolve; });
+  const saving = submit();
+  assert.deepStrictEqual(requests.at(-1), ["POST", "/api/plans/draft/defaults", { model: null, effort: "medium" }]);
+  assert.deepStrictEqual([save.textContent, save.getAttribute("aria-disabled"), model.disabled, effort.disabled], ["Saving…", "true", true, true]);
+  reply({ model: null, effort: "medium", usual: [] });
+  await saving;
+  assert.deepStrictEqual(shown(), ["", "medium", true, true]);
+  assert.deepStrictEqual([save.textContent, model.disabled, status.textContent], ["Save", false, "Saved. The next draft uses these."]);
+  assert.strictEqual(value(), "This agent's default model · medium reasoning");
+
+  // A model by name: needed before anything is sent, and shown though no provider lists it.
+  await pick(model, OTHER_MODEL);
+  assert.deepStrictEqual([$("#draft-default-model-name-field").hidden, document.activeElement === name], [false, true]);
+  const sent = requests.length;
+  await submit();
+  assert.deepStrictEqual([requests.length, name.getAttribute("aria-invalid")], [sent, "true"]);
+  assert.match(error.textContent, /^Name the model/);
+  await pick(name, " o9 ", "input");
+  assert.strictEqual(name.getAttribute("aria-invalid"), null);
+
+  // Refused: the agent's words, and what was picked stays to change or save again.
+  answer = () => { throw new Error("o9 isn't a model you may use"); };
+  await submit();
+  assert.deepStrictEqual([error.textContent, model.value, name.value, save.disabled], ["o9 isn't a model you may use", OTHER_MODEL, " o9 ", false]);
+  answer = () => ({ model: "o9", effort: "medium", usual: [] });
+  await submit();
+  assert.deepStrictEqual(requests.at(-1)[2], { model: "o9", effort: "medium" });
+  assert.deepStrictEqual(shown(), ["o9", "medium", true, true]);
+  assert.strictEqual($("#draft-default-model-name-field").hidden, true);
+
+  // Signed in to two providers, it lists only the models of the one drafts run on, which the
+  // agent checks and saves the model for.
+  page.state.me = { ...page.state.me, providers: ["copilot", "claude"],
+    offers: { ...local.offers, claude: [{ id: "claude-only", efforts: ["low", "high"] }] } };
+  const own = { model: null, effort: "high" };
+  answer = () => ({ ...own, usual: [], providers: [{ provider: "copilot", ...own }, { provider: "claude", ...own }] });
+  await page.loadDraftDefaults();
+  const listed = model.querySelectorAll("option").map((o) => o.value);
+  assert.deepStrictEqual([listed.includes("gpt-5.5"), listed.includes("claude-only")], [true, false]);
+  console.log("ok: Settings' Drafting plans");
+}
+
+(async () => {
+  await checkChatSubmit();
+  await checkDraftDefaults();
+  // A draft under way in Describe, with these lists (#4403).
+  process.stdout.write(require("node:child_process").execFileSync(process.execPath, [path.join(__dirname, "plan_draft_run.test.cjs")]));
+})().catch((error) => { console.error(error); process.exitCode = 1; });

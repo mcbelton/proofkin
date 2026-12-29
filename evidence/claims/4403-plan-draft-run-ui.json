@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-DRAFT-RUN-UI-4403",
+      "area": "plans",
+      "claim": "With a fake agent and clock, the plan editor's Describe view starts Model and Reasoning on plan drafting's own defaults for the provider picked and leaves them out of the request, and sends what the owner picks instead. Draft plan waits for those defaults, which are read again when the agent's allowed models or efforts change, and whether images can go is asked of the default drafting model when none is picked. While a draft runs it shows the elapsed time each second, outside any live region, with the usual time for the draft's effort when the agent gives one. Stop sends the draft's id to the cancel route and ends the page's request; the editor, goal and note keep their text, and a late answer of the stopped draft changes nothing, even while the next draft runs. A Stop that fails is said and the draft stays shown as running, and the agent's 504 error shows as it is.",
+      "tests": [
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-DEFAULTS-SETTING-4403",
+      "area": "plans",
+      "claim": "Settings › Models and providers › Drafting plans shows the saved drafting model and reasoning, read only when its section shows, and lists only the models of the provider drafts run on. Save sends both, a null model being this agent's default model, and is busy meanwhile; Cancel puts back what is saved. A failed read or save shows the agent's words, and a refused save keeps what was picked.",
+      "tests": [
+        "ui::task_forms_offer_the_models_and_levels_the_worker_allows",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api",
+        "ui::the_page_reads_each_endpoint_once_per_load_and_the_feed_by_pages"
+      ]
+    },
+    {
+      "id": "PLAN-DRAFT-REQUEST-LIMIT-4403",
+      "area": "plans",
+      "claim": "The page sets no time limit of its own on a plan's draft, as the agent bounds each of its tries; the request that stops a draft is cancelled after 15 s.",
+      "tests": [
+        "ui::a_request_cancelled_at_its_limit_says_what_waited_and_for_how_long"
+      ]
+    }
+  ]
+}

@@ -232,6 +232,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         // A digital worker knows its owner by key: names on its allowlist can change.
         if profile.config.owner.is_some() {
             config.owner_id = Some(profile.account_profile()?.identity()?.public());
+            config.offers_profile = Some(profile.clone());
         }
         config.role = profile.config.role.clone();
         config.display_name = profile.chosen_name();

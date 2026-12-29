@@ -9,14 +9,17 @@
 //! workers they start inherit.
 
 mod common;
+#[path = "common/factory.rs"]
+mod factory_fixture;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use common::wait;
 use proofkin::mcp::{ArgRule, McpServer};
 use proofkin::plan::{Plan, SquadStore, StepState, run_plan};
@@ -27,8 +30,8 @@ use proofkin::ui::{self, UiInfo};
 use proofkin::workers::follow::{self, Changed, Followed};
 use proofkin::workers::{self, Launch, Process, Supervisor, Waits, WorkerSpec};
 use proofkin::{
-    Access, Agent, AgentConfig, EndpointAddr, EndpointId, Event, LlmTask, Network, Profile,
-    Provider, SecretKey, Ticket,
+    Access, Agent, AgentConfig, EndpointAddr, EndpointId, Event, Executor, ExecutorConfig, LlmTask,
+    Network, Profile, Provider, Ran, SdkExecutor, SecretKey, TaskContext, Ticket,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -904,7 +907,8 @@ async fn a_worker_whose_lock_stays_held_is_not_deleted_and_the_refusal_says_why(
 
 /// `GET /api/workers` gives what each worker is set up with, for its row and Edit dialog: all
 /// of it for a worker with everything set, and empty values, not missing ones, for one with
-/// nothing. An MCP server is only named: its command and secrets stay in the profile.
+/// nothing. An MCP server is given by folder, name and tools: its command and secrets stay in
+/// the profile.
 #[tokio::test]
 async fn the_workers_list_gives_each_workers_settings_folders_servers_memory_and_squads() {
     shared_home();
@@ -963,7 +967,7 @@ async fn the_workers_list_gives_each_workers_settings_folders_servers_memory_and
     let shown = ui
         .until("details-full", "its settings", |w| {
             w["workiq"] == true
-                && w["mcp"] != json!({})
+                && w["mcp"] != json!([])
                 && w["squads"]
                     .as_array()
                     .is_some_and(|squads| squads.len() == 2)
@@ -976,7 +980,13 @@ async fn the_workers_list_gives_each_workers_settings_folders_servers_memory_and
         json!({ "codex": { "default": "a-model" } })
     );
     assert_eq!(shown["folders"], json!(["desk"]));
-    assert_eq!(shown["mcp"], json!({ "desk": ["tickets", "workiq"] }));
+    assert_eq!(
+        shown["mcp"],
+        json!([
+            { "folder": "desk", "server": "tickets", "changes": false },
+            { "folder": "desk", "server": "workiq", "changes": false },
+        ])
+    );
     assert_eq!(
         shown["memory"],
         json!({
@@ -1018,7 +1028,7 @@ async fn the_workers_list_gives_each_workers_settings_folders_servers_memory_and
     assert_eq!(bare["providers"], json!([]));
     assert_eq!(bare["models"], json!({}));
     assert_eq!(bare["folders"], json!([]));
-    assert_eq!(bare["mcp"], json!({}));
+    assert_eq!(bare["mcp"], json!([]));
     assert_eq!(bare["workiq"], false);
     assert_eq!(
         bare["memory"],
@@ -1060,6 +1070,101 @@ async fn the_workers_list_names_the_factory_agent_and_release_a_deployed_worker_
         shown["release"],
         json!({ "agent": "fin-analyst", "version": "1.2.0", "state": DeployState::Running })
     );
+    agent.shutdown().await;
+}
+
+/// Gives `owner`'s factory agent `name`, which follows its skills `skills`: drafted from a
+/// template, its build evaluated (every run passed) and released, signed off where it asks.
+fn released_agent(owner: &Profile, name: &str, skills: &[&str]) {
+    use proofkin::factory::blueprint::from_value;
+    use proofkin::factory::release::{self, Asked, ReleaseState};
+    use proofkin::factory::store::{Draft, Provenance};
+    use proofkin::factory::{FactoryStore, build, templates};
+
+    let store = FactoryStore::of(owner);
+    let template = "researcher";
+    let mut blueprint = templates::get(template).unwrap();
+    blueprint["name"] = json!(name);
+    blueprint["approvers"] = json!([]);
+    blueprint["skills"] = json!(skills);
+    let draft = Draft {
+        blueprint: blueprint.clone(),
+        provenance: Provenance {
+            source: "template".into(),
+            template: Some(template.into()),
+            at: "2026-11-24T09:00:00Z".into(),
+            ..Provenance::default()
+        },
+        tries: 0,
+    };
+    store
+        .create_draft(name, &draft, &owner.name, "drafted")
+        .unwrap();
+    templates::write_fixtures(template, &store.fixtures_dir(name)).unwrap();
+    let bp = from_value(&blueprint).unwrap();
+    let build = build::build(&bp, &owner.skills()).unwrap();
+    store.save_build(&build).unwrap();
+    let key = owner.identity().unwrap();
+    let evaluation = factory_fixture::passed(&store, &bp, &build.hash, &key, 1);
+    let asked = Asked {
+        evaluation: evaluation.id,
+        by: owner.name.clone(),
+        ..Asked::default()
+    };
+    let mut made = release::request(&store, &owner.name, &key, name, &asked).unwrap();
+    if made.state != ReleaseState::Released {
+        let version = made.manifest.version.clone();
+        let report = release::report_of(&store, name, &version).unwrap();
+        let yes = release::own_answer(&owner.name, &key, &made, &report, true, "ok").unwrap();
+        made = release::answer(&store, name, &version, yes).unwrap();
+    }
+    assert_eq!(made.state, ReleaseState::Released);
+}
+
+/// A deployed worker's skills are those its release was built with, though its owner has since
+/// deleted one and made the other private: in the list and in an edit's answer.
+#[tokio::test]
+async fn a_deployed_workers_skills_are_its_releases_whatever_its_owner_has_now() {
+    use proofkin::knowledge::scope::Scope;
+
+    let folders = tempfile::tempdir().unwrap();
+    shared_home();
+    let mut owner = Profile::open("pinning-owner").unwrap();
+    owner.config.codex = Some(proofkin::profile::CodexAuth::Login);
+    owner.save().unwrap();
+    owner
+        .update_shares(|mine| {
+            mine.add("desk", folders.path(), Access::ReadOnly)?;
+            Ok(())
+        })
+        .unwrap();
+    keep_skill(&owner, "short-words", "Use short words.");
+    keep_skill(&owner, "tone", "Be kind.");
+    keep_skill(&owner, "songs", "Sing each answer.");
+    released_agent(&owner, "pinned-helper", &["short-words", "tone"]);
+    let bin = tempfile::tempdir().unwrap();
+    let (agent, _, ui) = owner_with_stand_ins("pinning-owner", bin.path()).await;
+    let body = json!({ "folders": ["desk"], "start": false, "canary": false });
+    let path = "/api/factory/agents/pinned-helper/deployments";
+    let (status, deployed) = ui.call("POST", path, body).await;
+    assert_eq!(status, 202, "{deployed}");
+    let helper = Profile::open("pinned-helper").unwrap();
+    assert!(helper.config.skills.is_empty(), "its release has them");
+
+    assert!(owner.skills().remove("tone").unwrap());
+    owner
+        .skills()
+        .set_scope("short-words", Scope::Private)
+        .unwrap();
+    let pinned = |w: &Value| {
+        assert_eq!(w["release"]["version"], "1.0.0", "{w}");
+        assert_eq!(w["skills"], json!(["short-words", "tone"]), "{w}");
+        assert_eq!(w["skills_gone"], json!([]), "{w}");
+    };
+    let listed = |w: &Value| !w["release"].is_null();
+    pinned(&ui.until("pinned-helper", "its release", listed).await);
+    let starts = json!({ "start_with_owner": false });
+    pinned(&edited(&ui, "pinned-helper", starts).await);
     agent.shutdown().await;
 }
 
@@ -1702,9 +1807,10 @@ async fn an_edit_that_is_undone_keeps_a_topic_changed_meanwhile() {
     agent.shutdown().await;
 }
 
-/// A worker that runs a factory agent's release gets its role, providers, folders and memory
-/// from it, so an edit of any of them is refused and says where to change them; its Work IQ
-/// use and whether it starts with its owner can still change.
+/// A worker that runs a factory agent's release gets its role, providers, folders, MCP servers,
+/// skills and memory from it, so an edit of any of them is refused and says where to change them;
+/// its Work IQ use and whether it starts with its owner can still change, but Work IQ can't be
+/// turned off while its release gives it a folder's Work IQ server.
 #[tokio::test]
 async fn a_deployed_workers_edit_is_refused_for_what_its_release_sets() {
     use proofkin::factory::deploy::{PIN_FILE, Pin, RELEASE_DIR};
@@ -1739,6 +1845,8 @@ async fn a_deployed_workers_edit_is_refused_for_what_its_release_sets() {
         (json!({ "role": "Mine" }), "role"),
         (json!({ "providers": [] }), "providers"),
         (json!({ "folders": ["desk"] }), "folders"),
+        (json!({ "mcp": [] }), "mcp"),
+        (json!({ "skills": [] }), "skills"),
         (json!({ "memory": { "context": ["glossary"] } }), "memory"),
         (
             json!({ "role": null, "folders": [], "workiq": true, "start_with_owner": true }),
@@ -1778,6 +1886,29 @@ async fn a_deployed_workers_edit_is_refused_for_what_its_release_sets() {
     assert_eq!(status, 200, "{edited}");
     assert_eq!(edited["workiq"], true);
     assert_eq!(edited["start_with_owner"], true);
+
+    // Its Work IQ stays on under a server its release gives it, and the rest still changes.
+    let share = json!({
+        "name": "desk", "path": folders.path().join("desk"), "max_access": Access::ReadOnly,
+        "mcp": { "workiq": { "workiq": true } },
+    });
+    helper
+        .update_shares(|mine| {
+            mine.shares.push(serde_json::from_value(share)?);
+            Ok(())
+        })
+        .unwrap();
+    let before = saved(&helper);
+    let path = "/api/workers/deployed-helper";
+    let (status, refused) = ui.call("PATCH", path, json!({ "workiq": false })).await;
+    assert_eq!(status, 400, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.starts_with("mcp, workiq: "), "{error}");
+    assert!(saved(&helper) == before, "changed though refused: workiq");
+    let body = json!({ "start_with_owner": false });
+    let (status, edited) = ui.call("PATCH", path, body).await;
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(edited["start_with_owner"], false);
 
     // A release that can't be read still sets them.
     std::fs::write(release.join(PIN_FILE), "{").unwrap();
@@ -2458,6 +2589,215 @@ fn another_owners_worker_does_not_follow() {
     assert_eq!(saved(&theirs), before);
 }
 
+/// Has `owner`'s folder `folder` offer just the MCP servers `servers`.
+fn offer(owner: &Profile, folder: &str, servers: Value) {
+    owner
+        .update_shares(|mine| {
+            let share = mine.shares.iter_mut().find(|s| s.name == folder).unwrap();
+            share.mcp = serde_json::from_value(servers)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// An [`editing_owner`] whose folders offer MCP servers. `desk` offers three tools of
+/// `tickets`, all of `wiki`'s, Work IQ with changes and `idle`, which is paused; `lab` offers
+/// one tool of `tickets`, and Work IQ for reading.
+fn offering_owner(name: &str, folders: &Path) -> Profile {
+    editing_owner(name, folders);
+    let owner = Profile::open(name).unwrap();
+    let tickets = |tools: Value| {
+        let env = json!({ "TICKETS_KEY": "hush-hush" });
+        json!({ "command": "ticket-server", "env": env, "tools": tools })
+    };
+    offer(
+        &owner,
+        "desk",
+        json!({
+            "tickets": tickets(json!(["read", "comment", "close"])),
+            "wiki": { "command": "wiki-server" },
+            "idle": { "command": "idle-server", "paused": true },
+            "workiq": { "workiq": true, "changes": true },
+        }),
+    );
+    offer(
+        &owner,
+        "lab",
+        json!({ "tickets": tickets(json!(["read"])), "workiq": { "workiq": true } }),
+    );
+    owner
+}
+
+/// The MCP servers saved for `folder` of profile `name`.
+fn servers_of(name: &str, folder: &str) -> BTreeMap<String, McpServer> {
+    let shares = Profile::open(name).unwrap().shares().unwrap();
+    shares.get(folder).unwrap().mcp.clone()
+}
+
+/// Worker `name` once `body` changed it.
+async fn edited(ui: &Ui, name: &str, body: Value) -> Value {
+    let path = format!("/api/workers/{name}");
+    let (status, edited) = ui.call("PATCH", &path, body.clone()).await;
+    assert_eq!(status, 200, "{body}: {edited}");
+    edited
+}
+
+/// A worker has no MCP server until it is given one, and then just that one, in that folder,
+/// with the tools it is given and otherwise as its owner's folder offers it. An edit that
+/// leaves `mcp` out keeps its servers, one that sends it replaces them all, and an empty list
+/// takes them away. The answer has them in the form they are sent in.
+#[tokio::test]
+async fn a_worker_gets_only_the_servers_and_tools_it_is_given_in_each_folder() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("giving-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("giving-owner", bin.path()).await;
+    let one_tool = |tool: &str| json!([{ "folder": "desk", "server": "tickets", "tools": [tool] }]);
+    for spec in [
+        json!({ "name": "giving-bare", "folders": ["desk", "lab"] }),
+        json!({
+            "name": "giving-helper", "folders": ["desk", "lab"], "mcp": one_tool("comment"),
+        }),
+    ] {
+        let (status, created) = ui.call("POST", "/api/workers", spec).await;
+        assert_eq!(status, 200, "{created}");
+    }
+    let none = BTreeMap::new();
+    assert_eq!(servers_of("giving-bare", "desk"), none);
+    assert_eq!(servers_of("giving-bare", "lab"), none);
+
+    let offered = servers_of("giving-owner", "desk");
+    // As its owner's folder `folder` has `server`, marked as given from there.
+    let from = |folder: &str, server: &McpServer| McpServer {
+        given_from: Some(folder.to_owned()),
+        ..server.clone()
+    };
+    let with_tool = |tool: &str| {
+        let mut tickets = from("desk", &offered["tickets"]);
+        tickets.tools = vec![tool.to_owned()];
+        BTreeMap::from([("tickets".to_owned(), tickets)])
+    };
+    assert_eq!(servers_of("giving-helper", "desk"), with_tool("comment"));
+    assert_eq!(servers_of("giving-helper", "lab"), none);
+
+    let worker = edited(&ui, "giving-helper", json!({ "mcp": one_tool("read") })).await;
+    assert_eq!(servers_of("giving-helper", "desk"), with_tool("read"));
+    assert_eq!(servers_of("giving-helper", "lab"), none);
+    let shown = json!([
+        { "folder": "desk", "server": "tickets", "tools": ["read"], "changes": false },
+    ]);
+    assert_eq!(worker["mcp"], shown);
+    // What it answers can be sent back as it is, and changes nothing.
+    edited(&ui, "giving-helper", json!({ "mcp": shown })).await;
+    let worker = edited(&ui, "giving-helper", json!({ "role": "Reviews" })).await;
+    assert_eq!(worker["mcp"], shown, "left out, so kept");
+    assert_eq!(servers_of("giving-helper", "desk"), with_tool("read"));
+
+    let body = json!({ "mcp": [
+        { "folder": "lab", "server": "tickets" },
+        { "folder": "desk", "server": "tickets", "tools": ["read", "read"] },
+        { "folder": "desk", "server": "wiki" },
+    ] });
+    let worker = edited(&ui, "giving-helper", body).await;
+    assert_eq!(
+        worker["mcp"],
+        json!([
+            { "folder": "desk", "server": "tickets", "tools": ["read"], "changes": false },
+            { "folder": "desk", "server": "wiki", "changes": false },
+            { "folder": "lab", "server": "tickets", "tools": ["read"], "changes": false },
+        ])
+    );
+    let desk = servers_of("giving-helper", "desk");
+    assert_eq!(desk["wiki"], from("desk", &offered["wiki"]));
+    let in_lab = from("lab", &servers_of("giving-owner", "lab")["tickets"]);
+    assert_eq!(servers_of("giving-helper", "lab")["tickets"], in_lab);
+
+    // A folder's servers go with it, and don't come back with it.
+    edited(&ui, "giving-helper", json!({ "folders": ["desk"] })).await;
+    let both = json!({ "folders": ["desk", "lab"] });
+    edited(&ui, "giving-helper", both).await;
+    assert_eq!(servers_of("giving-helper", "desk"), desk);
+    assert_eq!(servers_of("giving-helper", "lab"), none);
+
+    let to_lab = json!([{ "folder": "lab", "server": "tickets" }]);
+    let body = json!({ "folders": ["lab"], "mcp": to_lab });
+    edited(&ui, "giving-helper", body).await;
+    assert_eq!(servers_of("giving-helper", "lab")["tickets"], in_lab);
+    // Sent again once its owner set the server up otherwise, it is given as it is now.
+    let moved = json!({ "tickets": { "command": "new-ticket-server", "tools": ["read"] } });
+    offer(&owner, "lab", moved);
+    edited(&ui, "giving-helper", json!({ "role": "Reviews" })).await;
+    assert_eq!(servers_of("giving-helper", "lab")["tickets"], in_lab);
+    edited(&ui, "giving-helper", json!({ "mcp": to_lab })).await;
+    assert_eq!(
+        servers_of("giving-helper", "lab")["tickets"],
+        from("lab", &servers_of("giving-owner", "lab")["tickets"])
+    );
+
+    let worker = edited(&ui, "giving-helper", json!({ "mcp": [] })).await;
+    assert_eq!(worker["mcp"], json!([]));
+    assert_eq!(worker["folders"], json!(["lab"]));
+    assert_eq!(servers_of("giving-helper", "lab"), none);
+
+    assert_eq!(
+        json!(edits_in_audit(&ui, "giving-helper", "giving-owner").await),
+        json!([
+            ["MCP server tickets in desk set to read"],
+            [r#"role set to "Reviews""#],
+            [
+                "MCP server wiki given in desk: all its tools",
+                "MCP server tickets given in lab: read",
+            ],
+            ["folder lab removed"],
+            ["folder lab added"],
+            [
+                "folder desk removed",
+                "MCP server tickets given in lab: read",
+            ],
+            ["MCP server tickets in lab set up as you offer it"],
+            ["MCP server tickets taken away in lab"],
+        ])
+    );
+    agent.shutdown().await;
+}
+
+/// Keeps the MCP servers each task it runs is given.
+#[derive(Default)]
+struct Given(Mutex<Vec<BTreeMap<String, McpServer>>>);
+
+#[async_trait]
+impl Executor for Given {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.0.lock().unwrap().push(ctx.mcp.clone());
+        Ok(Ran::new("done", task.model.clone()))
+    }
+}
+
+/// [`Given`], whose tasks that say "hold" keep their slots until they are let go.
+struct Holding {
+    given: Given,
+    go: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl Executor for Holding {
+    fn providers(&self) -> Vec<Provider> {
+        self.given.providers()
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        if task.prompt == "hold" {
+            self.go.acquire().await?.forget();
+            return Ok(Ran::new("held", None));
+        }
+        self.given.execute(task, ctx).await
+    }
+}
+
 /// A worker its owner's agent starts, and one started by hand while a copy it has is wider than
 /// its owner's folder: each is lowered before the worker connects, and the owner's agent says
 /// so. A folder its owner doesn't share, or shares at another path, keeps its access.
@@ -2897,6 +3237,672 @@ async fn a_folder_its_owner_does_not_share_is_taken_off_that_worker_only() {
     agent.shutdown().await;
 }
 
+/// A task that waits for a slot gets what its owner's folder offers once it has one, not what it
+/// offered when the task came: a tool taken off meanwhile is gone, and a server that is paused,
+/// or no longer names the task's peer, has it refused before anything of it runs.
+#[tokio::test]
+async fn a_queued_task_of_a_worker_gets_only_what_is_still_offered_when_it_starts() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("queueing-owner", folders.path());
+    let offering = |tools: &[&str], paused: bool, peers: &[&str]| {
+        let tickets = json!({
+            "command": "ticket-server", "access": "read-only",
+            "tools": tools, "paused": paused, "peers": peers,
+        });
+        offer(&owner, "desk", json!({ "tickets": tickets }));
+    };
+    let whole = || offering(&["read", "close"], false, &["bob-laptop"]);
+    whole();
+    let (agent, _, ui) = owner_with_stand_ins("queueing-owner", bin.path()).await;
+    let spec = json!({
+        "name": "queueing-helper", "folders": ["desk"],
+        "mcp": [{ "folder": "desk", "server": "tickets" }],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("queueing-helper").unwrap();
+    let bob_key = SecretKey::generate();
+    let boss = helper.trust().unwrap().peers[0].clone();
+    let mut bob_there = boss.clone();
+    bob_there.name = "bob-laptop".into();
+    bob_there.id = bob_key.public();
+    bob_there.addrs.clear();
+    bob_there.own = false;
+    for profile in [&helper, &owner] {
+        profile
+            .update_trust(|trust| {
+                trust.allow(bob_there.clone());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let model = Arc::new(Holding {
+        given: Given::default(),
+        go: tokio::sync::Semaphore::new(0),
+    });
+    let local = |name: &str, key: SecretKey| {
+        let mut config = AgentConfig::new(name, key);
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+    };
+    let mut config = local("queueing-helper", helper.identity().unwrap());
+    config.trust = helper.trust().unwrap();
+    config.shares = helper.shares().unwrap();
+    config.executor = Some(model.clone());
+    config.worktrees_dir = helper.worktrees_dir();
+    config.owner = helper.config.owner.clone();
+    config.owner_id = Some(agent.id());
+    config.offers_profile = Some(helper);
+    let (worker, _) = Agent::bind(config).await.unwrap();
+    let mut knows = boss;
+    knows.name = "queueing-helper".into();
+    knows.id = worker.id();
+    knows.addrs.clear();
+    let mut config = local("bob-laptop", bob_key);
+    config.trust.allow(knows);
+    let (bob, _) = Agent::bind(config).await.unwrap();
+    for peer in [&agent, &bob] {
+        peer.connect(worker.addr()).await.unwrap();
+        until("the worker connects", || {
+            peer.peers().iter().any(|p| p.id == worker.id())
+        })
+        .await;
+    }
+    // What becomes of a task of `peer` that asks for the server and waits while `change` is made.
+    let queued = async |peer: &Agent, change: &dyn Fn()| {
+        let send = |prompt: &str, mcp: &[&str]| {
+            let mut task = LlmTask::new(Provider::Copilot, prompt).in_share("desk");
+            task.mcp = mcp.iter().map(|&server| server.to_owned()).collect();
+            peer.send_task(worker.id(), task, None).unwrap()
+        };
+        let load = |running: u32, queued: u32| {
+            peer.peers().iter().any(|p| {
+                let at = |load: proofkin::agent::PeerLoad| {
+                    (load.running, load.queued) == (running, queued)
+                };
+                p.id == worker.id() && p.load.is_some_and(at)
+            })
+        };
+        whole();
+        let holds = [send("hold", &[]), send("hold", &[])];
+        until("both slots are taken", || load(2, 0)).await;
+        let waits = send("Close ticket 7.", &["tickets"]);
+        until("the task waits", || load(2, 1)).await;
+        change();
+        model.go.add_permits(holds.len());
+        for hold in holds {
+            assert!(hold.finish(|_| {}).await.unwrap().ok);
+        }
+        let done = waits.finish(|_| {}).await.unwrap();
+        until("the slots are free", || load(0, 0)).await;
+        let given = model.given.0.lock().unwrap().pop();
+        assert_eq!((done.ok, done.refused), (given.is_some(), given.is_none()));
+        given
+            .map(|given| given["tickets"].tools.clone())
+            .ok_or(done.output)
+    };
+
+    let both = Ok(vec!["read".to_owned(), "close".to_owned()]);
+    assert_eq!(queued(&bob, &|| {}).await, both);
+    let narrowed = || offering(&["read"], false, &["bob-laptop"]);
+    assert_eq!(queued(&agent, &narrowed).await, Ok(vec!["read".to_owned()]));
+    let paused = || offering(&["read", "close"], true, &["bob-laptop"]);
+    let why = queued(&agent, &paused).await.unwrap_err();
+    assert!(why.contains("isn't offered now by its owner's"), "{why}");
+    let unnamed = || offering(&["read", "close"], false, &[]);
+    let why = queued(&bob, &unnamed).await.unwrap_err();
+    assert!(why.contains("doesn't name bob-laptop now"), "{why}");
+    bob.shutdown().await;
+    worker.shutdown().await;
+    agent.shutdown().await;
+}
+
+/// A worker's next task gets no more of a server than its owner's folder offers then: a tool
+/// taken off is gone, and a server that is paused, whose plugin is off, that is removed or whose
+/// folder isn't shared is refused, and `GET /api/workers` says so each time. What is offered
+/// again works again. A server its owner set up on the worker itself isn't held to the offer.
+#[tokio::test]
+async fn a_workers_next_task_gets_only_what_its_owners_folder_still_offers() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("holding-owner", folders.path());
+    let tickets = |tools: &[&str], more: Value| {
+        let mut server = json!({
+            "command": "ticket-server", "tools": tools, "access": "read-only",
+        });
+        let more = more.as_object().unwrap().clone();
+        server.as_object_mut().unwrap().extend(more);
+        json!({ "tickets": server })
+    };
+    let whole = tickets(&["read", "comment", "close"], json!({}));
+    offer(&owner, "desk", whole.clone());
+    let (agent, _, ui) = owner_with_stand_ins("holding-owner", bin.path()).await;
+    let spec = json!({
+        "name": "holding-helper", "folders": ["desk"],
+        "mcp": [{ "folder": "desk", "server": "tickets", "tools": ["read", "close"] }],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("holding-helper").unwrap();
+    helper
+        .update_shares(|mine| {
+            let notes = json!({ "command": "notes-server", "access": "read-only" });
+            mine.add_mcp("desk", "notes", serde_json::from_value(notes)?)
+        })
+        .unwrap();
+
+    let model = Arc::new(Given::default());
+    let mut config = AgentConfig::new("holding-helper", helper.identity().unwrap());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.trust = helper.trust().unwrap();
+    config.shares = helper.shares().unwrap();
+    config.executor = Some(model.clone());
+    config.worktrees_dir = helper.worktrees_dir();
+    config.owner = helper.config.owner.clone();
+    config.owner_id = Some(agent.id());
+    config.offers_profile = Some(helper);
+    let (worker, _) = Agent::bind(config).await.unwrap();
+    agent.connect(worker.addr()).await.unwrap();
+    until("the worker connects", || {
+        agent.peers().iter().any(|peer| peer.id == worker.id())
+    })
+    .await;
+    // The tools of `server` its next task gets, or why it is refused.
+    let next = async |server: &str| {
+        let mut task = LlmTask::new(Provider::Copilot, "Close ticket 7.").in_share("desk");
+        task.mcp = vec![server.to_owned()];
+        let done = agent.delegate_verified(worker.id(), task).await.unwrap();
+        if done.ok {
+            let given = model.0.lock().unwrap().pop().unwrap();
+            Ok(given[server].tools.clone())
+        } else {
+            assert!(done.refused, "{done:?}");
+            assert!(model.0.lock().unwrap().is_empty(), "refused, so not run");
+            Err(done.output)
+        }
+    };
+    let gone = |all: bool, tools: &[&str]| {
+        json!([{
+            "folder": "desk", "server": "tickets", "all": all, "tools": tools, "changes": false,
+        }])
+    };
+    let told = async || edited(&ui, "holding-helper", json!({})).await["mcp_gone"].clone();
+    let both = Ok(vec!["read".to_owned(), "close".to_owned()]);
+
+    assert_eq!(next("tickets").await, both);
+    assert_eq!(told().await, json!([]));
+    offer(&owner, "desk", tickets(&["read", "comment"], json!({})));
+    assert_eq!(next("tickets").await, Ok(vec!["read".to_owned()]));
+    let narrowed = gone(false, &["close"]);
+    assert_eq!(told().await, narrowed);
+    let listed = |w: &Value| w["mcp_gone"] == narrowed;
+    ui.until("holding-helper", "what it goes without", listed)
+        .await;
+    for off in [
+        tickets(&["comment"], json!({})),
+        tickets(&["read", "close"], json!({ "paused": true })),
+        tickets(&["read", "close"], json!({ "plugin_off": true })),
+        json!({}),
+    ] {
+        offer(&owner, "desk", off.clone());
+        let why = next("tickets").await.unwrap_err();
+        assert!(
+            why.contains("isn't offered now by its owner's folder 'desk'"),
+            "{off}: {why}"
+        );
+        assert_eq!(told().await, gone(true, &[]), "{off}");
+        assert_eq!(next("notes").await, Ok(vec![]), "{off}");
+    }
+    offer(&owner, "desk", whole);
+    assert_eq!(next("tickets").await, both, "offered again");
+    assert_eq!(told().await, json!([]));
+    owner
+        .update_shares(|mine| {
+            mine.shares.retain(|share| share.name != "desk");
+            Ok(())
+        })
+        .unwrap();
+    assert!(next("tickets").await.is_err());
+    assert_eq!(told().await, gone(true, &[]));
+    assert_eq!(next("notes").await, Ok(vec![]));
+    worker.shutdown().await;
+    agent.shutdown().await;
+}
+
+/// A worker given all of Work IQ's tools, none of them listed, goes without those its owner's
+/// folder stops offering, and `mcp_gone` names them. One given every tool of a server whose tools
+/// only the server knows has none to name.
+#[tokio::test]
+async fn a_worker_given_every_work_iq_tool_is_told_which_of_them_are_gone() {
+    use proofkin::workiq::changes::TOOLS;
+    use proofkin::workiq::gateway::DEFAULT_TOOLS;
+
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("every-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("every-owner", bin.path()).await;
+    let spec = json!({
+        "name": "every-helper", "folders": ["desk"], "workiq": true,
+        "mcp": [
+            { "folder": "desk", "server": "wiki" },
+            { "folder": "desk", "server": "workiq", "changes": true },
+        ],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(
+        servers_of("every-helper", "desk")["workiq"].tools,
+        Vec::<String>::new()
+    );
+    let worker = edited(&ui, "every-helper", json!({})).await;
+    assert_eq!(worker["mcp_gone"], json!([]));
+
+    offer(
+        &owner,
+        "desk",
+        json!({
+            "wiki": { "command": "wiki-server", "tools": ["search"] },
+            "workiq": { "workiq": true, "changes": true, "tools": ["ask"] },
+        }),
+    );
+    let lost: Vec<&str> = DEFAULT_TOOLS
+        .into_iter()
+        .chain(TOOLS)
+        .filter(|tool| *tool != "ask")
+        .collect();
+    let worker = edited(&ui, "every-helper", json!({})).await;
+    assert_eq!(
+        worker["mcp_gone"],
+        json!([{
+            "folder": "desk", "server": "workiq", "all": false, "tools": lost, "changes": false,
+        }])
+    );
+    agent.shutdown().await;
+}
+
+/// Another person's peer uses a server a worker was given only while the owner's folder lets it
+/// too: by its name, by a squad of the owner's it is in, or as the owner's own on their allowlist.
+/// The names the worker's copy of the offer keeps don't do. A peer that only the worker knows, as
+/// its owner's own, isn't held to those names.
+#[tokio::test]
+async fn a_peer_its_owner_no_longer_names_cant_use_a_workers_server() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("naming-owner", folders.path());
+    let naming = |peers: Value| {
+        let tickets = json!({
+            "command": "ticket-server", "access": "read-only", "peers": peers,
+        });
+        offer(&owner, "desk", json!({ "tickets": tickets }));
+    };
+    naming(json!(["bob-laptop"]));
+    let (agent, _, ui) = owner_with_stand_ins("naming-owner", bin.path()).await;
+    let spec = json!({
+        "name": "naming-helper", "folders": ["desk"],
+        "mcp": [{ "folder": "desk", "server": "tickets" }],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("naming-helper").unwrap();
+    let copy = || servers_of("naming-helper", "desk")["tickets"].peers.clone();
+    assert_eq!(copy(), ["bob-laptop"]);
+
+    let (bob_key, tablet_key) = (SecretKey::generate(), SecretKey::generate());
+    let bob_id = bob_key.public();
+    helper
+        .update_trust(|trust| {
+            let boss = trust.peers.iter().find(|p| p.own).unwrap().clone();
+            for (name, key, own) in [
+                ("bob-laptop", &bob_key, false),
+                ("my-tablet", &tablet_key, true),
+            ] {
+                let mut peer = boss.clone();
+                peer.name = name.into();
+                peer.id = key.public();
+                peer.addrs.clear();
+                peer.own = own;
+                trust.allow(peer);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut bob_there = helper.trust().unwrap().get(&bob_id).unwrap().clone();
+    bob_there.can_delegate = false;
+    owner
+        .update_trust(|trust| {
+            trust.allow(bob_there);
+            Ok(())
+        })
+        .unwrap();
+
+    let model = Arc::new(Given::default());
+    let local = |name: &str, key: SecretKey| {
+        let mut config = AgentConfig::new(name, key);
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+    };
+    let mut config = local("naming-helper", helper.identity().unwrap());
+    config.trust = helper.trust().unwrap();
+    config.shares = helper.shares().unwrap();
+    config.executor = Some(model.clone());
+    config.worktrees_dir = helper.worktrees_dir();
+    config.owner = helper.config.owner.clone();
+    config.owner_id = Some(agent.id());
+    config.offers_profile = Some(helper.clone());
+    let (worker, _) = Agent::bind(config).await.unwrap();
+    let mut knows = helper
+        .trust()
+        .unwrap()
+        .peers
+        .iter()
+        .find(|p| p.own)
+        .unwrap()
+        .clone();
+    knows.name = "naming-helper".into();
+    knows.id = worker.id();
+    knows.addrs.clear();
+    let mut peers = Vec::new();
+    for (name, key) in [("bob-laptop", bob_key), ("my-tablet", tablet_key)] {
+        let mut config = local(name, key);
+        config.trust.allow(knows.clone());
+        let (peer, _) = Agent::bind(config).await.unwrap();
+        peer.connect(worker.addr()).await.unwrap();
+        until("the worker connects", || {
+            peer.peers().iter().any(|p| p.id == worker.id())
+        })
+        .await;
+        peers.push(peer);
+    }
+    let (bob, tablet) = (&peers[0], &peers[1]);
+    // Why a task of `peer` that asks for the server is refused, if it is.
+    let refusal = async |peer: &Agent| {
+        let mut task = LlmTask::new(Provider::Copilot, "Close ticket 7.").in_share("desk");
+        task.mcp = vec!["tickets".to_owned()];
+        let done = peer.delegate_verified(worker.id(), task).await.unwrap();
+        assert_eq!(done.ok, !done.refused, "{done:?}");
+        (!done.ok).then_some(done.output)
+    };
+    let not_named = "folder 'desk' doesn't name bob-laptop now";
+
+    assert_eq!(refusal(bob).await, None);
+    naming(json!([]));
+    let why = refusal(bob).await.expect("no longer named");
+    assert!(why.contains(not_named), "{why}");
+    assert_eq!(copy(), ["bob-laptop"], "the worker's copy still names it");
+    assert_eq!(refusal(tablet).await, None, "its owner's own");
+
+    let squad = |members: &[&str]| {
+        let mut squads = SquadStore::default();
+        let members = members.iter().map(|&m| m.to_owned()).collect();
+        squads.set("reviewers", members).unwrap();
+        squads.save(&owner.squads_path()).unwrap();
+    };
+    naming(json!(["#reviewers"]));
+    squad(&["bob-laptop"]);
+    assert_eq!(refusal(bob).await, None, "in a squad it names");
+    squad(&["carol-pc"]);
+    let why = refusal(bob).await.expect("no longer in the squad");
+    assert!(why.contains(not_named), "{why}");
+
+    let mark = |own: bool| {
+        owner
+            .update_trust(|trust| {
+                trust.set_own(&bob_id, own);
+                Ok(())
+            })
+            .unwrap();
+    };
+    mark(true);
+    assert_eq!(refusal(bob).await, None, "now its owner's own");
+    mark(false);
+    assert!(refusal(bob).await.is_some());
+    for peer in peers {
+        peer.shutdown().await;
+    }
+    worker.shutdown().await;
+    agent.shutdown().await;
+}
+
+/// A server, a tool or changes that a worker can't have are refused when it is created and when
+/// it is edited, naming the field: no worker is made, and one there keeps every file as it was.
+/// So is Work IQ's server for a worker that wouldn't use its owner's Work IQ sign-in, whichever
+/// of the two is asked for.
+#[tokio::test]
+async fn servers_a_worker_cant_have_are_refused_on_create_and_edit_and_change_nothing() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let mut owner = offering_owner("strict-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("strict-owner", bin.path()).await;
+    let read = json!({ "folder": "desk", "server": "tickets", "tools": ["read"] });
+    let workiq = json!({ "folder": "desk", "server": "workiq" });
+    for spec in [
+        json!({
+            "name": "strict-helper", "folders": ["desk", "lab"], "workiq": true,
+            "mcp": [read, workiq],
+        }),
+        json!({ "name": "strict-plain", "folders": ["desk", "lab"], "mcp": [read] }),
+    ] {
+        let (status, created) = ui.call("POST", "/api/workers", spec).await;
+        assert_eq!(status, 200, "{created}");
+    }
+    let helper = Profile::open("strict-helper").unwrap();
+    let plain = Profile::open("strict-plain").unwrap();
+    let before = (saved(&helper), saved(&plain));
+    let new = helper.dir.parent().unwrap().join("strict-new");
+    let refused = async |method: &str, path: &str, body: Value, field: &str, why: &str| {
+        let (status, refused) = ui.call(method, path, body.clone()).await;
+        assert_eq!(status, 400, "{method} {body}: {refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(
+            error.starts_with(field) && error.contains(why),
+            "{method} {body}: {error}"
+        );
+        let now = (saved(&helper), saved(&plain));
+        assert!(now == before, "changed though refused: {error}");
+        assert!(!new.exists(), "created though refused: {error}");
+    };
+    let to_create = |workiq: bool, mcp: &Value| {
+        json!({
+            "name": "strict-new", "folders": ["desk", "lab"], "workiq": workiq, "mcp": mcp,
+        })
+    };
+    let (all, edit_helper, edit_plain) = (
+        "/api/workers",
+        "/api/workers/strict-helper",
+        "/api/workers/strict-plain",
+    );
+
+    for (bad, why) in [
+        (
+            json!({ "folder": "gone", "server": "tickets" }),
+            "'gone' isn't one of the worker's folders",
+        ),
+        (
+            json!({ "folder": "data", "server": "workiq" }),
+            "'data' isn't one of the worker's folders",
+        ),
+        (
+            json!({ "folder": "desk", "server": "calendar" }),
+            "your folder 'desk' offers no MCP server 'calendar' now",
+        ),
+        (
+            json!({ "folder": "desk", "server": "idle" }),
+            "your folder 'desk' offers no MCP server 'idle' now",
+        ),
+        (
+            json!({ "folder": "lab", "server": "tickets", "tools": ["read", "comment"] }),
+            "your folder 'lab' doesn't offer the tool 'comment' of 'tickets'",
+        ),
+        (
+            json!({ "folder": "desk", "server": "wiki", "tools": ["*"] }),
+            "your folder 'desk' doesn't offer the tool '*' of 'wiki'",
+        ),
+        (
+            json!({ "folder": "desk", "server": "wiki", "tools": [] }),
+            "leave tools out for all it offers",
+        ),
+        (
+            json!({ "folder": "desk", "server": "wiki", "changes": true }),
+            "changes is only for Work IQ's server",
+        ),
+        (
+            json!({ "folder": "lab", "server": "workiq", "changes": true }),
+            "your folder 'lab' offers Work IQ only for reading, so changes can't be true",
+        ),
+        (
+            json!({ "folder": "lab", "server": "workiq", "tools": ["create_entity"] }),
+            "your folder 'lab' doesn't offer the tool 'create_entity' of 'workiq'",
+        ),
+        (
+            json!({ "folder": "desk", "server": "workiq", "tools": ["ask", "create_entity"] }),
+            "'create_entity' of 'workiq' in 'desk' changes Microsoft 365: set changes to true",
+        ),
+        (read.clone(), "it lists 'tickets' of 'desk' twice"),
+    ] {
+        let mcp = json!([read, bad]);
+        refused("POST", all, to_create(true, &mcp), "mcp: ", why).await;
+        let body = json!({ "role": "Reviews", "mcp": mcp });
+        refused("PATCH", edit_helper, body, "mcp: ", why).await;
+    }
+
+    let both = "mcp, workiq: ";
+    let why = "a folder's Work IQ server needs \"Uses your Work IQ sign-in\"";
+    let with_workiq = json!([read, workiq]);
+    refused("POST", all, to_create(false, &with_workiq), both, why).await;
+    let left_out = json!({ "name": "strict-new", "folders": ["desk"], "mcp": with_workiq });
+    refused("POST", all, left_out, both, why).await;
+    for (path, body) in [
+        (edit_helper, json!({ "role": "Reviews", "workiq": false })),
+        (
+            edit_helper,
+            json!({ "workiq": false, "mcp": [{ "folder": "lab", "server": "workiq" }] }),
+        ),
+        (edit_plain, json!({ "mcp": with_workiq })),
+    ] {
+        refused("PATCH", path, body, both, why).await;
+    }
+
+    owner.config.workiq = None;
+    owner.save().unwrap();
+    let signed_out = "isn't signed in to Work IQ";
+    let body = to_create(true, &json!([]));
+    refused("POST", all, body, "workiq: ", signed_out).await;
+    let body = to_create(false, &with_workiq);
+    refused("POST", all, body, "mcp: ", signed_out).await;
+    let body = json!({ "mcp": with_workiq });
+    refused("PATCH", edit_helper, body, "mcp: ", signed_out).await;
+    let body = json!({ "workiq": true });
+    refused("PATCH", edit_plain, body, "workiq: ", signed_out).await;
+
+    owner
+        .update_shares(|mine| mine.remove("lab").map(|_| ()))
+        .unwrap();
+    let body = json!({ "mcp": [{ "folder": "lab", "server": "tickets" }] });
+    let why = "you share no folder 'lab'";
+    refused("PATCH", edit_plain, body, "mcp: ", why).await;
+
+    for name in ["strict-helper", "strict-plain"] {
+        let audited = edits_in_audit(&ui, name, "strict-owner").await;
+        assert!(audited.is_empty(), "{audited:?}");
+    }
+    // Both given up at once is fine, also signed out.
+    let body = json!({ "workiq": false, "mcp": [read] });
+    let worker = edited(&ui, "strict-helper", body).await;
+    assert_eq!(worker["workiq"], false);
+    assert_eq!(worker["mcp"].as_array().unwrap().len(), 1, "{worker}");
+    agent.shutdown().await;
+}
+
+/// Work IQ's server is given for reading, without its change tools, unless `changes` is asked
+/// for where the folder offers them. Leaving `changes` out of a later list takes them away.
+#[tokio::test]
+async fn a_worker_gets_work_iqs_server_for_reading_unless_changes_is_asked() {
+    use proofkin::workiq::changes::TOOLS;
+
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("reading-owner", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("reading-owner", bin.path()).await;
+    let ask = |more: Value| {
+        let mut ask = json!({ "folder": "desk", "server": "workiq" });
+        ask.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!([ask])
+    };
+    let spec = json!({
+        "name": "reading-helper", "folders": ["desk"], "workiq": true, "mcp": ask(json!({})),
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let has = || servers_of("reading-helper", "desk")["workiq"].clone();
+    let change_tools = |server: &McpServer| {
+        let tools = server.known_tools();
+        TOOLS
+            .iter()
+            .filter(|t| tools.contains(&t.to_string()))
+            .count()
+    };
+    assert!(!has().changes);
+    assert_eq!(change_tools(&has()), 0);
+
+    for (more, changes, count) in [
+        (json!({ "changes": true }), true, TOOLS.len()),
+        (json!({}), false, 0),
+        (
+            json!({ "changes": true, "tools": ["ask", "create_entity"] }),
+            true,
+            1,
+        ),
+        (json!({ "tools": ["ask"] }), false, 0),
+    ] {
+        let worker = edited(&ui, "reading-helper", json!({ "mcp": ask(more.clone()) })).await;
+        assert_eq!(worker["mcp"][0]["changes"], changes, "{more}");
+        assert_eq!(has().changes, changes, "{more}");
+        assert_eq!(change_tools(&has()), count, "{more}");
+    }
+
+    // The folder lists its tools, some of which change things.
+    let listing = |tools: Value| {
+        let workiq = json!({ "workiq": true, "changes": true, "tools": tools });
+        offer(&owner, "desk", json!({ "workiq": workiq }));
+    };
+    listing(json!(["fetch", "create_entity"]));
+    edited(&ui, "reading-helper", json!({ "mcp": ask(json!({})) })).await;
+    assert_eq!((has().tools, has().changes), (vec!["fetch".into()], false));
+    // With only such tools there is nothing to read with, which mustn't become every tool.
+    listing(json!(["create_entity"]));
+    let was = has();
+    let body = json!({ "mcp": ask(json!({})) });
+    let (status, refused) = ui.call("PATCH", "/api/workers/reading-helper", body).await;
+    assert_eq!(status, 400, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("mcp: ") && error.contains("set changes to true"),
+        "{error}"
+    );
+    assert_eq!(has(), was);
+    let changing = json!({ "mcp": ask(json!({ "changes": true })) });
+    edited(&ui, "reading-helper", changing).await;
+    let tools = vec!["create_entity".to_owned()];
+    assert_eq!((has().tools, has().changes), (tools, true));
+
+    let audited = edits_in_audit(&ui, "reading-helper", "reading-owner").await;
+    assert_eq!(
+        audited[..2],
+        [
+            json!(["MCP server workiq in desk set to all its tools, with changes"]),
+            json!(["MCP server workiq in desk set to all its tools, only for reading"]),
+        ]
+    );
+    agent.shutdown().await;
+}
+
 /// Taking a folder off is refused, with nothing changed or recorded, for a worker of another
 /// profile, a folder the worker doesn't have, its data folder and a folder its owner shares;
 /// and without the page's token.
@@ -2948,6 +3954,460 @@ async fn taking_off_a_folder_is_refused_unless_it_is_the_workers_and_unshared() 
     assert!(fed.is_empty(), "{fed:?}");
     agent.shutdown().await;
     strange.shutdown().await;
+}
+
+/// `GET /api/workers` says what the page needs to offer them: the MCP servers each of the
+/// owner's folders offers now and their tools, whether Work IQ's offers changes there, and
+/// whether Work IQ is signed in. A server's command and secrets stay in the profile.
+#[tokio::test]
+async fn the_workers_list_says_what_each_folder_offers_and_if_work_iq_is_signed_in() {
+    use proofkin::workiq::changes::TOOLS;
+    use proofkin::workiq::gateway::DEFAULT_TOOLS;
+
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let mut owner = offering_owner("offers-owner", folders.path());
+    // Signed in, so the list doesn't ask the GitHub CLI for accounts.
+    owner.config.copilot = Some(proofkin::profile::CopilotAuth::Token {
+        host: "github.com".into(),
+    });
+    owner.save().unwrap();
+    let (agent, _, ui) = owner_with_stand_ins("offers-owner", bin.path()).await;
+    let spec = json!({
+        "name": "offers-helper", "folders": ["desk"],
+        "mcp": [{ "folder": "desk", "server": "tickets" }],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+
+    let current = "/api/workers?accounts=true";
+    let (status, list) = ui.call("GET", current, Value::Null).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["workiq"], true);
+    let offers: BTreeMap<&str, &Value> = list["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|folder| (folder["name"].as_str().unwrap(), &folder["mcp"]))
+        .collect();
+    let tickets = |tools: Value| json!({ "server": "tickets", "tools": tools, "workiq": false, "changes": false });
+    let every: Vec<&str> = DEFAULT_TOOLS.into_iter().chain(TOOLS).collect();
+    assert_eq!(
+        *offers["desk"],
+        json!([
+            tickets(json!(["read", "comment", "close"])),
+            { "server": "wiki", "tools": [], "workiq": false, "changes": false },
+            { "server": "workiq", "tools": every, "workiq": true, "changes": true },
+        ])
+    );
+    assert_eq!(
+        *offers["lab"],
+        json!([
+            tickets(json!(["read"])),
+            { "server": "workiq", "tools": DEFAULT_TOOLS, "workiq": true, "changes": false },
+        ])
+    );
+    assert_eq!(*offers["gone"], json!([]));
+    let text = list.to_string();
+    assert!(
+        text.contains("offers-helper") && !text.contains("hush-hush"),
+        "{text}"
+    );
+    assert!(!text.contains("ticket-server"), "{text}");
+
+    owner.config.workiq = None;
+    owner.save().unwrap();
+    let (_, list) = ui.call("GET", current, Value::Null).await;
+    assert_eq!(list["workiq"], false);
+    agent.shutdown().await;
+}
+
+/// Has `owner` keep skill `name`, which says `text`.
+fn keep_skill(owner: &Profile, name: &str, text: &str) {
+    let skill = format!("---\nname: {name}\ndescription: For the tests\n---\n{text}\n");
+    owner.skills().add(name, &skill).unwrap();
+}
+
+/// A running worker's every task has the text of the skills its owner gave it, with its role, and
+/// of no other skill of its owner's. Its next task, with no restart, follows an edit of them and
+/// what its owner changed in one, and runs without one its owner deleted.
+#[tokio::test]
+async fn a_workers_next_task_follows_the_skills_it_has_as_its_owner_has_them_then() {
+    let (ui, agent, supervisor, _bridge) = codex_worker_page("skilled-owner").await;
+    let owner = Profile::open("skilled-owner").unwrap();
+    keep_skill(&owner, "short-words", "Use short words.");
+    keep_skill(&owner, "tone", "Be kind.");
+    keep_skill(&owner, "songs", "Sing each answer.");
+    let spec = json!({
+        "name": "skilled-helper", "role": "Editor", "providers": ["codex"],
+        "start_with_owner": true, "skills": ["short-words"],
+    });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    ui.until("skilled-helper", "online", is_online).await;
+    let peer = agent.peers()[0].id;
+    let prompt = async || {
+        let task = LlmTask::new(Provider::Codex, "Fix the title");
+        tokio::time::timeout(wait(), agent.delegate(peer, task))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let with = |skills: &str| {
+        let role = "You are working as: Editor. Act in that role.\n\nTask:\nFix the title\n";
+        format!("codex|read-only|true|{skills}{role}")
+    };
+
+    let short = "\n### Skill: short-words\nUse short words.\n";
+    let given = |skills: &str| with(&format!("Follow these instructions:\n{skills}\n---\n"));
+    let got = prompt().await;
+    assert!(got.starts_with(&given(short)), "{got}");
+
+    let both = json!({ "skills": ["short-words", "tone"] });
+    let worker = edited(&ui, "skilled-helper", both).await;
+    assert!(worker["applies_on_start"].is_null(), "{worker}");
+    let got = prompt().await;
+    let tone = "\n### Skill: tone\nBe kind.\n";
+    assert!(got.starts_with(&given(&format!("{short}{tone}"))), "{got}");
+
+    keep_skill(&owner, "tone", "Be brief.");
+    let got = prompt().await;
+    let tone = "\n### Skill: tone\nBe brief.\n";
+    assert!(got.starts_with(&given(&format!("{short}{tone}"))), "{got}");
+
+    assert!(owner.skills().remove("tone").unwrap());
+    let got = prompt().await;
+    assert!(got.starts_with(&given(short)), "{got}");
+
+    edited(&ui, "skilled-helper", json!({ "skills": [] })).await;
+    let got = prompt().await;
+    assert!(got.starts_with(&with("")), "{got}");
+    supervisor.stop_all().await;
+    agent.shutdown().await;
+}
+
+/// A task of a worker follows only the skills whose sharing reaches the peer that asked for it, by
+/// the owner's allowlist and squads: not by what the worker's own allowlist calls that peer. Its
+/// activity names those left out, and no more of them. The owner's task, and one of a peer of the
+/// owner's own, follow them all.
+#[tokio::test]
+async fn a_workers_task_follows_only_the_skills_shared_with_the_peer_that_asked_for_it() {
+    use proofkin::knowledge::scope::Scope;
+
+    let (ui, agent, _, bridge) = codex_worker_page("sharing-owner").await;
+    let owner = Profile::open("sharing-owner").unwrap();
+    let peers = |peers: &[&str], squads: &[&str]| {
+        let names = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect();
+        Scope::Peers {
+            peers: names(peers),
+            squads: names(squads),
+        }
+    };
+    let all = ["for-own", "for-bob", "for-squad", "for-all"];
+    let text = |name: &str| format!("Words of {name}.");
+    for (name, scope) in [
+        ("for-own", Scope::Own),
+        ("for-bob", peers(&["bob-laptop"], &[])),
+        ("for-squad", peers(&[], &["reviewers"])),
+        ("for-all", Scope::Any),
+    ] {
+        keep_skill(&owner, name, &text(name));
+        owner.skills().set_scope(name, scope).unwrap();
+    }
+    let spec = json!({ "name": "sharing-helper", "providers": ["codex"], "skills": all });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("sharing-helper").unwrap();
+    std::fs::create_dir_all(helper.data_folder()).unwrap();
+
+    // The worker calls a stranger by the name the owner has for another peer.
+    let (bob_key, stranger_key, tablet_key) = (
+        SecretKey::generate(),
+        SecretKey::generate(),
+        SecretKey::generate(),
+    );
+    let boss = helper.trust().unwrap().peers[0].clone();
+    let known = |name: &str, key: &SecretKey, own: bool| {
+        let mut peer = boss.clone();
+        peer.name = name.into();
+        peer.id = key.public();
+        peer.addrs.clear();
+        peer.own = own;
+        peer
+    };
+    helper
+        .update_trust(|trust| {
+            trust.allow(known("visitor", &bob_key, false));
+            trust.allow(known("bob-laptop", &stranger_key, false));
+            trust.allow(known("my-tablet", &tablet_key, true));
+            Ok(())
+        })
+        .unwrap();
+    owner
+        .update_trust(|trust| {
+            trust.allow(known("bob-laptop", &bob_key, false));
+            Ok(())
+        })
+        .unwrap();
+
+    let executor = SdkExecutor::start(ExecutorConfig {
+        providers: vec![Provider::Codex],
+        bridge_script: bridge.path().join("index.mjs"),
+        profile: helper.clone(),
+    })
+    .await
+    .unwrap();
+    let local = |name: &str, key: SecretKey| {
+        let mut config = AgentConfig::new(name, key);
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+    };
+    let helper_key = helper.identity().unwrap();
+    let mut config = local("sharing-helper", helper_key.clone());
+    config.trust = helper.trust().unwrap();
+    config.shares = helper.shares().unwrap();
+    config.executor = Some(executor);
+    config.worktrees_dir = helper.worktrees_dir();
+    config.owner = helper.config.owner.clone();
+    config.owner_id = Some(agent.id());
+    config.offers_profile = Some(helper.clone());
+    let (worker, _) = Agent::bind(config).await.unwrap();
+    let mut asking = vec![agent];
+    for (name, key) in [
+        ("bob-laptop", bob_key),
+        ("stranger", stranger_key),
+        ("my-tablet", tablet_key),
+    ] {
+        let mut config = local(name, key);
+        config
+            .trust
+            .allow(known("sharing-helper", &helper_key, false));
+        asking.push(Agent::bind(config).await.unwrap().0);
+    }
+    for peer in &asking {
+        peer.connect(worker.addr()).await.unwrap();
+        until("the worker connects", || {
+            peer.peers().iter().any(|p| p.id == worker.id())
+        })
+        .await;
+    }
+    let [boss, bob, stranger, tablet] = asking.as_slice() else {
+        unreachable!()
+    };
+
+    // The skills a task of `peer` follows; its activity names each of the others.
+    let follows = async |peer: &Agent| {
+        let task = LlmTask::new(Provider::Codex, "Fix the title");
+        let mut activity = String::new();
+        let done = peer
+            .send_task(worker.id(), task, None)
+            .unwrap()
+            .keeping_logs()
+            .finish(|progress| activity.push_str(&serde_json::to_string(&progress).unwrap()));
+        let done = tokio::time::timeout(wait(), done).await.unwrap().unwrap();
+        assert!(done.ok, "{done:?}");
+        assert!(done.output.contains("Fix the title"), "{}", done.output);
+        assert!(!activity.contains("Words of"), "{activity}");
+        let (has, left_out): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|name| done.output.contains(&text(name)));
+        for name in &has {
+            assert!(!activity.contains(name), "{name}: {activity}");
+        }
+        for name in left_out {
+            let said = format!("runs without skill '{name}'");
+            assert!(activity.contains(&said), "{said}: {activity}");
+            assert!(!done.output.contains(name), "{name}: {}", done.output);
+        }
+        has
+    };
+
+    assert_eq!(follows(boss).await, all, "its owner");
+    assert_eq!(follows(tablet).await, all, "its owner's own");
+    assert_eq!(follows(bob).await, ["for-bob", "for-all"]);
+    assert_eq!(follows(stranger).await, ["for-all"]);
+
+    let mut squads = SquadStore::default();
+    squads
+        .set("reviewers", vec!["bob-laptop".to_owned()])
+        .unwrap();
+    squads.save(&owner.squads_path()).unwrap();
+    assert_eq!(follows(bob).await, ["for-bob", "for-squad", "for-all"]);
+    assert_eq!(follows(stranger).await, ["for-all"]);
+
+    for peer in asking {
+        peer.shutdown().await;
+    }
+    worker.shutdown().await;
+}
+
+/// The API takes and gives a worker's skills as a list of names. Left out, a new worker has none
+/// and an edit keeps them; an empty list takes them away. One its owner deleted, or made private,
+/// is in `skills_gone` instead until an edit sends `skills`, and doesn't get another edit refused.
+#[tokio::test]
+async fn a_workers_skills_are_given_kept_and_cleared_and_name_those_its_owner_deleted() {
+    use proofkin::knowledge::scope::Scope;
+
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("skills-owner", folders.path());
+    let owner = Profile::open("skills-owner").unwrap();
+    for name in ["short-words", "tone", "songs"] {
+        keep_skill(&owner, name, "Do it.");
+    }
+    let (agent, _, ui) = owner_with_stand_ins("skills-owner", bin.path()).await;
+    for spec in [
+        json!({ "name": "skills-bare" }),
+        json!({ "name": "skills-helper", "skills": ["tone", " tone "] }),
+    ] {
+        let (status, created) = ui.call("POST", "/api/workers", spec).await;
+        assert_eq!(status, 200, "{created}");
+    }
+    let skills = |w: &Value| (w["skills"].clone(), w["skills_gone"].clone());
+    let shown = async |name: &str| {
+        let list = "/api/workers?accounts=true";
+        let (_, list) = ui.call("GET", list, Value::Null).await;
+        let workers = list["workers"].as_array().unwrap();
+        skills(workers.iter().find(|w| w["name"] == name).unwrap())
+    };
+    assert_eq!(shown("skills-bare").await, (json!([]), json!([])));
+    assert_eq!(shown("skills-helper").await, (json!(["tone"]), json!([])));
+
+    let all = json!(["songs", "tone", "short-words", "code-review"]);
+    let worker = edited(&ui, "skills-helper", json!({ "skills": all })).await;
+    assert_eq!(skills(&worker), (all.clone(), json!([])));
+    let role = json!({ "role": "Reviews" });
+    let worker = edited(&ui, "skills-helper", role).await;
+    assert_eq!(skills(&worker), (all, json!([])), "left out, so kept");
+
+    owner.skills().remove("tone").unwrap();
+    owner.skills().set_scope("songs", Scope::Private).unwrap();
+    let left = (
+        json!(["short-words", "code-review"]),
+        json!(["songs", "tone"]),
+    );
+    assert_eq!(shown("skills-helper").await, left);
+    let worker = edited(&ui, "skills-helper", json!({ "role": null })).await;
+    assert_eq!(skills(&worker), left, "not refused for the deleted one");
+    let body = json!({ "skills": ["short-words"] });
+    let worker = edited(&ui, "skills-helper", body).await;
+    assert_eq!(skills(&worker), (json!(["short-words"]), json!([])));
+    let worker = edited(&ui, "skills-helper", json!({ "skills": [] })).await;
+    assert_eq!(skills(&worker), (json!([]), json!([])));
+
+    assert_eq!(
+        json!(edits_in_audit(&ui, "skills-helper", "skills-owner").await),
+        json!([
+            ["skills set to songs, tone, short-words, code-review"],
+            [r#"role set to "Reviews""#],
+            ["role cleared"],
+            ["skills set to short-words"],
+            ["skills set to none"],
+        ])
+    );
+    agent.shutdown().await;
+}
+
+/// A skill its owner doesn't have, or keeps private, is refused when a worker is created and when
+/// it is edited, naming the field and the skill: no worker is made, and one there keeps every
+/// file as it was.
+#[tokio::test]
+async fn a_skill_its_owner_cant_give_a_worker_is_refused_by_name_and_changes_nothing() {
+    use proofkin::knowledge::scope::Scope;
+
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    editing_owner("unskilled-owner", folders.path());
+    let owner = Profile::open("unskilled-owner").unwrap();
+    for name in ["tone", "diary"] {
+        keep_skill(&owner, name, "Do it.");
+    }
+    owner.skills().set_scope("diary", Scope::Private).unwrap();
+    let (agent, _, ui) = owner_with_stand_ins("unskilled-owner", bin.path()).await;
+    let spec = json!({ "name": "unskilled-helper", "skills": ["tone"] });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("unskilled-helper").unwrap();
+    // A skill of the worker's own isn't one its owner has.
+    keep_skill(&helper, "its-own", "Do it.");
+    let before = saved(&helper);
+
+    for (bad, why) in [
+        ("nope", "skills: you have no skill 'nope'"),
+        ("its-own", "skills: you have no skill 'its-own'"),
+        ("../tone", "skills: you have no skill '../tone'"),
+        (
+            "diary",
+            "skills: your skill 'diary' is private: change its sharing to give it to a worker",
+        ),
+    ] {
+        let new = json!({ "name": "unskilled-new", "skills": ["tone", bad] });
+        let (status, refused) = ui.call("POST", "/api/workers", new).await;
+        assert_eq!((status, &refused["error"]), (400, &json!(why)));
+        assert!(!helper.dir.with_file_name("unskilled-new").exists());
+        let body = json!({ "role": "Reviews", "skills": ["tone", bad] });
+        let path = "/api/workers/unskilled-helper";
+        let (status, refused) = ui.call("PATCH", path, body).await;
+        assert_eq!((status, &refused["error"]), (400, &json!(why)));
+        assert!(saved(&helper) == before, "changed though refused: {why}");
+    }
+    agent.shutdown().await;
+}
+
+/// A worker given one tool of a server, a skill and Work IQ together has just those, of all its
+/// owner has: when it is created with them, and when an edit gives it others.
+#[tokio::test]
+async fn a_worker_given_a_tool_a_skill_and_work_iq_together_gets_only_those() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let owner = offering_owner("together-owner", folders.path());
+    keep_skill(&owner, "short-words", "Use short words.");
+    keep_skill(&owner, "tone", "Be kind.");
+    let (agent, _, ui) = owner_with_stand_ins("together-owner", bin.path()).await;
+    let asks = |tool: &str, skill: &str| {
+        json!({
+            "folders": ["desk", "lab"], "workiq": true, "skills": [skill],
+            "mcp": [{ "folder": "desk", "server": "tickets", "tools": [tool] }],
+        })
+    };
+    let has_only = |tool: &str, skill: &str, text: &str| {
+        let helper = Profile::open("together-helper").unwrap();
+        assert!(helper.config.workiq_from_owner);
+        let desk = servers_of("together-helper", "desk");
+        assert_eq!(desk.keys().collect::<Vec<_>>(), ["tickets"]);
+        assert_eq!(desk["tickets"].tools, [tool]);
+        assert_eq!(servers_of("together-helper", "lab"), BTreeMap::new());
+        assert_eq!(
+            workers::instructions(&helper, None).unwrap().unwrap(),
+            format!("\n### Skill: {skill}\n{text}\n")
+        );
+    };
+
+    let mut spec = asks("read", "tone");
+    spec["name"] = json!("together-helper");
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    has_only("read", "tone", "Be kind.");
+
+    edited(
+        &ui,
+        "together-helper",
+        json!({ "workiq": false, "skills": [], "mcp": [] }),
+    )
+    .await;
+    let body = asks("comment", "short-words");
+    let worker = edited(&ui, "together-helper", body).await;
+    has_only("comment", "short-words", "Use short words.");
+    assert_eq!(worker["workiq"], true);
+    assert_eq!(worker["skills"], json!(["short-words"]));
+    assert_eq!(
+        worker["mcp"],
+        json!([
+            { "folder": "desk", "server": "tickets", "tools": ["comment"], "changes": false },
+        ])
+    );
+    agent.shutdown().await;
 }
 
 /// `owner`'s agent, what it says, and a supervisor that runs its workers with `exe` and

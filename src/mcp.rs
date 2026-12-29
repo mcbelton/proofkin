@@ -106,6 +106,11 @@ pub struct McpServer {
     /// [`crate::shares::mcp_usable_by`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<String>,
+    /// On a digital worker: the folder of its owner's whose offer it was given from. The
+    /// worker's tasks get no more of it than that folder offers when they start (see
+    /// [`McpServer::within`]). None: it was set up on the worker itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_from: Option<String>,
 }
 
 /// A rule on one argument of one of a server's tools, checked before a call reaches the
@@ -423,6 +428,7 @@ impl McpServer {
             arg_rules: Vec::new(),
             preset: None,
             peers: Vec::new(),
+            given_from: None,
         }
     }
 
@@ -597,10 +603,14 @@ impl McpServer {
         Ok(())
     }
 
-    /// Whether it is offered to a task at `access`: not paused, its plugin (if any)
-    /// on, and enough access.
+    /// Whether tasks are offered it now: not paused, and its plugin (if any) on.
+    pub fn live(&self) -> bool {
+        !self.paused && !self.plugin_off
+    }
+
+    /// Whether it is offered to a task at `access`: [`McpServer::live`], and enough access.
     pub fn offered(&self, access: Access) -> bool {
-        !self.paused && !self.plugin_off && self.allows(access)
+        self.live() && self.allows(access)
     }
 
     /// Whether `other` starts or reaches the same server (command, arguments,
@@ -638,6 +648,57 @@ impl McpServer {
     /// Whether a task may call tool `tool` of the server.
     pub fn allows_tool(&self, tool: &str) -> bool {
         self.tools.is_empty() || self.tools.iter().any(|t| t == tool)
+    }
+
+    /// It with just those of `tools` it offers. When it offers none of them, none are listed,
+    /// which means all of its tools: a caller that can't rule that out checks first.
+    pub fn with_tools(&self, tools: &[String]) -> Self {
+        Self {
+            tools: tools
+                .iter()
+                .filter(|tool| self.allows_tool(tool))
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// What is left of it within `offer`: the tools both have, changes only where both have them,
+    /// the stricter access and the argument rules of both, started or reached as it is itself.
+    /// None when `offer` isn't live or shares no tool with it.
+    pub fn within(&self, offer: &McpServer) -> Option<Self> {
+        if !offer.live() {
+            return None;
+        }
+        let mut left = self.clone();
+        left.changes &= offer.changes;
+        left.access = left.access.max(offer.access);
+        left.add_rules(&offer.arg_rules);
+        // None known means every tool.
+        let (has, offered) = (left.known_tools(), offer.known_tools());
+        if has.is_empty() {
+            left.tools = offered;
+        } else if !offered.is_empty() && !has.iter().all(|tool| offered.contains(tool)) {
+            left.tools = has.into_iter().filter(|t| offered.contains(t)).collect();
+            // An empty list would mean every tool.
+            if left.tools.is_empty() {
+                return None;
+            }
+        }
+        Some(left)
+    }
+
+    /// The tools it offers, by name: none when it offers every tool it has and only the server
+    /// knows them. Work IQ's are known.
+    pub fn known_tools(&self) -> Vec<String> {
+        use crate::workiq::changes::TOOLS;
+        use crate::workiq::gateway::DEFAULT_TOOLS;
+        if !self.workiq || !self.tools.is_empty() {
+            return self.tools.clone();
+        }
+        let changing: &[&str] = if self.changes { &TOOLS } else { &[] };
+        let known = DEFAULT_TOOLS.iter().chain(changing);
+        known.map(|tool| (*tool).to_owned()).collect()
     }
 
     fn validate_rules(&self, name: &str) -> Result<()> {
@@ -1122,6 +1183,7 @@ impl McpTemplate {
             arg_rules: self.arg_rules.clone(),
             preset: None,
             peers: Vec::new(),
+            given_from: None,
         })
     }
 }
@@ -1525,6 +1587,65 @@ mod tests {
         assert!(session.to_json().get("timeout").is_none());
         session.timeout_secs = Some(360);
         assert_eq!(session.to_json()["timeout"], 360_000);
+    }
+
+    #[test]
+    fn a_given_server_keeps_only_what_its_offer_still_has() {
+        let named = |tools: &[&str]| -> Vec<String> { tools.iter().map(|&t| t.into()).collect() };
+        let with = |tools: &[&str]| McpServer {
+            tools: named(tools),
+            ..McpServer::local("tickets", vec![])
+        };
+        let tools = |has: &[&str], offer: &[&str]| with(has).within(&with(offer)).map(|s| s.tools);
+        assert_eq!(
+            tools(&["read", "close"], &["close"]),
+            Some(named(&["close"]))
+        );
+        assert_eq!(tools(&["read"], &["close", "read"]), Some(named(&["read"])));
+        assert_eq!(tools(&["read"], &[]), Some(named(&["read"])));
+        assert_eq!(tools(&[], &["read"]), Some(named(&["read"])));
+        assert_eq!(tools(&[], &[]), Some(vec![]), "every tool, of both");
+        assert_eq!(tools(&["close"], &["read"]), None, "never every tool");
+        for off in [
+            McpServer {
+                paused: true,
+                ..with(&[])
+            },
+            McpServer {
+                plugin_off: true,
+                ..with(&[])
+            },
+        ] {
+            assert_eq!(with(&["read"]).within(&off), None);
+        }
+
+        // It runs as it was given, by the stricter access and the rules of both.
+        let rule = |value: &str| ArgRule::Allow {
+            tool: "read".into(),
+            arg: "queue".into(),
+            values: vec![value.into()],
+        };
+        let mut has = with(&["read"]);
+        has.access = Access::ReadOnly;
+        has.arg_rules = vec![rule("a")];
+        let mut offer = McpServer::local("moved", vec![]);
+        offer.access = Access::WorkspaceWrite;
+        offer.arg_rules = vec![rule("a"), rule("b")];
+        let left = has.within(&offer).unwrap();
+        assert_eq!(left.command.as_deref(), Some("tickets"));
+        assert_eq!(left.access, Access::WorkspaceWrite);
+        assert_eq!(left.arg_rules, offer.arg_rules);
+
+        // Without changes, Work IQ's tools that make them go too, listed or not.
+        let mut changing = McpServer::workiq(vec![]);
+        changing.changes = true;
+        let reading = McpServer::workiq(vec![]);
+        assert_eq!(changing.within(&reading), Some(reading.clone()));
+        changing.tools = named(&["ask", "create_entity"]);
+        let left = changing.within(&reading).unwrap();
+        assert_eq!((left.tools, left.changes), (named(&["ask"]), false));
+        changing.tools = named(&["create_entity"]);
+        assert_eq!(changing.within(&reading), None);
     }
 
     #[test]

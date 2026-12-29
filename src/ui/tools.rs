@@ -1323,6 +1323,7 @@ pub(super) async fn edit_mcp(
                 fresh.tools = server.tools.clone();
                 fresh.description = server.description.clone();
                 fresh.paused_as(server);
+                fresh.given_from = server.given_from.clone();
                 fresh.add_rules(&server.arg_rules);
                 *server = fresh;
             }

@@ -246,6 +246,21 @@ fn drop_unshared(deployment: &mut DeploymentRecord, shares: &ShareStore) {
     deployment.follow(&gone);
 }
 
+/// The skills of the release `pin` puts on `worker`, by the names its blueprint gives them, from
+/// the worker's copy of it (not verified, as [`pin_of`]: for showing them). Empty when the copy
+/// can't be read: then the worker runs no task either.
+pub fn skills_of(worker: &Profile, pin: &Pin) -> Vec<String> {
+    let copy = worker.dir.join(RELEASE_DIR).join(&pin.version);
+    let blueprint = copy
+        .join(release::FILES_DIR)
+        .join(crate::factory::build::BLUEPRINT_FILE);
+    read_json::<Blueprint>(&blueprint)
+        .ok()
+        .flatten()
+        .map(|bp| bp.skills)
+        .unwrap_or_default()
+}
+
 /// The tasks a worker whose audit log is `audit` took today (UTC) as release `label`
 /// (`name@version`): what its budget of tasks a day counts.
 pub fn tasks_today(audit: &Path, label: &str) -> u32 {
@@ -626,6 +641,8 @@ pub fn deploy(
                     folders: Vec::new(),
                     start_with_owner,
                     workiq: !bp.capabilities.workiq.is_empty(),
+                    mcp: Vec::new(),
+                    skills: Vec::new(),
                 },
             )
             .map_err(|e| conflict(format!("{e:#}")))?;
@@ -721,8 +738,9 @@ pub fn effective(release: &Budgets, changed: &Budgets) -> Budgets {
 /// Pins `release` (of blueprint `bp`) on `worker`, owned by `owner`, as `deployment` says (its
 /// folders, budgets and state): its copy of the release, its pin, role, providers, model
 /// settings and memory, and its folders at no more access than the agent asks for or was left
-/// there, with only the checks, MCP servers and tools it asks for and was left. The caller holds
-/// the lock of the owner's shares until the deployment is recorded.
+/// there, with only the checks, MCP servers and tools it asks for and was left, and those
+/// only while `owner`'s folders offer them. The caller holds the lock of the owner's shares
+/// until the deployment is recorded.
 fn place(
     owner: &Profile,
     worker: &mut Profile,
@@ -753,25 +771,23 @@ fn place(
             let mut mcp = BTreeMap::new();
             for asked in &bp.capabilities.mcp {
                 if let Some(offer) = theirs.mcp.get(&asked.server) {
-                    let mut offer = offer.clone();
-                    if !asked.tools.iter().any(|t| t == "*") {
-                        offer.tools = asked
-                            .tools
-                            .iter()
-                            .filter(|t| offer.allows_tool(t))
-                            .cloned()
-                            .collect();
+                    let mut given = if asked.tools.iter().any(|t| t == "*") {
+                        offer.clone()
+                    } else {
+                        let mut given = offer.with_tools(&asked.tools);
                         // A server that lists no tools offers all it has.
-                        if offer.tools.is_empty() {
+                        if given.tools.is_empty() {
                             continue;
                         }
-                        let tools = &offer.tools;
-                        offer
+                        let tools = &given.tools;
+                        given
                             .arg_rules
                             .retain(|rule| tools.iter().any(|t| t == rule.tool()));
-                    }
+                        given
+                    };
+                    given.given_from = Some(folder.clone());
                     // Offered again or not, what the deployment lost stays gone.
-                    if let Some(left) = deployment.left_of(folder, &asked.server, offer) {
+                    if let Some(left) = deployment.left_of(folder, &asked.server, given) {
                         mcp.insert(asked.server.clone(), left.given_by_owner());
                     }
                 }

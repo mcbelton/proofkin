@@ -1624,6 +1624,20 @@ textarea { resize: vertical; }
 .worker-folder:not(:has(input:focus-visible)) > .worker-folder-whole {
   position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
 }
+/* The MCP servers under a ticked folder, in line with the folder's name. */
+.worker-mcp { display: flex; flex-direction: column; gap: 10px; min-width: 0; margin: 0 0 6px 24px; padding: 0 0 0 12px; border: 0; border-left: 2px solid var(--border); }
+#worker-form .mcp-chip, .worker-agents { font-weight: 400; }
+.worker-mcp:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.worker-server { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.worker-server .check > span, .worker-server .mcp-chip > span, #worker-skills .mcp-chip > span { min-width: 0; overflow-wrap: anywhere; }
+.worker-server > :not(:first-child) { margin-left: 24px; }
+.worker-server > p, #worker-workiq-signin, #worker-data-servers { margin-top: 0; margin-bottom: 0; overflow-wrap: anywhere; }
+.worker-server > p:empty { display: none; }
+#worker-agents-h { margin: 0; font-size: 13px; }
+.worker-agents { list-style: none; margin: 6px 0 0; padding: 0; max-height: 200px; overflow: auto; overscroll-behavior: contain; }
+.worker-agents li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 32px; padding: 4px; }
+.worker-agents li > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.worker-agents .btn { flex: none; }
 #worker-view-desc { margin: 0; overflow-wrap: anywhere; }
 #worker-view-error:empty { display: none; }
 .worker-view { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px; }
@@ -3440,6 +3454,9 @@ input[type="time"], input[type="url"], input[type="password"], input[type="email
 .plan-describe h3 { font-size: 15px; margin: 0; }
 .plan-describe p { margin: 0; }
 .plan-describe textarea { resize: vertical; }
+/* How long the draft under way has run, with Stop (#4403). */
+.draft-running { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#plan-draft-elapsed { min-width: 0; font-variant-numeric: tabular-nums; }
 /* The questions a draft leaves open for the owner (#2277), each over the field for its answer. */
 .draft-questions-list { display: flex; flex-direction: column; gap: 10px; }
 .draft-questions-list label { overflow-wrap: break-word; }

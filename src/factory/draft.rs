@@ -16,6 +16,7 @@ use crate::factory::blueprint::{Catalog, Problem, SCHEMA, check_value, from_valu
 use crate::factory::reuse::Need;
 use crate::factory::store::{Draft, Provenance, now};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext};
+use crate::plan_draft::TooLong;
 
 /// The most tries the model gets.
 pub const TRIES: u32 = 3;
@@ -183,12 +184,15 @@ pub(crate) struct Reading<T> {
 }
 
 /// What the model wrote in the end: its last answer that could be read (none if none
-/// could), the model and effort it ran at, and the tries it took.
+/// could), the model and effort it ran at (no effort when the run reported none), and the
+/// tries it took.
 pub(crate) struct Tried<T> {
     pub written: Option<T>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub tries: u32,
+    /// The bound its last try ran past, after an earlier one wrote `written`.
+    pub cut_off: Option<TooLong>,
 }
 
 /// A model and effort the profile allows, with its defaults filled in if none were asked for.
@@ -240,7 +244,8 @@ impl DraftModel {
 /// Asks `executor` at the chosen model and effort for `what` (a draft, a proposal, a plan)
 /// with prompt `base`, in an empty folder, read-only. `read` reads each answer; until one can
 /// be read and has no error, the model gets the prompt `read` gave for it, at most [`TRIES`]
-/// times in all.
+/// times in all. A try that runs past its bound ([`TooLong`]) is the last: what an earlier one
+/// wrote is kept, and with nothing written the ask fails.
 /// `progress` hears each try: the first, then how many problems the next one fixes.
 pub(crate) async fn ask_until<T: Send>(
     executor: &dyn Executor,
@@ -255,7 +260,7 @@ pub(crate) async fn ask_until<T: Send>(
     let folder = EmptyFolder::new()?;
     let ctx = TaskContext::new(Access::ReadOnly, folder.path());
     let (mut written, mut model, mut effort) = (None, None, None);
-    let (mut tries, mut errors) = (0, 0);
+    let (mut tries, mut errors, mut cut_off) = (0, 0, None);
     while tries < TRIES {
         tries += 1;
         progress(if tries == 1 {
@@ -270,12 +275,19 @@ pub(crate) async fn ask_until<T: Send>(
             let s = if errors == 1 { "" } else { "s" };
             format!("try {tries} of {TRIES}: fixing {errors} problem{s}")
         });
-        let ran = executor
-            .execute(&ask, &ctx)
-            .await
-            .with_context(|| format!("the model couldn't write the {what}"))?;
+        let ran = match executor.execute(&ask, &ctx).await {
+            Ok(ran) => ran,
+            Err(e) => {
+                cut_off = e.downcast_ref::<TooLong>().copied();
+                if cut_off.is_some() && written.is_some() {
+                    break;
+                }
+                return Err(e.context(format!("the model couldn't write the {what}")));
+            }
+        };
         model = ran.model.clone().or_else(|| ask.model.clone());
-        effort = ran.effort.clone().or_else(|| ask.effort.clone());
+        // The provider fits the effort asked for to the model, which may take none.
+        effort = ran.effort.clone();
         let reading = read(&ran.output);
         errors = reading.errors;
         let readable = reading.written.is_some();
@@ -294,6 +306,7 @@ pub(crate) async fn ask_until<T: Send>(
         model,
         effort,
         tries,
+        cut_off,
     })
 }
 

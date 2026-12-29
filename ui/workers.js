@@ -15,6 +15,8 @@ const workerState = {
   signedIn: [],
   ghAccounts: [],
   folders: [],
+  // Whether this profile is signed in to Work IQ.
+  workiq: false,
   // By name, the workers saved with a change they read only when they start: when the process
   // that runs without it started, and whether it is being restarted.
   restarts: new Map(),
@@ -24,6 +26,8 @@ const workerState = {
   turns: new Map(),
 };
 const WORKER_PROVIDERS = ["copilot", "claude", "codex"];
+// Work IQ's tools that change Microsoft 365: a folder's offer lists them among the server's others.
+const WORKIQ_CHANGE_TOOLS = ["create_entity", "update_entity", "delete_entity", "do_action"];
 const WORKER_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 
 /// `accounts`: also the GitHub CLI's accounts, to sign in to Copilot with (slower).
@@ -48,6 +52,7 @@ async function loadWorkers(accounts = false) {
     list: w.workers,
     signedIn: w.signed_in,
     folders: w.folders,
+    workiq: Boolean(w.workiq),
   });
   settleRestarts();
   renderWorkers();
@@ -128,21 +133,57 @@ function workerMemoryText(w) {
   ].filter(Boolean).join("; ");
 }
 
-/// The line of what worker `w` has: Work IQ, MCP servers, memory, models and squads, each part's
-/// tooltip saying more. What it doesn't have is left out; null for one with none of them.
+/// What worker `w` has of `server` in `folder` that its owner's folder doesn't offer now, in words
+/// (`mcp_gone`); "" when that is nothing.
+function workerServerGone(w, folder, server) {
+  const gone = w.mcp_gone?.find((g) => g.folder === folder && g.server === server);
+  if (!gone) return "";
+  // Without changes, the tools that make them go too.
+  const tools = gone.tools.filter((tool) => !(gone.changes && WORKIQ_CHANGE_TOOLS.includes(tool)));
+  const what = gone.all ? [] : [...tools, ...(gone.changes ? ["changes"] : [])];
+  return `${what.length ? `${what.join(" and ")} ` : ""}not offered now`;
+}
+
+/// Worker `w`'s MCP servers, each with the folders it is set for and what of it those don't offer
+/// now; "" for one without.
+function workerServersText(w) {
+  const servers = new Map();
+  for (const { folder, server } of w.mcp ?? []) {
+    const gone = workerServerGone(w, folder, server);
+    const where = folder === "data" ? "its data folder" : folder;
+    servers.set(server, [...(servers.get(server) ?? []), gone ? `${where}: ${gone}` : where]);
+  }
+  return [...servers].map(([name, folders]) => `${name} (${folders.join(", ")})`).join(", ");
+}
+
+/// The skills picked for worker `w`, with those its owner has deleted, or made private, since
+/// (`skills_gone`).
+function workerSkills(w) {
+  return [...new Set([...(w?.skills ?? []), ...(w?.skills_gone ?? [])])];
+}
+
+/// Those skills in words, saying which it no longer follows; "" for a worker without.
+function workerSkillsText(w) {
+  return workerSkills(w).map((s) => (w.skills_gone?.includes(s) ? `${s} (deleted or private)` : s)).join(", ");
+}
+
+/// The line of what worker `w` has: Work IQ, MCP servers, skills, memory, models and squads, each
+/// part's tooltip saying more. What it doesn't have is left out; null for one with none of them.
 function workerHasNode(w) {
   const { context = [], lessons } = w.memory ?? {};
-  const servers = new Map();
-  for (const [folder, names] of Object.entries(w.mcp ?? {})) {
-    for (const name of names) servers.set(name, [...(servers.get(name) ?? []), folder === "data" ? "its data folder" : folder]);
-  }
+  const servers = workerServersText(w);
+  const skills = workerSkillsText(w);
+  const gone = w.skills_gone ?? [];
   const models = Object.entries(w.models ?? {});
   const squads = w.squads ?? [];
   const topics = [context.join(", "), lessons ? "(+lessons)" : ""].filter(Boolean).join(" ");
   const parts = [
     w.workiq ? ["Work IQ", "It can read Microsoft 365 with your Work IQ sign-in"] : null,
-    servers.size ? [`MCP: ${[...servers].map(([name, folders]) => `${name} (${folders.join(", ")})`).join(", ")}`,
-      "The MCP servers its tasks may use, and the folders they are set for"] : null,
+    servers ? [`MCP: ${servers}`, `The MCP servers its tasks may use, and the folders they are set for${w.mcp_gone?.length
+      ? ". Its tasks go without what your folders don't offer now" : ""}`] : null,
+    skills ? [`skills: ${skills}`, gone.length
+      ? `The skills it follows in its tasks. You deleted ${gone.join(", ")} or made ${gone.length === 1 ? "it" : "them"} private, so it no longer follows ${gone.length === 1 ? "it" : "them"}`
+      : "The skills it follows in its tasks"] : null,
     topics ? [`memory: ${topics}`, `It ${workerMemoryText(w)}`] : null,
     models.length ? ["models: its own", models.map(([p, m]) => `${providerLabel(p)}: ${modelsSummary(m)}`).join("; ")] : null,
     squads.length ? [`squads: ${squads.map((s) => `#${s}`).join(", ")}`, "A task or step given to one of these squads can go to it"] : null,
@@ -312,7 +353,7 @@ function workerNode(w) {
         }),
         el("button", {
           type: "button", class: "btn small", id: `worker-edit-${w.name}`, "aria-label": `Edit… ${w.name}`,
-          title: "Its role, what it runs, its folders, Work IQ and memory",
+          title: "Its role, what it runs, its folders, MCP servers, Work IQ, skills and memory",
           onclick: (e) => openWorkerDialog(e, w.name),
         }, "Edit…"),
         workerMoreMenu(w),
@@ -590,13 +631,22 @@ async function openWorkerAudit(w) {
 }
 
 // ---------- new worker, and editing one ----------
-// The worker being edited, as it was when its dialog opened (`start`), and what the agent refused
-// of it (`refused`: the field, what it said and why); null while the dialog makes a new one.
+// The worker being edited, as it was when its dialog opened (`start`), its MCP servers as the
+// dialog showed them then (`given`: its folders' offers can change while it is open), and what the
+// agent refused of it (`refused`: the field, what it said and why); null while the dialog makes a
+// new one.
 let workerEdit = null;
+// What the agent refused of the new worker the dialog makes, as `workerEdit.refused`.
+const workerNew = { refused: null };
 
 /// The values ticked in the box `selector`.
 function workerPicks(selector) {
   return [...document.querySelectorAll(`${selector} input:checked`)].map((i) => i.value);
+}
+
+/// The folders ticked, without the servers and tools ticked under them.
+function workerFolderPicks() {
+  return [...document.querySelectorAll("#worker-folders input[data-worker-folder]:checked")].map((i) => i.value);
 }
 
 function renderWorkerProviders(picked = workerPicks("#worker-providers")) {
@@ -677,18 +727,31 @@ function shortPath(path, max = 36) {
 
 /// One line for each folder. A shortened path's whole one is its tooltip, the checkbox's
 /// description, and shown under the line while the keyboard is on the checkbox. `has`: the
-/// folders the edited worker has, whether `picked` or not.
-function renderWorkerFolders(picked = [], has = picked) {
+/// folders the edited worker has, whether `picked` or not. Under a ticked folder come the MCP
+/// servers it offers, with those of `given` (see workerGiven) ticked.
+function renderWorkerFolders(picked = [], given = [], has = picked) {
   const shared = new Set(workerState.folders.map((f) => f.name));
   // A release's worker has its warnings in renderWorkerRelease: these checkboxes are hidden.
   const warned = workerEdit && !workerEdit.start.release ? workerUnshared(workerEdit.start) : [];
   const unshared = new Map(warned.map((f) => [f.name, f]));
-  const choice = (name, about, whole = null) => el("div", { class: "worker-folder" },
-    el("label", { class: "check" },
-      el("input", { type: "checkbox", value: name, checked: picked.includes(name) || undefined, "aria-describedby": whole?.id }),
-      el("span", {}, el("strong", { text: name }), ...about)),
-    whole ? el("span", { class: "mono worker-folder-whole", id: whole.id, text: whole.path }) : null,
-    unshared.has(name) ? workerUnsharedNode(workerEdit.start, unshared.get(name), "edit") : null);
+  let count = 0;
+  const choice = (name, about, whole = null) => {
+    const servers = el("fieldset", { class: "worker-mcp", id: `worker-mcp-${count++}`, "data-worker-mcp": name, tabindex: "-1" });
+    renderWorkerServers(servers, picked.includes(name), given);
+    return [
+      el("div", { class: "worker-folder" },
+        el("label", { class: "check" },
+          el("input", {
+            type: "checkbox", value: name, "data-worker-folder": "", checked: picked.includes(name) || undefined, "aria-describedby": whole?.id,
+            // A folder taken off takes its servers with it.
+            onchange: (e) => renderWorkerServers(servers, e.currentTarget.checked, []),
+          }),
+          el("span", {}, el("strong", { text: name }), ...about)),
+        whole ? el("span", { class: "mono worker-folder-whole", id: whole.id, text: whole.path }) : null,
+        unshared.has(name) ? workerUnsharedNode(workerEdit.start, unshared.get(name), "edit") : null),
+      servers,
+    ];
+  };
   const choices = [
     ...workerState.folders.map((f, i) => {
       const short = shortPath(f.path);
@@ -701,31 +764,252 @@ function renderWorkerFolders(picked = [], has = picked) {
       unshared.has(name) ? [] : [el("span", { class: "muted small", text: " · you no longer share it" })])),
   ];
   $("#worker-folders").replaceChildren(...(choices.length
-    ? choices
+    ? choices.flat()
     : [el("span", { class: "muted small" }, "You share no folders besides your data folder. Share one with ",
       el("span", { class: "mono", text: `proofkin share add NAME PATH --profile ${workerState.profile}` }),
       ", or link a repository under Settings › GitHub and the tracker.")]));
 }
 
 /// Shows the folders worker `name` has now in its Edit…, if that is open. What else is chosen
-/// there stays: the other folders' ticks, and every other field. While it saves, they are those
-/// it had, which its changes are compared with.
+/// there stays: the other folders' ticks, their servers and every other field. While it saves,
+/// they are those it had, which its changes are compared with.
 function renderEditedFolders(name) {
   if (workerEdit?.start.name !== name || !$("#worker-dialog").open) return;
   const now = workerEdit.saving ? workerEdit.start : workerState.list.find((w) => w.name === name);
   if (!now) return;
   const { start } = workerEdit;
-  const picked = workerPicks("#worker-folders").filter((f) => now.folders.includes(f) || !start.folders.includes(f));
-  const added = now.folders.filter((f) => !start.folders.includes(f) && !picked.includes(f));
-  workerEdit.start = { ...start, folders: now.folders, folder_shares: now.folder_shares };
+  workerEdit.start = { ...start, folders: now.folders, folder_shares: now.folder_shares, mcp: now.mcp, mcp_gone: now.mcp_gone };
   const box = $(start.release ? "#worker-release" : "#worker-folders");
   const focused = box.contains(document.activeElement) ? document.activeElement : null;
   if (start.release) renderWorkerRelease(workerEdit.start);
-  else renderWorkerFolders([...picked, ...added], now.folders);
+  else {
+    const picked = workerFolderPicks().filter((f) => now.folders.includes(f) || !start.folders.includes(f));
+    const added = now.folders.filter((f) => !start.folders.includes(f) && !picked.includes(f));
+    const given = workerGiven(now).filter(({ folder }) => added.includes(folder));
+    workerEdit.given = [...workerEdit.given.filter(({ folder }) => now.folders.includes(folder)), ...given];
+    renderWorkerFolders([...picked, ...added], [...workerServerPicks(), ...given], now.folders);
+  }
   if (!focused) return;
   const same = focused.id ? document.getElementById(focused.id)
     : [...box.querySelectorAll("input")].find((i) => i.value === focused.value);
   (same ?? box.querySelector(".worker-unshared button") ?? box.querySelector("input, button") ?? $("#worker-folders-field")).focus();
+}
+
+/// The MCP servers that `folder` offers (GET /api/workers).
+function workerOffers(folder) {
+  return workerState.folders.find((f) => f.name === folder)?.mcp ?? [];
+}
+
+/// The tools the server `offer` is known to have: those for reading (every tool of a server that
+/// isn't Work IQ's), and Work IQ's that change Microsoft 365.
+function workerOfferTools(offer) {
+  const changing = (tool) => Boolean(offer?.workiq) && WORKIQ_CHANGE_TOOLS.includes(tool);
+  const tools = offer?.tools ?? [];
+  return { reads: tools.filter((t) => !changing(t)), changes: tools.filter(changing) };
+}
+
+/// Worker `w`'s MCP servers as the dialog sends them: one that has every tool names those its
+/// folder's offer knows and those it has stopped offering. Those of its data folder aren't set
+/// here.
+function workerGiven(w) {
+  return (w?.mcp ?? []).filter(({ folder }) => folder !== "data").map(({ folder, server, tools, changes = false }) => {
+    const known = workerOfferTools(workerOffers(folder).find((o) => o.server === server));
+    const gone = w.mcp_gone?.find((g) => g.folder === folder && g.server === server)?.tools ?? [];
+    const named = tools ?? [...known.reads, ...(changes ? known.changes : []), ...gone];
+    return { folder, server, ...(named.length ? { tools: named } : {}), changes };
+  });
+}
+
+/// Draws in `box` the MCP servers its folder offers, with those of `given` ticked; nothing while
+/// the folder isn't `picked`. One of `given` that isn't offered now shows too, to be taken off.
+function renderWorkerServers(box, picked, given) {
+  box.hidden = !picked;
+  if (!picked) {
+    box.replaceChildren();
+    return;
+  }
+  const folder = box.getAttribute("data-worker-mcp");
+  const has = given.filter((g) => g.folder === folder);
+  const offers = workerOffers(folder);
+  const servers = [...offers,
+    ...has.filter((g) => !offers.some((o) => o.server === g.server)).map(({ server }) => ({ server, gone: true }))];
+  box.replaceChildren(el("legend", { text: `MCP servers in ${folder}` }), ...(servers.length
+    ? servers.map((offer) => workerServerNode(offer, has.find((g) => g.server === offer.server)))
+    : [el("span", { class: "muted small", text: "This folder offers no MCP servers." })]));
+}
+
+/// The choice of the server `offer`, with its tools and, where its folder offers them, Work IQ's
+/// changes; `has`: what the worker has of it. The server stays ticked while any of its tools is.
+function workerServerNode(offer, has) {
+  const known = workerOfferTools(offer);
+  const own = (has?.tools ?? []).filter((t) => !known.reads.includes(t) && !known.changes.includes(t));
+  // Only Work IQ's server has changes, also one that isn't offered now.
+  const kept = workerOfferTools({ workiq: offer.workiq || has?.changes, tools: own });
+  const reads = [...known.reads, ...kept.reads];
+  const changing = [...known.changes, ...kept.changes];
+  // A server listed with no tools offers every one it has.
+  const ownGone = !offer.gone && offer.tools.length > 0;
+  const changesGone = !offer.gone && !offer.changes && Boolean(has?.changes);
+  const cant = Boolean(offer.workiq) && !workerState.workiq && !has;
+  const note = offer.gone ? "not offered now"
+    : cant ? "Work IQ, needs your Work IQ sign-in"
+      : offer.workiq ? "Work IQ, for reading Microsoft 365"
+        : reads.length ? "" : "every tool it has";
+  const box = (attrs, on, onchange) => el("input", {
+    type: "checkbox", ...attrs, checked: Boolean(on) || undefined, disabled: cant || undefined, onchange,
+  });
+  const chips = (label, tools, onchange) => el("div", { class: "mcp-options", role: "group", "aria-label": label },
+    ...tools.map((tool) => el("label", { class: "mcp-chip" },
+      box({ value: tool, "data-mcp-tool": "" }, has?.tools?.includes(tool), onchange),
+      el("span", { text: ownGone && own.includes(tool) ? `${tool} (not offered now)` : tool }))));
+  const inputs = (node) => [...node?.querySelectorAll("input") ?? []];
+  const anyTicked = (list) => list.some((i) => i.checked);
+  const tick = (list, on) => {
+    for (const i of list) i.checked = on;
+  };
+
+  const server = box({ value: offer.server, "data-mcp-server": "" }, has, () => {
+    tick(readInputs, server.checked);
+    if (!server.checked) setChanges(false);
+    bringSignIn();
+  });
+  const readChips = reads.length ? chips(`Tools of ${offer.server}`, reads, () => {
+    server.checked = anyTicked(readInputs) || Boolean(changes?.checked);
+    bringSignIn();
+  }) : null;
+  const readInputs = inputs(readChips);
+
+  // Making changes is a choice of its own, which ticking the server never makes.
+  const offersChanges = has?.changes || (offer.changes && known.changes.length > 0);
+  const changes = offersChanges ? box({ "data-mcp-changes": "" }, has?.changes, () => {
+    setChanges(changes.checked);
+    if (!changes.checked) server.checked = anyTicked(readInputs);
+    else if (!server.checked) {
+      server.checked = true;
+      tick(readInputs, true);
+    }
+    bringSignIn();
+  }) : null;
+  const changeChips = changes && changing.length ? el("div", { "data-worker-changes": "", hidden: !has?.changes },
+    chips(`Tools of ${offer.server} that make changes`, changing, () => {
+      if (!anyTicked(changeInputs)) setChanges(false);
+      server.checked = anyTicked(readInputs) || changes.checked;
+    })) : null;
+  const changeInputs = inputs(changeChips);
+  function setChanges(on) {
+    if (!changes) return;
+    changes.checked = on;
+    tick(changeInputs, on);
+    if (changeChips) changeChips.hidden = !on;
+  }
+
+  // Work IQ's server reads with the sign-in, so it brings that choice, and says so.
+  const said = offer.workiq ? el("p", { class: "muted small", role: "status" }) : null;
+  function bringSignIn() {
+    if (!said) return;
+    const signIn = $("#worker-workiq");
+    if (!server.checked) said.textContent = "";
+    else if (!signIn.checked) {
+      signIn.checked = true;
+      said.textContent = "“Uses your Work IQ sign-in”, below, is ticked too: this server needs it.";
+    }
+  }
+  return el("div", { class: "worker-server", "data-worker-server": offer.server },
+    el("label", { class: "check" }, server,
+      el("span", {}, el("strong", { text: offer.server }), note ? el("span", { class: "muted small", text: ` · ${note}` }) : null)),
+    said,
+    readChips,
+    changes ? el("label", { class: "check" }, changes, el("span", {}, "It may also make changes in Microsoft 365 ",
+      el("span", { class: "muted small", text: changesGone ? "(not offered now)" : "(each change still needs your sign-off)" }))) : null,
+    changeChips);
+}
+
+/// The MCP servers ticked in the dialog, as the API takes them.
+function workerServerPicks() {
+  return [...document.querySelectorAll("#worker-folders [data-worker-server]")]
+    .filter((node) => node.querySelector("input[data-mcp-server]").checked)
+    .map((node) => {
+      const tools = [...node.querySelectorAll("input[data-mcp-tool]:checked")].map((i) => i.value);
+      return {
+        folder: node.closest("[data-worker-mcp]").getAttribute("data-worker-mcp"),
+        server: node.getAttribute("data-worker-server"),
+        // With none known, it is given every tool the server has.
+        ...(tools.length ? { tools } : {}),
+        changes: Boolean(node.querySelector("input[data-mcp-changes]")?.checked),
+      };
+    });
+}
+
+/// Says that saving other servers takes off those of worker `w`'s data folder, which the dialog
+/// can't set: the agent puts the ones sent in place of all it has.
+function renderWorkerDataServers(w) {
+  const names = (w?.mcp ?? []).filter(({ folder }) => folder === "data").map(({ server }) => server);
+  const note = $("#worker-data-servers");
+  note.hidden = !names.length;
+  note.textContent = names.length
+    ? `Its data folder has ${names.join(", ")} too, which you can't set here: saving a change to the MCP servers above takes ${names.length === 1 ? "it" : "them"} off.`
+    : "";
+}
+
+/// Offers Work IQ while this profile is signed in to it, else says how to sign in. A worker `w`
+/// that uses it keeps the choice, so that it can be taken off.
+function renderWorkerWorkiq(w) {
+  $("#worker-workiq").checked = Boolean(w?.workiq);
+  const offered = workerState.workiq || Boolean(w?.workiq);
+  $("#worker-workiq-choice").hidden = !offered;
+  $("#worker-workiq-hint").hidden = !offered;
+  const signIn = $("#worker-workiq-signin");
+  signIn.hidden = workerState.workiq;
+  signIn.replaceChildren(...(workerState.workiq ? [] : [
+    `${workerState.profile} isn't signed in to Work IQ. To let its workers read Microsoft 365, sign in on the Work IQ card in Settings, or from a terminal: `,
+    el("span", { class: "mono", text: `proofkin auth login workiq --profile ${workerState.profile}` }),
+  ]));
+}
+
+/// The owner's skills (null when they couldn't be read), with those of worker `w` ticked. One it
+/// has that isn't there any more shows too, so that it can be taken off, and one made private since
+/// says so, as it isn't followed.
+function renderWorkerSkills(w, skills) {
+  const picked = workerSkills(w);
+  const known = new Set((skills ?? []).map((s) => s.name));
+  const gone = (name) => Boolean(w?.skills_gone?.includes(name));
+  const missing = (name) => (gone(name) ? (skills ? " (deleted)" : " (deleted or private)") : skills ? " (not here)" : "");
+  const choices = [
+    ...(skills ?? []).map((s) => ({ name: s.name, label: gone(s.name) ? `${s.name} (private)` : s.name, about: s.description })),
+    ...picked.filter((name) => !known.has(name)).map((name) => ({ name, label: `${name}${missing(name)}` })),
+  ];
+  const note = (text) => el("span", { class: "muted small", text });
+  $("#worker-skills").replaceChildren(
+    ...choices.map(({ name, label, about }) => el("label", { class: "mcp-chip", title: about || null },
+      el("input", { type: "checkbox", value: name, checked: picked.includes(name) || undefined }), el("span", { text: label }))),
+    ...(!skills ? [note("Your skills couldn't be read. Open this dialog again to pick from them.")]
+      : choices.length ? [] : [note("None here yet.")]));
+}
+
+/// The factory's agents (null when they couldn't be read): one with an active release goes to its
+/// Deploy, which opens over this dialog, and any other says where it stands. The agent that the
+/// edited worker `w` runs is left out: what its release sets opens it.
+function renderWorkerAgents(w, agents) {
+  $("#worker-agents-hint").textContent = `Deploy makes a new worker named after the agent, with what its release sets.${w ? ` ${w.name} stays as it is.` : ""}`;
+  const about = (a) => {
+    if (!a.active_version) return factoryStatus(a).text;
+    const same = workerState.list.find((x) => x.name === a.name);
+    const then = !same ? ""
+      : same.release?.agent === a.name ? ` · Your worker ${a.name} runs this agent: Deploy updates it`
+        : ` · You have another worker named ${a.name}: Deploy is refused until you delete it`;
+    return `Release ${a.active_version}${then}`;
+  };
+  const shown = (agents ?? []).filter((a) => a.state !== "retired" && a.name !== w?.release?.agent);
+  const note = (text) => el("li", { class: "muted small", text });
+  $("#worker-agents").replaceChildren(...(!agents ? [note("Your factory agents couldn't be read. Open this dialog again to see them.")]
+    : !agents.length ? [note("You have no factory agents yet: make one in Agent factory.")]
+      : !shown.length ? [note("You have no other factory agents to deploy.")]
+        : shown.map((a) => el("li", { "data-agent": a.name },
+          el("span", {}, el("strong", { text: a.name }), " ", el("span", { class: "muted small worker-agent-about", text: about(a) })),
+          a.active_version ? el("button", {
+            type: "button", class: "btn small", "aria-label": `Deploy… ${a.name}`,
+            onclick: (e) => openFactoryAgent(a.name, e.currentTarget, "deployments"),
+          }, "Deploy…") : null))));
 }
 
 /// The topics of the owner's knowledge the edited worker can read, its own (`picked`) first and
@@ -783,6 +1067,8 @@ function renderWorkerRelease(w) {
       ["Runs", w.providers.map(providerLabel).join(", ") || "No models"],
       ["Models", models || "Your models settings"],
       ["Folders", ["its data folder", ...w.folders].join(", ")],
+      ["MCP servers", workerServersText(w) || "None"],
+      ...(workerSkills(w).length ? [["Skills", workerSkillsText(w)]] : []),
       ["Memory", memory || "None"],
     ].flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])),
     ...workerUnshared(w).map((f) => workerUnsharedNode(w, f, "edit")),
@@ -804,6 +1090,9 @@ async function openWorkerDialog(e, name = null) {
   // The page reads its knowledge only once Health shows, which it may not have yet; without it,
   // the dialog says so.
   const knowledge = name !== null && !state.knowledge ? loadOps().catch(() => {}) : null;
+  // Null when they can't be read, which the dialog says too.
+  const skills = readSkills().then((res) => res.skills ?? null).catch(() => null);
+  const agents = api("/api/factory/agents").then((res) => res.agents ?? null).catch(() => null);
   try {
     await loadWorkers(true);
   } catch (err) {
@@ -811,6 +1100,7 @@ async function openWorkerDialog(e, name = null) {
     return;
   }
   await knowledge;
+  const choices = { skills: await skills, agents: await agents };
   // Another click opened it while this one waited: what is typed there stays.
   if ($("#worker-dialog").open) return;
   const w = name === null ? null : workerState.list.find((x) => x.name === name);
@@ -819,18 +1109,20 @@ async function openWorkerDialog(e, name = null) {
     return;
   }
   workerOpener = opener;
-  workerEdit = w ? { start: w, refused: null } : null;
+  workerEdit = w ? { start: w, given: workerGiven(w), refused: null } : null;
   prepareDialog("#worker-dialog");
-  fillWorkerDialog(w);
+  fillWorkerDialog(w, choices);
   $("#worker-dialog").showModal();
-  $(!w ? "#worker-name" : w.release ? "#worker-workiq" : "#worker-role").focus();
+  const first = !w ? "#worker-name" : !w.release ? "#worker-role" : $("#worker-workiq-choice").hidden ? "#worker-start" : "#worker-workiq";
+  $(first).focus();
 }
 
 /// Sets every part of the dialog for editing worker `w`, or for a new one (null), so nothing of
-/// its last opening is left.
-function fillWorkerDialog(w) {
+/// its last opening is left. `skills` and `agents` are the owner's to pick from.
+function fillWorkerDialog(w, { skills, agents }) {
   const form = $("#worker-form");
   form.reset();
+  workerNew.refused = null;
   drawFormProblems(form, []);
   $("#worker-error").textContent = "";
   $("#worker-h").textContent = w ? `Edit ${w.name}` : "New digital worker";
@@ -842,13 +1134,15 @@ function fillWorkerDialog(w) {
   $("#worker-name-hint").textContent = w ? "Its peer name can't change." : "Its peer name: letters, digits, '-', '_' and '.'";
   renderWorkerRelease(w);
   const deployed = Boolean(w?.release);
-  for (const id of ["worker-role-field", "worker-providers-field", "worker-folders-field"]) $(`#${id}`).hidden = deployed;
+  for (const id of ["worker-role-field", "worker-providers-field", "worker-folders-field", "worker-skills-field"]) $(`#${id}`).hidden = deployed;
   $("#worker-memory-field").hidden = !w || deployed;
-  $("#worker-workiq-field").hidden = !w;
   $("#worker-role").value = w?.role ?? "";
   renderWorkerProviders(w?.providers ?? []);
-  renderWorkerFolders(w?.folders ?? []);
-  $("#worker-workiq").checked = Boolean(w?.workiq);
+  renderWorkerFolders(w?.folders ?? [], workerGiven(w));
+  renderWorkerDataServers(w);
+  renderWorkerWorkiq(w);
+  renderWorkerSkills(w, skills);
+  renderWorkerAgents(w, agents);
   $("#worker-lessons").value = w?.memory?.lessons ?? "";
   renderWorkerContext(w?.memory?.context ?? [], w?.memory?.lessons ?? "");
   $("#worker-retention").value = String(w?.memory?.retention_days ?? WORKER_RETENTION);
@@ -871,8 +1165,15 @@ function workerChanges() {
     if (role !== (start.role ?? "").trim()) changes.role = role;
     const providers = workerPicks("#worker-providers");
     if (!same(providers, start.providers)) changes.providers = providers;
-    const folders = workerPicks("#worker-folders");
+    const folders = workerFolderPicks();
     if (!same(folders, start.folders)) changes.folders = folders;
+    // The servers of a folder taken off go with it: they are no change of their own.
+    const had = workerEdit.given.filter(({ folder }) => folders.includes(folder));
+    const mcp = workerServerPicks();
+    const keys = (servers) => servers.map((s) => JSON.stringify([s.folder, s.server, [...s.tools ?? []].sort(), s.changes]));
+    if (!same(keys(mcp), keys(had))) changes.mcp = mcp;
+    const skills = workerPicks("#worker-skills");
+    if (!same(skills, workerSkills(start))) changes.skills = skills;
     const memory = {};
     const context = workerPicks("#worker-context");
     if (!same(context, start.memory?.context ?? [])) memory.context = context;
@@ -889,20 +1190,39 @@ function workerChanges() {
   return changes;
 }
 
-/// What a field of the dialog says now: its text, or what is ticked in it.
+/// What a field of the dialog says now: its text, or what is ticked in it. The folders and the
+/// servers under them are one, as a refusal of either can be put right in the other.
 function workerFieldValue(id) {
+  if (id === "worker-folders-field" || id.startsWith("worker-mcp-")) return JSON.stringify([workerFolderPicks(), workerServerPicks()]);
   const field = document.getElementById(id);
   if (id === "worker-workiq") return String(field.checked);
   return field.localName === "fieldset" ? JSON.stringify(workerPicks(`#${id}`)) : field.value;
 }
 
-/// The edited worker's problems, for formReady: what can't be sent, and what the agent refused
-/// until its field changes.
+/// What each field the agent can refuse says now, to tell later whether a refusal still holds.
+function workerSaid() {
+  const said = Object.fromEntries(["worker-role", "worker-providers-field", "worker-folders-field", "worker-workiq", "worker-skills-field",
+    "worker-context-field", "worker-lessons", "worker-retention"].map((id) => [id, workerFieldValue(id)]));
+  return (id) => said[id.startsWith("worker-mcp-") ? "worker-folders-field" : id];
+}
+
+/// The problem of a Work IQ server that is ticked without the sign-in it reads with; null without
+/// one.
+function workerSignInProblem() {
+  if ($("#worker-workiq").checked) return null;
+  const needs = workerServerPicks().find((s) => workerOffers(s.folder).some((o) => o.server === s.server && o.workiq));
+  return needs ? { field: "worker-workiq", text: `the MCP server ${needs.server} in '${needs.folder}' needs it: tick this, or take that server off` } : null;
+}
+
+/// The dialog's problems, for formReady: what can't be sent, and what the agent refused until its
+/// field changes. A new worker's name and providers are submitWorker's.
 function workerProblems() {
-  if (!workerEdit) return [];
-  const { providers, memory = {} } = workerChanges();
-  const { refused } = workerEdit;
+  const { refused } = workerEdit ?? workerNew;
+  const { providers, memory = {}, mcp, workiq } = workerEdit ? workerChanges() : {};
   const problems = [];
+  // An edit of something else isn't held up by what the worker has already.
+  const signIn = !workerEdit || mcp || (workiq !== undefined && !workerEdit.start.release) ? workerSignInProblem() : null;
+  if (signIn) problems.push(signIn);
   if (providers && !providers.length) problems.push({ field: "worker-providers-field", text: "Pick what it runs." });
   if (memory.lessons && !WORKER_NAME.test(memory.lessons)) {
     problems.push({ field: "worker-lessons", text: "use only letters, digits, '-', '_' and '.' (not first)" });
@@ -922,13 +1242,21 @@ function workerRefused(message) {
     role: "worker-role",
     providers: "worker-providers-field",
     folders: "worker-folders-field",
+    mcp: "worker-folders-field",
     workiq: "worker-workiq",
+    "mcp, workiq": "worker-workiq",
+    skills: "worker-skills-field",
     "memory.context": "worker-context-field",
     "memory.lessons": "worker-lessons",
     "memory.retention_days": "worker-retention",
   };
   const name = Object.keys(fields).find((field) => message.startsWith(`${field}: `));
-  return name ? { field: fields[name], text: message.slice(name.length + 2) } : null;
+  if (!name) return null;
+  const text = message.slice(name.length + 2);
+  // One about a folder's server goes under that folder.
+  const servers = name !== "mcp" ? null : [...document.querySelectorAll("#worker-folders [data-worker-mcp]")]
+    .find((box) => !box.hidden && text.includes(`'${box.getAttribute("data-worker-mcp")}'`));
+  return { field: servers?.id ?? fields[name], text };
 }
 
 async function saveWorker() {
@@ -951,9 +1279,7 @@ async function saveWorker() {
   }
   let body = JSON.stringify(changes);
   // The fields can change while it saves: a refusal is of what they said now.
-  const fields = () => Object.fromEntries(["worker-role", "worker-providers-field", "worker-folders-field", "worker-workiq",
-    "worker-context-field", "worker-lessons", "worker-retention"].map((id) => [id, workerFieldValue(id)]));
-  let said = fields();
+  let said = workerSaid();
   const waits = workerState.turns.has(name);
   await busyButton(button, "Saving…", () => inWorkersTurn(name, async () => {
     if (waits && showing()) {
@@ -964,10 +1290,12 @@ async function saveWorker() {
         dialog.close();
         return;
       }
-      said = fields();
-    } else if (waits && changes.folders) {
+      said = workerSaid();
+    } else if (waits && (changes.folders || changes.mcp)) {
       const now = workerState.list.find((w) => w.name === name)?.folders ?? [];
-      changes.folders = changes.folders.filter((f) => now.includes(f) || !had.includes(f));
+      const kept = (f) => now.includes(f) || !had.includes(f);
+      if (changes.folders) changes.folders = changes.folders.filter(kept);
+      if (changes.mcp) changes.mcp = changes.mcp.filter(({ folder }) => kept(folder));
     }
     body = JSON.stringify(changes);
     edit.saving = true;
@@ -980,15 +1308,15 @@ async function saveWorker() {
         toast(`${name} wasn't saved: ${err.message}`, "error");
         return;
       }
+      // Show changes that arrived while saving before placing a refusal under a folder.
+      renderEditedFolders(name);
       const refused = workerRefused(err.message);
       if (!refused) {
         error.textContent = err.message;
       } else {
-        edit.refused = { ...refused, value: said[refused.field] };
+        edit.refused = { ...refused, value: said(refused.field) };
         if (formReady(form, workerProblems)) error.textContent = "Not saved: what you chose was changed while it was saving. Save it again.";
       }
-      // What changed meanwhile wasn't shown.
-      renderEditedFolders(name);
       return;
     }
     const { applies_on_start: later, ...worker } = answer;
@@ -1005,6 +1333,7 @@ async function saveWorker() {
     if (!showing()) return;
     const changedSince = JSON.stringify(workerChanges()) !== body;
     edit.start = saved;
+    edit.given = (changes.mcp ?? edit.given).filter(({ folder }) => saved.folders.includes(folder));
     if (changedSince) error.textContent = "Saved, but not what you changed while it was saving. Save again to keep it.";
     else dialog.close();
   }));
@@ -1020,7 +1349,7 @@ async function submitWorker(e) {
   error.textContent = "";
   const name = $("#worker-name").value.trim();
   const providers = workerPicks("#worker-providers");
-  const folders = workerPicks("#worker-folders");
+  const folders = workerFolderPicks();
   if (!WORKER_NAME.test(name)) {
     error.textContent = name ? "A name may only use letters, digits, '-', '_' and '.' (not first)." : "Enter a name.";
     $("#worker-name").focus();
@@ -1033,17 +1362,33 @@ async function submitWorker(e) {
   }
   const button = $("#worker-submit");
   if (buttonBusy(button)) return;
+  const form = $("#worker-form");
+  workerNew.refused = null;
+  if (!formReady(form, workerProblems)) return;
+  const mcp = workerServerPicks();
+  const skills = workerPicks("#worker-skills");
+  // What is left out, the worker doesn't have.
+  const body = JSON.stringify({
+    name, role: $("#worker-role").value, providers, folders, start_with_owner: $("#worker-start").checked,
+    ...($("#worker-workiq").checked ? { workiq: true } : {}),
+    ...(mcp.length ? { mcp } : {}),
+    ...(skills.length ? { skills } : {}),
+  });
+  const said = workerSaid();
   await busyButton(button, "Creating…", async () => {
     try {
-      const res = await api("/api/workers", {
-        method: "POST",
-        body: JSON.stringify({ name, role: $("#worker-role").value, providers, folders, start_with_owner: $("#worker-start").checked }),
-      });
+      const res = await api("/api/workers", { method: "POST", body });
       $("#worker-dialog").close();
       if (res.error) toast(`Created ${name}, but it didn't start: ${res.error}`, "error");
       else toast(res.started ? `Created ${name}; it's starting` : `Created ${name}`);
       await loadWorkers().catch(() => {});
     } catch (err) {
+      const refused = workerRefused(err.message);
+      if (refused) {
+        workerNew.refused = { ...refused, value: said(refused.field) };
+        if (formReady(form, workerProblems)) error.textContent = "Not created: what you chose was changed meanwhile. Create it again.";
+        return;
+      }
       error.textContent = err.message;
       // To the field the server refused, if it's about one; else the button keeps the focus.
       const field = /name|allowlist|exists/.test(err.message) ? $("#worker-name")

@@ -1709,6 +1709,7 @@ pub fn refresh_offers(
             fresh.tools = def.tools.clone();
             fresh.description = def.description.clone();
             fresh.paused_as(def);
+            fresh.given_from = def.given_from.clone();
             // The owner's rules stay, with any the updated plugin adds.
             fresh.add_rules(&def.arg_rules);
             if !fresh.same_connection(def) {
