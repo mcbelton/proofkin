@@ -614,8 +614,9 @@ pub(crate) struct ReviewReply {
 /// Reply and address (#4455): posts the owner's note in a review thread a bot opened, as their
 /// own words, which hands the thread to the rounds, then asks for a round as
 /// [`request_reviews_with`] does. Everything that would refuse the ask is checked before the
-/// note is posted. A note still waiting for a round's answer isn't posted again, so a request
-/// made again after a failed ask, or twice at once, only asks for the round.
+/// note is posted. A note still waiting for a round's answer, or posted by a request whose ask
+/// then failed, isn't posted again, so a request made again after a failed ask, or twice at
+/// once, only asks for the round.
 pub(crate) async fn reply_and_address(
     profile: &Profile,
     agent: &crate::agent::Agent,
@@ -652,7 +653,17 @@ pub(crate) async fn reply_and_address(
          bot's review thread",
         work.peer
     );
-    if !thread.noted {
+    let mut replied = crate::plan::HandledReviews {
+        step: receipt.step.clone(),
+        pull: pull.url.clone(),
+        head: open.head.clone(),
+        by: owner.to_owned(),
+        threads: vec![reply.thread.clone()],
+        note: Some(note.clone()),
+        unasked: true,
+    };
+    let post = !thread.noted && !pauses.reply_unasked(&replied);
+    if post {
         let fresh = profile.reload()?;
         creds.confirm_account(&fresh, slug)?;
         ensure!(
@@ -668,21 +679,14 @@ pub(crate) async fn reply_and_address(
             .await
             .context("couldn't post your note in the review thread, so no round was asked for")?;
     }
-    pauses.record_replied(
-        crate::plan::HandledReviews {
-            step: receipt.step.clone(),
-            pull: pull.url.clone(),
-            head: open.head.clone(),
-            by: owner.to_owned(),
-            threads: vec![reply.thread],
-            note: Some(note),
-        },
-        !thread.noted,
-    );
-    request_reviews_with(profile, &pull.url, allow, &agent.peers()).context(
+    pauses.record_replied(replied.clone(), post);
+    let asked = request_reviews_with(profile, &pull.url, allow, &agent.peers()).context(
         "your note is in the review thread, but asking for the round failed; try again, and the \
          note won't be posted twice",
-    )
+    )?;
+    replied.unasked = false;
+    pauses.record_replied(replied, false);
+    Ok(asked)
 }
 
 /// A review thread the owner marks handled, with the latest comment they saw on it.
@@ -811,6 +815,7 @@ pub(crate) async fn mark_handled(
                 by: owner.to_owned(),
                 threads: threads.clone(),
                 note: note.clone(),
+                unasked: false,
             });
         }
         let reply = creds

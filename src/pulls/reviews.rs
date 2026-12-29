@@ -186,44 +186,20 @@ impl ReviewThreads {
     /// from anyone but GitHub's Copilot code review, this agent's own account and the
     /// accounts in `acts_on` (#1213): other people's words are data, so a collaborator the
     /// pull request's requester and the folder's owner didn't choose can't steer a round.
-    /// They stay unresolved, listed in `held` for a person to act on. On a bot's thread, a
-    /// reply by one of those accounts after the other collaborators' is the request, and
-    /// theirs is data like the bot's comment (#4455).
+    /// They stay unresolved, listed in `held` for a person to act on. In a bot's thread that a
+    /// reply adopted, bots' comments are data and hold nothing (#4455).
     pub(crate) fn hold_others(&mut self, acts_on: &[String]) {
         let viewer = self.viewer.clone();
         let chosen = |login: &str| {
             login.eq_ignore_ascii_case(&viewer)
                 || acts_on.iter().any(|name| name.eq_ignore_ascii_case(login))
         };
-        for thread in self.candidates.iter_mut().chain(&mut self.replied) {
-            let Some(adopted) = &mut thread.adopted else {
-                continue;
-            };
-            let comments = &thread.comments;
-            let by_chosen = |id: &String| {
-                let comment = comments.iter().find(|comment| comment.id == *id);
-                comment
-                    .and_then(|comment| comment.author.as_ref())
-                    .is_some_and(|author| chosen(&author.login))
-            };
-            if adopted.requests.last().is_some_and(by_chosen)
-                && adopted.unanswered.as_ref().is_none_or(by_chosen)
-            {
-                adopted.requests.retain(by_chosen);
-            }
-        }
         let others = |thread: &ReviewThread| -> Vec<String> {
             let mut logins: Vec<String> = Vec::new();
             for comment in &thread.comments {
-                // Only what hands a bot's thread to a round steers it: the rest is information.
-                if thread.adopted.as_ref().is_some_and(|adopted| {
-                    !adopted.requests.contains(&comment.id)
-                        && adopted.unanswered.as_ref() != Some(&comment.id)
-                }) {
-                    continue;
-                }
                 let login = match &comment.author {
                     Some(author) if author.copilot() => continue,
+                    Some(author) if thread.adopted.is_some() && author.other_bot() => continue,
                     Some(author) => author.login.as_str(),
                     // A deleted account's comment: GitHub shows it as ghost's.
                     None => "ghost",
@@ -443,6 +419,9 @@ pub(crate) struct ReviewThread {
     /// repository. None on a host other than GitHub: anyone's.
     #[serde(skip)]
     mark_writers: Option<HashSet<String>>,
+    /// The lowercase logins whose marked comments answer an owner's note (see [`answerers`]).
+    #[serde(skip)]
+    answerers: HashSet<String>,
     /// The replies that hand a bot's thread to the rounds (#4455). None for a thread that
     /// counts for who opened it.
     #[serde(skip)]
@@ -566,7 +545,10 @@ impl ReviewThread {
         self.comments
             .iter()
             .rev()
-            .take_while(|comment| !comment.marked_reply() || comment.body.starts_with(REOPENED))
+            .take_while(|comment| {
+                !comment.own_reply(|by| self.answerers.contains(&by.to_ascii_lowercase()))
+                    || comment.body.starts_with(REOPENED)
+            })
             .any(|comment| {
                 comment.author.as_ref().is_some_and(|a| a.is_user(login))
                     && comment.body.replace("\r\n", "\n").trim() == note
@@ -998,6 +980,20 @@ async fn mark_writers(
     Ok(writers)
 }
 
+/// The authors of `comments`' marked replies that `checked` confirmed can write to the
+/// repository, as lowercase logins. Unlike [`mark_writers`], which spares a lookup, it also has
+/// the author of a mark that only the last comment carries.
+fn answerers(comments: &[ReviewComment], checked: &HashMap<String, bool>) -> HashSet<String> {
+    comments
+        .iter()
+        .filter(|comment| comment.marked_reply())
+        .filter_map(|comment| comment.author.as_ref())
+        .filter(|author| author.kind == "User")
+        .map(|author| author.login.to_ascii_lowercase())
+        .filter(|login| checked.get(login) == Some(&true))
+        .collect()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReviewComment {
@@ -1331,7 +1327,14 @@ async fn dispute(
     };
     let last = latest(&comments, writes).expect("a disputed thread has a comment");
     let noticed = noticed(&comments, writes);
-    if for_round && comments[0].author.as_ref().is_some_and(Author::other_bot) {
+    if comments[0].author.as_ref().is_some_and(Author::other_bot) {
+        // Only a writer's newer words reopen it, for the boss too, or no round would answer
+        // what it reopened. A permission the boss can't read holds its merge.
+        if !for_round {
+            for author in comments[1..].iter().filter_map(|c| c.author.as_ref()) {
+                author.can_write(slug, creds, checked).await?;
+            }
+        }
         let adopted = adoption(&comments, slug, creds, checked).await;
         if adopted.is_none_or(|(adopted, _)| adopted.unanswered.is_none()) {
             return Ok(None);
@@ -1502,6 +1505,7 @@ pub(super) async fn read_threads(
                         .and_then(|last| last.author.as_ref())
                         .is_some_and(|a| a.login.eq_ignore_ascii_case(&creds.user)),
                     mark_writers: Some(writers),
+                    answerers: answerers(&comments, &checked),
                     comments,
                     adopted: Some(adopted),
                 };
@@ -1543,6 +1547,7 @@ pub(super) async fn read_threads(
                 latest_from_worker: author
                     .is_some_and(|a| a.login.eq_ignore_ascii_case(&creds.user)),
                 mark_writers: Some(writers),
+                answerers: answerers(&comments, &checked),
                 comments,
                 adopted: None,
             };
@@ -1695,6 +1700,7 @@ impl ReviewThreads {
                 copilot: false,
                 latest_from_worker,
                 mark_writers: None,
+                answerers: HashSet::new(),
                 comments,
                 adopted: None,
             };
@@ -2984,6 +2990,7 @@ mod tests {
             copilot: true,
             latest_from_worker: false,
             mark_writers: None,
+            answerers: HashSet::new(),
             adopted: None,
         }
     }
@@ -3952,8 +3959,8 @@ mod tests {
 
     /// #4455: a round of a bot's thread stands for the writer's reply it answers, so a later
     /// comment that doesn't count, though it reads like the boss's, gives it no other round.
-    /// Only a writer the folder's owner didn't choose keeps the thread out of the rounds, until
-    /// one they did choose replies after: that reply alone is then the request.
+    /// A comment by any person the folder's owner didn't choose keeps the thread out of the
+    /// rounds, whoever replies after; another bot's comment doesn't.
     #[test]
     fn a_bots_thread_is_tried_and_held_by_the_replies_that_count() {
         let copied = comment(Some("reader"), "The boss disagrees: Redo it.");
@@ -3964,18 +3971,25 @@ mod tests {
         assert!(rounds.tried(&later));
         assert_eq!(review_key(&[&later]), ["asked"]);
 
-        for (acts_on, held) in [("writer", 0), ("maintainer", 1)] {
+        let held_by = |thread: &ReviewThread, acts_on: &str| {
             let mut reviews = ReviewThreads {
                 viewer: "worker".to_owned(),
-                candidates: vec![later.clone()],
+                candidates: vec![thread.clone()],
+                replied: vec![thread.clone()],
                 ..ReviewThreads::default()
             };
             reviews.hold_others(&[acts_on.to_owned()]);
-            assert_eq!(reviews.held.len(), held, "{acts_on}");
-            if let Some(held) = reviews.held.first() {
-                assert_eq!(held.authors, ["writer"]);
-            }
-        }
+            let left = reviews.candidates.len();
+            assert_eq!(reviews.replied.len(), left);
+            assert_eq!(reviews.held.len(), 2 - 2 * left);
+            let held = reviews.held.first();
+            held.map_or_else(Vec::new, |held| held.authors.clone())
+        };
+        assert_eq!(held_by(&later, "writer"), ["reader"]);
+        assert_eq!(held_by(&later, "maintainer"), ["reader", "writer"]);
+        let bots = adopted("one", Some(comment(Some("renovate[bot]"), "Still there.")));
+        assert!(held_by(&bots, "writer").is_empty());
+        assert_eq!(held_by(&bots, "maintainer"), ["writer"]);
 
         let mut note = comment(Some("boss"), "Escape it.");
         note.id = "note".to_owned();
@@ -3984,27 +3998,20 @@ mod tests {
             requests: vec!["asked".to_owned(), "note".to_owned()],
             unanswered: Some("note".to_owned()),
         });
-        let mut reviews = ReviewThreads {
-            viewer: "worker".to_owned(),
-            candidates: vec![noted],
-            ..ReviewThreads::default()
-        };
-        reviews.hold_others(&["boss".to_owned()]);
-        assert!(reviews.held.is_empty());
-        let request = reviews.candidates[0].request_text().unwrap();
-        assert!(
-            request.ends_with(":\n- boss wrote:\n  > Escape it."),
-            "{request}"
-        );
+        assert_eq!(held_by(&noted, "boss"), ["writer"]);
     }
 
     /// #4455: a note the owner posted counts as posted until a round answers it, however GitHub
-    /// ends its lines; the same words by someone else never do.
+    /// ends its lines; the same words by someone else never do. Only a mark by an account that
+    /// can write answers it.
     #[test]
     fn an_owners_note_is_posted_again_only_once_a_round_answered_it() {
         let noted = |last: Option<ReviewComment>, viewer: &str| {
             let mut thread = adopted("one", last);
             thread.comments[1].body = "Fix it.\r\nIn all places.\r\n".to_owned();
+            let checked = [("worker", true), ("reader", false), ("worker[bot]", true)];
+            let checked = checked.map(|(login, writes)| (login.to_owned(), writes));
+            thread.answerers = answerers(&thread.comments, &checked.into());
             let reviews = ReviewThreads {
                 viewer: viewer.to_owned(),
                 replied: vec![thread],
@@ -4021,7 +4028,11 @@ mod tests {
         let later = comment(Some("scanner[bot]"), "Still there.");
         assert!(noted(Some(later), "writer"));
         let answered = format!("Not changed: Out of scope.\n\n{REPLY_MARKER}");
-        assert!(!noted(Some(comment(Some("worker"), &answered)), "writer"));
+        assert!(!noted(Some(comment(Some("Worker"), &answered)), "writer"));
+        for copied_by in ["reader", "unread", "worker[bot]"] {
+            let copied = comment(Some(copied_by), &answered);
+            assert!(noted(Some(copied), "writer"), "{copied_by}");
+        }
     }
 
     /// #4455: a writer's words can't open or close external content in a round's prompt, and a

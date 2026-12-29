@@ -326,6 +326,17 @@ pub struct HandledReviews {
     pub threads: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Whether the note is in the thread but the round it is for isn't asked for yet: the
+    /// request made again doesn't post it again, even if another round answered it meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unasked: bool,
+}
+
+impl HandledReviews {
+    /// Whether `other` is the same note in the same thread.
+    fn same_reply(&self, other: &Self) -> bool {
+        self.pull == other.pull && self.threads == other.threads && self.note == other.note
+    }
 }
 
 /// Its owner's approval of the `.proofkin/` change of a pull request step (see
@@ -697,18 +708,26 @@ impl RunPauses {
     }
 
     /// Records the owner's reply in a review thread (#4455): `posted` now, or found there
-    /// already, which is recorded only if the request that posted it couldn't.
+    /// already, when an earlier record of it only takes over whether its round is `unasked`.
     pub(crate) fn record_replied(&self, reply: HandledReviews, posted: bool) {
         self.change(|p| {
-            let recorded = p.replied_reviews.iter().any(|kept| {
-                kept.pull == reply.pull && kept.threads == reply.threads && kept.note == reply.note
-            });
-            if recorded && !posted {
-                return false;
+            let mut kept = p.replied_reviews.iter_mut().rev();
+            if let Some(kept) = kept.find(|kept| !posted && kept.same_reply(&reply)) {
+                let changed = kept.unasked != reply.unasked;
+                kept.unasked = reply.unasked;
+                return changed;
             }
             p.replied_reviews.push(reply);
             true
         });
+    }
+
+    /// Whether `reply` was posted by a request that then failed to ask for its round.
+    pub(crate) fn reply_unasked(&self, reply: &HandledReviews) -> bool {
+        let paused = self.tx.borrow();
+        let mut kept = paused.replied_reviews.iter().rev();
+        kept.find(|kept| kept.same_reply(reply))
+            .is_some_and(|kept| kept.unasked)
     }
 
     /// Drops its owner's approval of step `id`'s `.proofkin/` change, which no longer is what

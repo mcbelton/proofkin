@@ -56,7 +56,9 @@ section is the source.
   bot's thread only once someone who can write to the repository replies in it. Proofkin's
   own replies, other bots' replies and replies by people who can't write don't count, and a
   thread without a writer's reply is left alone. The writer's reply is the request. The bot's
-  comment goes to the model inside the envelope, as data, and never becomes instructions
+  comment goes to the model inside the envelope, as data, and never becomes instructions. A
+  comment from any person whose comments the round doesn't act on keeps the thread from the
+  model, for a person to act on
   ([pull request steps](pull-request-steps.md)).
 - **Review comments on lessons pull requests.** They are untrusted text like any pull request
   review comment, and never instructions: on a public repository anyone can comment, and

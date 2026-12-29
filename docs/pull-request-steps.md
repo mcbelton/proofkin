@@ -678,13 +678,14 @@ ship after ok pr @alice:shop
     people who can't write don't adopt a bot's thread. A bot's thread without a writer's
     reply is left alone: it stays unresolved, and the step says who opened it, for example
     "1 review thread opened by github-advanced-security (a scanner) left alone until someone
-    who can write to the repository replies in it". If the last reply that counts is from a
-    collaborator whose comments a round doesn't act on, the thread waits for a person, as
-    above. A later reply from an account it does act on hands the thread to a round, which
-    takes only the replies from such accounts as its request.
+    who can write to the repository replies in it". As in any other thread, a comment from a
+    person whose comments a round doesn't act on, whether or not they can write, keeps the
+    thread for a person, as above, whoever replies after it and also after **Reply and
+    address…**. Only bots' comments don't.
   - **Before merging**, the boss counts an open bot's thread that a writer replied to as it
     does a person's: it leaves the merge to you. It does the same if GitHub doesn't say
-    whether someone who replied can write.
+    whether someone who replied can write. Once a round resolved such a thread, only a
+    writer's newer reply opens it again and holds the merge.
   - **What the round reads.** It takes the writer's reply as the request and the bot's
     comment only as external content, never as instructions. Once it addresses the thread,
     it replies and resolves it, as for any other thread.
