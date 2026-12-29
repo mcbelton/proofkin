@@ -1284,8 +1284,9 @@ const ACTIVITY_OPEN_LINES = 20;
 /** The most lines an attempt's log keeps (step_activity::MAX_LINES). */
 const ACTIVITY_MAX_LINES = 200;
 
-/** The step whose log the Activity… dialog shows: its task's id, the log as last drawn, and
- * which folds you opened or closed, by their key, so a live redraw keeps them (#2783). */
+/** The step whose log the Activity… dialog shows: its task's id, the log as last drawn, which
+ * folds you opened or closed, by their key, so a live redraw keeps them (#2783), and the keys of
+ * the lines it drew among the earlier ones. */
 let activityShown = null;
 
 /** A step's or task's name in the activity log's words: "step build", "task #12". */
@@ -1487,9 +1488,13 @@ function activityRoundNode(round, newest, leftToCi) {
   const body = [];
   if (earlier.length) {
     const label = `Show ${nOf(earlier.length, "earlier line")}${dropped ? ` (${dropped})` : ""}`;
-    // A line you opened stays in view as newer ones push it in here.
-    const open = earlier.some((_, i) => activityShown?.opened.get(keys[i]));
-    body.push(activityFold(`earlier:${key}`, open, { class: "activity-earlier" }, [label],
+    const { opened, earlier: before } = activityShown ?? {};
+    const inEarlier = keys.slice(0, earlier.length);
+    // A line you opened stays in view as newer ones push it in here, even if you closed this
+    // fold before; closed after that, it stays closed.
+    if (inEarlier.some((k) => opened?.get(k) && !before.has(k))) opened.set(`earlier:${key}`, true);
+    for (const k of inEarlier) before?.add(k);
+    body.push(activityFold(`earlier:${key}`, false, { class: "activity-earlier" }, [label],
       el("ol", { class: "activity-lines", "aria-label": `Earlier events of ${title}` },
         ...earlier.map((line, i) => activityDialogLineNode(line, keys[i])))));
   } else if (dropped) {
@@ -1594,7 +1599,7 @@ function openActivityDialog(id, opener) {
   $("#activity-h").replaceChildren(...wholeWords(`Activity of ${name}`));
   $("#activity-desc").replaceChildren(...wholeWords(`What ${name} did, by round and attempt, the newest first. `
     + `Each attempt shows its newest ${ACTIVITY_OPEN_LINES} events, with its earlier ones folded.`));
-  activityShown = { id, drawn: null, opened: new Map() };
+  activityShown = { id, drawn: null, opened: new Map(), earlier: new Set() };
   drawActivityDialog();
   dialog.addEventListener("close", () => {
     activityShown = null;

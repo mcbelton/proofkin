@@ -1057,9 +1057,22 @@ struct ActivityEvents {
     tools: BTreeMap<String, String>,
     /// The commands that run on in the background, by `shellId`, logged once a read of their
     /// shell says how they ended; and the calls reading or stopping one, by `toolCallId`.
-    shells: BTreeMap<String, String>,
+    shells: BTreeMap<String, Background>,
     reads: BTreeMap<String, (bool, String)>,
 }
+
+/// A command that runs on in the background.
+struct Background {
+    command: String,
+    /// The end of what its shell's results said so far ([`joined_output`]). It is only in
+    /// memory and not redacted yet, as a secret can go on in the next read: the log redacts it.
+    output: String,
+}
+
+/// The most bytes a [`Background`] keeps of its output, and [`saved_end`] reads of one the CLI
+/// saved. Far more than a failed command's line keeps, so that what a cut leaves of a secret of
+/// several lines isn't in what the line keeps.
+const OUTPUT_END: usize = 64 * 1024;
 
 /// The longest a command is in the attempt's log, in characters.
 const LOGGED_COMMAND: usize = 100;
@@ -1166,33 +1179,103 @@ fn said_shell(result: &str) -> Option<&str> {
 }
 
 /// The command's own output in a shell tool's `result`: without the tool's last line, which
-/// says how the command ended (`<exited with exit code 1>`).
+/// says how the command ended (`<exited with exit code 1>`) or that it runs on
+/// (`<shellId: 4 is still running>`).
 fn command_output(result: &str) -> &str {
     let result = result.trim_end();
     let (output, last) = result.rsplit_once('\n').unwrap_or(("", result));
-    if last.starts_with('<') && last.ends_with('>') && exit_code(last).is_some() {
+    let says_how = exit_code(last).is_some() || said_shell(last).is_some();
+    if last.starts_with('<') && last.ends_with('>') && says_how {
         output
     } else {
         result
     }
 }
 
-/// The whole of what a shell tool's `result` says, if it has it: what the model reads of a long
-/// one is only a preview of its start.
-fn whole_result(result: &Value) -> Option<&str> {
-    let whole = result["detailedContent"].as_str()?;
-    (!whole.trim().is_empty()).then_some(whole)
+/// The output of a command in the background: what its `earlier` results said, then `more`. A
+/// read may say again all that the ones before it said, which is then kept once.
+fn joined_output(earlier: &str, more: &str) -> String {
+    let earlier = earlier.trim_end();
+    if more.trim().is_empty() {
+        return earlier.to_owned();
+    }
+    if more.contains(earlier) {
+        return more.to_owned();
+    }
+    // A secret that one read ends in and the next goes on with stays whole, to be redacted.
+    let redacted = |text: &str| crate::redact::redact(text).0;
+    let last = earlier.rsplit('\n').next().unwrap_or_default();
+    let first = more.split('\n').next().unwrap_or_default();
+    let split = redacted(&format!("{last}{first}")) != redacted(last) + &redacted(first);
+    format!("{earlier}{}{more}", if split { "" } else { "\n" })
+}
+
+/// The last [`OUTPUT_END`] bytes of `output`, from the start of a line, so that no part of a
+/// secret on the line that is cut stays.
+fn output_end(output: String) -> String {
+    if output.len() <= OUTPUT_END {
+        return output;
+    }
+    let end = &output[output.ceil_char_boundary(output.len() - OUTPUT_END)..];
+    end.split_once(['\n', '\r'])
+        .map_or_else(String::new, |(_, lines)| lines.to_owned())
+}
+
+/// What the command printed, by a shell tool's `result`, which `said` this to the model. Of an
+/// output too long for the model, `result` has only the start, so this is the end of the file
+/// the CLI saved it in: none when that can't be read, as the start isn't why a command failed.
+fn shell_output(result: &Value, said: &str) -> Option<String> {
+    let said = command_output(said);
+    let detailed = result["detailedContent"].as_str().map(command_output);
+    match saved_in(said).or_else(|| detailed.and_then(saved_in)) {
+        Some(path) => saved_end(path),
+        None => Some(said.to_owned()),
+    }
+}
+
+/// The file that the CLI says it saved an output in, when `text` is only the output's start: a
+/// preview after the CLI's note (`content`), or cut with the note at its end (`detailedContent`).
+fn saved_in(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if let Some(note) = text.strip_prefix("Output too large to read at once") {
+        return Some(note.lines().next()?.split_once("Saved to: ")?.1);
+    }
+    let note = text[text.rfind("[Truncated")?..].strip_suffix(']')?;
+    Some(note.split_once("temporarily saved to ")?.1)
+}
+
+/// The end of the output that the CLI saved in `path`. A command can print the CLI's note too,
+/// so only a file named as the CLI's, in the temp folder it shares with Proofkin, is read.
+fn saved_end(path: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let name = Path::new(path.trim()).file_name()?.to_str()?;
+    if !name.contains("-copilot-tool-output-") {
+        return None;
+    }
+    let path = std::env::temp_dir().join(name);
+    let found = std::fs::metadata(&path).ok()?;
+    if !found.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(&path).ok()?;
+    // One byte more than is kept, so that output_end drops the line this starts in.
+    let most = OUTPUT_END as u64 + 1;
+    file.seek(SeekFrom::Start(found.len().saturating_sub(most)))
+        .ok()?;
+    let mut end = Vec::new();
+    file.take(most).read_to_end(&mut end).ok()?;
+    Some(output_end(String::from_utf8_lossy(&end).into_owned()))
 }
 
 /// Logs how `command` ended in the attempt's log: by its exit code when it says one. When it
-/// failed, its line keeps the whole command and why (#4447): the end of its output, which the
-/// tool `said`, or the tool's error when the call itself failed or was refused.
+/// failed, its line keeps the whole command and why (#4447), as `said`: the end of its output,
+/// or the tool's error when the call itself failed or was refused.
 fn command_ended(
     activity: &ActivityReporter,
     command: &str,
     ok: bool,
     code: Option<i64>,
-    said: Option<&str>,
+    said: Option<String>,
 ) {
     use crate::step_activity::{EventKind, Failure};
     let ran = format!("ran `{}`", logged_command(command));
@@ -1207,11 +1290,11 @@ fn command_ended(
     };
     let how = match code {
         Some(code) => {
-            failure.output = said.map(|said| command_output(said).to_owned());
+            failure.output = said;
             format!("failed (exit code {code})")
         }
         None => {
-            failure.error = said.map(str::to_owned);
+            failure.error = said;
             "failed".to_owned()
         }
     };
@@ -1338,27 +1421,35 @@ impl ActivityEvents {
                         && success != Some(false)
                         && let Some(shell) = shell.as_deref().or_else(|| said.and_then(said_shell))
                     {
-                        self.shells.insert(shell.to_owned(), command);
+                        let output = shell_output(&data["result"], said.unwrap_or_default());
+                        let output = output_end(output.unwrap_or_default());
+                        self.shells
+                            .insert(shell.to_owned(), Background { command, output });
                     } else {
                         let ok = code.map_or(success != Some(false), |code| code == 0);
-                        let said = match code {
-                            Some(_) => whole_result(&data["result"]).or(said),
-                            None => said_text(&data["error"]).or(said),
-                        };
+                        let error = said_text(&data["error"]).filter(|_| code.is_none());
+                        let said = error
+                            .map(str::to_owned)
+                            .or_else(|| said.and_then(|said| shell_output(&data["result"], said)));
                         command_ended(activity, &command, ok, code, said);
                     }
                 } else {
                     if let Some((stop, shell)) = self.reads.remove(id)
                         && success != Some(false)
-                        && let Some(command) = self.shells.get(&shell)
+                        && let Some(Background { command, output }) = self.shells.get_mut(&shell)
                     {
                         let code = said.and_then(exit_code);
+                        // After output that can't be read, the earlier one isn't the end.
+                        let joined = shell_output(&data["result"], said.unwrap_or_default())
+                            .map_or_else(String::new, |more| joined_output(output, &more));
                         if code.is_some() {
-                            let said = whole_result(&data["result"]).or(said);
-                            command_ended(activity, command, code == Some(0), code, said);
+                            let ok = code == Some(0);
+                            command_ended(activity, command, ok, code, Some(joined));
                         } else if stop {
                             let text = format!("ran `{}`: stopped", logged_command(command));
                             activity.log(EventKind::Command, None, &text);
+                        } else {
+                            *output = output_end(joined);
                         }
                         if code.is_some() || stop {
                             self.shells.remove(&shell);
@@ -2738,23 +2829,62 @@ mod tests {
         );
     }
 
-    /// Issue #4447: of an output too long for the model, which reads only a preview of its
-    /// start, a failed command keeps the end, not the preview's.
+    /// A file in the temp folder named as the CLI names one it saves a long output in, with
+    /// `text`, and what the CLI then says to the model, before how the command ended.
+    fn saved_output(text: &str) -> (tempfile::NamedTempFile, String) {
+        let file = tempfile::Builder::new()
+            .prefix("1798556363938-copilot-tool-output-")
+            .suffix(".txt")
+            .tempfile_in(std::env::temp_dir())
+            .unwrap();
+        std::fs::write(file.path(), text).unwrap();
+        let start: String = text.chars().take(500).collect();
+        let said = format!(
+            "Output too large to read at once (192.3 KB). Saved to: {}\nConsider using tools \
+             like grep (for searching) to examine portions of the output.\n\n\
+             Preview (first 500 chars):\n{start}",
+            file.path().display()
+        );
+        (file, said)
+    }
+
+    /// Issue #4447: of an output too long for the model, the CLI's result has only the start and
+    /// the file it saved it in. A failed command keeps the end of that file, or no output when it
+    /// can't be read: never the start, the CLI's note or the file's path.
     #[test]
     fn a_failed_command_with_a_long_output_keeps_its_end_and_not_the_models_preview() {
-        let output: Vec<String> = (1..=3000).map(|n| format!("line {n}")).collect();
+        let output: Vec<String> = (1..=20_000).map(|n| format!("line {n}")).collect();
+        let last = json!(output[19_970..].join("\n"));
+        let whole = output.join("\n");
+        let (file, preview) = saved_output(&whole);
+        let path = file.path().display().to_string();
+        let start = &whole[..5000];
+        let cut =
+            format!("{start}\n[Truncated — full output (192.3 KB) temporarily saved to {path}]");
         let ended = "<shellId: 4 completed with exit code 101>";
-        let preview = format!(
-            "Output too large to read at once (27 KB). Saved to: out.txt\n\
-             Preview (first 500 chars):\nline 1\nline 2\n{ended}"
-        );
-        for whole in [output.join("\n"), format!("{}\n{ended}", output.join("\n"))] {
-            let end = json!({"success": true,
-                             "result": {"content": preview, "detailedContent": whole}});
-            let line = shell_line("cargo test", end);
+        let kept = |content: &str, detailed: Option<&str>| {
+            let mut result = json!({"content": format!("{content}\n{ended}"),
+                                    "structuredContent": {"shellId": "4"}});
+            if let Some(detailed) = detailed {
+                result["detailedContent"] = json!(detailed);
+            }
+            let line = shell_line("cargo test", json!({"success": true, "result": result}));
             assert_eq!(line["exit_code"], 101);
-            assert_eq!(line["output"], output[2970..].join("\n"));
-        }
+            line["output"].clone()
+        };
+        assert_eq!(kept(&preview, None), last);
+        assert_eq!(kept(&preview, Some(&cut)), last);
+        assert_eq!(kept(start, Some(&cut)), last);
+
+        // A command that prints the note itself can't have another file read.
+        let other = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(other.path(), "not an output").unwrap();
+        let printed = preview.replace(&path, &other.path().display().to_string());
+        assert_eq!(kept(&printed, None), json!(null));
+
+        drop(file);
+        assert_eq!(kept(&preview, None), json!(null));
+        assert_eq!(kept(&preview, Some(&cut)), json!(null));
     }
 
     /// Issue #4447: a command run in the background keeps the same, from the read that says how
@@ -2789,6 +2919,70 @@ mod tests {
                 output: Some("error[E0425]".into()),
             }
         );
+    }
+
+    /// Issue #4447: a failed background command keeps the end of all its output, not only of the
+    /// read that says how it ended, which may have none. What a read says again is kept once, and
+    /// a secret that goes on in the next read is redacted.
+    #[test]
+    fn a_background_command_that_fails_keeps_what_its_earlier_reads_said() {
+        use crate::step_activity::AttemptLog;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let output = |results: &[&str]| {
+            let log = AttemptLog::new(None, Some(1));
+            let activity = ActivityReporter::logging(log.clone());
+            let mut events = ActivityEvents::default();
+            for (n, said) in results.iter().enumerate() {
+                let tool = if n == 0 { "bash" } else { "read_bash" };
+                let arguments = json!({"command": "cargo build", "shellId": "b"});
+                let start = json!({"toolCallId": "c", "toolName": tool, "arguments": arguments});
+                events.note(&activity, &workspace, "tool.execution_start", &start);
+                let how = if n + 1 == results.len() {
+                    "completed with exit code 2"
+                } else {
+                    "is still running"
+                };
+                let said = format!("{said}\n<shellId: b {how}>");
+                let end = json!({"toolCallId": "c", "success": true, "result": {"content": said}});
+                events.note(&activity, &workspace, "tool.execution_complete", &end);
+            }
+            let lines = log.snapshot().lines;
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0].failure.exit_code, Some(2));
+            lines[0].failure.output.clone().unwrap_or_default()
+        };
+        let all = "Compiling x\nerror[E0425]";
+        assert_eq!(output(&["Compiling x", "error[E0425]", ""]), all);
+        assert_eq!(output(&["", "Compiling x", "", all]), all);
+        let (start, rest) = (format!("ghp_{}", "a".repeat(20)), "a".repeat(20));
+        assert_eq!(
+            output(&[
+                "",
+                &format!("token {start}"),
+                &format!("{rest}\nfailed"),
+                ""
+            ]),
+            "token [REDACTED:github-token]\nfailed"
+        );
+
+        // What it keeps between reads is bounded, and starts with a whole line.
+        let long: Vec<String> = (0..20_000).map(|n| format!("line {n}")).collect();
+        let whole = long.join("\n");
+        assert_eq!(output(&["", &whole, ""]), long[19_970..].join("\n"));
+        let kept = output_end(whole.clone());
+        assert!(kept.len() <= OUTPUT_END);
+        assert!(whole.ends_with(&format!("\n{kept}")));
+        assert_eq!(output_end("x".repeat(OUTPUT_END + 1)), "");
+
+        // A read too long for the model has its end in the file the CLI saved it in. When that
+        // can't be read, what came before it isn't the end of the output.
+        let (file, preview) = saved_output(&whole);
+        let last = long[19_970..].join("\n");
+        assert_eq!(output(&["Compiling x", &preview, ""]), last);
+        assert_eq!(output(&["Compiling x", &preview]), last);
+        drop(file);
+        assert_eq!(output(&["Compiling x", &preview, ""]), "");
     }
 
     /// Issue #4447: a shell call that failed or was refused keeps the tool's error, whether or

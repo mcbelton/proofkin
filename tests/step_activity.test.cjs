@@ -420,6 +420,25 @@ async function failedCommandCases() {
   assert.ok(body.querySelector(".activity-earlier").contains(fold(3000)));
   assert.equal(document.activeElement, blocks(3000)[1]);
 
+  // Closed by you, they stay closed as the log grows, until another line you opened moves in.
+  const earlier = () => body.querySelector(".activity-earlier");
+  const grown = (count) => [...events, ...lines(20, 3200), { ...exited, at_ms: 5000 }, ...lines(count, 5001)];
+  await press(earlier().querySelector("summary"), "Enter");
+  assert.ok(!earlier().open);
+  draw(grown(1));
+  assert.ok(!earlier().open);
+  await press(fold(5000).querySelector("summary"), "Enter");
+  blocks(5000)[1].focus();
+  draw(grown(19));
+  assert.ok(!earlier().open);
+  draw(grown(20));
+  assert.ok(earlier().open);
+  assert.ok(earlier().contains(fold(5000)));
+  assert.equal(document.activeElement, blocks(5000)[1]);
+  await press(earlier().querySelector("summary"), "Enter");
+  draw(grown(21));
+  assert.ok(!earlier().open);
+
   // Two alike logged in the same millisecond open apart.
   draw([exited, exited]);
   assert.deepEqual(body.querySelectorAll(".activity-line details").map((n) => n.open), [true, false]);
