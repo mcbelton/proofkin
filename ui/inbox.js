@@ -6548,7 +6548,9 @@ function initInboxHandlers() {
         return;
       }
       const target = change(saved) || (opener?.isConnected ? opener : null) || change(editing) || $("#inbox-handler-add");
-      target?.focus();
+      // The page stays where it was behind the dialog, though the button is partly out of view
+      // (#4551); only a handler just added is scrolled to, as its card may be anywhere.
+      target?.focus({ preventScroll: Boolean(editing) || !saved });
     });
   });
 }

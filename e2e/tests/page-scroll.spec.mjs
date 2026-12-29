@@ -9,6 +9,7 @@
 // scrolls (1180 px or less), with a page made long and scrolled down before the dialog opens.
 import { test, expect } from "../ux/fixtures.mjs";
 import { PAGED, servePages } from "../ux/pages.mjs";
+import { call } from "../ux/standin-setup.mjs";
 
 // Playwright hides the scrollbars of a headless browser, and hidden ones take no space: a page
 // that moves as its scrollbar goes would look still.
@@ -171,22 +172,45 @@ test.describe("behind a modal dialog", () => {
     },
   };
 
-  /** How far the page has scrolled, and what is in the open dialogs in all. */
-  const positions = (page) => page.evaluate(() => ({
-    page: window.scrollY,
-    dialog: [...document.querySelectorAll("dialog[open], dialog[open] *")].reduce((sum, el) => sum + el.scrollTop, 0),
-  }));
+  /** How many frames in a row nothing moves in before it counts as still: far more than the one
+   * or two in which a scroll begins to show, once its input was heard. */
+  const STILL_FRAMES = 10;
 
-  /** `positions` once a wheel or a key had the time to scroll, and nothing moves any more. */
-  async function settled(page) {
-    await page.waitForTimeout(500);
-    let last = await positions(page);
-    for (;;) {
-      await page.waitForTimeout(100);
-      const now = await positions(page);
-      if (now.page === last.page && now.dialog === last.dialog) return now;
+  /** How far the page of `root`, its html element, has scrolled, and what is in its open dialogs
+   * in all, once nothing moved for STILL_FRAMES frames it rendered. Counted in frames, not in
+   * time, so a slow machine waits longer. */
+  const still = (root) => root.evaluate((html, frames) => new Promise((resolve) => {
+    const look = () => ({
+      page: window.scrollY,
+      dialog: [...document.querySelectorAll("dialog[open], dialog[open] *")].reduce((sum, el) => sum + el.scrollTop, 0),
+    });
+    let last = look();
+    let left = frames;
+    const frame = () => {
+      const now = look();
+      left = now.page === last.page && now.dialog === last.dialog ? left - 1 : frames;
       last = now;
-    }
+      if (left > 0) requestAnimationFrame(frame);
+      else resolve(now);
+    };
+    requestAnimationFrame(frame);
+  }), STILL_FRAMES);
+
+  const settled = (page) => still(page.locator("html"));
+
+  /** Does `act`, and returns once the page of `root`, its html element, heard an event of one of
+   * `types` from it: what `still` then sees has the input behind it. */
+  async function heard(root, types, act) {
+    await root.evaluate(async (html, names) => {
+      window.inputHeard = new Promise((resolve) => {
+        for (const name of names) window.addEventListener(name, () => resolve(), { capture: true, passive: true, once: true });
+      });
+      // The browser's compositor sends the page a wheel or a touch only once it knows of the
+      // listener, which it learns with a frame: the first of these two.
+      for (let i = 0; i < 2; i += 1) await new Promise((resolve) => { requestAnimationFrame(resolve); });
+    }, types);
+    await act();
+    await root.evaluate(() => window.inputHeard);
   }
 
   /** Makes the page long, with a margin of its own at its left, and scrolls it to have `opener` in
@@ -209,7 +233,7 @@ test.describe("behind a modal dialog", () => {
 
   async function wheelAtEdge(page) {
     await page.mouse.move(EDGE.x, EDGE.y);
-    await page.mouse.wheel(0, 300);
+    await heard(page.locator("html"), ["wheel"], () => page.mouse.wheel(0, 300));
   }
 
   /** Swipes a finger 300 px up from `SWIPE`. Only touch events do: Input.synthesizeScrollGesture
@@ -217,9 +241,11 @@ test.describe("behind a modal dialog", () => {
   async function swipeAtEdge(page) {
     const cdp = await page.context().newCDPSession(page);
     const touch = (type, ...touchPoints) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
-    await touch("touchStart", SWIPE);
-    for (let up = 20; up <= 300; up += 20) await touch("touchMove", { x: SWIPE.x, y: SWIPE.y - up });
-    await touch("touchEnd");
+    await heard(page.locator("html"), ["touchend", "touchcancel"], async () => {
+      await touch("touchStart", SWIPE);
+      for (let up = 20; up <= 300; up += 20) await touch("touchMove", { x: SWIPE.x, y: SWIPE.y - up });
+      await touch("touchEnd");
+    });
     await cdp.detach();
   }
 
@@ -272,7 +298,7 @@ test.describe("behind a modal dialog", () => {
 
       await box.locator(dialog.content).hover();
       const before = await settled(page);
-      await page.mouse.wheel(0, 150);
+      await heard(page.locator("html"), ["wheel"], () => page.mouse.wheel(0, 150));
       const after = await settled(page);
       expect(after.dialog, "the wheel over the dialog's content scrolls it").toBeGreaterThan(before.dialog);
       expect(after.page, "after the wheel over the dialog's content").toBe(at);
@@ -286,7 +312,7 @@ test.describe("behind a modal dialog", () => {
       for (const [where, go] of Object.entries(from)) {
         await go();
         for (const key of KEYS) {
-          await page.keyboard.press(key);
+          await heard(page.locator("html"), ["keydown"], () => page.keyboard.press(key));
           expect((await settled(page)).page, `after ${key} from ${where}`).toBe(at);
         }
       }
@@ -352,8 +378,9 @@ test.describe("behind a modal dialog", () => {
     await expectPageScrolls(page, at);
   });
 
-  test("a partly clipped opener has the focus again once its dialog closes, and the page never moves", async ({ signedIn: page }) => {
-    const opener = await WORKER_DIALOG.ready(page);
+  /** Scrolls the page to have the top half of `opener` above the window, and clicks the part that
+   * shows. Returns how far the page scrolled. */
+  async function clickClipped(page, opener) {
     await scrollDownTo(page, opener);
     await opener.evaluate((el) => {
       const { top, height } = el.getBoundingClientRect();
@@ -366,6 +393,33 @@ test.describe("behind a modal dialog", () => {
 
     // By the mouse, on the part that shows: opener.click() would scroll all of it into view first.
     await page.mouse.click(x + width / 2, (y + height) / 2);
+    return at;
+  }
+
+  test("a partly clipped Change… of an inbox handler, drawn again as Save closes its dialog, has the focus, and the page never moves", async ({ signedIn: page, agent }) => {
+    // Saved as it is, by a route: the agent's own handler stays as the other tests have it.
+    const handlers = await call(agent, "GET", "/api/inbox/actions");
+    const handler = handlers.handlers.find((h) => h.kind === "review");
+    await page.route((url) => url.pathname === "/api/inbox/actions/review", (route) => {
+      if (route.request().method() !== "PUT") return route.fallback();
+      return route.fulfill({ json: { handler, handlers, notice: null } });
+    });
+    const opener = await HANDLER_DIALOG.ready(page);
+    const at = await clickClipped(page, opener);
+    const box = page.locator("#inbox-handler-dialog");
+    await expect(box).toBeVisible();
+    expect((await settled(page)).page, "once the dialog opened").toBe(at);
+    const clicked = await opener.elementHandle();
+    await box.locator("#inbox-handler-save").click();
+    await expect(box).toBeHidden();
+    expect(await clicked.evaluate((el) => el.isConnected), "the button clicked was drawn again").toBe(false);
+    await expect(opener).toBeFocused();
+    expect((await settled(page)).page, "once Save closed the dialog").toBe(at);
+  });
+
+  test("a partly clipped opener has the focus again once its dialog closes, and the page never moves", async ({ signedIn: page }) => {
+    const opener = await WORKER_DIALOG.ready(page);
+    const at = await clickClipped(page, opener);
     const box = page.locator("#worker-dialog");
     await expect(box).toBeVisible();
     expect((await settled(page)).page, "once the dialog opened").toBe(at);
@@ -448,16 +502,16 @@ test.describe("behind a modal dialog", () => {
     expect((await large.boundingBox()).x, "the pointer is left of the large view").toBeGreaterThan(frame.x + EDGE.x);
     const wheel = async () => {
       await page.mouse.move(frame.x + EDGE.x, frame.y + frame.height / 2);
-      await page.mouse.wheel(0, 300);
+      await heard(root, ["wheel"], () => page.mouse.wheel(0, 300));
     };
     await wheel();
-    await page.waitForTimeout(500);
+    await still(root);
     expect(await look(), "after the wheel over the backdrop").toEqual(before);
 
     await root.evaluate((el) => el.style.setProperty("overflow", "visible", "important"));
     await wheel();
     await expect.poll(async () => (await look()).at, "the reader scrolls without the lock").toBeGreaterThan(before.at);
-    await page.waitForTimeout(500);
+    await still(root);
     await root.evaluate((el, y) => {
       el.style.removeProperty("overflow");
       window.scrollTo(0, y);

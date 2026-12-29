@@ -2579,7 +2579,8 @@ while the wheel over the dialog's content scrolls that content. With the lock tu
 same wheel and swipe do scroll the page behind the worker's dialog (behind the handler's they
 don't even then). Closing "Discard …?" over a dialog keeps the page still,
 closing both lets it scroll, and an open menu never holds it. A worker's **Edit…** partly above
-the window, clicked where it shows, has the focus again once its dialog closes, and the page
+the window, clicked where it shows, has the focus again once its dialog closes, as does a
+handler's **Change…** drawn again as **Save** closes its dialog, and the page
 never moves; nor do the update banner, stuck to the window's top, and a toast. In a 600 px wide
 window, the wheel doesn't scroll the Documents reader behind a diagram's **Open large**, and
 does with the lock turned off. With scrollbars that take space, opening a dialog moves nothing
