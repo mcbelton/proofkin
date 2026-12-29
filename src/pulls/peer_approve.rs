@@ -387,6 +387,7 @@ pub(crate) mod tests {
             slug: "acme/app".into(),
             repo: None,
             checks: BTreeMap::new(),
+            requester: None,
         }
     }
 }

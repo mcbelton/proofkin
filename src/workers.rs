@@ -38,7 +38,7 @@ mod mcp;
 mod skills;
 
 pub use mcp::{WorkerMcp, WorkerMcpGone, servers, servers_gone};
-pub use skills::{WorkerSkills, instructions, skills_of};
+pub use skills::{WorkerSkills, instructions, skills_left_out, skills_of};
 
 /// Longest role, in characters (it goes into every task's prompt).
 pub const MAX_ROLE_CHARS: usize = 200;

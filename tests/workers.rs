@@ -27,8 +27,8 @@ use proofkin::trust::{DEFAULT_TASKS_PER_HOUR, TrustedPeer};
 use proofkin::ui::{self, UiInfo};
 use proofkin::workers::{self, Launch, Process, Supervisor, Waits, WorkerSpec};
 use proofkin::{
-    Access, Agent, AgentConfig, EndpointAddr, EndpointId, Event, Executor, LlmTask, Network,
-    Profile, Provider, Ran, SecretKey, TaskContext, Ticket,
+    Access, Agent, AgentConfig, EndpointAddr, EndpointId, Event, Executor, ExecutorConfig, LlmTask,
+    Network, Profile, Provider, Ran, SdkExecutor, SecretKey, TaskContext, Ticket,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3049,6 +3049,162 @@ async fn a_workers_next_task_follows_the_skills_it_has_as_its_owner_has_them_the
     agent.shutdown().await;
 }
 
+/// A task of a worker follows only the skills whose sharing reaches the peer that asked for it, by
+/// the owner's allowlist and squads: not by what the worker's own allowlist calls that peer. Its
+/// activity names those left out, and no more of them. The owner's task, and one of a peer of the
+/// owner's own, follow them all.
+#[tokio::test]
+async fn a_workers_task_follows_only_the_skills_shared_with_the_peer_that_asked_for_it() {
+    use proofkin::knowledge::scope::Scope;
+
+    let (ui, agent, _, bridge) = codex_worker_page("sharing-owner").await;
+    let owner = Profile::open("sharing-owner").unwrap();
+    let peers = |peers: &[&str], squads: &[&str]| {
+        let names = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect();
+        Scope::Peers {
+            peers: names(peers),
+            squads: names(squads),
+        }
+    };
+    let all = ["for-own", "for-bob", "for-squad", "for-all"];
+    let text = |name: &str| format!("Words of {name}.");
+    for (name, scope) in [
+        ("for-own", Scope::Own),
+        ("for-bob", peers(&["bob-laptop"], &[])),
+        ("for-squad", peers(&[], &["reviewers"])),
+        ("for-all", Scope::Any),
+    ] {
+        keep_skill(&owner, name, &text(name));
+        owner.skills().set_scope(name, scope).unwrap();
+    }
+    let spec = json!({ "name": "sharing-helper", "providers": ["codex"], "skills": all });
+    let (status, created) = ui.call("POST", "/api/workers", spec).await;
+    assert_eq!(status, 200, "{created}");
+    let helper = Profile::open("sharing-helper").unwrap();
+    std::fs::create_dir_all(helper.data_folder()).unwrap();
+
+    // The worker calls a stranger by the name the owner has for another peer.
+    let (bob_key, stranger_key, tablet_key) = (
+        SecretKey::generate(),
+        SecretKey::generate(),
+        SecretKey::generate(),
+    );
+    let boss = helper.trust().unwrap().peers[0].clone();
+    let known = |name: &str, key: &SecretKey, own: bool| {
+        let mut peer = boss.clone();
+        peer.name = name.into();
+        peer.id = key.public();
+        peer.addrs.clear();
+        peer.own = own;
+        peer
+    };
+    helper
+        .update_trust(|trust| {
+            trust.allow(known("visitor", &bob_key, false));
+            trust.allow(known("bob-laptop", &stranger_key, false));
+            trust.allow(known("my-tablet", &tablet_key, true));
+            Ok(())
+        })
+        .unwrap();
+    owner
+        .update_trust(|trust| {
+            trust.allow(known("bob-laptop", &bob_key, false));
+            Ok(())
+        })
+        .unwrap();
+
+    let executor = SdkExecutor::start(ExecutorConfig {
+        providers: vec![Provider::Codex],
+        bridge_script: bridge.path().join("index.mjs"),
+        profile: helper.clone(),
+    })
+    .await
+    .unwrap();
+    let local = |name: &str, key: SecretKey| {
+        let mut config = AgentConfig::new(name, key);
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+    };
+    let helper_key = helper.identity().unwrap();
+    let mut config = local("sharing-helper", helper_key.clone());
+    config.trust = helper.trust().unwrap();
+    config.shares = helper.shares().unwrap();
+    config.executor = Some(executor);
+    config.worktrees_dir = helper.worktrees_dir();
+    config.owner = helper.config.owner.clone();
+    config.owner_id = Some(agent.id());
+    config.offers_profile = Some(helper.clone());
+    let (worker, _) = Agent::bind(config).await.unwrap();
+    let mut asking = vec![agent];
+    for (name, key) in [
+        ("bob-laptop", bob_key),
+        ("stranger", stranger_key),
+        ("my-tablet", tablet_key),
+    ] {
+        let mut config = local(name, key);
+        config
+            .trust
+            .allow(known("sharing-helper", &helper_key, false));
+        asking.push(Agent::bind(config).await.unwrap().0);
+    }
+    for peer in &asking {
+        peer.connect(worker.addr()).await.unwrap();
+        until("the worker connects", || {
+            peer.peers().iter().any(|p| p.id == worker.id())
+        })
+        .await;
+    }
+    let [boss, bob, stranger, tablet] = asking.as_slice() else {
+        unreachable!()
+    };
+
+    // The skills a task of `peer` follows; its activity names each of the others.
+    let follows = async |peer: &Agent| {
+        let task = LlmTask::new(Provider::Codex, "Fix the title");
+        let mut activity = String::new();
+        let done = peer
+            .send_task(worker.id(), task, None)
+            .unwrap()
+            .keeping_logs()
+            .finish(|progress| activity.push_str(&serde_json::to_string(&progress).unwrap()));
+        let done = tokio::time::timeout(wait(), done).await.unwrap().unwrap();
+        assert!(done.ok, "{done:?}");
+        assert!(done.output.contains("Fix the title"), "{}", done.output);
+        assert!(!activity.contains("Words of"), "{activity}");
+        let (has, left_out): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|name| done.output.contains(&text(name)));
+        for name in &has {
+            assert!(!activity.contains(name), "{name}: {activity}");
+        }
+        for name in left_out {
+            let said = format!("runs without skill '{name}'");
+            assert!(activity.contains(&said), "{said}: {activity}");
+            assert!(!done.output.contains(name), "{name}: {}", done.output);
+        }
+        has
+    };
+
+    assert_eq!(follows(boss).await, all, "its owner");
+    assert_eq!(follows(tablet).await, all, "its owner's own");
+    assert_eq!(follows(bob).await, ["for-bob", "for-all"]);
+    assert_eq!(follows(stranger).await, ["for-all"]);
+
+    let mut squads = SquadStore::default();
+    squads
+        .set("reviewers", vec!["bob-laptop".to_owned()])
+        .unwrap();
+    squads.save(&owner.squads_path()).unwrap();
+    assert_eq!(follows(bob).await, ["for-bob", "for-squad", "for-all"]);
+    assert_eq!(follows(stranger).await, ["for-all"]);
+
+    for peer in asking {
+        peer.shutdown().await;
+    }
+    worker.shutdown().await;
+}
+
 /// The API takes and gives a worker's skills as a list of names. Left out, a new worker has none
 /// and an edit keeps them; an empty list takes them away. One its owner deleted, or made private,
 /// is in `skills_gone` instead until an edit sends `skills`, and doesn't get another edit refused.
@@ -3186,7 +3342,7 @@ async fn a_worker_given_a_tool_a_skill_and_work_iq_together_gets_only_those() {
         assert_eq!(desk["tickets"].tools, [tool]);
         assert_eq!(servers_of("together-helper", "lab"), BTreeMap::new());
         assert_eq!(
-            workers::instructions(&helper).unwrap().unwrap(),
+            workers::instructions(&helper, None).unwrap().unwrap(),
             format!("\n### Skill: {skill}\n{text}\n")
         );
     };

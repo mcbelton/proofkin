@@ -841,6 +841,7 @@ impl Inner {
             ctx = TaskContext::new(Access::ReadOnly, folder.path());
         }
         ctx.sessions = run.sessions.clone();
+        ctx.requester = Some(*id);
         // Past a full queue it is refused, before it counts as admitted.
         let editing = ctx.access >= Access::WorkspaceWrite;
         let (place, ready) = self.queue_task(
@@ -1142,6 +1143,7 @@ impl Inner {
         ask.effort = choice.pick_effort(None)?;
         let mut ctx = TaskContext::new(Access::ReadOnly, &share.path);
         ctx.sessions = self.task_sessions(id, task_id);
+        ctx.requester = Some(*id);
         // What the model is asked: the prompt, with the changes its owner last asked for
         // (`asked`, in round `rounds` of changes).
         let mut base = prompt.clone();
@@ -1152,7 +1154,7 @@ impl Inner {
             let mut tries = 0;
             let (plan, model, filled) = loop {
                 tries += 1;
-                let text = match (tries, &asked) {
+                let mut text = match (tries, &asked) {
                     (1, None) => format!("{}'s model is writing the team plan", self.name),
                     (1, Some(_)) => format!(
                         "{0}'s model is writing the team plan again, with the changes {0} \
@@ -1164,6 +1166,9 @@ impl Inner {
                         self.name
                     ),
                 };
+                for note in executor.notes(&ask, &ctx) {
+                    text.push_str(&format!("; it {note}"));
+                }
                 self.send_progress(id, task_id, Progress::new(Phase::Running, text));
                 let ran = {
                     let _slot = self.take_slot(id, task_id, None).await;
@@ -2211,6 +2216,11 @@ Your task:
             }
             for note in &tool_left_out {
                 log.push(EventKind::Tool, Some(false), note);
+            }
+            if !kept {
+                for note in executor.notes(&prompt, &ctx) {
+                    log.push(EventKind::Tool, Some(false), &note);
+                }
             }
             self.send_progress(id, task_id, progress.clone());
             let activity = (prompt.provider == Provider::Copilot && !task.question_only && !kept)

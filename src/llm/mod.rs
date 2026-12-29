@@ -521,6 +521,9 @@ pub struct TaskContext {
     /// Told what the task's model runs spend their time on: tool calls, model turns (see
     /// [`timing`]). None: nobody asks.
     pub timing: Option<timing::TimingRecorder>,
+    /// The peer that asked for the task: a digital worker follows only the skills whose sharing
+    /// reaches it (see [`crate::workers::instructions`]). None: this agent's own user.
+    pub requester: Option<iroh::EndpointId>,
 }
 
 impl TaskContext {
@@ -532,6 +535,7 @@ impl TaskContext {
             review_files: false,
             sessions: None,
             timing: None,
+            requester: None,
         }
     }
 
@@ -820,6 +824,12 @@ pub trait Executor: Send + Sync {
         self.execute(task, ctx).await
     }
 
+    /// What the task's activity says first of a run of `task` in `ctx`: each skill it leaves
+    /// out, by name only.
+    fn notes(&self, _task: &LlmTask, _ctx: &TaskContext) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The shared provider bridge, if any. It can outlive any one task.
     fn bridge_pid(&self) -> Option<u32> {
         None
@@ -949,6 +959,18 @@ impl Executor for SdkExecutor {
         self.providers.clone()
     }
 
+    fn notes(&self, task: &LlmTask, ctx: &TaskContext) -> Vec<String> {
+        let Some(profile) = self.profile.as_ref().filter(|_| takes_skills(task, ctx)) else {
+            return Vec::new();
+        };
+        // Skills it can't read fail the run itself, which says why.
+        crate::workers::skills_left_out(profile, ctx.requester.as_ref())
+            .unwrap_or_default()
+            .iter()
+            .map(|name| format!("runs without skill '{name}': it isn't shared with its requester"))
+            .collect()
+    }
+
     fn bridge_pid(&self) -> Option<u32> {
         self.bridge.as_ref().and_then(Bridge::pid)
     }
@@ -987,14 +1009,14 @@ impl Executor for SdkExecutor {
         if !ctx.mcp.is_empty() && task.provider == Provider::Codex {
             bail!("Codex tasks can't use MCP servers here; use Copilot or Claude");
         }
-        let mut task = if task.question_only || ctx.review_files {
-            task.clone()
-        } else {
+        let mut task = if takes_skills(task, ctx) {
             let skills = match &self.profile {
-                Some(profile) => crate::workers::instructions(profile)?,
+                Some(profile) => crate::workers::instructions(profile, ctx.requester.as_ref())?,
                 None => None,
             };
             with_skills(skills.as_deref(), with_role(self.role.as_deref(), task))
+        } else {
+            task.clone()
         };
         // The model it asked for, if this agent's owner allows it; else the default. The
         // same for the reasoning effort. A context window the owner doesn't allow runs on
@@ -1102,8 +1124,14 @@ pub fn with_role(role: Option<&str>, task: &LlmTask) -> LlmTask {
     task
 }
 
-/// `task` with `skills`, the text of the skills the agent follows in every task, put in front of
-/// the prompt.
+/// Whether `task` in `ctx` gets the agent's role and skills: not a question alone, nor a
+/// sign-off review.
+fn takes_skills(task: &LlmTask, ctx: &TaskContext) -> bool {
+    !task.question_only && !ctx.review_files
+}
+
+/// `task` with `skills`, the text of the skills the agent follows in it, put in front of the
+/// prompt.
 fn with_skills(skills: Option<&str>, mut task: LlmTask) -> LlmTask {
     if let Some(skills) = skills {
         let instructions = crate::repo_skill::INSTRUCTIONS;

@@ -623,7 +623,8 @@ until you tick it:
 - A folder's **Work IQ server** is for reading, and ticking it also ticks **Uses your Work IQ
   sign-in**. Where the folder offers changes, **It may also make changes in Microsoft 365** is
   a separate choice, and each change still needs your sign-off.
-- **Skills it follows**: your skills, whose instructions go with each of its tasks.
+- **Skills it follows**: your skills, whose instructions go with each of its tasks that a peer
+  they are shared with asked for.
 - **Run a factory agent**: each agent with an active release has **Deploy…**, which opens that
   agent's Deploy. It makes a new worker named after the agent, so a worker you are editing stays
   as it is. An agent with no active release says why.
@@ -689,10 +690,16 @@ What a digital worker is, and what it does:
     it (`--changes`, as in [Work IQ as a tool for tasks](security-model.md#work-iq-as-a-tool-for-tasks-mcpworkiq));
     each change still needs your sign-off, and a plan step's task never makes one.
   - **Skills it follows:** your skills, picked by name from the ones you have (the factory's
-    Configure tab picks them the same way). The worker gets each with every task, as it
-    gets its role. It follows *your* skill by name, so it gets your changes to the skill
+    Configure tab picks them the same way). The worker gets each with every task you give it,
+    as it gets its role. It follows *your* skill by name, so it gets your changes to the skill
     and loses it when you delete it or make it private: the worker then runs without it, and
-    its row marks it *(deleted or private)*.
+    its row marks it *(deleted or private)*. A peer that may give the worker tasks could have it
+    repeat its instructions, so a task follows only the skills whose
+    [sharing](skills.md#who-your-skills-go-to) reaches the peer that asked for it: you and your
+    own peers get each of them; another person's peer gets one shared with any peer, or one that
+    names it or a squad it is in, by the names on *your* allowlist, not the worker's. The task
+    runs without the others, and its activity names them. The same goes for the rounds of a pull
+    request step and for a review the worker does for a peer.
   - **Through the API,** `POST /api/workers` and `PATCH /api/workers/{name}` take `workiq`
     (`true` or `false`), `mcp` (a list of `{"folder", "server", "tools", "changes"}`) and
     `skills` (a list of names). On edit, a field you leave out is kept, and an empty list
@@ -815,8 +822,9 @@ What a digital worker is, and what it does:
   `POST /api/workers` and `PATCH /api/workers/{name}` take their names in `skills`, such as
   `["house-style", "code-review"]`: any that `GET /api/skills` lists, of your own, built in or a
   plugin's. `GET /api/workers` shows them in the same form.
-  - Their text goes into the prompt of every task the worker runs, as its role does, with any
-    skills the task brings. Chat questions get neither.
+  - Their text goes into the prompt of each task the worker runs, as its role does, with any
+    skills the task brings: only those shared with the peer that asked for the task, as
+    described under **Skills it follows** above. Chat questions get neither.
   - The worker keeps the names, not the text. Its next task follows what you changed in a skill,
     or in the list, with no restart.
   - A name you have no skill for is refused, and so is a
