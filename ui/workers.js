@@ -1415,7 +1415,7 @@ onDialogReady("#worker-view-dialog", () => {
   dialog.addEventListener("close", () => {
     const more = document.getElementById(`worker-more-${workerView?.name}`);
     workerView = null;
-    (more ?? $("#add-worker-btn"))?.focus();
+    (more ?? $("#add-worker-btn"))?.focus({ preventScroll: Boolean(more) });
   });
 });
 onDialogReady("#worker-dialog", () => {

@@ -169,8 +169,14 @@ function confirmDialog({ title, body, confirm, cancel = "Cancel", danger = false
     dialog.addEventListener("close", () => {
       name?.stop();
       resolve(dialog.returnValue === "ok");
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
-      else focusFallback?.()?.focus();
+      if (opener instanceof HTMLElement && opener.isConnected) {
+        opener.focus({ preventScroll: true });
+        return;
+      }
+      // The same button drawn again, or in a drawing, leaves the page where it was too (#4551).
+      const back = focusFallback?.();
+      const same = back?.localName === opener?.localName && back?.textContent === opener?.textContent;
+      back?.focus({ preventScroll: same });
     }, { once: true });
     dialog.showModal();
     (name?.field ?? (irreversible ? no : ok)).focus();

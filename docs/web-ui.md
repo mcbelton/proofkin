@@ -2578,8 +2578,9 @@ It also checks that the page stays where it is behind a modal dialog (#4551), at
 the page scrolled down: behind a digital worker's **Edit…** and an inbox handler's **Change…**,
 the wheel and a swipe over the backdrop and Page Down, Page Up, End and Home don't scroll it,
 while the wheel over the dialog's content scrolls that content. With the lock turned off, the
-same wheel and swipe do scroll the page behind the worker's dialog (behind the handler's they
-don't even then). Closing "Discard …?" over a dialog keeps the page still,
+same wheel and swipe do scroll the page behind the worker's dialog; behind the handler's they
+don't even then, so for both it also checks the lock itself: the page's `overflow` is `hidden`
+while the dialog is open, and not before or after. Closing "Discard …?" over a dialog keeps the page still,
 closing both lets it scroll, and an open menu never holds it. A worker's **Edit…** partly above
 the window, clicked where it shows, has the focus again once its dialog closes, as does a
 handler's **Change…** drawn again as **Save** closes its dialog, and the page

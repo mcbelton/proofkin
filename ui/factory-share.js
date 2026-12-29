@@ -857,7 +857,7 @@ function onFactoryCatalogEvent() {
   whenSettingsReady(() => {
     $("#factory-catalog-btn").addEventListener("click", openFactoryCatalog);
     $("#factory-catalog-dialog").addEventListener("close", () => {
-      if (!$("#factory-agent-dialog").open) $("#factory-catalog-btn").focus();
+      if (!$("#factory-agent-dialog").open) $("#factory-catalog-btn").focus({ preventScroll: true });
     });
   });
   onDialogReady("#factory-catalog-dialog", () => {

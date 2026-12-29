@@ -943,7 +943,7 @@ function initSettingsControls() {
   $("#invite-open").addEventListener("click", openInviteDialog);
   $("#add-squad-btn").addEventListener("click", () => openSquadDialog());
   $("#tracker-btn").addEventListener("click", openTrackerDialog);
-  $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus());
+  $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus({ preventScroll: true }));
   $("#workiq-dialog").addEventListener("close", () => focusWorkiq("sign-in"));
   $("#workiq-budget-dialog").addEventListener("close", () => focusWorkiq("budget"));
   $("#share-tasks-dialog").addEventListener("close", () => focusShareTasks(taskLimitFolder));
@@ -1056,8 +1056,10 @@ function init() {
     $("#playbook-form").addEventListener("submit", submitPlaybook);
     $("#playbook-vars").addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
     // Filled in: on to the plan, to review and run it; otherwise back to the opener.
-    $("#playbook-dialog").addEventListener("close", (e) =>
-      $(e.target.returnValue === "filled" ? "#composer-input" : "#playbook-pick").focus());
+    $("#playbook-dialog").addEventListener("close", (e) => {
+      const filled = e.target.returnValue === "filled";
+      $(filled ? "#composer-input" : "#playbook-pick").focus({ preventScroll: !filled });
+    });
   });
   $("#composer-input").addEventListener("input", () => {
     schedulePlanCheck();
@@ -1091,7 +1093,7 @@ function init() {
     $("#board-add-form").addEventListener("change", (e) => { if (e.target.getAttribute("name") === "board-add-which") { syncBoardAddFields(); countBoardAdd(); } });
     $("#board-add-numbers").addEventListener("input", boardAddTyped);
     $("#board-add-cancel").addEventListener("click", () => $("#board-add-dialog").close());
-    $("#board-add-dialog").addEventListener("close", () => { boardAdd.seq += 1; clearTimeout(boardAdd.typing); $("#board-add-btn")?.focus(); });
+    $("#board-add-dialog").addEventListener("close", () => { boardAdd.seq += 1; clearTimeout(boardAdd.typing); $("#board-add-btn")?.focus({ preventScroll: true }); });
   });
   onDialogReady("#tracker-items-dialog", () => {
     $("#tracker-items-close").addEventListener("click", () => $("#tracker-items-dialog").close());
@@ -1112,7 +1114,7 @@ function init() {
     $("#repo-new-dialog").addEventListener("close", () => {
       const back = repoNew.opener;
       repoNew.opener = null;
-      if (back?.isConnected && !back.hidden) back.focus();
+      if (back?.isConnected && !back.hidden) back.focus({ preventScroll: true });
     });
   });
   onDialogReady("#repo-dialog", () => {
@@ -1148,7 +1150,7 @@ function init() {
     $("#peer-limits-cancel").addEventListener("click", () => $("#peer-limits-dialog").close());
     $("#peer-limits-dialog").addEventListener("close", () => {
       const opener = peerLimitsPeer && document.getElementById(peerLimitsPeer.opener);
-      if (opener && focusLost()) opener.focus();
+      if (opener && focusLost()) opener.focus({ preventScroll: true });
     });
     for (const id of Object.values(peerLimitsInputs())) {
       $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
@@ -1159,7 +1161,7 @@ function init() {
     $("#peer-caps-cancel").addEventListener("click", () => $("#peer-caps-dialog").close());
     $("#peer-caps-dialog").addEventListener("close", () => {
       const opener = peerCapsPeer && document.getElementById(peerCapsPeer.opener);
-      if (opener && focusLost()) opener.focus();
+      if (opener && focusLost()) opener.focus({ preventScroll: true });
     });
     for (const [, id] of PEER_CAPS) {
       $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
@@ -1171,7 +1173,7 @@ function init() {
     $("#checks-run-share").addEventListener("change", renderChecksRunList);
     $("#checks-run-dialog").addEventListener("close", () => {
       const opener = checksRunPeer && document.getElementById(checksRunPeer.opener);
-      if (opener && focusLost()) opener.focus();
+      if (opener && focusLost()) opener.focus({ preventScroll: true });
     });
   });
   $("#skills-box").addEventListener("toggle", skillsToggled);
@@ -1180,7 +1182,7 @@ function init() {
     renderKbImportSources();
     $("#kb-import-form").addEventListener("submit", submitKbImport);
     $("#kb-import-cancel").addEventListener("click", () => $("#kb-import-dialog").close());
-    $("#kb-import-dialog").addEventListener("close", () => $("#kb-import-btn").focus());
+    $("#kb-import-dialog").addEventListener("close", () => $("#kb-import-btn").focus({ preventScroll: true }));
     $("#kb-import-sources").addEventListener("change", onKbImportSource);
     for (const id of KB_IMPORT_FIELDS) {
       $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
@@ -1215,7 +1217,7 @@ function init() {
     $("#squad-dialog").addEventListener("close", () => {
       const back = squadOpener?.isConnected ? squadOpener
         : [...document.querySelectorAll("#squad-list button")].find((b) => b.getAttribute("aria-label") === squadOpener?.getAttribute("aria-label"));
-      (back ?? $("#add-squad-btn"))?.focus();
+      (back ?? $("#add-squad-btn"))?.focus({ preventScroll: Boolean(back) });
     });
     $("#squad-form").addEventListener("submit", submitSquad);
   });
@@ -1225,7 +1227,7 @@ function init() {
     $("#project-dialog").addEventListener("close", () => {
       const back = projectOpener?.isConnected ? projectOpener
         : [...document.querySelectorAll("#project-list button")].find((b) => b.getAttribute("aria-label") === projectOpener?.getAttribute("aria-label"));
-      (back ?? $("#add-project-btn"))?.focus();
+      (back ?? $("#add-project-btn"))?.focus({ preventScroll: Boolean(back) });
     });
     $("#project-form").addEventListener("submit", submitProject);
   });
@@ -1262,7 +1264,7 @@ function init() {
   $("#add-monitor-btn").addEventListener("click", openMonitorDialog);
   onDialogReady("#monitor-dialog", () => {
     $("#monitor-cancel").addEventListener("click", () => $("#monitor-dialog").close());
-    $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus());
+    $("#monitor-dialog").addEventListener("close", () => $("#add-monitor-btn").focus({ preventScroll: true }));
     $("#monitor-form").addEventListener("submit", submitMonitor);
     $("#monitor-share").addEventListener("change", renderMonitorChecks);
     $("#monitor-check").addEventListener("change", renderMonitorCommand);
@@ -1382,7 +1384,7 @@ function init() {
       const label = grantOpener?.getAttribute("aria-label");
       const back = grantOpener?.isConnected ? grantOpener
         : label ? [...document.querySelectorAll("#trust-list button")].find((b) => b.getAttribute("aria-label") === label) : null;
-      (back ?? $("#add-peer-btn"))?.focus();
+      (back ?? $("#add-peer-btn"))?.focus({ preventScroll: Boolean(back) });
     });
     $("#add-form").addEventListener("submit", submitAdd);
     $("#add-delegate").addEventListener("change", syncDelegateFields);
@@ -1397,7 +1399,7 @@ function init() {
     $("#invite-cancel").addEventListener("click", () => $("#invite-dialog").close());
     $("#invite-dialog").addEventListener("close", () => {
       clearInviteCommand();
-      if (!authLost && !settingsTemplate()) $("#invite-open")?.focus();
+      if (!authLost && !settingsTemplate()) $("#invite-open")?.focus({ preventScroll: true });
     });
     $("#invite-add-folder").addEventListener("click", (e) => addInviteRow("folder", e.currentTarget));
     $("#invite-add-check").addEventListener("click", (e) => addInviteRow("check", e.currentTarget));

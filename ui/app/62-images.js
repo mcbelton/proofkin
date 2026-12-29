@@ -468,8 +468,8 @@ async function openImageView(image, opener) {
   img.removeAttribute("src");
   if (!dialog.open) {
     dialog.addEventListener("close", () => {
-      if (opener?.isConnected) opener.focus();
-      else if (opener?.id) document.getElementById(opener.id)?.focus();
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      else if (opener?.id) document.getElementById(opener.id)?.focus({ preventScroll: true });
     }, { once: true });
     dialog.showModal();
   }

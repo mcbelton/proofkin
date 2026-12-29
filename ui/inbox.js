@@ -1075,8 +1075,9 @@ function inboxWaitingAnswers() {
  * fallback (what a proposal or a follow says it ended as), else to the row's first control, or
  * to the panel's heading once the row is gone; a field disabled while its request runs gets
  * it back once it is enabled again, with the caret where it was (a busy button keeps it: it is
- * only aria-disabled, #2670). */
-function renderInbox({ restored = [] } = {}) {
+ * only aria-disabled, #2670). With `still`, as a dialog closes, a control that gets the focus
+ * back doesn't scroll the page (#4551). */
+function renderInbox({ restored = [], still = false } = {}) {
   // The Needs you strip lists the requests that wait on you (ui/app/27-needs-you.js), whether or
   // not the Inbox's page is on this page.
   if (typeof renderNeedsYou === "function") renderNeedsYou();
@@ -1219,7 +1220,7 @@ function renderInbox({ restored = [] } = {}) {
     inboxState.refocus = kept;
     return;
   }
-  (target ?? $("#inbox-h")).focus();
+  (target ?? $("#inbox-h")).focus({ preventScroll: still && Boolean(target) });
   if (target && kept.caret && target.dataset.inboxFocus === kept.key) target.setSelectionRange?.(...kept.caret);
 }
 
@@ -2163,7 +2164,7 @@ function initInboxSnooze() {
     inboxState.snoozing = null;
     if (!target || inboxState.snoozeSent) return;
     const opener = target.opener?.isConnected && !target.opener.hidden ? target.opener : null;
-    (opener ?? $(`#inbox-panel [data-row="${target.ids[0]}"]`) ?? $("#inbox-h")).focus();
+    (opener ?? $(`#inbox-panel [data-row="${target.ids[0]}"]`) ?? $("#inbox-h")).focus({ preventScroll: Boolean(opener) });
   });
 }
 
@@ -6487,7 +6488,8 @@ function initInboxAssigned() {
     $("#inbox-assigned-dialog").addEventListener("close", () => {
       const opener = inboxState.assignedOpener;
       inboxState.assignedOpener = null;
-      (opener?.isConnected && !opener.hidden ? opener : $("#inbox-assigned-h"))?.focus();
+      const back = opener?.isConnected && !opener.hidden ? opener : null;
+      (back ?? $("#inbox-assigned-h"))?.focus({ preventScroll: Boolean(back) });
     });
   });
 }
@@ -6542,9 +6544,9 @@ function initInboxHandlers() {
       // Opened from an Inbox group's fix (#2893): back to it, drawn again with what was saved.
       const group = opener?.closest?.("[data-group]")?.dataset.group;
       if (group) {
-        renderInbox();
+        renderInbox({ still: true });
         const fix = $(`#inbox-list [data-group="${group}"] [data-inbox-focus="fix"]`);
-        (fix ?? $(`#inbox-list [data-row="group:${group}"]`) ?? $("#inbox-h"))?.focus();
+        (fix ?? $(`#inbox-list [data-row="group:${group}"]`) ?? $("#inbox-h"))?.focus({ preventScroll: Boolean(fix) });
         return;
       }
       const target = change(saved) || (opener?.isConnected ? opener : null) || change(editing) || $("#inbox-handler-add");
@@ -6629,7 +6631,7 @@ function initInbox() {
       inboxState.editing = null;
       const opener = inboxState.opener?.isConnected ? inboxState.opener
         : [...document.querySelectorAll("#github [data-inbox-settings]")].find((b) => b.dataset.inboxSettings === name);
-      opener?.focus();
+      opener?.focus({ preventScroll: true });
     });
   });
   if ($("#inbox-handler-dialog")) initInboxHandlers();

@@ -54,9 +54,11 @@ const { $, Event, answer, context, document, load, navigate, pageErrors, settle 
   assert.equal(document.activeElement, name);
   const options = $("#invite-effort").options.length;
   assert.ok(options > 1);
+  document.scrolledTo = null;
   name.dispatchEvent(new Event("keydown", { key: "Escape", bubbles: true }));
   assert.ok(!$("#invite-dialog").open);
   assert.equal(document.activeElement, open);
+  assert.equal(document.scrolledTo, null, "the page behind it stays where it was (#4551)");
   open.click();
   name.value = "laptop";
   $("#invite-cancel").click();

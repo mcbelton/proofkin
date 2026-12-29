@@ -545,9 +545,9 @@ function initRepoSkill() {
     clearTimeout(repoSkill.diffTimer);
     const name = repoSkill.repo?.name ?? "";
     const back = repoSkill.opener?.isConnected ? repoSkill.opener
-      : document.querySelector(`#github [data-repo-skill="${CSS.escape(name)}"]`) ?? $("#link-repo-btn");
+      : document.querySelector(`#github [data-repo-skill="${CSS.escape(name)}"]`);
     repoSkill.opener = null;
-    back?.focus();
+    (back ?? $("#link-repo-btn"))?.focus({ preventScroll: Boolean(back) });
   });
 }
 
@@ -912,8 +912,8 @@ function initRepoLessons() {
   $("#repo-lessons-dialog").addEventListener("close", () => {
     const name = repoLessons.repo?.name ?? "";
     const back = repoLessons.opener?.isConnected ? repoLessons.opener
-      : document.querySelector(`#github [data-repo-lessons="${CSS.escape(name)}"]`) ?? $("#link-repo-btn");
+      : document.querySelector(`#github [data-repo-lessons="${CSS.escape(name)}"]`);
     repoLessons.opener = null;
-    back?.focus();
+    (back ?? $("#link-repo-btn"))?.focus({ preventScroll: Boolean(back) });
   });
 }

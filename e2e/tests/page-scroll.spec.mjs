@@ -152,7 +152,7 @@ test.describe("behind a modal dialog", () => {
   /** Each dialog: `ready` shows its opener and returns it; `title`, `content` (in what scrolls),
    * `field` and `cancel` are parts of it. `needsLock`: whether the wheel or a swipe over its
    * backdrop scrolls the page without the lock. Measured in Edge, the handler's doesn't, probably
-   * as the dialog itself is `overflow: hidden`: there, only the worker's shows the lock at work. */
+   * as the dialog itself is `overflow: hidden`: there, only expectLocked shows the lock is on. */
   const WORKER_DIALOG = {
     name: "Edit… of a digital worker", id: "worker-dialog", title: "#worker-h", content: 'label[for="worker-role"]',
     field: "#worker-role", cancel: "#worker-cancel", needsLock: true,
@@ -264,6 +264,13 @@ test.describe("behind a modal dialog", () => {
     await wheelAtEdge(page);
   }
 
+  /** Checks whether the page is locked, as `html:has(dialog:modal)` in ui/app.css has it: fails
+   * without that rule, whatever the dialog's own style does with a wheel or a swipe. */
+  async function expectLocked(page, locked) {
+    const overflow = await page.evaluate(() => getComputedStyle(document.documentElement).overflowY);
+    expect(overflow === "hidden", `the page is locked (its overflow is ${overflow})`).toBe(locked);
+  }
+
   /** Turns the lock off, and checks that `move` then scrolls the page from `at`: it is the lock
    * that kept it still. Then puts both back. */
   async function expectScrollsUnlocked(page, at, move) {
@@ -289,8 +296,10 @@ test.describe("behind a modal dialog", () => {
       const opener = await dialog.ready(page);
       const at = await scrollDownTo(page, opener);
       const box = page.locator(`#${dialog.id}`);
+      await expectLocked(page, false);
       await opener.click();
       await expect(box).toBeVisible();
+      await expectLocked(page, true);
       expect((await settled(page)).page, "once the dialog opened").toBe(at);
 
       await wheelOverBackdrop(page, dialog.id);
@@ -321,6 +330,7 @@ test.describe("behind a modal dialog", () => {
 
       await box.locator(dialog.cancel).click();
       await expect(box).toBeHidden();
+      await expectLocked(page, false);
       expect((await settled(page)).page, "once the dialog closed").toBe(at);
       await expectPageScrolls(page, at);
     });
@@ -335,6 +345,7 @@ test.describe("behind a modal dialog", () => {
         const at = await scrollDownTo(page, opener);
         await opener.click();
         await expect(page.locator(`#${dialog.id}`)).toBeVisible();
+        await expectLocked(page, true);
         const swipe = async () => {
           await expectBackdropAt(page, dialog.id, SWIPE);
           await swipeAtEdge(page);

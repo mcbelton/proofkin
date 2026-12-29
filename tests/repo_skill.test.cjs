@@ -186,6 +186,7 @@ const shown = (more = {}) => ({ name: "app", saved, draft: null, repository, ...
       branch: "proofkin/skill-app-dev-1", updated: true,
     }),
   });
+  document.scrolledTo = null;
   submitted = fire(form, "submit");
   await submitted;
   assert.equal(requests.splice(0).length, 1);
@@ -196,6 +197,7 @@ const shown = (more = {}) => ({ name: "app", saved, draft: null, repository, ...
   }]);
   assert.equal($("#repo-skill-dialog").open, false);
   assert.equal(document.activeElement, opener);
+  assert.equal(document.scrolledTo, null, "the page behind it stays where it was (#4551)");
 
   // A name that can't be one is refused before anything is sent, in the name field.
   answer = () => ({ body: shown() });
