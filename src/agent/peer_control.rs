@@ -1595,6 +1595,7 @@ mod tests {
             opening_warning: None,
             conflicts: None,
             log: None,
+            reporter: Default::default(),
         };
         worker
             .inner

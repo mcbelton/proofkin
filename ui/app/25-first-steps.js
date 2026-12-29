@@ -1256,6 +1256,9 @@ function premiumText(premium) {
 }
 
 function taskActivityNode(activity) {
+  // Only how long its machine slept, as for a pull request step that waits: no model's work.
+  if (activity.slept_secs != null && !activity.tool_calls && !activity.edits
+    && !activity.checks?.length && !activity.note && !activity.idle_secs) return [];
   const count = (value, word) => `${value} ${word}${value === 1 ? "" : "s"}`;
   const parts = [activity.edits
     ? `${count(activity.files.length, "file")} changed (${count(activity.edits, "edit")})`
@@ -2058,7 +2061,9 @@ function taskNode(t, planGoing = false) {
     node.append(el("div", { class: "task-actions" },
       pauseOffer ? pauseButton(t.plan, t.step, pauseOffer) : null,
       holdOffer ? pauseButton(t.plan, t.step, holdOffer) : null,
-      moveOffer ? moveStepButton(t) : null));
+      moveOffer ? moveStepButton(t) : null,
+      // Last, so that no other button moves as it comes and goes (#4360).
+      moveOffer ? restartAttemptNodes(t) : null));
   }
   // A check left to CI at opening still matters after the placement note has expired.
   const note = t.status === "running" && pullPastPlacement(t) ? t.progress?.opening_warning : t.note;
@@ -2938,6 +2943,138 @@ function moveStepButton(t, chip = false) {
   }, chip ? "Move…" : "Move to…");
 }
 
+/** How long a running step's model must have been silent for its card to offer Restart attempt
+ * (#4360). */
+const RESTART_ATTEMPT_SILENT_SECS = 10 * 60;
+
+/** What was asked of Restart attempt, by step (`7:build`): `at`, when, and `busy` while its
+ * request runs, else the refusal (`error`) if it was refused. Kept here, as the cards are drawn
+ * again meanwhile. */
+function restartAsks() {
+  restartAsks.byStep ??= new Map();
+  return restartAsks.byStep;
+}
+
+/** When the silence plan step `t`'s peer last reported began, in ms, or null if it reports none.
+ * It counts back from when that report was first seen: counted from now, the silence of a peer
+ * that stopped reporting would begin later each time its card is drawn. */
+function stepSilentSince(t) {
+  stepSilentSince.byStep ??= new Map();
+  const key = `${t.plan}:${t.step}`;
+  const { attempt, activity } = t.progress ?? {};
+  if (typeof activity?.silent_secs !== "number") {
+    stepSilentSince.byStep.delete(key);
+    return null;
+  }
+  const report = JSON.stringify([attempt, activity]);
+  let seen = stepSilentSince.byStep.get(key);
+  if (seen?.report !== report) {
+    seen = { report, since: Date.now() - activity.silent_secs * 1000 };
+    stepSilentSince.byStep.set(key, seen);
+  }
+  return seen.since;
+}
+
+/** Since when running plan step `t` has been silent for long enough to restart its attempt, in
+ * ms; null when it hasn't. Only its peer's `silent_secs` says so: a long `idle_secs` alone may
+ * be a tool call at work. */
+function restartSilentSince(t) {
+  const since = stepSilentSince(t);
+  if (since === null || t.progress.activity.silent_secs < RESTART_ATTEMPT_SILENT_SECS) return null;
+  if (!stepMovable(t) || !stepStarted(t) || shownStatus(t) !== "running" || t.target.startsWith("#")) return null;
+  return since;
+}
+
+/** Whether plan step `t`'s card offers Restart attempt. A silence that began before a restart
+ * the boss accepted is the stopped attempt's: it isn't offered again for that one. */
+function restartOffered(t) {
+  const since = restartSilentSince(t);
+  if (since === null) return false;
+  const ask = restartAsks().get(`${t.plan}:${t.step}`);
+  return !ask || ask.busy || Boolean(ask.error) || since > ask.at;
+}
+
+/** Restart attempt on running plan step `t`'s card, with the refusal of the last one asked for
+ * in this silence; none while its model isn't silent for long. */
+function restartAttemptNodes(t) {
+  if (!restartOffered(t)) return [];
+  const key = `${t.plan}:${t.step}`;
+  const ask = restartAsks().get(key);
+  const said = ask?.busy ? "Restarting…" : "Restart attempt";
+  const refused = ask?.error && restartSilentSince(t) <= ask.at ? ask.error : null;
+  return [
+    el("button", {
+      type: "button", class: "btn small", "data-icon": "refresh", "data-move": `restart:${key}`,
+      title: `This attempt has been silent for a while: stop it on ${peerShown(stepPeer(t))} and start it over there`,
+      "aria-label": `${said}: step ${t.step}`,
+      ...drawnBusy(ask?.busy),
+      onclick: () => restartAttempt(t),
+    }, said),
+    refused ? el("p", { class: "form-error", role: "alert", text: refused }) : null,
+  ];
+}
+
+/** Stops running plan step `t`'s silent attempt and starts it over on the same peer (#4360),
+ * after asking: a move to the peer it runs on. Nothing is sent if, once confirmed, the step has
+ * ended, moved or is active again. A refusal shows on its card in the server's words, or in a
+ * toast when the card no longer offers it. */
+async function restartAttempt(t) {
+  const key = `${t.plan}:${t.step}`;
+  const asks = restartAsks();
+  if (asks.get(key)?.busy) return;
+  const peer = peerShown(stepPeer(t));
+  if (!(await confirmDialog({
+    title: `Restart the attempt of step ${t.step}?`,
+    body: t.pull_request
+      ? `${peer} stops the step's round in progress now, and the step goes on there. A review or CI-fix round goes on from what it changed and hasn't committed; a conflict round's changes are dropped. Pull request #${t.pull.number} stays open.`
+      : `${peer} stops the attempt now, dropping what it hasn't committed. The step starts over on ${peer}, in the same folder. The plan's other steps go on.`,
+    confirm: "Restart attempt",
+    danger: true,
+    irreversible: true,
+    focusFallback: () => document.querySelector(`[data-move="${CSS.escape(`restart:${key}`)}"]`)
+      ?? document.getElementById(`task-${t.id}`),
+  }))) return;
+  const current = () => state.tasks.find((s) => s.id === t.id);
+  const step = current();
+  if (asks.get(key)?.busy) return;
+  if (!step || stepPeer(step) !== stepPeer(t) || !restartOffered(step)) {
+    toast(`Step ${t.step} ended, moved or is active again, so its attempt wasn't restarted.`);
+    return;
+  }
+  const at = Date.now();
+  asks.set(key, { at, busy: true });
+  renderTasks();
+  let error = null;
+  try {
+    const result = await api(`/api/plans/${t.plan}/steps/${encodeURIComponent(t.step)}/move`, {
+      method: "POST", body: JSON.stringify({ to: stepGoesTo(step), when: "now" }),
+    });
+    if (result.message) toast(result.message);
+  } catch (err) {
+    error = err.message;
+  }
+  asks.set(key, { at, error });
+  const after = current();
+  if (error && !(after && restartOffered(after))) toast(error, "error");
+  renderTasks();
+}
+
+/** The id of the card whose Restart attempt in `list` has the focus, if one has. */
+function restartFocused(list) {
+  const active = document.activeElement;
+  if (!active?.getAttribute?.("data-move")?.startsWith("restart:") || !list.contains(active)) return null;
+  return active.closest("[data-task]")?.getAttribute("id") ?? null;
+}
+
+/** Restart attempt goes as its step is active again or ends: the focus it had goes to its card
+ * `id`, or, that hidden or gone, to the heading of Tasks. */
+function restartRefocus(id) {
+  const lost = () => focusLost() || !document.activeElement.isConnected;
+  if (!id || !lost()) return;
+  document.getElementById(id)?.focus({ preventScroll: true });
+  if (lost()) $("#tasks-h").focus({ preventScroll: true });
+}
+
 /** Whether the Move dialog's step runs on its peer: as the boss says how far it got (#1600),
  * else as its card says (#1309). */
 function moveRunning() {
@@ -3229,6 +3366,7 @@ function drawTaskList() {
   // A group's toggle keeps the focus when the list is drawn again, as a card's checkbox does.
   const focusedPick = taskClearFocused(list);
   const focusedGroup = typeof taskGroupsFocused === "function" ? taskGroupsFocused(list) : null;
+  const focusedRestart = restartFocused(list);
   if (!state.tasks.length) {
     list.replaceChildren(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
@@ -3274,6 +3412,7 @@ function drawTaskList() {
   taskCardsPrune(state.tasks, plans);
   // The checkbox that had the focus has it again, its card now on the page, wherever it moved.
   taskClearRefocus(list, focusedPick);
+  restartRefocus(focusedRestart);
   // Select failed and Clear finished act on the cards shown.
   renderTaskClearHead(state.tasks, grouped?.shown ?? null);
   renderTaskClearBar();

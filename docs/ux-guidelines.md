@@ -1280,6 +1280,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | --- | --- | --- |
 | Clear finished tasks; clear the tasks shown; clear selected | Recoverable | New 10-minute window: `POST /api/tasks/restore` puts them back (the window lives in memory, so a restart ends it early) |
 | Stop step; pause step and stop its round | Unrecoverable | The step's work so far, or its uncommitted changes, is dropped |
+| Restart attempt | Unrecoverable | What the attempt hasn't committed is dropped |
 | Stop and open Resume | Unrecoverable | Stops the current run |
 | Stop step (refuse to share a topic) | Unrecoverable | The step fails |
 | Delete branch | Unrecoverable | The branch is gone |

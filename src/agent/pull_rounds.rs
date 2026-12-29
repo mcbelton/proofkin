@@ -5047,6 +5047,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let counts_files = matches!(work, PullTask::Ci(..) | PullTask::Reviews(..));
         // How far the last run got, when it timed out and the next run goes on (#1677).
         let mut resumed: Option<String> = None;
+        // Why the last run ended, when its model stopped answering (#4360).
+        let mut silent: Option<String> = None;
         if !grants.is_empty()
             && let Some(asks) = self.pull_asks(id, task_id)
         {
@@ -5079,14 +5081,23 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     Some(resumed) => format!("the model is {action}, {resumed}"),
                     None => format!("the model is {action}"),
                 };
-                let progress = Progress {
+                let text = match silent.take() {
+                    Some(why) => format!("{round} · {why}; attempt {used} of {attempts} starts"),
+                    None => format!("{round} · attempt {used} of {attempts}: {doing}"),
+                };
+                let mut progress = Progress {
                     attempt: Some(used),
                     attempts: Some(attempts),
-                    ..Progress::new(
-                        Phase::Running,
-                        format!("{round} · attempt {used} of {attempts}: {doing}{rust_progress}"),
-                    )
+                    ..Progress::new(Phase::Running, format!("{text}{rust_progress}"))
                 };
+                let copilot = provider == Provider::Copilot;
+                let reporter = ActivityReporter::logging(log.clone());
+                let reporter = if copilot {
+                    reporter
+                } else {
+                    reporter.without_events()
+                };
+                self.report_sleeps_to(id, task_id, Some(reporter.clone()));
                 let answered = handed.as_mut().and_then(|handed| {
                     let answer = handed.answer.take()?;
                     let whose = match &handed.stopped {
@@ -5117,13 +5128,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         log.push(EventKind::Tool, Some(false), &note);
                     }
                     self.send_progress(id, task_id, progress.clone());
-                    let activity = (provider == Provider::Copilot)
-                        .then(|| ActivityReporter::logging(log.clone()));
+                    // Only Copilot reports what its model does.
+                    let activity = copilot.then(|| reporter.clone());
                     let started = std::time::Instant::now();
-                    let ran = if let Some(activity) = &activity {
-                        activity
-                            .during(
-                                executor.execute_with_activity(&task, &ctx, Some(activity)),
+                    let ran = loop {
+                        let ran = reporter
+                            .during_limited(
+                                executor.execute_with_activity(&task, &ctx, Some(&reporter)),
                                 |activity| {
                                     self.send_progress(
                                         id,
@@ -5135,10 +5146,45 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                                     );
                                 },
                             )
-                            .await
-                    } else {
-                        executor.execute(&task, &ctx).await
+                            .await;
+                        // A session that didn't answer after a sleep: the attempt starts over
+                        // on what it left, without using a try (#4360).
+                        let Err(error) = &ran else {
+                            break ran;
+                        };
+                        if !reporter.starts_over(error) {
+                            break ran;
+                        }
+                        self.workspaces.end_session(&wt.path);
+                        let why = format!("{error:#}");
+                        let changes = self.round_changes(wt, task_id).await;
+                        let (checks, notes) = reporter.handoff();
+                        task.prompt = crate::evidence::resume_prompt(
+                            &task.prompt,
+                            &why,
+                            changes.as_deref(),
+                            &checks,
+                            &notes,
+                        );
+                        let text = super::tasks::started_over(&why, (used, attempts));
+                        progress.text = format!("{round} · {text}{rust_progress}");
+                        self.send_progress(
+                            id,
+                            task_id,
+                            Progress {
+                                activity: Some(reporter.summary()),
+                                ..progress.clone()
+                            },
+                        );
                     };
+                    // A session that stopped answering: what it left running goes before
+                    // anything else works in its folder.
+                    if let Err(error) = &ran
+                        && error.is::<crate::llm::ModelSilent>()
+                    {
+                        self.workspaces.end_session(&wt.path);
+                        silent = Some(format!("{error:#}"));
+                    }
                     let ran = match ran {
                         Ok(ran) => ran,
                         // Its work so far is kept (#1677): its next run goes on from it, or,
@@ -5181,6 +5227,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                                 &notes,
                             );
                             continue;
+                        }
+                        // As a timeout does, it leaves its work to the round's next try (#4360).
+                        Err(error) if used == attempts && error.is::<crate::llm::ModelSilent>() => {
+                            let files = left_count(wt, counts_files).await;
+                            let why = "the model session stopped answering";
+                            let stop = kept_for_next_try(here.as_deref(), why, files);
+                            return Err(MachineStop(stop).into());
                         }
                         Err(error) if used < attempts => {
                             retry.failures.push(MODEL_UNFINISHED.to_owned());
@@ -5600,10 +5653,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             unreachable!("both attempts return or retry")
         };
-        if let Some(limit) = pinned.and_then(|p| p.budgets.timeout_secs) {
-            match tokio::time::timeout(Duration::from_secs(limit), work).await {
-                Ok(done) => done,
-                Err(_) => {
+        let done = if let Some(limit) = pinned.and_then(|p| p.budgets.timeout_secs) {
+            // In awake time: waking never ends a round for the time its machine slept.
+            match crate::awake::timeout(Duration::from_secs(limit), work).await {
+                Some(done) => done,
+                None => {
                     let why = format!("the model's {label} task reached the agent's time limit");
                     let files = left_count(wt, counts_files).await;
                     Err(MachineStop(kept_for_next_try(here.as_deref(), &why, files)).into())
@@ -5611,7 +5665,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
         } else {
             work.await
-        }
+        };
+        // The step waits for its pull request now: its machine's sleeps are no attempt's, but
+        // its timeout leaves them out all the same.
+        self.report_sleeps_to(id, task_id, None);
+        done
     }
 
     /// What `wt` changed so far, for the prompt of a model that goes on from it: none when
@@ -8524,6 +8582,10 @@ mod tests {
         timeouts: usize,
         edits: bool,
         gate: Option<Arc<tokio::sync::Notify>>,
+        /// Told when a run that would time out falls silent instead (#4360).
+        silent: Option<Arc<tokio::sync::Notify>>,
+        /// Whether its sessions answer a probe after a sleep.
+        answers: bool,
         seen: std::sync::Mutex<Vec<(String, String)>>,
     }
 
@@ -8533,6 +8595,8 @@ mod tests {
                 timeouts,
                 edits,
                 gate,
+                silent: None,
+                answers: true,
                 seen: std::sync::Mutex::default(),
             }
         }
@@ -8542,6 +8606,18 @@ mod tests {
     impl crate::llm::Executor for Staller {
         fn providers(&self) -> Vec<Provider> {
             vec![Provider::Copilot]
+        }
+
+        async fn execute_with_activity(
+            &self,
+            task: &LlmTask,
+            ctx: &TaskContext,
+            activity: Option<&ActivityReporter>,
+        ) -> Result<Ran> {
+            let answers = self.answers;
+            let _probed =
+                activity.map(|activity| activity.probed_by(move || async move { answers }));
+            self.execute(task, ctx).await
         }
 
         async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
@@ -8556,6 +8632,10 @@ mod tests {
                 if self.edits {
                     std::fs::write(&file, format!("{held}run {run}\n"))?;
                     std::fs::write(ctx.workspace.join(format!("b{run}.txt")), "added\n")?;
+                }
+                if let Some(silent) = &self.silent {
+                    silent.notify_one();
+                    std::future::pending::<()>().await;
                 }
                 return Err(crate::llm::ModelTimeout("timed out after 3600s".to_owned()).into());
             }
@@ -9114,6 +9194,105 @@ mod tests {
             "its commit holds both runs' edits"
         );
         assert_eq!(fx.file_in(&fixed.tree, "b1.txt"), "added\n");
+        drop(wt);
+        fx.agent.shutdown().await;
+    }
+
+    /// #4360: a round's run whose model falls silent ends after 25 minutes, and its next run
+    /// goes on from its edits, with the reason on the card. On the last run, the round stops
+    /// for the machine, as when its model times out, and its next try applies those edits.
+    #[tokio::test]
+    async fn a_round_whose_model_falls_silent_goes_on_in_its_next_run_and_says_why() {
+        const WHY: &str = "no activity for 25 min: the model session stopped answering";
+        for silent_runs in [1, 2] {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let silent = Arc::new(tokio::sync::Notify::new());
+            let mut model = Staller::new(silent_runs, true, Some(Arc::clone(&gate)));
+            model.silent = Some(Arc::clone(&silent));
+            let fx = TimingOut::new(model).await;
+            let (wt, carried) = fx.worktree().await;
+            let mut retry = RetryRound::default();
+            let running = fx.run(&wt, &mut retry, carried);
+            let watching = async {
+                for _ in 0..silent_runs {
+                    silent.notified().await;
+                    crate::llm::tests::pass_the_silence_limit().await;
+                }
+                while !fx.card().contains("attempt 2 of 2") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                gate.notify_one();
+                fx.card()
+            };
+            let (ran, card) = tokio::join!(running, watching);
+            assert_eq!(
+                card,
+                format!("CI fix 1 of 2 · {WHY}; attempt 2 of 2 starts")
+            );
+            let seen = fx.model.seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            assert_eq!(seen[1].1, "one\nrun 1\n", "the first run's edits were kept");
+            assert!(seen[1].0.contains(WHY), "{}", seen[1].0);
+            match ran {
+                Ok(fixed) => {
+                    assert_eq!(silent_runs, 1);
+                    let fixed = fx.file_in(&fixed.tree, "a.txt");
+                    assert_eq!(fixed, "one\nrun 1\nfinished\n");
+                    drop(wt);
+                }
+                Err(error) => {
+                    assert_eq!(silent_runs, 2, "{error:#}");
+                    assert!(error.is::<MachineStop>(), "{error:#}");
+                    // The worktree goes as the try ends, handing on what it left.
+                    drop(wt);
+                    assert_eq!(
+                        TimingOut::waiting_card(&mut retry, &error),
+                        "the last try stopped for the machine: the model session stopped \
+                         answering; the next try goes on from its 3 changed files"
+                    );
+                    let (wt, carried) = fx.worktree().await;
+                    let carried = carried.expect("the next try goes on with those edits");
+                    let fixed = fx.run(&wt, &mut retry, Some(carried)).await.unwrap();
+                    let fixed = fx.file_in(&fixed.tree, "a.txt");
+                    assert_eq!(fixed, "one\nrun 1\nrun 2\nfinished\n");
+                    drop(wt);
+                }
+            }
+            fx.agent.shutdown().await;
+        }
+    }
+
+    /// #4360: a round whose model's session doesn't answer after the machine slept starts its
+    /// attempt over on the work it left, without using a try.
+    #[tokio::test]
+    async fn a_round_whose_session_froze_in_a_sleep_starts_its_attempt_over_without_a_try() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let silent = Arc::new(tokio::sync::Notify::new());
+        let mut model = Staller::new(1, true, Some(Arc::clone(&gate)));
+        model.silent = Some(Arc::clone(&silent));
+        model.answers = false;
+        let fx = TimingOut::new(model).await;
+        let (wt, carried) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        let running = fx.run(&wt, &mut retry, carried);
+        let watching = async {
+            silent.notified().await;
+            crate::llm::tests::sleep_through(Duration::from_secs(7 * 60 * 60)).await;
+            while !fx.card().contains("new session") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            gate.notify_one();
+            fx.card()
+        };
+        let (ran, card) = tokio::join!(running, watching);
+        assert_eq!(
+            card,
+            "CI fix 1 of 2 · the machine slept and the model session didn't answer; attempt 1 of \
+             2 goes on in a new session"
+        );
+        let fixed = fx.file_in(&ran.unwrap().tree, "a.txt");
+        assert_eq!(fixed, "one\nrun 1\nfinished\n");
+        assert_eq!(fx.model.seen.lock().unwrap().len(), 2);
         drop(wt);
         fx.agent.shutdown().await;
     }

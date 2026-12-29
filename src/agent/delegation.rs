@@ -1,8 +1,11 @@
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail, ensure};
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use iroh::EndpointId;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -289,10 +292,11 @@ impl CancelOnDrop {
     }
 
     /// Its requester stopped it to hand it on (#1600): it holds its peer's upgrade off no more
-    /// (#2898).
-    fn handing_on(&self) {
+    /// (#2898). `stops_first`: it starts again on that peer once it stopped there (#4360).
+    fn handing_on(&self, stops_first: bool) {
         if let Some(task) = self.inner.pending.lock().unwrap().get_mut(&self.task_id) {
             task.pull.handed = true;
+            task.pull.stops_first = stops_first;
         }
     }
 }
@@ -455,11 +459,17 @@ pub struct Delegation {
     pub(super) reply: oneshot::Receiver<Result<Delivered, String>>,
     pub(super) progress: mpsc::UnboundedReceiver<Progress>,
     pause: Option<watch::Receiver<bool>>,
-    hand_over: Option<oneshot::Receiver<()>>,
+    /// Tells it to stop, and whether to start again on the same peer (see
+    /// [`Delegation::stopping`]).
+    hand_over: Option<StopAsked>,
     /// Whether its caller keeps its attempts' activity logs (#2783), so it is given what its
     /// peer sends only to carry one too.
     logs: bool,
 }
+
+/// The stops asked of a [`Delegation`], each with whether its task starts again on the same
+/// peer.
+type StopAsked = BoxStream<'static, bool>;
 
 /// How often a paused pull request step tells its peer again that it is paused (or, once
 /// resumed, that it isn't), for a peer that reconnected or restarted meanwhile.
@@ -495,7 +505,24 @@ impl Delegation {
     /// which hands on a review or CI-fix round in progress ([`Delivered::round`]).
     #[must_use]
     pub fn handing_over(mut self, stop: oneshot::Receiver<()>) -> Self {
-        self.hand_over = Some(stop);
+        let stop = futures_util::stream::once(stop);
+        self.hand_over = Some(
+            stop.filter_map(|stop| std::future::ready(stop.ok().map(|()| false)))
+                .boxed(),
+        );
+        self
+    }
+
+    /// A task its requester may stop to move it, as [`Delegation::handing_over`] says, or, when
+    /// `stop` says `true`, to start it again on the same peer (#4360). Then
+    /// [`Delegation::finish`] waits for its peer's answer however long it takes: it comes once
+    /// the task's work there has stopped. That wait also ends once its peer comes back from a
+    /// lost connection without the task, or stays away longer than the task waits for it. A
+    /// `false` after it says the task moves to another peer instead, as if it had come first.
+    #[must_use]
+    pub(crate) fn stopping(mut self, mut stop: mpsc::UnboundedReceiver<bool>) -> Self {
+        let stop = futures_util::stream::poll_fn(move |cx| stop.poll_recv(cx));
+        self.hand_over = Some(stop.boxed());
         self
     }
 
@@ -580,7 +607,8 @@ impl Delegation {
         let mut paused_ever = false;
         let mut resend = tokio::time::interval(PULL_PAUSE_RESEND);
         let mut hand_over = self.hand_over.take();
-        let mut handing: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut stopping = false;
+        let mut handing: Option<Pin<Box<tokio::time::Sleep>>> = None;
         let logs = self.logs;
         // Its pull request's GitHub events, which this agent's forward hears for its peer
         // (#2803), and how often it tells the peer again whether that forward listens.
@@ -617,7 +645,7 @@ impl Delegation {
                         on_progress(progress);
                     }
                 }
-                _ = retry.tick(), if watch.is_some() && handing.is_none() => {
+                _ = retry.tick(), if watch.is_some() && !stopping => {
                     if let Some(watch) = &mut watch
                         && let Err(error) = watch.send(|ask, offer| match ask {
                             Ask::Retry => {
@@ -678,21 +706,29 @@ impl Delegation {
                         self.guard.send_events(relay);
                     }
                 }
-                stop = async { hand_over.as_mut().unwrap().await }, if hand_over.is_some() => {
-                    hand_over = None;
-                    if stop.is_err() {
+                stop = async { hand_over.as_mut().unwrap().next().await },
+                    if hand_over.is_some() => {
+                    let Some(again) = stop else {
+                        hand_over = None;
                         continue;
-                    }
+                    };
+                    stopping = true;
+                    pause = None;
                     // Its peer stops the step and answers with what a round in progress hands
                     // on (#1600), unless it isn't connected to.
                     let cancel = Message::TaskCancel {
                         task_id: self.guard.task_id,
                     };
-                    self.guard.handing_on();
-                    if !self.guard.send_to_peer(cancel) {
+                    self.guard.handing_on(again);
+                    let told = self.guard.send_to_peer(cancel);
+                    if again {
+                        // A peer that is away hears it once it is back
+                        // (see `Inner::send_pending_again`).
+                        continue;
+                    }
+                    if !told {
                         break Ok(Err("its peer isn't connected".to_owned()));
                     }
-                    pause = None;
                     handing = Some(Box::pin(tokio::time::sleep(HANDOVER_WAIT)));
                 }
                 () = async { handing.as_mut().unwrap().await }, if handing.is_some() => {
@@ -1103,21 +1139,22 @@ impl Agent {
         }
         let handle = peers.get(&peer);
         let rejoining = plan_step && handle.is_none();
-        self.inner.pending.lock().unwrap().insert(
-            task_id,
-            PendingTask {
-                peer,
-                work: Some(work),
-                reply,
-                request: Some(request.clone()),
-                resend,
-                progress: Some(progress_tx),
-                rejoining,
-                queued: false,
-                outages: Default::default(),
-                pull: Default::default(),
-            },
-        );
+        let pending = PendingTask {
+            peer,
+            work: Some(work),
+            reply,
+            request: Some(request.clone()),
+            resend,
+            progress: Some(progress_tx),
+            rejoining,
+            queued: false,
+            outages: Default::default(),
+            pull: Default::default(),
+        };
+        if let Some(handle) = handle {
+            pending.tell_if_anew(&handle.name, task_id, handle.held.as_deref());
+        }
+        self.inner.pending.lock().unwrap().insert(task_id, pending);
         if let Some(handle) = handle {
             let _ = handle.tx.send(request);
         }

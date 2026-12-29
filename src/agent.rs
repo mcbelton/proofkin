@@ -938,6 +938,8 @@ struct PeerHandle {
     /// It holds the webhook forward of its pull request steps' repositories and sends this
     /// agent's steps their events (#2803).
     relays_events: bool,
+    /// It answers a task's cancellation only once the task's model session stopped (#4360).
+    confirms_stops: bool,
     /// This agent's tasks waiting for its slots, in the order they start, as its load last
     /// said (#1839); none from older peers.
     queue: Vec<crate::protocol::QueuedTask>,
@@ -949,6 +951,9 @@ struct PeerHandle {
     /// The repositories whose pull requests it reviews for this agent (#1127).
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     context_conn: Option<Connection>,
+    /// This agent's tasks it held as it connected, as its hello says (#2260); none from older
+    /// peers.
+    held: Option<Vec<u64>>,
     tx: mpsc::UnboundedSender<Message>,
     /// Waits its connection's writer ends once all that was queued in `tx` before the wait
     /// has been written and flushed; it drops them unanswered once the connection closes
@@ -1003,6 +1008,9 @@ struct PullSeen {
     /// Its requester stopped it to hand it on with its round in progress (#1600), as a peer
     /// waiting to upgrade hands its rounds on (#2898): it holds that peer's upgrade off no more.
     handed: bool,
+    /// Its requester waits, however long, for its peer to say it stopped, to start it again
+    /// there (#4360, see [`Delegation::stopping`]).
+    stops_first: bool,
     /// Only a live plan delegation can record an owner's decision. Serialize concurrent
     /// Mark handled requests for it, not the worker's normal progress or the whole plan.
     decisions: Option<Arc<tokio::sync::Mutex<crate::plan::RunPauses>>>,
@@ -1111,6 +1119,19 @@ impl PendingTask {
             if is_repair(task, origin.as_ref()))
     }
 
+    /// For a plan step taken up again after this agent restarted: tells its delegation if its
+    /// peer `name`, which holds `held` of this agent's tasks (none: it doesn't say), came back
+    /// without it, as after a restart of its own, and so starts it anew (#4360).
+    fn tell_if_anew(&self, name: &str, task_id: u64, held: Option<&[u64]>) {
+        if self.is_plan_step() && held.is_some_and(|held| !held.contains(&task_id)) {
+            let text = format!("sent again to {name}, which came back without it");
+            self.tell(Progress {
+                starts_anew: true,
+                ..Progress::new(Phase::Queued, text)
+            });
+        }
+    }
+
     /// Tells its delegation `progress`, as its peer would.
     fn tell(&self, progress: Progress) {
         if let Some(tx) = &self.progress {
@@ -1217,6 +1238,9 @@ struct ServedTask {
     /// The activity log of the attempt it runs now, or of its pull request step's latest
     /// round's (#2783): each progress it reports carries it.
     log: Option<crate::step_activity::AttemptLog>,
+    /// What the machine's sleeps count in while it runs (#4360): its current attempt's, or one
+    /// of its own while no attempt runs.
+    reporter: crate::llm::ActivityReporter,
 }
 
 impl ServedTask {
@@ -1748,9 +1772,10 @@ impl Agent {
                     }
                 }
             }),
-            workspaces: workspace::Workspaces::new(
-                config.executor.as_deref().and_then(Executor::bridge_pid),
-            ),
+            workspaces: {
+                let executor = config.executor.clone();
+                workspace::Workspaces::new(move || executor.as_ref()?.bridge_pid())
+            },
             serve_checks: config.serve_checks || config.executor.is_some() || config.team.is_some(),
             executor: config.executor,
             audit: config.audit,
@@ -2108,6 +2133,15 @@ impl Agent {
             .values()
             .find(|(peer, _)| peer == name)
             .map(|(_, departure)| departure.clone())
+    }
+
+    /// Whether connected peer `name` answers a stopped task only once its model session stopped,
+    /// so that a step may start again there after that answer (#4360). Older peers answer sooner.
+    pub(crate) fn confirms_stops(&self, name: &str) -> bool {
+        let peers = self.inner.peers.lock().unwrap();
+        peers
+            .values()
+            .any(|peer| peer.name == name && peer.confirms_stops)
     }
 
     #[cfg(test)]

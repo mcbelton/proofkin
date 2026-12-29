@@ -14,8 +14,9 @@ use super::checking::{
     work_item_version_note,
 };
 use super::controls::{
-    MoveAsk, Moves, RunCancellation, StepMoved, StepStopped, hand_over_channel, keep_handover,
-    move_after_attempts, moved_takeover, stops_to_move, unless_stopped,
+    MoveAsk, Moves, RunCancellation, StepMoved, StepStopped, Stop, ended_to_start_again,
+    hand_over_channel, keep_handover, move_after_attempts, moved_takeover, stops_to_move,
+    unless_stopped,
 };
 use super::conventions::Linked;
 use super::fan_in;
@@ -42,7 +43,7 @@ use super::pull_requests::{
 };
 use super::releases;
 use super::remakes;
-use super::restarts::Restarts;
+use super::restarts::{KeptClocks, Restarts, clock_again};
 use super::retry_now::{self, CutWork};
 use super::review_fixes::{self, FIX_ROUNDS};
 use super::rework::{
@@ -1441,6 +1442,7 @@ pub(crate) async fn run_plan_reporting(
     // The timeout clock of each step's work (#1629): its card says how much of its timeout it
     // has used.
     let mut clocks: Box<HashMap<String, StepClock>> = Box::default();
+    let mut kept_clocks: Box<KeptClocks> = Box::default();
     // Steps its timeout cancelled while they merged their base branch in (#1943) or ran their
     // checks (#2004), run again once with more time.
     let mut timeout_resumes: Box<TimeoutResumes> = Box::default();
@@ -1450,7 +1452,7 @@ pub(crate) async fn run_plan_reporting(
     let mut task_ids: Box<HashMap<String, u64>> = Box::default();
     // How to stop each running step to move it (#1309), and the open pull request each pull
     // request step follows, as its peer last said.
-    let mut stops: Box<HashMap<String, tokio::sync::oneshot::Sender<String>>> = Box::default();
+    let mut stops: Box<HashMap<String, tokio::sync::oneshot::Sender<Stop>>> = Box::default();
     let mut open_pulls: Box<HashMap<String, crate::pulls::retry::PullRef>> = Box::default();
     // What each running pull request step's task asks its peer for (#1519): the work it opens
     // its pull request from, or the open one it takes over. A move hands that work on with the
@@ -1522,6 +1524,10 @@ pub(crate) async fn run_plan_reporting(
     // owner moved them (#1309).
     let mut targets = Box::new(ctx.moves.now());
     let mut moving: Box<HashMap<String, (Target, String, bool)>> = Box::default();
+    // Those of them its owner starts again on the peer they run on (#4360), each with how to say
+    // that it moves to another peer after all.
+    let mut starting_again: Box<HashMap<String, Option<tokio::sync::oneshot::Sender<()>>>> =
+        Box::default();
     // Steps waiting at the boss because their peer is gone on purpose, with why (#1309).
     let mut peer_gone: Box<HashMap<String, String>> = Box::default();
     let mut pin_waits = Box::<PinWaits>::default();
@@ -1576,12 +1582,29 @@ pub(crate) async fn run_plan_reporting(
             on_update(id, state, None);
         });
         // Its owner moved steps (#1050): one waiting goes there now, one queued on its peer is
-        // taken back first, and one running there is stopped first (#1309).
-        for (id, to) in ctx.moves.now() {
-            if targets.get(&id) == Some(&to) {
+        // taken back first, and one running there is stopped first (#1309). One started again
+        // where it runs stops there first too (#4360).
+        let (moves, asked_again) = ctx.moves.take();
+        for (id, to) in moves {
+            let asked_again = asked_again.contains(&id);
+            let again = asked_again
+                && matches!((states.get(&id), &to),
+                    (Some(StepState::Running { peer, .. }), Target::Peer(name)) if peer == name);
+            let restarting = starting_again.get_mut(&id);
+            if !again && restarting.is_none() && targets.get(&id) == Some(&to) {
+                if asked_again {
+                    // It ended or stopped before this run could start it again.
+                    ctx.moves.take_ask(&id);
+                }
                 continue;
             }
             if let Some((going, _, _)) = moving.get_mut(&id) {
+                // Its peer may be away: it no longer waits for it to stop (#4360).
+                if *going != to
+                    && let Some(elsewhere) = restarting.and_then(Option::take)
+                {
+                    let _ = elsewhere.send(());
+                }
                 *going = to;
                 continue;
             }
@@ -1629,13 +1652,29 @@ pub(crate) async fn run_plan_reporting(
                         }
                         continue;
                     }
-                    let taken = machine_waits
-                        .get_mut(&id)
-                        .is_some_and(|wait| wait.take_back(why.clone()));
-                    let stopped = !taken
-                        && stops
-                            .remove(&id)
-                            .is_some_and(|stop| stop.send(why.clone()).is_ok());
+                    let taken = !again
+                        && machine_waits
+                            .get_mut(&id)
+                            .is_some_and(|wait| wait.take_back(why.clone()));
+                    let (elsewhere, moves_on) = tokio::sync::oneshot::channel();
+                    let stop = Stop {
+                        why: why.clone(),
+                        pull: original.is_some_and(|step| step.pr),
+                        again: again.then_some(moves_on),
+                    };
+                    // Only its peer's answer ends the wait to start again (#4360).
+                    let clock = clocks.get(&id).filter(|_| again);
+                    if let Some(clock) = clock {
+                        clock.starts_again(true);
+                    }
+                    let stopped =
+                        !taken && stops.remove(&id).is_some_and(|to| to.send(stop).is_ok());
+                    if let Some(clock) = clock {
+                        clock.starts_again(stopped);
+                    }
+                    if stopped && again {
+                        starting_again.insert(id.clone(), Some(elsewhere));
+                    }
                     if taken || stopped {
                         if let Some(Ok(takeover)) = handover {
                             handing.insert(id.clone(), takeover);
@@ -1939,12 +1978,8 @@ pub(crate) async fn run_plan_reporting(
                         SentWork::Task { task, .. } => task.pull_request.as_deref().cloned(),
                         _ => None,
                     };
-                    // A task's timeout counts from when its peer says it runs there (#1629).
-                    let clock = if matches!(sent.work, SentWork::Task { .. }) {
-                        StepClock::at_member(step.timeout)
-                    } else {
-                        StepClock::running(step.timeout)
-                    };
+                    // A task's timeout goes on from where it was before the restart (#4360).
+                    let clock = clock_again(ctx, &step.id, &sent, step.timeout);
                     // Moved, a pull request step's peer hands on a round in progress (#1600).
                     let (hand_over, handing_over) = hand_over_channel(step);
                     // Its task's request goes again without a rank: its member hears the one it
@@ -1972,7 +2007,7 @@ pub(crate) async fn run_plan_reporting(
                         &step.id,
                         approval_steps,
                         review,
-                        handing_over.map(|stop| (&ctx.pauses, stop)),
+                        handing_over.map(|stop| (step.pr.then_some(&ctx.pauses), stop)),
                         &clock,
                     );
                     if let Some(task_id) = rejoined {
@@ -3517,10 +3552,12 @@ pub(crate) async fn run_plan_reporting(
                     let delegation = delegation.keeping_logs();
                     // Moved, a pull request step's peer hands on a round in progress (#1600).
                     let (hand_over, handing_over) = hand_over_channel(step);
+                    // Started again there, another step's peer stops it first (#4360).
                     let work: Work = match handing_over {
-                        Some(stop) => {
+                        Some(stop) if step.pr => {
                             pausing_rounds(delegation, &ctx.pauses, &step.id, progress, stop)
                         }
+                        Some(stop) => Box::pin(delegation.stopping(stop).finish(progress)),
                         None => Box::pin(delegation.finish(progress)),
                     };
                     // Any step but a pull request or team step can be taken back while it
@@ -3893,9 +3930,12 @@ pub(crate) async fn run_plan_reporting(
                 RoundMove::To { peer: member, why } => {
                     match takeover(Some(&Target::Peer(member.clone())), &why) {
                         Ok(pull) => {
-                            let stopped = stops
-                                .remove(&id)
-                                .is_some_and(|stop| stop.send(why.clone()).is_ok());
+                            let stop = Stop {
+                                why: why.clone(),
+                                pull: true,
+                                again: None,
+                            };
+                            let stopped = stops.remove(&id).is_some_and(|to| to.send(stop).is_ok());
                             if stopped {
                                 handing.insert(id.clone(), pull);
                                 routes.entry(id.clone()).or_default().member = Some(RoundMember {
@@ -4005,9 +4045,13 @@ pub(crate) async fn run_plan_reporting(
                     RoundMove::To { peer: member, why } => {
                         match takeover(Some(&Target::Peer(member.clone())), &why) {
                             Ok(pull) => {
-                                let stopped = stops
-                                    .remove(&id)
-                                    .is_some_and(|stop| stop.send(why.clone()).is_ok());
+                                let stop = Stop {
+                                    why: why.clone(),
+                                    pull: true,
+                                    again: None,
+                                };
+                                let stopped =
+                                    stops.remove(&id).is_some_and(|to| to.send(stop).is_ok());
                                 if stopped {
                                     handing.insert(id.clone(), pull);
                                     routes.entry(id.clone()).or_default().member =
@@ -4123,6 +4167,8 @@ pub(crate) async fn run_plan_reporting(
                 on_update(id, &states[id], None);
             }
         }
+        // Each goes on from where it is if this agent restarts (#4360).
+        kept_clocks.keep(ctx, &clocks, &task_ids);
         let ticking = clocks.values().any(StepClock::ticking);
         // A running pull request step looks now and then whether its peer waited past the round
         // drain time to upgrade (#2898).
@@ -4188,6 +4234,15 @@ pub(crate) async fn run_plan_reporting(
                     continue;
                 };
                 ctx.retries.doing("recording the result of", Some(&id));
+                // Started again on its peer: what its old attempt answered changes nothing
+                // (#4360).
+                let result = match moving.get(&id) {
+                    Some((_, why, _)) if starting_again.remove(&id).is_some() => {
+                        let pull = plan.steps.iter().any(|step| step.id == id && step.pr);
+                        ended_to_start_again(result, pull, why)
+                    }
+                    _ => result,
+                };
                 // How its task ended, and who took it back from its peer to move it, if anyone
                 // did, for the run's ledger (#2267).
                 let taken = match moving.get(&id) {

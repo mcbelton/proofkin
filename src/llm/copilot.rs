@@ -6,6 +6,7 @@ mod permissions;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +21,7 @@ use copilot_sdk::types::{Attachment, CreateSessionOptions, MessageOptions, Syste
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use super::activity::{CallTimeout, ModelSilent, PROBE_LIMIT};
 use super::images::{ImageFile, ImageFiles};
 use super::policy::{
     BuildTools, RustToolchain, Workspace, home_secret_paths, patch_paths, temp_folder,
@@ -337,6 +339,33 @@ pub struct CopilotBackend {
     /// there as running while it runs (see [`crate::housekeeping::LiveSession`]). None: it
     /// marks none.
     home: Option<PathBuf>,
+    /// Its CLI answered no probe after the machine slept or before a run had a session, or no
+    /// request to stop a session (#4360): new runs need another one.
+    frozen: Arc<AtomicBool>,
+}
+
+/// How long a stopped session may take to abort, in awake time: a CLI that didn't answer by
+/// then is frozen. It ends once its last session is gone.
+const ABORT_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether `session` still answers, asked with a call that only reads its state. An error the
+/// CLI replies with answers too, such as an older CLI's that doesn't know the call, unless it
+/// lost the session. No reply at all marks its CLI `frozen`.
+async fn answers(session: Arc<Session>, frozen: Arc<AtomicBool>) -> bool {
+    let rpc = session.rpc();
+    let metadata = rpc.metadata();
+    let asked = crate::awake::timeout(PROBE_LIMIT, metadata.is_processing()).await;
+    match asked {
+        Some(Ok(_)) => true,
+        Some(Err(error)) if !error.is_transport_failure() => !error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("session not found"),
+        Some(Err(_)) | None => {
+            frozen.store(true, Ordering::SeqCst);
+            false
+        }
+    }
 }
 
 impl CopilotBackend {
@@ -381,7 +410,13 @@ impl CopilotBackend {
             sandbox,
             models: tokio::sync::Mutex::new(None),
             home: Some(home),
+            frozen: Arc::default(),
         })
+    }
+
+    /// Whether its CLI stopped answering, so that no new run can go on it.
+    pub(super) fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::SeqCst)
     }
 
     /// `login@host` this instance is authenticated as; fails if Copilot rejects the token.
@@ -424,12 +459,37 @@ impl CopilotBackend {
         offered
     }
 
+    /// What `asked`, a request to the CLI that no session's probe watches, gives. It may take
+    /// long, as a session whose MCP servers start slowly does, while the CLI answers a ping
+    /// meanwhile: one that doesn't is marked frozen, and the wait ends (#4360).
+    async fn unless_frozen<T>(&self, asked: impl Future<Output = T>) -> Result<T> {
+        let mut asked = Box::pin(asked);
+        loop {
+            if let Some(reply) = crate::awake::timeout(PROBE_LIMIT, &mut asked).await {
+                return Ok(reply);
+            }
+            tokio::select! {
+                biased;
+                reply = &mut asked => return Ok(reply),
+                pinged = crate::awake::timeout(PROBE_LIMIT, self.client.ping(None)) => {
+                    // An error it replies with answers too.
+                    let answers = pinged.is_some_and(|pinged| {
+                        !pinged.is_err_and(|error| error.is_transport_failure())
+                    });
+                    if !answers {
+                        self.frozen.store(true, Ordering::SeqCst);
+                        return Err(ModelSilent::NoSession.into());
+                    }
+                }
+            }
+        }
+    }
+
     /// The models this account may use, as the Copilot CLI lists them.
     pub async fn list_models(&self) -> Result<Vec<crate::models::Offered>> {
         let models = self
-            .client
-            .list_models()
-            .await
+            .unless_frozen(self.client.list_models())
+            .await?
             .context("listing Copilot's models")?;
         let offered: Vec<crate::models::Offered> = models
             .iter()
@@ -441,24 +501,28 @@ impl CopilotBackend {
     }
 
     /// `model` as the model list says (its reasoning efforts and context windows); `None`
-    /// if the list doesn't have it (or can't be read).
-    async fn listed(&self, model: &str) -> Option<crate::models::Offered> {
+    /// if the list doesn't have it (or can't be read). An error only if its CLI is frozen.
+    async fn listed(&self, model: &str) -> Result<Option<crate::models::Offered>> {
         let cached = self.models.lock().await.clone();
         let models = match cached {
             Some(models) if models.iter().any(|m| m.id.eq_ignore_ascii_case(model)) => models,
             // A model the list didn't have: it may be new, so read the list again.
-            _ => self.list_models().await.ok()?,
+            _ => match self.list_models().await {
+                Ok(models) => models,
+                Err(error) if error.is::<ModelSilent>() => return Err(error),
+                Err(_) => return Ok(None),
+            },
         };
-        models
+        Ok(models
             .into_iter()
-            .find(|m| m.id.eq_ignore_ascii_case(model))
+            .find(|m| m.id.eq_ignore_ascii_case(model)))
     }
 
     /// Refuses images for a run on `model` (none: Copilot's own default) unless Copilot lists
     /// it as a model that takes them (see [`super::images::takes`]).
     pub async fn takes_images(&self, model: Option<&str>) -> Result<()> {
         let listed = match model {
-            Some(model) => self.listed(model).await,
+            Some(model) => self.listed(model).await?,
             None => None,
         };
         super::images::takes(Provider::Copilot, model, listed.as_slice())
@@ -504,6 +568,7 @@ impl CopilotBackend {
             mcp: mcp.clone(),
             // The shell's temp folder is the model's own, in its workspace.
             temp: shell_temp(access, task.question_only, workspace),
+            closed: Default::default(),
         });
         let activity_workspace = activity.map(|_| policy.workspace.clone());
         // The model's temp folder goes when its run does, unless it was there before.
@@ -514,7 +579,7 @@ impl CopilotBackend {
         // The model as the list says, when the task's effort or context window depends on it.
         let listed = match &task.model {
             Some(model) if task.effort.is_some() || task.context_window.is_some() => {
-                self.listed(model).await
+                self.listed(model).await?
             }
             _ => None,
         };
@@ -537,11 +602,8 @@ impl CopilotBackend {
             let tier = tier.map(|w| w.tier.as_str());
             session_options(task, workspace, &policy, allowed, deny_paths, effort, tier)
         };
-        let session = match self
-            .client
-            .create_session(options(effort.as_deref(), tier.as_ref()))
-            .await
-        {
+        let create = |options| self.unless_frozen(self.client.create_session(options));
+        let session = match create(options(effort.as_deref(), tier.as_ref())).await? {
             Ok(session) => session,
             Err(e)
                 if !task.exact_effort
@@ -553,9 +615,8 @@ impl CopilotBackend {
                     effort.as_deref().unwrap_or_default()
                 );
                 effort = None;
-                self.client
-                    .create_session(options(None, tier.as_ref()))
-                    .await
+                create(options(None, tier.as_ref()))
+                    .await?
                     .context("creating Copilot session")
                     .map_err(|e| refused_at_start(task, e, false))?
             }
@@ -566,9 +627,8 @@ impl CopilotBackend {
                     tier.as_ref().map(|w| w.tier.as_str()).unwrap_or_default()
                 );
                 tier = None;
-                self.client
-                    .create_session(options(effort.as_deref(), None))
-                    .await
+                create(options(effort.as_deref(), None))
+                    .await?
                     .context("creating Copilot session")
                     .map_err(|e| refused_at_start(task, e, false))?
             }
@@ -608,8 +668,12 @@ impl CopilotBackend {
             let window = window.clone();
             let activity = activity.cloned().zip(activity_workspace);
             let timing = timing.cloned();
+            let mcp = policy.mcp.clone();
             async move {
-                let mut activity_events = ActivityEvents::default();
+                let mut activity_events = ActivityEvents {
+                    mcp,
+                    ..ActivityEvents::default()
+                };
                 loop {
                     match events.recv().await {
                         Ok(event) => {
@@ -644,6 +708,10 @@ impl CopilotBackend {
                                 .unwrap()
                                 .note(&event.event_type, &event.data, now);
                             if let Some((activity, workspace)) = &activity {
+                                // The model goes on only once all of its calls have ended.
+                                if event.event_type == "assistant.turn_start" && !sub_agent {
+                                    activity.calls_ended();
+                                }
                                 activity_events.note(
                                     activity,
                                     workspace,
@@ -652,18 +720,38 @@ impl CopilotBackend {
                                 );
                             }
                         }
-                        Err(e) if matches!(e.kind(), RecvErrorKind::Lagged(_)) => {}
+                        Err(e) if matches!(e.kind(), RecvErrorKind::Lagged(_)) => {
+                            if let Some((activity, _)) = &activity {
+                                activity.missed_events();
+                            }
+                        }
                         Err(_) => break,
                     }
                 }
             }
         }));
         // If this future is dropped (the task was cancelled), stop the model too.
-        let mut guard = AbortOnDrop(Some(session.clone()));
+        let mut guard = AbortOnDrop {
+            session: Some(session.clone()),
+            frozen: self.frozen.clone(),
+            policy: policy.clone(),
+            activity: activity.cloned(),
+        };
+        let _probed = activity.map(|activity| {
+            let (session, frozen) = (session.clone(), self.frozen.clone());
+            activity.probed_by(move || answers(session.clone(), frozen.clone()))
+        });
         let instructions = task_instructions(&task.prompt, policy.temp.is_some());
         let wait = session.send_and_wait(task_message(instructions, images.files()));
         let checking = || checks.lock().unwrap().waiting(Instant::now());
-        let reply = match crate::awake::timeout_except(TASK_TIMEOUT, checking, wait).await {
+        // An attempt that starts over goes on with the time its earlier run left.
+        let limit = activity.map_or(TASK_TIMEOUT, |activity| activity.left_of(TASK_TIMEOUT));
+        let tally = |awake, counts| {
+            if let Some(activity) = activity.filter(|_| counts) {
+                activity.worked(awake);
+            }
+        };
+        let reply = match crate::awake::timeout_tallied(limit, checking, tally, wait).await {
             Some(reply) => reply.map_err(anyhow::Error::from),
             None => {
                 let _ = session.abort().await;
@@ -675,7 +763,7 @@ impl CopilotBackend {
                 })
             }
         };
-        guard.0 = None;
+        guard.session = None;
         // What the session used, as the CLI accounts for it (none if it doesn't say).
         let usage = match &reply {
             Ok(_) => session
@@ -958,6 +1046,8 @@ fn is_run_check(data: &Value) -> bool {
 /// The same check may run more than once, and calls don't have to end in start order.
 #[derive(Default)]
 struct ActivityEvents {
+    /// The task's MCP servers, for the timeouts of their tools' calls.
+    mcp: BTreeMap<String, McpServer>,
     checks: BTreeMap<String, usize>,
     /// The shell commands running, with the shell each runs in if it says, the file edits,
     /// with their tool, and the other tools' calls, by `toolCallId`, for the attempt's log
@@ -1238,6 +1328,27 @@ impl ActivityEvents {
         }
     }
 
+    /// The timeout the tool call that starts with `data` has of its own: a `run_check`'s, or
+    /// its MCP server's. The CLI's own tools have none: a shell's `initial_wait` only says when
+    /// its command goes on in the background.
+    fn own_timeout(&self, data: &Value) -> CallTimeout {
+        if is_run_check(data) {
+            let server = self.mcp.get(crate::checks_mcp::SERVER);
+            return CallTimeout::Check(server.and_then(crate::checks_mcp::phases_of));
+        }
+        data["mcpServerName"]
+            .as_str()
+            .and_then(|session| {
+                self.mcp
+                    .iter()
+                    .find(|(name, _)| session_server(name) == session)
+            })
+            .and_then(|(_, server)| server.timeout_secs)
+            .map_or(CallTimeout::Unlimited, |secs| {
+                CallTimeout::Within(Duration::from_secs(secs))
+            })
+    }
+
     fn note(
         &mut self,
         activity: &ActivityReporter,
@@ -1245,6 +1356,13 @@ impl ActivityEvents {
         kind: &str,
         data: &Value,
     ) {
+        match (kind, data["toolCallId"].as_str()) {
+            ("tool.execution_start", Some(id)) => {
+                activity.call_started(id, self.own_timeout(data));
+            }
+            ("tool.execution_complete", Some(id)) => activity.call_ended(id),
+            _ => {}
+        }
         let message = if kind == "assistant.message" {
             data["content"].as_str()
         } else {
@@ -1413,20 +1531,43 @@ impl Drop for AbortTaskOnDrop {
     }
 }
 
-/// Aborts and disconnects a Copilot session whose task future was dropped.
-struct AbortOnDrop(Option<Arc<Session>>);
+/// Aborts and disconnects a Copilot session whose task future was dropped, and has its
+/// permission handler refuse whatever it still asks for, as one that is frozen can't be aborted.
+/// A CLI that doesn't answer is marked `frozen`, so later runs get another one.
+struct AbortOnDrop {
+    session: Option<Arc<Session>>,
+    frozen: Arc<AtomicBool>,
+    policy: Arc<AccessPolicy>,
+    /// Told what stops the session, to wait for it.
+    activity: Option<ActivityReporter>,
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        let Some(session) = self.0.take() else {
+        let Some(session) = self.session.take() else {
             return;
         };
+        self.policy
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = session.abort().await;
-                let _ = session.disconnect().await;
-                eprintln!("  copilot: task cancelled, session aborted");
+            let frozen = self.frozen.clone();
+            let stop = runtime.spawn(async move {
+                let stopped = async {
+                    let aborted = session.abort().await;
+                    let _ = session.disconnect().await;
+                    !aborted.is_err_and(|error| error.is_transport_failure())
+                };
+                if crate::awake::timeout(ABORT_WAIT, stopped).await == Some(true) {
+                    eprintln!("  copilot: task cancelled, session aborted");
+                } else {
+                    frozen.store(true, Ordering::SeqCst);
+                    eprintln!("  copilot: task cancelled, its session doesn't answer");
+                }
             });
+            if let Some(activity) = &self.activity {
+                activity.stopping(stop);
+            }
         }
     }
 }
@@ -1614,6 +1755,7 @@ mod tests {
                 workspace: ws.clone(),
                 mcp: mcp.clone(),
                 temp: None,
+                closed: Default::default(),
             })
         };
         let strings = |tools: Vec<&str>| tools.into_iter().map(String::from).collect::<Vec<_>>();
@@ -1732,6 +1874,7 @@ mod tests {
             workspace: ws,
             mcp: BTreeMap::new(),
             temp: None,
+            closed: Default::default(),
         });
         let mut task = LlmTask::new(crate::llm::Provider::Copilot, "fix it");
         task.model = Some("claude-opus-5.5".into());
@@ -1933,6 +2076,223 @@ mod tests {
                 ("claims", ActivityCheckStatus::Running),
             ]
         );
+    }
+
+    /// #4360: how long a silent model's run goes on follows the tool call its events say is in
+    /// flight: a check's timeout, its MCP server's, or none for a server without one and for a
+    /// shell command, whatever its `initial_wait`.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_run_goes_on_for_as_long_as_its_tool_calls_own_timeout_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let server = |fields: Value| serde_json::from_value::<McpServer>(fields).unwrap();
+        let mcp = BTreeMap::from([
+            (
+                "docs".to_owned(),
+                server(json!({"command": "docs", "timeout_secs": 60})),
+            ),
+            ("slow".to_owned(), server(json!({"command": "slow"}))),
+        ]);
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        for (call, ends) in [
+            (
+                json!({"toolName": "powershell",
+                       "arguments": {"command": "cargo build", "initial_wait": 30}}),
+                None,
+            ),
+            (
+                json!({"mcpServerName": session_server("slow"), "mcpToolName": "read"}),
+                None,
+            ),
+            (
+                json!({"mcpServerName": session_server("docs"), "mcpToolName": "read"}),
+                Some(minutes(1 + 20 + 25)),
+            ),
+            (
+                json!({"mcpServerName": session_server(crate::checks_mcp::SERVER),
+                       "mcpToolName": crate::checks_mcp::TOOL, "arguments": {"name": "test"}}),
+                Some(minutes(30 + 20 + 25)),
+            ),
+        ] {
+            let activity = ActivityReporter::default();
+            let mut events = ActivityEvents {
+                mcp: mcp.clone(),
+                ..ActivityEvents::default()
+            };
+            let start = Instant::now();
+            let ran = activity
+                .during_limited(
+                    async {
+                        let mut data = call.clone();
+                        data["toolCallId"] = json!("call");
+                        events.note(&activity, &workspace, "tool.execution_start", &data);
+                        tokio::time::sleep(minutes(600)).await;
+                        // Once it ends, all silence counts.
+                        let end = json!({"toolCallId": "call", "success": true});
+                        events.note(&activity, &workspace, "tool.execution_complete", &end);
+                        std::future::pending::<Result<()>>().await
+                    },
+                    |_| {},
+                )
+                .await;
+            assert!(ran.unwrap_err().is::<crate::llm::ModelSilent>(), "{call}");
+            let off = start.elapsed().abs_diff(ends.unwrap_or(minutes(625)));
+            assert!(off <= Duration::from_secs(10), "{call}: off by {off:?}");
+        }
+    }
+
+    /// #4360: a silent run's session is told to stop before its attempt ends, so that the next
+    /// attempt's never works in the folder with it. A CLI that doesn't answer that is known to
+    /// be frozen by then, also without a sleep of the machine, so the next attempt gets another.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_copilot_session_is_aborted_before_its_attempt_ends() {
+        let workspace = tempfile::tempdir().unwrap();
+        for freezes in [false, true] {
+            let fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
+            let mut prompt = fake_cli::FALLS_SILENT.to_owned();
+            if freezes {
+                prompt += fake_cli::FREEZES;
+            }
+            let task = LlmTask::new(Provider::Copilot, &prompt);
+            let activity = ActivityReporter::default();
+            let mcp = BTreeMap::new();
+            let run = fake.backend.run(
+                &task,
+                Access::ReadOnly,
+                workspace.path(),
+                &mcp,
+                &[],
+                Some(&activity),
+                None,
+                None,
+            );
+            let ended = activity.during_limited(run, |_| {}).await.err().unwrap();
+            let why = ended.downcast_ref();
+            assert!(
+                matches!(why, Some(crate::llm::ModelSilent::Limit)),
+                "{ended:#}"
+            );
+            let calls = fake.calls();
+            let at = |method: &str| calls.iter().position(|call| call == method);
+            let asked = at("session.sendAndWait").expect("the model was asked");
+            assert!(
+                at("session.abort").is_some_and(|abort| abort > asked),
+                "{calls:?}"
+            );
+            assert_eq!(fake.backend.is_frozen(), freezes);
+        }
+    }
+
+    /// #4360: a CLI that is frozen before a run has a session, while it lists the models or
+    /// creates the session, ends the run once it answers no ping, and is known to be frozen, so
+    /// the next attempt gets another. One that answers pings may take its time.
+    #[tokio::test(start_paused = true)]
+    async fn a_cli_frozen_before_its_run_has_a_session_ends_the_run_and_a_slow_one_goes_on() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mcp = BTreeMap::new();
+        let run = async |fake: &fake_cli::FakeCli, task: &LlmTask| {
+            let start = Instant::now();
+            let ran = fake
+                .backend
+                .run(
+                    task,
+                    Access::ReadOnly,
+                    workspace.path(),
+                    &mcp,
+                    &[],
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            (ran, start.elapsed())
+        };
+        let near = |took: Duration, limit: Duration| took.abs_diff(limit) < PROBE_LIMIT / 2;
+        let cli = || fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
+        let plain = LlmTask::new(Provider::Copilot, "fix it");
+        let mut listed = plain.clone();
+        listed.model = Some("new".to_owned());
+        listed.effort = Some("high".to_owned());
+        for (task, asked) in [(&plain, "session.create"), (&listed, "models.list")] {
+            let fake = cli();
+            fake.freeze();
+            let (ran, took) = run(&fake, task).await;
+            let error = ran.err().unwrap();
+            let why = error.downcast_ref();
+            assert!(matches!(why, Some(ModelSilent::NoSession)), "{error:#}");
+            assert!(near(took, 2 * PROBE_LIMIT), "{took:?}");
+            assert!(fake.backend.is_frozen());
+            assert_eq!(fake.calls(), [asked, "ping"]);
+        }
+
+        let slow = cli();
+        slow.create_after_a_ping();
+        let (ran, took) = run(&slow, &plain).await;
+        assert_eq!(ran.unwrap().output, "done");
+        assert!(near(took, PROBE_LIMIT), "{took:?}");
+        assert!(!slow.backend.is_frozen());
+    }
+
+    /// #4360: after a sleep, a session is asked for its state, never sent another prompt. One
+    /// whose CLI answers, if only that it doesn't know the call, goes on. One whose CLI is
+    /// frozen ends, and the attempt that starts over has only what is left of its hour.
+    #[tokio::test(start_paused = true)]
+    async fn a_sleep_probes_a_copilot_session_without_a_prompt_and_keeps_the_attempts_hour() {
+        const HOURS_7: Duration = Duration::from_secs(7 * 60 * 60);
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        let workspace = tempfile::tempdir().unwrap();
+        let mcp = BTreeMap::new();
+        // Runs `prompt` on a CLI of its own, with a build that keeps silence from counting,
+        // and has the machine sleep 10 minutes later if it `sleeps`.
+        let run = async |activity: &ActivityReporter, prompt: &str, sleeps: bool| {
+            let fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
+            let task = LlmTask::new(Provider::Copilot, prompt);
+            let run = fake.backend.run(
+                &task,
+                Access::ReadOnly,
+                workspace.path(),
+                &mcp,
+                &[],
+                Some(activity),
+                None,
+                None,
+            );
+            let around = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                activity.call_started("build", CallTimeout::Unlimited);
+                if sleeps {
+                    tokio::time::sleep(minutes(10)).await;
+                    tokio::time::advance(HOURS_7).await;
+                }
+            };
+            let run = async { tokio::join!(run, around).0 };
+            let start = Instant::now();
+            let ended = activity.during_limited(run, |_| {}).await.err().unwrap();
+            (ended, start.elapsed(), fake)
+        };
+        let near = |took: Duration, minutes_awake: u64| {
+            took.abs_diff(minutes(minutes_awake)) <= minutes(1)
+        };
+
+        let activity = ActivityReporter::default();
+        let (ended, took, fake) = run(&activity, fake_cli::FALLS_SILENT, true).await;
+        assert!(ended.is::<crate::llm::ModelTimeout>(), "{ended:#}");
+        assert!(near(took - HOURS_7, 60), "{took:?}");
+        let calls = fake.calls();
+        let count = |method: &str| calls.iter().filter(|call| *call == method).count();
+        assert_eq!(count("session.metadata.isProcessing"), 1, "{calls:?}");
+        assert_eq!(count("session.sendAndWait"), 1, "{calls:?}");
+        assert!(!fake.backend.is_frozen());
+
+        let activity = ActivityReporter::default();
+        let frozen = format!("{}{}", fake_cli::FALLS_SILENT, fake_cli::FREEZES);
+        let (ended, took, fake) = run(&activity, &frozen, true).await;
+        assert!(near(took - HOURS_7, 11), "{took:?}");
+        assert!(fake.backend.is_frozen());
+        assert!(activity.starts_over(&ended), "{ended:#}");
+        let (ended, took, _fake) = run(&activity, fake_cli::FALLS_SILENT, false).await;
+        assert!(ended.is::<crate::llm::ModelTimeout>(), "{ended:#}");
+        assert!(near(took, 49), "{took:?}");
     }
 
     #[test]

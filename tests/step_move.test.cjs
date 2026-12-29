@@ -2,7 +2,8 @@
 // and for a pull request step that its open pull request is taken over where it goes, a review
 // or CI-fix round going on there with what it changed (#1600); Move now sends the reason given
 // with the move. Pause step on a pull request step whose round runs asks first, saying the round
-// stops and what it hasn't committed is dropped. tests/ui.rs runs this with node.
+// stops and what it hasn't committed is dropped. A running step silent for 10 minutes offers
+// Restart attempt, which moves it to the peer it runs on (#4360). tests/ui.rs runs this with node.
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { loadApp, statement } = require("./app-loader.cjs");
@@ -87,7 +88,7 @@ shared.toast = (text, kind) => shared.toasts.push({ text, kind });
 const card = vm.runInContext(
   [statement("const STATUS_TEXT ="), statement("const WAITING_ON ="), statement("const openRounds ="),
     statement("const pauseRequests ="), statement("const mergeReleases ="), statement("const MOVE_WAITING_PHASES ="),
-    statement("const moveDialog ="),
+    statement("const moveDialog ="), statement("const RESTART_ATTEMPT_SILENT_SECS ="),
     "({ taskNode, submitMove })"].join(eol), shared);
 
 const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);
@@ -194,7 +195,81 @@ const settled = () => new Promise((resolve) => setImmediate(resolve));
   await button(paused, "Resume step").listeners.click();
   assert.equal(calls.at(-1).url, "/api/plans/3/steps/ship/resume");
 
-  console.log("ok: a running step's card moves it, and pausing a pull request step's round asks first");
+  // Restart attempt (#4360) shows on a running step once its peer says it was silent for 10
+  // minutes, after Move to…: never by idle_secs alone, which a long tool call raises too.
+  const silent = (silent_secs, more = {}) => model({
+    progress: { phase: "running", text: "attempt 1 of 3", activity: { tool_calls: 1, idle_secs: silent_secs, silent_secs } },
+    ...more,
+  });
+  const restart = (t, going = true) => button(card.taskNode(t, going), "Restart attempt");
+  assert.equal(restart(silent(599)), undefined, "not before 10 minutes");
+  assert.equal(restart(silent(0)), undefined, "active");
+  assert.equal(restart(silent(undefined, {
+    progress: { phase: "running", text: "attempt 1 of 3", activity: { tool_calls: 1, idle_secs: 7200 } },
+  })), undefined, "a long idle_secs isn't enough");
+  for (const status of ["waiting", "done", "failed", "skipped"]) {
+    assert.equal(restart(silent(3600, { status })), undefined, `not on a ${status} step`);
+  }
+  for (const progress of [{ phase: "queued" }, { phase: "running", waiting: "github" }]) {
+    const t = silent(3600);
+    assert.equal(restart({ ...t, progress: { ...t.progress, ...progress } }), undefined, "it waits: no attempt runs");
+  }
+  assert.equal(restart(silent(3600), false), undefined, "not in a plan that ended");
+  const stuck = silent(600);
+  const offered = restart(stuck);
+  assert.ok(offered, "from 10 minutes");
+  assert.equal(offered.attrs["aria-label"], "Restart attempt: step build");
+  const actions = find(card.taskNode(stuck, true), (n) => n.children.some((c) => c.textContent === "Restart attempt"));
+  assert.deepEqual(actions.children.slice(-2).map((c) => c.textContent), ["Move to…", "Restart attempt"]);
+
+  // It asks first, naming what is lost; Cancel sends nothing.
+  const sent = calls.length;
+  shared.state.tasks = [stuck];
+  shared.confirms = false;
+  await offered.listeners.click();
+  assert.equal(calls.length, sent);
+  const question = shared.asked.at(-1);
+  assert.equal(question.title, "Restart the attempt of step build?");
+  assert.match(question.body, /^worker stops the attempt now, dropping what it hasn't committed\./);
+  assert.equal(question.confirm, "Restart attempt");
+  assert.ok(question.danger && question.irreversible);
+
+  // Active again or ended by the time it is confirmed: nothing is sent, and it says so.
+  shared.confirms = true;
+  for (const tasks of [[silent(5)], [silent(3600, { status: "done" })], []]) {
+    shared.state.tasks = tasks;
+    await offered.listeners.click();
+    assert.equal(calls.length, sent);
+    assert.match(shared.toasts.at(-1).text, /^Step build ended, moved or is active again/);
+  }
+
+  // Refused, the boss's words show beside it while the step stays silent, and it can be asked again.
+  shared.state.tasks = [stuck];
+  const works = shared.api;
+  shared.api = async () => { throw new Error("step build already runs on worker"); };
+  await offered.listeners.click();
+  const alert = (t) => find(card.taskNode(t, true), (n) => n.attrs.role === "alert");
+  assert.equal(alert(stuck).textContent, "step build already runs on worker");
+  assert.equal(alert(silent(5)), undefined, "it goes once the step is active");
+  shared.api = works;
+
+  // Confirmed, it moves the step to the peer it runs on, now.
+  await restart(stuck).listeners.click();
+  assert.equal(calls.length, sent + 1);
+  assert.equal(calls.at(-1).url, "/api/plans/3/steps/build/move");
+  assert.equal(calls.at(-1).options.method, "POST");
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), { to: "@worker", when: "now" });
+  assert.equal(shared.toasts.at(-1).text, "Moving step");
+  // Until the new attempt is itself silent for long, that silence doesn't offer it again.
+  assert.equal(restart(stuck), undefined);
+  assert.equal(alert(stuck), undefined);
+  // Last, as it moves the page's clock on.
+  const now = Date.now;
+  shared.Date = class extends Date { static now() { return now() + 700_000; } };
+  assert.equal(restart(JSON.parse(JSON.stringify(stuck))), undefined, "the stopped attempt's last report, read and drawn again later");
+  assert.ok(restart(silent(650)), "the new attempt went silent too");
+
+  console.log("ok: a running step's card moves it, restarts its silent attempt, and pausing a pull request step's round asks first");
 })().catch((error) => {
   console.error(error);
   process.exit(1);

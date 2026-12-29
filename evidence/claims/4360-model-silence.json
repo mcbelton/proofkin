@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-SILENCE-4360-1",
+      "area": "agents",
+      "claim": "An attempt whose model sends no event for 25 minutes ends: its session is told to stop and may do nothing more, what it left running in its worktree is stopped, and the next attempt goes on from its work with the reason on the card. With no attempt left, the step fails with the same reason. A Copilot CLI that doesn't answer the stop is replaced for the next attempt.",
+      "tests": [
+        "lib::llm::activity::a_silent_model_with_no_tool_call_is_ended_after_25_minutes",
+        "lib::llm::activity::an_event_resets_the_silence_and_the_machines_sleep_isnt_silence",
+        "lib::llm::activity::a_silent_session_gets_45_seconds_to_stop_before_its_attempt_ends",
+        "lib::llm::copilot::a_silent_copilot_session_is_aborted_before_its_attempt_ends",
+        "lib::llm::copilot::permissions::a_session_whose_run_was_dropped_may_do_nothing_more",
+        "lib::agent::workspace::a_silent_sessions_processes_stop_before_the_tasks_next_attempt",
+        "lib::agent::tasks::a_step_whose_model_falls_silent_goes_on_in_its_next_attempt_and_says_why",
+        "lib::agent::tasks::a_step_whose_model_falls_silent_on_its_last_attempt_fails_with_the_reason",
+        "lib::agent::pull_rounds::a_round_whose_model_falls_silent_goes_on_in_its_next_run_and_says_why"
+      ]
+    },
+    {
+      "id": "MODEL-SILENCE-4360-2",
+      "area": "agents",
+      "claim": "While a tool call with a timeout of its own runs, a model's silence counts only from 20 minutes past that timeout, which leaves out a check's wait for a slot. While a call without a timeout runs, no silence counts. A step's activity reports the silence counted so as silent_secs, left out while none counts.",
+      "tests": [
+        "lib::llm::activity::a_run_check_is_cut_short_only_25_minutes_past_its_timeout_and_margin",
+        "lib::llm::activity::a_run_checks_wait_for_a_slot_isnt_part_of_its_timeout",
+        "lib::llm::activity::a_tool_call_without_a_timeout_is_never_cut_short_for_silence",
+        "lib::llm::copilot::a_silent_run_goes_on_for_as_long_as_its_tool_calls_own_timeout_allows",
+        "lib::checks_mcp::a_call_says_whether_it_waits_for_a_check_slot_or_runs",
+        "lib::protocol::an_activitys_silence_is_sent_only_while_it_counts_and_older_workers_leave_it_out"
+      ]
+    }
+  ]
+}

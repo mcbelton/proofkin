@@ -4115,6 +4115,117 @@ async fn a_kept_step_its_peer_stopped_right_after_a_restart_is_sent_again() {
     );
 }
 
+/// Issue #4360: a step a run waited for at its peer when the boss restarted goes on there with
+/// the timeout clock its run kept: its card counts from its first start, and the run goes on
+/// keeping its clock for the next restart. A clock kept for another task, as one sent before
+/// the step was, isn't its own: that step's counts from when its peer says it runs.
+#[tokio::test]
+async fn a_step_taken_up_again_after_a_restart_goes_on_with_its_kept_timeout_clock() {
+    use proofkin::plan::{ClockJournal, KeptClock, SentStep, SentWork};
+    use std::collections::BTreeMap;
+
+    let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
+    let mut boss = Node::new("boss");
+    mutual(&mut worker, &mut boss);
+    let (worker, mut worker_events) = worker.start().await;
+    let (boss, mut boss_events) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+    let plan = "ui @worker timeout=1h Build the ui\ndocs @worker timeout=1h Write the docs";
+    let plan = Plan::parse(plan).unwrap();
+    let mut ctx = RunContext {
+        clock_look: Some(Duration::from_millis(100)),
+        ..RunContext::default()
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut before = Vec::new();
+    for (step, other) in [("ui", 0), ("docs", 1)] {
+        let task = LlmTask::new(Provider::Copilot, "hang");
+        let origin = step_origin(step);
+        let sent = boss
+            .send_task(worker.id(), task.clone(), origin.clone())
+            .unwrap();
+        next_matching(&mut worker_events, |e| {
+            matches!(e, Event::TaskReceived { .. })
+        })
+        .await;
+        let task_id = sent.task_id();
+        before.push(sent);
+        let kept = SentStep {
+            peer: "worker".into(),
+            peer_id: Some(worker.id().to_string()),
+            task_id,
+            pr_note: None,
+            skipped: Vec::new(),
+            merge_attempts: Default::default(),
+            reviewed_declines: Default::default(),
+            work: SentWork::Task {
+                task: Box::new(task),
+                origin,
+                handoff: None,
+            },
+            built_on: None,
+        };
+        ctx.resume.sent.insert(step.into(), kept);
+        // It had run 40 minutes there when the boss went away.
+        let clock: KeptClock = serde_json::from_value(serde_json::json!({
+            "task_id": task_id ^ other,
+            "limit": 3600,
+            "as_of_ms": now_ms,
+            "clock": {"runs": true, "started": true, "ran": {"secs": 2400, "nanos": 0}},
+        }))
+        .unwrap();
+        ctx.resume.clocks.insert(step.into(), clock);
+    }
+    let ui_task = ctx.resume.sent["ui"].task_id;
+    assert!(boss.disconnect(worker.id()));
+    next_matching(&mut boss_events, |e| {
+        matches!(e, Event::PeerDisconnected { .. })
+    })
+    .await;
+    drop(before); // No connection on which to send TaskCancel.
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let told: Arc<Mutex<BTreeMap<String, KeptClock>>> = Arc::default();
+    ctx.clocks = Some(ClockJournal({
+        let told = told.clone();
+        Arc::new(move |now: &BTreeMap<String, KeptClock>| *told.lock().unwrap() = now.clone())
+    }));
+    let cards: Arc<Mutex<BTreeMap<String, u64>>> = Arc::default();
+    let shown = cards.clone();
+    let run = tokio::spawn(async move {
+        run_plan_with(&boss, &SquadStore::default(), &plan, &ctx, |step, state| {
+            if let StepState::Running {
+                progress: Some(progress),
+                ..
+            } = state
+                && let Some(used) = &progress.timeout
+            {
+                let mut shown = shown.lock().unwrap();
+                shown.entry(step.to_owned()).or_insert(used.ran_secs);
+            }
+        })
+        .await
+    });
+    wait_until(|| cards.lock().unwrap().len() == 2 && told.lock().unwrap().len() == 2).await;
+    run.abort();
+
+    let cards = cards.lock().unwrap();
+    assert!((2400..2700).contains(&cards["ui"]), "{cards:?}");
+    assert!(cards["docs"] < 300, "{cards:?}");
+    let told = told.lock().unwrap();
+    assert_eq!(told["ui"].task_id, ui_task);
+    let kept = serde_json::to_value(&told["ui"]).unwrap();
+    assert!(
+        kept["clock"]["ran"]["secs"].as_u64().unwrap() >= 2400,
+        "{kept}"
+    );
+}
+
 #[tokio::test]
 async fn a_plan_step_stops_when_its_requester_does_not_come_back() {
     let mut worker = Node::new("worker").serving(vec![Provider::Copilot]);
@@ -6994,7 +7105,11 @@ impl Executor for ActivityModel {
         ctx: &TaskContext,
         activity: Option<&ActivityReporter>,
     ) -> anyhow::Result<Ran> {
-        assert_eq!(task.provider, Provider::Copilot);
+        // Claude's and Codex's runs have a reporter too, but don't report what their model does
+        // (#4360).
+        if task.provider != Provider::Copilot {
+            return self.execute(task, ctx).await;
+        }
         activity
             .unwrap()
             .record(Some("Reading the workspace"), |summary| {

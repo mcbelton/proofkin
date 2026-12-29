@@ -19,12 +19,28 @@
 //! [`TimeoutResumes`]). Nor does the time a pull request step's pull request is ready while its
 //! merge is held (#2607), by its own hold or a hold of every merge: that time it waits for a
 //! person, and counts as waited, so a hold longer than its timeout doesn't cancel it.
+//!
+//! The clock outlives this agent (#4360): its run keeps it ([`KeptClock`]), and a task taken up
+//! again at its peer after a restart goes on with it, the time this agent was gone counted as
+//! what the step did when it was last kept. If its peer came back without the task, as when it
+//! restarted too, the task starts from the beginning there, and so does its clock. Nor does the
+//! time the peer's machine slept count, which its model's activity says
+//! ([`crate::protocol::Activity::slept_secs`], the attempt's total so far, in the count it
+//! names): each growth of that total is taken back once, from the time since the activity
+//! before it, and what of that time already didn't count, as while this machine slept too, isn't
+//! taken back again. A peer that was away may have slept: its step isn't cancelled until its
+//! activity after it is back says how long, or [`HEARD_WITHIN`] passes without any.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::protocol::{Phase, Progress, TimeoutUse, Waiting};
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+
+use crate::awake::{Clocks, TICK, counted};
+use crate::protocol::{Activity, Phase, Progress, TimeoutUse, Waiting};
 
 use super::parsing::{MAX_TIMEOUT, parse_timeout, timeout_text};
 
@@ -53,15 +69,24 @@ const CHECKING_WORDS: [&str; 3] = [
     crate::check_slots::WAITING,
 ];
 
+/// How long a step past its timeout runs on once its peer is back, for the activity that says
+/// how long the peer slept: longer than a working model's activity takes to be reported (two
+/// minutes, and the 15 seconds between reports). Peers that report none are cancelled then.
+const HEARD_WITHIN: Duration = Duration::from_secs(150);
+
 /// A step's timeout clock, which its work and its run share (see the module's doc).
 #[derive(Debug, Clone)]
 pub(super) struct StepClock {
     /// Its timeout, in seconds; none: the step has none.
     limit: Option<u64>,
     state: Arc<Mutex<Clock>>,
+    /// Whether it waits for its peer to stop it, to start again there (#4360): no timeout or
+    /// pause ends that wait, as its peer may still run it.
+    starts_again: Arc<AtomicBool>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Clock {
     /// Whether the step's task runs now (its time counts), and whether it ran at all.
     runs: bool,
@@ -89,12 +114,189 @@ struct Clock {
     checked: Duration,
     /// The part of the time it waited that its pull request was ready and its merge held.
     held: Duration,
+    /// How long its peer said last that its machine slept, in seconds, and which count that is
+    /// the total of ([`Activity::sleep_count`], #4360).
+    slept: u64,
+    sleep_count: Option<u32>,
+    /// What the time since that activity was, in order: only that can have been the peer
+    /// asleep. `gone`: the part until the peer was last back, whose end is when it woke.
+    gone: Vec<(Time, Duration)>,
+    since: Vec<(Time, Duration)>,
+    /// That activity: its peer says it again when it is back, and with each line it logs.
+    #[serde(skip)]
+    activity: Option<Activity>,
+    /// Whether its peer was away and hasn't said since how long it slept.
+    #[serde(skip)]
+    away: Option<Away>,
+    /// When its time was last taken in.
+    #[serde(skip)]
+    as_of: Option<Instant>,
+    /// Tells this machine's sleeps while its timeout runs.
+    #[serde(skip)]
+    clocks: Option<Clocks>,
+}
+
+/// What a stretch of a step's time was taken in as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Time {
+    Ran,
+    Merged,
+    /// Any other, which its timeout doesn't count: waited, paused, held, its checks', or this
+    /// machine asleep.
+    Other,
+}
+
+/// A step's peer that was away, or that this agent waits for again after its own restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Away {
+    /// It said nothing of the step yet: its grace says how long the step waits for it.
+    Gone,
+    /// It is back, for this much of the time that counts.
+    Back(Duration),
 }
 
 impl Clock {
     /// Whether its pull request is ready and its merge held: its time doesn't count (#2607).
     fn held(&self) -> bool {
         self.ready && (self.hold || self.frozen)
+    }
+
+    /// Takes in `awake` time (see [`StepClock::tally`]).
+    fn tally(&mut self, awake: Duration, counted: bool) {
+        let mut time = Time::Other;
+        if counted {
+            time = Time::Ran;
+            self.ran += awake;
+            if let Some(Away::Back(back)) = &mut self.away {
+                *back += awake;
+            }
+        } else if self.held() {
+            self.held += awake;
+            self.waited += awake;
+        } else if self.merging {
+            time = Time::Merged;
+            self.merged += awake;
+        } else if self.checking {
+            self.checked += awake;
+        } else if !self.runs {
+            self.waited += awake;
+        }
+        self.lasted(time, awake);
+    }
+
+    /// Adds `took` of `time` to what the time since its peer's last activity was.
+    fn lasted(&mut self, time: Time, took: Duration) {
+        match self.since.last_mut() {
+            Some((last, before)) if *last == time => *before += took,
+            _ if took.is_zero() => {}
+            _ => self.since.push((time, took)),
+        }
+    }
+
+    /// Takes in a sleep of this machine since the last look. Its time counted nowhere, so a
+    /// peer that slept through it too has none of that taken back.
+    fn look(&mut self) {
+        if let Some(slept) = self.clocks.as_mut().and_then(Clocks::look) {
+            self.lasted(Time::Other, slept);
+        }
+    }
+
+    /// Takes back `asleep` time its peer slept since its last activity: the latest first. If
+    /// its peer was away, that is the time until it was back, from its end, then the tick that
+    /// was going on then. What of it didn't count anyway isn't taken from what did.
+    fn take_back(&mut self, asleep: Duration) {
+        let mut left = asleep;
+        let mut times = std::mem::take(&mut self.gone);
+        times.reverse();
+        let mut since = std::mem::take(&mut self.since);
+        if self.away.is_none() {
+            since.reverse();
+        }
+        times.extend(since);
+        for (time, took) in times {
+            let slept = took.min(left);
+            left -= slept;
+            match time {
+                Time::Ran => self.ran = self.ran.saturating_sub(slept),
+                Time::Merged => self.merged = self.merged.saturating_sub(slept),
+                Time::Other => {}
+            }
+        }
+    }
+
+    /// Starts from nothing, for a step its peer came back without after this agent restarted
+    /// too, and starts from the beginning (#4360). What this agent knows itself stays.
+    fn start_anew(&mut self) {
+        *self = Self {
+            hold: self.hold,
+            frozen: self.frozen,
+            as_of: self.as_of,
+            clocks: self.clocks.take(),
+            ..Self::default()
+        };
+    }
+
+    /// Takes in what its model's activity in `progress` says of its peer's sleep (#4360).
+    /// `again`: it is the first its peer says since it was away, perhaps from before that.
+    fn heard(&mut self, progress: &Progress, again: bool) {
+        let Some(activity) = &progress.activity else {
+            return;
+        };
+        // A count still at zero says neither.
+        let total = activity.slept_secs.unwrap_or(0);
+        if activity.sleep_count != self.sleep_count {
+            self.sleep_count = activity.sleep_count;
+            self.slept = 0;
+        }
+        let grew = total.saturating_sub(self.slept);
+        let same = self.activity.as_ref() == Some(activity);
+        self.activity = Some(activity.clone());
+        // One from before the peer slept says nothing of it: the next one does.
+        if grew == 0 && (again || same) {
+            return;
+        }
+        self.slept += grew;
+        self.take_back(Duration::from_secs(grew));
+        self.away = None;
+    }
+
+    /// What decides how the time from now on counts, and what its peer said of its sleep.
+    fn doing(&self) -> ([bool; 6], u64, Option<u32>) {
+        let doing = [
+            self.runs,
+            self.started,
+            self.merging,
+            self.checking,
+            self.ready,
+            self.held(),
+        ];
+        (doing, self.slept, self.sleep_count)
+    }
+}
+
+/// A step's timeout clock as its run keeps it for a restart of this agent (#4360).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptClock {
+    /// The task it times: a step sent anew has another, with a clock of its own.
+    pub task_id: u64,
+    /// Its timeout, in seconds: more than its plan's once it ran again with more.
+    limit: u64,
+    /// When its times were as they are here, by this machine's clock (Unix ms).
+    as_of_ms: u64,
+    /// Whether the plan or the step was paused then.
+    #[serde(default)]
+    paused: bool,
+    clock: Clock,
+}
+
+impl KeptClock {
+    /// Whether it is worth keeping after `before`: what the step does changed, or a while
+    /// passed, so that a restart counts little time by what the step did before.
+    pub(super) fn news_since(&self, before: &Self) -> bool {
+        const KEPT_EVERY_MS: u64 = 60_000;
+        (self.task_id, self.limit, self.paused) != (before.task_id, before.limit, before.paused)
+            || self.clock.doing() != before.clock.doing()
+            || self.as_of_ms.abs_diff(before.as_of_ms) >= KEPT_EVERY_MS
     }
 }
 
@@ -119,7 +321,18 @@ impl StepClock {
                 started: runs,
                 ..Clock::default()
             })),
+            starts_again: Arc::default(),
         }
+    }
+
+    /// Takes in whether it waits for its peer to stop it, to start again there (#4360).
+    pub(super) fn starts_again(&self, waits: bool) {
+        self.starts_again.store(waits, Ordering::SeqCst);
+    }
+
+    /// Whether a timeout or a pause may end its work, and not only its peer's answer.
+    pub(super) fn may_be_cut_short(&self) -> bool {
+        !self.starts_again.load(Ordering::SeqCst)
     }
 
     pub(super) fn limit(&self) -> Option<u64> {
@@ -129,6 +342,83 @@ impl StepClock {
     pub(super) fn counted_ms(&self) -> Option<u64> {
         self.limit?;
         Some(self.state.lock().unwrap().ran.as_millis() as u64)
+    }
+
+    /// This clock of task `task_id`, to keep for a restart, at `now_ms` by this machine's clock;
+    /// `paused`: its plan or step is. None for a step without a timeout.
+    pub(super) fn kept(&self, task_id: u64, paused: bool, now_ms: u64) -> Option<KeptClock> {
+        let limit = self.limit?;
+        let clock = self.state.lock().unwrap().clone();
+        // The tick going on isn't in its times yet: a restart counts it with its own.
+        let tick = clock
+            .as_of
+            .map_or(Duration::ZERO, |at| counted(TICK, at.elapsed()));
+        Some(KeptClock {
+            task_id,
+            limit,
+            as_of_ms: now_ms.saturating_sub(tick.as_millis() as u64),
+            paused,
+            clock,
+        })
+    }
+
+    /// The clock a restart of this agent goes on with at `now_ms`, for the task taken up again
+    /// at its peer: the time since `kept` counts as what the step did then, as its peer went on.
+    /// It starts anew if its peer didn't (see [`Clock::start_anew`]).
+    pub(super) fn again(kept: &KeptClock, now_ms: u64) -> Self {
+        let mut clock = kept.clock.clone();
+        let gone = Duration::from_millis(now_ms.saturating_sub(kept.as_of_ms));
+        // The time it merges counts once it merged as long as its timeout.
+        let merges = if clock.merging && !clock.held() && !kept.paused {
+            gone.min(Duration::from_secs(kept.limit).saturating_sub(clock.merged))
+        } else {
+            Duration::ZERO
+        };
+        clock.tally(merges, false);
+        let counts = !kept.paused && !clock.held() && (clock.runs || clock.merging);
+        clock.tally(gone - merges, counts);
+        clock.away = Some(Away::Gone);
+        Self {
+            limit: Some(kept.limit),
+            state: Arc::new(Mutex::new(clock)),
+            starts_again: Arc::default(),
+        }
+    }
+
+    /// Waits until its timeout of `limit` seconds is up: until its task ran that long, not
+    /// counting the time `paused()` holds. What its peer says meanwhile changes how long that
+    /// is, and it isn't up while `paused()` holds, before a peer that was away could say how
+    /// long it slept, or while the step waits for its peer to stop it to start again.
+    pub(super) async fn run_out(&self, limit: u64, paused: impl Fn() -> bool) {
+        let limit = Duration::from_secs(limit);
+        self.state.lock().unwrap().clocks = Some(Clocks::start());
+        loop {
+            let stopped = paused();
+            let start = Instant::now();
+            let asked = {
+                let mut clock = self.state.lock().unwrap();
+                clock.as_of = Some(start);
+                let left = limit.saturating_sub(clock.ran);
+                let waits = match clock.away {
+                    None => false,
+                    Some(Away::Gone) => true,
+                    Some(Away::Back(back)) => back < HEARD_WITHIN,
+                };
+                if left.is_zero() && !stopped && !waits && self.may_be_cut_short() {
+                    return;
+                }
+                // A whole tick while it doesn't count, so one with little left doesn't wake
+                // every moment.
+                if stopped || left.is_zero() {
+                    TICK.min(limit)
+                } else {
+                    left.min(TICK)
+                }
+            };
+            tokio::time::sleep(asked).await;
+            self.tally(counted(asked, start.elapsed()), !paused());
+            self.state.lock().unwrap().look();
+        }
     }
 
     /// Whether the step's time counts now: its task runs, or it merges its base branch in once
@@ -184,12 +474,26 @@ impl StepClock {
     /// or a free folder) or paused, it waits; reconnecting, it goes on as it did, as the
     /// member may well still run it; merging its base branch in, its time doesn't count
     /// (#1943); running its checks after its model, nor does it (#2004); its pull request ready
-    /// to merge, nor does it while its merge is held (#2607); anything else, its task runs.
+    /// to merge, nor does it while its merge is held (#2607); anything else, its task runs. The
+    /// time its activity says its machine slept is taken back (#4360).
     pub(super) fn saw(&self, progress: &Progress) {
         let mut clock = self.state.lock().unwrap();
+        // This machine may have slept since its last tick: that comes before what is said now.
+        clock.look();
+        if progress.starts_anew {
+            clock.start_anew();
+        }
         if progress.phase == Phase::Reconnecting {
+            clock.away = Some(Away::Gone);
             return;
         }
+        let again = clock.away == Some(Away::Gone);
+        if again {
+            clock.away = Some(Away::Back(Duration::ZERO));
+            let since = std::mem::take(&mut clock.since);
+            clock.gone.extend(since);
+        }
+        clock.heard(progress, again);
         clock.merging = false;
         clock.checking = false;
         clock.ready = progress.phase == Phase::PullRequest
@@ -230,19 +534,7 @@ impl StepClock {
     /// that the step waited with its pull request ready and its merge held, merged, ran its
     /// checks, or waited at its member, if it did (time paused while it runs is none of these).
     pub(super) fn tally(&self, awake: Duration, counted: bool) {
-        let mut clock = self.state.lock().unwrap();
-        if counted {
-            clock.ran += awake;
-        } else if clock.held() {
-            clock.held += awake;
-            clock.waited += awake;
-        } else if clock.merging {
-            clock.merged += awake;
-        } else if clock.checking {
-            clock.checked += awake;
-        } else if !clock.runs {
-            clock.waited += awake;
-        }
+        self.state.lock().unwrap().tally(awake, counted);
     }
 
     /// What its card says of its timeout once its task ran: how much of it it used, "ran 16
@@ -439,12 +731,11 @@ fn span_secs(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::controls::{RunPauses, StepMoved, unless_stopped};
+    use super::super::controls::{RunPauses, StepMoved, Stop, unless_stopped};
     use super::super::routing::{Work, within_pauses};
     use super::*;
     use crate::agent::Delivered;
     use anyhow::Result;
-    use tokio::time::Instant;
 
     fn minutes(n: u64) -> Duration {
         Duration::from_secs(n * 60)
@@ -554,7 +845,13 @@ mod tests {
             work,
         ));
         tokio::time::sleep(minutes(50) + OFF).await;
-        stop.send("by you from w1: w1 is busy".into()).unwrap();
+        let why = "by you from w1: w1 is busy".into();
+        stop.send(Stop {
+            why,
+            pull: false,
+            again: None,
+        })
+        .unwrap();
         let moved = on_w1.await.unwrap().unwrap_err();
         assert!(moved.is::<StepMoved>(), "{moved:#}");
         assert_eq!(first.used().unwrap().text, "ran 40 min of its 1 h");
@@ -1198,6 +1495,411 @@ mod tests {
         assert_eq!(
             clock.used().unwrap().text,
             "ran 12 min of its 1 h, not counting 1 h 30 min with its merge held"
+        );
+    }
+
+    /// What a peer says while attempt `attempt`'s model works: its activity, with `note` as
+    /// what it does, and `slept` as how long the peer's machine slept in the attempt so far, in
+    /// a count of its own.
+    fn working(attempt: u32, note: &str, slept: Option<u64>) -> Progress {
+        Progress {
+            attempt: Some(attempt),
+            attempts: Some(2),
+            activity: Some(Activity {
+                note: Some(note.into()),
+                slept_secs: slept,
+                sleep_count: slept.map(|_| attempt),
+                ..Activity::default()
+            }),
+            ..Progress::new(Phase::Running, "the model is working")
+        }
+    }
+
+    fn gone() -> Progress {
+        let gone = "lost the connection to w1; waiting up to 900 s for it to come back";
+        Progress::new(Phase::Reconnecting, gone)
+    }
+
+    /// A step's task with `timeout=1h` on a fake peer that says each of `says` after the time
+    /// before it, then works on without end, with `clock` as its timeout's clock.
+    fn on_peer(
+        clock: &StepClock,
+        pauses: &RunPauses,
+        says: Vec<(Duration, Progress)>,
+    ) -> tokio::task::JoinHandle<Result<Delivered>> {
+        let mut report = clock.clone().reporting(|_| {});
+        let work = async move {
+            for (after, progress) in says {
+                tokio::time::sleep(after).await;
+                report(progress);
+            }
+            std::future::pending().await
+        };
+        let (clock, pauses) = (clock.clone(), pauses.clone());
+        tokio::spawn(within_pauses(clock, pauses, "build".into(), true, work))
+    }
+
+    /// This agent restarts: the run of `clock`'s step ends with it, and `down` later the step
+    /// goes on with the clock its run kept in its file, by a machine's clock that goes on as
+    /// the test's paused time does from `epoch`.
+    async fn restarted(
+        clock: &StepClock,
+        run: tokio::task::JoinHandle<Result<Delivered>>,
+        epoch: Instant,
+        down: Duration,
+    ) -> StepClock {
+        let now_ms = || 1_790_000_000_000 + epoch.elapsed().as_millis() as u64;
+        let kept = serde_json::to_string(&clock.kept(7, false, now_ms()).unwrap()).unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(down).await;
+        StepClock::again(&serde_json::from_str(&kept).unwrap(), now_ms())
+    }
+
+    fn ran(clock: &StepClock) -> String {
+        clock.used().unwrap().text
+    }
+
+    /// Issue #4360: a boss that restarts while a step runs goes on with the step's clock when
+    /// it sends the step again to its peer. A step with `timeout=1h` queued 10 minutes there
+    /// ends an hour after it started, however often the boss restarted: its card counts from
+    /// its first start too, with the 5 minutes the boss was gone, as its peer ran on.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_keeps_its_clock_and_its_limit_across_one_boss_restart_and_two_in_a_row() {
+        for restarts in [1, 2] {
+            let epoch = Instant::now();
+            let pauses = RunPauses::default();
+            let mut clock = StepClock::at_member(Some(3600));
+            let queued = Progress::new(Phase::Queued, "waiting for a free slot on w1");
+            let first = vec![
+                (Duration::ZERO, queued),
+                (minutes(10) + OFF, working(1, "reads the code", None)),
+            ];
+            let mut run = on_peer(&clock, &pauses, first);
+            tokio::time::sleep(minutes(30) + OFF).await;
+            assert_eq!(ran(&clock), "ran 20 min of its 1 h");
+            for n in 1..=restarts {
+                clock = restarted(&clock, run, epoch, minutes(5)).await;
+                assert_eq!(ran(&clock), format!("ran {} min of its 1 h", 10 + 15 * n));
+                // Its peer says again what it said last, then what it does now.
+                let says = vec![
+                    (OFF, working(1, "reads the code", None)),
+                    (minutes(1), working(1, "edits the code", None)),
+                ];
+                run = on_peer(&clock, &pauses, says);
+                tokio::time::sleep(minutes(10)).await;
+            }
+            let error = run.await.unwrap().unwrap_err();
+            assert_eq!(epoch.elapsed(), minutes(70), "{restarts}: its first limit");
+            assert_eq!(
+                format!("{error:#}"),
+                "cancelled: it took longer than its timeout=1h: it ran 1 h and had waited 10 min"
+            );
+        }
+    }
+
+    /// Issue #4360: the boss and a step's peer were both off for 12 hours, as when they share a
+    /// machine. A peer that came back without the step starts it from the beginning, so its
+    /// `timeout=1h` counts from there too: neither those hours nor its 40 minutes before them.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_its_peer_came_back_without_after_both_restarted_has_its_whole_timeout() {
+        let epoch = Instant::now();
+        let pauses = RunPauses::default();
+        let clock = StepClock::at_member(Some(3600));
+        let says = vec![(Duration::ZERO, working(1, "reads the code", None))];
+        let run = on_peer(&clock, &pauses, says);
+        tokio::time::sleep(minutes(40)).await;
+        let clock = restarted(&clock, run, epoch, minutes(12 * 60)).await;
+        let anew = Progress {
+            starts_anew: true,
+            ..Progress::new(
+                Phase::Queued,
+                "sent again to w1, which came back without it",
+            )
+        };
+        let says = vec![
+            (OFF, anew),
+            (minutes(2), working(1, "reads the code", None)),
+            (minutes(1), working(1, "edits the code", None)),
+        ];
+        let back = Instant::now();
+        let run = on_peer(&clock, &pauses, says);
+        tokio::time::sleep(minutes(12) + OFF * 2).await;
+        assert_eq!(ran(&clock), "ran 10 min of its 1 h");
+        let error = run.await.unwrap().unwrap_err();
+        assert!(format!("{error:#}").starts_with(TIMED_OUT), "{error:#}");
+        let took = back.elapsed();
+        assert!(took.abs_diff(minutes(62)) <= TICK, "{took:?}");
+    }
+
+    /// Issue #4360: what doesn't count toward a step's timeout doesn't while the boss is gone
+    /// either: its wait in its peer's queue, its pause and its checks. The time it merges
+    /// counts once it merged as long as its timeout, as it does with the boss there.
+    #[test]
+    fn a_restart_counts_the_time_the_boss_was_gone_as_what_the_step_did() {
+        let after = |says: Progress, paused: bool, gone: Duration| {
+            let clock = StepClock::at_member(Some(3600));
+            clock.saw(&working(1, "reads the code", None));
+            clock.tally(minutes(20), true);
+            clock.saw(&says);
+            let kept = clock.kept(7, paused, 1_000).unwrap();
+            ran(&StepClock::again(&kept, 1_000 + gone.as_millis() as u64))
+        };
+        let queued = Progress::new(Phase::Queued, "waiting for a free slot on w1");
+        assert_eq!(after(queued, false, minutes(30)), "ran 20 min of its 1 h");
+        let works = working(1, "edits the code", None);
+        assert_eq!(after(works, true, minutes(30)), "ran 20 min of its 1 h");
+        let checks = Progress::new(Phase::Checking, "running check fmt (1 of 3)");
+        assert_eq!(
+            after(checks, false, minutes(30)),
+            "ran 20 min of its 1 h; checks 30 min, counted apart"
+        );
+        let merges = Progress {
+            merging: true,
+            ..Progress::new(Phase::Running, "resolving pull request conflicts")
+        };
+        let merged = after(merges, false, minutes(75));
+        assert!(merged.starts_with("ran 35 min of its 1 h"), "{merged}");
+    }
+
+    /// Issue #4360: the time a peer says its machine slept in an attempt is left out of the
+    /// step's timeout and of its card's time once, however often the peer says its total, and
+    /// also after the boss restarted. A step with `timeout=1h` whose peer slept 15 minutes, and
+    /// 10 more after the boss restarted, ends 85 minutes after it started.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_a_peer_slept_is_left_out_once_also_after_a_boss_restart() {
+        let epoch = Instant::now();
+        let pauses = RunPauses::default();
+        let clock = StepClock::at_member(Some(3600));
+        let says = vec![
+            (OFF, working(1, "reads the code", None)),
+            (minutes(20), gone()),
+            // Back 15 minutes later, it says first what it said last before it slept.
+            (minutes(15), working(1, "reads the code", None)),
+            (minutes(1), working(1, "edits the code", Some(900))),
+            (minutes(1), working(1, "edits the code", Some(900))),
+            (minutes(1), working(1, "runs a test", Some(900))),
+        ];
+        let run = on_peer(&clock, &pauses, says);
+        tokio::time::sleep(minutes(40) + OFF * 2).await;
+        assert_eq!(ran(&clock), "ran 25 min of its 1 h");
+
+        let clock = restarted(&clock, run, epoch, minutes(5)).await;
+        assert_eq!(ran(&clock), "ran 30 min of its 1 h");
+        let says = vec![
+            (OFF, working(1, "runs a test", Some(900))),
+            (minutes(1), working(1, "reads its output", Some(900))),
+            (minutes(1), gone()),
+            (minutes(10), working(1, "reads its output", Some(900))),
+            (minutes(1), working(1, "edits the code", Some(1500))),
+        ];
+        let run = on_peer(&clock, &pauses, says);
+        tokio::time::sleep(minutes(15)).await;
+        assert_eq!(ran(&clock), "ran 35 min of its 1 h");
+        run.await.unwrap().unwrap_err();
+        assert_eq!(epoch.elapsed(), minutes(85));
+        assert_eq!(ran(&clock), "ran 1 h of its 1 h");
+    }
+
+    /// Issue #4360: time a peer slept that didn't count anyway, as the step was paused, isn't
+    /// taken from the time it ran, whether the pause came before the peer was back or after:
+    /// only the time until it was back can have been its sleep. Nor does a peer whose attempt
+    /// slept longer than its step's clock ran take the clock below zero.
+    #[test]
+    fn a_peers_sleep_while_its_step_was_paused_isnt_left_out_twice() {
+        let slept = |away: [(u64, bool); 2], back: [(u64, bool); 2], secs: u64| {
+            let clock = StepClock::at_member(Some(3600));
+            clock.saw(&working(1, "reads the code", None));
+            clock.tally(minutes(20), true);
+            clock.saw(&working(1, "edits the code", None));
+            clock.saw(&gone());
+            for (time, counted) in away {
+                clock.tally(minutes(time), counted);
+            }
+            clock.saw(&working(1, "edits the code", None));
+            for (time, counted) in back {
+                clock.tally(minutes(time), counted);
+            }
+            clock.saw(&working(1, "runs a test", Some(secs)));
+            ran(&clock)
+        };
+        let asleep_paused = slept([(1, true), (10, false)], [(1, true), (0, true)], 600);
+        assert_eq!(asleep_paused, "ran 22 min of its 1 h");
+        let paused_after = slept([(1, true), (10, true)], [(10, false), (1, true)], 600);
+        assert_eq!(paused_after, "ran 22 min of its 1 h");
+        let too_long = slept([(1, true), (1, true)], [(1, true), (1, true)], 90_000);
+        assert_eq!(too_long, "ran 20 min of its 1 h");
+    }
+
+    /// Issue #4360: a step paused while its peer slept has none of the time it ran before that
+    /// taken for the sleep, also when its peer never lost the connection: the latest time since
+    /// its last activity is what the peer slept.
+    #[test]
+    fn a_peers_sleep_without_a_lost_connection_is_taken_from_the_latest_time() {
+        let clock = StepClock::at_member(Some(3600));
+        clock.saw(&working(1, "reads the code", None));
+        clock.tally(minutes(20), true);
+        clock.saw(&working(1, "edits the code", None));
+        clock.tally(minutes(5), true);
+        clock.tally(minutes(10), false);
+        clock.saw(&working(1, "runs a test", Some(600)));
+        assert_eq!(ran(&clock), "ran 25 min of its 1 h");
+    }
+
+    /// Issue #4360: a sleep of this machine and the peer's at once is left out of a step's
+    /// timeout once, whichever of this machine's clocks went on meanwhile, and whether the
+    /// connection was lost or not: the time the step ran before it still counts.
+    #[tokio::test(start_paused = true)]
+    async fn a_sleep_of_the_boss_and_the_peer_together_is_left_out_once() {
+        let asleep = minutes(120);
+        for (goes_on, reconnects) in [(false, false), (false, true), (true, false), (true, true)] {
+            let clock = StepClock::at_member(Some(3600));
+            let says = vec![(Duration::ZERO, working(1, "reads the code", None))];
+            let run = on_peer(&clock, &RunPauses::default(), says);
+            tokio::time::sleep(minutes(20) + OFF).await;
+            if goes_on {
+                tokio::time::advance(asleep).await;
+            } else {
+                crate::awake::fake::sleep(asleep);
+            }
+            if reconnects {
+                clock.saw(&gone());
+                tokio::time::sleep(OFF).await;
+                clock.saw(&working(1, "reads the code", None));
+            }
+            tokio::time::sleep(OFF).await;
+            clock.saw(&working(1, "edits the code", Some(asleep.as_secs())));
+            tokio::time::sleep(minutes(5)).await;
+            let ran = Duration::from_millis(clock.counted_ms().unwrap());
+            assert!(
+                ran.abs_diff(minutes(25)) <= 3 * TICK,
+                "{goes_on} {reconnects}: {ran:?}"
+            );
+            run.abort();
+        }
+    }
+
+    /// Issue #4360: a step waiting for its peer to stop it, to start again there, goes on
+    /// waiting past its timeout and through a pause: only its peer's answer ends that wait.
+    #[tokio::test(start_paused = true)]
+    async fn neither_a_timeout_nor_a_pause_ends_the_wait_to_start_again_on_the_same_peer() {
+        let clock = StepClock::running(Some(60));
+        let pauses = RunPauses::default();
+        let (answer, answered) = tokio::sync::oneshot::channel::<()>();
+        let work = async move {
+            answered.await?;
+            Ok("stopped")
+        };
+        clock.starts_again(true);
+        let run = within_pauses(clock.clone(), pauses.clone(), "build".into(), true, work);
+        let run = tokio::spawn(run);
+        tokio::time::sleep(minutes(5)).await;
+        assert!(!run.is_finished(), "its timeout ended the wait");
+        assert!(pauses.pause_step("build", "you"));
+        tokio::time::sleep(minutes(5)).await;
+        assert!(!run.is_finished(), "the pause ended the wait");
+        answer.send(()).unwrap();
+        assert_eq!(run.await.unwrap().unwrap(), "stopped");
+    }
+
+    /// Issue #4360: an attempt its peer starts over after a failed probe keeps its number and
+    /// its clock, with the total it slept: its timeout goes on, and nothing is left out again.
+    /// The next attempt counts its own sleep from zero, on the same clock.
+    #[test]
+    fn an_attempt_started_over_after_a_failed_probe_keeps_its_clock() {
+        let clock = StepClock::at_member(Some(3600));
+        clock.saw(&working(1, "reads the code", None));
+        clock.tally(minutes(30), true);
+        clock.saw(&working(1, "edits the code", Some(600)));
+        assert_eq!(ran(&clock), "ran 20 min of its 1 h");
+        let probe = "attempt 1 of 2: starting over, as its model didn't answer";
+        clock.saw(&Progress {
+            attempt: Some(1),
+            ..Progress::new(Phase::Running, probe)
+        });
+        clock.tally(minutes(5), true);
+        clock.saw(&working(1, "reads the code", Some(600)));
+        assert_eq!(ran(&clock), "ran 25 min of its 1 h");
+        clock.tally(minutes(15), true);
+        clock.saw(&working(2, "reads what failed", Some(300)));
+        assert_eq!(ran(&clock), "ran 35 min of its 1 h");
+    }
+
+    /// Issue #4360: a pull request round tried again under the same name and attempt number says
+    /// a total that starts anew: a sleep shorter than the first try's is left out too.
+    #[test]
+    fn a_sleep_is_left_out_also_when_its_peers_total_starts_anew() {
+        let clock = StepClock::at_member(Some(3600));
+        clock.saw(&working(1, "reads the code", None));
+        clock.tally(minutes(20), true);
+        clock.saw(&working(1, "edits the code", Some(600)));
+        assert_eq!(ran(&clock), "ran 10 min of its 1 h");
+        clock.saw(&working(1, "reads the code", None));
+        clock.tally(minutes(15), true);
+        clock.saw(&working(1, "edits the code", Some(300)));
+        assert_eq!(ran(&clock), "ran 20 min of its 1 h");
+    }
+
+    /// Issue #4360: a step that commits after its model says no attempt but goes on with the
+    /// same count, so only what its peer slept since is left out. A round tried again under the
+    /// same name and attempt number counts anew: its first sleep is left out whole, also when
+    /// it is longer than all the first try's.
+    #[test]
+    fn a_sleep_is_left_out_by_its_count_not_by_its_attempts_number() {
+        let clock = StepClock::at_member(Some(3600));
+        clock.saw(&working(1, "reads the code", None));
+        clock.tally(minutes(40), true);
+        clock.saw(&working(1, "edits the code", Some(600)));
+        assert_eq!(ran(&clock), "ran 30 min of its 1 h");
+        clock.tally(minutes(10), true);
+        clock.saw(&Progress {
+            attempt: None,
+            ..working(1, "edits the code", Some(900))
+        });
+        assert_eq!(ran(&clock), "ran 35 min of its 1 h");
+
+        clock.tally(minutes(20), true);
+        let mut again = working(1, "reads the code", Some(1200));
+        again.activity.as_mut().unwrap().sleep_count = Some(2);
+        clock.saw(&again);
+        assert_eq!(ran(&clock), "ran 35 min of its 1 h");
+    }
+
+    /// Issue #4360: a peer back from a sleep longer than its step had left doesn't have the
+    /// step ended for it: the step goes on until its activity says how long the peer slept,
+    /// then ends once it ran its hour. A peer that doesn't say it slept has its step ended at
+    /// its first new activity, and one that says no activity at all soon after it is back.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_isnt_ended_for_a_sleep_longer_than_the_time_it_had_left() {
+        let before = || {
+            vec![
+                (OFF, working(1, "reads the code", None)),
+                (minutes(50), gone()),
+                (minutes(14), working(1, "reads the code", None)),
+            ]
+        };
+        let ends = async |then: Vec<(Duration, Progress)>| {
+            let start = Instant::now();
+            let clock = StepClock::at_member(Some(3600));
+            let says = before().into_iter().chain(then).collect();
+            let run = on_peer(&clock, &RunPauses::default(), says);
+            run.await.unwrap().unwrap_err();
+            start.elapsed()
+        };
+        let told = working(1, "edits the code", Some(14 * 60));
+        assert_eq!(ends(vec![(minutes(1), told)]).await, minutes(74));
+
+        let untold = working(1, "edits the code", None);
+        let ended = ends(vec![(minutes(1), untold)]).await;
+        assert!(
+            ended > minutes(65) && ended <= minutes(65) + TICK,
+            "{ended:?}"
+        );
+        let ended = ends(Vec::new()).await;
+        let back = minutes(64) + OFF;
+        assert!(
+            ended > back && ended <= back + HEARD_WITHIN + TICK,
+            "{ended:?}"
         );
     }
 }

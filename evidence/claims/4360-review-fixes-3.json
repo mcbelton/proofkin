@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "BRIDGE-DROPPED-STOP-4360",
+      "area": "agents",
+      "claim": "A bridge replaced and dropped before a run it was told to stop has stopped is kept until that run says it stopped, or is ended with every session it started, so the run's attempt goes on only once nothing of it works in the folder (issue #4360).",
+      "tests": [
+        "lib::llm::bridge::a_bridge_dropped_while_its_run_stops_still_ends_the_runs_session"
+      ]
+    },
+    {
+      "id": "STEP-RESTART-OLDER-PEER-4360",
+      "area": "plans",
+      "claim": "A running step starts again on the peer it runs on only if that peer's hello says it answers a stop once the old attempt has stopped (confirms_stops). On an older peer the ask is refused, saying why, and the attempt runs on (issue #4360).",
+      "tests": [
+        "ui::a_step_isnt_started_again_on_a_peer_that_doesnt_say_when_it_stopped"
+      ]
+    }
+  ]
+}

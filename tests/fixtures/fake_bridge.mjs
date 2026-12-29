@@ -11,6 +11,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const message = JSON.parse(line);
   if (message.cancel !== undefined) {
     cancelled.push(message.cancel);
+    process.stdout.write(JSON.stringify({ id: message.cancel, ok: false, error: "cancelled" }) + "\n");
     return;
   }
   // FAKE_BRIDGE_FEATURES: what it says it can do; unset, it answers like a bridge from

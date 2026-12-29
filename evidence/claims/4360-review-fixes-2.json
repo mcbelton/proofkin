@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-SESSION-ENDED-4360",
+      "area": "agents",
+      "claim": "A Claude or Codex run that was told to stop and hasn't within 30 seconds is ended with its bridge and every session the bridge started, also while other runs share it, so its attempt goes on only once nothing of it works in the folder; those other runs fail that try (issue #4360).",
+      "tests": [
+        "lib::llm::bridge::a_dropped_runs_session_that_doesnt_stop_is_ended_with_its_bridge"
+      ]
+    },
+    {
+      "id": "STEP-SLEEP-COUNT-4360",
+      "area": "plans",
+      "claim": "A peer names the count its total time asleep belongs to, so the boss leaves each sleep out of a step's timeout once: a step that commits after its model goes on with the same count, and a round tried again under the same name and attempt number has another, whose first sleep is left out whole (issue #4360).",
+      "tests": [
+        "lib::plan::step_clock::a_sleep_is_left_out_by_its_count_not_by_its_attempts_number",
+        "lib::llm::activity::a_total_slept_names_its_count_and_one_from_zero_another"
+      ]
+    },
+    {
+      "id": "STEP-SLEEP-FIRST-REPORT-4360",
+      "area": "agents",
+      "claim": "The first activity a peer reports of a model that sends events after its machine slept says how long it slept, whether an event or the silence is reported, and the model's session is still probed (issue #4360).",
+      "tests": [
+        "lib::llm::activity::the_first_report_after_a_sleep_says_it_and_the_session_is_still_probed"
+      ]
+    },
+    {
+      "id": "RUN-CHECK-QUEUED-CALLS-4360",
+      "area": "agents",
+      "claim": "The run_check calls of a task number their phases on from each other, so a call queued behind others has its whole timeout from its own run on before its silence counts (issue #4360).",
+      "tests": [
+        "lib::checks_mcp::a_call_says_whether_it_waits_for_a_check_slot_or_runs"
+      ]
+    },
+    {
+      "id": "STEP-RESTART-OLD-REPORT-4360",
+      "area": "plans",
+      "claim": "After an accepted Restart attempt, the stopped attempt's last report doesn't offer it again however long it stays on the page; only a silence reported later does (issue #4360).",
+      "tests": [
+        "ui::a_running_steps_card_moves_it_and_pausing_a_round_asks_first"
+      ]
+    }
+  ]
+}

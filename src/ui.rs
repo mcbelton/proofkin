@@ -4315,6 +4315,9 @@ struct PlanProgress {
     /// The work it waits for (see [`crate::plan::SentStep`]).
     #[serde(default)]
     sent: std::collections::BTreeMap<String, crate::plan::SentStep>,
+    /// The timeout clocks of that work's tasks, as last kept (#4360).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    clocks: std::collections::BTreeMap<String, crate::plan::KeptClock>,
     /// For a run that resumes a stopped one: that run, and what it reuses and does again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resumes: Option<crate::resume::Resuming>,
@@ -4505,6 +4508,13 @@ impl PlanProgress {
         }
     }
 
+    /// Its tasks' timeout clocks are `now` (#4360); those of tasks it no longer waits for go.
+    fn clocks(&mut self, now: &std::collections::BTreeMap<String, crate::plan::KeptClock>) {
+        self.clocks.extend(now.clone());
+        let sent = &self.sent;
+        self.clocks.retain(|step, _| sent.contains_key(step));
+    }
+
     /// Step `step` is in `state` now.
     fn step(&mut self, step: &str, state: &StepState) {
         if !state.finished() {
@@ -4548,6 +4558,7 @@ impl PlanProgress {
         crate::plan::Resume {
             finished,
             sent: self.sent.clone(),
+            clocks: self.clocks.clone(),
             automatic: self.resumes.as_ref().is_some_and(|r| r.automatic.is_some()),
             pulls: self
                 .resumes
@@ -5122,6 +5133,52 @@ mod tests {
         assert!(kept.running("check", &StepState::Waiting));
         kept.save(dir.path());
         assert_eq!(running_steps(dir.path(), "run-1"), Some(Vec::new()));
+    }
+
+    /// Issue #4360: a running run's checkpoint keeps its tasks' timeout clocks, which its resume
+    /// takes up, and drops the clock of a task it no longer waits for. A checkpoint an earlier
+    /// release kept has none, and still loads and resumes.
+    #[test]
+    fn a_running_runs_checkpoint_keeps_its_tasks_timeout_clocks() {
+        let sent = |task_id: u64| {
+            serde_json::from_value::<crate::plan::SentStep>(serde_json::json!({
+                "peer": "w1",
+                "task_id": task_id,
+                "kind": "task",
+                "task": crate::LlmTask::new(crate::Provider::Copilot, "x"),
+            }))
+            .unwrap()
+        };
+        let clock = |task_id: u64| {
+            serde_json::from_value::<crate::plan::KeptClock>(serde_json::json!({
+                "task_id": task_id, "limit": 3600, "as_of_ms": 5_000, "clock": {"runs": true},
+            }))
+            .unwrap()
+        };
+        let mut kept = PlanProgress::default();
+        kept.sent.insert("build".into(), sent(7));
+        kept.sent.insert("docs".into(), sent(8));
+        let now = [
+            ("build".to_owned(), clock(7)),
+            ("docs".to_owned(), clock(8)),
+        ];
+        kept.clocks(&now.into());
+        let read = |kept: &PlanProgress| -> PlanProgress {
+            serde_json::from_value(serde_json::to_value(kept).unwrap()).unwrap()
+        };
+        let resumed = read(&kept).resume();
+        assert_eq!(resumed.clocks.len(), 2);
+        assert_eq!(resumed.clocks["build"], clock(7));
+
+        kept.sent.remove("docs");
+        kept.clocks(&[("build".to_owned(), clock(7))].into());
+        assert_eq!(read(&kept).clocks.keys().collect::<Vec<_>>(), ["build"]);
+
+        let mut older = serde_json::to_value(&kept).unwrap();
+        older.as_object_mut().unwrap().remove("clocks").unwrap();
+        let older: PlanProgress = serde_json::from_value(older).unwrap();
+        let resumed = older.resume();
+        assert!(resumed.clocks.is_empty() && resumed.sent.contains_key("build"));
     }
 
     /// A run a schedule started keeps that schedule's run in its checkpoint, so it is still

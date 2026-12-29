@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-SLEEP-4360-1",
+      "area": "agents",
+      "claim": "After a worker's machine slept, each running model session is asked for a sign of life, without a prompt. One that answers goes on, however long the sleep. One that doesn't is stopped and its attempt starts over from its work without using a try, once; a second freeze in that attempt, found by a probe or by the silence limit, uses one. Without a sleep, nothing is probed.",
+      "tests": [
+        "lib::awake::a_sleep_is_told_from_either_clock_and_a_small_correction_isnt_one",
+        "lib::llm::activity::after_a_sleep_a_session_that_answers_goes_on_and_one_that_doesnt_starts_over_once",
+        "lib::llm::activity::without_a_sleep_no_session_is_probed",
+        "lib::llm::bridge::a_bridge_answers_a_probe_with_any_reply_and_is_frozen_without_one",
+        "lib::llm::a_frozen_provider_process_is_replaced_once_for_the_runs_after_it",
+        "lib::agent::tasks::after_a_sleep_only_the_step_whose_session_froze_starts_over_and_once_without_a_try",
+        "lib::agent::tasks::a_step_with_one_attempt_goes_on_after_its_session_froze_in_a_sleep",
+        "lib::agent::pull_rounds::a_round_whose_session_froze_in_a_sleep_starts_its_attempt_over_without_a_try"
+      ]
+    },
+    {
+      "id": "MODEL-SLEEP-4360-2",
+      "area": "agents",
+      "claim": "A step's activity reports its attempt's total time asleep as slept_secs, before the probe's result, and keeps the total when the attempt starts over. A sleep while no model runs is reported too: during the step's checks, and between a pull request step's rounds, in a total of its own. Starting over leaves a Copilot attempt only the rest of its hour of awake time.",
+      "tests": [
+        "lib::protocol::an_activitys_time_asleep_is_whole_seconds_and_left_out_without_a_sleep",
+        "lib::llm::activity::time_asleep_adds_up_is_sent_before_the_probes_result_and_is_kept_on_a_start_over",
+        "lib::llm::copilot::a_sleep_probes_a_copilot_session_without_a_prompt_and_keeps_the_attempts_hour",
+        "lib::agent::tasks::a_sleep_during_a_steps_checks_adds_to_its_time_asleep",
+        "lib::agent::tasks::a_sleep_between_a_pull_request_steps_rounds_is_reported_too"
+      ]
+    }
+  ]
+}

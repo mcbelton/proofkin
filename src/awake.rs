@@ -4,9 +4,11 @@
 //! has gone on. These waits go in short ticks, and a tick that ends much later than asked
 //! for (the machine was suspended) doesn't count. A wait may also leave out the time a
 //! condition holds (#385): a tick that ends while it holds doesn't count either.
+//!
+//! [`Clocks`] says how long the machine slept (#4360).
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 
@@ -24,6 +26,82 @@ pub(crate) fn counted(asked: Duration, took: Duration) -> Duration {
         Duration::ZERO
     } else {
         took
+    }
+}
+
+/// The wall clock. A test moves it on with [`fake::sleep`].
+fn wall() -> SystemTime {
+    let now = SystemTime::now();
+    #[cfg(test)]
+    let now = now + fake::slept();
+    now
+}
+
+/// Tells how long the machine slept, from looks at its clocks at least every [`TICK`].
+/// `Instant` may go on through a sleep (standby on Windows) or stop (a suspended Linux), so
+/// either may show it: the wall clock went on without the monotonic one, or both went on far
+/// longer than a tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Clocks {
+    wall: SystemTime,
+    monotonic: Instant,
+}
+
+impl Default for Clocks {
+    fn default() -> Self {
+        Self::start()
+    }
+}
+
+impl Clocks {
+    pub(crate) fn start() -> Self {
+        Self {
+            wall: wall(),
+            monotonic: Instant::now(),
+        }
+    }
+
+    /// How long the machine slept since the last look; none if it was awake. A wall clock set
+    /// back, or on by no more than [`LATE`], is no sleep.
+    pub(crate) fn look(&mut self) -> Option<Duration> {
+        let now = Self::start();
+        let went = now.wall.duration_since(self.wall).unwrap_or_default();
+        let ran = now.monotonic.saturating_duration_since(self.monotonic);
+        *self = now;
+        slept(went, ran)
+    }
+}
+
+/// How long the machine slept while its wall clock went on by `wall` and its monotonic one by
+/// `monotonic`, for looks a [`TICK`] apart; none if it was awake.
+fn slept(wall: Duration, monotonic: Duration) -> Option<Duration> {
+    let awake = if monotonic > TICK + LATE {
+        TICK
+    } else {
+        monotonic
+    };
+    let asleep = wall.max(monotonic).saturating_sub(awake);
+    (asleep > LATE).then_some(asleep)
+}
+
+/// The wall clock of a test's thread.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static SLEPT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    pub(super) fn slept() -> Duration {
+        SLEPT.get()
+    }
+
+    /// Moves the wall clock on by `time` and leaves the monotonic one, as a sleep does where
+    /// `Instant` stops with the machine.
+    pub(crate) fn sleep(time: Duration) {
+        SLEPT.set(SLEPT.get() + time);
     }
 }
 
@@ -101,6 +179,22 @@ mod tests {
     use super::*;
 
     const HOURS_7: Duration = Duration::from_secs(7 * 60 * 60);
+
+    /// #4360: a sleep shows on the wall clock alone or on both clocks. A small correction of
+    /// the wall clock, or a busy machine's late tick, isn't one.
+    #[test]
+    fn a_sleep_is_told_from_either_clock_and_a_small_correction_isnt_one() {
+        let secs = Duration::from_secs;
+        assert_eq!(slept(HOURS_7 + TICK, TICK), Some(HOURS_7));
+        assert_eq!(slept(HOURS_7 + TICK, HOURS_7 + TICK), Some(HOURS_7));
+        for (wall, monotonic) in [(10, 10), (20, 10), (25, 10), (0, 10), (24, 24)] {
+            assert_eq!(
+                slept(secs(wall), secs(monotonic)),
+                None,
+                "{wall} {monotonic}"
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn time_the_machine_was_suspended_doesnt_count() {

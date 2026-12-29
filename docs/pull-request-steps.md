@@ -1407,7 +1407,9 @@ ship after ok pr @alice:shop
   attempt, it waits to try again as above, and a review round or CI fix hands what it
   changed and hadn't committed to that try, as a moved round does: the next try applies it
   and its model goes on from it (`the model timed out after 60 minutes; the next try goes on
-  from its 14 changed files`). A run that changed nothing, and a conflict update, start over
+  from its 14 changed files`). A run whose Copilot model stopped answering on the last attempt
+  waits and hands its work on the same way (#4360). A run that changed nothing, and a conflict
+  update, start over
   ([more](troubleshooting.md#when-a-rounds-model-times-out)).
 - A review round or CI fix calls GitHub again when a call fails for a moment (#1588): a TLS
   handshake timeout, a connection reset or refused, a timeout, a host name that doesn't

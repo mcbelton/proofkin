@@ -114,6 +114,11 @@ pub enum Message {
         /// peers don't: the steps start their own, as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relays_events: bool,
+        /// The sender answers a `task_cancel` only once the task's model session has stopped, or
+        /// was given its time to (#4360), so the receiver may start a step again there after that
+        /// answer. Older peers answer while it may still run, and aren't sent the step again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirms_stops: bool,
         /// The sender's owner's recovery key: a revocation it signs drops the sender's key
         /// on the receiver (see [`crate::keys::Revocation`]). The receiver keeps the first
         /// one a peer tells it. Absent when its owner made none, and on older peers.
@@ -1915,6 +1920,10 @@ pub struct Progress {
     /// disconnects without confirming cancellation.
     #[serde(skip)]
     pub queued_request: Option<crate::pulls::RoundRequest>,
+    /// Set locally by the boss for a step it took up again after it restarted: its peer came
+    /// back without it, so starts it from the beginning, and its timeout does too (#4360).
+    #[serde(skip)]
+    pub starts_anew: bool,
     /// For a pull request step: the round its owner asked for that waits for its first slot
     /// (#3962). Every progress says so while it waits. Older agents don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2390,8 +2399,23 @@ pub struct Activity {
     pub checks: Vec<ActivityCheck>,
     /// Seconds since the worker saw the last event, not a time on the worker's clock.
     pub idle_secs: u64,
+    /// How long the attempt's model was silent as its limit counts it (#4360): from the last
+    /// event or, with a tool call in flight, from a while past the call's own timeout. None
+    /// while no silence counts, and from an older worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// How long the worker's machine was asleep since the attempt's first start, in whole
+    /// seconds (#4360): the sum of its sleeps, kept when the attempt starts over after one, and
+    /// left out of the step's timeout. None when it didn't sleep, and from an older worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slept_secs: Option<u64>,
+    /// Which count `slept_secs` is the total of, sent with it (#4360): the same one as long as
+    /// that total goes on, whatever the step does then, and another one for each count from
+    /// zero, also in a round tried again under the same name and attempt number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleep_count: Option<u32>,
 }
 
 impl Activity {
@@ -2488,6 +2512,37 @@ pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, msg: &Message)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4360: the silence goes beside `idle_secs`, is left out while none counts, and is none
+    /// from a worker on an earlier release.
+    #[test]
+    fn an_activitys_silence_is_sent_only_while_it_counts_and_older_workers_leave_it_out() {
+        let older = r#"{"tool_calls":2,"edits":0,"files":[],"idle_secs":7}"#;
+        let mut activity: Activity = serde_json::from_str(older).unwrap();
+        assert_eq!((activity.idle_secs, activity.silent_secs), (7, None));
+        assert_eq!(serde_json::to_string(&activity).unwrap(), older);
+        activity.silent_secs = Some(3);
+        let sent = serde_json::to_value(&activity).unwrap();
+        assert_eq!(
+            (&sent["idle_secs"], &sent["silent_secs"]),
+            (&7.into(), &3.into())
+        );
+        assert_eq!(serde_json::from_value::<Activity>(sent).unwrap(), activity);
+    }
+
+    /// #4360: the time asleep goes as whole seconds, is left out when the machine didn't sleep,
+    /// and is none from a worker on an earlier release.
+    #[test]
+    fn an_activitys_time_asleep_is_whole_seconds_and_left_out_without_a_sleep() {
+        let older = r#"{"tool_calls":2,"edits":0,"files":[],"idle_secs":7}"#;
+        let mut activity: Activity = serde_json::from_str(older).unwrap();
+        assert_eq!(activity.slept_secs, None);
+        assert_eq!(serde_json::to_string(&activity).unwrap(), older);
+        activity.slept_secs = Some(28_800);
+        let sent = serde_json::to_value(&activity).unwrap();
+        assert_eq!(sent["slept_secs"], 28_800);
+        assert_eq!(serde_json::from_value::<Activity>(sent).unwrap(), activity);
+    }
 
     /// Issue #1107: without a range, a boss may only lower the load from the owner's values
     /// (fewer tasks, a shorter queue, a lower ceiling, higher floors); the owner's ranges let
@@ -3597,6 +3652,7 @@ mod tests {
             ranks: true,
             reviews: Vec::new(),
             relays_events: true,
+            confirms_stops: true,
             recovery: None,
             os: Some("linux".into()),
             display_name: Some("Belton Albert".into()),
@@ -3670,6 +3726,7 @@ mod tests {
             .replace(r#","images":true"#, "")
             .replace(r#","ranks":true"#, "")
             .replace(r#","relays_events":true"#, "")
+            .replace(r#","confirms_stops":true"#, "")
             .replace(r#","os":"linux""#, "")
             .replace(r#","display_name":"Belton Albert""#, "")
             .replace(r#","tasks":[12,40]"#, "")
@@ -3696,6 +3753,7 @@ mod tests {
             images,
             ranks,
             relays_events,
+            confirms_stops,
             version,
             os,
             display_name,
@@ -3723,6 +3781,7 @@ mod tests {
                 && !images
                 && !ranks
                 && !relays_events
+                && !confirms_stops
                 && version.is_none()
                 && os.is_none()
                 && display_name.is_none()

@@ -743,7 +743,9 @@ impl Inner {
     /// it can still take it; else the step fails, so its plan moves it. The feed says which,
     /// and why when `peer` came back on a newer release: it restarted onto an upgrade (#3219).
     /// A sending lost with its connection before `peer` said anything of the step doesn't
-    /// count as that once (see `Outages::reached`).
+    /// count as that once (see `Outages::reached`). One taken up again after this agent
+    /// restarted that `peer` came back without too starts anew there, and so does its timeout
+    /// (#4360).
     /// The grace of one that goes on is whole again once `peer` stays back that long (see
     /// [`Self::renew_grace`]).
     ///
@@ -774,10 +776,31 @@ impl Inner {
                     return false;
                 }
                 // A handover is waiting for the old worker's cancellation receipt.
-                // Repeat the stop, never the request that was waiting for a slot.
+                // Repeat the stop, never the request that was waiting for a slot, unless `peer`
+                // says it has it.
                 if pending.pull.handed {
+                    // One that starts again on `peer` waits for its answer with no limit
+                    // (#4360). Asked again first, `peer` sends a result it kept, which its lost
+                    // connection may not have carried. A peer back without it has nothing to
+                    // stop, so nothing to answer; an older one that doesn't say may have it.
+                    let mut ends = pending.pull.stops_first;
+                    if ends
+                        && held.is_none_or(|held| held.contains(task_id))
+                        && pending
+                            .resend
+                            .as_ref()
+                            .is_none_or(|check| check(&trust).is_none())
+                        && let Some(request) = pending.request.clone()
+                    {
+                        let _ = handle.tx.send(request);
+                        ends = false;
+                    }
                     let _ = handle.tx.send(Message::TaskCancel { task_id: *task_id });
-                    return false;
+                    if ends {
+                        let why = format!("{} came back without it", handle.name);
+                        failing.insert(*task_id, why);
+                    }
+                    return ends;
                 }
                 let lost = std::mem::take(&mut pending.outages.lost);
                 let Some(request) = pending.request.clone() else {
@@ -817,6 +840,9 @@ impl Inner {
                         failing.insert(*task_id, why);
                         return true;
                     }
+                }
+                if pending.rejoining {
+                    pending.tell_if_anew(&handle.name, *task_id, held);
                 }
                 // Only a plan step is lost (see `Self::unregister`): it goes on with its peer.
                 if lost {
@@ -989,6 +1015,7 @@ impl Inner {
                 opening_warning: None,
                 conflicts: None,
                 log: None,
+                reporter: Default::default(),
             },
         );
         Ok(stop)
@@ -1394,6 +1421,48 @@ impl Inner {
         if let Some(log) = log {
             add(&log);
             self.resend_with(peer, task_id, None);
+        }
+    }
+
+    /// Has the sleeps of the machine while task `task_id` runs count in `reporter`, its current
+    /// attempt's; none: in a total of their own, as between a pull request step's rounds.
+    pub(super) fn report_sleeps_to(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        reporter: Option<crate::llm::ActivityReporter>,
+    ) {
+        let mut served = self.served.lock().unwrap();
+        if let Some(task) = served.running.get_mut(&(*peer, task_id)) {
+            task.reporter = reporter.unwrap_or_default();
+        }
+    }
+
+    /// Adds each sleep of the machine to the time asleep of task `task_id`'s attempt, and
+    /// reports it at once (#4360), whatever the task does then: its requester leaves the sleep
+    /// out of the step's timeout.
+    pub(super) async fn count_sleeps(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+    ) -> std::convert::Infallible {
+        let key = (*peer, task_id);
+        loop {
+            tokio::time::sleep(crate::awake::TICK).await;
+            let reporter =
+                (self.served.lock().unwrap().running.get(&key)).map(|task| task.reporter.clone());
+            let Some(reporter) = reporter.filter(|reporter| reporter.look()) else {
+                continue;
+            };
+            let last = self.last_progress.lock().unwrap().get(&key).cloned();
+            if let Some(last) = last {
+                let progress = Progress {
+                    activity: Some(reporter.summary()),
+                    log: None,
+                    ..last
+                };
+                self.send_progress(peer, task_id, progress);
+            }
         }
     }
 
@@ -1846,6 +1915,7 @@ async fn run_connection(
         ranks: true,
         reviews: inner.reviews_for(&peer_id),
         relays_events: inner.github_events.is_some(),
+        confirms_stops: true,
         recovery: inner.recovery,
         os: Some(std::env::consts::OS.to_owned()),
         display_name: inner.display_name.lock().unwrap().clone(),
@@ -1891,6 +1961,7 @@ async fn run_connection(
         ranks,
         reviews,
         relays_events,
+        confirms_stops,
         recovery,
         os,
         display_name,
@@ -1964,11 +2035,13 @@ async fn run_connection(
         images,
         ranks,
         relays_events,
+        confirms_stops,
         queue: Vec::new(),
         queue_holds: Vec::new(),
         check_holds: Vec::new(),
         reviews: peer_reviews::clean_reviews(reviews),
         context_conn: chat_context.then(|| conn.clone()),
+        held: tasks.clone(),
         tx: tx.clone(),
         written,
         close: close.clone(),
@@ -2224,9 +2297,14 @@ async fn run_connection(
                     let (inner, from) = (inner.clone(), name.clone());
                     let original = task.clone();
                     tokio::spawn(async move {
-                        let (result, refused, machine_stop, moved) = inner
-                            .serve_task(&peer_id, &from, task_id, task, origin, cancel_rx)
-                            .await;
+                        let serving = Box::pin(
+                            inner.serve_task(&peer_id, &from, task_id, task, origin, cancel_rx),
+                        );
+                        let (result, refused, machine_stop, moved) = tokio::select! {
+                            biased;
+                            served = serving => served,
+                            never = inner.count_sleeps(&peer_id, task_id) => match never {},
+                        };
                         let msg =
                             inner.task_answer(&peer_id, task_id, result, refused, machine_stop, moved);
                         // A pull request step stopped between its looks holds this agent busy
@@ -2993,11 +3071,13 @@ pub(super) mod tests {
                 images: false,
                 ranks: false,
                 relays_events: false,
+                confirms_stops: false,
                 queue: Vec::new(),
                 queue_holds: Vec::new(),
                 check_holds: Vec::new(),
                 reviews: Vec::new(),
                 context_conn: None,
+                held: None,
                 tx,
                 // No writer: a wait for what it sent ends at once.
                 written: mpsc::unbounded_channel().0,
@@ -3408,6 +3488,68 @@ pub(super) mod tests {
         }
     }
 
+    /// Issue #4360: a step started again on its peer waits, with no limit, for that peer to
+    /// say its old attempt stopped, also over a lost connection. A peer back with it is asked
+    /// for its result again and told to stop it, in that order, so a result lost with the
+    /// connection still comes; so is an older one that doesn't say what it has. One back
+    /// without it, its agent restarted, never answers: the wait ends, and the step isn't sent
+    /// there again as its old task.
+    #[tokio::test]
+    async fn a_step_starting_again_waits_for_its_peer_to_stop_it_unless_it_came_back_without_it() {
+        let (boss, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let peer = SecretKey::generate().public();
+        let mut conn = 1;
+        let mut there = connected_peer(&boss, peer, conn);
+        for has_it in [Some(true), None, Some(false)] {
+            let (task, origin) = step_task("build", None);
+            let (stop, stopped) = tokio::sync::mpsc::unbounded_channel();
+            let step = boss
+                .send_task(peer, task, origin)
+                .unwrap()
+                .stopping(stopped);
+            let id = step.task_id();
+            let finish = tokio::spawn(step.finish(|_| {}));
+            stop.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(message) = there.recv().await {
+                    if matches!(message, Message::TaskCancel { task_id } if task_id == id) {
+                        return;
+                    }
+                }
+                panic!("the boss didn't cancel the old task");
+            })
+            .await
+            .unwrap();
+
+            let _lost = boss.inner.unregister(peer, conn).unwrap();
+            conn += 1;
+            there = connected_peer(&boss, peer, conn);
+            let held = has_it.map(|has_it| if has_it { vec![id] } else { Vec::new() });
+            boss.inner
+                .send_pending_again(peer, conn, held.as_deref(), |_| true);
+            let told: Vec<&str> = std::iter::from_fn(|| there.try_recv().ok())
+                .filter_map(|message| match message {
+                    Message::TaskRequest { task_id, .. } if task_id == id => Some("asked"),
+                    Message::TaskCancel { task_id } if task_id == id => Some("stopped"),
+                    _ => None,
+                })
+                .collect();
+            if has_it != Some(false) {
+                assert_eq!(told, ["asked", "stopped"]);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(!finish.is_finished(), "its peer hasn't stopped it yet");
+                boss.inner
+                    .complete_pending(&peer, id, Err("stopped".into()));
+            } else {
+                assert_eq!(told, ["stopped"]);
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(5), finish)
+                .await
+                .expect("the wait ended");
+            assert!(ended.unwrap().is_err());
+        }
+    }
+
     /// A plan step of run `r1`, `step`, in folder `share` if any.
     fn step_task(step: &str, share: Option<&str>) -> (LlmTask, Option<Origin>) {
         let mut task = LlmTask::new(Provider::Copilot, step);
@@ -3653,6 +3795,42 @@ pub(super) mod tests {
         allowed.store(true, Ordering::SeqCst);
         let _rejoined = rejoin(902);
         assert_eq!(messages(&mut sent), [(true, 902)]);
+    }
+
+    /// Issue #4360: a plan step the boss takes up again after it restarted is known to start
+    /// anew when its peer came back without it, whether the peer connects before or after that.
+    /// One its peer still holds isn't, nor one of an older peer that doesn't say what it holds.
+    #[tokio::test]
+    async fn a_rejoined_step_its_peer_came_back_without_is_known_to_start_anew() {
+        let (boss, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let anew = "sent again to peer, which came back without it";
+        for connected in [true, false] {
+            for (held, says) in [
+                (Some(vec![]), Some(anew)),
+                (Some(vec![7]), None),
+                (None, None),
+            ] {
+                let peer = SecretKey::generate().public();
+                let connect = || {
+                    let sent = connected_peer(&boss, peer, 1);
+                    let mut peers = boss.inner.peers.lock().unwrap();
+                    peers.get_mut(&peer).unwrap().held.clone_from(&held);
+                    drop(peers);
+                    boss.inner
+                        .send_pending_again(peer, 1, held.as_deref(), |_| true);
+                    sent
+                };
+                let before = connected.then(connect);
+                let (task, origin) = step_task("work", None);
+                let mut step = boss.rejoin_task(peer, 7, task, origin);
+                let mut sent = before.unwrap_or_else(connect);
+                assert_eq!(requested(&mut sent), [7]);
+                let told = step.progress.try_recv().ok();
+                let told = told.map(|said| (said.starts_anew, said.phase, said.text));
+                let says = says.map(|says| (true, Phase::Queued, says.to_owned()));
+                assert_eq!(told, says, "connected first: {connected}, held: {held:?}");
+            }
+        }
     }
 
     /// Issue #2260: back from a lost connection, a member says in its hello which of the boss's

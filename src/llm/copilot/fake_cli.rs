@@ -3,6 +3,7 @@
 //! model would, naming each image the message attached (#1401).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use copilot_sdk::Client;
@@ -19,6 +20,12 @@ pub(crate) type Sent = Arc<Mutex<Vec<Vec<Value>>>>;
 /// running in the backend's Copilot home then (see [`crate::housekeeping::LiveSession`]).
 pub(crate) type Live = Arc<Mutex<Vec<(String, bool)>>>;
 
+/// In a message, has the fake CLI's model never answer it nor send an event.
+pub(crate) const FALLS_SILENT: &str = "(the model falls silent)";
+
+/// In a message, freezes the fake CLI from then on: it answers nothing more.
+pub(crate) const FREEZES: &str = "(the CLI freezes)";
+
 /// A Copilot backend talking to a fake CLI, which stops once the backend is dropped.
 pub(crate) struct FakeCli {
     pub(crate) backend: CopilotBackend,
@@ -26,6 +33,18 @@ pub(crate) struct FakeCli {
     pub(crate) sent: Sent,
     /// With a Copilot home, each message's session and whether it was marked as running.
     pub(crate) live: Live,
+    /// The methods called, in order.
+    calls: Arc<Mutex<Vec<String>>>,
+    hangs: Hangs,
+}
+
+/// When the fake CLI doesn't answer.
+#[derive(Clone, Default)]
+struct Hangs {
+    /// It answers nothing more.
+    frozen: Arc<AtomicBool>,
+    /// It answers a request for a session only after the next ping.
+    slow: Arc<AtomicBool>,
 }
 
 impl FakeCli {
@@ -54,13 +73,16 @@ impl FakeCli {
         .unwrap();
         let sent = Sent::default();
         let live = Live::default();
+        let calls = Arc::<Mutex<Vec<String>>>::default();
+        let hangs = Hangs::default();
         tokio::spawn(fake_copilot_cli(
-            cli_read,
-            cli_write,
+            (cli_read, cli_write),
             cwd,
             notes,
             sent.clone(),
             home.clone().map(|home| (home, live.clone())),
+            calls.clone(),
+            hangs.clone(),
         ));
         let backend = CopilotBackend {
             client,
@@ -68,12 +90,25 @@ impl FakeCli {
             sandbox: SandboxSupport::Unknown,
             models: tokio::sync::Mutex::new(Some(models)),
             home,
+            frozen: Arc::default(),
         };
         Self {
             backend,
             sent,
             live,
+            calls,
+            hangs,
         }
+    }
+
+    /// Freezes it from now on, as a message with [`FREEZES`] does.
+    pub(crate) fn freeze(&self) {
+        self.hangs.frozen.store(true, Ordering::SeqCst);
+    }
+
+    /// Has it answer a request for a session only after the next ping.
+    pub(crate) fn create_after_a_ping(&self) {
+        self.hangs.slow.store(true, Ordering::SeqCst);
     }
 
     /// An executor that runs Copilot, and no other provider, with this backend; and what each
@@ -93,6 +128,11 @@ impl FakeCli {
     /// Each message's session and whether it was marked as running then, so far.
     pub(crate) fn live(&self) -> Vec<(String, bool)> {
         self.live.lock().unwrap().clone()
+    }
+
+    /// The methods called so far, in order.
+    pub(crate) fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
     }
 }
 
@@ -148,20 +188,37 @@ async fn write_frame(writer: &mut tokio::io::DuplexStream, value: &Value) {
 /// message as its model would (see [`answer`]), after recording in `sent` the message's
 /// attachments, each with the SHA-256 of what its file held then; with `notes`, its model
 /// writes `notes.md` in `cwd` first; with `live`, it records in it whether the message's
-/// session was marked as running in that Copilot home. Anything else it doesn't know.
+/// session was marked as running in that Copilot home. Anything else it doesn't know. It keeps
+/// each method called in `calls`, and leaves a message with [`FALLS_SILENT`] unanswered, and
+/// all after one with [`FREEZES`] or as `hangs` says.
 async fn fake_copilot_cli(
-    mut read: tokio::io::DuplexStream,
-    mut write: tokio::io::DuplexStream,
+    (mut read, mut write): (tokio::io::DuplexStream, tokio::io::DuplexStream),
     cwd: PathBuf,
     notes: bool,
     sent: Sent,
     live: Option<(PathBuf, Live)>,
+    calls: Arc<Mutex<Vec<String>>>,
+    hangs: Hangs,
 ) {
     let mut created: Option<String> = None;
+    let mut creating: Option<Value> = None;
     while let Some(frame) = read_frame(&mut read).await {
         let (Some(id), Some(method)) = (frame.get("id"), frame["method"].as_str()) else {
             continue;
         };
+        calls.lock().unwrap().push(method.to_owned());
+        if method == "session.sendAndWait" {
+            let message = frame.to_string();
+            if message.contains(FREEZES) {
+                hangs.frozen.store(true, Ordering::SeqCst);
+            }
+            if message.contains(FALLS_SILENT) {
+                continue;
+            }
+        }
+        if hangs.frozen.load(Ordering::SeqCst) {
+            continue;
+        }
         let reply = match method {
             "session.create" => {
                 created = frame["params"]["sessionId"].as_str().map(str::to_owned);
@@ -207,6 +264,15 @@ async fn fake_copilot_cli(
         let mut response = json!({"jsonrpc": "2.0", "id": id});
         let fields = reply.as_object().unwrap().clone();
         response.as_object_mut().unwrap().extend(fields);
+        if method == "session.create" && hangs.slow.load(Ordering::SeqCst) {
+            creating = Some(response);
+            continue;
+        }
         write_frame(&mut write, &response).await;
+        if method == "ping"
+            && let Some(session) = creating.take()
+        {
+            write_frame(&mut write, &session).await;
+        }
     }
 }
