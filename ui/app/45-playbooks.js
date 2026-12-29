@@ -1364,18 +1364,19 @@ async function submitPlanDraft(e) {
     const tries = `${drafted.tries} ${drafted.tries === 1 ? "try" : "tries"}`;
     const asks = questions.length ? `, with ${nOf(questions.length, "question")} for you` : "";
     const answering = questions.length ? `answer ${questions.length === 1 ? "it" : "them"} to have it drafted again, or ` : "";
-    const result = errors
+    // The agent ended the last try at its bound: the plan is the one from before it (#4403).
+    const cutOff = drafted.problems.find((p) => p.code === "draft_cut_off");
+    const result = (errors
       ? `The plan still has ${nOf(errors, "error")} after ${tries}${asks}: ${answering}fix them before you run it`
-      : `Drafted in ${tries}${asks}: ${answering}review the plan, then run it`;
+      : `Drafted in ${tries}${asks}: ${answering}review the plan, then run it`)
+      + (cutOff ? `. ${cutOff.message}.` : "");
     // Said as the tracking choice names it: in Azure Boards for a run tracked there (#1891).
     const inBoards = planText.namesBoards(planText.trackerForPlan(drafted.plan, tracker)?.repo);
     const tracking = !drafted.untracked ? ""
       : inBoards
         ? " The draft doesn't track the run in Azure Boards (track: off): no work items, and no results there. To track it, pick New work item under Track in Azure Boards."
         : " The draft doesn't track the run on GitHub (track: off): no issues, and no results there. To track it, pick New issue under Track on GitHub.";
-    // The agent ended the last try at its bound: the plan is the one from before it (#4403).
-    const cutOff = drafted.problems.find((p) => p.code === "draft_cut_off");
-    toast(`${result}${cutOff ? `. ${cutOff.message}.` : ""}${tracking}`, errors ? "error" : "");
+    toast(result + tracking, errors ? "error" : "");
     images?.sent();
     showPlanDraftOffers(drafted.offers ?? [], attached);
     if (questions.length) {
