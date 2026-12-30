@@ -210,6 +210,10 @@ pub struct PullRound {
     /// It pushed a change; otherwise it left the work for a person.
     #[serde(default)]
     pub pushed: bool,
+    /// Its work passed its checks and only its push failed, with this refusal (#4604). Older
+    /// agents don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_failed: Option<String>,
 }
 
 impl PullRound {
@@ -219,6 +223,7 @@ impl PullRound {
             kind: RoundKind::Ci,
             failing_checks: checks,
             pushed,
+            push_failed: None,
         }
     }
 
@@ -227,6 +232,7 @@ impl PullRound {
             kind: RoundKind::Conflict,
             failing_checks: Vec::new(),
             pushed,
+            push_failed: None,
         }
     }
 
@@ -235,6 +241,7 @@ impl PullRound {
             kind: RoundKind::Update,
             failing_checks: Vec::new(),
             pushed,
+            push_failed: None,
         }
     }
 
@@ -243,6 +250,7 @@ impl PullRound {
             kind: RoundKind::Review,
             failing_checks: Vec::new(),
             pushed,
+            push_failed: None,
         }
     }
 }
@@ -400,6 +408,7 @@ impl Trace {
                         .map(|name| clean(name))
                         .collect(),
                     pushed: round.pushed,
+                    push_failed: round.push_failed.as_deref().map(clean),
                 });
             }
             let Some(n) = progress
@@ -1496,6 +1505,23 @@ mod tests {
             verified: true,
             ..Default::default()
         }
+    }
+
+    /// Issue #4604: agents on releases before the field don't send it, and don't get it for a
+    /// round whose push didn't fail.
+    #[test]
+    fn a_pull_round_says_a_failed_push_only_when_there_is_one() {
+        let older = r#"{"kind":"review","pushed":false}"#;
+        let round: PullRound = serde_json::from_str(older).unwrap();
+        assert_eq!(round.push_failed, None);
+        assert_eq!(serde_json::to_string(&round).unwrap(), older);
+        let failed = PullRound {
+            push_failed: Some("git push failed: refused".into()),
+            ..round
+        };
+        let sent = serde_json::to_string(&failed).unwrap();
+        let read: PullRound = serde_json::from_str(&sent).unwrap();
+        assert_eq!(read.push_failed, failed.push_failed);
     }
 
     #[test]

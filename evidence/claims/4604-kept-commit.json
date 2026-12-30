@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PR-CI-UNPUSHED-WAITS-WHEN-GREEN-4604",
+      "area": "pull-requests",
+      "claim": "A CI fix's commit whose push failed still waits for a person when the failed check passes before anyone asks for Try another round: the step isn't ready to merge, and its card keeps offering Try another round, which pushes that commit. A commit that GitHub refused for what is in it is never pushed again, so once the checks pass it doesn't keep the pull request from being ready (issue #4604).",
+      "tests": [
+        "pull_reviews::a_kept_ci_fix_still_waits_for_its_push_once_its_check_passes"
+      ]
+    },
+    {
+      "id": "PR-KEPT-COMMIT-NO-HOOKS-4604",
+      "area": "pull-requests",
+      "claim": "Making and deleting the ref that holds a commit whose push failed runs no hook of the repository, also when the repository has a .no-hooks folder with a reference-transaction hook (issue #4604).",
+      "tests": [
+        "lib::worktree::a_kept_commits_ref_runs_no_hook_of_the_repositorys_own_no_hooks_folder"
+      ]
+    }
+  ]
+}

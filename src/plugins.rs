@@ -391,7 +391,7 @@ async fn fetch_with(
             };
             let out = match (creds, host) {
                 (Some(creds), Some(host)) if creds.host.eq_ignore_ascii_case(host) => {
-                    creds.with_git_env(clone).await
+                    creds.with_plugin_git_env(clone).await
                 }
                 _ => clone(Vec::new()).await,
             };
