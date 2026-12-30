@@ -23,6 +23,14 @@ mount(index, "dialog", 'id="inbox-repo-dialog"');
 mount(index, "dialog", 'id="inbox-handler-dialog"');
 mount(index, "dialog", 'id="confirm-dialog"');
 
+// Whether the last focus left the page's scroll as it is.
+let focusedStill = null;
+const plainFocus = Element.prototype.focus;
+Element.prototype.focus = function focus(options) {
+  focusedStill = Boolean(options?.preventScroll);
+  plainFocus.call(this);
+};
+
 // ---------- the API ----------
 const requests = [];
 let answer = () => assert.fail("no request was expected");
@@ -424,6 +432,7 @@ const PR_REVIEW = {
   assert.equal($("#inbox-actions-notice").getAttribute("role"), "status");
   assert.deepEqual(toasts.splice(0), [{ text: "Added the handler release-question", kind: undefined }]);
   assert.equal(document.activeElement, button("release-question", "change"));
+  assert.equal(focusedStill, false, "the page scrolls to the card just added");
   assert.equal(facts("release-question").Places, "Your 1:1 chats in Teams and your mail");
 
   // ---------- changing one ----------
@@ -472,6 +481,7 @@ const PR_REVIEW = {
   assert.deepEqual(head("review"), ["review", "On", "Practice"]);
   assert.deepEqual(toasts.splice(0), [{ text: "Saved the handler review", kind: undefined }]);
   assert.equal(document.activeElement, button("review", "change"));
+  assert.equal(focusedStill, true, "saved, its Change… drawn again has the focus without scrolling the page");
 
   // ---------- while automatic approvals are forbidden ----------
   answer = () => ({ body: handlers([changed, deploy, added], { auto_approvals_forbidden_by: "PROOFKIN_APPROVE_AUTO" }) });
@@ -492,6 +502,7 @@ const PR_REVIEW = {
   assert.equal(dialog.open, false);
   assert.deepEqual(requests, []);
   assert.equal(document.activeElement, button("deploy", "change"));
+  assert.equal(focusedStill, true, "canceled, its Change… has the focus without scrolling the page");
   // A repository it approves in on its own already keeps that, and Escape closes the dialog.
   await fire(button("review", "change"), "click");
   requests.length = 0;

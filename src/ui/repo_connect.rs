@@ -89,6 +89,8 @@ pub(super) async fn connect_account(
         .map_err(|e| bad_request(format!("{e:#}")))?;
     s.system("info", format!("Connected {repo} to the account it uses"));
     s.repo_accounts.changed();
+    // Which projects' documents can be read.
+    s.broadcast_peers();
     Ok(Json(json!({ "repo": repo, "reach": reach })))
 }
 

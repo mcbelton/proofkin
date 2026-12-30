@@ -431,7 +431,7 @@ function repoSettingsClosed(which) {
   const label = open.opener?.getAttribute("aria-label");
   const back = open.opener?.isConnected ? open.opener
     : [...document.querySelectorAll(`button[data-change="${which}"]`)].find((b) => b.getAttribute("aria-label") === label);
-  back?.focus();
+  back?.focus({ preventScroll: true });
 }
 
 function initRepoAccounts() {

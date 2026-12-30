@@ -26021,6 +26021,377 @@ async fn the_documents_view_lists_a_design_packages_documents_and_serves_them_in
     agent.shutdown().await;
 }
 
+/// What tests/fixtures/issue_hosts_gh.cjs serves the tests of documents on two hosts: each
+/// repository's documents by branch, and each host's accounts with their tokens. Every token of
+/// a host opens each of its repositories, so the tests check which one each was asked with.
+fn documents_hosts() -> Value {
+    json!({
+        "github.com": {
+            "accounts": { "alice": "gh-token" },
+            "repos": {
+                "acme/web": { "docs": { "HEAD": { "README.md": "# Web" } } },
+                "acme/app": { "docs": { "HEAD": { "README.md": "# Public app" } } },
+            },
+        },
+        "corp.ghe.com": {
+            "accounts": { "alice_app": "app-token", "alice_tools": "tools-token" },
+            "repos": {
+                "acme/app": { "docs": {
+                    "HEAD": { "README.md": "# App by default" },
+                    "release": { "README.md": "# App", "docs/guide/start.md": "# Start" },
+                } },
+                "acme/tools": { "docs": { "HEAD": { "design/architecture.md": "# Tools" } } },
+                "acme/locked": { "docs": { "HEAD": { "README.md": "# Locked" } } },
+            },
+        },
+    })
+}
+
+/// The web UI of a profile signed in to github.com as alice, with accounts of corp.ghe.com
+/// connected to acme/app and acme/tools there, and a fake gh of both hosts.
+struct DocumentsOnHosts {
+    home: std::path::PathBuf,
+    profile: Profile,
+    agent: Agent,
+    port: u16,
+    token: String,
+}
+
+impl DocumentsOnHosts {
+    /// None in the test itself, once it passed in a process of its own: the page asks the gh of
+    /// `PROOFKIN_GH`, which other tests' pages share.
+    async fn start(test: &str) -> Option<Self> {
+        const HOME: &str = "PROOFKIN_TEST_DOCUMENTS_HOME";
+        let Some(home) = std::env::var_os(HOME) else {
+            let home = tempfile::tempdir().unwrap();
+            let gh = Self::gh(home.path());
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(HOME, home.path())
+                .env("PROOFKIN_GH", gh)
+                .output()
+                .unwrap();
+            let [out, err] = [output.stdout, output.stderr]
+                .map(|text| String::from_utf8_lossy(&text).into_owned());
+            assert!(output.status.success(), "{err}{out}");
+            assert!(out.contains("1 passed"), "{test} didn't run: {out}");
+            return None;
+        };
+        let home = std::path::PathBuf::from(home);
+        let mut profile = Profile::open_in(&home, "solo").unwrap();
+        profile.config.github = Some(proofkin::profile::GithubAuth::Gh {
+            user: "alice".into(),
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        let accounts = json!({ "accounts": [
+            { "host": "corp.ghe.com", "slug": "acme/app",
+              "account": { "kind": "gh-auth", "user": "alice_app" } },
+            { "host": "corp.ghe.com", "slug": "acme/tools",
+              "account": { "kind": "gh-auth", "user": "alice_tools" } },
+        ] });
+        let path = proofkin::repo_account::RepoAccounts::path(&profile.dir);
+        std::fs::write(path, accounts.to_string()).unwrap();
+        let (agent, port, token) = solo_ui(&home).await;
+        Some(Self {
+            home,
+            profile,
+            agent,
+            port,
+            token,
+        })
+    }
+
+    /// A program in `home` that runs the fake gh, with [`documents_hosts`] and its log there.
+    fn gh(home: &std::path::Path) -> std::path::PathBuf {
+        std::fs::write(home.join("hosts.json"), documents_hosts().to_string()).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = root.join("tests/fixtures/issue_hosts_gh.cjs");
+        let (script, log) = (script.display(), home.join("gh.log"));
+        let log = log.display();
+        if cfg!(windows) {
+            let launcher = home.join("gh.cmd");
+            std::fs::write(&launcher, format!("@node \"{script}\" \"{log}\" %*\r\n")).unwrap();
+            return launcher;
+        }
+        let launcher = home.join("gh");
+        let body = format!("#!/bin/sh\nexec node \"{script}\" \"{log}\" \"$@\"\n");
+        std::fs::write(&launcher, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        launcher
+    }
+
+    async fn save_project(&self, name: &str, repos: &[&str]) {
+        let project = json!({ "name": name, "repos": repos });
+        let saved = self.call("POST", "/api/projects", project).await;
+        assert_eq!(saved.status, 200, "{}", saved.body);
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Value) -> Response {
+        call_ui(self.port, Some(&self.token), method, path, body).await
+    }
+
+    /// The documents of `source`, and their paths in order.
+    async fn list(&self, source: Value) -> (Value, Vec<String>) {
+        let listed = self.call("POST", "/api/documents", source).await;
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        let listed = listed.json();
+        let mut paths: Vec<String> = listed["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|doc| doc["path"].as_str().unwrap().to_owned())
+            .collect();
+        paths.sort();
+        (listed, paths)
+    }
+
+    /// The text of document `path` of the listing `listed` of `source`.
+    async fn open(&self, source: &Value, listed: &Value, path: &str) -> Value {
+        let mut body = source.clone();
+        body["path"] = json!(path);
+        body["revisions"] = listed["revisions"].clone();
+        body["folders"] = listed["folders"].clone();
+        let opened = self.call("POST", "/api/documents/open", body).await;
+        assert_eq!(opened.status, 200, "{path}: {}", opened.body);
+        opened.json()["text"].clone()
+    }
+
+    /// Each repository the hosts were asked about, once, with the token it was asked with.
+    fn asked(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(self.home.join("gh.log")).unwrap_or_default();
+        let asked: std::collections::BTreeSet<String> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|call| !call["repo"].is_null())
+            .map(|call| {
+                let [host, repo, token] =
+                    ["host", "repo", "token"].map(|field| call[field].as_str().unwrap_or("none"));
+                format!("{host}/{repo} with {token}")
+            })
+            .collect();
+        asked.into_iter().collect()
+    }
+
+    /// What the page's project list says of the documents of project `name`: null when at least
+    /// one repository can be read.
+    async fn problem(&self, name: &str) -> Value {
+        let state = self.call("GET", "/api/state", Value::Null).await;
+        assert_eq!(state.status, 200, "{}", state.body);
+        documents_problem_of(&state.json(), name)
+    }
+}
+
+/// The `documents_problem` of project `name` in a page's `state`, null when it is left out.
+fn documents_problem_of(state: &Value, name: &str) -> Value {
+    let projects = state["projects"].as_array().unwrap();
+    let project = projects.iter().find(|project| project["name"] == name);
+    let project = project.unwrap_or_else(|| panic!("no project {name}"));
+    let problem = project.get("documents_problem");
+    assert!(problem.is_none_or(Value::is_string), "{project}");
+    problem.cloned().unwrap_or_default()
+}
+
+/// A project's documents are read on each repository's own host (#4576), each there with the
+/// account connected to it, at the branch its own clone tracks (not that of the same owner/repo
+/// linked on another host), and shown under `owner/repo/`. No host gets another's token.
+#[tokio::test]
+async fn a_projects_documents_are_read_on_each_repositorys_host_with_its_own_account() {
+    use proofkin::github::{Repo, RepoStore};
+    let test = "a_projects_documents_are_read_on_each_repositorys_host_with_its_own_account";
+    let Some(page) = DocumentsOnHosts::start(test).await else {
+        return;
+    };
+    let clone = |name: &str, host: &str, branch: &str| Repo {
+        name: name.into(),
+        slug: "acme/app".into(),
+        host: host.into(),
+        path: page.home.join(name),
+        branch: branch.into(),
+    };
+    RepoStore {
+        repos: vec![
+            clone("public", "github.com", "trunk"),
+            clone("corp", "corp.ghe.com", "release"),
+        ],
+    }
+    .save(&page.profile.repos_path())
+    .unwrap();
+    let repos = [
+        "corp.ghe.com/acme/app",
+        "corp.ghe.com/acme/tools",
+        "acme/web",
+    ];
+    page.save_project("shop", &repos).await;
+    let shop = json!({ "project": "shop" });
+    let (listed, paths) = page.list(shop.clone()).await;
+    assert_eq!(
+        paths,
+        [
+            "acme/app/README.md",
+            "acme/app/docs/guide/start.md",
+            "acme/tools/design/architecture.md",
+            "acme/web/README.md",
+        ]
+    );
+    assert_eq!(
+        listed["source"],
+        "project shop: corp.ghe.com/acme/app at release, corp.ghe.com/acme/tools at HEAD, \
+         acme/web at HEAD"
+    );
+    let revisions: Vec<&String> = listed["revisions"].as_object().unwrap().keys().collect();
+    assert_eq!(
+        revisions,
+        [
+            "corp.ghe.com/acme/app",
+            "corp.ghe.com/acme/tools",
+            "github.com/acme/web"
+        ]
+    );
+    for (path, text) in [
+        ("acme/app/README.md", "# App"),
+        ("acme/tools/design/architecture.md", "# Tools"),
+        ("acme/web/README.md", "# Web"),
+    ] {
+        assert_eq!(page.open(&shop, &listed, path).await, text, "{path}");
+    }
+
+    // The linked repository's own documents are read there too.
+    let corp = json!({ "repo": "corp" });
+    let (listed, paths) = page.list(corp.clone()).await;
+    assert_eq!(paths, ["README.md", "docs/guide/start.md"]);
+    assert_eq!(listed["source"], "corp.ghe.com/acme/app at release");
+    assert_eq!(page.open(&corp, &listed, "README.md").await, "# App");
+    assert_eq!(
+        page.asked(),
+        [
+            "corp.ghe.com/acme/app with app-token",
+            "corp.ghe.com/acme/tools with tools-token",
+            "github.com/acme/web with gh-token",
+        ]
+    );
+    page.agent.shutdown().await;
+}
+
+/// The same owner/repo on two hosts in one project (#4576): each host's documents are listed,
+/// and each opens its own, also once the profile's host or the project's repositories changed.
+#[tokio::test]
+async fn a_projects_documents_of_one_name_on_two_hosts_never_mix() {
+    let test = "a_projects_documents_of_one_name_on_two_hosts_never_mix";
+    let Some(page) = DocumentsOnHosts::start(test).await else {
+        return;
+    };
+    page.save_project("both", &["github.com/acme/app", "corp.ghe.com/acme/app"])
+        .await;
+    let both = json!({ "project": "both" });
+    let (listed, paths) = page.list(both.clone()).await;
+    let [public, corp] = ["acme/app/README.md", "acme/app@corp.ghe.com/README.md"];
+    assert_eq!(paths, [public, corp]);
+    assert_eq!(page.open(&both, &listed, public).await, "# Public app");
+    assert_eq!(page.open(&both, &listed, corp).await, "# App by default");
+
+    // Listed now, the folders would be the other way round.
+    let accounts = json!({ "accounts": [
+        { "host": "corp.ghe.com", "slug": "acme/app",
+          "account": { "kind": "gh-auth", "user": "alice_app" } },
+        { "host": "github.com", "slug": "acme/app",
+          "account": { "kind": "gh-auth", "user": "alice" } },
+    ] });
+    let path = proofkin::repo_account::RepoAccounts::path(&page.profile.dir);
+    std::fs::write(path, accounts.to_string()).unwrap();
+    let mut profile = page.profile.clone();
+    profile.config.github = Some(proofkin::profile::GithubAuth::Gh {
+        user: "alice_app".into(),
+        host: "corp.ghe.com".into(),
+    });
+    profile.save().unwrap();
+    let (_, paths) = page.list(both.clone()).await;
+    assert_eq!(paths, [public, "acme/app@github.com/README.md"]);
+    assert_eq!(page.open(&both, &listed, public).await, "# Public app");
+    assert_eq!(page.open(&both, &listed, corp).await, "# App by default");
+
+    page.save_project("both", &["corp.ghe.com/acme/app"]).await;
+    let (_, paths) = page.list(both.clone()).await;
+    assert_eq!(paths, [public]);
+    assert_eq!(page.open(&both, &listed, corp).await, "# App by default");
+    let mut body = json!({ "project": "both", "path": public, "revisions": listed["revisions"] });
+    let refused = page.call("POST", "/api/documents/open", body.clone()).await;
+    assert_eq!(refused.status, 400, "without folders: {}", refused.body);
+    body["folders"] = listed["folders"].clone();
+    let refused = page.call("POST", "/api/documents/open", body).await;
+    assert_eq!(refused.status, 404, "{}", refused.body);
+    page.agent.shutdown().await;
+}
+
+/// A repository on another host with no account connected (#4576) is named with the reason and
+/// asked for nowhere, while the others' documents show. A project none of whose repositories can
+/// be read says every reason in the page's project list, until an account is connected to one.
+#[tokio::test]
+async fn a_project_says_which_repositorys_documents_have_no_account_and_shows_the_others() {
+    let test = "a_project_says_which_repositorys_documents_have_no_account_and_shows_the_others";
+    let Some(page) = DocumentsOnHosts::start(test).await else {
+        return;
+    };
+    let unread = |slug: &str| {
+        format!(
+            "corp.ghe.com/{slug}: no account is connected to it on corp.ghe.com: connect one in \
+             Settings › GitHub and the tracker"
+        )
+    };
+    page.save_project("some", &["corp.ghe.com/acme/locked", "acme/web"])
+        .await;
+    let (listed, paths) = page.list(json!({ "project": "some" })).await;
+    assert_eq!(paths, ["acme/web/README.md"]);
+    assert_eq!(
+        listed["source"],
+        format!(
+            "project some: acme/web at HEAD (not read: {})",
+            unread("acme/locked")
+        )
+    );
+    assert_eq!(page.asked(), ["github.com/acme/web with gh-token"]);
+
+    let none = ["corp.ghe.com/acme/locked", "corp.ghe.com/acme/closed"];
+    page.save_project("none", &none).await;
+    let reasons = format!("{}; {}", unread("acme/locked"), unread("acme/closed"));
+    let body = json!({ "project": "none" });
+    let refused = page.call("POST", "/api/documents", body).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.json()["error"], reasons);
+    assert_eq!(page.problem("none").await, reasons);
+    assert_eq!(page.problem("some").await, Value::Null);
+    assert_eq!(page.asked(), ["github.com/acme/web with gh-token"]);
+
+    // Open pages hear that it can be read once an account is connected.
+    let mut events = ui_events(page.port, "/api/events", &page.token).await;
+    let account = json!({
+        "url": "https://corp.ghe.com/acme/locked",
+        "account": { "kind": "gh-auth", "user": "alice_app" },
+    });
+    let path = "/api/repo-connect/account";
+    let connected = page.call("POST", path, account).await;
+    assert_eq!(connected.status, 200, "{}", connected.body);
+    tokio::time::timeout(wait(), async {
+        loop {
+            let line = events.next_line().await.unwrap().expect("stream closed");
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(data).unwrap();
+            if event["type"] == "peers" && documents_problem_of(&event, "none").is_null() {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the project list without the problem");
+    page.agent.shutdown().await;
+}
+
 /// Each Mermaid block of a document becomes a diagram (title, a description and its source
 /// for screen readers, Open large, Copy SVG and Copy Mermaid source), and a block that
 /// doesn't parse shows its error and its source; Mermaid runs with securityLevel strict.

@@ -961,7 +961,7 @@ async function startLessonsRepair(worker, confirm, button) {
     }
     if ($("#lessons-repair-confirm-dialog").open) $("#lessons-repair-confirm-dialog").close();
     $("#lessons-repair-error").textContent = err.message;
-    $("#lessons-repair-submit").focus();
+    $("#lessons-repair-submit").focus({ preventScroll: true });
     return;
   }
   if (answer === undefined) return;
@@ -1009,13 +1009,13 @@ function initLessonsRepair() {
   // Back to the picker's button, or to the row's Address now… (drawn again by then, found by
   // its folder), else the list's heading.
   $("#lessons-repair-confirm-dialog").addEventListener("close", () => {
-    if ($("#lessons-repair-dialog").open) $("#lessons-repair-submit").focus();
+    if ($("#lessons-repair-dialog").open) $("#lessons-repair-submit").focus({ preventScroll: true });
   });
   $("#lessons-repair-dialog").addEventListener("close", () => {
     const name = lessonsRepair.pull?.name ?? "";
     const back = lessonsRepair.opener?.isConnected ? lessonsRepair.opener
-      : document.querySelector(`[data-repair-lessons="${CSS.escape(name)}"]`) ?? $("#lessons-pulls-h");
-    back?.focus();
+      : document.querySelector(`[data-repair-lessons="${CSS.escape(name)}"]`);
+    (back ?? $("#lessons-pulls-h"))?.focus({ preventScroll: Boolean(back) });
   });
 }
 

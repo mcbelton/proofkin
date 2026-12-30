@@ -1346,6 +1346,7 @@ textarea { resize: vertical; }
 .list li.squad > .squad-members { flex-basis: 100%; }
 .list li.project { align-items: flex-start; flex-wrap: wrap; }
 .list li.project .row-actions { flex-wrap: wrap; }
+.project-docs-problem { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
 .project-repos { margin: 6px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; overflow-wrap: anywhere; }
 .row-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .list li.worker { align-items: flex-start; }
@@ -2983,6 +2984,9 @@ dialog {
   background: var(--surface); color: var(--text); box-shadow: var(--shadow-lg);
 }
 dialog::backdrop { background: rgb(10 12 18 / 55%); backdrop-filter: blur(2px); }
+/* The page stays where it is while any modal dialog is open, nested ones included (#4551). Where
+   the page scrolls, its scrollbar's space is always kept (Responsive), so nothing moves. */
+html:has(dialog:modal) { overflow: hidden; }
 dialog form { padding: 20px; display: flex; flex-direction: column; gap: 12px; }
 dialog h2 { font-size: 16px; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; }
@@ -3124,6 +3128,8 @@ dialog:has(> form > .dialog-footer) { scroll-padding-bottom: 104px; }
    grid: the conversation never slides over the panels below. */
 @media (max-width: 1180px) {
   html, body { height: auto; }
+  /* Kept on a short page too: kept only while a dialog is open, it would push that page aside. */
+  html { scrollbar-gutter: stable; }
   body { min-height: 100vh; }
   .layout { grid-template-columns: minmax(0, 1fr); flex: none; gap: 16px; }
   .layout-top { display: grid; grid-template-columns: var(--mid-left, 280px) minmax(0, 1fr); gap: 16px; }

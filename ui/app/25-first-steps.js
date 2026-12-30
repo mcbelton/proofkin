@@ -438,7 +438,10 @@ async function mergeAsOwner(t) {
   const key = `${t.plan}:${t.step}`;
   if (!om || ownerMerges.going.has(key)) return;
   const button = () => document.querySelector(`[data-owner-merge="${CSS.escape(key)}"]`);
-  const back = () => (button() ?? document.querySelector(`[data-task="${t.id}"]`))?.focus();
+  const back = () => {
+    const opener = button();
+    (opener ?? document.querySelector(`[data-task="${t.id}"]`))?.focus({ preventScroll: Boolean(opener) });
+  };
   if (!(await ownerMergeAsk(t, om))) {
     back();
     return;
@@ -447,7 +450,7 @@ async function mergeAsOwner(t) {
   ownerMerges.going.add(key);
   ownerMerges.errors.delete(key);
   renderTasks();
-  button()?.focus();
+  button()?.focus({ preventScroll: true });
   // The same key for each try of this change until the agent answers: a retry after a lost
   // answer can't approve it twice.
   const request = `merge-as-owner:${key}:${om.diff_hash}`;
@@ -862,7 +865,7 @@ function openMarkHandled(t, pr, threads, opener) {
   dialog.addEventListener("close", () => {
     closed = true;
     form.removeEventListener("submit", submit);
-    (opener.isConnected ? opener : document.getElementById(`task-${t.id}`))?.focus();
+    (opener.isConnected ? opener : document.getElementById(`task-${t.id}`))?.focus({ preventScroll: opener.isConnected });
   }, { once: true });
   dialog.showModal();
   $("#mark-handled-cancel").focus();
@@ -1700,7 +1703,7 @@ function openActivityDialog(id, opener) {
     // Its card may have redrawn while it was open.
     const back = opener.isConnected ? opener
       : document.querySelector(`[data-task="${id}"] button[data-activity]`);
-    (back ?? $("#tasks-h")).focus();
+    (back ?? $("#tasks-h")).focus({ preventScroll: Boolean(back) });
   }, { once: true });
   dialog.showModal();
   $("#activity-body").focus();
@@ -2357,7 +2360,7 @@ function openResultView(t, heading, title, opener) {
     // Its card may have redrawn while it was open.
     const back = opener.isConnected ? opener
       : document.querySelector(`[data-task="${t.id}"] button[aria-label^="Open the"]`);
-    (back ?? $("#tasks-h")).focus();
+    (back ?? $("#tasks-h")).focus({ preventScroll: Boolean(back) });
   }, { once: true });
   dialog.showModal();
   $("#result-body").focus();
@@ -3551,7 +3554,7 @@ function initMoveDialog() {
     const opener = moveDialog.opener;
     const key = opener?.getAttribute("data-move") ?? "";
     const back = opener?.isConnected ? opener : document.querySelector(`[data-move="${CSS.escape(key)}"]`);
-    back?.focus();
+    back?.focus({ preventScroll: true });
   });
 }
 
@@ -3804,7 +3807,7 @@ function closedGraphDialog() {
   if (!shown?.opener) return;
   const back = shown.opener.isConnected ? shown.opener
     : shown.back?.() ?? (shown.plan != null ? document.getElementById(`plan-graph-btn-${shown.plan}`) : null);
-  back?.focus();
+  back?.focus({ preventScroll: true });
 }
 
 // ---------- the Plans view (ui/plans-view.js, #1499) ----------
@@ -3943,7 +3946,7 @@ function leavePlansDialog() {
 function closedPlansDialog() {
   const opener = plansOpener;
   plansOpener = null;
-  if (opener?.isConnected) opener.focus();
+  if (opener?.isConnected) opener.focus({ preventScroll: true });
 }
 
 async function clearTasks() {

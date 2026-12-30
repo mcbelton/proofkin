@@ -228,6 +228,10 @@ body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
 }
 .diagram-dialog[open] { display: flex; flex-direction: column; }
 .diagram-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+/* The reader's page stays where it is behind a diagram's large view, as the web UI's does behind
+   its dialogs (ui/app.css, #4551). It scrolls only on a narrow frame, which keeps its scrollbar's
+   space (below). */
+html:has(dialog:modal) { overflow: hidden; }
 .dialog-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .dialog-head h2 { margin: 0; font-size: 15px; }
 .zoom-value { min-width: 48px; text-align: center; font-variant-numeric: tabular-nums; }
@@ -248,6 +252,7 @@ body { background: var(--bg); color: var(--text); font: 14px/1.5 var(--font); }
   .reader-right { border-left: 0; border-right: 1px solid var(--border); border-top: 1px solid var(--border); }
 }
 @media (max-width: 640px) {
+  html { scrollbar-gutter: stable; }
   #docs-root { display: block; height: auto; }
   .reader-side, .reader-main, .reader-right { overflow: visible; border: 0; }
   .reader-side, .reader-right { border-bottom: 1px solid var(--border); }

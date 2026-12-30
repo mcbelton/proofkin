@@ -155,8 +155,10 @@ async function resumePreview() {
   assert.match($("#resume-lists").textContent, /Reused \(1\).*build.*Runs \(1\).*ship/);
   assert.ok(!submit.hasAttribute("aria-disabled"));
   assert.equal(document.activeElement, $("#resume-cancel"), "a loaded preview leaves the focus on Cancel");
+  document.scrolledTo = null;
   await fire($("#resume-cancel"), "click");
   assert.equal(document.activeElement, button);
+  assert.equal(document.scrolledTo, null, "the page behind it stays where it was (#4551)");
 
   const pending = open();
   const older = calls.at(-1);

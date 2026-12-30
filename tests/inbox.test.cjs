@@ -1210,12 +1210,14 @@ async function groups() {
     assert.deepEqual(named.map((r) => r.inputs.repo.value), [WIDGETS], `${row.dataset.action} names widgets`);
     assert.equal(named[0].inputs.policy.value, row.inputs.policy.value, `${row.dataset.action} keeps its policy there`);
   }
+  document.scrolledTo = null;
   await fire($("#inbox-handler-cancel"), "click");
   await tick();
   assert.equal(dialog.open, false);
   assert.deepEqual(requests.filter((r) => !r.startsWith("GET ") && !r.startsWith("POST /api/inbox/actions/rule-of-two")), [], "the fix saves nothing");
   requests.length = 0;
   assert.equal(document.activeElement, fix());
+  assert.equal(document.scrolledTo, null, "neither the list drawn again nor the close scrolls the page (#4551)");
   // Once a pull request review handler is made, the fix changes it instead.
   S.inboxState.handlers = { ...handlers, handlers: [{ kind: "pr-review", builtin: "pr-review", on: true, actions: {} }] };
   vm.runInContext("renderInbox()", sandbox);

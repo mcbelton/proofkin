@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-DOCUMENTS-ACCOUNTS-4576",
+      "area": "plans",
+      "claim": "A project's Documents, and a linked repository's own, are read on each repository's own GitHub host with the account connected to it there, at the branch its clone on that host tracks, else at its default branch. A project's are shown under owner/repo/; when it names the same owner/repo on two hosts, the one on another host than the profile's is under owner/repo@host/, and each opens its own text, never the other's, even after the project's repositories or the profile's host changed since the listing (POST /api/documents answers folders, which each open sends back). A token goes only to its account's host, and the profile's account is never used on another host (issue #4576).",
+      "tests": [
+        "ui::a_projects_documents_are_read_on_each_repositorys_host_with_its_own_account",
+        "ui::a_projects_documents_of_one_name_on_two_hosts_never_mix",
+        "lib::ui::documents::a_projects_repository_is_read_on_its_own_host_never_with_the_profiles_account_elsewhere"
+      ]
+    },
+    {
+      "id": "PROJECT-DOCUMENTS-PROBLEM-4576",
+      "area": "plans",
+      "claim": "A project's repository on another host with no connected account is named in the Documents' source line with that reason and where to connect one, without a request to its host, and the other repositories' documents still show. When none of a project's repositories can be read, the page's project list gives every reason as documents_problem, worked out without asking GitHub; it is left out when one can be read, and connecting an account updates open pages (issue #4576).",
+      "tests": [
+        "ui::a_project_says_which_repositorys_documents_have_no_account_and_shows_the_others",
+        "lib::ui::documents::a_projects_documents_problem_gives_every_reason_unless_one_repository_can_be_read"
+      ]
+    }
+  ]
+}
