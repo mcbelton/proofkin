@@ -149,7 +149,7 @@ function tasksCases() {
   collapse("tasks-pane", false);
   layOut();
   assert.deepEqual(cards().sort(), [1, 2, 3]);
-  assert.equal($("#task-list").querySelector('[data-task="1"]').closest(".task-group").getAttribute("data-group"), "ended");
+  assert.equal($("#task-list").querySelector('[data-task="1"]').closest(".task-group").getAttribute("data-group"), "done");
   assert.ok(!watched.has($("#task-list")), "drawn, it no longer waits");
   const shown = inside($("#task-list"));
   layOut();

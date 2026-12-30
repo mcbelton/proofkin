@@ -22781,15 +22781,16 @@ fn tasks_pane_sections_filter_sort_and_show_find_matches() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// Tasks grouped by status (ui/task-groups.js, #2498): each status goes to its group (Needs
-/// you, Running, Waiting, Ended, with Ended before today collapsed by default), a plan family
-/// stays one card in its newest run's group, and a live update moves a card between groups.
+/// Tasks grouped by status (ui/task-groups.js, #2498, #4602): each status goes to its group
+/// (Needs you, Running, Waiting, Not started, Done, Failed, Cancelled, then Ended before today,
+/// collapsed by default, its count by outcome), a plan family stays one card in its newest
+/// run's group, and a live update moves a card between groups.
 /// The toolbar filters by status, kind (plans, single tasks, chat questions, or started by a
 /// lead, the Inbox or a schedule), the peers and squads work runs on, repository, priority, a
 /// pull request and a held merge, and sorts within each group; each group's count says what
 /// its filters and the find hide, and its collapsed state is kept in the browser. Select failed
 /// and Clear finished act on the cards shown and say how many are hidden. A link to a card
-/// expands the groups that hold it, and keeps them so; one the filters or the find hide gets a
+/// expands the group that holds it, and keeps it so; one the filters or the find hide gets a
 /// note with Clear instead (tests/task_groups.test.cjs, run in node).
 #[test]
 fn tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top() {

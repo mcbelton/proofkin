@@ -20,6 +20,8 @@ struct StoredTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     finished_ms: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    stopped_ms: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     step: Option<String>,
@@ -113,6 +115,7 @@ impl From<&TaskView> for StoredTask {
             }),
             started_ms: t.started_ms,
             finished_ms: t.finished_ms,
+            stopped_ms: t.stopped_ms,
             plan: t.plan,
             step: t.step.clone(),
             after: t.after.clone(),
@@ -179,6 +182,11 @@ impl StoredTask {
             },
             started_ms: self.started_ms,
             finished_ms: self.finished_ms,
+            stopped_ms: if finished.is_some() {
+                self.stopped_ms
+            } else {
+                Some(now)
+            },
             plan: self.plan,
             step: self.step,
             after: self.after,
@@ -561,6 +569,37 @@ mod tests {
         let note = stopped.note().unwrap();
         assert!(note.contains("quote the answer again in Chat"));
         assert!(!note.contains("Ask again"));
+    }
+
+    /// Work the agent stopped in the middle ended when it was restored, not when it started, so
+    /// Tasks groups it by that day (#4602): kept over later restarts, apart from `finished_ms`,
+    /// which would make its card say how long it took. A task that ended itself has none.
+    #[test]
+    fn work_a_restart_cut_off_keeps_when_it_was_restored_as_its_end() {
+        let restart = |task: &TaskView, now| {
+            let saved = serde_json::to_value(StoredTask::from(task)).unwrap();
+            serde_json::from_value::<StoredTask>(saved)
+                .unwrap()
+                .into_view(now)
+        };
+        for status in ["running", "waiting"] {
+            let task = super::super::tests::task(7, status, None);
+            let once = restart(&task, 5_000);
+            let again = restart(&once, 9_000);
+            for restored in [once, again] {
+                let view = serde_json::to_value(&restored).unwrap();
+                assert_eq!(view["status"], "cancelled", "{status}");
+                assert_eq!(view["stopped_ms"], 5_000, "{status}");
+                assert!(view["finished_ms"].is_null(), "{status}: {view}");
+            }
+        }
+        let mut done = super::super::tests::task(8, "done", None);
+        done.finished_ms = Some(3_000);
+        let restored = restart(&done, 5_000);
+        assert_eq!(
+            (restored.finished_ms, restored.stopped_ms),
+            (Some(3_000), None)
+        );
     }
 
     /// The feed's note on the tasks a restart cancelled says where each goes on: a chat

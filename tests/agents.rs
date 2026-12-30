@@ -21484,6 +21484,12 @@ async fn a_leads_model_writes_the_team_plan_of_each_team_step_and_its_owner_appr
             progress: Some(p), ..
         } = s
         {
+            // Its model writes the plan in a slot, and says so: that is work on the step.
+            assert_eq!(
+                p.drafting,
+                p.text.contains("is writing the team plan"),
+                "{p:?}"
+            );
             seen.push(p.text.clone());
         }
     })

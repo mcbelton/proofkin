@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "TASKS-SHARE-APPROVAL-NEEDS-YOU",
+      "area": "web UI",
+      "claim": "A step that waits, before it is sent, for its owner to approve sharing knowledge with its peer puts its work in Tasks' Needs you group (ui/task-groups.js, #4602), alone, after a done step or beside a running one; a running step's sign-off, which is its peer's owner's, doesn't.",
+      "tests": [
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"
+      ]
+    },
+    {
+      "id": "TASKS-RESTART-CUT-OFF-END",
+      "area": "tasks",
+      "claim": "Work an agent restart cut off keeps when it was first restored as its end (stopped_ms, #4602), over later restarts too and apart from finished_ms, which stays unset; Tasks groups it by that time, so work started yesterday and cut off today is in Cancelled, not Ended before today. A step whose run goes on after the restart has none.",
+      "tests": [
+        "lib::ui::kept_tasks::work_a_restart_cut_off_keeps_when_it_was_restored_as_its_end",
+        "lib::ui::plan_runs::a_scheduled_run_that_goes_on_after_a_restart_stays_its_own_schedules",
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"
+      ]
+    }
+  ]
+}

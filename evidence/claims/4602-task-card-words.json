@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TASK-CARD-WORDS",
+      "area": "web UI",
+      "claim": "The words on a Tasks card fit its group (ui/app/25-first-steps.js, #4602). A Not started plan says in one phrase what it starts after or waits for: each plan with its issue and each pull request or issue by number (\"Starts after plan 41 (#4476) and pull request #4600.\"), a free slot on a peer, or the time a peer's hourly limit frees a task; a number nothing in Tasks tells apart stays as the plan wrote it, the phrase follows live updates to the other plans' tasks, and the title says when the plan was added, not started. A Waiting card says what its step waits for. A Failed card says when its automatic resume starts, or which later plan superseded it. Work that was cancelled says neither that it waits nor that it is paused.",
+      "tests": [
+        "ui::tasks_are_grouped_by_status_with_filters_sorts_and_the_find_on_top"
+      ]
+    }
+  ]
+}
