@@ -2101,14 +2101,19 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
   if (mergeHeld) {
     const since = `${mergeHeld.by} since ${stamp(mergeHeld.at_ms)}`;
     const releasing = mergeGoing && mergeReleases.has(`${t.plan}:${t.step}`);
+    // One left to its owner to merge, the boss doesn't merge once released either.
+    const yours = Boolean(t.progress?.merge_owner);
+    const merges = yours
+      ? `is ready for you to merge. Held by ${since}. Releasing the hold leaves the merge to you.`
+      : `is ready to merge. Held by ${since}. The boss merges it once the hold is released and CI is green.`;
     node.append(el("p", { class: "task-meta merge-held" },
       el("span", { class: "badge paused", text: "Merge held" }),
       mergeHoldDue(t)
-        ? `: ${heldPullWords(t)} is ready to merge. Held by ${since}. The boss merges it once the hold is released and CI is green. The time it stays held doesn't count against the step's timeout.`
+        ? `: ${heldPullWords(t)} ${merges} The time it stays held doesn't count against the step's timeout.`
         : `: waits for you once its pull request is ready. Held by ${since}. Its progress says what it waits for; once ready, the time it stays held doesn't count against the step's timeout.`,
       mergeGoing ? el("button", {
         type: "button", class: "btn small", "data-release-step": `${t.plan}:${t.step}`,
-        title: "Asks first: the boss then merges it as soon as it's ready",
+        title: yours ? "Asks first: the merge stays yours to make" : "Asks first: the boss then merges it as soon as it's ready",
         "aria-label": releasing ? `Releasing the hold on step ${t.step}` : `Release hold on step ${t.step}`,
         ...drawnBusy(releasing),
         onclick: () => releaseMergeHold(t),

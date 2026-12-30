@@ -180,7 +180,12 @@ function helperCases() {
     [[s("running", { progress: { phase: "queued" }, card: { attempt: 2, attempts: 3 } })], "waiting"],
     [[s("waiting", { redo: { round: 2 } })], "waiting"],
     [[s("cancelled"), s("waiting")], "not-started"],
-    [[s("cancelled", { card: { started_ms: 1 } }), s("waiting")], "waiting"],
+    // A cancelled step had started only if its peer worked on it, not once it was sent.
+    [[s("cancelled", { card: { started_ms: 1, ran: true } }), s("waiting")], "waiting"],
+    [[s("cancelled", { card: { started_ms: 1 } }), s("waiting")], "not-started"],
+    // A pull request step queued for its next round has, as its earlier work ran.
+    [[s("running", { progress: { phase: "queued" }, card: { kind: "pr", started_ms: 1, ran: true } })], "waiting"],
+    [[s("running", { progress: { phase: "queued" }, card: { kind: "pr", started_ms: 1 } })], "not-started"],
     // Done says every step is; a pause it ended with needs no one.
     [[s("done"), s("done")], "done"],
     [[s("done"), s("cancelled")], "cancelled"],
@@ -199,6 +204,9 @@ function helperCases() {
   assert.equal(G.taskGroupOf([resuming], [s("failed", { run: "r1" }), resuming]), "waiting");
   assert.equal(G.taskGroupOf([resuming]), "waiting");
   assert.equal(G.taskGroupOf([resuming], [s("cancelled", { run: "r1" }), resuming]), "not-started");
+  // Its earlier run was cancelled while queued at its peer: sent, never started.
+  const queued = s("cancelled", { run: "r1", card: { kind: "model", started_ms: 1, attempts: 3 } });
+  assert.equal(G.taskGroupOf([resuming], [queued, resuming]), "not-started");
 
   const items = G.taskGroupItems(TASKS(), [], NOW);
   const split = G.taskGroupSplit(items);

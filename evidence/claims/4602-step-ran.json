@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "STEP-CARD-RAN",
+      "area": "web UI",
+      "claim": "A step's card says work on it began once its peer reported some, not once it was sent or queued there, and keeps that while the step queues again and once it is cancelled (#4602).",
+      "tests": [
+        "lib::ui::plan_view::a_steps_card_says_it_ran_once_its_peer_worked_on_it_not_once_it_was_sent"
+      ]
+    }
+  ]
+}

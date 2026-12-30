@@ -48,6 +48,11 @@ pub(super) struct StepCard {
     /// sign-off to its approver. None until then. When it ended is its task's `finished_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) started_ms: Option<u128>,
+    /// Whether work on it began, which being sent (`started_ms`) doesn't say: its peer reported
+    /// some, not only its place in line, or a step no peer queues was asked. Kept once it
+    /// queues again, waits or ends (see [`began`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) ran: bool,
     /// What it waited for and waits for, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) waits: Vec<StepWait>,
@@ -101,6 +106,28 @@ pub(super) struct StepCard {
     /// Move to… says moving it now drops. Not part of the plan view.
     #[serde(skip)]
     pub(super) so_far: SoFar,
+}
+
+/// Whether a running step of `kind` that says `progress` is worked on, not only sent. What the
+/// boss itself says of a step it sent, moved or took up again after a restart is untimed: only
+/// what its peer reports has `since_ms`. A team step's lead says its model writes the plan
+/// before that has a slot, so its `running` doesn't count.
+fn began(kind: &str, progress: Option<&Progress>) -> bool {
+    let on_its_way = progress.is_some_and(|p| {
+        matches!(
+            p.phase,
+            Phase::Queued | Phase::PeerPaused | Phase::Reconnecting
+        ) || matches!(
+            p.waiting,
+            Some(Waiting::Folder | Waiting::Holder | Waiting::Upgrade)
+        )
+    });
+    if on_its_way {
+        return false;
+    }
+    matches!(kind, "approval" | "availability" | "workiq")
+        || progress
+            .is_some_and(|p| p.since_ms.is_some() && !(kind == "team" && p.phase == Phase::Running))
 }
 
 /// How far a running step's attempt, or a pull request step's round in progress, got as its
@@ -412,6 +439,7 @@ impl StepCard {
                 }
                 self.peer = Some(peer.clone());
                 self.started_ms.get_or_insert(at);
+                self.ran |= began(&self.kind, progress.as_ref());
                 if let Some(progress) = progress.as_ref().filter(|_| self.runs_model()) {
                     self.attempt = progress.attempt.or(self.attempt);
                     self.attempts = progress.attempts.or(self.attempts);
@@ -1647,6 +1675,66 @@ mod tests {
             card["failure"],
             "pull request #12 closed without being merged"
         );
+    }
+
+    /// A step's card says work on it began once its peer reported some, not once it was sent
+    /// or queued there, and keeps that while it queues again and once it is cancelled.
+    #[test]
+    fn a_steps_card_says_it_ran_once_its_peer_worked_on_it_not_once_it_was_sent() {
+        let plan = Plan::parse("make @w:app Make it\nship after make pr @w:app Open it").unwrap();
+        let none = |_: &str| None::<PeerInfo>;
+        let running = |progress: Option<Progress>| StepState::Running {
+            peer: "w".into(),
+            progress,
+        };
+        // As its peer reports it: timed when it came in.
+        let reported = |phase, text: &str| {
+            running(Some(Progress {
+                since_ms: Some(1_000),
+                ..Progress::new(phase, text)
+            }))
+        };
+        let cancelled = StepState::Cancelled {
+            peer: Some("w".into()),
+            by: "you".into(),
+            why: None,
+        };
+        let on_its_way = [
+            running(None),
+            running(Some(Progress::new(
+                Phase::Running,
+                "moved here: w2 is full",
+            ))),
+            reported(Phase::Queued, "waiting for a free slot on w"),
+            reported(Phase::Reconnecting, "w went away"),
+        ];
+        for (at, work) in [
+            (0, reported(Phase::Running, "the model is working")),
+            (1, reported(Phase::PullRequest, "opening the pull request")),
+        ] {
+            let mut task = step_view(2, 1, &plan.steps[at], None);
+            for state in &on_its_way {
+                show_state(&mut task, state, 1_000, none);
+            }
+            let mut unstarted = task.clone();
+            show_state(&mut unstarted, &cancelled, 2_000, none);
+            assert_eq!(unstarted.card.started_ms, Some(1_000));
+            assert!(!unstarted.card.ran, "sent and queued, it never ran");
+
+            show_state(&mut task, &work, 2_000, none);
+            assert!(task.card.ran);
+            for state in on_its_way.iter().chain([&cancelled]) {
+                show_state(&mut task, state, 3_000, none);
+                assert!(task.card.ran, "it ran before {state:?}");
+            }
+        }
+        // A team step's lead says its model writes the plan before that has a slot.
+        let says = |phase| Progress {
+            since_ms: Some(1_000),
+            ..Progress::new(phase, "the team plan")
+        };
+        assert!(!began("team", Some(&says(Phase::Running))));
+        assert!(began("team", Some(&says(Phase::Team))));
     }
 
     /// Issue #2468: a pull request step that ends with its pull request merged keeps it in its

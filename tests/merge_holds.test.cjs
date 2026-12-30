@@ -130,6 +130,15 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   assert.deepEqual(findAll(actions, (n) => n.tag === "button").map((b) => b.textContent), ["Pause step"],
     "nothing takes Hold merge's place next to Pause step");
 
+  // One left to its owner to merge stays theirs once released: no promise that the boss does.
+  const owners = step({ paused: holdBy });
+  owners.progress.merge_owner = true;
+  const [ownersLine] = held(card.taskNode(owners, true));
+  assert.equal(ownersLine.textContent,
+    "Merge held: pull request #7 is ready for you to merge. Held by you since at 1000. Releasing the hold leaves the merge to you. "
+      + "The time it stays held doesn't count against the step's timeout.Release hold…");
+  assert.equal(button(ownersLine, "Release hold…").attrs.title, "Asks first: the merge stays yours to make");
+
   // Release hold… asks first; Cancel releases nothing.
   const before = calls.length;
   shared.confirms = false;
