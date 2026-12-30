@@ -230,7 +230,10 @@ report after api,tests @helper Write a one-paragraph status report
   step pinned to a peer (`pr @peer:folder`) or
   moved to one never moves this way, nor does a round that waits for its folder or whose
   model has started, until the round ends: a try of it that its machine or GitHub's
-  connection stopped waits to try again on the same peer, with the work it kept.
+  connection stopped waits to try again on the same peer, with the work it kept. A round
+  whose model provider's sign-in failed there does move, with what it changed, and waits there
+  while no other member can take it
+  ([more](pull-request-steps.md#round-sign-in-failed)).
 - **The plan check counts a machine's task budget.** When steps that can run at once all
   land on one machine's agents (named `@peer` steps, or squad steps whose only able members
   share a machine) and they outnumber its task budget (`PROOFKIN_MACHINE_TASKS` or
@@ -429,7 +432,9 @@ report after api,tests @helper Write a one-paragraph status report
   while its checks run ([check time and timeouts](check-time.md)). Nor does the time a
   pull request step's pull request is ready while its merge is held (**Hold merge**,
   `merge=hold`, or **Hold all merges**): it counts as waited, so a hold longer than its
-  timeout, overnight say, doesn't cancel the step ([Holding merges](#holding-merges)). If this
+  timeout, overnight say, doesn't cancel the step ([Holding merges](#holding-merges)). Nor does
+  the time a round of it waits for
+  [its model provider's sign-in](pull-request-steps.md#round-sign-in-failed). If this
   agent restarts while the step runs, the step goes on at its peer with the clock it had, the
   time this agent was gone counted as what the step did when it went; a step that is moved or
   sent anew starts a new one. The time the peer says its machine slept is left out too, once,

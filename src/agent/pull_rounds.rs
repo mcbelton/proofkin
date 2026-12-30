@@ -17,6 +17,7 @@ use crate::evidence::{
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient, retry_wait};
 use crate::llm::policy::{Workspace, WriteRefusals};
 use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
+use crate::model_refusals;
 use crate::protocol::{Phase, Progress, Waiting};
 use crate::pulls::ci::rust::{RustChecks, clippy_job, runs_clippy};
 use crate::pulls::ci::{
@@ -25,8 +26,8 @@ use crate::pulls::ci::{
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
-    CiInstructions, KeptRound, LateMerge, MachineStop, RetryRound, Stop, ThreadChanges, WorkFailed,
-    failed_checks, why_failed,
+    CiInstructions, KeptRound, LateMerge, MachineStop, RetryRound, SignInStop, Stop, ThreadChanges,
+    WorkFailed, failed_checks, stopped_here, why_failed,
 };
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread, ReviewThreads, Since};
 use crate::pulls::round_model::{About, RoundPick};
@@ -792,7 +793,7 @@ fn conflict_round_why(error: &anyhow::Error, model_failed: bool) -> (String, boo
     let reason = crate::redact::redact(&format!("{error:#}")).0;
     let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
     let reason = reason.trim_end_matches('.');
-    let stopped = error.is::<MachineStop>();
+    let stopped = stopped_here(error);
     let why = if model_failed && !stopped {
         format!("The round gave up because the model didn't finish: {reason}.")
     } else {
@@ -3286,7 +3287,7 @@ impl Inner {
                     .await;
                     let fixed = match fix {
                         Ok(fixed) => fixed,
-                        Err(error) if error.is::<MachineStop>() => return Err(error),
+                        Err(error) if stopped_here(&error) => return Err(error),
                         Err(error) => {
                             let outside: Vec<String> = wt
                                 .staged_changes()
@@ -5184,7 +5185,33 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         silent = Some(format!("{error:#}"));
                     }
                     let ran = match ran {
-                        Ok(ran) => ran,
+                        Ok(ran) => {
+                            if let Some(asks) = self.pull_asks(id, task_id) {
+                                asks.signed_in_again(provider);
+                            }
+                            ran
+                        }
+                        // It failed for this machine, not for its work: it costs nothing, and
+                        // its requester can run it on another peer (#4476).
+                        Err(error)
+                            if model_refusals::sign_in_failed(
+                                provider,
+                                &format!("{error:#}"),
+                                None,
+                                false,
+                            ) =>
+                        {
+                            let files = left_count(wt, counts_files).await;
+                            let name = model_refusals::provider_name(provider);
+                            let why = format!("{name}'s sign-in failed on {}", self.name);
+                            let why = kept_for_next_try(here.as_deref(), &why, files);
+                            return Err(SignInStop {
+                                provider,
+                                why,
+                                files,
+                            }
+                            .into());
+                        }
                         // Its work so far is kept (#1677): its next run goes on from it, or,
                         // with no attempts left, the round's next try.
                         Err(error)
@@ -8582,6 +8609,8 @@ mod tests {
         gate: Option<Arc<tokio::sync::Notify>>,
         /// Told when a run that would time out falls silent instead (#4360).
         silent: Option<Arc<tokio::sync::Notify>>,
+        /// Whether a run that would time out fails on its provider's sign-in instead (#4476).
+        signed_out: bool,
         /// Whether its sessions answer a probe after a sleep.
         answers: bool,
         seen: std::sync::Mutex<Vec<(String, String)>>,
@@ -8594,6 +8623,7 @@ mod tests {
                 edits,
                 gate,
                 silent: None,
+                signed_out: false,
                 answers: true,
                 seen: std::sync::Mutex::default(),
             }
@@ -8634,6 +8664,12 @@ mod tests {
                 if let Some(silent) = &self.silent {
                     silent.notify_one();
                     std::future::pending::<()>().await;
+                }
+                if self.signed_out {
+                    anyhow::bail!(
+                        "Copilot task failed: Authorization error. Your credentials may be \
+                         expired or invalid. (Request ID: C0DE:1F2A:77AB)"
+                    );
                 }
                 return Err(crate::llm::ModelTimeout("timed out after 3600s".to_owned()).into());
             }
@@ -9354,6 +9390,58 @@ mod tests {
         assert_eq!(fx.file_in(&fixed.tree, "b2.txt"), "added\n");
         drop(wt);
         fx.agent.shutdown().await;
+    }
+
+    /// Issue #4476: a CI fix whose model provider's sign-in failed stops at once, with its
+    /// attempts left. What it changed goes with its step as that moves, with the owner's request
+    /// it was for, and stays here too: the step finds it if it comes back without it. Changes
+    /// too large to hand on stay here only, and the step's card says so.
+    #[tokio::test]
+    async fn a_round_a_failed_sign_in_stopped_hands_on_its_edits_or_keeps_them_here() {
+        const URL: &str = "https://github.com/acme/app/pull/7";
+        for large in [false, true] {
+            let mut model = Staller::new(1, true, None);
+            model.signed_out = true;
+            let fx = TimingOut::new(model).await;
+            let (wt, carried) = fx.worktree().await;
+            let mut retry = RetryRound::default();
+            let Err(error) = fx.run(&wt, &mut retry, carried).await else {
+                panic!("the try stopped as its sign-in failed");
+            };
+            assert!(error.is::<SignInStop>(), "{error:#}");
+            assert_eq!(fx.model.seen.lock().unwrap().len(), 1, "no second attempt");
+            if large {
+                let line = "a line of a large file\n";
+                let lines = crate::worktree::MAX_PATCH_BYTES / line.len() + 1;
+                std::fs::write(wt.path.join("large.txt"), line.repeat(lines)).unwrap();
+            }
+            drop(wt);
+
+            assert!(retry.put_off(&error, crate::pulls::maintenance::RETRY_DELAYS));
+            let note = fx.asks.waits_for_sign_in(retry.scheduled().sign_in());
+            let told = fx.asks.sign_in.lock().unwrap().clone().unwrap();
+            assert_eq!((told.failed, told.files), (true, Some(2)));
+            assert_eq!(told.too_large, large);
+            assert_eq!(
+                note.is_some_and(|note| note.contains("too large to hand on")),
+                large
+            );
+
+            *fx.asks.head.lock().unwrap() = Some(fx.head.as_str().into());
+            let request = crate::pulls::RoundRequest::RetryCi;
+            fx.asks.request_waits(request);
+            let moved = fx.asks.moved_round().expect("the request goes along");
+            assert_eq!(moved.pending, Some(request));
+            assert_eq!(moved.patch.contains("+run 1"), !large);
+            let inner = &fx.agent.inner;
+            inner.keep_round_left(&fx.requester, 7, Some(&moved));
+            let left = inner.round_left(&fx.requester, URL).expect("it stays here");
+            assert_eq!((left.pending, &left.head), (None, &fx.head));
+            assert!(left.patch.contains("+run 1"));
+            assert_eq!(left.patch.contains("large.txt"), large);
+            assert!(inner.round_left(&fx.requester, URL).is_none(), "taken once");
+            fx.agent.shutdown().await;
+        }
     }
 
     /// Issue #1677: a CI fix whose model times out on both attempts without changing anything

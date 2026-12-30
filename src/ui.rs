@@ -1607,10 +1607,11 @@ impl Shared {
                 });
                 // The models its providers refused when this agent's tasks started there
                 // (#1963): since when, in their words, and what to check, until it runs each
-                // again.
+                // again. A provider's failed sign-in is in `sign_in_warnings` instead.
                 let model_warnings: Vec<Value> = p
                     .refusals
                     .iter()
+                    .filter(|refusal| !refusal.sign_in)
                     .map(|refusal| {
                         json!({
                             "provider": refusal.provider,
@@ -1682,6 +1683,8 @@ impl Shared {
                     "offers": p.offers,
                     "model_warnings": model_warnings,
                 });
+                // The providers whose sign-in failed there (#4476).
+                peer["sign_in_warnings"] = json!(peers::sign_in_warnings(p));
                 // Pinned steps still wait during a restart or retry, after the request ends.
                 let waiting = self.agent.steps_waiting_for_upgrade(&p.name);
                 if !waiting.is_empty() {
@@ -2789,7 +2792,7 @@ async fn start_inner(
                     pump.broadcast_peers();
                 }
                 Event::ShareSuspended { text } => pump.system("warn", text),
-                Event::PeersCountedOwn { text } => {
+                Event::PeersCountedOwn { text } | Event::PeerSignIn { text } => {
                     pump.system("warn", text);
                     pump.broadcast_peers();
                 }

@@ -5,7 +5,8 @@ use tokio::time::Instant;
 
 use crate::evidence::CheckComparisons;
 use crate::github::Transient;
-use crate::llm::Access;
+use crate::llm::{Access, Provider};
+use crate::protocol::RoundSignIn;
 use crate::pulls::reviews::{ReviewThread, ReviewThreads, Since};
 
 pub(crate) const RETRY_DELAYS: [Duration; 2] =
@@ -22,6 +23,33 @@ impl fmt::Display for MachineStop {
 
 impl std::error::Error for MachineStop {}
 
+/// A round's model never got to work, as its provider's sign-in failed on this machine
+/// (#4476): the round failed for the machine, not for its work, so it costs nothing, and its
+/// requester runs it on another peer when it can. What it changed before that is kept.
+#[derive(Debug, Clone)]
+pub(crate) struct SignInStop {
+    pub(crate) provider: Provider,
+    /// What the step's card says of it, with what is kept.
+    pub(crate) why: String,
+    /// How many files a review round or CI fix changed and hadn't committed, which it keeps:
+    /// none for another round, or when that can't be read.
+    pub(crate) files: Option<usize>,
+}
+
+impl fmt::Display for SignInStop {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for SignInStop {}
+
+/// Whether `error` stopped a round's try for its machine: it stopped the try
+/// ([`MachineStop`]), or its model's sign-in failed there ([`SignInStop`]).
+pub(crate) fn stopped_here(error: &anyhow::Error) -> bool {
+    error.is::<MachineStop>() || error.is::<SignInStop>()
+}
+
 /// A review round's or CI fix's failure in its model's work or the checks of that work
 /// (#1588). They call nothing of GitHub's, so whatever its words say (a model provider's
 /// connection that was reset, say), it isn't GitHub's connection: [`Stop::of`] doesn't put the
@@ -31,9 +59,9 @@ pub(crate) struct WorkFailed(anyhow::Error);
 
 impl WorkFailed {
     /// `error`, a failure of a round's model or checks, held as one, unless the machine
-    /// stopped them ([`MachineStop`]): that still puts the round off.
+    /// stopped them ([`stopped_here`]): that still puts the round off.
     pub(crate) fn hold(error: anyhow::Error) -> anyhow::Error {
-        if error.is::<MachineStop>() {
+        if stopped_here(&error) {
             error
         } else {
             Self(error).into()
@@ -58,6 +86,8 @@ impl std::error::Error for WorkFailed {
 pub(crate) enum Stop {
     /// The machine stopped it ([`MachineStop`]).
     Machine,
+    /// The sign-in of its model's provider failed on this machine ([`SignInStop`]).
+    SignIn(Provider),
     /// A call to GitHub kept failing for a moment through the call's own retries (#1588):
     /// GitHub's connection, a server error or a secondary rate limit.
     Github(Transient),
@@ -71,6 +101,9 @@ impl Stop {
         if error.is::<MachineStop>() {
             return Some(Self::Machine);
         }
+        if let Some(stop) = error.downcast_ref::<SignInStop>() {
+            return Some(Self::SignIn(stop.provider));
+        }
         if error.is::<WorkFailed>() {
             return None;
         }
@@ -82,7 +115,7 @@ impl Stop {
     /// machine, whose error says what stopped it.
     pub(crate) fn gave_up(self) -> Option<String> {
         match self {
-            Self::Machine => None,
+            Self::Machine | Self::SignIn(_) => None,
             Self::Github(transient) => {
                 Some(format!("GitHub's connection kept failing ({transient})"))
             }
@@ -494,9 +527,16 @@ pub(crate) struct RetryWait {
     stop: Stop,
     /// It waits for a loaded machine, without counting a stop (#3365).
     loaded: bool,
+    /// The failed sign-in that stopped its try, for its requester (#4476).
+    sign_in: Option<RoundSignIn>,
 }
 
 impl RetryWait {
+    /// The failed sign-in that stopped the round's last try, if one did (#4476).
+    pub(crate) fn sign_in(&self) -> Option<&RoundSignIn> {
+        self.sign_in.as_ref()
+    }
+
     pub(crate) fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
@@ -513,6 +553,10 @@ impl RetryWait {
             ),
             Stop::Machine => format!(
                 "trying again at {at} UTC: the last try stopped for the machine: {}",
+                self.why,
+            ),
+            Stop::SignIn(_) => format!(
+                "waiting for a sign-in: trying again at {at} UTC, without using a try: {}",
                 self.why,
             ),
             Stop::Github(_) => format!(
@@ -646,6 +690,18 @@ impl RetryRound {
             .filter(|wait| Instant::now() < wait.deadline)
     }
 
+    /// The sign-in `failed` says failed works again (#4476): a wait for it ends now, as one
+    /// whose time came does. A later failure, or one of another provider, goes on waiting.
+    pub(crate) fn signed_in(&mut self, failed: &RoundSignIn) {
+        if let Some(wait) = &mut self.wait
+            && let Some(stopped) = &wait.sign_in
+            && stopped.provider == failed.provider
+            && stopped.at <= failed.at
+        {
+            wait.deadline = Instant::now();
+        }
+    }
+
     pub(crate) fn scheduled(&self) -> &RetryWait {
         self.wait.as_ref().expect("a retry was scheduled")
     }
@@ -699,15 +755,22 @@ impl RetryRound {
     }
 
     pub(crate) fn already_tried(&self) -> bool {
-        self.done || self.stops > 0 || self.load_waits > 0
+        self.done
+            || self.stops > 0
+            || self.load_waits > 0
+            || self
+                .wait
+                .as_ref()
+                .is_some_and(|wait| wait.sign_in.is_some())
     }
 
     /// Puts the round off after its try failed with `error`, when that stopped the try before
     /// it finished ([`Stop::of`]): the round is tried again after the next of `delays`. There
     /// are three tries in all: the first try and two delayed retries. A try whose check timed
     /// out on a loaded machine ([`Self::loaded`]) waits for the machine instead, without
-    /// counting toward them, [`LOAD_WAITS`] times at most (#3365). False when `error` isn't a
-    /// stop, or once every try stopped: then the round is done.
+    /// counting toward them, [`LOAD_WAITS`] times at most (#3365). One whose model's sign-in
+    /// failed ([`SignInStop`]) waits the last of `delays` and never counts (#4476). False when
+    /// `error` isn't a stop, or once every try stopped: then the round is done.
     pub(crate) fn put_off(&mut self, error: &anyhow::Error, delays: [Duration; 2]) -> bool {
         let loaded = self.loaded.take();
         let Some(stop) = Stop::of(error) else {
@@ -718,7 +781,16 @@ impl RetryRound {
             None => format!("{error:#}"),
         };
         let loaded = loaded.filter(|_| stop == Stop::Machine && self.load_waits < LOAD_WAITS);
-        let delay = if loaded.is_some() {
+        let sign_in = error.downcast_ref::<SignInStop>().map(|stop| RoundSignIn {
+            provider: stop.provider,
+            failed: true,
+            at: crate::runs::unix_now(),
+            files: stop.files.filter(|files| *files > 0),
+            too_large: false,
+        });
+        let delay = if sign_in.is_some() {
+            delays.last()
+        } else if loaded.is_some() {
             self.load_waits += 1;
             delays.get(self.load_waits - 1).or(delays.last())
         } else {
@@ -732,15 +804,16 @@ impl RetryRound {
             why: crate::runs::one_line(&crate::redact::redact(&why).0),
             stop,
             loaded: loaded.is_some(),
+            sign_in,
         });
         self.done = self.wait.is_none();
         !self.done
     }
 
-    /// Puts the round off when the machine stopped its try ([`MachineStop`]); see
+    /// Puts the round off when the machine stopped its try ([`stopped_here`]); see
     /// [`Self::put_off`].
     pub(crate) fn defer(&mut self, error: &anyhow::Error, pulls: &dyn super::PullRequests) -> bool {
-        error.is::<MachineStop>() && self.put_off(error, pulls.maintenance_retry_delays())
+        stopped_here(error) && self.put_off(error, pulls.maintenance_retry_delays())
     }
 
     /// Puts a review round or CI fix off as [`Self::defer`] does, and also when a call to
@@ -847,12 +920,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        KeptOn, KeptRound, MachineStop, RETRY_DELAYS, RetryRound, Stop, ThreadChanges, WorkFailed,
-        why_failed,
+        KeptOn, KeptRound, MachineStop, RETRY_DELAYS, RetryRound, SignInStop, Stop, ThreadChanges,
+        WorkFailed, why_failed,
     };
     use crate::github::Transient;
-    use crate::llm::Access;
     use crate::llm::policy::WriteRefusals;
+    use crate::llm::{Access, Provider};
 
     #[test]
     fn smaller_test_batches_are_compared_with_the_base_again() {
@@ -942,6 +1015,89 @@ mod tests {
         );
         assert!(retry.put_off(&github, RETRY_DELAYS));
         assert!(!retry.put_off(&github, RETRY_DELAYS));
+    }
+
+    /// Issue #4476: a try whose model's sign-in failed never counts, however often that
+    /// happens, and leaves the counts of the round's other stops as they were. Its wait tells
+    /// the requester the provider and what is kept; the wait of another stop doesn't.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_sign_in_puts_a_round_off_without_ever_using_a_try() {
+        let failed = || -> anyhow::Error {
+            SignInStop {
+                provider: Provider::Copilot,
+                why: "Copilot's sign-in failed; the next try goes on from its 1 changed file"
+                    .to_owned(),
+                files: Some(1),
+            }
+            .into()
+        };
+        let machine: anyhow::Error = MachineStop("the model timed out".to_owned()).into();
+        assert_eq!(
+            Stop::of(&WorkFailed::hold(failed().context("addressing comments"))),
+            Some(Stop::SignIn(Provider::Copilot))
+        );
+
+        let mut retry = RetryRound::default();
+        for _ in 0..5 {
+            assert!(retry.put_off(&failed(), RETRY_DELAYS));
+            assert!(!retry.done && !retry.stops_exhausted() && retry.already_tried());
+            let wait = retry.scheduled();
+            let sign_in = wait.sign_in().expect("its requester is told");
+            assert_eq!(
+                (sign_in.provider, sign_in.failed, sign_in.files),
+                (Provider::Copilot, true, Some(1))
+            );
+            let note = wait.message();
+            assert!(
+                note.starts_with("waiting for a sign-in: trying again at ")
+                    && note.contains(" UTC, without using a try: Copilot's sign-in failed"),
+                "{note}"
+            );
+            tokio::time::advance(Duration::from_secs(1799)).await;
+            assert!(retry.waiting().is_some());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(retry.waiting().is_none());
+        }
+        for _ in 0..2 {
+            assert!(retry.put_off(&machine, RETRY_DELAYS));
+            assert!(retry.scheduled().sign_in().is_none());
+        }
+        assert!(!retry.put_off(&machine, RETRY_DELAYS) && retry.stops_exhausted());
+    }
+
+    /// Issue #4476: a round that waits for a sign-in goes on as soon as it is told that sign-in
+    /// works again, still without using a try. Word of an earlier failure, of another provider,
+    /// or for a round that waits for something else, changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_goes_on_once_the_sign_in_it_waits_for_works_again() {
+        let failed: anyhow::Error = SignInStop {
+            provider: Provider::Copilot,
+            why: "Copilot's sign-in failed".to_owned(),
+            files: Some(1),
+        }
+        .into();
+        let mut retry = RetryRound::default();
+        assert!(retry.put_off(&failed, RETRY_DELAYS));
+        let said = retry.scheduled().sign_in().unwrap().clone();
+        let earlier = crate::protocol::RoundSignIn {
+            at: said.at - 1,
+            ..said.clone()
+        };
+        let other = crate::protocol::RoundSignIn {
+            provider: Provider::Claude,
+            ..said.clone()
+        };
+        retry.signed_in(&earlier);
+        retry.signed_in(&other);
+        assert!(retry.waiting().is_some());
+        retry.signed_in(&said);
+        assert!(retry.waiting().is_none());
+        assert!(retry.already_tried() && !retry.done && !retry.stops_exhausted());
+
+        let machine: anyhow::Error = MachineStop("the model timed out".to_owned()).into();
+        assert!(retry.put_off(&machine, RETRY_DELAYS));
+        retry.signed_in(&said);
+        assert!(retry.waiting().is_some(), "it waits for the machine");
     }
 
     /// Issue #1588: a try whose call to GitHub kept failing for a moment, through the call's

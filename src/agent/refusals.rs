@@ -1,14 +1,16 @@
 //! The models peers' providers refused when sessions of this agent's tasks started there
 //! (#1963): kept by peer until the peer runs the model again, for placement to skip the peer
-//! for a while (see [`crate::model_refusals`]) and its Peers pane to warn of it.
+//! for a while (see [`crate::model_refusals`]) and its Peers pane to warn of it. A provider's
+//! sign-in that failed there (#4476) is kept with them, until a task of the provider's succeeds.
 
 use std::time::Duration;
 
 use iroh::EndpointId;
 
 use super::{Agent, Event, Inner};
+use crate::llm::Provider;
 use crate::model_refusals::{ModelRefused, Refusal};
-use crate::protocol::Message;
+use crate::protocol::{Message, Progress, RoundSignIn};
 
 impl Inner {
     /// Keeps `refused`, which `peer` said of a task of this agent's, as of now, and asks the
@@ -21,7 +23,8 @@ impl Inner {
             let mut kept = self.model_refusals.lock().unwrap();
             let list = kept.entry(peer).or_default();
             list.retain(|kept| {
-                kept.provider != refusal.provider
+                kept.sign_in
+                    || kept.provider != refusal.provider
                     || !kept.model.eq_ignore_ascii_case(&refusal.model)
             });
             list.push(refusal.clone());
@@ -38,12 +41,17 @@ impl Inner {
     /// `peer` ran `model` for this agent (as a task's result names it, several
     /// comma-separated): its refusals of it are over.
     pub(super) fn model_ran(&self, peer: EndpointId, model: &str) {
+        self.forget_refusals(peer, |refusal| refusal.ran(model));
+    }
+
+    /// Forgets `peer`'s refusals that are `over`, and says so when there were any.
+    fn forget_refusals(&self, peer: EndpointId, over: impl Fn(&Refusal) -> bool) {
         let mut kept = self.model_refusals.lock().unwrap();
         let Some(list) = kept.get_mut(&peer) else {
             return;
         };
         let before = list.len();
-        list.retain(|refusal| !refusal.ran(model));
+        list.retain(|refusal| !over(refusal));
         if list.len() == before {
             return;
         }
@@ -53,6 +61,135 @@ impl Inner {
         drop(kept);
         let _ = self.events.send(Event::PeerModels { id: peer });
     }
+
+    /// Keeps that `provider`'s sign-in failed on `peer` (`name`) at `at` (#4476), once per
+    /// provider, the latest. The feed hears of the first; more of them until a sign-in ends it
+    /// only change its time. Returns what it keeps.
+    fn sign_in_failed(&self, peer: EndpointId, name: &str, provider: Provider, at: u64) -> Refusal {
+        let mut failure = Refusal::signed_out(provider, at);
+        let known = {
+            let mut kept = self.model_refusals.lock().unwrap();
+            let list = kept.entry(peer).or_default();
+            let known = list
+                .iter()
+                .position(|kept| kept.sign_in && kept.provider == provider)
+                .map(|index| list.remove(index));
+            if let Some(known) = &known {
+                failure = Refusal::signed_out(provider, at.max(known.at));
+            }
+            list.push(failure.clone());
+            known.is_some()
+        };
+        let _ = self.events.send(if known {
+            Event::PeerModels { id: peer }
+        } else {
+            Event::PeerSignIn {
+                text: failure.warning(name),
+            }
+        });
+        failure
+    }
+
+    /// Reads what `peer` (`name`) answered this agent's task `task_id` with for its provider's
+    /// sign-in (#4476): a failure of it is kept and returned, and a task the provider did ends
+    /// one kept before. `fallback` is the provider that did the work when the task's own
+    /// couldn't. It reads nothing of a team's, a check's or a pull request's task, which don't
+    /// say whose sign-in they ran on, nor of one `peer` wasn't given.
+    pub(super) fn sign_in_answered(
+        &self,
+        peer: EndpointId,
+        name: &str,
+        task_id: u64,
+        answer: &Answer<'_>,
+    ) -> Option<Refusal> {
+        let (provider, kept_work) = {
+            let pending = self.pending.lock().unwrap();
+            let task = pending.get(&task_id).filter(|task| task.peer == peer)?;
+            match &task.request {
+                Some(Message::TaskRequest { task, .. }) if task.runs_model() => {
+                    (task.provider, task.kept_work)
+                }
+                _ => return None,
+            }
+        };
+        if answer.ok {
+            // Work kept from an earlier member may pass its checks with no model asked.
+            if !kept_work || answer.model {
+                let ran = answer.fallback.unwrap_or(provider);
+                self.forget_refusals(peer, |kept| kept.sign_in && kept.provider == ran);
+            }
+            return None;
+        }
+        let failed = crate::model_refusals::sign_in_failed(
+            provider,
+            answer.output,
+            answer.stopped,
+            answer.evidence,
+        );
+        failed.then(|| self.sign_in_failed(peer, name, provider, crate::runs::unix_now()))
+    }
+
+    /// What `progress`, which `peer` said of this agent's task `task_id`, says of the sign-in of
+    /// a pull request step's rounds' provider there (#4476), when `peer` didn't say it before:
+    /// it repeats it with each progress. With it, whether it is the first this agent hears of
+    /// it for that task, as after a restart of this agent.
+    pub(super) fn new_round_sign_in(
+        &self,
+        peer: EndpointId,
+        task_id: u64,
+        progress: &Progress,
+    ) -> Option<(RoundSignIn, bool)> {
+        let said = progress.sign_in.as_ref()?;
+        let mut pending = self.pending.lock().unwrap();
+        let task = pending.get_mut(&task_id).filter(|task| task.peer == peer)?;
+        match &task.request {
+            Some(Message::TaskRequest { task, .. }) if task.pull_request.is_some() => {}
+            _ => return None,
+        }
+        let seen = task.pull.sign_in.replace(said.clone());
+        let first = seen.is_none();
+        // Its files and whether they can go on may be told later than the failure.
+        let known = seen.is_some_and(|seen| {
+            (seen.provider, seen.failed, seen.at) == (said.provider, said.failed, said.at)
+        });
+        (!known).then(|| ((**said).clone(), first))
+    }
+
+    /// Takes in how `peer` said a pull request step's round found its provider's sign-in there
+    /// (#4476): a failed one is kept as a task's is, since when `peer` says, and a later one
+    /// that worked ends it. The `first` this agent hears of a task can be old news, from before
+    /// another step's round failed there: that ends nothing.
+    pub(super) fn round_sign_in(&self, peer: EndpointId, said: &RoundSignIn, first: bool) {
+        if said.failed {
+            let name = self
+                .peers
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .map(|p| p.name.clone());
+            // Its last connection can close with its progress still being read.
+            let Some(name) = name else { return };
+            let at = said.at.min(crate::runs::unix_now());
+            self.sign_in_failed(peer, &name, said.provider, at);
+        } else {
+            self.forget_refusals(peer, |kept| {
+                kept.sign_in && kept.provider == said.provider && !(first && kept.at > said.at)
+            });
+        }
+    }
+}
+
+/// What [`Inner::sign_in_answered`] reads of a task's result.
+pub(super) struct Answer<'a> {
+    pub(super) ok: bool,
+    pub(super) output: &'a str,
+    pub(super) stopped: Option<&'a str>,
+    /// Whether it has evidence: the task ran.
+    pub(super) evidence: bool,
+    /// Whether it names the model that did the work.
+    pub(super) model: bool,
+    /// The provider that did the work, when it isn't the task's own.
+    pub(super) fallback: Option<Provider>,
 }
 
 impl Agent {
@@ -75,7 +212,6 @@ mod tests {
 
     use super::*;
     use crate::agent::tests::local_peer;
-    use crate::llm::Provider;
 
     /// Issue #1963: a peer's refusal of a model is kept, once per model (the latest, skipped
     /// for the boss's wait from when it came), until the peer runs that model again; running
@@ -123,5 +259,86 @@ mod tests {
                 .unwrap()
                 .contains_key(&peer)
         );
+    }
+
+    /// #4476: a failed sign-in is kept once per provider, the latest, beside the models its
+    /// peer refuses: neither ends the other, and the feed hears only of the first until it ends.
+    #[tokio::test]
+    async fn a_failed_sign_in_is_kept_once_per_provider_beside_refused_models() {
+        let (boss, mut events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let peer = SecretKey::generate().public();
+        let refused = ModelRefused {
+            provider: Provider::Copilot,
+            model: String::new(),
+            default: true,
+            said: "The requested model is not supported.".into(),
+        };
+        let kept = || -> Vec<(Provider, bool)> {
+            let kept = boss.inner.model_refusals.lock().unwrap();
+            let list = kept.get(&peer).into_iter().flatten();
+            list.map(|kept| (kept.provider, kept.sign_in)).collect()
+        };
+        let mut told = || {
+            let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let Event::PeerSignIn { text } = event {
+                    told.push(text);
+                }
+            }
+            told
+        };
+        let fails = |provider, at| boss.inner.sign_in_failed(peer, "w1", provider, at);
+        let first = fails(Provider::Copilot, 100);
+        assert_eq!(told(), [first.warning("w1")]);
+        assert_eq!(fails(Provider::Copilot, 200).at, 200);
+        assert_eq!(fails(Provider::Copilot, 150).at, 200, "the latest");
+        assert!(told().is_empty(), "it stands already");
+        fails(Provider::Claude, 200);
+        boss.inner.model_refused(peer, refused);
+        assert_eq!(
+            kept(),
+            [
+                (Provider::Copilot, true),
+                (Provider::Claude, true),
+                (Provider::Copilot, false)
+            ]
+        );
+        boss.inner.model_ran(peer, "claude-opus-5.5");
+        assert_eq!(
+            kept(),
+            [(Provider::Copilot, true), (Provider::Claude, true)]
+        );
+        let ended = |kept: &Refusal| kept.sign_in && kept.provider == Provider::Copilot;
+        boss.inner.forget_refusals(peer, ended);
+        assert_eq!(kept(), [(Provider::Claude, true)]);
+        assert_eq!(told().len(), 1, "Claude's");
+        fails(Provider::Copilot, 300);
+        assert_eq!(told().len(), 1, "it failed again once it had ended");
+    }
+
+    /// #4476: once this agent restarted, each pull request step's peer says again how its
+    /// rounds' sign-in last went. A success from before another step's round failed there leaves
+    /// the warning; a later one ends it, as does any news a step gives after its first.
+    #[tokio::test]
+    async fn a_rounds_old_success_leaves_the_warning_of_a_later_failed_sign_in() {
+        let (boss, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let peer = SecretKey::generate().public();
+        let worked = |at| RoundSignIn {
+            provider: Provider::Copilot,
+            failed: false,
+            at,
+            files: None,
+            too_large: false,
+        };
+        let warned = || {
+            let kept = boss.inner.model_refusals.lock().unwrap();
+            kept.contains_key(&peer)
+        };
+        for (at, first, stays) in [(100, true, true), (300, true, false), (100, false, false)] {
+            boss.inner
+                .sign_in_failed(peer, "w1", Provider::Copilot, 200);
+            boss.inner.round_sign_in(peer, &worked(at), first);
+            assert_eq!(warned(), stays, "at {at}, first: {first}");
+        }
     }
 }

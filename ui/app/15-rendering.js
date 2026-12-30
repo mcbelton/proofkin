@@ -864,6 +864,7 @@ function peerCard(p, boss) {
   ].filter(Boolean);
   const upgradeWait = peerUpgradeWaitText(p);
   const modelRefused = peerModelRefused(p);
+  const signInFailed = peerSignInFailed(p);
   const away = usualAbsencesWords(peerUsualAbsences(p.id));
   // Compact: its name and what it's doing, then its version and status. What it is, its
   // machine, its footprint, hints and actions open with Details.
@@ -886,6 +887,11 @@ function peerCard(p, boss) {
           class: "warn-text peer-model-refused",
           title: "Details say since when, in its provider's words, and what to check",
           text: ` · ${modelRefused}`,
+        }) : null,
+        signInFailed ? el("span", {
+          class: "warn-text peer-sign-in-failed",
+          title: "Details give the command that signs in again there",
+          text: ` · ${signInFailed}`,
         }) : null,
         peerOwnerNode(p),
         upgradeWait ? el("span", {
@@ -918,6 +924,7 @@ function peerCard(p, boss) {
         peerToolchainWarnings(p),
         peerGithubWarnings(p),
         peerModelWarnings(p),
+        peerSignInWarnings(p),
         peerHousekeeping(p),
         p.upgrade_status && !upgradeWait ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
           ? "Upgrading when idle" : "Installing upgrade" }) : null,
@@ -1627,6 +1634,33 @@ function peerModelRefused(p) {
   if (!warnings.length) return null;
   const providers = [...new Set(warnings.map((w) => providerLabel(w.provider)))].join(" and ");
   return `${providers} refused ${warnings.map((w) => w.model).join(", ")}`;
+}
+
+/** A warning chip for each provider whose sign-in failed on peer `p` when a task of this agent's
+ * ran there (#4476), as the boss keeps it until a task of that provider succeeds there: which,
+ * where and since when, then under it the command that signs in again and what ends the warning.
+ * Null when there is none. */
+function peerSignInWarnings(p) {
+  const warnings = p.sign_in_warnings ?? [];
+  if (!warnings.length) return null;
+  return el("span", { class: "peer-sign-ins" }, warnings.flatMap((w) => {
+    const provider = providerLabel(w.provider);
+    return [
+      el("span", { class: "machine-warnings" }, el("span", {
+        class: "badge warn",
+        text: `${provider} sign-in failed on ${p.name} at ${stamp(w.since_ms)}: sign in again there`,
+      })),
+      el("span", { class: "muted small" }, "On its machine, run ", el("code", { text: w.command }),
+        `. Then send ${p.name} a ${provider} task by name: squad and #any steps on ${provider} skip it, and this warning stays, until one succeeds there.`),
+    ];
+  }));
+}
+
+/** Which providers' sign-ins failed on a peer and when, short, for its card's compact line
+ * (#4476): "Copilot sign-in failed at 22:02". Null when none did. */
+function peerSignInFailed(p) {
+  return (p.sign_in_warnings ?? [])
+    .map((w) => `${providerLabel(w.provider)} sign-in failed at ${stamp(w.since_ms)}`).join(", ") || null;
 }
 
 /** What a peer's work keeps on disk and its last cleanup, as its agent last reported them

@@ -412,6 +412,10 @@ pub const WORK_ITEM_SINCE: &str = "0.56.12";
 /// ([`PullRequestAsk::supersedes`]).
 pub const SUPERSEDES_SINCE: &str = "0.56.19";
 
+/// The first release that takes over an owner's round with what a try of it changed
+/// ([`MovedRound::pending`] with [`MovedRound::patch`], #4476): older ones drop the changes.
+pub const KEPT_REQUEST_SINCE: &str = "0.56.44";
+
 /// The most superseded pull requests a description names.
 const MAX_SUPERSEDED: usize = 20;
 
@@ -609,7 +613,12 @@ impl PullTakeover {
         } else {
             request.refusal(to)?
         };
-        self.round = None;
+        // What a failed sign-in had its round leave (#4476) goes on without the request.
+        self.round = self.round.take().filter(|round| !round.patch.is_empty());
+        if let Some(round) = &mut self.round {
+            round.pending = None;
+            round.unmatched = false;
+        }
         Some(why)
     }
 

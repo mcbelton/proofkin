@@ -7,11 +7,14 @@ use anyhow::{Result, bail};
 use iroh::EndpointId;
 
 use super::checking::unable;
+use super::round_moves::{RoundMember, can_take};
 use super::{
     MAX_REVIEWERS, Plan, Recipients, RunContext, SquadStore, Step, StepState, Target, ancestors,
 };
 use crate::agent::{ApprovalSteps, PeerInfo};
 use crate::check_history::CheckHistory;
+use crate::llm::Provider;
+use crate::model_refusals::Refusal;
 use crate::trust::TrustStore;
 
 /// Earlier results and the work the approval was asked about, in plan order.
@@ -448,6 +451,55 @@ pub(super) fn committed_branch<'p, 's>(
         return None;
     };
     pr_commit(state, peer).map(|_| (peer.as_str(), source.id.as_str()))
+}
+
+/// The provider that runs the rounds of pull request step `step`, which goes on with `pull`, on
+/// a member that serves it: that of the work it carries.
+pub(super) fn round_provider(pull: &crate::resume::ContinuedPull, step: &Step) -> Provider {
+    pull.request.signed.provider.unwrap_or(step.provider)
+}
+
+/// The failed sign-in on `member` that would stop a round there (#4476), `provider` running it
+/// where it is served, else the first one `member` serves.
+pub(super) fn round_signed_out(provider: Provider, member: &PeerInfo) -> Option<&Refusal> {
+    let runs = if member.capabilities.contains(&provider) {
+        provider
+    } else {
+        *member.capabilities.first()?
+    };
+    member
+        .refusals
+        .iter()
+        .find(|refusal| refusal.sign_in && refusal.provider == runs)
+}
+
+/// The members pull request step `step`, whose round moved to `member` for a failed sign-in,
+/// goes to none of as it is placed (#4476), whether to `member` or to another member of its
+/// squad: those online among `peers` whose sign-in would fail it again. None for a step not
+/// moved so, or while no other member can take `pull` over: it then goes back where its round's
+/// work is, and waits there.
+pub(super) fn signed_out_members(
+    member: &RoundMember,
+    step: &Step,
+    pull: &crate::resume::ContinuedPull,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+) -> Vec<String> {
+    if member.sign_in.is_none() {
+        return Vec::new();
+    }
+    let provider = round_provider(pull, step);
+    let online = squads.online(&member.squad, peers).unwrap_or_default();
+    let (failed, signed_in): (Vec<&PeerInfo>, Vec<&PeerInfo>) = online
+        .into_iter()
+        .partition(|peer| round_signed_out(provider, peer).is_some());
+    if !signed_in
+        .iter()
+        .any(|peer| can_take(step, peer) && pull.accepts_peer(step, peer))
+    {
+        return Vec::new();
+    }
+    failed.into_iter().map(|peer| peer.name.clone()).collect()
 }
 
 /// The branch pull request step `step` follows, as `states` says (#2205): that of the open pull

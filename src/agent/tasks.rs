@@ -640,6 +640,9 @@ impl Inner {
             .as_ref()
             .and_then(|_| self.pull_asks(id, task_id))
             .and_then(|asks| asks.moved_round());
+        if stop.is_some() {
+            self.keep_round_left(id, task_id, moved.as_ref());
+        }
         // What its attempt logged since it last reported reaches its requester (#2783).
         self.flush_log(id, task_id);
         self.last_progress.lock().unwrap().remove(&(*id, task_id));

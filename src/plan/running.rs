@@ -33,13 +33,14 @@ use super::m365::{
 };
 use super::placement::{
     BRANCH_HERE, FolderWait, FullMachine, IndependentWait, ModelWait, UpgradeHold, add_note,
-    folder_queue_card, pause_wait, queued_folder, still_branch_here, waits_for_member,
+    folder_queue_card, pause_wait, queued_folder, signed_out, still_branch_here, waits_for_member,
 };
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
     PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask, pr_branch,
-    pr_branch_sources, pr_commit, pr_sources, reviewers_for, signoff_steps, sources_rely_on_ci,
+    pr_branch_sources, pr_commit, pr_sources, reviewers_for, round_provider, signed_out_members,
+    signoff_steps, sources_rely_on_ci,
 };
 use super::releases;
 use super::remakes;
@@ -51,7 +52,8 @@ use super::rework::{
     rework_text,
 };
 use super::round_moves::{
-    RoundMember, RoundMove, RoundWaits, cant_move, noted, round_left_out, round_move, round_squad,
+    RoundMember, RoundMove, RoundWaits, cant_move, not_handed_on, noted, round_left_out,
+    round_move, round_squad,
 };
 use super::routing::{
     StepMove, Work, checked_work_maker, fresh_recipients, gone_peer, gone_wait, held_by_machine,
@@ -460,6 +462,25 @@ impl Handoff {
     }
 }
 
+/// What `step` did on a peer before its provider's sign-in failed there (#4476), for the member
+/// it goes to next: only signed work the next one can go on from. Files still in conflict
+/// aren't, and a step that merges its sources' work starts again from them.
+fn work_before_sign_out(step: &Step, result: &Result<Delivered>) -> Option<KeptWork> {
+    let delivered = result
+        .as_ref()
+        .ok()
+        .filter(|delivered| delivered.verified)?;
+    let patch = delivered.patch.as_ref().filter(|patch| !patch.is_empty())?;
+    let evidence = delivered.evidence.as_ref()?;
+    let merged = evidence.git.as_ref().and_then(|git| git.merged.as_ref());
+    let in_conflict = merged.is_some_and(|merged| !merged.conflicts.is_empty())
+        || patch.lines().any(|line| line.starts_with("+<<<<<<< "));
+    (!in_conflict && !step.fans_in()).then(|| KeptWork {
+        patch: Some(patch.clone()),
+        labels: evidence_labels(evidence),
+    })
+}
+
 /// How long a squad step waits on its member for the machine's memory, disk, processors or
 /// task budget before it moves to another member.
 const RESOURCE_WAIT_MOVE: Duration = Duration::from_secs(30 * 60);
@@ -480,6 +501,7 @@ fn retry_on_member(
             squad: squad.clone(),
             peer,
             drained_from: None,
+            sign_in: None,
         });
     }
 }
@@ -866,6 +888,28 @@ fn wait_for_holder(
         ..Progress::new(Phase::PeerPaused, text)
     };
     show_wait(id, states, progress, on_update);
+}
+
+/// Step `id`'s round waits on its peer, its card saying `note` of why it goes nowhere else, in
+/// place of what it said of that before (#1670).
+fn show_stay(
+    id: &str,
+    note: String,
+    waits: &mut RoundWaits,
+    states: &mut BTreeMap<String, StepState>,
+    on_update: &mut impl FnMut(&str, &StepState, Option<&ReviewRound>),
+) {
+    let Some(before) = waits.stay(id, note.clone()) else {
+        return;
+    };
+    if let Some(StepState::Running {
+        progress: Some(progress),
+        ..
+    }) = states.get_mut(id)
+    {
+        progress.text = noted(&progress.text, before.as_deref(), &note);
+        on_update(id, &states[id], None);
+    }
 }
 
 /// Step `id` waits for the peer it is pinned to to upgrade, its card saying so as `text`
@@ -1585,6 +1629,13 @@ pub(crate) async fn run_plan_reporting(
         // where it runs stops there first too (#4360).
         let (moves, asked_again) = ctx.moves.take();
         for (id, to) in moves {
+            // It goes to the peer its owner names, even one whose provider's sign-in failed when
+            // it ran there (#4476): they may have signed in again.
+            if let Target::Peer(name) = &to
+                && let Some(route) = routes.get_mut(&id)
+            {
+                route.signed_out.remove(name);
+            }
             let asked_again = asked_again.contains(&id);
             let again = asked_again
                 && matches!((states.get(&id), &to),
@@ -2440,20 +2491,31 @@ pub(crate) async fn run_plan_reporting(
                     }
                     // Handed on from a peer waiting to upgrade (#2898), it goes to none of the
                     // members its rounds may not go to, as they are now, whether to the member
-                    // picked or, once that one can't take it, as its target places it.
-                    let drain_blocked =
-                        match routes.get(&step.id).and_then(|route| route.member.as_ref()) {
-                            Some(member) if member.drained_from.is_some() => {
-                                let peers: Vec<PeerInfo> = agent
-                                    .peers()
-                                    .into_iter()
-                                    .filter(|p| agent.departure(&p.name).is_none())
-                                    .collect();
-                                let waits = agent.upgrade_waits_by_name();
-                                drain_left_out(member, step, &peers, squads, &waits)
+                    // picked or, once that one can't take it, as its target places it. Nor does
+                    // one moved for a failed sign-in go where it would fail again (#4476).
+                    let drain_blocked = match routes
+                        .get(&step.id)
+                        .and_then(|route| route.member.as_ref())
+                    {
+                        Some(member)
+                            if member.drained_from.is_some() || member.sign_in.is_some() =>
+                        {
+                            let peers: Vec<PeerInfo> = agent
+                                .peers()
+                                .into_iter()
+                                .filter(|p| agent.departure(&p.name).is_none())
+                                .collect();
+                            let waits = agent.upgrade_waits_by_name();
+                            let mut blocked = drain_left_out(member, step, &peers, squads, &waits);
+                            let pull = routes.get(&step.id).and_then(|route| route.pull.as_ref());
+                            if let Some(pull) = pull {
+                                blocked
+                                    .extend(signed_out_members(member, step, pull, &peers, squads));
                             }
-                            _ => Vec::new(),
-                        };
+                            blocked
+                        }
+                        _ => Vec::new(),
+                    };
                     let drain_tried: Vec<String> = match routes.get_mut(&step.id) {
                         Some(route) => drain_blocked
                             .iter()
@@ -2466,11 +2528,17 @@ pub(crate) async fn run_plan_reporting(
                     // Moved for a round its peer couldn't start (#1670), or, queued on its member,
                     // to one that can start it now (#1714), it goes to the member the boss picked
                     // while that one can take it, unless its owner moved it off that squad since;
-                    // else as its target places it. The choice is kept on the heap: it would
+                    // else as its target places it. Nor to one whose provider's sign-in failed
+                    // since (#4476). The choice is kept on the heap: it would
                     // otherwise be part of the run's future, across the awaits below (#1532).
                     let picked = route
                         .and_then(|route| route.member.as_ref())
                         .filter(|member| !drain_blocked.contains(&member.peer))
+                        .filter(|member| {
+                            let peers = agent.peers();
+                            let peer = peers.iter().find(|p| p.name == member.peer);
+                            peer.is_none_or(|peer| signed_out(step, peer).is_none())
+                        })
                         .and_then(|member| member.step(step))
                         .map(|to_member| pick_for_step(&to_member, &states, route, &history))
                         .filter(Result::is_ok)
@@ -3863,23 +3931,18 @@ pub(crate) async fn run_plan_reporting(
                     squad: squad.clone(),
                     peer: choice.peer.name.clone(),
                     drained_from: None,
+                    sign_in: None,
                 });
             }
         }
         // A pull request step's round its peer can't start moves to a member of its squad that
         // can start it now, as Move to… moves it (#1670): that member takes its pull request
-        // over, and the step stays one of its squad. While none can, its card says why.
+        // over, and the step stays one of its squad. While none can, its card says why. So does
+        // one a failed sign-in stopped there (#4476), with what it changed.
         for (id, queued) in round_waits.due(now, |id| moving.contains_key(id)) {
             let (Some(planned), Some(StepState::Running { peer, .. })) =
                 (plan.steps.iter().find(|s| s.id == id), states.get(&id))
             else {
-                continue;
-            };
-            // Its owner moves it once this round ends (#1600): it goes where they said.
-            if ctx.moves.after_of(&id).is_some() {
-                continue;
-            }
-            let Some(squad) = round_squad(planned, targets.get(&id)).map(str::to_owned) else {
                 continue;
             };
             let peer = peer.clone();
@@ -3888,6 +3951,25 @@ pub(crate) async fn run_plan_reporting(
                 .into_iter()
                 .filter(|p| agent.departure(&p.name).is_none())
                 .collect();
+            // The sign-in it waits for works again there: it goes on there now, with what it
+            // changed (#4476). The peer is told again at the next look, if it still waits.
+            if let Some((at_peer, at)) = queued.signed_in_again(&peer, &peers)
+                && let Some(&task) = task_ids.get(&id)
+            {
+                agent.say_signed_in(at_peer, task, at);
+                continue;
+            }
+            // Its owner moves it once this round ends (#1600): it goes where they said.
+            if ctx.moves.after_of(&id).is_some() {
+                continue;
+            }
+            let Some(squad) = round_squad(planned, targets.get(&id)).map(str::to_owned) else {
+                // Pinned to its peer, it waits there for the sign-in (#4476).
+                if let Some(note) = queued.pinned(&peer) {
+                    show_stay(&id, note, &mut round_waits, &mut states, &mut on_update);
+                }
+                continue;
+            };
             let load = peers.iter().find(|p| p.name == peer).and_then(|p| p.load);
             let held = queued.held(&peer, load);
             // What it takes over where it goes, as a move by its owner does (#1309).
@@ -3911,7 +3993,11 @@ pub(crate) async fn run_plan_reporting(
                     why,
                 )
             };
-            let decided = match takeover(None, "") {
+            let taken = match queued.bound() {
+                Some(why) => Err(why.to_owned()),
+                None => takeover(None, ""),
+            };
+            let decided = match taken {
                 Err(why) => RoundMove::Stays(cant_move(&peer, &queued, &why)),
                 Ok(pull) => {
                     let on_squad = Step {
@@ -3921,7 +4007,8 @@ pub(crate) async fn run_plan_reporting(
                     // Squad placement picks among the members it may move to now: not one that
                     // can't start it now, nor another member of the machine its peer says has
                     // no free slot, nor, for a few minutes, one it moved off unless no other
-                    // member can take its pull request over (#2266).
+                    // member can take its pull request over (#2266), nor one where its provider's
+                    // sign-in failed (#4476).
                     let members = squads.online(&squad, &peers).unwrap_or_default();
                     let full = peers
                         .iter()
@@ -3930,6 +4017,8 @@ pub(crate) async fn run_plan_reporting(
                     let left = round_waits.left(&id, now);
                     let blocked = round_left_out(
                         &on_squad,
+                        &queued,
+                        round_provider(&pull, &on_squad),
                         &members,
                         &peer,
                         full.as_ref(),
@@ -3966,6 +4055,7 @@ pub(crate) async fn run_plan_reporting(
                                     squad: squad.clone(),
                                     peer: member,
                                     drained_from: None,
+                                    sign_in: queued.sign_in.clone(),
                                 });
                                 routes.entry(id.clone()).or_default().queued_request =
                                     queued_request(&states[&id]);
@@ -3979,15 +4069,7 @@ pub(crate) async fn run_plan_reporting(
                 }
                 RoundMove::Stays(note) => note,
             };
-            if let Some(before) = round_waits.stay(&id, note.clone())
-                && let Some(StepState::Running {
-                    progress: Some(progress),
-                    ..
-                }) = states.get_mut(&id)
-            {
-                progress.text = noted(&progress.text, before.as_deref(), &note);
-                on_update(&id, &states[&id], None);
-            }
+            show_stay(&id, note, &mut round_waits, &mut states, &mut on_update);
         }
         // A pull request step on a squad whose peer waited past the round drain time to upgrade
         // goes to a member of its squad that pushes to its branch with the repository's own
@@ -4083,6 +4165,7 @@ pub(crate) async fn run_plan_reporting(
                                             squad: squad.clone(),
                                             peer: member,
                                             drained_from: Some(peer.clone()),
+                                            sign_in: None,
                                         });
                                     routes.entry(id.clone()).or_default().queued_request =
                                         queued_request(&states[&id]);
@@ -4302,10 +4385,26 @@ pub(crate) async fn run_plan_reporting(
                 let handed = handing.remove(&id);
                 // Taken back from its peer to move (#1050), or stopped there (#1309): it goes
                 // there next.
-                if let Some((to, why, by_owner)) = moving.remove(&id) {
+                if let Some((to, mut why, by_owner)) = moving.remove(&id) {
                     targets.insert(id.clone(), to);
                     let stopped = result.as_ref().is_err_and(|e| e.is::<StepMoved>());
                     if stopped || result.as_ref().is_err_and(|e| e.is::<PeerGone>()) {
+                        let round = result
+                            .as_ref()
+                            .err()
+                            .and_then(|e| e.downcast_ref::<StepMoved>())
+                            .and_then(|moved| moved.round.clone());
+                        // Moved for a failed sign-in, it says what stayed behind (#4476).
+                        let sign_in = routes
+                            .get(&id)
+                            .and_then(|route| route.member.as_ref())
+                            .filter(|member| !by_owner && member.peer != peer)
+                            .and_then(|member| member.sign_in.as_ref());
+                        if let Some(kept) =
+                            sign_in.and_then(|s| not_handed_on(&peer, s, round.as_deref()))
+                        {
+                            why = format!("{why}; {kept}");
+                        }
                         ctx.retro.moved(&id);
                         notes.remove(&id);
                         if stopped {
@@ -4326,11 +4425,7 @@ pub(crate) async fn run_plan_reporting(
                         // where it goes, with the work its task carried (#1519), and a review or
                         // CI-fix round in progress goes on there with what it changed (#1600).
                         if let Some(mut handed) = handed {
-                            handed.request.round = result
-                                .as_ref()
-                                .err()
-                                .and_then(|e| e.downcast_ref::<StepMoved>())
-                                .and_then(|moved| moved.round.clone());
+                            handed.request.round = round;
                             routes.entry(id.clone()).or_default().pull = Some(handed);
                         }
                         on_update(&id, &StepState::Waiting, None);
@@ -4385,16 +4480,33 @@ pub(crate) async fn run_plan_reporting(
                 // attempt nor the model's failure. Placement skips that peer for that model for
                 // a while: a squad step goes to a member that can run it, one pinned with a
                 // fallback to its squad at once, and one without waits for its peer, saying
-                // why; with no member that can, it waits too.
+                // why; with no member that can, it waits too. The same when its provider's
+                // sign-in failed there (#4476), whatever the model: the work it did before goes
+                // with it, and it isn't sent back there while that stands.
                 if let Ok(Delivered {
                     model_refused: Some(refusal),
                     ..
                 }) = &result
                 {
-                    let why = format!("{peer}: {}", refusal.summary());
+                    let mut moved = Some(format!("{peer}: {}", refusal.summary()));
                     ctx.retro.moved(&id);
                     notes.remove(&id);
                     upgrade_waits.remove(&id);
+                    if refusal.sign_in {
+                        let route = routes.entry(id.clone()).or_default();
+                        route.signed_out.insert(peer.clone());
+                        if let Some(kept) = work_before_sign_out(step, &result) {
+                            route.kept = Some(kept);
+                            if route.handoff.is_none() {
+                                route.signed_out_handoff = true;
+                                route.handoff = Some(Handoff {
+                                    peer: peer.clone(),
+                                    why: refusal.summary(),
+                                });
+                                moved = None;
+                            }
+                        }
+                    }
                     let moves = match (&step.fallback, &step.target) {
                         (Some(fallback), Target::Peer(_)) => {
                             let to = Target::Squad(fallback.squad.clone());
@@ -4404,8 +4516,8 @@ pub(crate) async fn run_plan_reporting(
                         }
                         (_, target) => matches!(target, Target::Squad(_)),
                     };
-                    if moves {
-                        routes.entry(id.clone()).or_default().moved = Some(why);
+                    if moves && moved.is_some() {
+                        routes.entry(id.clone()).or_default().moved = moved;
                     }
                     on_update(&id, &StepState::Waiting, None);
                     states.insert(id, StepState::Waiting);
@@ -4528,7 +4640,9 @@ pub(crate) async fn run_plan_reporting(
                     states.insert(id, StepState::Waiting);
                     continue;
                 }
-                let handed = routes.get(&id).is_some_and(|route| route.handoff.is_some());
+                let handed = routes
+                    .get(&id)
+                    .is_some_and(|route| route.handoff.is_some() && !route.signed_out_handoff);
                 if let Some(movement) = step_move(step, &result, handed) {
                     let route = routes.entry(id.clone()).or_default();
                     route.tried.insert(peer.clone());
@@ -4551,6 +4665,7 @@ pub(crate) async fn run_plan_reporting(
                                 route.moved = Some(format!("{peer}: {why}"))
                             }
                             StepMove::Stopped { why, .. } => {
+                                route.signed_out_handoff = false;
                                 route.handoff = Some(Handoff {
                                     peer: peer.clone(),
                                     why: why.to_owned(),
@@ -4923,8 +5038,9 @@ pub(crate) async fn run_plan_reporting(
                 }
                 // Whether it waits in its member's queue, or its model started there (#1839).
                 line.saw(&id, &progress);
-                // A pull request step of a squad whose round waits on its peer may move (#1670):
-                // the waits count every report the run takes in.
+                // A pull request step of a squad whose round waits on its peer may move (#1670),
+                // and one pinned to its peer waits there for a sign-in (#4476): the waits count
+                // every report the run takes in.
                 round_waits.saw(&id, &progress);
                 if let Some(StepState::Running { peer, .. }) = states.get(&id) {
                     // What its attempt did so far, kept if its timeout cuts it short (#2962).

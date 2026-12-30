@@ -23875,16 +23875,30 @@ async fn review_member(
     member_key: SecretKey,
     version: &str,
 ) -> (Agent, Arc<HandedRound>) {
+    let model = Arc::new(HandedRound::default());
+    let member = squad_member(f, member_key, "member", version, model.clone()).await;
+    (member, model)
+}
+
+/// Another agent `name` on release `version` whose model is `model`, with its own clone of the
+/// repository, connected to the boss.
+async fn squad_member(
+    f: &Fixture,
+    member_key: SecretKey,
+    name: &str,
+    version: &str,
+    model: Arc<dyn Executor>,
+) -> Agent {
     let root = f.dir.path();
-    let clone = root.join("member-clone");
+    let clone = root.join(format!("{name}-clone"));
     let origin = f.reviewer.origin.to_str().unwrap();
     git(root, &["clone", "-q", origin, clone.to_str().unwrap()]);
     git(&clone, &["config", "core.autocrlf", "false"]);
-    let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), "member").unwrap();
+    let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), name).unwrap();
     // The round history is scoped to the repository's GitHub account, not the agent.
     profile.config.github.clone_from(&f.profile.config.github);
     profile.save().unwrap();
-    let mut config = AgentConfig::new("member", member_key);
+    let mut config = AgentConfig::new(name, member_key);
     config.version = version.to_owned();
     config.network = Network::Local;
     config.repos_path = Some(profile.repos_path());
@@ -23924,8 +23938,7 @@ async fn review_member(
         f.approvals.clone(),
         f.actions.clone(),
     )));
-    let member_model = Arc::new(HandedRound::default());
-    config.executor = Some(member_model.clone());
+    config.executor = Some(model);
     config.github_policy = Some(Arc::new(PushesWithRepoAccount));
     let mut allowed = f.worker.trusted().get(&f.boss.id()).unwrap().clone();
     allowed.can_upgrade = false;
@@ -23934,7 +23947,7 @@ async fn review_member(
     f.boss.connect(member.addr()).await.unwrap();
     wait_for("the boss to see the member can push to acme/app", || {
         f.boss.peers().iter().any(|peer| {
-            peer.name == "member"
+            peer.name == name
                 && peer.shares.iter().any(|share| {
                     share.name == "app"
                         && share
@@ -23945,7 +23958,601 @@ async fn review_member(
         })
     })
     .await;
-    (member, member_model)
+    member
+}
+
+/// How a model run of [`FailingRound`] ends, once it added its line to the README.
+#[derive(Clone, Copy, PartialEq)]
+enum RunEnd {
+    SignInFails,
+    OtherFailure,
+    Answers,
+}
+
+/// A plain task that shows the member's sign-in works again (#4476): a [`FailingRound`] answers
+/// it without a round.
+const SIGNED_IN_TASK: &str = "Say hello, now that you are signed in again.";
+
+/// A squad member's model in a review or CI-fix round (#4476): it notes the README it starts
+/// from, adds its line there, and ends as `end` says.
+struct FailingRound {
+    name: &'static str,
+    end: Mutex<RunEnd>,
+    readmes: Mutex<Vec<String>>,
+}
+
+impl FailingRound {
+    fn new(name: &'static str, end: RunEnd) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            end: Mutex::new(end),
+            readmes: Mutex::default(),
+        })
+    }
+
+    fn readmes(&self) -> Vec<String> {
+        self.readmes.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Executor for FailingRound {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        let end = *self.end.lock().unwrap();
+        if task.prompt.contains(SIGNED_IN_TASK) {
+            anyhow::ensure!(end == RunEnd::Answers, "it isn't signed in");
+            return Ok(Ran::new("Hello.".to_owned(), Some("fake-model".into())));
+        }
+        let path = ctx.workspace.join("README.md");
+        let readme = fs::read_to_string(&path)?;
+        fs::write(&path, format!("{readme}edited by {}\n", self.name))?;
+        self.readmes.lock().unwrap().push(readme);
+        match end {
+            RunEnd::SignInFails => bail!(
+                "Copilot task failed: Authorization error. Your credentials may be expired or \
+                 invalid. (Request ID: C0DE:1F2A:77AB)"
+            ),
+            RunEnd::OtherFailure => bail!("Copilot task failed: the model returned no answer"),
+            RunEnd::Answers => {}
+        }
+        let answer = if task.prompt.contains("GitHub pull request review threads") {
+            json!([{"thread_id": "fix", "answer": "fixed", "reply": "Fixed the README."}])
+                .to_string()
+        } else {
+            "Fixed the README\nReason: The README had lost its valid text.".to_owned()
+        };
+        Ok(Ran::new(answer, Some("fake-model".into())))
+    }
+}
+
+/// The round of [`round_off_a_failed_sign_in`].
+#[derive(Clone, Copy, PartialEq)]
+enum FailedRound {
+    Review,
+    CiFix,
+    /// "Address review comments", after the thread was tried.
+    Owners,
+}
+
+/// Issue #4476: a review round whose Copilot sign-in failed on worker, having changed the
+/// README, goes with that change to the next member of the squad, where it fails the same way,
+/// then to the third, whose model has both edits and answers.
+#[test]
+fn a_review_round_whose_sign_in_failed_on_two_members_ends_on_a_third_with_their_edits() {
+    with_fake_gh(
+        "a_review_round_whose_sign_in_failed_on_two_members_ends_on_a_third_with_their_edits",
+        async |gh| round_off_a_failed_sign_in(gh, FailedRound::Review).await,
+    );
+}
+
+/// Issue #4476: so does a CI-fix round, which is still the first where it ends.
+#[test]
+fn a_ci_fix_whose_sign_in_failed_on_two_members_ends_on_a_third_and_counts_once() {
+    with_fake_gh(
+        "a_ci_fix_whose_sign_in_failed_on_two_members_ends_on_a_third_and_counts_once",
+        async |gh| round_off_a_failed_sign_in(gh, FailedRound::CiFix).await,
+    );
+}
+
+/// Issue #4476: so does a round the owner asked for, which nobody asks for again.
+#[test]
+fn an_owners_round_whose_sign_in_failed_goes_on_elsewhere_without_being_asked_for_again() {
+    with_fake_gh(
+        "an_owners_round_whose_sign_in_failed_goes_on_elsewhere_without_being_asked_for_again",
+        async |gh| round_off_a_failed_sign_in(gh, FailedRound::Owners).await,
+    );
+}
+
+/// A plan's pull request step whose peer is worker, on squad #devboxes or pinned there, as the
+/// tests of #4476 watch it.
+struct SquadRound {
+    f: Fixture,
+    owner: Profile,
+    /// The plan's pull request step.
+    ship: &'static str,
+    /// The keys of the squad's other two members, and those that are up.
+    keys: [SecretKey; 2],
+    others: Vec<Agent>,
+    run: JoinHandle<BTreeMap<String, StepState>>,
+    /// The step's task, as the run keeps it for a restart.
+    sent: Arc<Mutex<Option<SentStep>>>,
+    /// Each update of the step's card, with its peer.
+    cards: Arc<Mutex<Vec<(String, Progress)>>>,
+}
+
+/// The pull request step on the squad, and pinned to worker.
+const SQUAD_SHIP: &str = "ship after impl pr #devboxes:app update=off";
+const PINNED_SHIP: &str = "ship after impl pr @worker:app update=off";
+/// The names of the squad's other two members.
+const OTHERS: [&str; 2] = ["member", "third"];
+
+impl SquadRound {
+    /// The step follows its pull request on worker; `models` are those of worker, member and
+    /// third. All run the release that hands on an owner's round with its changes.
+    async fn start(gh: &Path, round: FailedRound, models: [Arc<FailingRound>; 3]) -> Self {
+        let [first, second, last] = models;
+        Self::with(gh, round, SQUAD_SHIP, first, vec![second, last], None).await
+    }
+
+    /// The step is `ship`, `others` are the models of the squad's other members that are up,
+    /// and a round put off is tried again after `retry`, if given.
+    async fn with(
+        gh: &Path,
+        round: FailedRound,
+        ship: &'static str,
+        first: Arc<FailingRound>,
+        others: Vec<Arc<FailingRound>>,
+        retry: Option<Duration>,
+    ) -> Self {
+        let version = proofkin::pulls::KEPT_REQUEST_SINCE;
+        let threads = match round {
+            FailedRound::CiFix => Vec::new(),
+            FailedRound::Review | FailedRound::Owners => vec![thread("fix", "writer", "User")],
+        };
+        let mut f = Fixture::build(
+            gh,
+            Mode::Replies,
+            threads,
+            None,
+            None,
+            Some(version),
+            |worker, _| worker.executor = Some(first),
+        )
+        .await;
+        if let Some(retry) = retry {
+            f.actions.retry_delay.set(retry).unwrap();
+        }
+        if round == FailedRound::Owners {
+            f.state["conversation"] = json!([recorded_review_round("fix-initial")]);
+            f.save();
+        }
+        let owner = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+        owner.save().unwrap();
+        let mut squad = Self {
+            f,
+            owner,
+            ship,
+            keys: [SecretKey::generate(), SecretKey::generate()],
+            others: Vec::new(),
+            run: tokio::spawn(async { BTreeMap::new() }),
+            sent: Arc::default(),
+            cards: Arc::default(),
+        };
+        squad.rebind().await;
+        for model in others {
+            squad.join(model).await;
+        }
+        squad.run = squad.follow(None);
+        squad
+    }
+
+    /// Binds the boss again, as when it restarts, trusting the squad's members.
+    async fn rebind(&mut self) {
+        let id = self.f.boss.id();
+        self.f.boss.shutdown().await;
+        wait_for("the worker sees the old boss gone", || {
+            self.f.worker.peers().iter().all(|peer| peer.id != id)
+        })
+        .await;
+        let mut config = boss_config(self.f.boss_key.clone(), self.f.worker.id(), None);
+        config.version = proofkin::pulls::KEPT_REQUEST_SINCE.into();
+        config.pull_retries = Some(self.owner.clone());
+        for (key, name) in self.keys.iter().zip(OTHERS) {
+            let mut allowed = config.trust.get(&self.f.worker.id()).unwrap().clone();
+            allowed.id = key.public();
+            allowed.name = name.into();
+            config.trust.allow(allowed);
+        }
+        self.f.rebind_boss_config(config).await;
+    }
+
+    /// The squad's next member comes up, its model `model`.
+    async fn join(&mut self, model: Arc<FailingRound>) {
+        let at = self.others.len();
+        let version = proofkin::pulls::KEPT_REQUEST_SINCE;
+        let key = self.keys[at].clone();
+        let member = squad_member(&self.f, key, OTHERS[at], version, model).await;
+        self.others.push(member);
+    }
+
+    /// Runs the plan, taking up `sent`, the step's task before the boss restarted.
+    fn follow(&self, sent: Option<SentStep>) -> JoinHandle<BTreeMap<String, StepState>> {
+        let mut squads = SquadStore::default();
+        let names = ["worker", OTHERS[0], OTHERS[1]].map(String::from);
+        squads.set("devboxes", names.to_vec()).unwrap();
+        let kept = self.sent.clone();
+        let mut ctx = RunContext {
+            owner_profile: Some(self.owner.clone()),
+            run_id: Some("failed-sign-in".into()),
+            journal: Some(Journal(Arc::new(move |step, work| {
+                assert_eq!(step, "ship");
+                *kept.lock().unwrap() = Some(work.clone());
+            }))),
+            ..RunContext::default()
+        };
+        let finished = self.f.signed_impl();
+        ctx.resume.finished.insert("impl".into(), finished);
+        ctx.resume
+            .sent
+            .extend(sent.map(|sent| ("ship".into(), sent)));
+        let text = format!("track: off\nimpl @worker:app Signed work\n{}", self.ship);
+        let plan = Plan::parse(&text).unwrap();
+        let (seen, boss) = (self.cards.clone(), self.f.boss.clone());
+        tokio::spawn(async move {
+            run_plan_with(&boss, &squads, &plan, &ctx, |step, state| {
+                if step == "ship"
+                    && let StepState::Running {
+                        peer,
+                        progress: Some(progress),
+                    } = state
+                {
+                    eprintln!("{peer}: {}", progress.text);
+                    seen.lock().unwrap().push((peer.clone(), progress.clone()));
+                }
+            })
+            .await
+        })
+    }
+
+    /// The boss restarts and takes the step up again; its card starts anew.
+    async fn restart_boss(&mut self) {
+        let sent = self.sent.lock().unwrap().clone();
+        self.f.boss.shutdown().await;
+        // Dropped only after the shutdown, the old run doesn't cancel the worker's task.
+        self.run.abort();
+        assert!((&mut self.run).await.unwrap_err().is_cancelled());
+        self.rebind().await;
+        self.cards.lock().unwrap().clear();
+        self.run = self.follow(Some(sent.expect("the run keeps the task it sent")));
+    }
+
+    /// Waits for the card to say that worker's round waits for its sign-in, why and how to
+    /// sign in there, then `why`; a few polls later it still waits, asking no person and
+    /// without a round used.
+    async fn waits_for_sign_in(&self, why: &str) {
+        let waits = "its round waits for worker: Copilot sign-in failed on worker at ";
+        let how = "sign in again there (`proofkin auth login copilot";
+        wait_for("the card to say how to sign in on worker", || {
+            self.said("worker", |card| {
+                card.waiting == Some(Waiting::Retry)
+                    && [waits, how, why]
+                        .iter()
+                        .all(|said| card.text.contains(said))
+            })
+        })
+        .await;
+        self.f.wait_polls(3).await;
+        assert!(!self.run.is_finished(), "it doesn't fail");
+        assert!(self.f.summaries().is_empty(), "it uses no round");
+        assert!(!self.said("worker", |card| {
+            card.waiting == Some(Waiting::Person) || card.address_reviews
+        }));
+        // The peer's warning gives the time the card does, also once the boss restarted.
+        let cards = self.cards.lock().unwrap().clone();
+        let said = cards
+            .iter()
+            .rev()
+            .find_map(|(_, card)| card.sign_in.clone());
+        let peers = self.f.boss.peers();
+        let worker = peers.iter().find(|peer| peer.name == "worker").unwrap();
+        let warned = worker.refusals.iter().find(|refusal| refusal.sign_in);
+        assert_eq!(
+            warned.expect("a warning").at,
+            said.expect("a failed sign-in").at
+        );
+        assert_eq!(self.went(), ["worker"]);
+    }
+
+    fn signed_out(&self, name: &str) -> bool {
+        let peers = self.f.boss.peers();
+        peers
+            .iter()
+            .any(|peer| peer.name == name && peer.signed_out(Provider::Copilot))
+    }
+
+    /// The owner signs in again on worker, whose model is `model`, and a task runs there.
+    async fn sign_in(&self, model: &FailingRound) {
+        *model.end.lock().unwrap() = RunEnd::Answers;
+        let task = LlmTask::new(Provider::Copilot, SIGNED_IN_TASK).in_share("app");
+        let ran = self.f.boss.delegate_verified(self.f.worker.id(), task);
+        let ran = timeout(TEST_WAIT, ran).await.unwrap().unwrap();
+        assert!(ran.ok, "{ran:?}");
+    }
+
+    fn readme(&self) -> String {
+        let file = format!("{BRANCH}:README.md");
+        bare_git(&self.f.reviewer.origin, &["show", &file])
+            .trim()
+            .to_owned()
+    }
+
+    fn said(&self, peer: &str, said: impl Fn(&Progress) -> bool) -> bool {
+        let cards = self.cards.lock().unwrap();
+        cards.iter().any(|(on, card)| on == peer && said(card))
+    }
+
+    /// The members the step was on, in turn.
+    fn went(&self) -> Vec<String> {
+        let cards = self.cards.lock().unwrap();
+        let mut went: Vec<String> = cards.iter().map(|(on, _)| on.clone()).collect();
+        went.dedup();
+        went
+    }
+
+    /// Merges the pull request, which ends the step on `peer`.
+    async fn merge(mut self, peer: &str) {
+        self.f.state["state"] = json!("MERGED");
+        self.f.save();
+        let states = timeout(TEST_WAIT, self.run).await.unwrap().unwrap();
+        assert!(matches!(&states["ship"], StepState::Done { peer: on, .. } if on == peer));
+        for member in &self.others {
+            member.shutdown().await;
+        }
+        self.f.shutdown().await;
+    }
+}
+
+async fn round_off_a_failed_sign_in(gh: &Path, round: FailedRound) {
+    let worker = FailingRound::new("worker", RunEnd::SignInFails);
+    let member = FailingRound::new("member", RunEnd::SignInFails);
+    let third = FailingRound::new("third", RunEnd::Answers);
+    let models = [worker.clone(), member.clone(), third.clone()];
+    let mut squad = SquadRound::start(gh, round, models).await;
+    match round {
+        FailedRound::Review => {}
+        FailedRound::CiFix => {
+            squad.f.wait_polls(2).await;
+            squad.f.fail_ci_here();
+        }
+        FailedRound::Owners => {
+            wait_for("the manual review offer", || {
+                squad.said("worker", |card| card.address_reviews)
+            })
+            .await;
+            assert!(worker.readmes().is_empty());
+            proofkin::pulls::retry::request_address_reviews(&squad.owner, "7").unwrap();
+        }
+    }
+    let f = &squad.f;
+    wait_for("the round to end on the third member", || {
+        if round == FailedRound::CiFix {
+            !f.ci_comments().is_empty()
+        } else {
+            !f.summaries().is_empty()
+        }
+    })
+    .await;
+
+    // Each ran it once, the next one on what the one before left.
+    let signed = "valid signed work\n";
+    let edited = format!("{signed}edited by worker\n");
+    let both = format!("{edited}edited by member\n");
+    assert_eq!(worker.readmes(), [signed]);
+    assert_eq!(member.readmes(), [edited]);
+    assert_eq!(third.readmes(), [both.as_str()]);
+    let readme = bare_git(
+        &f.reviewer.origin,
+        &["show", &format!("{BRANCH}:README.md")],
+    );
+    assert_eq!(readme.trim(), format!("{both}edited by third"));
+    for (peer, from) in [("member", "worker"), ("third", "member")] {
+        let why = format!("Copilot sign-in failed on {from} at ");
+        assert!(squad.said(peer, |card| card.text.contains(&why)), "{why}");
+    }
+    let signed_out: Vec<String> = f
+        .boss
+        .peers()
+        .into_iter()
+        .filter(|peer| peer.signed_out(Provider::Copilot))
+        .map(|peer| peer.name)
+        .collect();
+    assert_eq!(signed_out.len(), 2, "{signed_out:?}");
+    assert!(!signed_out.contains(&"third".to_owned()));
+
+    // It counted once, where it ended, and nothing says the failed tries happened on GitHub.
+    let (reviews, fixes) = if round == FailedRound::CiFix {
+        assert!(
+            squad.said("third", |card| card.text.contains(FIRST_CI)),
+            "still the first CI fix"
+        );
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    f.wait_polls(2).await;
+    assert_eq!(f.summaries().len(), reviews);
+    assert_eq!(f.calls("ReplyToReviewThread").len(), reviews);
+    assert_eq!(f.calls("ResolveReviewThread").len(), reviews);
+    assert_eq!(f.ci_comments().len(), fixes);
+    assert_eq!(squad.went(), ["worker", "member", "third"], "never back");
+    assert_eq!(third.readmes().len(), 1, "it ran once");
+    squad.merge("third").await;
+}
+
+/// Longer than a test runs: only what ends the wait for a sign-in makes such a round go on.
+const NO_RETRY: Duration = Duration::from_secs(3600);
+
+/// Issue #4476: a step pinned to worker waits there once its round's sign-in failed, though a
+/// member could take it, its card saying how to sign in on worker or to move it. Once a task
+/// succeeds there, the round goes on by itself with what it had changed, and counts once.
+#[test]
+fn a_pinned_steps_round_waits_for_its_peers_sign_in_and_goes_on_once_it_works() {
+    with_fake_gh(
+        "a_pinned_steps_round_waits_for_its_peers_sign_in_and_goes_on_once_it_works",
+        async |gh| {
+            let worker = FailingRound::new("worker", RunEnd::SignInFails);
+            let member = FailingRound::new("member", RunEnd::Answers);
+            let round = FailedRound::Review;
+            let others = vec![member.clone()];
+            let squad = SquadRound::with(
+                gh,
+                round,
+                PINNED_SHIP,
+                worker.clone(),
+                others,
+                Some(NO_RETRY),
+            )
+            .await;
+            squad.waits_for_sign_in("`), or move it (Move to…)").await;
+            goes_on_signed_in(squad, &worker).await;
+            assert!(member.readmes().is_empty());
+        },
+    );
+}
+
+/// Issue #4476: so does a squad's step with no other member online, and the boss restarting
+/// while it waits changes nothing: its card says why again, no round starts, and the round
+/// goes on once a task succeeds there.
+#[test]
+fn a_round_no_other_member_can_take_waits_for_a_sign_in_through_a_boss_restart() {
+    with_fake_gh(
+        "a_round_no_other_member_can_take_waits_for_a_sign_in_through_a_boss_restart",
+        async |gh| {
+            let worker = FailingRound::new("worker", RunEnd::SignInFails);
+            let round = FailedRound::Review;
+            let mut squad = SquadRound::with(
+                gh,
+                round,
+                SQUAD_SHIP,
+                worker.clone(),
+                vec![],
+                Some(NO_RETRY),
+            )
+            .await;
+            let nobody = "; no other member of #devboxes is online";
+            squad.waits_for_sign_in(nobody).await;
+            squad.restart_boss().await;
+            squad.waits_for_sign_in(nobody).await;
+            goes_on_signed_in(squad, &worker).await;
+        },
+    );
+}
+
+/// The round that waits on worker goes on there with its kept change once its owner signed in.
+async fn goes_on_signed_in(squad: SquadRound, worker: &FailingRound) {
+    let signed = "valid signed work\n";
+    assert_eq!(worker.readmes(), [signed], "it isn't tried meanwhile");
+    squad.sign_in(worker).await;
+    wait_for("the round to end on worker", || {
+        !squad.f.summaries().is_empty()
+    })
+    .await;
+    let edited = format!("{signed}edited by worker\n");
+    assert_eq!(worker.readmes(), [signed, edited.as_str()]);
+    assert_eq!(squad.readme(), format!("{edited}edited by worker"));
+    squad.f.wait_polls(2).await;
+    assert_eq!(squad.f.summaries().len(), 1, "it counts once");
+    assert_eq!(squad.f.calls("ReplyToReviewThread").len(), 1);
+    assert!(!squad.signed_out("worker"));
+    assert_eq!(squad.went(), ["worker"]);
+    let cards = squad.cards.lock().unwrap().clone();
+    let last = &cards.last().unwrap().1;
+    assert!(!last.text.contains("sign in again"), "{}", last.text);
+    squad.merge("worker").await;
+}
+
+/// Issue #4476: a member that can take the round appears before the sign-in works again: the
+/// round goes there with what it had changed.
+#[test]
+fn a_round_waiting_for_a_sign_in_goes_to_a_member_that_appears_first() {
+    with_fake_gh(
+        "a_round_waiting_for_a_sign_in_goes_to_a_member_that_appears_first",
+        async |gh| {
+            let worker = FailingRound::new("worker", RunEnd::SignInFails);
+            let member = FailingRound::new("member", RunEnd::Answers);
+            let round = FailedRound::Review;
+            let mut squad = SquadRound::with(
+                gh,
+                round,
+                SQUAD_SHIP,
+                worker.clone(),
+                vec![],
+                Some(NO_RETRY),
+            )
+            .await;
+            squad
+                .waits_for_sign_in("; no other member of #devboxes is online")
+                .await;
+            squad.join(member.clone()).await;
+            wait_for("the round to end on the member", || {
+                !squad.f.summaries().is_empty()
+            })
+            .await;
+            let signed = "valid signed work\n";
+            let edited = format!("{signed}edited by worker\n");
+            assert_eq!(worker.readmes(), [signed]);
+            assert_eq!(member.readmes(), [edited.as_str()]);
+            assert_eq!(squad.readme(), format!("{edited}edited by member"));
+            squad.f.wait_polls(2).await;
+            assert_eq!(squad.f.summaries().len(), 1);
+            assert_eq!(squad.went(), ["worker", "member"]);
+            assert!(squad.signed_out("worker"), "nobody signed in there");
+            squad.merge("member").await;
+        },
+    );
+}
+
+/// Issue #4476: a review round that fails for anything else still counts, marks its thread as
+/// tried and stays where it is, though other members could run it.
+#[test]
+fn a_review_round_that_fails_otherwise_still_counts_and_stays() {
+    with_fake_gh(
+        "a_review_round_that_fails_otherwise_still_counts_and_stays",
+        async |gh| {
+            let worker = FailingRound::new("worker", RunEnd::OtherFailure);
+            let others = ["member", "third"].map(|name| FailingRound::new(name, RunEnd::Answers));
+            let [member, third] = others.clone();
+            let models = [worker.clone(), member, third];
+            let squad = SquadRound::start(gh, FailedRound::Review, models).await;
+            wait_for("the failed round to count", || {
+                squad.f.summaries().len() == 1
+            })
+            .await;
+            wait_for("the thread to wait for a person", || {
+                squad.said("worker", |card| card.address_reviews)
+            })
+            .await;
+            let ran = worker.readmes().len();
+            squad.f.wait_polls(3).await;
+            assert_eq!(worker.readmes().len(), ran, "its thread was tried");
+            assert_eq!(squad.f.summaries().len(), 1);
+            assert!(others.iter().all(|model| model.readmes().is_empty()));
+            assert_eq!(squad.went(), ["worker"]);
+            assert!(
+                !squad
+                    .f
+                    .boss
+                    .peers()
+                    .iter()
+                    .any(|p| p.signed_out(Provider::Copilot))
+            );
+            squad.merge("worker").await;
+        },
+    );
 }
 
 #[test]

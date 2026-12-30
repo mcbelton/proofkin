@@ -636,6 +636,11 @@ pub enum Event {
         warn: bool,
         text: String,
     },
+    /// A provider's sign-in failed on a peer (#4476): which, where, since when and how to sign
+    /// in again there, for the feed. Placement skips the peer for the provider meanwhile.
+    PeerSignIn {
+        text: String,
+    },
     /// A linked repository's folder was suspended for another person's peer, because its
     /// GitHub account can't read the repository (see [`crate::repo_access`]): why, and how to
     /// mark the peer as the owner's own if it is.
@@ -675,6 +680,9 @@ pub struct Delivered {
     pub round: Option<Box<crate::pulls::MovedRound>>,
     /// The task never ran: its provider refused the model when its session started (#1963).
     /// The peer is kept as unable to run that model for a while (see [`PeerInfo::refusals`]).
+    /// Or its provider's sign-in failed there (#4476, [`crate::model_refusals::Refusal::sign_in`]),
+    /// before or while it ran: the task may have evidence and a patch, and isn't
+    /// [`Self::refused`].
     pub model_refused: Option<crate::model_refusals::Refusal>,
     /// The peer refused the task for its hourly task quota for this agent (#2205), as its answer
     /// marks it or, from an older peer, its words say. The quota it gave is kept for placement
@@ -851,7 +859,8 @@ pub struct PeerInfo {
     pub offers: crate::models::Offers,
     /// The models its providers refused when a session of this agent's tasks started there
     /// (#1963), until it runs each again: placement skips it for a step that needs one while
-    /// [`crate::model_refusals::Refusal::recent`].
+    /// [`crate::model_refusals::Refusal::recent`]. A provider's sign-in that failed there
+    /// (#4476) is one of them, for all of the provider's models, until a task of it succeeds.
     pub refusals: Vec<crate::model_refusals::Refusal>,
 }
 
@@ -864,6 +873,14 @@ impl PeerInfo {
             self.availability.standby,
             self.availability.pause,
         )
+    }
+
+    /// Whether `provider`'s sign-in failed there and no task of the provider's has succeeded
+    /// since (#4476).
+    pub fn signed_out(&self, provider: Provider) -> bool {
+        self.refusals
+            .iter()
+            .any(|refusal| refusal.sign_in && refusal.provider == provider)
     }
 
     pub fn older_than_boss(&self) -> bool {
@@ -1016,6 +1033,9 @@ struct PullSeen {
     decisions: Option<Arc<tokio::sync::Mutex<crate::plan::RunPauses>>>,
     /// The head and threads for which the worker currently offers Mark handled.
     review_wait: Option<(Box<str>, Arc<[String]>)>,
+    /// How its peer last said the sign-in of its rounds' provider went there (#4476), which it
+    /// repeats: this agent takes each in once.
+    sign_in: Option<Box<crate::protocol::RoundSignIn>>,
 }
 
 impl PullSeen {
@@ -1280,6 +1300,11 @@ struct PullAsks {
     address_reviews: Mutex<Option<Vec<String>>>,
     /// Taken on acquiring the first slot, or returned after cancellation, never both.
     pending_round: Mutex<Option<crate::pulls::RoundRequest>>,
+    /// How the sign-in of its rounds' model provider last went, once one failed (#4476): each
+    /// progress it reports says so.
+    sign_in: Mutex<Option<crate::protocol::RoundSignIn>>,
+    /// When the failed sign-in its requester says works again failed (#4476).
+    signed_in: Mutex<Option<u64>>,
     /// Report only, never permissions: the grants to include in the step's signed output.
     round_grants: Mutex<Vec<String>>,
     /// Whether `round_grants` has those of the rounds before this step moved here or its agent
@@ -1481,6 +1506,8 @@ struct Inner {
     /// The models peers' providers refused when sessions of this agent's tasks started there
     /// (#1963), by peer, until each runs the model again: see [`PeerInfo::refusals`].
     model_refusals: Mutex<HashMap<EndpointId, Vec<crate::model_refusals::Refusal>>>,
+    /// The work of rounds a failed sign-in stopped here, whose steps then left (#4476).
+    rounds_left: Mutex<moved_rounds::RoundsLeft>,
     /// How long placement skips a peer for a model its provider refused (see
     /// [`AgentConfig::model_refusal_wait`]); its profile's setting once it changes.
     model_refusal_wait: Mutex<Duration>,
@@ -1803,6 +1830,7 @@ impl Agent {
             offers: Mutex::new(crate::models::Offers::new()),
             offer_listings: Mutex::new(OfferListings::default()),
             model_refusals: Mutex::default(),
+            rounds_left: Mutex::default(),
             model_refusal_wait: Mutex::new(model_refusal_wait),
             task_log: Mutex::new(HashMap::new()),
             member_quotas: Mutex::default(),
@@ -2327,12 +2355,13 @@ impl Agent {
         }
     }
 
-    /// First connected peer (by name) that serves `provider`, preferring one not paused.
+    /// First connected peer (by name) that serves `provider`, preferring one not paused, then
+    /// one whose sign-in to it hasn't failed.
     pub fn find_peer(&self, provider: Provider) -> Option<PeerInfo> {
         self.peers()
             .into_iter()
             .filter(|p| p.capabilities.contains(&provider))
-            .min_by_key(|p| p.pause().is_some())
+            .min_by_key(|p| (p.pause().is_some(), p.signed_out(provider)))
     }
 
     /// The current allowlist.
@@ -2791,6 +2820,17 @@ impl Agent {
             .unwrap()
             .get(&id)
             .is_some_and(|handle| handle.tx.send(Message::PullUpdate { task_id }).is_ok())
+    }
+
+    /// Tells the connected peer `peer` that the sign-in that failed there at `at` works again
+    /// (#4476): the round of the pull request step it runs as task `task_id`, which waits for
+    /// it, goes on now. False if it isn't connected.
+    pub(crate) fn say_signed_in(&self, peer: EndpointId, task_id: u64, at: u64) -> bool {
+        let peers = self.inner.peers.lock().unwrap();
+        let said = Message::PullSignedIn { task_id, at };
+        peers
+            .get(&peer)
+            .is_some_and(|handle| handle.tx.send(said).is_ok())
     }
 
     pub(crate) fn keep_awake(&self) -> Option<&crate::keep_awake::Keeper> {

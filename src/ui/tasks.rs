@@ -401,7 +401,10 @@ pub(super) fn start_task_with(
                 serving
                     .iter()
                     .filter(|p| refused(p).is_none())
-                    .min_by_key(|p| (p.pause().is_some(), !takes(p), !admits(p)))
+                    .min_by_key(|p| {
+                        let signed_out = p.signed_out(body.provider);
+                        (p.pause().is_some(), signed_out, !takes(p), !admits(p))
+                    })
                     .cloned()
                     .ok_or_else(|| {
                         bad_request(serving.first().and_then(refused).unwrap_or_else(|| {

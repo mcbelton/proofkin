@@ -119,6 +119,16 @@ impl RequestedReview {
     fn unanswered(&self) -> bool {
         self.asked && !self.started
     }
+
+    fn kind(&self) -> RoundRequest {
+        if !self.allow.is_empty() {
+            RoundRequest::GrantedReviews
+        } else if self.asked {
+            RoundRequest::RetryReviews
+        } else {
+            RoundRequest::AddressReviews
+        }
+    }
 }
 
 /// A new attempt can wait for main even if the previous one needed a person. Don't
@@ -1331,11 +1341,20 @@ impl Inner {
         if let Some(takeover) = &ask.takeover
             && let Some(round) = &takeover.round
         {
-            if let Some(request) = round.pending {
-                carried = Some((request, round.head.clone()));
-            } else {
-                *asks.handed.lock().unwrap() = Some((takeover.from.clone(), (**round).clone()));
+            carried = round.pending.map(|request| (request, round.head.clone()));
+            // A request whose round a failed sign-in stopped comes with its work (#4476).
+            if carried.is_none() || !round.patch.is_empty() {
+                let round = crate::pulls::MovedRound {
+                    pending: None,
+                    ..(**round).clone()
+                };
+                *asks.handed.lock().unwrap() = Some((takeover.from.clone(), round));
             }
+        }
+        // It comes back without the work a failed sign-in had it leave here (#4476).
+        if let Some(left) = self.round_left(id, &opened.url) {
+            let left = (self.name.clone(), left);
+            asks.handed.lock().unwrap().get_or_insert(left);
         }
         self.served.lock().unwrap().pulls.insert(
             (*id, task_id),
@@ -1456,7 +1475,10 @@ impl Inner {
         };
         let report_retry =
             |wait: &RetryWait, last_wait: &mut String, poll_after: &mut Duration, state| {
-                let note = wait.message();
+                let mut note = wait.message();
+                if let Some(kept) = asks.waits_for_sign_in(wait.sign_in()) {
+                    note = format!("{note}; {kept}");
+                }
                 if *last_wait != note {
                     let mut progress = pull_request_wait(opened, &note, Waiting::Retry);
                     progress.retry_state = Some(state);
@@ -1625,6 +1647,15 @@ impl Inner {
                 () = asks.relay.lapsed() => {},
                 Ok(()) = paused.changed() => {},
             }
+            // A sign-in works again (#4476): the rounds that wait for it go on in this look.
+            if let Some(failed) = asks.take_signed_in() {
+                for retry in tried.values_mut() {
+                    retry.signed_in(&failed);
+                }
+                if let Some(rounds) = &round_watch {
+                    rounds.lock().await.signed_in(&failed);
+                }
+            }
             let action = asks.action.lock().unwrap().take();
             if let Some((action, number)) = action {
                 // A delayed ask mustn't take a newer offer, even on the same head.
@@ -1763,6 +1794,8 @@ impl Inner {
                 // Relay the new head at once (#2803), never with the previous head's
                 // failure, ready state or actions, including on reconnect.
                 *asks.head.lock().unwrap() = Some(tip.commit.as_str().into());
+                asks.sign_in_over();
+                asks.request_over(|_| true);
                 last_wait.clear();
                 self.pull_wait(
                     id,
@@ -2029,7 +2062,10 @@ impl Inner {
                         let retry = tried
                             .entry((head.clone(), base.commit.clone()))
                             .or_default();
-                        let mut update_asked = std::mem::take(&mut carried_update);
+                        // One asked for whose try a failed sign-in stopped is still asked for.
+                        let waits = *asks.pending_round.lock().unwrap();
+                        let mut update_asked = std::mem::take(&mut carried_update)
+                            || waits == Some(RoundRequest::RetryUpdate);
                         if (retry_requested && retry.already_tried())
                             || (requested.is_some() && retry.done)
                         {
@@ -2103,8 +2139,12 @@ impl Inner {
                                 pushed_round = Some((commit.clone(), what));
                             }
                             if !retry.done {
+                                let wait = retry.scheduled();
+                                if update_asked && wait.sign_in().is_some() {
+                                    asks.request_waits(RoundRequest::RetryUpdate);
+                                }
                                 report_retry(
-                                    retry.scheduled(),
+                                    wait,
                                     &mut last_wait,
                                     &mut poll_after,
                                     PullRetryState::Scheduled,
@@ -2197,6 +2237,11 @@ impl Inner {
                         continue;
                     }
                 };
+                if polled.is_ok() {
+                    asks.request_over(|request| {
+                        !matches!(request, RoundRequest::RetryCi | RoundRequest::RetryUpdate)
+                    });
+                }
                 match polled {
                     Ok(ReviewPoll::NoChange) => {}
                     Ok(ReviewPoll::NeedsPerson) => {
@@ -2613,8 +2658,12 @@ impl Inner {
                                 pushed_round = Some((commit.clone(), what));
                             }
                             if !retry.done {
+                                let wait = retry.scheduled();
+                                if retry.requested && wait.sign_in().is_some() {
+                                    asks.request_waits(RoundRequest::RetryCi);
+                                }
                                 report_retry(
-                                    retry.scheduled(),
+                                    wait,
                                     &mut last_wait,
                                     &mut poll_after,
                                     PullRetryState::Automatic,
@@ -2684,6 +2733,9 @@ impl Inner {
                     Waiting::Person,
                 ));
             }
+            // Each wait for a sign-in ended this look above: no round waits for one now.
+            asks.sign_in_over();
+            asks.request_over(|_| true);
             let ci_waits = ci_fix_wait.is_some();
             let ci_person = matches!(&ci_fix_wait, Some((_, Waiting::Person)));
             let ci_names_retry = ci_person && rounds.ci_names_retry(&head, lessons);
@@ -4207,19 +4259,12 @@ impl Inner {
         let request = retrying
             .as_ref()
             .filter(|r| !r.started && !posted)
-            .map(|r| {
-                if !r.allow.is_empty() {
-                    RoundRequest::GrantedReviews
-                } else if r.asked {
-                    RoundRequest::RetryReviews
-                } else {
-                    RoundRequest::AddressReviews
-                }
-            });
-        if retrying.as_ref().is_some_and(RequestedReview::unanswered)
-            && let Some(asks) = self.pull_asks(id, task_id)
-        {
-            asks.answer();
+            .map(RequestedReview::kind);
+        if let Some(asks) = self.pull_asks(id, task_id) {
+            asks.request_over(|_| true);
+            if retrying.as_ref().is_some_and(RequestedReview::unanswered) {
+                asks.answer();
+            }
         }
         report(
             &format!("{round}: addressing {} review comments", pending.len()),
@@ -4325,9 +4370,19 @@ impl Inner {
                 }
                 // A later try must find the kept work under the revised thread key,
                 // including after some replies have already landed (#1588).
+                let posted = retry.kept.as_ref().is_some_and(KeptRound::posted);
                 rounds.move_review_retry(&pending, &tried);
                 if let Some(request) = retrying {
                     request.comments = reviews::review_key(&tried);
+                    // Its request waits for its round again, and goes with the step if that
+                    // moves (#4476). One with file grants doesn't: they are this try's only.
+                    if wait.sign_in().is_some() && !posted {
+                        let kind = request.kind();
+                        request.started = kind == RoundRequest::GrantedReviews;
+                        if let Some(asks) = self.pull_asks(id, task_id) {
+                            asks.request_waits(kind);
+                        }
+                    }
                 }
                 return Err(wait);
             }

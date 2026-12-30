@@ -18,7 +18,8 @@
 //! do, has that time counted), runs again once with twice its timeout (see
 //! [`TimeoutResumes`]). Nor does the time a pull request step's pull request is ready while its
 //! merge is held (#2607), by its own hold or a hold of every merge: that time it waits for a
-//! person, and counts as waited, so a hold longer than its timeout doesn't cancel it.
+//! person, and counts as waited, so a hold longer than its timeout doesn't cancel it. Nor does
+//! the time a round of it waits for its model provider's sign-in at its member (#4476).
 //!
 //! The clock outlives this agent (#4360): its run keeps it ([`KeptClock`]), and a task taken up
 //! again at its peer after a restart goes on with it, the time this agent was gone counted as
@@ -474,8 +475,9 @@ impl StepClock {
     /// or a free folder) or paused, it waits; reconnecting, it goes on as it did, as the
     /// member may well still run it; merging its base branch in, its time doesn't count
     /// (#1943); running its checks after its model, nor does it (#2004); its pull request ready
-    /// to merge, nor does it while its merge is held (#2607); anything else, its task runs. The
-    /// time its activity says its machine slept is taken back (#4360).
+    /// to merge, nor does it while its merge is held (#2607); a round of it waiting for a
+    /// sign-in there, it waits (#4476); anything else, its task runs. The time its activity
+    /// says its machine slept is taken back (#4360).
     pub(super) fn saw(&self, progress: &Progress) {
         let mut clock = self.state.lock().unwrap();
         // This machine may have slept since its last tick: that comes before what is said now.
@@ -504,6 +506,7 @@ impl StepClock {
             || CHECKING_WORDS.iter().any(|w| progress.text.contains(w));
         match progress.phase {
             Phase::Queued | Phase::PeerPaused => clock.runs = false,
+            _ if progress.waits_for_sign_in().is_some() => clock.runs = false,
             _ if progress.merging => {
                 clock.runs = false;
                 clock.started = true;
@@ -735,6 +738,8 @@ mod tests {
     use super::super::routing::{Work, within_pauses};
     use super::*;
     use crate::agent::Delivered;
+    use crate::llm::Provider;
+    use crate::protocol::{RoundSignIn, Waiting};
     use anyhow::Result;
 
     fn minutes(n: u64) -> Duration {
@@ -820,6 +825,50 @@ mod tests {
                 waited: Some(3000),
             })
         );
+    }
+
+    /// Issue #4476: a pull request step with `timeout=1h` whose round waits 5 hours for its
+    /// model provider's sign-in at its member isn't cancelled: only the 40 minutes it ran
+    /// before and after count.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_that_waits_for_a_sign_in_longer_than_its_timeout_isnt_cancelled() {
+        let clock = StepClock::at_member(Some(3600));
+        let mut report = clock.clone().reporting(|_| {});
+        let work = async move {
+            let runs = Progress {
+                attempt: Some(1),
+                attempts: Some(2),
+                ..Progress::new(Phase::Running, "review round 1 of 3 · attempt 1 of 2")
+            };
+            report(runs.clone());
+            tokio::time::sleep(minutes(20)).await;
+            report(Progress {
+                waiting: Some(Waiting::Retry),
+                sign_in: Some(Box::new(RoundSignIn {
+                    provider: Provider::Copilot,
+                    failed: true,
+                    at: 1,
+                    files: None,
+                    too_large: false,
+                })),
+                ..Progress::new(Phase::PullRequest, "waiting for a sign-in")
+            });
+            tokio::time::sleep(minutes(300)).await;
+            report(runs);
+            tokio::time::sleep(minutes(20)).await;
+            Ok(Delivered {
+                ok: true,
+                ..Delivered::default()
+            })
+        };
+        let done = within_pauses(
+            clock.clone(),
+            RunPauses::default(),
+            "ship".into(),
+            true,
+            work,
+        );
+        assert!(done.await.unwrap().ok, "it isn't cancelled");
     }
 
     /// Issue #1629: a step moved while it runs (#1309) starts its clock again on the member it

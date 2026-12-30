@@ -17,7 +17,7 @@ use super::{
     DISCONNECT_GRACE, Delivered, Departure, Event, HELLO_WAIT, HOLD_ALERTS_FOR, Inner, Outage,
     PauseSource, PeerHandle, PeerLoad, PullAsks, REPAIR_WAIT, RecentResult, SETTLE_WAIT, Served,
     ServedTask, TaskKey, TaskStop, is_plan_step, is_repair, lead, peer_control, peer_reviews,
-    peer_upgrade, stopped_on_purpose,
+    peer_upgrade, refusals, stopped_on_purpose,
 };
 use crate::check_slots::machine_id;
 use crate::evidence::sha256_hex;
@@ -679,6 +679,11 @@ impl Inner {
     pub(super) fn progress_from(&self, peer: EndpointId, task_id: u64, mut progress: Progress) {
         let mut holds_changed = false;
         let mut runs_changed = false;
+        // A pull request step's round's sign-in is taken in before its run hears of the wait,
+        // so what the run then does leaves its peer out (#4476).
+        if let Some((sign_in, first)) = self.new_round_sign_in(peer, task_id, &progress) {
+            self.round_sign_in(peer, &sign_in, first);
+        }
         if let Some(task) = self.pending.lock().unwrap().get_mut(&task_id)
             && task.peer == peer
             && let Some(tx) = &task.progress
@@ -1574,6 +1579,7 @@ impl Inner {
             let served = self.served.lock().unwrap();
             if let Some((pull, _, asks)) = served.pulls.get(&(*peer, task_id)) {
                 progress.asked_round = *asks.pending_round.lock().unwrap();
+                progress.sign_in = asks.sign_in.lock().unwrap().clone().map(Box::new);
                 if progress.pull.is_none() {
                     progress.pull = Some(pull.clone());
                 }
@@ -2429,6 +2435,13 @@ async fn run_connection(
                         asks.wake.notify_one();
                     }
                 }
+                Message::PullSignedIn { task_id, at } => {
+                    if let Some((_, _, asks)) =
+                        inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                    {
+                        asks.sign_in_works(at);
+                    }
+                }
                 Message::PullRunCi { task_id, offer } => {
                     if let Some((_, signal, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
@@ -2520,6 +2533,25 @@ async fn run_connection(
                     {
                         inner.model_ran(peer_id, model);
                     }
+                    // Its provider's sign-in failed there (#4476): like a refused model, for
+                    // all of the provider's, until a task of the provider's succeeds.
+                    let model_refused = model_refused.or_else(|| {
+                        let answer = refusals::Answer {
+                            ok,
+                            output: &output,
+                            stopped: stopped.as_deref(),
+                            evidence: evidence.is_some(),
+                            model: model.is_some(),
+                            fallback: evidence
+                                .as_ref()
+                                .filter(|_| verified)
+                                .and_then(|e| e.fallback.as_ref())
+                                .map(|fallback| fallback.to.provider),
+                        };
+                        (ok || !refused)
+                            .then(|| inner.sign_in_answered(peer_id, &name, task_id, &answer))
+                            .flatten()
+                    });
                     inner.complete_pending(
                         &peer_id,
                         task_id,

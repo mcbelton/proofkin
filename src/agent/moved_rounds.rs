@@ -3,18 +3,22 @@
 //! round it was and its model's answer once its model had finished, and the peer it moves to
 //! applies that in its round on the same head and runs the round's checks on it, rather than
 //! starting the round over. A round whose try the machine stopped as its model timed out
-//! hands its work on the same way, to the round's next try here (#1677).
+//! hands its work on the same way, to the round's next try here (#1677). So does one whose
+//! model provider's sign-in failed here (#4476), until its requester moves the step.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
 
 use super::{Inner, PullAsks};
 use crate::llm::Provider;
 use crate::llm::policy::Workspace;
+use crate::protocol::RoundSignIn;
 use crate::pulls::maintenance::CommentUpdates;
-use crate::pulls::{MovedRound, Opened};
-use crate::worktree::{Handover, Worktree};
+use crate::pulls::{MovedRound, Opened, RoundRequest};
+use crate::worktree::{Handover, MAX_PATCH_BYTES, Worktree};
 
 /// A review or CI-fix round a pull request step runs (#1600): which round it is, where its
 /// worktree hands on what it changed and hadn't committed when its requester stops the step to
@@ -99,7 +103,7 @@ impl PullAsks {
     /// worktree went: why it stopped, and the round, as a move hands one on. Taken once.
     fn take_kept(&self) -> Option<(String, MovedRound)> {
         let why = self.round.lock().unwrap().as_mut()?.stopped.take()?;
-        Some((why, self.moved_round()?))
+        Some((why, self.left_round(Handover::take_here)?))
     }
 
     /// Forgets what the round's last try here kept: its next try starts without it.
@@ -124,18 +128,31 @@ impl PullAsks {
     }
 
     /// The round it handed on, once its worktree went: none when no round was in progress,
-    /// or it changed nothing.
+    /// or it changed nothing. A request of its owner's whose round waits goes with what an
+    /// earlier try of it on the same head changed, if one kept that (#4476).
     pub(super) fn moved_round(&self) -> Option<MovedRound> {
-        if let Some(pending) = self.pending_round.lock().unwrap().take() {
-            return Some(MovedRound {
-                pending: Some(pending),
-                head: self.head.lock().unwrap().as_deref()?.to_owned(),
-                ..MovedRound::default()
-            });
-        }
+        let Some(pending) = self.pending_round.lock().unwrap().take() else {
+            return self.left_round(Handover::take);
+        };
+        let head = self.head.lock().unwrap().as_deref()?.to_owned();
+        let kept = self
+            .keeps_round()
+            .then(|| self.left_round(Handover::take))
+            .flatten()
+            .filter(|round| round.head == head);
+        Some(MovedRound {
+            pending: Some(pending),
+            head,
+            ..kept.unwrap_or_default()
+        })
+    }
+
+    /// The round in progress, or its stopped try, with what its worktree left as `take` gives
+    /// it.
+    fn left_round(&self, take: impl Fn(&Handover) -> Option<String>) -> Option<MovedRound> {
         let round = self.round.lock().unwrap();
         let round = round.as_ref()?;
-        let patch = round.left.take()?;
+        let patch = take(&round.left)?;
         let answer = round.answer.clone();
         Some(MovedRound {
             pending: None,
@@ -151,6 +168,97 @@ impl PullAsks {
         })
     }
 
+    /// The step's round waits (#4476), its last try stopped by the failed sign-in `sign_in`, if
+    /// one stopped it, with what the round's worktree left of it, now that it went. Every
+    /// progress says so until the round's model runs again. Returns what its card says of work
+    /// that isn't kept as `sign_in` says.
+    pub(super) fn waits_for_sign_in(&self, sign_in: Option<&RoundSignIn>) -> Option<String> {
+        let Some(sign_in) = sign_in else {
+            self.sign_in_over();
+            return None;
+        };
+        let mut sign_in = sign_in.clone();
+        let mut note = None;
+        if sign_in.files.is_some() {
+            let round = self.round.lock().unwrap();
+            match round.as_ref().and_then(|round| round.left.size()) {
+                Some(size) if size > MAX_PATCH_BYTES => {
+                    sign_in.too_large = true;
+                    note = Some(format!(
+                        "that is too large to hand on ({} MB of at most {} MB), so it stays here",
+                        size.div_ceil(1_000_000),
+                        MAX_PATCH_BYTES / 1_000_000
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    sign_in.files = None;
+                    note = Some(
+                        "those changes couldn't be kept as its worktree went: the next try starts \
+                         over"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        *self.sign_in.lock().unwrap() = Some(sign_in);
+        note
+    }
+
+    /// No round of the step waits for a sign-in that failed. Whether one did.
+    pub(super) fn sign_in_over(&self) -> bool {
+        let mut sign_in = self.sign_in.lock().unwrap();
+        sign_in.take_if(|sign_in| sign_in.failed).is_some()
+    }
+
+    /// A round's model answered here, so its provider's sign-in works (#4476): the next
+    /// progress reports tell the step's requester, which may have seen it fail.
+    pub(super) fn signed_in_again(&self, provider: Provider) {
+        *self.sign_in.lock().unwrap() = Some(RoundSignIn {
+            provider,
+            failed: false,
+            at: crate::runs::unix_now(),
+            files: None,
+            too_large: false,
+        });
+    }
+
+    /// Its requester says the sign-in that failed here at `at` works again (#4476): the step's
+    /// next look, now, goes on with the rounds that wait for it. Nothing for any other failure.
+    pub(super) fn sign_in_works(&self, at: u64) {
+        if self.waits_since(at).is_some() {
+            *self.signed_in.lock().unwrap() = Some(at);
+            self.wake.notify_one();
+        }
+    }
+
+    /// The failed sign-in its requester said works again since the step's last look, unless
+    /// one failed after that.
+    pub(super) fn take_signed_in(&self) -> Option<RoundSignIn> {
+        let at = self.signed_in.lock().unwrap().take()?;
+        self.waits_since(at)
+    }
+
+    /// The sign-in a round of the step waits for, if that failed at `at`.
+    fn waits_since(&self, at: u64) -> Option<RoundSignIn> {
+        let sign_in = self.sign_in.lock().unwrap();
+        let failed = sign_in.as_ref()?;
+        (failed.failed && failed.at == at).then(|| failed.clone())
+    }
+
+    /// The owner's request `request`, whose round's try a failed sign-in stopped, still waits
+    /// for its round (#4476): it goes with the step if that moves, as one waiting for its
+    /// first slot does.
+    pub(super) fn request_waits(&self, request: RoundRequest) {
+        *self.pending_round.lock().unwrap() = Some(request);
+    }
+
+    /// No request of the kinds `over` says waits for its round.
+    pub(super) fn request_over(&self, over: impl Fn(RoundRequest) -> bool) {
+        let mut pending = self.pending_round.lock().unwrap();
+        pending.take_if(|request| over(*request));
+    }
+
     /// The round the peer the step moved from handed on, for this step's round on `head` of
     /// the same kind (the CI fix of `check`, or a review round), with that peer's name. It is
     /// taken once; a round of another kind or on another head leaves it.
@@ -163,7 +271,55 @@ impl PullAsks {
     }
 }
 
+/// Rounds a failed sign-in stopped here, whose step then left (#4476), by the step's requester
+/// and its pull request's address: what each had changed and hadn't committed, and since when
+/// it is kept.
+pub(super) type RoundsLeft = HashMap<(EndpointId, String), (Instant, MovedRound)>;
+
+/// How long a round is kept in [`RoundsLeft`].
+const KEEP_LEFT: Duration = Duration::from_secs(24 * 3600);
+
 impl Inner {
+    /// What step `task_id`'s round, waiting here for a sign-in that failed, hands on as the
+    /// step stops (#4476) stays here too: its requester may never hear of it, and work too
+    /// large to hand on goes nowhere. `moved` is what it hands on. The step goes on with it if
+    /// it comes back without it (see [`Self::round_left`]).
+    pub(super) fn keep_round_left(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        moved: Option<&MovedRound>,
+    ) {
+        let served = self.served.lock().unwrap();
+        let Some((pull, _, asks)) = served.pulls.get(&(*id, task_id)) else {
+            return;
+        };
+        if !asks.sign_in_over() {
+            return;
+        }
+        let round = moved
+            .filter(|round| !round.patch.is_empty())
+            .cloned()
+            .or_else(|| asks.left_round(Handover::take_here));
+        let mut left = self.rounds_left.lock().unwrap();
+        left.retain(|_, (since, _)| since.elapsed() < KEEP_LEFT);
+        if let Some(round) = round {
+            let round = MovedRound {
+                pending: None,
+                ..round
+            };
+            left.insert((*id, pull.url.clone()), (Instant::now(), round));
+        }
+    }
+
+    /// The round of pull request `url` that `id`'s step left here ([`Self::keep_round_left`]).
+    /// Taken once.
+    pub(super) fn round_left(&self, id: &EndpointId, url: &str) -> Option<MovedRound> {
+        let mut left = self.rounds_left.lock().unwrap();
+        let (since, round) = left.remove(&(*id, url.to_owned()))?;
+        (since.elapsed() < KEEP_LEFT).then_some(round)
+    }
+
     /// What the requester of pull request step `task_id` asked of it, while it follows its
     /// pull request.
     pub(super) fn pull_asks(&self, id: &EndpointId, task_id: u64) -> Option<Arc<PullAsks>> {

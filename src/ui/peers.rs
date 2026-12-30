@@ -1,5 +1,23 @@
 use super::*;
 
+/// The providers whose sign-in failed on `peer` when a task of this agent's ran there (#4476),
+/// for its card: which, since when, the command that signs in again there and the warning in
+/// words, until a task of the provider's succeeds there.
+pub(super) fn sign_in_warnings(peer: &crate::agent::PeerInfo) -> Vec<Value> {
+    peer.refusals
+        .iter()
+        .filter(|refusal| refusal.sign_in)
+        .map(|refusal| {
+            json!({
+                "provider": refusal.provider,
+                "since_ms": refusal.at.saturating_mul(1000),
+                "command": crate::model_refusals::sign_in_command(refusal.provider),
+                "text": refusal.warning(&peer.name),
+            })
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 pub(super) struct AllowBody {
     ticket: String,

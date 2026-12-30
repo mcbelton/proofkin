@@ -121,10 +121,21 @@ impl Handover {
         self.asked.load(Ordering::SeqCst)
     }
 
-    /// What the worktree left, once it went: none if it wasn't asked, changed nothing, or
-    /// left more than [`MAX_PATCH_BYTES`].
+    /// What the worktree left, once it went, for another peer: none if it wasn't asked, changed
+    /// nothing, or left more than [`MAX_PATCH_BYTES`], which stays for [`Self::take_here`].
     pub fn take(&self) -> Option<String> {
+        let mut left = self.left.lock().unwrap();
+        left.take_if(|patch| patch.len() <= MAX_PATCH_BYTES)
+    }
+
+    /// What the worktree left, once it went, for this peer's own next try, however large.
+    pub(crate) fn take_here(&self) -> Option<String> {
         self.left.lock().unwrap().take()
+    }
+
+    /// The size of what the worktree left, in bytes, once it went: none when nothing is there.
+    pub(crate) fn size(&self) -> Option<usize> {
+        self.left.lock().unwrap().as_ref().map(String::len)
     }
 }
 
@@ -2968,8 +2979,7 @@ impl Worktree {
     }
 
     /// What is left in the worktree but build and tool caches, as a binary patch from its base
-    /// (see [`Worktree::hand_on`]): None if nothing is, or it is larger than
-    /// [`MAX_PATCH_BYTES`]. It blocks.
+    /// (see [`Worktree::hand_on`]): None if nothing is. It blocks.
     fn left_patch(&self) -> Result<Option<String>> {
         git_blocking(&self.path, &self.hooks, &["add", "-A"])?;
         unstage_caches(&self.path, &self.hooks, None, None)?;
@@ -2978,7 +2988,7 @@ impl Worktree {
             &self.hooks,
             &["diff", "--cached", "--binary", &self.base],
         )?;
-        Ok((!patch.is_empty() && patch.len() <= MAX_PATCH_BYTES).then_some(patch))
+        Ok((!patch.is_empty()).then_some(patch))
     }
 
     /// Attaches `text` to `commit` as a note under [`NOTES_REF`].
