@@ -445,6 +445,45 @@ pub(super) fn resumed(run: &str, agent: &str, resumes: &str) -> String {
     ))
 }
 
+/// How the comment that says why `run` (as [`run_name_first`] says it) left its Tasks starts.
+pub(super) fn left_lead(run: &str) -> String {
+    format!("{run} ended without finishing")
+}
+
+/// What the work item `run`'s plan names says once it is closed, in state `closed`, and the open
+/// Tasks `tasks` the run made go to `left`.
+pub(super) fn left(
+    run: &str,
+    closed: &str,
+    tasks: &[IssueRef],
+    left: &super::closing::Left,
+) -> String {
+    let named: Vec<String> = tasks
+        .iter()
+        .map(|task| link(&task.url, &format!("Task #{}", task.number)))
+        .collect();
+    let (made, their) = if tasks.len() == 1 {
+        ("Task it made that was still open is", "its")
+    } else {
+        ("Tasks it made that were still open are", "their")
+    };
+    let not_done = if left.removed {
+        String::new()
+    } else {
+        format!(", though {their} work wasn't done: a Task has no state for that here")
+    };
+    format!(
+        "<p>⏹️ {} {}.</p>",
+        words(&format!(
+            "{}, and this work item is {closed}, so what it left won't be done. The {made} set \
+             to {}{not_done}.",
+            left_lead(run),
+            left.state
+        )),
+        named.join(", ")
+    )
+}
+
 /// How the run's work item ends (see [`summary`]).
 pub(super) enum Ending {
     /// Every Task is closed: the work item is resolved, to this state.
@@ -567,7 +606,7 @@ pub(super) fn summary(
 /// Azure Boards' `text` of a multi-line field or a comment as plain text: its HTML's tags taken
 /// out and its entities written out (see [`crate::workiq::changes::html_text`]), without empty
 /// lines; Markdown (`markdown`) stays as written.
-fn plain(text: &str, markdown: bool) -> String {
+pub(super) fn plain(text: &str, markdown: bool) -> String {
     if markdown {
         return text.trim().to_owned();
     }

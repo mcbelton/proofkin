@@ -211,6 +211,46 @@ pub fn still_going(progress_dir: &Path, id: &str) -> Option<String> {
     None
 }
 
+/// Held for a run from when a resume of it is ready until that resume ended: a lock on a file in
+/// the run's folder. A resume outside the web UI keeps no checkpoint (see [`still_going`]), so
+/// this is how another process, such as `proofkin tracker sync`, knows of it. The system releases
+/// it if the process dies.
+struct ResumeHold(std::fs::File);
+
+impl Drop for ResumeHold {
+    fn drop(&mut self) {
+        // A child being started may have inherited the file: closing ours isn't enough.
+        if let Err(error) = self.0.unlock() {
+            eprintln!("could not release the resumed run's lock: {error}");
+        }
+    }
+}
+
+impl ResumeHold {
+    const FILE: &str = "resuming.lock";
+
+    fn of(runs_dir: &Path, id: &str) -> Result<Self> {
+        let path = runs_dir.join(id).join(Self::FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.lock_shared().map(|()| file))
+            .with_context(|| format!("locking {}", path.display()))?;
+        Ok(Self(file))
+    }
+}
+
+/// Whether a resume of run `id` is ready to start or going on, in any process. One that can't be
+/// told counts as going on.
+pub(crate) fn is_held(runs_dir: &Path, id: &str) -> bool {
+    match std::fs::File::open(runs_dir.join(id).join(ResumeHold::FILE)) {
+        Ok(file) => file.try_lock().is_err() || file.unlock().is_err(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Why the agent `boss_id` can't resume run `id`, if `owner`, another agent, ran it.
 pub(crate) fn another_agents(id: &str, owner: &str, boss_id: &str) -> Option<String> {
     (owner != boss_id)
@@ -2245,6 +2285,7 @@ pub struct ReadyResume {
     pub pauses: plan::RunPauses,
     /// The holds it carries over from the run it resumes (#2454), which its start audits.
     pub carried: CarriedHolds,
+    _hold: ResumeHold,
 }
 
 /// Run `id` of `profile`, made ready to resume as `ask` asks (see [`prepare`]) and checked as
@@ -2328,6 +2369,7 @@ pub(crate) fn ready_with(
         resumed.earlier.holds = plan::RunHolds::audited(&profile.audit_path(), id, &pulls);
     }
     let carried = resumed.carried_holds();
+    let hold = ResumeHold::of(&profile.runs_dir(), &resumed.earlier.id)?;
     Ok(ReadyResume {
         resumed,
         ready,
@@ -2341,6 +2383,7 @@ pub(crate) fn ready_with(
         retrier: None,
         pauses: plan::RunPauses::new(carried.paused.clone()),
         carried,
+        _hold: hold,
     })
 }
 
@@ -4204,6 +4247,30 @@ review after impl @w:app apply=impl check it";
         saved(&profile.runs_dir(), &boss, text, &[("night", stopped)]);
         let ready = start(&agent, &profile, "run-1", &Ask::default()).unwrap();
         (agent, ready)
+    }
+
+    /// #4674: a resume outside the web UI keeps no checkpoint, so the run it resumes is held, for
+    /// other processes to see, from when the resume is ready until it ended.
+    #[tokio::test]
+    async fn a_resume_without_the_web_ui_holds_the_run_it_resumes_until_it_ends() {
+        let home = tempfile::tempdir().unwrap();
+        let (agent, ready) = a_run_ready_to_resume(home.path()).await;
+        let runs = ready.profile.runs_dir();
+        assert!(is_held(&runs, "run-1"));
+        let cancellation = RunCancellation::default();
+        cancellation.request("boss");
+        let mut held = Vec::new();
+        let run = ready.run_cancellable(&agent, cancellation, |_, _| {
+            held.push(is_held(&runs, "run-1"));
+        });
+        let run = tokio::time::timeout(Duration::from_secs(60), run).await;
+        assert_eq!(run.unwrap().unwrap().resumes.as_deref(), Some("run-1"));
+        assert!(
+            !held.is_empty() && held.iter().all(|held| *held),
+            "{held:?}"
+        );
+        assert!(!is_held(&runs, "run-1"));
+        agent.shutdown().await;
     }
 
     /// Issue #4474: a resumed run's future stays near the size of what it takes by value, so

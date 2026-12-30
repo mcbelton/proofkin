@@ -45,6 +45,8 @@ struct BoardsRun {
     item: WorkItem,
     /// Each step's Task, by step.
     tasks: BTreeMap<String, WorkItem>,
+    /// The work items this run, or one it resumes, made (see [`TrackedRun::made`]).
+    made: Vec<IssueRef>,
     problems: Vec<String>,
     /// The steps whose Task was told who works on them, with who.
     announced: HashSet<(String, String)>,
@@ -118,9 +120,13 @@ impl BoardsRun {
             task_states,
             item,
             tasks: BTreeMap::new(),
+            made: Vec::new(),
             problems: Vec::new(),
             announced: HashSet::new(),
         };
+        if run.run_states.is_some() {
+            run.made.push(run.item.reference());
+        }
         let mut children = Vec::new();
         for step in &plan.steps {
             let description = text::task_description(step, run_id, agent, info.plan, run.hide);
@@ -134,6 +140,7 @@ impl BoardsRun {
                         url,
                         state: task.state,
                     };
+                    run.made.push(task.reference());
                     run.tasks.insert(step.id.clone(), task);
                 }
                 Err(e) => run.problem(format!("step {} has no Task: {e:#}", step.id)),
@@ -163,11 +170,7 @@ impl BoardsRun {
     ) -> Result<Self> {
         let issue = tracked.issue.as_ref().context("the run wasn't tracked")?;
         let (run_type, state) = boards.show(issue.number).await?;
-        let named = plan.run_work_item().is_some_and(|named| {
-            named.id == issue.number
-                && BoardsProject::parse(&named.project).is_ok_and(|p| p.same(&boards.project))
-        });
-        let run_states = if named {
+        let run_states = if names_work_item_of(plan, tracked) {
             None
         } else {
             Some(boards.states(&run_type).await?)
@@ -207,6 +210,7 @@ impl BoardsRun {
                 state,
             },
             tasks,
+            made: tracked.made.clone(),
             problems,
             announced: HashSet::new(),
         })
@@ -227,6 +231,7 @@ impl BoardsRun {
                 .iter()
                 .map(|(step, task)| (step.clone(), task.reference()))
                 .collect(),
+            made: self.made.clone(),
             problems: self.problems.clone(),
             ..TrackedRun::default()
         }

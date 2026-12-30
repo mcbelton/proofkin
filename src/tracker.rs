@@ -37,7 +37,9 @@
 //!   didn't pass, once the issue each step was for (the run's `track: #N`, else every issue of
 //!   the run's work) was closed as completed, naming the plan that did their work; a plan that
 //!   leaves an issue open supersedes nothing on it (#2975, see [`superseded_runs`] and
-//!   [`close_superseded`]).
+//!   [`close_superseded`]). When a run ended without finishing, nothing resumes it and every
+//!   issue it worked on is closed, whoever closed it, the issues that run made close as not
+//!   planned (#4674, see [`closed_work`]).
 //!   The
 //!   issue of a run that passed stays open while some of its sub-issues are (waiting for pull
 //!   requests, or other work) and is closed by [`Tracker::settle`] once all of them are. Only
@@ -128,6 +130,7 @@ mod board;
 mod boards;
 mod cache;
 mod cleanup;
+mod closed_work;
 mod comments;
 mod continuations;
 mod filing;
@@ -161,6 +164,8 @@ pub use boards::{
 pub(crate) use boards::{link_pull_request, work_item_text};
 pub use cache::{BoardLink, CacheKey, CacheTiming, CachedItems, Connect, ItemCache, item_cache};
 pub use cleanup::{Cleaned, clean_up};
+pub use closed_work::{ClosedWork, close_what_ended};
+pub(crate) use closed_work::{close_ended_run, close_ended_runs};
 use comments::{
     cell, clip, default_title, defused, done_comment, evidence_line, failed_comment, fenced,
     issue_refs, plural, pull_result, run_body, run_comment, runs_on, safe, step_body, step_title,
@@ -849,6 +854,17 @@ pub struct TrackedRun {
     /// reopened each before the run worked on it. Any later one is a person's.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accepted_reopens: BTreeMap<String, String>,
+    /// The issues the run itself made, noted as GitHub made each: its own issue and its steps',
+    /// with those the run it resumes made; in Azure Boards its work item, if it made one, and its
+    /// Tasks. Neither an issue a plan names, nor a step issue taken
+    /// over from an earlier run, nor an issue that continues a full one. Runs saved before #4674
+    /// have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<IssueRef>,
+    /// What closing `made` as not planned came to, once the run ended without finishing and the
+    /// issues it worked on were closed (see [`closed_work`]). None until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_work: Option<ClosedWork>,
 }
 
 /// The step issues a tracked run still has to make once GitHub's limit for creating content
@@ -1047,6 +1063,8 @@ struct Run {
     /// The full issue the run's issue continues (see [`TrackedRun::continues`]).
     continues: Option<u64>,
     steps: BTreeMap<String, StepIssue>,
+    /// The issues it made itself (see [`TrackedRun::made`]).
+    made: Vec<IssueRef>,
     problems: Vec<String>,
     /// Each step's last status and agent on the board.
     last: HashMap<String, (Status, String)>,

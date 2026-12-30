@@ -109,6 +109,9 @@ impl Run {
                 .chain(self.steps.values())
                 .filter_map(|i| Some((i.id.clone(), i.last_reopen.clone()?)))
                 .collect(),
+            made: self.made.clone(),
+            // Decided once the run ended (see [`closed_work`]).
+            closed_work: None,
         }
     }
 
@@ -267,6 +270,8 @@ impl Run {
             .issues_by_repo(wanted.iter().map(|(repo, number)| (repo.as_str(), *number)))
             .await?;
         let mut problems = Vec::new();
+        // The issues GitHub makes for this run (see [`TrackedRun::made`]).
+        let mut created: Vec<IssueRef> = Vec::new();
         // The kind's label and issue types, looked up once the run makes an issue.
         let mut marks = None;
         // The run's issue, then the issues that continue it while each has GitHub's
@@ -294,6 +299,7 @@ impl Run {
                 };
                 let (mut made, refused) = tracker.create(&[issue]).await;
                 let issue = made.remove(0).context("creating the run's issue")?;
+                created.push(StepIssue::from(&issue).reference());
                 // The steps' issues go without them too when GitHub refused them.
                 marks = Some(match refused {
                     Some(why) => {
@@ -418,6 +424,7 @@ impl Run {
                 match result {
                     Ok(issue) => {
                         claim.take(&issue);
+                        created.push(StepIssue::from(&issue).reference());
                         // GitHub made it without its parent: it is linked later.
                         if placed.held_made.contains(&i) {
                             late.links.push((step.clone(), issue.clone()));
@@ -489,6 +496,8 @@ impl Run {
                 if earlier {
                     taken.extend(take_over(&sub.id, &step, &issue, &run_name, agent));
                     (sub.title, sub.body) = (issue.title, issue.body);
+                } else {
+                    created.push(StepIssue::from(&sub).reference());
                 }
                 steps.insert(step, sub);
             }
@@ -578,6 +587,7 @@ impl Run {
                 .iter()
                 .map(|(id, i)| (id.clone(), StepIssue::from(i)))
                 .collect(),
+            made: created,
             tracker,
             run_id: run_id.to_owned(),
             agent: agent.to_owned(),
@@ -1446,6 +1456,8 @@ impl Run {
             };
             if earlier {
                 taken.extend(take_over(&sub.id, &step, &issue, &run, &self.agent));
+            } else {
+                self.made.push(StepIssue::from(sub).reference());
             }
             self.steps.insert(step.clone(), StepIssue::from(sub));
             fresh.push(step);
@@ -1494,6 +1506,7 @@ impl Run {
                 match result {
                     Ok(made) => {
                         self.claim.take(&made);
+                        self.made.push(StepIssue::from(&made).reference());
                         // GitHub made it without its parent: it is linked later.
                         if placed.held_made.contains(&i) {
                             self.late.links.push((step.clone(), made.clone()));
@@ -1543,6 +1556,8 @@ impl Run {
                 };
                 if earlier {
                     taken.extend(take_over(&sub.id, &step, &issue, &run, &self.agent));
+                } else {
+                    self.made.push(StepIssue::from(sub).reference());
                 }
                 self.steps.insert(step.clone(), StepIssue::from(sub));
                 fresh.push(step);

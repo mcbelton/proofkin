@@ -762,6 +762,30 @@ impl Fake {
                     retry_after: None,
                 });
             }
+            "WorkStates" => {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(("WorkStates".into(), json!(query)));
+                let mut data = serde_json::Map::new();
+                for (i, part) in query.split(": repository(owner: ").skip(1).enumerate() {
+                    let mut quoted = part.split('"').skip(1).step_by(2);
+                    let slug = format!("{}/{}", quoted.next().unwrap(), quoted.next().unwrap());
+                    let mut repo = serde_json::Map::new();
+                    for part in part.split(": issue(number: ").skip(1) {
+                        let n: u64 = part.split(')').next().unwrap().parse().unwrap();
+                        let key = self
+                            .foreign
+                            .filter(|(repo, number, _)| *repo == slug && *number == n)
+                            .map_or(n, |(_, _, stored)| stored);
+                        let state = self.issue_json(key)["state"].clone();
+                        let issue = (!state.is_null()).then(|| json!({ "state": state }));
+                        repo.insert(format!("n{n}"), json!(issue));
+                    }
+                    data.insert(format!("r{i}"), Value::Object(repo));
+                }
+                Value::Object(data)
+            }
             "Waiting" => {
                 let mut repo = serde_json::Map::new();
                 for part in query.split(": issue(number: ").skip(1) {

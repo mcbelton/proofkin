@@ -26,6 +26,10 @@
 //!   and gets the run's summary when it ends. It keeps its state, title and description: it may
 //!   hold other work. The plan drafter reads its title, description, acceptance criteria and
 //!   discussion (see [`work_item_for_draft`]);
+//! - once such a run ended without finishing and the work item its plan names is closed, in a
+//!   Completed or Removed state, the open Tasks the run made go to their Removed state, or to
+//!   their Completed state in a process without one, and that work item says why (see
+//!   [`super::closed_work`]);
 //! - a pull request step's pull request links the step's Task, else the run's work item: on
 //!   Azure Repos the step links it with the account of the pull request's repository, so a branch
 //!   policy that checks for linked work items passes (see [`link_pull_request`]), and on GitHub
@@ -48,10 +52,12 @@ use crate::repo_account::{
     percent_encode,
 };
 
+mod closing;
 mod following;
 mod pull_links;
 mod text;
 
+pub(super) use closing::Look;
 pub(super) use following::{resume, start};
 pub(crate) use pull_links::link_pull_request;
 pub(crate) use text::for_draft as work_item_text;
@@ -85,6 +91,36 @@ pub fn names_boards(text: &str) -> bool {
 /// links issues.
 pub fn is_work_item_url(url: &str) -> bool {
     url.contains("/_workitems/edit/")
+}
+
+/// Where a work item is, `(host, organization/project, id)` in lower case, as its web page's
+/// address says (see [`BoardsProject::item_url`]).
+pub(super) fn place(item: &IssueRef) -> Option<superseding::Place> {
+    let (project, id) = item
+        .url
+        .strip_prefix("https://")?
+        .split_once("/_workitems/edit/")?;
+    let (host, project) = project.split_once('/')?;
+    (id == item.number.to_string()).then(|| {
+        (
+            host.to_ascii_lowercase(),
+            project.to_ascii_lowercase(),
+            item.number,
+        )
+    })
+}
+
+/// Whether the work item `tracked`'s run was tracked on in Azure Boards is the one `plan` names
+/// (`track: ado:…#N`), rather than one the run made.
+pub(super) fn names_work_item_of(plan: &Plan, tracked: &TrackedRun) -> bool {
+    let (Some(named), Some(repo), Some(item)) =
+        (plan.run_work_item(), &tracked.repo, &tracked.issue)
+    else {
+        return false;
+    };
+    named.id == item.number
+        && BoardsProject::parse(&named.project)
+            .is_ok_and(|named| BoardsProject::parse(repo).is_ok_and(|p| p.same(&named)))
 }
 
 /// An Azure DevOps project whose Azure Boards track runs: `ado:<organization>/<project>`.
@@ -888,6 +924,8 @@ struct States {
     resolved: Option<String>,
     /// Done: Closed, Done.
     completed: String,
+    /// Won't be done, where the type has it: Removed.
+    removed: Option<String>,
 }
 
 impl States {
@@ -917,6 +955,7 @@ impl States {
             in_progress: needed("InProgress", "In Progress")?,
             resolved: first("Resolved"),
             completed: needed("Completed", "Completed")?,
+            removed: first("Removed"),
         })
     }
 
