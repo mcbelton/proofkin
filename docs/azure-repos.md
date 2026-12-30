@@ -29,6 +29,9 @@ The folder's agent does what it does on GitHub:
   `.txt`, by the branch's whole name, else its first level: `dev` for `dev/next`), then the
   default one (`pull_request_template.md` or `.txt`). With only others in
   `pull_request_template`, none is used, and the step's record says so.
+- In the description the plan wrote, every work item mention (`#12`, `AB#12`) is posted as code,
+  so that it links and completes no work item
+  ([What the description starts with](pull-request-steps.md), #4643).
 - Azure DevOps keeps 4000 characters of a description. A longer one is cut before Proofkin's
   part, which stays whole, with a note there, and leaves 800 characters for what that part gets
   later. Proofkin's part alone, when too long, is cut at its end, and says so.

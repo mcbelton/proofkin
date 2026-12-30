@@ -3482,6 +3482,9 @@ fn a_plans_pull_request_starts_with_the_written_description_else_the_template() 
             ] {
                 let (body, record) = opened_with(gh, files, report).await;
                 assert!(!record.contains("template"), "{record}");
+                // Its "Log" heading ends the description, and the record says so.
+                let left_out = "what follows that was left out";
+                assert_eq!(record.contains(left_out), report == REPORT, "{record}");
                 let Some(first) = first else {
                     assert!(
                         body.starts_with("Opened by Proofkin for **boss**"),
@@ -3557,6 +3560,35 @@ fn of_several_github_templates_without_a_default_none_is_used_and_the_record_say
     );
 }
 
+/// Issue #4643: a step whose agent restarted after it opened the pull request on GitHub still
+/// says in its record that none of the repository's templates was used.
+#[test]
+fn a_github_step_that_finds_its_pull_request_open_still_says_no_template_was_used() {
+    with_fake_gh_run(
+        "a_github_step_that_finds_its_pull_request_open_still_says_no_template_was_used",
+        async |gh| {
+            let files = [
+                (".github/PULL_REQUEST_TEMPLATE/bug.md", "Bug template"),
+                (".github/PULL_REQUEST_TEMPLATE/feature.md", "New template"),
+            ];
+            let (_, first, again) =
+                followed_again(gh, &files, "Done", async |_, _, _| {}, true).await;
+            let again = again.unwrap();
+            assert_eq!(created_branches(gh).len(), 1);
+            let found = "; an earlier try of this step opened it";
+            assert!(!first.contains(found) && again.contains(found), "{again}");
+            for record in [first, again] {
+                assert!(
+                    record.contains(
+                        "; no pull request template was used: the repository has 2 to choose from"
+                    ),
+                    "{record}"
+                );
+            }
+        },
+    );
+}
+
 /// A model that adds a file, and reports what the test says.
 struct Reports(String);
 
@@ -3574,7 +3606,7 @@ impl Executor for Reports {
 
 /// Runs a plan whose model step reports `report`, then a sign-off and a pull request step, in a
 /// repository whose main branch has `files`: the description its pull request was opened with,
-/// and the pull request step's record.
+/// and the pull request step's record: its result and the note its card and report have.
 async fn opened_with(gh: &Path, files: &[(&str, &str)], report: &str) -> (String, String) {
     followed_with(gh, files, report, async |_, _, _| {}).await
 }
@@ -3587,6 +3619,19 @@ async fn followed_with(
     report: &str,
     meanwhile: impl AsyncFnOnce(&str, &str, String),
 ) -> (String, String) {
+    let (body, record, _) = followed_again(gh, files, report, meanwhile, false).await;
+    (body, record)
+}
+
+/// [`followed_with`], and with `restarted` the record of the pull request step run once more
+/// after its agent restarted: that try finds the pull request the first one opened.
+async fn followed_again(
+    gh: &Path,
+    files: &[(&str, &str)],
+    report: &str,
+    meanwhile: impl AsyncFnOnce(&str, &str, String),
+    restarted: bool,
+) -> (String, String, Option<String>) {
     for recorded in ["created-branches.txt", "pr-bodies.txt", "calls.jsonl"] {
         let _ = fs::remove_file(gh.join(recorded));
     }
@@ -3599,17 +3644,7 @@ async fn followed_with(
     git(&seed, &["push", "-q", "origin", "main"]);
     git(&clone, &["pull", "-q", "--ff-only", "origin", "main"]);
     let base = git(&clone, &["rev-parse", "HEAD"]);
-    let mut worker = AgentConfig::new("worker", SecretKey::generate());
-    worker.network = Network::Local;
-    worker.worktrees_dir = temp.path().join("worktrees");
-    worker.executor = Some(Arc::new(Reports(report.to_owned())));
-    let share = worker
-        .shares
-        .add_with("app", &clone, Access::Full, Default::default(), true)
-        .unwrap();
-    let (pulls, _) = test_pulls(temp.path(), share, Case::Clean);
-    worker.pulls = Some(pulls);
-    worker.shares.set_pull_requests("app", true, false).unwrap();
+    let worker_key = SecretKey::generate();
     let mut boss = AgentConfig::new("boss", SecretKey::generate());
     boss.network = Network::Local;
     let peer = |name: &str, id, can_delegate| TrustedPeer {
@@ -3628,16 +3663,33 @@ async fn followed_with(
         github: None,
         agents: Vec::new(),
     };
-    let (boss_id, worker_id) = (boss.secret_key.public(), worker.secret_key.public());
-    worker.trust.allow(peer("boss", boss_id, true));
-    boss.trust.allow(peer("worker", worker_id, false));
+    let boss_id = boss.secret_key.public();
+    boss.trust.allow(peer("worker", worker_key.public(), false));
+    let worker_config = || {
+        let mut worker = AgentConfig::new("worker", worker_key.clone());
+        worker.network = Network::Local;
+        worker.worktrees_dir = temp.path().join("worktrees");
+        worker.executor = Some(Arc::new(Reports(report.to_owned())));
+        let share = worker
+            .shares
+            .add_with("app", &clone, Access::Full, Default::default(), true)
+            .unwrap();
+        let (pulls, repos_path) = test_pulls(temp.path(), share, Case::Clean);
+        worker.pulls = Some(pulls);
+        // The boss learns which repository the folder is linked to: only a step in the pull
+        // request's own writes its description.
+        worker.repos_path = Some(repos_path);
+        worker.shares.set_pull_requests("app", true, false).unwrap();
+        worker.trust.allow(peer("boss", boss_id, true));
+        worker
+    };
     reply(gh, "OPEN", "UNKNOWN", &base, &base);
     fs::write(
         gh.join("create-url.txt"),
         "https://github.com/acme/app/pull/7",
     )
     .unwrap();
-    let (worker, _worker_events) = Box::pin(Agent::bind(worker)).await.unwrap();
+    let (worker, _worker_events) = Box::pin(Agent::bind(worker_config())).await.unwrap();
     let (boss, _boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
     boss.connect(worker.addr()).await.unwrap();
     wait_for(Case::Clean, "the peer handshake", || {
@@ -3651,7 +3703,7 @@ open-pr after review pr @worker:app reviewers=none update=off comments=off ci=of
     )
     .unwrap();
     let run = {
-        let boss = boss.clone();
+        let (boss, plan) = (boss.clone(), plan.clone());
         tokio::spawn(async move { run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await })
     };
     wait_for(Case::Clean, "the pull request to be opened", || {
@@ -3674,12 +3726,37 @@ open-pr after review pr @worker:app reviewers=none update=off comments=off ci=of
         reply(gh, "MERGED", "UNKNOWN", &base, &head);
     }
     let states = timeout(wait(), run).await.unwrap().unwrap();
-    let StepState::Done { output, .. } = &states["open-pr"] else {
-        panic!("{states:?}");
+    let record_of = |state: &StepState| {
+        let StepState::Done { output, note, .. } = state else {
+            panic!("{state:?}");
+        };
+        format!("{output}\n\n{}", note.as_deref().unwrap_or_default())
     };
-    boss.shutdown().await;
+    let record = record_of(&states["open-pr"]);
     worker.shutdown().await;
-    (opened(), output.clone())
+    let mut again = None;
+    if restarted {
+        wait_for(Case::Clean, "the worker to go offline", || {
+            boss.peers().is_empty()
+        })
+        .await;
+        let (worker, _worker_events) = Box::pin(Agent::bind(worker_config())).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        wait_for(Case::Clean, "the restarted peer's handshake", || {
+            !boss.peers().is_empty() && !worker.peers().is_empty()
+        })
+        .await;
+        let mut ctx = RunContext::default();
+        let done = states.into_iter().filter(|(step, _)| step != "open-pr");
+        ctx.resume.finished.extend(done);
+        let squads = SquadStore::default();
+        let run = Box::pin(run_plan_with(&boss, &squads, &plan, &ctx, |_, _| {}));
+        let states = timeout(wait(), run).await.unwrap();
+        again = Some(record_of(&states["open-pr"]));
+        worker.shutdown().await;
+    }
+    boss.shutdown().await;
+    (opened(), record, again)
 }
 
 /// Has GitHub report pull request 7 with `description`, its checks as `rollup` says: with

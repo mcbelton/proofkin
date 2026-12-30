@@ -559,6 +559,7 @@ impl AzureRepos {
         let mut opening =
             crate::pulls::body::opening(host, &self.repo, ask, asked, Some(&git)).await;
         let body = opening.describe(body, host);
+        opening.keep_note(&git, &self.repo, ask).await;
         let files = AzFiles::new()?;
         let title = files.write("title.txt", &ask.title)?;
         let description = files.write("description.md", &fit_description(&body))?;

@@ -109,29 +109,44 @@ ship after ok pr @alice:shop
 - **What the description starts with** (#4643), on GitHub and on Azure Repos alike:
   1. The description the plan wrote: what is under a **Pull request description** heading, of
      any level, in the result of the last step a model ran before the pull request step (past
-     the sign-offs). Its own headings stay, and the rest of the result is left out. So ask that
-     step for it: "End your answer with a *Pull request description* section that follows the
-     repository's template." An earlier step's isn't used, as later work may have changed what
-     it says. For example, in the plan:
+     the sign-offs) in the pull request's own repository. Its own headings stay, and the rest
+     of the result is left out. So ask that step for it: "End your answer with a `#` heading
+     *Pull request description*, and under it the repository's template, filled in." An earlier
+     step's isn't used, as later work may have changed what it says. For example, in the plan:
 
      ```text
-     feature @alice:shop verify=test Add CSV export to the report page. End your result with a
-     "Pull request description" heading, and under it the repository's pull request template,
-     filled in.
+     feature @alice:shop verify=test Add CSV export to the report page. End your result with the
+     heading "# Pull request description", one level above the headings of the repository's pull
+     request template, and under it that template, filled in.
      ship after feature pr @alice:shop
      ```
+
+     - **Only the pull request's own repository counts**, on the same host: a step that worked
+       in another one, or in a folder whose repository isn't known, is passed over, so what it
+       wrote about a private repository never reaches a public one's pull request. A review in
+       another peer's copy of the same repository counts.
+     - **Ask for a heading above the template's own.** The description ends at the next heading
+       of the same level or higher. Only when a heading of the same level comes first, with
+       nothing or only HTML comments before it, are the headings of that level the
+       description's own. After a line of text, such a heading ends the description, and the
+       pull request step's card and report say that what follows it was left out.
   2. Else the repository's pull request template, as the branch the pull request goes into has
      it. On GitHub it is `pull_request_template.md` (or `.txt`) in `.github`, the root or
      `docs`, whatever the case of its name. [Azure Repos](azure-repos.md#a-pull-request-step)
      has its own places. Of several templates (a `PULL_REQUEST_TEMPLATE` folder) with no
-     default one, none is used, and the step's record says so and names them.
+     default one, none is used, and the step's record says so and names them, also when the
+     folder's agent restarted after it opened the pull request.
   3. Else nothing: the description is Proofkin's part alone, as above.
 
   After the first two, Proofkin's part (`Closes`, who asked and did it, the sign-offs and the
   proof) follows, between two HTML comments that don't show on the page. The plan's words are
   redacted and filtered as all a model's words Proofkin posts are, and any marks of Proofkin's
-  in them or in the template are removed. When the step that wrote the description may hold
-  Microsoft 365 content, the description stays off the pull request, and the step's card says
+  in them or in the template are removed. They close no issue either: after a closing keyword
+  (`Fixes`, `closes:`, `Resolved` and the like), an issue reference or an issue's address is
+  posted as code, which GitHub doesn't read, and on Azure Repos so is every work item mention
+  (`#12`). Only the issues Proofkin chose, in its own part, are closed. When the step that wrote
+  the description may hold Microsoft 365 content, the description stays off the pull request,
+  and the step's card says
   so. A description too long for its host is cut before Proofkin's part, which stays whole,
   with a note where it was cut. The folder's agent needs Proofkin v0.56.45: an older one leaves
   the plan's description out, and the step's card says so. A pull request opened by hand, or

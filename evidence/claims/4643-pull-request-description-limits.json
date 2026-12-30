@@ -1,0 +1,43 @@
+{
+  "claims": [
+    {
+      "id": "PR-DESCRIPTION-REPOSITORY-4643",
+      "area": "pull-requests",
+      "claim": "A plan's pull request starts only with a description written by a step that worked in the pull request's own repository, on the same host, whichever peer's copy it was. A step that worked in another repository, or in one that isn't known, is passed over before the last one is worked out (issue #4643).",
+      "tests": [
+        "lib::plan::pull_requests::a_pull_request_never_gets_the_description_a_step_wrote_for_another_repository"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-CLOSES-NOTHING-4643",
+      "area": "pull-requests",
+      "claim": "In a written description, an issue reference or an issue's address after any closing keyword GitHub takes is posted as code, so that it closes nothing, and on Azure Repos so is every work item mention. Code stays as it is, and so do the repository's template and the issues Proofkin chose, in its own part (issue #4643).",
+      "tests": [
+        "lib::pulls::closing::a_closing_keywords_issue_reference_becomes_code",
+        "lib::pulls::closing::a_closing_reference_in_markup_becomes_code",
+        "lib::pulls::closing::code_and_references_that_close_nothing_stay_as_they_are",
+        "lib::pulls::closing::on_azure_repos_each_work_item_mention_becomes_code",
+        "lib::pulls::body::a_steps_text_closes_no_issue_and_proofkins_part_still_does"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-HEADINGS-4643",
+      "area": "pull-requests",
+      "claim": "HTML comments before a written description's first heading don't end it there. When a heading of the same level as its own ends it with more after that, the pull request step's record says that what follows was left out (issue #4643).",
+      "tests": [
+        "lib::pulls::body::a_comment_before_a_descriptions_first_heading_doesnt_end_it_there",
+        "lib::pulls::body::a_description_that_a_heading_of_its_level_ends_says_what_it_left_out",
+        "pull_updates::a_plans_pull_request_starts_with_the_written_description_else_the_template"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-NOTE-KEPT-4643",
+      "area": "pull-requests",
+      "claim": "What a pull request step's record says of the description its pull request was opened with, such as that none of several templates was used, is kept in the folder's clone before the pull request is opened, on GitHub and on Azure Repos: a try that finds the pull request open already, after its agent restarted, says it too (issue #4643).",
+      "tests": [
+        "pull_updates::a_github_step_that_finds_its_pull_request_open_still_says_no_template_was_used",
+        "azure_repos::on_azure_repos_a_step_that_finds_its_pull_request_open_still_says_no_template_was_used"
+      ]
+    }
+  ]
+}

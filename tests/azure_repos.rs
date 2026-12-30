@@ -940,6 +940,28 @@ impl World {
         (states, said)
     }
 
+    /// Pushes `files` to the main branch from another clone: the worker's folder hasn't fetched
+    /// them yet.
+    fn push_to_main(&self, files: &[(&str, &str)]) {
+        let other = self.root.join("other");
+        git(
+            &self.root,
+            &[
+                "clone",
+                "-q",
+                self.origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        for (path, text) in files {
+            fs::create_dir_all(other.join(path).parent().unwrap()).unwrap();
+            fs::write(other.join(path), text).unwrap();
+        }
+        git(&other, &["add", "."]);
+        git(&other, &["commit", "-qm", "Add templates"]);
+        git(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    }
+
     /// az's calls, by their command; each was made with az's own sign-in: no token reached
     /// it, on its command line or in a variable.
     fn commands(&self) -> Vec<String> {
@@ -1031,24 +1053,7 @@ async fn opened_with(files: &[(&str, &str)], report: &str) -> (String, String) {
     let mut world = World::new(json!({ "prs": [], "completeOnShow": true })).await;
     world.report = report.to_owned();
     if !files.is_empty() {
-        // Another clone pushes them: the worker's folder hasn't fetched them yet.
-        let other = world.root.join("other");
-        git(
-            &world.root,
-            &[
-                "clone",
-                "-q",
-                world.origin.to_str().unwrap(),
-                other.to_str().unwrap(),
-            ],
-        );
-        for (path, text) in files {
-            fs::create_dir_all(other.join(path).parent().unwrap()).unwrap();
-            fs::write(other.join(path), text).unwrap();
-        }
-        git(&other, &["add", "."]);
-        git(&other, &["commit", "-qm", "Add templates"]);
-        git(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        world.push_to_main(files);
     }
     let worker = world.worker(|worker| worker.serve_checks = true);
     let (boss, worker) = world.start(worker).await;
@@ -1146,6 +1151,38 @@ async fn on_azure_repos_a_plans_pull_request_starts_with_its_target_branchs_temp
         ),
         "{record}"
     );
+}
+
+/// Issue #4643: on Azure Repos, a pull request step whose agent restarted after it opened the
+/// pull request still says in its record that none of the repository's templates was used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_step_that_finds_its_pull_request_open_still_says_no_template_was_used() {
+    let _az = FAKE_AZ.lock().await;
+    let world = World::new(json!({ "prs": [], "completeOnShow": true })).await;
+    world.push_to_main(&[
+        (".azuredevops/pull_request_template/bug.md", "Bug"),
+        (".azuredevops/pull_request_template/feature.md", "Feature"),
+    ]);
+    for earlier in [false, true] {
+        let worker = world.worker(|worker| worker.serve_checks = true);
+        let (boss, worker) = world.start(worker).await;
+        let (states, _) = world.run(&boss, "reviewers=none").await;
+        let StepState::Done { output, .. } = &states["ship"] else {
+            panic!("{:?}", states["ship"]);
+        };
+        assert_eq!(
+            output.contains("; an earlier try of this step opened it"),
+            earlier,
+            "{output}"
+        );
+        assert!(
+            output.contains("; no pull request template was used: the repository has 2 to"),
+            "{output}"
+        );
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+    assert_eq!(lines(&world.az.join("created.jsonl")).len(), 1);
 }
 
 /// Issue #4643: a written description too long for Azure Repos is cut, with a note there that

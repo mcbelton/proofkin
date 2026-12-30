@@ -791,8 +791,11 @@ follow-up's turns, but only if the label policy allows it
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
 - **A plan's pull request description** ([#4643](https://github.com/mcbelton/proofkin/issues/4643)).
   The description a step wrote for a plan's pull request goes through the same redaction as
-  other text posted on a pull request, and Proofkin never overwrites or cuts what a person
-  wrote there: it updates only its own marked part
+  other text posted on a pull request, closes no issue, and is used only in the repository the
+  step worked in. Proofkin updates only its own marked part, and leaves what a person wrote
+  around it, with one exception: both hosts take only a whole description, so an edit a person
+  saves between Proofkin's read of it and its write is lost. On Azure Repos that gap is two runs
+  of `az`
   ([the description](pull-request-steps.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
 - **Reply and address posts only your note**
   ([#4455](https://github.com/mcbelton/proofkin/issues/4455)). On a bot's review thread, the

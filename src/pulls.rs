@@ -41,6 +41,7 @@ pub mod approvals;
 pub mod body;
 pub(crate) mod ci;
 pub(crate) mod claims;
+mod closing;
 mod copilot;
 pub(crate) mod maintenance;
 pub mod merge_rules;
@@ -2789,6 +2790,7 @@ impl PullRequests for ProfilePulls {
         let host = body::Host::Github;
         let mut opening = body::opening(host, &repo, ask, &asked, None).await;
         let body = opening.describe(body, host);
+        opening.keep_note(&creds, &repo, ask).await;
         let url = creds
             .create_pr_with_draft(&repo, &ask.branch, &ask.title, &body, ask.draft)
             .await?;

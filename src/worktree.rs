@@ -40,6 +40,10 @@ pub(crate) const PR_UPDATES_REF: &str = "proofkin-pr-updates";
 // head (#2898), which leaves no commit to read back after a restart.
 pub(crate) const CI_QUEUED_REF: &str = "proofkin-ci-queued";
 
+// Local bookkeeping too: what a PR step's record says of the description its pull request was
+// opened with (#4643), on the step's signed commit, for a try that finds it open already.
+pub(crate) const PR_DESCRIPTIONS_REF: &str = "proofkin-pr-descriptions";
+
 type GitLock = Mutex<()>;
 
 /// Worktree creation and notes share a lock only when they use the same Git directory.

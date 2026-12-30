@@ -77,6 +77,7 @@ use crate::check_history::CheckHistory;
 use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, union_labels};
 use crate::llm::LlmTask;
+use crate::project::StepRepo;
 use crate::protocol::{
     ControlOrigin, ControlState, ControlStatus, Origin, Phase, Progress, Rank, Waiting,
 };
@@ -1560,6 +1561,9 @@ pub(crate) async fn run_plan_reporting(
     let mut pull_asks: Box<HashMap<String, crate::pulls::PullRequestAsk>> = Box::default();
     let mut handovers: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
     let mut handing: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
+    // The repository each step this run sent worked in, as its peer's folder was linked then,
+    // if it was: only a step in a pull request's own repository writes its description (#4643).
+    let mut step_repos: Box<BTreeMap<String, Option<StepRepo>>> = Box::default();
     // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
     let mut upgrade_waits: Box<HashMap<String, UpgradeWait>> = Box::default();
     let mut upgrade_aways = Box::<UpgradeAways>::default();
@@ -3199,6 +3203,9 @@ pub(crate) async fn run_plan_reporting(
                         .as_deref()
                         .and_then(|f| peer.shares.iter().find(|s| s.name == f))
                         .and_then(|s| s.repo.as_deref());
+                    let worked_in = (original.share.as_deref())
+                        .and_then(|folder| StepRepo::of_folder(&peer, folder));
+                    step_repos.insert(step.id.clone(), worked_in.clone());
                     // A step working on an issue commits with the issue's title.
                     task.subject = issue_subject(&ctx.issue_texts.get(&step.id), repo);
                     task.issues = if step.pr {
@@ -3572,13 +3579,31 @@ pub(crate) async fn run_plan_reporting(
                                 }));
                                 // The description its plan wrote (#4643): an older peer
                                 // ignores it, and what may hold Microsoft 365 content stays
-                                // off the pull request.
+                                // off the pull request. A step this run didn't send, as it
+                                // was resumed, worked where its peer's folder is linked now.
                                 if ask.takeover.is_none() {
-                                    skipped.extend(
-                                        description_version_note(&peer)
-                                            .filter(|_| ask.description.is_some()),
-                                    );
-                                    skipped.extend(pr_description(plan, original, &states).err());
+                                    let peers = agent.peers();
+                                    let repo_of = |s: &Step, by: &str| {
+                                        step_repos.get(&s.id).cloned().unwrap_or_else(|| {
+                                            let by = peers.iter().find(|p| p.name == by)?;
+                                            StepRepo::of_folder(by, s.share.as_deref()?)
+                                        })
+                                    };
+                                    match pr_description(
+                                        plan,
+                                        original,
+                                        &states,
+                                        worked_in.as_ref(),
+                                        repo_of,
+                                    ) {
+                                        Ok(Some(section)) => {
+                                            skipped.extend(description_version_note(&peer));
+                                            skipped.extend(section.note());
+                                            ask.description = Some(section.text);
+                                        }
+                                        Ok(None) => {}
+                                        Err(why) => skipped.push(why),
+                                    }
                                 }
                                 if !skipped.is_empty() {
                                     let said: Vec<String> =

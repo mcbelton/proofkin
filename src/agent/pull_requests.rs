@@ -1030,7 +1030,12 @@ impl Inner {
             if let Some(approval) = &asked.approval {
                 notes.push(format!("{} approved opening it", approval.by));
             }
-            notes.extend(opened.description_note.clone());
+            // One an earlier try opened has its note in the clone: this try didn't write it.
+            notes.extend(if opened.existed && ask.lessons.is_none() {
+                crate::pulls::body::kept_note(&share.path, ask).await
+            } else {
+                opened.description_note.clone()
+            });
             notes.extend(not_updated);
             let mut output = format!(
                 "Pull request #{} {}: {}\n\nIt has the work of branch `{}` (commit `{}`){}{}.{}",

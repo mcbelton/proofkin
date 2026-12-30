@@ -5,17 +5,20 @@
 //! [`Current::update`]).
 
 use std::ops::Range;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use super::merge_rules::CheckState;
 use super::{Asked, PullRequestAsk, PullRequests, Status};
 use crate::github::{GithubCredentials, Repo};
 use crate::outbound::Removed;
 use crate::plan::conventions::{branch_head, git};
+use crate::worktree::{PR_DESCRIPTIONS_REF, read_note_under};
 
 /// Where Proofkin's own part of a description starts and ends, each on a line of its own.
 pub const START: &str = "<!-- proofkin:pull-request start -->";
@@ -100,25 +103,26 @@ impl Host {
 /// What a description starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum First {
-    /// A model's words: they go through the filter and the redaction of all it posts.
+    /// A model's words: they go through the filter and the redaction of all it posts, and close
+    /// no issue (see [`super::closing::harmless`]).
     Written(String),
     /// The repository's template, as the repository has it.
     Template(String),
 }
 
 impl First {
-    fn text(&self) -> (String, Removed) {
+    fn text(&self, host: Host) -> (String, Removed) {
         match self {
-            First::Written(text) => safe(text),
+            First::Written(text) => safe(text, host),
             First::Template(text) => (without_marks(text), Removed::default()),
         }
     }
 
     /// `piece` of its [`First::text`]: a cut can split a code span and show what was in it.
-    fn piece(&self, piece: &str, mut removed: Removed) -> String {
+    fn piece(&self, piece: &str, mut removed: Removed, host: Host) -> String {
         match self {
             First::Written(_) => {
-                let (text, more) = safe(piece);
+                let (text, more) = safe(piece, host);
                 removed.add(more);
                 crate::outbound::with_note(text, removed)
             }
@@ -127,8 +131,9 @@ impl First {
     }
 }
 
-/// A model's `text` as Proofkin posts it, without Proofkin's marks; and what was removed.
-fn safe(text: &str) -> (String, Removed) {
+/// A model's `text` as Proofkin posts it on `host`, without Proofkin's marks and closing no
+/// issue; and what was removed.
+fn safe(text: &str, host: Host) -> (String, Removed) {
     let mut removed = Removed::default();
     let mut text = without_marks(text).trim().to_owned();
     for _ in 0..8 {
@@ -140,7 +145,8 @@ fn safe(text: &str) -> (String, Removed) {
         }
         text = out.to_owned();
     }
-    (without_marks(&crate::redact::redact(&text).0), removed)
+    let text = without_marks(&crate::redact::redact(&text).0);
+    (super::closing::harmless(&text, host), removed)
 }
 
 /// `text` without Proofkin's marks. A space stays in place of each, so that a code span or
@@ -401,9 +407,9 @@ pub fn compose(first: &First, own: &str, host: Host) -> Option<String> {
         let parts: Vec<&str> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
         parts.join("\n\n")
     };
-    let (text, removed) = first.text();
+    let (text, removed) = first.text(host);
     let room = host.max() - host.reserve();
-    let whole = joined(&[&closed(&first.piece(&text, removed)), &own]);
+    let whole = joined(&[&closed(&first.piece(&text, removed, host)), &own]);
     if len(&whole) <= room {
         return Some(whole);
     }
@@ -423,7 +429,7 @@ pub fn compose(first: &First, own: &str, host: Host) -> Option<String> {
         if piece.is_empty() {
             return Some(least);
         }
-        let out = joined(&[&closed(&first.piece(piece, removed)), &note, &own]);
+        let out = joined(&[&closed(&first.piece(piece, removed, host)), &note, &own]);
         let over = len(&out).saturating_sub(room);
         if over == 0 {
             return Some(out);
@@ -550,11 +556,39 @@ fn open_elements(text: &str) -> Vec<String> {
     open
 }
 
+/// The pull request description a step wrote (see [`written`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub text: String,
+    /// Whether a heading of its heading's own level ended it, with more after that: this may
+    /// be the rest of the description.
+    pub left_out: bool,
+}
+
+impl Section {
+    /// What the pull request step's record says of what it leaves out.
+    pub fn note(&self) -> Option<String> {
+        self.left_out.then(|| {
+            format!(
+                "the pull request's description ends at the first heading of the same level as \
+                 *{HEADING}*, and what follows that was left out: headings of its own go below \
+                 that level"
+            )
+        })
+    }
+}
+
+/// The text of the pull request description in a step's `result` (see [`written`]).
+pub fn section(result: &str) -> Option<String> {
+    written(result).map(|section| section.text)
+}
+
 /// The pull request description in a step's `result`: what is under its last top-level
 /// [`HEADING`], up to the next heading of that level or higher. When a heading of the same
-/// level follows it at once, the description's own headings are at that level, and it goes on up
-/// to a higher one. What its worker put after the model's words isn't part of it.
-pub fn section(result: &str) -> Option<String> {
+/// level follows it at once, or after HTML comments alone, the description's own headings are
+/// at that level, and it goes on up to a higher one. What its worker put after the model's
+/// words isn't part of it.
+pub fn written(result: &str) -> Option<Section> {
     let text = result.replace("\r\n", "\n");
     let text = models_words(&text);
     let mut headings: Vec<(HeadingLevel, Range<usize>, String)> = Vec::new();
@@ -592,19 +626,27 @@ pub fn section(result: &str) -> Option<String> {
     let at = headings.iter().rposition(|(_, _, title)| is_it(title))?;
     let (level, heading, _) = &headings[at];
     let later = &headings[at + 1..];
-    let nested = later.first().is_some_and(|(next, range, _)| {
-        next == level && text[heading.end..range.start].trim().is_empty()
-    });
-    let end = later
+    let blank = |text: &str| COMMENT.replace_all(text, "").trim().is_empty();
+    let nested = later
+        .first()
+        .is_some_and(|(next, range, _)| next == level && blank(&text[heading.end..range.start]));
+    let ended = later
         .iter()
-        .find(|(next, _, _)| next < level || (next == level && !nested))
-        .map_or(text.len(), |(_, range, _)| range.start);
-    let mut section = &text[heading.end..end];
-    if let Some(attempt) = ATTEMPT.find(section) {
-        section = &section[..attempt.start()];
-    }
-    let section = section.trim_matches('\n').trim_end();
-    (!section.trim().is_empty()).then(|| section.to_owned())
+        .find(|(next, _, _)| next < level || (next == level && !nested));
+    // An attempt's report ends where the next one's starts.
+    let report = |text: &'_ str| ATTEMPT.find(text).map_or(text.len(), |next| next.start());
+    let whole = &text[heading.end..ended.map_or(text.len(), |(_, range, _)| range.start)];
+    let own = report(whole);
+    let left_out = own == whole.len()
+        && ended.is_some_and(|(next, range, _)| {
+            let rest = &text[range.end..];
+            next == level && !blank(&rest[..report(rest)])
+        });
+    let section = whole[..own].trim_matches('\n').trim_end();
+    (!section.trim().is_empty()).then(|| Section {
+        text: section.to_owned(),
+        left_out,
+    })
 }
 
 /// `result` without what its worker put at its end: the summary after a `---` line (its model,
@@ -668,6 +710,51 @@ impl Opening {
             own
         })
     }
+
+    /// Keeps the note in `repo`'s clone, on the signed commit `ask` opens from, for a later try
+    /// of the step that finds the pull request open already (see [`kept_note`]): call it right
+    /// before opening, as the step can stop at any time after. It replaces what a try that
+    /// opened nothing kept.
+    pub(crate) async fn keep_note(
+        &self,
+        creds: &GithubCredentials,
+        repo: &Repo,
+        ask: &PullRequestAsk,
+    ) {
+        let kept = read_note_under(&repo.path, PR_DESCRIPTIONS_REF, &ask.commit).await;
+        if self.note.is_none() && matches!(kept, Ok(None)) {
+            return;
+        }
+        let kept = KeptNote {
+            branch: ask.branch.clone(),
+            note: self.note.clone(),
+        };
+        let text = serde_json::json!(kept).to_string();
+        if let Err(error) = creds
+            .note_in_clone(repo, PR_DESCRIPTIONS_REF, &ask.commit, &text)
+            .await
+        {
+            let said = format!("couldn't keep the note on a pull request's description: {error:#}");
+            eprintln!("{}", crate::redact::redact(&said).0);
+        }
+    }
+}
+
+/// What [`Opening::keep_note`] keeps.
+#[derive(Serialize, Deserialize)]
+struct KeptNote {
+    branch: String,
+    note: Option<String>,
+}
+
+/// What the step's record says of the description the pull request of `ask` was opened with, as
+/// the try that opened it kept it in the clone at `repo`; none if there was nothing to say.
+pub(crate) async fn kept_note(repo: &Path, ask: &PullRequestAsk) -> Option<String> {
+    let text = read_note_under(repo, PR_DESCRIPTIONS_REF, &ask.commit)
+        .await
+        .ok()??;
+    let kept: KeptNote = serde_json::from_str(&text).ok()?;
+    kept.note.filter(|_| kept.branch == ask.branch)
 }
 
 /// What the description of the pull request `ask` opens in `repo` starts with: the one its plan
@@ -685,7 +772,7 @@ pub(crate) async fn opening(
     }
     if let Some(text) = &ask.description {
         let written = First::Written(text.clone());
-        if !written.text().0.trim().is_empty() {
+        if !written.text(host).0.trim().is_empty() {
             return Opening {
                 first: Some(written),
                 note: None,
@@ -951,6 +1038,72 @@ mod tests {
             "## Pull request description\n\n# Log\n\nx",
         ] {
             assert_eq!(section(none), None, "{none}");
+        }
+    }
+
+    /// Issue #4643: a filled-in template that starts with a comment is kept whole.
+    #[test]
+    fn a_comment_before_a_descriptions_first_heading_doesnt_end_it_there() {
+        let filled = "<!-- Thanks for\n\ncontributing! -->\n<!-- Two -->\n\n## What\n\nAdds CSV \
+                      export.\n\n## Why\n\nAsked.";
+        let result = format!("Did it.\n\n## Pull request description\n\n{filled}\n\n# Log\n\nx");
+        let found = super::written(&result).unwrap();
+        assert_eq!(found.text, filled);
+        assert_eq!(found.note(), None);
+        let text = compose(&First::Written(found.text), OWN, Host::Github).unwrap();
+        assert!(
+            text.contains("## What\n\nAdds CSV export.\n\n## Why\n\nAsked."),
+            "{text}"
+        );
+    }
+
+    /// Issue #4643: a line of text before a heading of the same level ends the description at
+    /// that heading, and the record says so; under a higher heading it is whole.
+    #[test]
+    fn a_description_that_a_heading_of_its_level_ends_says_what_it_left_out() {
+        let filled = "Thanks for contributing!\n\n## What\n\nAdds CSV export.";
+        let cut = super::written(&format!("## Pull request description\n\n{filled}")).unwrap();
+        assert_eq!(cut.text, "Thanks for contributing!");
+        assert_eq!(
+            cut.note().unwrap(),
+            "the pull request's description ends at the first heading of the same level as *Pull \
+             request description*, and what follows that was left out: headings of its own go \
+             below that level"
+        );
+        for whole in [
+            format!("# Pull request description\n\n{filled}"),
+            // Nothing is after that heading, or the heading is a higher one.
+            "## Pull request description\n\nAdds it.\n\n## Log\n".to_owned(),
+            "## Pull request description\n\nAdds it.\n\n# Log\n\nx".to_owned(),
+            // A later attempt's report isn't the rest of it.
+            "## Pull request description\n\nAdds it.\n\nAttempt 2 of 3, after these checks \
+             failed: test\n\n## Log\n\nx"
+                .to_owned(),
+        ] {
+            assert_eq!(super::written(&whole).unwrap().note(), None, "{whole}");
+        }
+        assert_eq!(
+            section(&format!("# {HEADING}\n\n{filled}")).unwrap(),
+            filled
+        );
+    }
+
+    /// Issue #4643: a step's words close no issue, even cut; the issues Proofkin chose, in its
+    /// own part, and a template stay as they are.
+    #[test]
+    fn a_steps_text_closes_no_issue_and_proofkins_part_still_does() {
+        for host in [Host::Github, Host::AzureRepos] {
+            let text = compose(&written("Adds it.\n\nFixes: #12"), OWN, host).unwrap();
+            assert!(text.starts_with("Adds it.\n\nFixes: `#12`\n\n"), "{text}");
+            assert_eq!(&text[own_part(&text).unwrap()], marked(OWN));
+            assert!(text.contains("\n\nCloses #3\n\n"), "{text}");
+            let text = compose(&First::Template("Fixes #12".into()), OWN, host).unwrap();
+            assert!(text.starts_with("Fixes #12\n\n"), "{text}");
+            let long = written(&"Fixes #12, closes o/r#5\n".repeat(3_000));
+            let text = compose(&long, OWN, host).unwrap();
+            let first = &text[..own_part(&text).unwrap().start];
+            assert!(first.contains("…(cut: "), "{first}");
+            assert_eq!(super::super::closing::harmless(first, host), first);
         }
     }
 
