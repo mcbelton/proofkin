@@ -33,7 +33,7 @@
     {
       "id": "PR-BRANCH-HOLDER-WAITING-4013",
       "area": "plans",
-      "claim": "A step that waits for the member holding its branch, offline or upgrading, is Waiting on its card, in its plan's graph and in its run's summary, and Tasks lists it under Waiting. A step whose peer its owner paused is Paused, and listed under Needs you (issue #4013).",
+      "claim": "A step that waits for the member holding its branch, offline or upgrading, is Waiting on its card, in its plan's graph and in its run's summary, and Tasks lists it under Waiting, or under Not started while none of its plan's work has started. A step whose peer its owner paused is Paused, and listed under Needs you (issue #4013).",
       "tests": [
         "lib::status::paused_resumes_and_is_apart_from_skipped_which_wont_run",
         "lib::runs::a_step_waiting_for_its_branchs_member_waits_in_its_runs_graph_and_isnt_paused",

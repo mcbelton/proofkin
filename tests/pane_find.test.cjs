@@ -186,11 +186,12 @@ function recordCases() {
   assert.equal(needs("is:needs-me", {}), false, "a running one doesn't");
   assert.equal(needs("is:needs-me", { approval_wait: { kind: "answer", owner: true } }), true, "a question for the owner");
   assert.equal(needs("is:held", { paused: { merge: { by: "me" } } }), true);
-  assert.equal(needs("is:needs-me", { paused: { merge: { by: "me" } } }), true, "a held merge waits for its owner");
+  assert.equal(needs("is:needs-me", { paused: { merge: { by: "me" } } }), false, "a held merge that isn't due doesn't (#4575)");
+  assert.equal(needs("is:needs-me", { paused: { merge: { by: "me" } }, progress: { waiting: "merge" } }), true, "a due one does");
   assert.equal(needs("is:held", { status: "done", paused: { merge: { by: "me" } } }), false, "ended: held no more");
   assert.equal(needs("is:held", {}), false);
   const heldPlan = F.paneFindPlanRecord(F.planFamilies([STEP({ status: "running", paused: { merge: { by: "me" } } })], []), 40);
-  assert.deepEqual(plain(heldPlan.is), ["running", "needs-me", "held"]);
+  assert.deepEqual(plain(heldPlan.is), ["running", "held"]);
   const failedEarlier = F.paneFindPlanRecord(plans, 40);
   assert.equal(F.paneFindMatch(F.paneFindParse("is:held", NOW), "", failedEarlier), false);
 

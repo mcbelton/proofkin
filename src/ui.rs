@@ -375,6 +375,10 @@ struct TaskView {
     output: Option<String>,
     started_ms: u128,
     finished_ms: Option<u128>,
+    /// For a task the agent stopped in the middle: when it was restored, cancelled, after the
+    /// restart. Apart from `finished_ms`, as how long it took isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped_ms: Option<u128>,
     /// For plan steps: the plan, the step id and the steps it waits for.
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<u64>,
@@ -849,11 +853,7 @@ impl TaskView {
             return Status::Paused;
         }
         let progress = self.progress.as_ref();
-        // A merge held while it is ready waits for whoever holds it to release it.
-        if self.paused.merge.is_some()
-            && progress
-                .is_some_and(|progress| progress.waiting == Some(crate::protocol::Waiting::Merge))
-        {
+        if self.held_merge_due() {
             return Status::NeedsYou;
         }
         match progress.and_then(|progress| Status::of_progress(progress, sent)) {
@@ -861,6 +861,18 @@ impl TaskView {
             None if sent => Status::Running,
             None => Status::Waiting,
         }
+    }
+
+    /// Whether only the hold on its merge keeps it from merging, so it waits for whoever holds
+    /// it to release it (#4575): not before its pull request is ready, nor while a sign-off
+    /// or its repository's failing main holds the merge too.
+    fn held_merge_due(&self) -> bool {
+        self.paused.merge.is_some()
+            && self.progress.as_ref().is_some_and(|progress| {
+                progress.waiting == Some(crate::protocol::Waiting::Merge)
+                    && !progress.merge_signoff
+                    && progress.main_failing.is_none()
+            })
     }
 
     fn clear_review(&mut self) {
@@ -5376,6 +5388,7 @@ mod tests {
             output: None,
             started_ms: 0,
             finished_ms: None,
+            stopped_ms: None,
             plan,
             step: None,
             after: Vec::new(),

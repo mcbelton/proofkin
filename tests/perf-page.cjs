@@ -33,13 +33,22 @@ function checkFirstView(scale, { live = false } = {}) {
   ]);
   const small = scale === "1";
   const list = $("#task-list");
-  assert.deepEqual(list.querySelectorAll(".task-group-toggle").map((n) => n.textContent),
-    small ? ["Needs you 7", "Ended 14"] : ["Needs you 48", "Ended 111", "Ended before today 90"]);
+  assert.deepEqual(list.querySelectorAll(".task-group-toggle").map((n) => n.textContent), small
+    ? ["Needs you 7", "Done 10", "Cancelled 4"]
+    : ["Needs you 48", "Done 12", "Cancelled 9", "Ended before today 45 done, 45 cancelled"]);
   assert.deepEqual(list.querySelectorAll("[data-key]").map((n) => n.dataset.key), small
-    ? ["needs", "plan:366", "plan:361", "plan:341", "plan:335", "ended", "plan:355", "task:354", "plan:350", "task:349"]
-    : ["needs", "plan:2701", "plan:2698", "plan:2692", "plan:2689", "ended", "plan:2709", "task:2708", "task:2707", "plan:2686"]);
-  assert.equal(list.querySelectorAll("*").length, small ? 225 : 207, "Tasks elements");
-  const elements = live ? (small ? 2058 : 2039) : (small ? 1715 : 1697);
+    ? [
+      "needs", "plan:366", "plan:361", "plan:341", "plan:335",
+      "done", "task:354", "plan:350", "task:349", "task:348",
+      "cancelled", "plan:355", "plan:311", "plan:302", "task:301",
+    ]
+    : [
+      "needs", "plan:2701", "plan:2698", "plan:2692", "plan:2689",
+      "done", "plan:2709", "task:2708", "task:2707", "plan:2686",
+      "cancelled", "plan:2677", "plan:2667", "plan:2661", "task:2659", "ended-earlier",
+    ]);
+  assert.equal(list.querySelectorAll("*").length, small ? 313 : 328, "Tasks elements");
+  const elements = live ? (small ? 2150 : 2164) : (small ? 1807 : 1822);
   assert.equal(document.getElementsByTagName("*").length, elements, "first view elements");
 }
 

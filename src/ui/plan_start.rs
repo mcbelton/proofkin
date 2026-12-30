@@ -489,6 +489,7 @@ pub(super) fn step_view_at(
         output: None,
         started_ms,
         finished_ms: None,
+        stopped_ms: None,
         plan: Some(plan_id),
         step: Some(step.id.clone()),
         after: step.after.clone(),

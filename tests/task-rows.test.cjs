@@ -208,7 +208,7 @@ function running(t, text) {
 
   // A page of cards a group, the rest behind Show more: the page stays small.
   const drawn = cards();
-  assert.equal(drawn.size, 8, "four cards in each open group");
+  assert.equal(drawn.size, 12, "four cards in each open group");
   const listed = $("#task-list").querySelectorAll("*").length;
   const afterScroll = document.getElementsByTagName("*").length;
   assert.ok(afterScroll <= MAX_ELEMENTS,
