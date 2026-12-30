@@ -987,6 +987,7 @@ async function removePeer(t) {
     confirm: "Remove peer",
     danger: true,
     irreversible: true,
+    focusFallback: () => document.getElementById(`trust-more-${t.id}`),
   });
   if (!ok) return;
   try {

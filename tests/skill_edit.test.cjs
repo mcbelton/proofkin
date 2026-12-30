@@ -160,7 +160,7 @@ async function run() {
   page.openTools("skills");
   await page.loadTools();
   assertAdding("at first");
-  // The textarea's selection, as a browser keeps it (Write / Preview gives it back).
+  // The textarea's selection, as a browser keeps it (Edit / Preview gives it back).
   form().text.setSelectionRange = () => {};
 
   // Your own skills have Edit beside Remove; built-in ones have Customize, and no Remove.

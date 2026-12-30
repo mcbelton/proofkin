@@ -1,7 +1,8 @@
 // Cases for how the web UI lists squads with the built-in #any among them: the Squads card
-// (renderSquads in ui/app.js) shows #any first, as every peer on your allowlist, with no
-// Change… or Remove, and under each member how long its checks typically take, by folder,
-// once an evidence run says; Run task's Run on and the plan builder (ui/models.js) offer it,
+// (renderSquads in ui/app.js) shows #any first, as every peer on your allowlist, counted but not
+// listed, with no Edit… or Remove, and lists an open squad's members, each with its state and how
+// long its checks typically take, by folder, once an evidence run says (its rows on the whole
+// page: tests/squads_rows.test.cjs); Run task's Run on and the plan builder (ui/models.js) offer it,
 // the plan builder in each folder a worker shares too. A squad of your own named any, saved
 // before #any was built in, hides it: the card says so and offers only Remove. tests/ui.rs
 // runs this with node.
@@ -28,6 +29,7 @@ const projectList = {
 const state = { peers: [], tasks: [], squads: [] };
 const page = Object.assign(loadApp({}, slice("function availabilityNotice(", "function loadBadge(")), {
   state,
+  document: { activeElement: null, getElementById: () => null },
   $: (selector) => ({ "#squad-list": list, "#project-list": projectList })[selector] ?? null,
   el: (tag, attrs = {}, ...children) => ({ tag, attrs, children: children.flat().filter((c) => c != null && c !== false) }),
   icon: () => ({ tag: "svg", attrs: {}, children: [] }),
@@ -49,10 +51,12 @@ const actions = (row) => find(row, (n) => n.attrs.class === "row-actions")[0];
 const buttons = (row) => find(actions(row), (n) => n.tag === "button").map((b) => b.attrs["aria-label"]);
 const named = (row) => find(row, (n) => n.attrs.class === "name")[0].attrs.text;
 const sub = (row) => find(row, (n) => n.attrs.class === "sub")[0].attrs.text;
+// Opens or closes a squad's members, which draws the list again.
+const members = (row) => find(actions(row), (n) => n.attrs["aria-expanded"])[0].attrs.onclick();
 
 // As GET /api/state sends them: #any first, with every peer on the allowlist as members.
 const any = { name: "any", built_in: true, members: [{ name: "w1", online: true }, { name: "w2", online: false }] };
-const devs = { name: "devs", members: [{ name: "w1", online: true }] };
+const devs = { name: "devs", members: [{ name: "w1", online: true }, { name: "w2", online: false }] };
 const w1 = { name: "w1", capabilities: ["copilot"], shares: [{ name: "data" }, { name: "web" }, { name: "app" }] };
 const w3 = { name: "w3", capabilities: ["claude"], shares: [{ name: "app" }] };
 state.peers = [w1];
@@ -61,23 +65,27 @@ state.peers = [w1];
 state.squads = [any, devs];
 renderSquads();
 assert.deepStrictEqual(list.rows.map(named), ["#any", "#devs"]);
-assert.strictEqual(sub(list.rows[0]), "every peer on your allowlist · 1/2 online");
-assert.deepStrictEqual(buttons(list.rows[0]), [], "#any has no Change… or Remove");
+assert.strictEqual(sub(list.rows[0]), "every peer on your allowlist · 2 peers · 1 online");
+assert.deepStrictEqual(buttons(list.rows[0]), [], "#any has no Members, Edit… or Remove");
 assert.strictEqual(text(actions(list.rows[0])), "Built in");
-assert.match(text(list.rows[0]), /w1 · idle · copilot.*w2 · offline/);
-assert.strictEqual(sub(list.rows[1]), "1/1 online");
-assert.deepStrictEqual(buttons(list.rows[1]), ["Change squad devs", "Remove squad devs"]);
-assert.deepStrictEqual(find(list.rows[0], (n) => n.attrs.class === "squad-times muted small"), [], "no run says yet");
+assert.doesNotMatch(text(list.rows[0]), /w1|w2/, "the allowlist above lists them");
+assert.strictEqual(sub(list.rows[1]), "2 members · 1 online");
+assert.deepStrictEqual(buttons(list.rows[1]), ["Members of squad devs", "Edit squad devs", "Remove squad devs"]);
+assert.doesNotMatch(text(list.rows[1]), /w1|w2/, "closed");
+members(list.rows[1]);
+assert.match(text(list.rows[1]), /w1 · idle · copilot.*w2 · offline/);
+const tips = (row) => find(row, (n) => n.attrs.role === "tooltip");
+assert.deepStrictEqual(tips(list.rows[1]), [], "no run says yet");
 
 // A step in a member's folder belongs to that member, both busy and off-slot.
 state.tasks = [{ step: "ship", target: "w1:app", status: "running", progress: { text: "waiting for checks" } }];
 w1.load = { running: 1, queued: 0, slots: 2 };
 renderSquads();
-assert.match(text(list.rows[0]), /w1 · 1 running · copilot/);
+assert.match(text(list.rows[1]), /w1 · 1 running · copilot/);
 w1.load = { ...w1.load, running: 0, waiting: { github: 1 } };
 renderSquads();
-assert.match(text(list.rows[0]), /w1 · waiting on GitHub · copilot/);
-const [status] = find(list.rows[0], (n) => n.attrs.text === " · waiting on GitHub · copilot");
+assert.match(text(list.rows[1]), /w1 · waiting on GitHub · copilot/);
+const [status] = find(list.rows[1], (n) => n.attrs.text === " · waiting on GitHub · copilot");
 assert(status.attrs.title.includes("step ship: waiting for checks"));
 // With free slots and a queue its machine holds, it says what holds it, as the peer's badge does
 // (#4247).
@@ -85,20 +93,19 @@ state.tasks = [{ step: "ship", target: "w1:app", status: "running", progress: {
   phase: "queued", text: "waiting for memory: 4.7 GiB available, the floor is 6.4 GiB (next in line)" } }];
 w1.load = { running: 1, queued: 1, slots: 4 };
 renderSquads();
-assert.match(text(list.rows[0]), /w1 · 1 running · 1 queued: waiting for memory · copilot/);
+assert.match(text(list.rows[1]), /w1 · 1 running · 1 queued: waiting for memory · copilot/);
 w1.load = { ...w1.load, running: 4 };
 renderSquads();
-assert.match(text(list.rows[0]), /w1 · 4 running · 1 queued · copilot/);
+assert.match(text(list.rows[1]), /w1 · 4 running · 1 queued · copilot/);
 delete w1.load;
 state.tasks = [];
 
-// A member's typical check times, by folder, as the evidence runs say, on a line under it;
+// A member's typical check times, by folder, as the evidence runs say, in its name's tooltip;
 // one no run says anything about has none.
 const timed = { name: "devs", members: [{ name: "w1", online: true, checks: "in app: test 12 s" }, { name: "w2", online: false }] };
 state.squads = [timed];
 renderSquads();
-const times = find(list.rows[0], (n) => n.attrs.class === "squad-times muted small");
-assert.deepStrictEqual(times.map(text), ["Typical check times in app: test 12 s"]);
+assert.deepStrictEqual(tips(list.rows[0]).map(text), ["Typical check times in app: test 12 s"]);
 
 // No squad of your own yet: #any, and how to make one.
 state.squads = [any];
@@ -113,11 +120,11 @@ state.squads = [old];
 renderSquads();
 assert.deepStrictEqual(list.rows.map(named), ["#any"]);
 assert.match(text(list.rows[0]), /Saved before #any was built in: it hides the built-in #any/);
-assert.deepStrictEqual(buttons(list.rows[0]), ["Remove squad any"]);
+assert.deepStrictEqual(buttons(list.rows[0]), ["Members of squad any", "Remove squad any"]);
 
 // Run task's Run on says how many members are online, and what #any is.
 assert.strictEqual(squadOnline(any), "every peer on your allowlist · 1/2 online");
-assert.strictEqual(squadOnline(devs), "1/1 online");
+assert.strictEqual(squadOnline(devs), "1/2 online");
 
 // The plan builder: a squad of yours as it is; #any in its data folder and in each other
 // folder a worker shares with you, once each and in order.

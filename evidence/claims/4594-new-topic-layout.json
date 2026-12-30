@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "UI-NEW-TOPIC-LAYOUT-4594",
+      "area": "web ui",
+      "claim": "New topic, in the Knowledge panel (issue #4594), says where its text comes from in one switch of native radios, Write it, A file and A link, and no two of its controls share their words. A file is chosen with Choose a file, which opens the browser's picker, or dropped on the drop area; it shows by its name, as text, and its size until Remove takes it back and gives the focus to Choose a file. A file dropped beside the area, or while the topic saves, is neither taken nor opened by the browser. In a real browser at 961 × 920 (the UX check, e2e/tests/kb-new-dialog.spec.mjs, in the light and the dark theme) the empty form shows whole with nothing to scroll and its buttons covering none of it, the source is one row, and the dialog's height stays within 16 px whichever source is chosen.",
+      "tests": [
+        "ui::new_topic_chooses_its_source_in_one_switch_and_a_file_in_a_drop_area"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/kb-new-dialog.spec.mjs New topic at 961 × 920*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

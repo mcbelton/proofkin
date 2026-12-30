@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PEERS-SECTION-SIZE-4448",
+      "area": "web UI",
+      "claim": "Settings › Peers and allowlist stays compact (issue #4448): under 1,600 px high on a page 958 px wide, with at most 440 elements in the allowlist and the squads together. It is measured on one boss with 11 peers on 3 machines: 3 digital workers, another person's peer, one with grants of its own and one paused. A test opens the whole page on it, with every peer and squad drawn, prints the section's height, worked out from the stylesheet's rules rather than measured in a browser, and how many elements the two lists hold, and fails over either limit.",
+      "tests": [
+        "ui::the_size_of_settings_peers_and_allowlist_is_measured_with_11_peers"
+      ]
+    }
+  ]
+}

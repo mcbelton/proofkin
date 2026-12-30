@@ -1,5 +1,5 @@
-// Write / Preview for the text boxes whose text is shown as Markdown (the chat composer, a
-// sign-off's note, the skill editor and the plan editor's Describe tab): Write | Preview,
+// Edit / Preview for the text boxes whose text is shown as Markdown (the chat composer, a
+// sign-off's note, the skill and topic editors and the plan editor's Describe tab): Edit | Preview,
 // two options at the box's top left (one radio group, the current one checked), shows its
 // text as it will look, rendered by renderMarkdown (ui/markdown.js) the same way as where it
 // is shown later, and back. Ctrl+Shift+P switches while the box, its preview or the switch
@@ -12,24 +12,26 @@
 // Loaded after markdown.js, before app.js.
 "use strict";
 
-/// How each kind of text is shown, one way for the page and the previews alike.
+/// How each kind of text is shown, one way for the page and the previews alike. `refs` is
+/// what renderMarkdown takes with it.
 const markdownShown = {
   // A chat message, in its bubble in the feed: what it links (`refs`, as renderMarkdown takes
   // them) is the page's, its peers' @names and its tracker's issues, and its line breaks show.
   chat: (text, refs) => mdEl("div", { class: "bubble" }, renderMarkdown(text, { ...refs, breaks: true })),
   // A sign-off's note, as the audit log shows it ("What the model said").
-  note: (text) => mdEl("div", { class: "md" }, renderMarkdown(text)),
+  note: (text, refs) => mdEl("div", { class: "md" }, renderMarkdown(text, refs)),
   // A skill, as View skill shows it: without its front matter.
-  skill: (text) => renderMarkdown(text.replace(/^---[\s\S]*?\n---\n/, "")),
+  skill: (text, refs) => renderMarkdown(text.replace(/^---[\s\S]*?\n---\n/, ""), refs),
   // A knowledge topic, as Knowledge shows it: without the mark of where it came from.
-  topic: (text) => renderMarkdown(text.replace(/^<!--.*-->\n/, "")),
+  topic: (text, refs) => renderMarkdown(text.replace(/^<!--.*-->\n/, ""), refs),
   // A task's text, as its card shows it.
-  task: (text) => mdEl("div", { class: "task-prompt" }, renderMarkdown(text)),
+  task: (text, refs) => mdEl("div", { class: "task-prompt" }, renderMarkdown(text, refs)),
 };
 
 const mdPreview = (() => {
   const SHORTCUT = "Control+Shift+P";
   const EMPTY = "Nothing to preview yet: write something first.";
+  const DIAGRAMS = "Mermaid diagrams show as code here.";
   // What a preview needs around it to look as its text does where it is shown: a message
   // in its bubble in the feed, as the peers it goes to see it.
   const FRAMES = {
@@ -43,10 +45,20 @@ const mdPreview = (() => {
 
   function draw(c) {
     const text = c.input.value;
+    if (!text.trim()) {
+      c.preview.replaceChildren(mdEl("p", { class: "muted small md-preview-empty", text: EMPTY }));
+      return;
+    }
     const frame = FRAMES[c.shown] ?? ((node) => node);
-    c.preview.replaceChildren(text.trim()
-      ? frame(markdownShown[c.shown](text, c.refs?.()))
-      : mdEl("p", { class: "muted small md-preview-empty", text: EMPTY }));
+    // The renderer names each code block's language, so only a real Mermaid block gets the note.
+    let diagrams = false;
+    const fence = (lang) => {
+      if (lang.toLowerCase() === "mermaid") diagrams = true;
+      return null;
+    };
+    const shown = [frame(markdownShown[c.shown](text, { ...c.refs?.(), fence }))];
+    if (diagrams) shown.unshift(mdEl("p", { class: "muted small md-preview-note", text: DIAGRAMS }));
+    c.preview.replaceChildren(...shown);
   }
 
   /// Shows the preview (`on`) or the text box, in the same place and size. The text box
@@ -109,7 +121,7 @@ const mdPreview = (() => {
   }
 
   // The textarea stays plain text for editing, copying and undo. Keep the picked chips
-  // beside it in both Write and Preview, only while their addresses are in the draft.
+  // beside it in both Edit and Preview, only while their addresses are in the draft.
   function people(input, enabled, picked) {
     const c = boxes.get(input);
     if (!c) return;
@@ -250,9 +262,10 @@ const mdPreview = (() => {
   /// Adds the switch to text box `input`, whose text is shown as `shown` (a key of
   /// markdownShown); `name` says what the text is ("your message"); `refs`, when given, says
   /// what the text links where it is shown, as the page has it when the preview is drawn;
-  /// `mentions` says that @ and # suggest in the box, for its hint. The switch, the box, its
+  /// `mentions` says that @ and # suggest in the box, for its hint; `aside`, when given, is a
+  /// paragraph for the right end of the hint's line (a topic's size). The switch, the box, its
   /// preview and its hint go in a wrapper, in the box's place when it has one; returns them.
-  function attach(input, { name, shown, refs, mentions = false }) {
+  function attach(input, { name, shown, refs, mentions = false, aside = null }) {
     if (boxes.has(input)) return boxes.get(input);
     if (!markdownShown[shown]) throw new Error(`no way to show ${shown} text`);
     if (!input.id) input.id = `md-box-${++made}`;
@@ -260,10 +273,10 @@ const mdPreview = (() => {
       type: "button", role: "radio", class: "md-switch-option", "aria-checked": "false", tabindex: "-1",
       "aria-controls": controls, "aria-keyshortcuts": SHORTCUT, title,
     }, label);
-    const writeOption = option("Write", input.id, "Write the text (Ctrl+Shift+P switches)");
+    const writeOption = option("Edit", input.id, "Edit the text (Ctrl+Shift+P switches)");
     const previewOption = option("Preview", `${input.id}-preview`, "Show the text as it will look (Ctrl+Shift+P switches)");
     const choice = mdEl("div", {
-      class: "md-switch", role: "radiogroup", "aria-label": `Write or preview ${name}`,
+      class: "md-switch", role: "radiogroup", "aria-label": `Edit or preview ${name}`,
     }, writeOption, previewOption);
     const preview = mdEl("div", {
       id: `${input.id}-preview`, class: "md-preview", tabindex: "0", role: "region", "aria-label": `Preview of ${name}`,
@@ -272,7 +285,8 @@ const mdPreview = (() => {
     const hint = mdEl("p", { id: `${input.id}-md-hint`, class: "muted small md-hint" }, hintParts(mentions));
     const box = mdEl("div", { class: "md-box" });
     if (input.parentNode) input.replaceWith(box);
-    box.append(mdEl("div", { class: "md-switch-bar" }, choice), input, preview, hint);
+    box.append(mdEl("div", { class: "md-switch-bar" }, choice), input, preview,
+      aside ? mdEl("div", { class: "md-foot" }, hint, aside) : hint);
     describe(input, hint.id, true);
     const c = {
       input, preview, writeOption, previewOption, box, shown, refs, on: false, caret: [0, 0, "none"], scroll: [0, 0],

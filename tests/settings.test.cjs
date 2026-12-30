@@ -3427,7 +3427,8 @@ async function dialogsCases() {
   S.initSettings(win);
   go("#settings/standin");
   for (const id of ["chat-memory-model-dialog", "chat-memory-chars-dialog", "mark-handled-dialog",
-      "reply-address-dialog", "backlog-dialog", "backlog-settings-dialog", "backlog-item-dialog", "kb-new-dialog", "kb-edit-dialog"]) {
+    "reply-address-dialog", "backlog-dialog", "backlog-settings-dialog", "backlog-item-dialog", "kb-new-dialog", "kb-edit-dialog",
+    "capacity-apply-dialog"]) {
     assert.ok(DIALOGS.includes(id), `${id} is among the guarded dialogs`);
     assert.equal($(`#${id}`).firstElementChild.localName, "template", `${id} waits for first use`);
   }
@@ -4063,9 +4064,11 @@ async function originsCases() {
   assert.equal($("#plan-checks").textContent, "CI's checks: on the worker");
   assert.equal(document.activeElement, $("#plan-checks"));
 
-  // The allowlist: each of a peer's grants, its default for its kind of peer or set for it.
+  // The allowlist: a peer's Details list each of its grants, its default for its kind of peer or
+  // set for it.
   go("#settings/peers");
   sandbox.drawTrustList();
+  await fire($("#trust-details-toggle-a1"), "click");
   const grantRows = () => $("#trust-list").querySelectorAll("li[data-grant]");
   const grantOf = (key) => grantRows().find((li) => li.getAttribute("data-grant") === key);
   assert.deepEqual(grantRows().map((li) => text(li)), [
@@ -4320,8 +4323,10 @@ async function historyCases() {
   // The stand-in's line is its settings' newest change, named.
   assert.ok(!$("#standin-history").hidden);
   assert.equal(words($("#standin-history .settings-history-when")), "Away message changed by you at 10:30 · CLI");
-  // A peer's row, drawn again, keeps its line.
+  // A peer's open Details, drawn again, keep its line.
   run(statement("const peerPausePending ="), "app.js");
+  sandbox.drawTrustList();
+  await fire($("#trust-details-toggle-a1"), "click");
   sandbox.drawTrustList();
   assert.equal(words($("#trust-list .settings-history-line .settings-history-when")), "Changed by laptop on Nov 18, 09:00 · peer");
   assert.equal($("#trust-list [data-history-open]").getAttribute("aria-label"), "History… of alice's allowlist entry");
@@ -4716,7 +4721,7 @@ async function upgradesCases() {
     { name: "bob", id: "b2", upgrade_wait: { ...wait, draining: true, steps_left: 2, holds: [step, round] } },
   ];
   sandbox.drawTrustList();
-  const line = (i) => $("#trust-list").children[i].querySelector(".trust-upgrade-wait");
+  const line = (i) => $("#trust-list").querySelectorAll("li.peer")[i].querySelector(".trust-upgrade-wait");
   const marked = (n) => (n.getAttribute("class") ?? "").split(" ").includes("warn-text");
   assert.equal(words(line(0)), "Waiting 3 h 5 min to upgrade to v0.56.24: step review of plan 2558 runs on it");
   assert.ok(!marked(line(0)));

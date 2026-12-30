@@ -101,15 +101,30 @@ pub(super) async fn request_peer_limits(
     Json(body): Json<LimitsBody>,
 ) -> Result<Json<crate::protocol::ResourceLimits>, ApiError> {
     let peer = id.parse().map_err(|_| bad_request("invalid peer id"))?;
-    if s.agent.trusted().get(&peer).is_none() {
-        return Err(bad_request("that peer is not on the allowlist"));
-    }
     let change = body.change()?;
-    s.agent
-        .request_peer_limits(&id, change, body.reset)
+    set_peer_limits(&s.agent, peer, change, body.reset)
         .await
         .map(Json)
         .map_err(bad_request)
+}
+
+/// The one way the web UI changes a peer's machine limits, from Machine limits… and a capacity
+/// proposal's Apply… alike (see [`super::capacity::apply`]): it asks `peer`, on the allowlist,
+/// which checks its grant and its owner's ranges, keeps the change and records it in its audit
+/// log.
+pub(super) async fn set_peer_limits(
+    agent: &Agent,
+    peer: iroh::EndpointId,
+    change: crate::protocol::ResourceLimits,
+    reset: bool,
+) -> anyhow::Result<crate::protocol::ResourceLimits> {
+    anyhow::ensure!(
+        agent.trusted().get(&peer).is_some(),
+        "that peer is not on the allowlist"
+    );
+    agent
+        .request_peer_limits(&peer.to_string(), change, reset)
+        .await
 }
 
 /// This agent's own limits as This agent › Limits shows them: the owner's, the ranges a

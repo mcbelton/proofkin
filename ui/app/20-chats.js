@@ -594,10 +594,11 @@ function questionQuote(text) {
 }
 
 /** Fallback for browsers without field-sizing. Start with the explicit lines, then count
- * soft wraps. The card, not a fixed row count, limits the space it can take. */
-function sizeChatQuestion(input) {
+ * soft wraps. The card, not a fixed row count, limits the space it can take. `least`: the
+ * rows the box has at least, as its stylesheet's min-height, which the wraps are counted from. */
+function sizeChatQuestion(input, least = 1) {
   if (globalThis.CSS?.supports?.("field-sizing", "content")) return;
-  input.rows = input.value.split("\n").length;
+  input.rows = Math.max(least, input.value.split("\n").length);
   if (input.clientHeight && input.scrollHeight > input.clientHeight) {
     const line = parseFloat(getComputedStyle(input).lineHeight);
     input.rows += Math.ceil((input.scrollHeight - input.clientHeight) / line);

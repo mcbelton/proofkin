@@ -267,10 +267,10 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
     less a card makes the owner work out, the less they click through.
 - **Badges** (`.badge`): short facts (access level, source, TSG state).
 - **Lists:** each item has a title line, a meta line, then actions. Actions sit on
-  the item, not hidden in menus, except a digital worker's less used ones (its **More…**,
-  #4328). A peer's title line is its name and what it is doing (its
-  load badge); meta lines are muted, never link-colored, and a long description shows two
-  lines with **More**.
+  the item, not hidden in menus, except the less used ones of a digital worker (its **More…**,
+  #4328) and of a peer on the allowlist (#4448). A peer's title line is its name and what it
+  is doing (its load badge); meta lines are muted, never link-colored, and a long description
+  shows two lines with **More**.
   - **Cards or a compact list.** A list of work (Tasks) can offer both: cards for reading, a
     compact list for scanning many, the owner's choice remembered per browser. In a compact
     list, numbers are tabular (`font-variant-numeric: tabular-nums`) and right-aligned, so
@@ -300,15 +300,18 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   words. The badge takes the theme's colors and the system's in forced colors; the small
   avatar (18 px) leaves it out, keeping the words, and its presence dot stays inside its box.
   A machine's mark (`machineMark()`), a screen drawn from the machine id its agents report,
-  sits after the name of each agent on that machine. Never an image from a peer.
+  sits after the name of each agent on that machine, except on the allowlist, whose groups
+  name the machine. Never an image from a peer.
 - **Menu buttons** (`menuButton()` in `ui/menu.js`): for a setting whose choices each need
   a line saying what they do (a peer's or digital worker's **Availability**). The button
   names the setting, not its value; the menu checks the current choice, disables the ones
   that don't apply, and opens above the page (it never clips in a scrolling panel). Arrow
   keys, Home and End move; Escape closes and focus goes back to the button. A list doesn't
-  redraw under an open menu (`deferWhileMenuOpen`). Never for an item's actions, with one
-  exception: a digital worker's **More…** (#4328), which holds what its row has no room for.
-  An action there that doesn't apply is disabled and says why.
+  redraw under an open menu (`deferWhileMenuOpen`). Never for an item's actions, with two
+  exceptions: **More…** on a digital worker (#4328) and on a peer of the allowlist (#4448),
+  which holds what its row has no room for. An action there that doesn't apply is disabled and
+  says why, and names its item to screen readers (an item's `name`). In a long list, give
+  `items` as a function: the menu is then built as it opens.
 - **Activity feed:** messages are bubbles; notices are left-aligned rows: a mark of their
   kind (warnings and errors tinted too), their words, then their time. A long notice shows
   its start, cut at a word, with **Show more**. Notices link only the GitHub issues and pull
@@ -320,10 +323,16 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
 - **Sections** (#1849): a long dialog, a dialog's tab or long help is a column of section
   cards, with one set of classes for all of them; see [Sections](#sections).
 - **Switches of radios** (`role="radiogroup"`: the message box's Chat, Run task, Plan and
-  Lead, Write | Preview, a plan view's Graph, Timeline and Table): choosing one sets
+  Lead, Edit | Preview, a plan view's Graph, Timeline and Table): choosing one sets
   `aria-checked` and the one tab stop on the group's own radios only, never on whatever else
   carries the same data attribute: the message box keeps its mode in `data-mode` for its
-  layout, and a form's role allows no `aria-checked` (#1676).
+  layout, and a form's role allows no `aria-checked` (#1676). In a form, New topic's source is
+  the same switch made of native radios in a `<fieldset>` (`.radio-switch`), whose keys and
+  names are the browser's (#4594).
+- **Drop area** (`.file-drop`, New topic's file, #4594): a field that takes one file. Its
+  button opens the picker, a file dropped on it is chosen the same way, and it shows the file's
+  name and size with **Remove**. The browser's own file input stays hidden, so the button takes
+  the field's hint, problem and focus. A file dropped beside it is refused, never opened.
 - **Plan graph** (`planGraph.show()` in `ui/plan-graph.js`): a plan's steps as SVG, drawn
   from the plan view's layout (`ui/plan-layout.js`) at 100% and never shrunk (no text under
   12 px, nothing cut; a long plan scrolls, and zoom never goes below 100%). A focusable card
@@ -465,6 +474,10 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   A section with many kinds of chips gives them in labelled groups (`spec.groups`), the
   rarer ones under a **More filters** disclosure that says how many are on; a group whose
   chips are values its items have (peers, repositories) finds them each time it draws.
+  A section with no find bar over it (the allowlist in Settings) can have a labelled text
+  filter in the toolbar (`spec.find`), an **All** chip that turns the others off (`all`),
+  counts on its chips (`spec.counts`) and its own words for the count (`spec.countText`),
+  which the status line says too, each time they change, also while nothing filters.
   A section that only sorts says so: its toolbar is named "Sort …", not "Filter and sort …".
   A section that may hold only a few items draws its toolbar into a hidden host and shows it
   only while `paneFilterWanted()` says so (more than five items, or filters or a sort that
@@ -800,10 +813,10 @@ risk is a queue that hides what matters or looks emptier than it is.
   about (a step, not just a claim id); when the fix is clear, a button makes it.
 - Live previews for anything with consequences in time or scope (next runs, what a
   plugin contains, the plan check).
-- A text box whose text is shown as Markdown gets a Write / Preview switch
+- A text box whose text is shown as Markdown gets an Edit / Preview switch
   (`mdPreview.attach` in `ui/md-preview.js`) whose preview renders through the same
   `markdownShown` function as the place that shows the text later, so the two never
-  differ. The switch is **Write | Preview** at the box's top left (in the footer for
+  differ. The switch is **Edit | Preview** at the box's top left (in the footer for
   Chat and Lead), one radio group with
   the current option checked (`aria-checked`), never a lone button. Put it inside the
   field after its `<label for>`, never inside a wrapping
@@ -850,7 +863,10 @@ risk is a queue that hides what matters or looks emptier than it is.
   inline `.form-error` with `role="alert"` stays the home of a failed request's own message;
   field messages tie to their field with `aria-describedby` and aren't live regions, so
   several at once don't talk over each other. Why: on a long form the owner can't see which
-  field failed.
+  field failed. New topic (#4594), a short form that must fit its window, has no summary at the
+  top: a problem takes its hint's place, under the label and so without repeating it, and with
+  more than one the sticky footer says how many, in a polite status, and links each
+  ("2 problems: Name, Who gets it").
 - **Don't disable the primary action to say a form is incomplete.** It stays enabled, and
   pressing it lands on the error summary, or on the first field in error
   (`formReady()` in `ui/app/10-core.js`): each problem shows under its field and clears as

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PEERS-ROWS-4448",
+      "area": "web UI",
+      "claim": "The allowlist in Settings › Peers and allowlist shows a compact row per peer, grouped by machine (issue #4448). A group's header names its machine once, with how many peers it has and how many are online: this agent's machine comes first and peers of no known machine last. An offline peer stays with the machine it last reported. In a group, digital workers come first, then the owner's peers, then other people's. A row says whose the peer is, its state (Connected · idle, Offline since …, Never seen) and what it may do in a few words. Only a grant that differs from the peer's defaults has a chip there, Modified: …, with its Reset; the defaults themselves are said once above the list, with a button that opens Add peer, where others are chosen for a new peer. Details opens the rest under the row and is built only then: each grant with where it comes from, accounts, usage and caps, typical check times, machine readings and history. Change… stays on the row, and More… holds Rename…, Caps…, Pause or Resume, Machine limits…, History… and Remove…, each with the peer in its accessible name. One that doesn't apply is off and says why, Remove… asks first, and the focus goes back to More… after each.",
+      "tests": [
+        "ui::the_allowlist_shows_a_row_per_peer_by_machine_with_details_and_more_actions"
+      ]
+    }
+  ]
+}
