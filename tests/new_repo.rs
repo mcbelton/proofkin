@@ -65,6 +65,7 @@ fn with_fake_github(test: &str, run: impl AsyncFnOnce(&Path)) {
         .args(["--exact", test, "--nocapture"])
         .env(DIR, dir)
         .env("PROOFKIN_GH", &fake)
+        .env("PROOFKIN_TEST_GH_LOCKS", dir.join("gh-locks"))
         .env("PROOFKIN_HOME", dir.join("home"))
         .env("PROOFKIN_SECRET_STORE", "file")
         .env("GIT_CONFIG_GLOBAL", &git_config)

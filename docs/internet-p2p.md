@@ -460,6 +460,9 @@ entries from the scheduler. Run install again after moving tools such as Node.js
 the Copilot CLI so the service can find them.
 
 Windows uses a Task Scheduler task, Linux a systemd user unit, and macOS a LaunchAgent.
+Stopping the service lets a gh that is renewing a sign-in finish; a Linux unit installed by an
+older Proofkin does so once you run `proofkin service install` again (see
+[When gh renews a sign-in](repository-accounts.md#when-gh-renews-a-sign-in)).
 On Windows, nothing opens at sign-in. An entry installed by v0.42.0 briefly opens a
 terminal window until you run `proofkin service install` again for that profile with
 the same start options.

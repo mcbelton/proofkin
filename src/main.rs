@@ -1148,7 +1148,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             proofkin::checks_mcp::serve(dir, checks, left_out, deps, offers, runs_file, run_timeout)
                 .await
         }
-        None => return run_agent(cli.run).await,
+        None => {
+            let ended = run_agent(cli.run).await;
+            tokio::task::spawn_blocking(proofkin::gh_auth::finish_before_exit).await?;
+            return ended;
+        }
     }?;
     Ok(ExitCode::SUCCESS)
 }

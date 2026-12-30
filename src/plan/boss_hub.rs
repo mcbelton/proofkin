@@ -10,7 +10,7 @@ use crate::tracker::GhApi;
 pub(super) enum BossHub {
     /// With the account of a pull request step's own calls: the one the repository was
     /// connected to, else the profile's, when that is on the repository's host.
-    Account(GhApi),
+    Account(Box<GhApi>),
     /// With none on its host, or one whose token can't be read (gh signed it out, say): why no
     /// peer is asked, for the step's card. No other host's account stands in, as the same
     /// `owner/repo` there is another repository.
@@ -27,7 +27,11 @@ pub(super) async fn boss_hub(profile: &Profile, host: &str, slug: &str) -> anyho
             "the boss isn't signed in to GitHub on {host}"
         )));
     }
-    let creds = match repo_account::github_for(&profile, host, slug, &Cli::gh()).await {
+    let account = match repo_account::github_for(&profile, host, slug, &Cli::gh()).await {
+        Ok(creds) => creds.with_token().await,
+        Err(error) => Err(error),
+    };
+    let creds = match account {
         Ok(creds) => creds,
         Err(error) => {
             let why = format!("the boss can't use its GitHub account on {host}: {error:#}");
@@ -39,5 +43,5 @@ pub(super) async fn boss_hub(profile: &Profile, host: &str, slug: &str) -> anyho
         "the boss's GitHub account is on {} now, not on {host}",
         creds.host
     );
-    Ok(BossHub::Account(GhApi::new(creds)))
+    Ok(BossHub::Account(Box::new(GhApi::new(creds))))
 }

@@ -1397,6 +1397,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         .env("PROOFKIN_HOME", home)
         .env("PROOFKIN_SECRET_STORE", "file")
         .env("PROOFKIN_GH", gh)
+        .env("PROOFKIN_TEST_GH_LOCKS", home.join("gh-locks"))
         .args(["standin", "ask", "--as", "adele@contoso.com", question])
         .args(["--file", "release notes.md", "--file", "date.txt"])
         .args(["--link", link, "--link", link])

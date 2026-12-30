@@ -1,13 +1,11 @@
 //! GitHub Copilot's own review of a pull request, separate from the step's model tasks.
 
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::process::Command;
 
 use super::reviews::{Author, Page, confirmed};
 use crate::Profile;
@@ -120,30 +118,22 @@ pub(super) async fn update(
 /// Asks GitHub's Copilot code review for pull request `number` of `slug` with `creds`'s
 /// account; returns GitHub's HTTP status (2xx: asked; 409: already asked).
 pub(crate) async fn request(creds: &GithubCredentials, slug: &str, number: u64) -> Result<u16> {
-    let mut cmd = Command::new(crate::github::gh_program());
-    cmd.args([
-        "api",
-        "--include",
-        "--method",
-        "POST",
-        "--hostname",
-        &creds.host,
-        &format!("repos/{slug}/pulls/{number}/copilot-code-review"),
-    ])
-    .stdin(Stdio::null())
-    .kill_on_drop(true);
-    for var in crate::profile::INHERITED_CREDENTIAL_VARS {
-        cmd.env_remove(var);
-    }
-    cmd.envs([
-        ("GH_TOKEN", creds.token.as_str()),
-        ("GH_HOST", creds.host.as_str()),
-        ("GH_PROMPT_DISABLED", "1"),
-    ]);
-    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-        .await
-        .context("GitHub didn't answer the Copilot review request")?
-        .context("running the GitHub CLI (gh)")?;
+    let endpoint = format!("repos/{slug}/pulls/{number}/copilot-code-review");
+    let out = creds
+        .with_gh(|mut cmd| {
+            cmd.args(["api", "--include", "--method", "POST"]).args([
+                "--hostname",
+                &creds.host,
+                &endpoint,
+            ]);
+            async move {
+                tokio::time::timeout(Duration::from_secs(60), cmd.output())
+                    .await
+                    .context("GitHub didn't answer the Copilot review request")?
+                    .context("running the GitHub CLI (gh)")
+            }
+        })
+        .await?;
     let http = String::from_utf8_lossy(&out.stdout);
     let mut status = http.lines().next().unwrap_or_default().split_whitespace();
     if status

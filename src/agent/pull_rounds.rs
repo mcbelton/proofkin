@@ -2958,7 +2958,7 @@ impl Inner {
         let (head, merged) = (kept.head.as_str(), kept.merged.as_deref());
         let log_failure = |error: &anyhow::Error| self.log_failed_push(id, task_id, head, error);
         let pushed = creds
-            .push_pr_commit(repo, branch, head, merged, commit, late)
+            .push_pr_commit_once(repo, branch, head, merged, commit, late)
             .await
             .inspect_err(log_failure);
         let failed = match pushed {
@@ -2977,7 +2977,7 @@ impl Inner {
                     Ok(fresh) => {
                         *creds = fresh;
                         let again = creds
-                            .push_pr_commit(repo, branch, head, merged, commit, late)
+                            .push_pr_commit_once(repo, branch, head, merged, commit, late)
                             .await
                             .inspect_err(log_failure);
                         match again {
@@ -3023,6 +3023,7 @@ impl Inner {
         share: &Share,
         repo: &Repo,
     ) -> Result<GithubCredentials> {
+        crate::gh_auth::refused();
         let (now, creds) = pulls.merge_repository(&share.name).await?;
         if (&now.host, &now.slug, &now.path) != (&repo.host, &repo.slug, &repo.path) {
             bail!("the folder is linked to another repository now");

@@ -2,6 +2,7 @@ mod cli;
 #[cfg(test)]
 pub(crate) mod fake_cli;
 mod permissions;
+pub(super) mod renewal;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,10 @@ pub use cli::{CliCheck, check_cli, find_copilot_cli};
 use cli::{client_options, shell_env, start_client};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
+};
+use renewal::{
+    Failed, GO_ON, LeftOff, RESUME_RETRY, RESUME_TRIES, credentials_refused, lost_session,
+    refuses_credentials, resume_options, was_asked,
 };
 
 /// The longest one Copilot model run may take, in awake time, not counting the time its
@@ -342,7 +347,8 @@ pub struct CopilotBackend {
     /// Its CLI answered no probe after the machine slept or before a run had a session, or no
     /// request to stop a session (#4360): new runs need another one.
     frozen: Arc<AtomicBool>,
-    /// The token and host its CLI signed in with, which it keeps.
+    /// The token and host its CLI signed in with, which it keeps until it ends (see
+    /// [`renewal`]).
     signed_in_with: (String, String),
     /// Its last call failed on that sign-in (#4476): new runs need another one, once its
     /// profile has another token.
@@ -362,10 +368,7 @@ async fn answers(session: Arc<Session>, frozen: Arc<AtomicBool>) -> bool {
     let asked = crate::awake::timeout(PROBE_LIMIT, metadata.is_processing()).await;
     match asked {
         Some(Ok(_)) => true,
-        Some(Err(error)) if !error.is_transport_failure() => !error
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("session not found"),
+        Some(Err(error)) if !error.is_transport_failure() => !lost_session(&error),
         Some(Err(_)) | None => {
             frozen.store(true, Ordering::SeqCst);
             false
@@ -533,7 +536,8 @@ impl CopilotBackend {
     }
 
     /// `model` as the model list says (its reasoning efforts and context windows); `None`
-    /// if the list doesn't have it (or can't be read). An error only if its CLI is frozen.
+    /// if the list doesn't have it (or can't be read). An error only if its CLI is frozen or
+    /// GitHub refuses its credentials.
     async fn listed(&self, model: &str) -> Result<Option<crate::models::Offered>> {
         let cached = self.models.lock().await.clone();
         let models = match cached {
@@ -541,7 +545,9 @@ impl CopilotBackend {
             // A model the list didn't have: it may be new, so read the list again.
             _ => match self.list_models().await {
                 Ok(models) => models,
-                Err(error) if error.is::<ModelSilent>() => return Err(error),
+                Err(error) if error.is::<ModelSilent>() || credentials_refused(&error) => {
+                    return Err(error);
+                }
                 Err(_) => return Ok(None),
             },
         };
@@ -577,6 +583,28 @@ impl CopilotBackend {
         sessions: Option<&crate::housekeeping::SessionIds>,
         timing: Option<&super::timing::TimingRecorder>,
     ) -> Result<Ran> {
+        self.run_from(
+            task, access, workspace, mcp, allowed, activity, sessions, timing, None,
+        )
+        .await
+        .map_err(|failed| failed.error)
+    }
+
+    /// [`Self::run`], going on with what a run on another CLI `left`, if there was one: in its
+    /// session, or from the start in the same folder if that is gone.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_from(
+        &self,
+        task: &LlmTask,
+        access: Access,
+        workspace: &Path,
+        mcp: &BTreeMap<String, McpServer>,
+        allowed: &[String],
+        activity: Option<&ActivityReporter>,
+        sessions: Option<&crate::housekeeping::SessionIds>,
+        timing: Option<&super::timing::TimingRecorder>,
+        left: Option<Box<LeftOff>>,
+    ) -> Result<Ran, Failed> {
         let access = match (&self.sandbox, access) {
             (SandboxSupport::Unsupported(reason), Access::Full) => {
                 eprintln!(
@@ -603,15 +631,32 @@ impl CopilotBackend {
             closed: Default::default(),
         });
         let activity_workspace = activity.map(|_| policy.workspace.clone());
-        // The model's temp folder goes when its run does, unless it was there before.
-        let _temp = (access == Access::Full && !task.question_only)
-            .then(|| TempFolderGuard::new(temp_folder(workspace)));
-        // Its images, in its temp folder until its run ends, are attached to its message.
-        let images = ImageFiles::write(workspace, &task.images)?;
+        let (temp, images, earlier) = match left {
+            Some(left) => (left.temp, left.images, left.session),
+            None => {
+                // The model's temp folder goes when its run does, unless it was there before.
+                let temp = (access == Access::Full && !task.question_only)
+                    .then(|| TempFolderGuard::new(temp_folder(workspace)));
+                // Its images, in its temp folder until its run ends, are attached to its
+                // message.
+                (temp, ImageFiles::write(workspace, &task.images)?, None)
+            }
+        };
         // The model as the list says, when the task's effort or context window depends on it.
         let listed = match &task.model {
             Some(model) if task.effort.is_some() || task.context_window.is_some() => {
-                self.listed(model).await?
+                match self.listed(model).await {
+                    // Another CLI reads the list again, so the run keeps its effort and window.
+                    Err(error) if credentials_refused(&error) => {
+                        let left = Some(Box::new(LeftOff {
+                            session: earlier,
+                            images,
+                            temp,
+                        }));
+                        return Err(Failed { error, left });
+                    }
+                    listed => listed?,
+                }
             }
             _ => None,
         };
@@ -634,40 +679,69 @@ impl CopilotBackend {
             let tier = tier.map(|w| w.tier.as_str());
             session_options(task, workspace, &policy, allowed, deny_paths, effort, tier)
         };
-        let create = |options| self.unless_frozen(self.client.create_session(options));
-        let session = match create(options(effort.as_deref(), tier.as_ref())).await? {
-            Ok(session) => session,
-            Err(e)
-                if !task.exact_effort
-                    && effort.is_some()
-                    && format!("{e:#}").to_ascii_lowercase().contains("effort") =>
-            {
+        // A session is opened again without the effort or the tier its CLI refuses. An earlier
+        // one is left for a new one only if it is gone: the task could do its work twice.
+        let (mut earlier, mut tries) = (earlier, 1);
+        let session = loop {
+            let options = options(effort.as_deref(), tier.as_ref());
+            let opened = match &earlier {
+                Some(id) => {
+                    let resume = resume_options(id.clone(), options);
+                    self.unless_frozen(self.client.resume_session(resume))
+                        .await?
+                }
+                None => {
+                    self.unless_frozen(self.client.create_session(options))
+                        .await?
+                }
+            };
+            let e = match opened {
+                Ok(session) => break session,
+                Err(e) => e,
+            };
+            let refuses = |what: &str| format!("{e:#}").to_ascii_lowercase().contains(what);
+            if refuses_credentials(&e) {
+                let error = anyhow::Error::from(e).context("creating Copilot session");
+                let left = Some(Box::new(LeftOff {
+                    session: earlier,
+                    images,
+                    temp,
+                }));
+                return Err(Failed {
+                    error: refused_at_start(task, error, false),
+                    left,
+                });
+            } else if earlier.is_some() && lost_session(&e) {
+                eprintln!("  copilot: starting a run again, as its session is gone: {e:#}");
+                earlier = None;
+            } else if !task.exact_effort && effort.is_some() && refuses("effort") {
                 eprintln!(
                     "  copilot: reasoning effort {} refused ({e:#}); running at the model's own",
                     effort.as_deref().unwrap_or_default()
                 );
                 effort = None;
-                create(options(None, tier.as_ref()))
-                    .await?
-                    .context("creating Copilot session")
-                    .map_err(|e| refused_at_start(task, e, false))?
-            }
-            // A CLI that doesn't take the tier: the model's normal window.
-            Err(e) if tier.is_some() && format!("{e:#}").to_ascii_lowercase().contains("tier") => {
+            } else if tier.is_some() && refuses("tier") {
+                // A CLI that doesn't take the tier: the model's normal window.
                 eprintln!(
                     "  copilot: context tier {} refused ({e:#}); running on the model's normal window",
                     tier.as_ref().map(|w| w.tier.as_str()).unwrap_or_default()
                 );
                 tier = None;
-                create(options(effort.as_deref(), None))
-                    .await?
-                    .context("creating Copilot session")
-                    .map_err(|e| refused_at_start(task, e, false))?
+            } else if earlier.is_some() && tries < RESUME_TRIES {
+                tries += 1;
+                tokio::time::sleep(RESUME_RETRY).await;
+            } else {
+                let what = match earlier {
+                    Some(_) => "resuming the Copilot session",
+                    None => "creating Copilot session",
+                };
+                let error = anyhow::Error::from(e).context(what);
+                return Err(refused_at_start(task, error, false).into());
             }
-            Err(e) => {
-                let error = anyhow::Error::from(e).context("creating Copilot session");
-                return Err(refused_at_start(task, error, false));
-            }
+        };
+        let goes_on = match earlier {
+            Some(_) => self.unless_frozen(was_asked(&session)).await??,
+            None => false,
         };
         let session = Arc::new(session);
         // Its log stays while it runs, in this process's housekeeping or another's, and while
@@ -773,8 +847,14 @@ impl CopilotBackend {
             let (session, frozen) = (session.clone(), self.frozen.clone());
             activity.probed_by(move || answers(session.clone(), frozen.clone()))
         });
-        let instructions = task_instructions(&task.prompt, policy.temp.is_some());
-        let wait = session.send_and_wait(task_message(instructions, images.files()));
+        let message = if goes_on {
+            // Its session has the task and the images.
+            task_message(GO_ON.to_owned(), &[])
+        } else {
+            let instructions = task_instructions(&task.prompt, policy.temp.is_some());
+            task_message(instructions, images.files())
+        };
+        let wait = session.send_and_wait(message);
         let checking = || checks.lock().unwrap().waiting(Instant::now());
         // An attempt that starts over goes on with the time its earlier run left.
         let limit = activity.map_or(TASK_TIMEOUT, |activity| activity.left_of(TASK_TIMEOUT));
@@ -831,9 +911,25 @@ impl CopilotBackend {
             }
         }
         let _ = session.disconnect().await;
-        let event = reply
-            .context("Copilot task failed")
-            .map_err(|e| refused_at_start(task, e, !used.is_empty()))?;
+        let refused = (reply.as_ref().err())
+            .and_then(|error| error.downcast_ref())
+            .is_some_and(refuses_credentials);
+        let event = match reply.context("Copilot task failed") {
+            Ok(event) => event,
+            Err(error) => {
+                let left = refused.then(|| {
+                    Box::new(LeftOff {
+                        session: Some(session.id().clone()),
+                        images,
+                        temp,
+                    })
+                });
+                return Err(Failed {
+                    error: refused_at_start(task, error, !used.is_empty()),
+                    left,
+                });
+            }
+        };
         let text = event
             .as_ref()
             .and_then(|e| e.data.get("content"))

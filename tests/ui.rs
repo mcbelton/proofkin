@@ -19075,6 +19075,7 @@ impl TrackerFixture {
             .env("PROOFKIN_HOME", self.home.path())
             .env("PROOFKIN_SECRET_STORE", "file")
             .env("PROOFKIN_GH", &self.gh)
+            .env("PROOFKIN_TEST_GH_LOCKS", self.home.path().join("gh-locks"))
             .env_remove(proofkin::service::SERVICE_ENV)
             .current_dir(self.home.path())
             .kill_on_drop(true);
@@ -26320,6 +26321,7 @@ impl DocumentsOnHosts {
                 .args(["--exact", test, "--nocapture"])
                 .env(HOME, home.path())
                 .env("PROOFKIN_GH", gh)
+                .env("PROOFKIN_TEST_GH_LOCKS", home.path().join("gh-locks"))
                 .output()
                 .unwrap();
             let [out, err] = [output.stdout, output.stderr]
@@ -39305,6 +39307,10 @@ async fn standin_try_gives_only_routing_and_answering_the_attachments_and_keeps_
             ])
             .env("PROOFKIN_TEST_TRY_GH", "1")
             .env("PROOFKIN_GH", &fixture.gh)
+            .env(
+                "PROOFKIN_TEST_GH_LOCKS",
+                fixture.gh.with_file_name("gh-locks"),
+            )
             .output()
             .unwrap();
         assert!(

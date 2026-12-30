@@ -144,6 +144,7 @@ export async function startAgent({ quiet = true, seeded = true, squads = [], pre
   Object.assign(env, {
     PROOFKIN_HOME: home,
     PROOFKIN_GH: fakeGh(dir),
+    PROOFKIN_TEST_GH_LOCKS: path.join(dir, "gh-locks"),
     PROOFKIN_SECRET_STORE: "file",
     PROOFKIN_TEST_PEERS: path.join(here, "peers.json"),
     PROOFKIN_RESOURCE_FLOORS: "off",

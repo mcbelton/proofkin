@@ -692,7 +692,7 @@ async fn github_account(profile: &mut Profile) -> Result<GithubCredentials> {
         user: account.login.clone(),
         host: account.host.clone(),
     });
-    profile.github()
+    profile.github()?.with_token().await
 }
 
 /// That this machine may clone each repository `invite` has it clone with `github` (#2311, see

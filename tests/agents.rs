@@ -10238,6 +10238,7 @@ impl proofkin::github_events::Runner for FakeForwards {
             stdout: Box::new(out),
             stderr: Box::new(err),
             process: Box::new(()),
+            token_mark: None,
         })
     }
 }
@@ -12475,6 +12476,7 @@ fn join_command(home: &std::path::Path, args: &[&str]) -> tokio::process::Comman
             ("PROOFKIN_HOME", home.as_os_str()),
             ("PROOFKIN_SECRET_STORE", std::ffi::OsStr::new("file")),
             ("PROOFKIN_GH", home.join("gh-not-installed").as_os_str()),
+            ("PROOFKIN_TEST_GH_LOCKS", home.join("gh-locks").as_os_str()),
         ])
         // Tests a Proofkin agent's service runs (a folder's checks) inherit its mark: an agent
         // started here with it would take no commands from its stdin, nor stop when it closes.
@@ -12697,7 +12699,7 @@ fn redirect_join_repo(
     let repo_url = proofkin::github::GithubCredentials {
         user: "test-user".into(),
         host: "github.com".into(),
-        token: String::new(),
+        token: "".into(),
     }
     .url(slug);
     git(

@@ -978,7 +978,7 @@ pub async fn look(profile: &Profile, boss: &dyn Boss) -> Result<Looked> {
         }
         return Ok(looked);
     }
-    let gh = Github::new(profile.github()?);
+    let gh = Github::new(profile.github()?.with_token().await?);
     let mut intake = Intake {
         profile,
         gh: &gh,

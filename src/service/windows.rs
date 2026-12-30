@@ -180,13 +180,15 @@ struct ExtendedLimits {
 }
 
 /// Ending a scheduled task can kill the supervisor abruptly. Closing its job
-/// handle then kills the agent and its children, not just the task's action.
-pub(super) struct Job(OwnedHandle);
+/// handle then kills the agent and its children, not just the task's action. A child started to
+/// leave the job goes on: the gh that may be renewing a sign-in (`gh_auth::asking`).
+pub(crate) struct Job(OwnedHandle);
 
 impl Job {
-    pub(super) fn new(command: &mut Command) -> Result<Self> {
+    pub(crate) fn new(command: &mut Command) -> Result<Self> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        const BREAKAWAY_OK: u32 = 0x0800;
         const EXTENDED_LIMIT_INFORMATION: i32 = 9;
         command.creation_flags(CREATE_NO_WINDOW);
         let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
@@ -195,7 +197,7 @@ impl Job {
         }
         let job = Self(unsafe { OwnedHandle::from_raw_handle(job) });
         let mut limits = ExtendedLimits::default();
-        limits.basic.limit_flags = KILL_ON_JOB_CLOSE;
+        limits.basic.limit_flags = KILL_ON_JOB_CLOSE | BREAKAWAY_OK;
         let ok = unsafe {
             SetInformationJobObject(
                 job.0.as_raw_handle(),
@@ -211,7 +213,7 @@ impl Job {
         Ok(job)
     }
 
-    pub(super) fn attach(&self, child: &mut Child) -> Result<()> {
+    pub(crate) fn attach(&self, child: &mut Child) -> Result<()> {
         let process = child
             .raw_handle()
             .context("the agent has no process handle")?;

@@ -269,16 +269,19 @@ pub struct GhProbe(pub GithubCredentials);
 impl RepoProbe for GhProbe {
     async fn get_repo(&self, host: &str, slug: &str) -> anyhow::Result<GhAnswer> {
         use anyhow::Context;
-        let mut cmd = self.0.gh_command();
-        cmd.args(["api", "-i", &format!("repos/{slug}"), "--hostname", host])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
-            .await
-            .map_err(|_| anyhow::anyhow!("GitHub didn't answer within 30 s"))?
-            .context("running the GitHub CLI (gh)")?;
+        let endpoint = format!("repos/{slug}");
+        let out = self
+            .0
+            .with_gh(|mut cmd| {
+                cmd.args(["api", "-i", &endpoint, "--hostname", host]);
+                async move {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+                        .await
+                        .map_err(|_| anyhow::anyhow!("GitHub didn't answer within 30 s"))?
+                        .context("running the GitHub CLI (gh)")
+                }
+            })
+            .await?;
         Ok(GhAnswer {
             success: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -409,7 +412,12 @@ impl GithubPolicy for ProfilePolicy {
             };
         }
         let cli = Cli::gh();
-        match crate::repo_account::github_for(&self.0, &repo.host, &repo.slug, &cli).await {
+        let account =
+            match crate::repo_account::github_for(&self.0, &repo.host, &repo.slug, &cli).await {
+                Ok(creds) => creds.with_token().await,
+                Err(error) => Err(error),
+            };
+        match account {
             Ok(creds) => {
                 let user = creds.user.clone();
                 RepoCheck {

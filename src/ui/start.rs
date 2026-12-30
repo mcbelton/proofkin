@@ -37,8 +37,9 @@ pub(super) struct Steps {
 pub(super) fn kept(profile: Profile) -> Cached<Result<Steps, String>> {
     Cached::fallible("Get started steps", STEPS_MAX_AGE, move || {
         let profile = profile.reload().map_err(|e| e.to_string())?;
-        steps(&profile, crate::github::gh_accounts())
+        steps(&profile, super::github::kept_gh_accounts())
     })
+    .before_catching_up(crate::github::forget_gh_accounts)
 }
 
 /// Tells the open pages to load Get started again when its steps changed.

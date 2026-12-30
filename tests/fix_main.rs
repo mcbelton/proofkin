@@ -61,6 +61,7 @@ fn with_fake_gh(test: &str, run: impl AsyncFnOnce(&Path)) {
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
+        .env("PROOFKIN_TEST_GH_LOCKS", gh.join("gh-locks"))
         .output()
         .unwrap();
     assert!(

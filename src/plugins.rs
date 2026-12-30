@@ -367,27 +367,35 @@ async fn fetch_with(
                 checkout: Some(temp.clone()),
                 temp: Some(temp.clone()),
             };
-            let mut cmd = tokio::process::Command::new("git");
-            cmd.args(["clone", "--depth", "1", "--quiet", "--no-tags"])
-                .arg(url)
-                .arg(&temp)
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_ASKPASS", "")
-                .env("GCM_INTERACTIVE", "never");
-            for var in crate::profile::INHERITED_CREDENTIAL_VARS {
-                cmd.env_remove(var);
-            }
-            if let (Some(creds), Some(host)) = (creds, host)
-                && creds.host.eq_ignore_ascii_case(host)
-            {
-                cmd.envs(creds.plugin_git_env());
-            }
-            let out = tokio::time::timeout(FETCH_TIMEOUT, cmd.output())
-                .await
-                .map_err(|_| anyhow!("fetching {url} took over 3 minutes"))?
-                .context("running git (is git installed?)")?;
+            // git removes the folder it made when it fails, so a second try can make it again.
+            let clone = |env: Vec<(String, String)>| {
+                let mut cmd = tokio::process::Command::new("git");
+                cmd.args(["clone", "--depth", "1", "--quiet", "--no-tags"])
+                    .arg(url)
+                    .arg(&temp)
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GIT_ASKPASS", "")
+                    .env("GCM_INTERACTIVE", "never");
+                for var in crate::profile::INHERITED_CREDENTIAL_VARS {
+                    cmd.env_remove(var);
+                }
+                cmd.envs(env);
+                async move {
+                    tokio::time::timeout(FETCH_TIMEOUT, cmd.output())
+                        .await
+                        .map_err(|_| anyhow!("it took over 3 minutes"))?
+                        .context("running git (is git installed?)")
+                }
+            };
+            let out = match (creds, host) {
+                (Some(creds), Some(host)) if creds.host.eq_ignore_ascii_case(host) => {
+                    creds.with_plugin_git_env(clone).await
+                }
+                _ => clone(Vec::new()).await,
+            };
+            let out = out.with_context(|| format!("couldn't fetch {url}"))?;
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
                 let err = crate::redact::redact(err.trim()).0;
@@ -1982,6 +1990,33 @@ mod tests {
         assert!(!store.index_path().exists());
         assert!(!store.plugin_dir("reviewer").exists());
         assert_staging_empty(store);
+    }
+
+    /// A plugin of a private repository isn't fetched as nobody when its account gives no token.
+    #[tokio::test]
+    async fn a_git_fetch_says_when_its_account_gives_no_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PluginStore::new(dir.path());
+        let gh = crate::gh_auth::GhCli::with_program(dir.path().join("missing"), Vec::new())
+            .with_locks(dir.path().join("locks"));
+        let creds = crate::github::GithubCredentials {
+            user: "octo".into(),
+            host: "github.invalid".into(),
+            token: crate::github::AccountToken::Gh(gh),
+        };
+        let source = Source::Git {
+            url: "https://github.invalid/acme/tools".into(),
+            path: None,
+            host: Some("github.invalid".into()),
+        };
+        let fetched = fetch(&source, &store.staging(), Some(&creds)).await;
+        let error = format!("{:#}", fetched.err().unwrap());
+        assert!(
+            error.starts_with("couldn't fetch https://github.invalid/acme/tools: ")
+                && error.contains("running the GitHub CLI"),
+            "{error}"
+        );
+        assert_staging_empty(&store);
     }
 
     #[tokio::test]

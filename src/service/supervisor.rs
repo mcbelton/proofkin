@@ -1,13 +1,14 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
+use tokio::sync::watch;
 
 use super::{
     RESTART_EXIT, SERVICE_ENV, lock_supervisor, profile_args, read_settings, remove, settings_path,
@@ -57,14 +58,45 @@ pub async fn run(name: &str) -> Result<()> {
         Command::env(&mut child, SERVICE_ENV, "1");
         child
     };
-    supervise(
+    #[cfg(unix)]
+    let stop = on_terminate()?;
+    // Windows ends the supervisor itself.
+    #[cfg(not(unix))]
+    let stop = watch::channel(false).1;
+    let ended = supervise(
         &profile,
         command,
         path.as_deref(),
         Retry::default(),
         tokio::time::sleep,
+        stop,
     )
-    .await
+    .await;
+    // systemd ends what is left in the service's control group once this process has ended.
+    if cfg!(target_os = "linux") {
+        tokio::task::spawn_blocking(crate::gh_auth::finish_before_service_ends).await?;
+    }
+    ended
+}
+
+/// Becomes true once the scheduler asks this process to end.
+#[cfg(unix)]
+fn on_terminate() -> Result<watch::Receiver<bool>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let (asked, stop) = watch::channel(false);
+    tokio::spawn(async move {
+        terminate.recv().await;
+        let _ = asked.send(true);
+    });
+    Ok(stop)
+}
+
+/// Waits until `stop` is true: for good, if nothing can set it any more.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    if stop.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending().await
+    }
 }
 
 fn agent_path(saved: Option<&OsStr>, inherited: Option<&OsStr>) -> Result<Option<OsString>> {
@@ -120,6 +152,7 @@ async fn supervise(
     path: Option<&OsStr>,
     retry: Retry,
     mut sleep: impl AsyncFnMut(Duration),
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut log = Log::open(&profile.dir, LOG_LIMIT)?;
     let mut delay = retry.initial;
@@ -127,14 +160,20 @@ async fn supervise(
         // The agent still takes its own exclusive lock, closing the race with a
         // copy started by hand between this check and the child's startup.
         while profile.is_running() {
-            sleep(INSTANCE_POLL).await;
+            tokio::select! {
+                () = sleep(INSTANCE_POLL) => {}
+                () = stopped(&mut stop) => return Ok(()),
+            }
         }
         let started = Instant::now();
         let mut child = command();
         if let Some(path) = path {
             child.env("PATH", path);
         }
-        let result = run_child(child, &mut log).await;
+        let result = run_child(child, &mut log, &mut stop).await;
+        if *stop.borrow() {
+            return result.map(drop);
+        }
         delay = retry.after_run(delay, started.elapsed());
         let problem = match result {
             Ok(status) if status.success() => return Ok(()),
@@ -149,12 +188,33 @@ async fn supervise(
             )
             .as_bytes(),
         )?;
-        sleep(delay).await;
+        tokio::select! {
+            () = sleep(delay) => {}
+            () = stopped(&mut stop) => return Ok(()),
+        }
         delay = (delay * 2).min(retry.max);
     }
 }
 
-async fn run_child(mut command: Command, log: &mut Log) -> Result<ExitStatus> {
+/// Asks the agent to end as it does when it is stopped itself. Windows has no such request for
+/// a process without a console, so there it is ended.
+fn ask_to_end(child: &mut Child) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // It hasn't been waited for, so the ID is still its own.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+    #[cfg(not(unix))]
+    child.start_kill()?;
+    Ok(())
+}
+
+/// Runs the agent until it ends, and asks it to end once `stop` is true.
+async fn run_child(
+    mut command: Command,
+    log: &mut Log,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<ExitStatus> {
     #[cfg(windows)]
     let job = super::windows::Job::new(&mut command)?;
     let mut child = command
@@ -188,18 +248,25 @@ async fn run_child(mut command: Command, log: &mut Log) -> Result<ExitStatus> {
         Ok::<(), anyhow::Error>(())
     };
     tokio::pin!(output);
-    let status = tokio::select! {
-        status = child.wait() => status?,
-        result = &mut output => {
-            result?;
-            return Ok(child.wait().await?);
+    let (mut drained, mut asked) = (false, false);
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status?,
+            result = &mut output, if !drained => {
+                result?;
+                drained = true;
+            }
+            () = stopped(stop), if !asked => {
+                asked = true;
+                ask_to_end(&mut child)?;
+            }
         }
     };
     #[cfg(windows)]
     drop(job);
     // Drain output already written without waiting indefinitely for a descendant
     // that inherited the agent's pipe to close it.
-    if let Ok(result) = tokio::time::timeout(Duration::from_millis(100), output).await {
+    if !drained && let Ok(result) = tokio::time::timeout(Duration::from_millis(100), output).await {
         result?;
     }
     Ok(status)
@@ -301,17 +368,19 @@ mod tests {
             reset_after: Duration::from_secs(60),
         };
         let mut waits = Vec::new();
+        let sleep = async |delay| {
+            if delay == INSTANCE_POLL {
+                assert_eq!(attempts.get(), 0, "must wait for the other agent");
+                drop(existing.take());
+            } else {
+                tokio::time::sleep(delay).await;
+            }
+            waits.push((attempts.get(), delay));
+        };
+        let never = watch::channel(false).1;
         tokio::time::timeout(
             Duration::from_secs(30),
-            supervise(&profile, command, None, retry, async |delay| {
-                if delay == INSTANCE_POLL {
-                    assert_eq!(attempts.get(), 0, "must wait for the other agent");
-                    drop(existing.take());
-                } else {
-                    tokio::time::sleep(delay).await;
-                }
-                waits.push((attempts.get(), delay));
-            }),
+            supervise(&profile, command, None, retry, sleep, never),
         )
         .await
         .unwrap()
@@ -339,6 +408,42 @@ mod tests {
                 .count(),
             exits.len()
         );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_supervisor_asks_its_agent_to_end_waits_for_it_and_starts_no_other() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "agent").unwrap();
+        profile.save().unwrap();
+        let log = profile.dir.join("service.log");
+        let attempts = Cell::new(0);
+        let command = || {
+            attempts.set(attempts.get() + 1);
+            let mut agent = Command::new("node");
+            agent.args([
+                "-e",
+                "process.on('SIGTERM', () => setTimeout(() => { console.log('finished'); process.exit(3); }, 300)); setInterval(() => {}, 1000); console.log('ready');",
+            ]);
+            agent
+        };
+        let (ask, stop) = watch::channel(false);
+        let asking = async {
+            while !fs::read_to_string(&log).is_ok_and(|said| said.contains("ready")) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            ask.send(true).unwrap();
+        };
+        let sleep = tokio::time::sleep;
+        let supervising = supervise(&profile, command, None, Retry::default(), sleep, stop);
+        let both = async { tokio::join!(supervising, asking) };
+        let (ended, ()) = tokio::time::timeout(Duration::from_secs(30), both)
+            .await
+            .unwrap();
+        ended.unwrap();
+        assert_eq!(attempts.get(), 1);
+        // Windows has no signal to ask it with.
+        #[cfg(unix)]
+        assert!(fs::read_to_string(&log).unwrap().contains("finished"));
     }
 
     #[tokio::test]
@@ -372,6 +477,7 @@ mod tests {
                 path.as_deref(),
                 Retry::default(),
                 tokio::time::sleep,
+                watch::channel(false).1,
             ),
         )
         .await

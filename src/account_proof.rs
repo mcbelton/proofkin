@@ -257,6 +257,11 @@ impl GithubLookup {
     /// sign in there, else that of an account they connected a repository there with (#4424).
     /// github.com answers without a sign-in, so it gets only the owner's own.
     pub async fn token(&self, host: &str) -> Option<String> {
+        self.sign_in(host).await.map(|(token, _)| token)
+    }
+
+    /// [`Self::token`], and whether it is gh's, which is asked again once GitHub refuses it.
+    async fn sign_in(&self, host: &str) -> Option<(String, bool)> {
         let (profile, asked) = (self.profile.clone(), host.to_owned());
         let (profile, own) = tokio::task::spawn_blocking(move || {
             let profile = profile.reload().ok()?;
@@ -273,8 +278,11 @@ impl GithubLookup {
         .await
         .ok()
         .flatten()?;
-        if let Some(credentials) = own {
-            return Some(credentials.token);
+        if let Some(credentials) = own
+            && let Ok(token) = credentials.token().await
+        {
+            let from_gh = matches!(credentials.token, crate::github::AccountToken::Gh(_));
+            return Some((token, from_gh));
         }
         if host.eq_ignore_ascii_case(DEFAULT_GITHUB_HOST) {
             return None;
@@ -289,14 +297,31 @@ impl GithubLookup {
         account: &GithubAccount,
         path: &str,
     ) -> Result<(u16, String, bool), String> {
-        let token = self.token(&account.host).await;
+        let (token, from_gh) = self.sign_in(&account.host).await.unzip();
+        let answer = self.get_with(account, path, token.as_deref()).await?;
+        if answer.0 != 401 || from_gh != Some(true) {
+            return Ok(answer);
+        }
+        crate::gh_auth::refused();
+        match self.token(&account.host).await {
+            Some(token) => self.get_with(account, path, Some(&token)).await,
+            None => Ok(answer),
+        }
+    }
+
+    async fn get_with(
+        &self,
+        account: &GithubAccount,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<(u16, String, bool), String> {
         let http = crate::workiq::client::http_client(LOOKUP_TIMEOUT)
             .map_err(|error| format!("{error:#}"))?;
         let mut request = http
             .get(format!("{}{path}", api_base(&account.host)))
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "proofkin");
-        if let Some(token) = &token {
+        if let Some(token) = token {
             request = request.bearer_auth(token);
         }
         let response = request
@@ -447,23 +472,31 @@ pub async fn register_signing_key(
         tokio::task::spawn_blocking(move || profile.github()).await??
     };
     let http = crate::workiq::client::http_client(LOOKUP_TIMEOUT)?;
-    let body = serde_json::json!({
+    let body = serde_json::to_string(&serde_json::json!({
         "title": title,
         "key": sshsig::public_key_line(key, title),
-    });
-    let response = http
-        .post(format!(
-            "{}/user/ssh_signing_keys",
-            api_base(&credentials.host)
-        ))
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "proofkin")
-        .bearer_auth(&credentials.token)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_string(&body)?)
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("couldn't ask {}: {}", credentials.host, e.without_url()))?;
+    }))?;
+    let host = &credentials.host;
+    let response = credentials
+        .call(
+            |response: &reqwest::Response| response.status() == reqwest::StatusCode::UNAUTHORIZED,
+            |token| {
+                let asked = http
+                    .post(format!("{}/user/ssh_signing_keys", api_base(host)))
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "proofkin")
+                    .bearer_auth(token)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.clone())
+                    .send();
+                async move {
+                    asked
+                        .await
+                        .map_err(|e| anyhow::anyhow!("couldn't ask {host}: {}", e.without_url()))
+                }
+            },
+        )
+        .await?;
     let status = response.status().as_u16();
     let text = response.text().await.unwrap_or_default();
     match status {

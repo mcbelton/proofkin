@@ -1190,9 +1190,11 @@ fn two_hosts_gh(home: &Path) -> PathBuf {
 /// what the drafter printed and every prompt it gave a model, if any.
 fn draft_for_issue(home: &Path, args: &[&str], plan: &str) -> (Drafted, Option<String>) {
     let (gh, prompts) = (two_hosts_gh(home), home.join("prompts.txt"));
+    let locks = home.join("gh-locks");
     let _ = std::fs::remove_file(&prompts);
     let env = [
         ("PROOFKIN_GH", gh.as_os_str()),
+        ("PROOFKIN_TEST_GH_LOCKS", locks.as_os_str()),
         ("PLAN_BRIDGE_PLAN", OsStr::new(plan)),
         ("PLAN_BRIDGE_PROMPTS", prompts.as_os_str()),
     ];

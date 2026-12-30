@@ -69,12 +69,13 @@ pub(super) fn kept(profile: &Profile) -> Cached<AccountsFound> {
             .map(Arc::new)
             .map_err(|e| format!("{e:#}"))
     })
+    .before_catching_up(crate::github::forget_gh_accounts)
 }
 
 /// The CLI checks and file reads all run on the refresh's blocking thread.
 fn accounts_found(profile: &Profile) -> anyhow::Result<Value> {
     let profile = profile.reload()?;
-    let gh = crate::github::gh_accounts();
+    let gh = super::github::kept_gh_accounts();
     let az = if crate::repo_settings::has_azure(&profile)? {
         cached::block_on(az_signed_in(&Cli::az()))
     } else {

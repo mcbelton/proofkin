@@ -686,6 +686,7 @@ pub(crate) mod tests {
             .env("PROOFKIN_HOME", dir)
             .env_remove("PROOFKIN_WORK_DIR")
             .env("PROOFKIN_GH", gh)
+            .env("PROOFKIN_TEST_GH_LOCKS", dir.join("gh-locks"))
             .env("PROOFKIN_GIT", git)
             .output()
             .unwrap();

@@ -8,15 +8,20 @@
 //! active one. Either way gh is switched back to the account that was active before,
 //! whatever happens: when the flow ends, fails, is cancelled or times out, and (blocking)
 //! when the agent stops while it waits. One flow runs at a time.
+//!
+//! It is also where the agent asks gh for a token: [`read_token`], each time it uses one, as
+//! gh may have renewed the sign-in or signed the account in again since (issue #4634). Callers
+//! in one process that wait at the same time share gh's answer ([`shared`]), and none is kept.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use regex::Regex;
 use serde::Serialize;
@@ -26,6 +31,14 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 
+mod asking;
+mod shared;
+
+pub use asking::finish_before_exit;
+pub(crate) use asking::finish_before_service_ends;
+use asking::{Renews, Said, ask};
+use shared::{Done, Joined, KEPT_FOR, Shared};
+
 /// How long gh has to print its one-time code.
 const CODE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the user has to approve on GitHub (gh's device codes last 15 minutes).
@@ -33,6 +46,13 @@ const FLOW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// gh's last output lines kept to say why a flow failed.
 const TAIL_LINES: usize = 8;
 const MAX_REASON_CHARS: usize = 400;
+/// How long a caller waits for gh to give a token or its accounts, the calls before it
+/// included. gh itself is left to finish.
+const ANSWER_WAIT: Duration = Duration::from_secs(120);
+/// How long gh has to answer what renews nothing: a setting, or a request with a token.
+const QUERY_WAIT: Duration = Duration::from_secs(15);
+/// The header GitHub gives a token's expiry in, for a token that has one.
+const EXPIRY_HEADER: &str = "github-authentication-token-expiration";
 
 /// A GitHub CLI account on this machine (`gh auth status --json hosts`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -118,6 +138,216 @@ pub struct Started {
     pub kill: oneshot::Sender<()>,
 }
 
+/// An account's token, as gh gave it. Use it and drop it: gh may give another the next time.
+/// Its `Debug` hides it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GhToken(String);
+
+impl GhToken {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Debug for GhToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GhToken(..)")
+    }
+}
+
+/// Why gh gave no token. Its text never holds one.
+#[derive(Debug)]
+pub enum NoToken {
+    /// gh couldn't be run, or its turn taken.
+    NotRun(anyhow::Error),
+    /// gh has no working sign-in for the account (`login`: none for the active one), or
+    /// couldn't renew it: `said` is gh's reason.
+    NotSignedIn {
+        host: String,
+        login: Option<String>,
+        said: String,
+    },
+    /// gh hadn't answered after `waited`. It was left to finish.
+    StillAnswering { waited: Duration },
+}
+
+impl fmt::Display for NoToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRun(e) => write!(f, "{e:#}"),
+            Self::NotSignedIn { host, login, said } => write!(
+                f,
+                "no GitHub CLI token for {} on {host} ({said}); sign that account in with: gh \
+                 auth login --hostname {host}",
+                login.as_deref().unwrap_or("the active account")
+            ),
+            Self::StillAnswering { waited } => write!(
+                f,
+                "the GitHub CLI hasn't answered within {} s; it may be renewing a sign-in, so it \
+                 was left to finish: try again",
+                waited.as_secs()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NoToken {}
+
+impl NoToken {
+    fn lost() -> Self {
+        Self::NotRun(anyhow!("the GitHub CLI's answer was lost"))
+    }
+
+    /// The same reason for another caller that waited for the answer.
+    fn told_again(&self) -> Self {
+        match self {
+            Self::NotRun(e) => Self::NotRun(anyhow!("{e:#}")),
+            Self::NotSignedIn { host, login, said } => Self::NotSignedIn {
+                host: host.clone(),
+                login: login.clone(),
+                said: said.clone(),
+            },
+            Self::StillAnswering { waited } => Self::StillAnswering { waited: *waited },
+        }
+    }
+}
+
+/// The token of `login`'s sign-in to `host`, from gh, for one use. Ask again for the next: gh
+/// renews an expired sign-in before it answers, and keeps the new one itself. It works the
+/// same with a gh or a sign-in that never renews. Callers at the same time share one answer;
+/// when GitHub refuses the token, say so with [`refused`] and ask once more.
+///
+/// It blocks while gh answers; async code uses [`GhCli::token`].
+pub fn read_token(host: &str, login: &str) -> Result<GhToken, NoToken> {
+    GhCli::new().token_blocking(host, login)
+}
+
+/// Whose answers are shared: one gh's, about one account (`host` and login, in lowercase) or
+/// about them all.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Asker {
+    program: PathBuf,
+    prefix: Vec<String>,
+    locks: PathBuf,
+    account: Option<(String, String)>,
+}
+
+static TOKENS: LazyLock<Shared<Asker, GhToken>> = LazyLock::new(|| Shared::keeping(Duration::ZERO));
+static SIGNED_IN: LazyLock<Shared<Asker, Vec<GhAccount>>> =
+    LazyLock::new(|| Shared::keeping(KEPT_FOR));
+
+/// GitHub refused a token: later callers get what a gh that starts after now says, not the
+/// answer of one that runs already, which may have read the refused token.
+pub fn refused() {
+    TOKENS.forget_begun();
+}
+
+impl Asker {
+    /// This gh's sign-ins may have changed: the next callers have it asked again.
+    fn forget_answers(&self) {
+        let same = |other: &Self| {
+            (&other.program, &other.prefix, &other.locks)
+                == (&self.program, &self.prefix, &self.locks)
+        };
+        TOKENS.forget(same);
+        SIGNED_IN.forget(same);
+    }
+}
+
+/// The arguments that make gh list its accounts.
+const ACCOUNTS: [&str; 4] = ["auth", "status", "--json", "hosts"];
+
+/// The accounts in what gh said to [`ACCOUNTS`].
+fn accounts_in(said: &Said) -> Result<Vec<GhAccount>> {
+    // gh exits with an error when one account has a problem; its JSON still lists all.
+    let json: Value = serde_json::from_slice(&said.stdout).with_context(|| {
+        format!(
+            "couldn't read the GitHub CLI's accounts: {}",
+            said_on_stderr(&said.stderr, "")
+        )
+    })?;
+    Ok(parse_accounts(&json))
+}
+
+fn token_args<'a>(host: &'a str, login: &'a str) -> [&'a str; 6] {
+    ["auth", "token", "--user", login, "--hostname", host]
+}
+
+fn renews_account(host: &str, login: &str) -> Renews {
+    Renews::Account {
+        host: host.to_owned(),
+        login: login.to_owned(),
+    }
+}
+
+/// The token in what `gh auth token` said.
+fn token_in(said: Said, host: &str, login: Option<&str>) -> Result<GhToken, NoToken> {
+    let token = String::from_utf8(said.stdout).unwrap_or_default();
+    let token = token.trim();
+    let one_word = !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic());
+    if said.status.success() && one_word {
+        return Ok(GhToken(token.to_owned()));
+    }
+    let said = match said_on_stderr(&said.stderr, token) {
+        said if !said.is_empty() => said,
+        _ if token.is_empty() => format!("gh said nothing, {}", said.status),
+        _ => format!("gh's answer isn't a token, {}", said.status),
+    };
+    Err(NoToken::NotSignedIn {
+        host: host.to_owned(),
+        login: login.map(str::to_owned),
+        said,
+    })
+}
+
+/// Why gh failed, from its stderr: shortened, and without secrets or the `token` it printed
+/// (empty: none). A credential of no known format, such as an older token of 40 hex digits,
+/// shows only as a long word with a digit, so each of those goes too.
+fn said_on_stderr(stderr: &[u8], token: &str) -> String {
+    static LONG_WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new("[A-Za-z0-9_-]{20,}").expect("valid regex"));
+    let mut said = String::from_utf8_lossy(stderr).trim().to_owned();
+    if !token.is_empty() {
+        said = said.replace(token, "[REDACTED]");
+    }
+    let (said, _) = crate::redact::redact(&said);
+    let said = LONG_WORD.replace_all(&said, |word: &regex::Captures| {
+        if word[0].bytes().any(|b| b.is_ascii_digit()) {
+            "[REDACTED]".to_owned()
+        } else {
+            word[0].to_owned()
+        }
+    });
+    match said.char_indices().nth(MAX_REASON_CHARS) {
+        Some((end, _)) => format!("{}…", &said[..end]),
+        None => said.into_owned(),
+    }
+}
+
+/// The expiry in the headers of `gh api --include` output, as GitHub wrote it
+/// (`2027-01-31 08:00:00 UTC`).
+fn expiry_header(out: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(out);
+    let mut lines = text.lines();
+    if !lines.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    lines
+        .take_while(|line| !line.trim().is_empty())
+        .filter_map(|line| line.split_once(':'))
+        // gh may color the header's name.
+        .find(|(name, _)| name.to_ascii_lowercase().contains(EXPIRY_HEADER))
+        .map(|(_, expiry)| expiry.trim().to_owned())
+        .filter(|expiry| {
+            let plain = |c: char| c.is_ascii_alphanumeric() || " -+:.".contains(c);
+            (1..=40).contains(&expiry.len()) && expiry.chars().all(plain)
+        })
+}
+
 /// What a device flow needs of the GitHub CLI.
 #[async_trait]
 pub trait Gh: Send + Sync {
@@ -134,10 +364,15 @@ pub trait Gh: Send + Sync {
 /// The GitHub CLI itself (`PROOFKIN_GH` overrides which program, see
 /// [`crate::github::gh_program`]). It never gets the agent's tokens: gh refuses to refresh
 /// while one is set, and must store what it signs in.
+#[derive(Clone)]
 pub struct GhCli {
     program: PathBuf,
     /// Arguments before gh's own (tests run a script through its interpreter).
     prefix: Vec<String>,
+    /// The folder of the locks its sign-ins are read under (see [`asking`]).
+    locks: PathBuf,
+    /// How long a caller waits for a token or the accounts.
+    wait: Duration,
 }
 
 impl Default for GhCli {
@@ -152,10 +387,200 @@ impl GhCli {
     }
 
     pub fn with_program(program: impl Into<PathBuf>, prefix: Vec<String>) -> Self {
+        let program = program.into();
         Self {
-            program: program.into(),
+            locks: asking::lock_folder(&program, &prefix),
+            program,
             prefix,
+            wait: ANSWER_WAIT,
         }
+    }
+
+    /// With its locks in `folder`, for a test whose gh has sign-ins of its own.
+    pub fn with_locks(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.locks = folder.into();
+        self
+    }
+
+    /// With callers waiting at most `wait` for a token or the accounts. gh is left to finish
+    /// past it.
+    pub fn with_wait(mut self, wait: Duration) -> Self {
+        self.wait = wait;
+        self
+    }
+
+    /// [`read_token`] for async code, with this gh. Dropping the wait leaves gh to finish.
+    pub async fn token(&self, host: &str, login: &str) -> Result<GhToken, NoToken> {
+        let (tx, answer) = oneshot::channel();
+        let _asked = match self.join_token(host, login, move |token| {
+            let _ = tx.send(token);
+        })? {
+            Joined::Kept(token) => return Ok(token),
+            Joined::Waiting(asked) => asked,
+        };
+        self.wait_for(answer).await?
+    }
+
+    /// [`read_token`], with this gh.
+    pub fn token_blocking(&self, host: &str, login: &str) -> Result<GhToken, NoToken> {
+        let (tx, answer) = std::sync::mpsc::channel();
+        let _asked = match self.join_token(host, login, move |token| {
+            let _ = tx.send(token);
+        })? {
+            Joined::Kept(token) => return Ok(token),
+            Joined::Waiting(asked) => asked,
+        };
+        self.block_for(&answer)?
+    }
+
+    fn join_token(
+        &self,
+        host: &str,
+        login: &str,
+        waiter: impl FnOnce(Result<GhToken, NoToken>) + Send + 'static,
+    ) -> Result<Joined<GhToken>, NoToken> {
+        let ask = |done: Done| {
+            let command = self.sign_in_command(&token_args(host, login));
+            ask(
+                self.locks.clone(),
+                renews_account(host, login),
+                command,
+                done,
+            )
+        };
+        let account = Some((host.to_lowercase(), login.to_lowercase()));
+        let (host, login) = (host.to_owned(), login.to_owned());
+        TOKENS
+            .join(
+                self.asker(account),
+                Duration::ZERO,
+                ask,
+                move |said| token_in(said, &host, Some(&login)),
+                Box::new(waiter),
+            )
+            .map_err(|e| NoToken::NotRun(e.into()))
+    }
+
+    fn asker(&self, account: Option<(String, String)>) -> Asker {
+        Asker {
+            program: self.program.clone(),
+            prefix: self.prefix.clone(),
+            locks: self.locks.clone(),
+            account,
+        }
+    }
+
+    /// [`Gh::accounts`], blocking while gh answers.
+    pub fn accounts_blocking(&self) -> Result<Vec<GhAccount>> {
+        accounts_in(&self.answer_blocking(Renews::Any, &ACCOUNTS)?)
+    }
+
+    /// [`GhCli::accounts_blocking`] for what looks at them often: callers share gh's answer for
+    /// up to `max_age`, 30 seconds at most, so a sign-in made in a terminal since shows a little
+    /// later.
+    pub(crate) fn kept_accounts_blocking(&self, max_age: Duration) -> Result<Vec<GhAccount>> {
+        let (tx, answer) = std::sync::mpsc::channel();
+        let ask = |done: Done| {
+            let command = self.sign_in_command(&ACCOUNTS);
+            ask(self.locks.clone(), Renews::Any, command, done)
+        };
+        let joined = SIGNED_IN.join(
+            self.asker(None),
+            max_age,
+            ask,
+            |said| accounts_in(&said).map_err(NoToken::NotRun),
+            Box::new(move |accounts| {
+                let _ = tx.send(accounts);
+            }),
+        )?;
+        let _asked = match joined {
+            Joined::Kept(accounts) => return Ok(accounts),
+            Joined::Waiting(asked) => asked,
+        };
+        Ok(self.block_for(&answer)??)
+    }
+
+    /// Has the next [`GhCli::kept_accounts_blocking`] ask gh again.
+    pub(crate) fn forget_accounts(&self) {
+        let asker = self.asker(None);
+        SIGNED_IN.forget(|other| *other == asker);
+    }
+
+    /// The token of whichever account is active on `host`, for one use.
+    pub async fn active_token(&self, host: &str) -> Result<GhToken, NoToken> {
+        let args = ["auth", "token", "--hostname", host];
+        let said = self.answer(Renews::Any, &args).await?;
+        token_in(said, host, None)
+    }
+
+    /// Whether gh makes the sign-ins it adds from now on expire and renew (its
+    /// `expiring_credentials` setting), which says nothing of those it has. None: this gh
+    /// doesn't know the setting, or doesn't run.
+    pub async fn expiring_credentials(&self) -> Option<bool> {
+        let mut cmd = self.command(&["config", "get", "expiring_credentials"]);
+        let out = tokio::time::timeout(QUERY_WAIT, cmd.output()).await.ok()?;
+        let out = out.ok().filter(|out| out.status.success())?;
+        match out.stdout.trim_ascii() {
+            b"enabled" => Some(true),
+            b"disabled" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// When `token` expires, as `host` says it in the headers of its answer. None: it doesn't
+    /// say, or doesn't answer. gh is given the token, so this renews nothing.
+    pub async fn token_expiry(&self, host: &str, token: &GhToken) -> Option<String> {
+        let mut cmd = self.command(&["api", "--include", "--hostname", host, "user"]);
+        cmd.envs([
+            ("GH_TOKEN", token.as_str()),
+            ("GH_ENTERPRISE_TOKEN", token.as_str()),
+            ("GH_HOST", host),
+        ]);
+        let out = tokio::time::timeout(QUERY_WAIT, cmd.output()).await.ok()?;
+        expiry_header(&out.ok()?.stdout)
+    }
+
+    fn sign_in_command(&self, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new(&self.program);
+        cmd.args(&self.prefix).args(args);
+        cmd
+    }
+
+    /// What gh says to `args`, a `gh auth token` or `gh auth status`, in its turn.
+    async fn answer(&self, renews: Renews, args: &[&str]) -> Result<Said, NoToken> {
+        let (tx, answer) = oneshot::channel();
+        let command = self.sign_in_command(args);
+        let _asked = ask(self.locks.clone(), renews, command, move |said| {
+            let _ = tx.send(said);
+        })
+        .map_err(|e| NoToken::NotRun(e.into()))?;
+        self.wait_for(answer).await?.map_err(NoToken::NotRun)
+    }
+
+    async fn wait_for<T>(&self, answer: oneshot::Receiver<T>) -> Result<T, NoToken> {
+        match tokio::time::timeout(self.wait, answer).await {
+            Ok(answer) => answer.map_err(|_| NoToken::lost()),
+            Err(_) => Err(NoToken::StillAnswering { waited: self.wait }),
+        }
+    }
+
+    fn block_for<T>(&self, answer: &std::sync::mpsc::Receiver<T>) -> Result<T, NoToken> {
+        use std::sync::mpsc::RecvTimeoutError;
+        answer.recv_timeout(self.wait).map_err(|e| match e {
+            RecvTimeoutError::Timeout => NoToken::StillAnswering { waited: self.wait },
+            RecvTimeoutError::Disconnected => NoToken::lost(),
+        })
+    }
+
+    /// [`GhCli::answer`], blocking.
+    fn answer_blocking(&self, renews: Renews, args: &[&str]) -> Result<Said, NoToken> {
+        let (tx, answer) = std::sync::mpsc::channel();
+        let command = self.sign_in_command(args);
+        let _asked = ask(self.locks.clone(), renews, command, move |said| {
+            let _ = tx.send(said);
+        })
+        .map_err(|e| NoToken::NotRun(e.into()))?;
+        self.block_for(&answer)?.map_err(NoToken::NotRun)
     }
 
     fn command(&self, args: &[&str]) -> tokio::process::Command {
@@ -185,19 +610,7 @@ fn read_lines(stream: impl AsyncRead + Unpin + Send + 'static, tx: mpsc::Unbound
 #[async_trait]
 impl Gh for GhCli {
     async fn accounts(&self) -> Result<Vec<GhAccount>> {
-        let out = self
-            .command(&["auth", "status", "--json", "hosts"])
-            .output()
-            .await
-            .context("running the GitHub CLI (gh)")?;
-        // gh exits with an error when one account has a problem; its JSON still lists all.
-        let json: Value = serde_json::from_slice(&out.stdout).with_context(|| {
-            format!(
-                "couldn't read the GitHub CLI's accounts: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )
-        })?;
-        Ok(parse_accounts(&json))
+        accounts_in(&self.answer(Renews::Any, &ACCOUNTS).await?)
     }
 
     async fn switch(&self, host: &str, login: &str) -> Result<()> {
@@ -206,6 +619,7 @@ impl Gh for GhCli {
             .output()
             .await
             .context("running the GitHub CLI (gh)")?;
+        self.asker(None).forget_answers();
         if !out.status.success() {
             bail!(
                 "gh couldn't make {login} its active account on {host}: {}",
@@ -232,6 +646,7 @@ impl Gh for GhCli {
         }
         let (ended_tx, ended) = oneshot::channel();
         let (kill, kill_rx) = oneshot::channel::<()>();
+        let asker = self.asker(None);
         tokio::spawn(async move {
             let ok = tokio::select! {
                 status = child.wait() => status.map(|s| s.success()).unwrap_or(false),
@@ -241,6 +656,7 @@ impl Gh for GhCli {
                     false
                 }
             };
+            asker.forget_answers();
             let _ = ended_tx.send(ok);
         });
         Ok(Started { lines, ended, kill })
@@ -257,6 +673,7 @@ impl Gh for GhCli {
             cmd.env_remove(var);
         }
         let _ = cmd.status();
+        self.asker(None).forget_answers();
     }
 }
 
@@ -749,8 +1166,199 @@ impl Flows {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/expiring_gh.rs"]
+pub(crate) mod expiring_gh;
+
+#[cfg(test)]
 mod tests {
+    use super::expiring_gh::ExpiringGh;
     use super::*;
+
+    fn cli(fake: &ExpiringGh) -> GhCli {
+        let (program, prefix) = fake.command();
+        GhCli::with_program(program, prefix).with_locks(fake.locks())
+    }
+
+    /// Waits until no renewal of `fake` runs, and says what it counted.
+    async fn settled(fake: &ExpiringGh, refreshes: usize) -> expiring_gh::Report {
+        let started = std::time::Instant::now();
+        loop {
+            let report = fake.report();
+            if report.running == 0 && report.refreshes >= refreshes {
+                return report;
+            }
+            let waited = started.elapsed();
+            assert!(waited < Duration::from_secs(60), "{report:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_is_read_anew_each_time_whether_its_sign_in_renews_or_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ExpiringGh::new(dir.path());
+        fake.sign_in("github.com", "octo", Some(3600));
+        fake.sign_in("ghe.example.com", "octo", None);
+        let gh = cli(&fake);
+        let read = async |host: &str| gh.token(host, "octo").await.unwrap();
+
+        let first = read("github.com").await;
+        assert_eq!(first.as_str(), fake.kept_token("github.com", "octo"));
+        assert_eq!(read("github.com").await, first);
+        // Expired: gh renews it, and gives the new one.
+        fake.pass(3600);
+        let second = read("github.com").await;
+        assert_ne!(second, first);
+        assert_eq!(second.as_str(), fake.kept_token("github.com", "octo"));
+        // Signed in again: the next read has that sign-in's token.
+        fake.sign_in("github.com", "octo", Some(3600));
+        let third = gh.token_blocking("github.com", "octo").unwrap();
+        assert_ne!(third, second);
+        assert_eq!(third.as_str(), fake.kept_token("github.com", "octo"));
+
+        // An older gh, or one signed in for good, says the same thing and renews nothing.
+        fake.set("expiring_credentials", Value::Null);
+        let lasting = read("ghe.example.com").await;
+        fake.pass(1_000_000);
+        assert_eq!(read("ghe.example.com").await, lasting);
+
+        let report = fake.report();
+        assert_eq!((report.asked, report.refreshes), (6, 1), "{report:?}");
+        assert_eq!((report.no_refresh, report.killed), (0, 0), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_cant_be_renewed_says_why_and_never_shows_a_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ExpiringGh::new(dir.path());
+        fake.sign_in("github.com", "octo", Some(3600));
+        fake.refuse("github.com", "octo");
+        let gh = cli(&fake);
+        let token = gh.token("github.com", "octo").await.unwrap();
+        assert_eq!(format!("{token:?}"), "GhToken(..)");
+
+        fake.pass(3600);
+        // The fake's error names the token it couldn't renew.
+        let refused = gh.token("github.com", "octo").await.unwrap_err();
+        assert!(matches!(refused, NoToken::NotSignedIn { .. }), "{refused}");
+        let said = format!("{refused} {refused:?}");
+        assert!(
+            said.starts_with("no GitHub CLI token for octo on github.com (failed to refresh ")
+                && said.contains(
+                    "bad_refresh_token); sign that account in with: gh auth login \
+                                  --hostname github.com"
+                )
+                && !said.contains(token.as_str()),
+            "{said}"
+        );
+        // It is listed as an account that isn't signed in fine.
+        assert_eq!(gh.accounts().await.unwrap(), []);
+
+        fake.sign_in("github.com", "octo", Some(3600));
+        let again = gh.token("github.com", "octo").await.unwrap();
+        assert_eq!(again.as_str(), fake.kept_token("github.com", "octo"));
+
+        let missing =
+            GhCli::with_program(dir.path().join("missing"), Vec::new()).with_locks(fake.locks());
+        let missing = missing.token("github.com", "octo").await.unwrap_err();
+        assert!(matches!(missing, NoToken::NotRun(_)), "{missing}");
+    }
+
+    #[test]
+    fn a_credential_of_no_known_format_isnt_repeated_from_ghs_error() {
+        for secret in [
+            "0123456789abcdef0123456789abcdef01234567",
+            "r1-AbCdEfGhIjKlMnOpQrStUvWx_yz",
+        ] {
+            let said = format!("failed to refresh {secret}: bad_refresh_token (HTTP 401)\n");
+            assert_eq!(
+                said_on_stderr(said.as_bytes(), ""),
+                "failed to refresh [REDACTED]: bad_refresh_token (HTTP 401)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_renewal_is_left_to_finish_when_its_caller_is_cancelled_or_stops_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ExpiringGh::new(dir.path());
+        fake.sign_in("github.com", "octo", Some(3600));
+        fake.set("slow_ms", 3000.into());
+        let gh = Arc::new(cli(&fake));
+
+        // Cancelled once gh renews.
+        fake.pass(3600);
+        let caller = tokio::spawn({
+            let gh = gh.clone();
+            async move { gh.token("github.com", "octo").await }
+        });
+        while fake.report().running == 0 {
+            assert!(!caller.is_finished());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        let report = settled(&fake, 1).await;
+        assert_eq!((report.refreshes, report.killed), (1, 0), "{report:?}");
+        let kept = fake.kept_token("github.com", "octo");
+        let token = gh.token("github.com", "octo").await.unwrap();
+        assert_eq!(token.as_str(), kept);
+
+        // Past its wait. A caller behind it that stops waiting too never asks gh.
+        fake.pass(3600);
+        let asked = fake.report().asked;
+        let impatient = cli(&fake).with_wait(Duration::from_millis(1500));
+        let (first, second) = tokio::join!(impatient.token("github.com", "octo"), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let wait = Duration::from_millis(100);
+            let behind = cli(&fake).with_wait(wait);
+            behind.token("github.com", "octo").await
+        });
+        for gave_up in [first, second] {
+            let gave_up = gave_up.unwrap_err();
+            assert!(
+                matches!(gave_up, NoToken::StillAnswering { .. }),
+                "{gave_up}"
+            );
+        }
+        let report = settled(&fake, 2).await;
+        assert_eq!((report.refreshes, report.killed), (2, 0), "{report:?}");
+        let token = gh.token("github.com", "octo").await.unwrap();
+        assert_ne!(token.as_str(), kept);
+        let report = fake.report();
+        assert_eq!(report.asked, asked + 2, "{report:?}");
+        assert_eq!((report.refreshes, report.overlaps), (2, 0), "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn the_accounts_and_the_tokens_are_read_in_turn_so_no_two_renew_one_sign_in_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ExpiringGh::new(dir.path());
+        fake.sign_in("github.com", "octo", Some(3600));
+        fake.sign_in("github.com", "alice", Some(3600));
+        fake.set("slow_ms", 300.into());
+        fake.pass(3600);
+        let gh = cli(&fake);
+        let (accounts, octo, alice, active) = tokio::join!(
+            gh.accounts(),
+            // An account's name is the same however it is written.
+            gh.token("github.com", "Octo"),
+            gh.token("github.com", "alice"),
+            gh.active_token("github.com"),
+        );
+        let accounts = accounts.unwrap();
+        let listed: Vec<_> = accounts.iter().map(|a| (&*a.login, a.active)).collect();
+        assert_eq!(listed, [("alice", false), ("octo", true)]);
+        assert!(accounts[1].has_scope("repo"), "{accounts:?}");
+        let kept = fake.kept_token("github.com", "octo");
+        assert_eq!(octo.unwrap().as_str(), kept);
+        assert_eq!(active.unwrap().as_str(), kept);
+        let kept = fake.kept_token("github.com", "alice");
+        assert_eq!(alice.unwrap().as_str(), kept);
+        let report = fake.report();
+        assert_eq!((report.asked, report.refreshes), (4, 2), "{report:?}");
+        assert_eq!((report.overlaps, report.no_refresh), (0, 0), "{report:?}");
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Run {

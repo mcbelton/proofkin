@@ -550,7 +550,7 @@ impl PrepareJob {
             return Ok(None);
         }
         let hub = match boss_hub(&self.profile, &self.host, &self.slug).await? {
-            BossHub::Account(hub) => hub,
+            BossHub::Account(hub) => *hub,
             // The card names each it would have asked, and why it asks none: also one that
             // hasn't proven its account, which the boss can't check without its own there.
             BossHub::NoAccount(why) => {

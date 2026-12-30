@@ -21,7 +21,7 @@ pub(super) struct GithubFound {
 
 /// Works [`GithubFound`] out for `profile`, on a refresh's blocking thread.
 fn github_found(profile: &Profile) -> GithubFound {
-    use crate::github::{RepoStore, gh_accounts, task_branches};
+    use crate::github::{RepoStore, task_branches};
     let repos = RepoStore::load(&profile.repos_path())
         .map(|store| store.repos)
         .unwrap_or_default();
@@ -34,15 +34,24 @@ fn github_found(profile: &Profile) -> GithubFound {
         found
     });
     GithubFound {
-        accounts: json!(gh_accounts()),
+        accounts: json!(kept_gh_accounts()),
         branches,
     }
+}
+
+/// The GitHub CLI's accounts for a refresh's work: the cards' refreshes for their age share gh's
+/// answer. A state made with it has [`forget_gh_accounts`] run before it catches up with a change.
+///
+/// [`forget_gh_accounts`]: crate::github::forget_gh_accounts
+pub(super) fn kept_gh_accounts() -> Vec<crate::gh_auth::GhAccount> {
+    crate::github::kept_gh_accounts(cached::age_limit(GITHUB_MAX_AGE))
 }
 
 /// `GET /api/github`'s kept state for `profile`.
 pub(super) fn github_cache(profile: &Profile) -> Cached<GithubFound> {
     let profile = profile.clone();
     Cached::new(GITHUB_MAX_AGE, move || github_found(&profile))
+        .before_catching_up(crate::github::forget_gh_accounts)
 }
 
 /// What `GET /api/tracker` needs slow work for (#3180): the trackers' details and the runs
@@ -50,11 +59,19 @@ pub(super) fn github_cache(profile: &Profile) -> Cached<GithubFound> {
 /// account has a token (`gh auth token`). An error is the server's, as the request answers it.
 pub(super) type TrackerFound = Result<Value, String>;
 
+/// Whether gh has a token for `profile`'s GitHub account.
+async fn signed_in(profile: &Profile) -> bool {
+    match profile.github() {
+        Ok(account) => account.token().await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Works [`TrackerFound`] out for `profile`, on a refresh's blocking thread.
 fn tracker_found(profile: &Profile) -> TrackerFound {
     cached::block_on(async {
         let profile = profile.reload()?;
-        let signed_in = profile.github().is_ok();
+        let signed_in = signed_in(&profile).await;
         let (main, tasks, other) = tokio::try_join!(
             tracker_details(&profile, Slot::Main),
             tracker_details(&profile, Slot::Tasks),
@@ -638,7 +655,7 @@ pub(super) async fn link_tracker(
     tracker_changed(&s).await;
     Ok(Json(json!({
         "linked": Slot::Main.path(&profile).is_file() || Slot::Main.boards_path(&profile).is_file(),
-        "signed_in": profile.github().is_ok(),
+        "signed_in": signed_in(&profile).await,
         "tracker": main.map(|prepared| prepared.info()),
         "tasks": tasks.map(|prepared| prepared.info()),
     })))

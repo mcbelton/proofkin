@@ -3,6 +3,11 @@
 //! peers as a folder with a git worktree per task), keeps them in sync, pushes the
 //! branches agents' tasks committed to (`p2p/...`) and opens pull requests.
 //!
+//! An account's token is asked of the GitHub CLI when each call, push or fetch starts, never
+//! before ([`AccountToken`]): gh renews an expired one as it answers. Its answer serves only
+//! the calls that wait for it then, so a new sign-in is used by the next call. If GitHub refuses
+//! the token, gh is asked again and the call made once more.
+//!
 //! The token never appears on a command line or in the clone's `.git/config`: git
 //! gets it as an HTTP header through `GIT_CONFIG_*` environment variables (like
 //! `actions/checkout`), and the GitHub CLI through `GH_TOKEN`.
@@ -16,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+use crate::gh_auth::GhCli;
 use crate::profile::{DEFAULT_GITHUB_HOST, INHERITED_CREDENTIAL_VARS, validate_name};
 use crate::protocol::ReadyPullRequest;
 use crate::pulls::{ChecksVerdict, ChecksWait, ci, reviews};
@@ -57,11 +63,99 @@ pub(crate) use transient::{
     unparsable_json, unreadable,
 };
 
+/// An account of GitHub: the calls, pushes and fetches made with it run as `user`, and fail
+/// when there is no token for it. No other account's is used instead.
 #[derive(Clone)]
 pub struct GithubCredentials {
     pub user: String,
     pub host: String,
-    pub token: String,
+    pub token: AccountToken,
+}
+
+/// Where the token of a [`GithubCredentials`] comes from.
+#[derive(Clone)]
+pub enum AccountToken {
+    /// A token the owner gave Proofkin, used as it is.
+    Given(String),
+    /// The account's sign-in to this GitHub CLI, asked for each use.
+    Gh(GhCli),
+}
+
+impl AccountToken {
+    /// The token of `user` on `host`, for one use: ask again for the next. gh renews an
+    /// expired one before it answers.
+    pub async fn read(&self, host: &str, user: &str) -> Result<String> {
+        match self {
+            Self::Given(token) => Ok(token.clone()),
+            Self::Gh(gh) => Ok(gh.token(host, user).await?.into_string()),
+        }
+    }
+
+    /// What `call` gets with the token of `user` on `host`. If that says the token was
+    /// `refused`, gh is asked again and `call` runs once more, also when gh gives the same
+    /// token. One the owner gave isn't tried again.
+    pub(crate) async fn call<T, Fut>(
+        &self,
+        host: &str,
+        user: &str,
+        refused: impl Fn(&T) -> bool,
+        mut call: impl FnMut(String) -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        let answer = call(self.read(host, user).await?).await?;
+        if matches!(self, Self::Given(_)) || !refused(&answer) {
+            return Ok(answer);
+        }
+        crate::gh_auth::refused();
+        call(self.read(host, user).await?).await
+    }
+}
+
+/// Whether GitHub refused the token of the gh command that gave `out` (401).
+pub(crate) fn token_refused(out: &Output) -> bool {
+    if out.status.success() {
+        return false;
+    }
+    let first = out.stdout.split(|b| *b == b'\n').next().unwrap_or_default();
+    let first = String::from_utf8_lossy(first);
+    let mut words = first.split_whitespace();
+    let answered =
+        words.next().is_some_and(|w| w.starts_with("HTTP/")) && words.next() == Some("401");
+    answered || String::from_utf8_lossy(&out.stderr).contains("HTTP 401")
+}
+
+impl From<String> for AccountToken {
+    fn from(token: String) -> Self {
+        Self::Given(token)
+    }
+}
+
+impl From<&str> for AccountToken {
+    fn from(token: &str) -> Self {
+        Self::Given(token.to_owned())
+    }
+}
+
+impl PartialEq for AccountToken {
+    /// Whether both give one account the same token.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Given(ours), Self::Given(theirs)) => ours == theirs,
+            (Self::Gh(_), Self::Gh(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for AccountToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Given(_) => "<redacted>",
+            Self::Gh(_) => "<asked of gh>",
+        })
+    }
 }
 
 impl std::fmt::Debug for GithubCredentials {
@@ -69,7 +163,7 @@ impl std::fmt::Debug for GithubCredentials {
         f.debug_struct("GithubCredentials")
             .field("user", &self.user)
             .field("host", &self.host)
-            .field("token", &"<redacted>")
+            .field("token", &self.token)
             .finish()
     }
 }
@@ -181,15 +275,23 @@ pub(crate) fn parse_link(input: &str, profile_host: &str) -> Result<(String, Str
     Ok((host, slug))
 }
 
-/// GitHub CLI accounts signed in on this machine, with their token's scopes.
+/// GitHub CLI accounts signed in on this machine, with their token's scopes. gh renews expired
+/// sign-ins as it lists them, so it is asked in its turn, like for a token.
 pub fn gh_accounts() -> Vec<crate::gh_auth::GhAccount> {
-    let out = std::process::Command::new(gh_program())
-        .args(["auth", "status", "--json", "hosts"])
-        .stdin(Stdio::null())
-        .output();
-    let Ok(out) = out else { return Vec::new() };
-    let hosts: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-    crate::gh_auth::parse_accounts(&hosts)
+    GhCli::new().accounts_blocking().unwrap_or_default()
+}
+
+/// [`gh_accounts`] for the web UI's cards, which look at them often: gh's answer serves them all
+/// for up to `max_age`, 30 seconds at most, or until [`forget_gh_accounts`].
+pub(crate) fn kept_gh_accounts(max_age: Duration) -> Vec<crate::gh_auth::GhAccount> {
+    GhCli::new()
+        .kept_accounts_blocking(max_age)
+        .unwrap_or_default()
+}
+
+/// Has the next [`kept_gh_accounts`] ask gh again.
+pub(crate) fn forget_gh_accounts() {
+    GhCli::new().forget_accounts();
 }
 
 /// The GitHub CLI (`PROOFKIN_GH` overrides it, e.g. for tests).
@@ -242,7 +344,42 @@ impl RawApi {
 }
 
 impl GithubCredentials {
-    pub(crate) fn gh_command(&self) -> Command {
+    /// The account's token as it is now, for one use ([`AccountToken::read`]).
+    pub async fn token(&self) -> Result<String> {
+        self.token.read(&self.host, &self.user).await
+    }
+
+    /// These, once a token for them could be read: for work that shouldn't start without one.
+    /// The token isn't in them: each use asks for it again.
+    pub async fn with_token(self) -> Result<Self> {
+        self.token().await?;
+        Ok(self)
+    }
+
+    /// [`AccountToken::call`] for this account.
+    pub(crate) async fn call<T, Fut>(
+        &self,
+        refused: impl Fn(&T) -> bool,
+        call: impl FnMut(String) -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        self.token.call(&self.host, &self.user, refused, call).await
+    }
+
+    /// What the gh command that `run` runs says. `run` gets one that acts as the account, and
+    /// another with a new token if GitHub refused the first's.
+    pub(crate) async fn with_gh<Fut>(&self, mut run: impl FnMut(Command) -> Fut) -> Result<Output>
+    where
+        Fut: Future<Output = Result<Output>>,
+    {
+        self.call(token_refused, |token| run(self.gh_command(&token)))
+            .await
+    }
+
+    /// A gh command that acts as the account with its `token`, to run now.
+    pub(crate) fn gh_command(&self, token: &str) -> Command {
         let mut cmd = Command::new(gh_program());
         for var in INHERITED_CREDENTIAL_VARS {
             Command::env_remove(&mut cmd, var);
@@ -250,8 +387,8 @@ impl GithubCredentials {
         Command::envs(
             &mut cmd,
             [
-                ("GH_TOKEN", self.token.as_str()),
-                ("GH_ENTERPRISE_TOKEN", self.token.as_str()),
+                ("GH_TOKEN", token),
+                ("GH_ENTERPRISE_TOKEN", token),
                 ("GH_HOST", self.host.as_str()),
                 ("GH_PROMPT_DISABLED", "1"),
             ],
@@ -466,5 +603,34 @@ mod tests {
             token: "s3cret".into(),
         };
         assert!(!format!("{creds:?}").contains("s3cret"));
+    }
+
+    /// GitHub may refuse a token it takes again a moment later.
+    #[tokio::test]
+    async fn a_refused_call_is_made_once_more_also_with_the_same_token_of_ghs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = crate::gh_auth::expiring_gh::ExpiringGh::new(dir.path());
+        fake.sign_in("github.com", "octo", None);
+        let (program, prefix) = fake.command();
+        let gh = GhCli::with_program(program, prefix).with_locks(fake.locks());
+        let calls = async |token: &AccountToken, refusals: usize| {
+            let mut tokens = Vec::new();
+            let call = |token| {
+                tokens.push(token);
+                let status = if tokens.len() > refusals { 200 } else { 401 };
+                async move { Ok(status) }
+            };
+            let refused = |status: &i32| *status == 401;
+            let status = token.call("github.com", "octo", refused, call).await;
+            (status.unwrap(), tokens)
+        };
+        let same = vec![fake.kept_token("github.com", "octo"); 2];
+        let from_gh = AccountToken::Gh(gh);
+        assert_eq!(calls(&from_gh, 1).await, (200, same.clone()));
+        assert_eq!(calls(&from_gh, usize::MAX).await, (401, same));
+        assert_eq!(fake.report().asked, 4);
+        let given = AccountToken::from("s3cret");
+        let once = vec!["s3cret".to_owned()];
+        assert_eq!(calls(&given, usize::MAX).await, (401, once));
     }
 }

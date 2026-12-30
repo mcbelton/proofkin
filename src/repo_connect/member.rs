@@ -28,6 +28,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use super::linked_on;
+use crate::gh_auth::NoToken;
 use crate::github::Repo;
 use crate::profile::{Profile, validate_name};
 use crate::repo_account::{Checked, Cli, CredentialStore, RepoAccount, RepoHost, RepoRef};
@@ -440,20 +441,18 @@ async fn signed_in(cli: &Cli, ask: &CloneAsk) -> Result<()> {
         }
         (RepoAccount::GhAuth { user }, RepoHost::Github) => {
             let host = &repo.host;
-            let mut cmd = cli.command(&["auth", "token", "--user", user, "--hostname", host]);
-            let out = cli.run(&mut cmd).await.map_err(|e| {
-                anyhow!(
+            match cli.gh_cli().token(host, user).await {
+                Ok(_) => Ok(()),
+                Err(NoToken::NotRun(e)) => bail!(
                     "the GitHub CLI doesn't run there ({e:#}): install it, run `gh auth login \
                      --hostname {host}` as {user}, then Connect again"
-                )
-            })?;
-            if !out.status.success() || out.stdout.trim_ascii().is_empty() {
-                bail!(
+                ),
+                Err(NoToken::NotSignedIn { .. }) => bail!(
                     "gh isn't signed in to {host} as {user}: run `gh auth login --hostname \
                      {host}` there as {user}, then Connect again"
-                );
+                ),
+                Err(e @ NoToken::StillAnswering { .. }) => bail!("{e}"),
             }
-            Ok(())
         }
         (RepoAccount::GithubToken | RepoAccount::AzureToken, _) => bail!(
             "{repo} uses a token, which Proofkin doesn't send to other machines: connect it \

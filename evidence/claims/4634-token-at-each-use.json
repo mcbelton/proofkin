@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "GH-TOKEN-EACH-USE",
+      "area": "github",
+      "claim": "The profile's GitHub account holds which account to ask gh for, not a token: each GitHub call and each push, also a push tried again, reads the token from gh as it starts. So a run that outlives its token goes on with the one gh renewed, and a new sign-in is used by the next call and push without a restart. When gh can't renew the sign-in, the call and the push fail with the account and the command that signs it in again, and never show the token.",
+      "tests": [
+        "gh_token::a_token_that_expires_between_two_calls_of_a_run_is_renewed_for_the_second",
+        "gh_token::a_push_after_the_token_expired_uses_the_renewed_one_also_when_it_is_tried_again",
+        "gh_token::a_new_sign_in_is_used_by_the_next_call_and_push_without_a_restart",
+        "gh_token::a_sign_in_gh_cant_renew_fails_the_call_and_the_push_with_how_to_sign_in_again"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-REPOSITORY-ACCOUNT",
+      "area": "github",
+      "claim": "A repository connected to a gh auth account of its own reads that account's token from gh at each call and push too, so it is renewed the same way. When gh has no token for it, the call and the push fail naming it, and the profile's own account isn't used in its place.",
+      "tests": [
+        "gh_token::a_repository_accounts_token_is_renewed_and_never_replaced_by_the_profiles"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-FORWARD",
+      "area": "github events",
+      "claim": "gh webhook forward keeps the token it started with, so while one runs with a token from gh, Proofkin asks gh every 10 minutes for the token of the account that reaches the repository, and renews the forward once gh gives another, ending the old one first. It keeps only a hash of the token to compare. While gh gives the same token, or none, the forward runs on until its daily renewal.",
+      "tests": [
+        "lib::github_events::forward::a_forward_is_renewed_once_gh_gives_another_token_than_it_started_with",
+        "lib::github_events::forward::a_forwards_token_mark_changes_when_gh_renews_its_accounts_token"
+      ]
+    }
+  ]
+}

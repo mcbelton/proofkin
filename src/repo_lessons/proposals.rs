@@ -763,7 +763,11 @@ pub async fn tend_all(
     if !pending_in(profile, &repos, now) {
         return;
     }
-    match profile.github() {
+    let account = match profile.github() {
+        Ok(creds) => creds.with_token().await,
+        Err(error) => Err(error),
+    };
+    match account {
         Ok(creds) => {
             let github = Account::new(creds);
             tend_each(None, &github, workers, profile, by, now, &notice, &failed).await

@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "GH-TOKEN-READ",
+      "area": "github",
+      "claim": "gh_auth::read_token gives a GitHub CLI account's token as gh gives it and keeps none: only callers that wait for gh at the same time share its answer, so a token gh renewed, or one of a new sign-in, is read by the next call, without a restart, and a sign-in that never expires reads the same. It never passes --no-refresh and looks for no expiry in gh's answer. When GitHub refuses to renew a sign-in, the error gives gh's reason and the command that signs in again. The token shows in neither the error nor Debug output.",
+      "tests": [
+        "lib::gh_auth::a_token_is_read_anew_each_time_whether_its_sign_in_renews_or_not",
+        "lib::gh_auth::a_sign_in_that_cant_be_renewed_says_why_and_never_shows_a_token"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-ONE-RENEWAL",
+      "area": "github",
+      "claim": "The gh auth token and gh auth status calls made through gh_auth take turns under a lock of the machine's for each account (host and login), which agents of different profiles and Proofkin homes share, so two of them never renew one sign-in at once. gh is never ended: it finishes a slow renewal after its caller was cancelled, stopped waiting or ended, and the next reader waits for it, also after the agent that asked was killed. Choosing the profile's GitHub account (proofkin github login) reads its token this way too, and its error never shows a token gh named.",
+      "tests": [
+        "lib::gh_auth::the_accounts_and_the_tokens_are_read_in_turn_so_no_two_renew_one_sign_in_at_once",
+        "lib::gh_auth::a_slow_renewal_is_left_to_finish_when_its_caller_is_cancelled_or_stops_waiting",
+        "gh_token::agents_that_read_one_account_at_once_renew_its_sign_in_once",
+        "gh_token::an_agent_that_ends_leaves_gh_to_renew_and_the_next_reader_waits_for_it",
+        "gh_token::agents_with_other_proofkin_homes_share_the_locks_of_the_users_gh",
+        "gh_token::choosing_the_profiles_account_waits_its_turn_and_never_shows_a_token"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-DOCTOR",
+      "area": "github",
+      "claim": "For a profile that uses a GitHub CLI account, proofkin doctor says, as information and never as a failure, that the agent reads the token from gh each time it uses it, so a new one needs no restart, and what gh's expiring_credentials setting makes of new sign-ins. It says nothing of the setting when gh doesn't know it, never concludes from it that the current sign-in expires, and gives an expiry only when the host sends one in the GitHub-Authentication-Token-Expiration header.",
+      "tests": [
+        "lib::setup::doctor_says_a_gh_account_is_read_fresh_and_its_expiry_only_as_github_gives_it"
+      ]
+    }
+  ]
+}

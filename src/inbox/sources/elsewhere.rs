@@ -453,7 +453,7 @@ async fn github(
     let Some((owner, name)) = batch.repo.slug.split_once('/') else {
         return Err(Stop::failed(format!("{target} isn't owner/repository")));
     };
-    let token = crate::repo_account::token(batch.repo, batch.account, tools.store, tools.gh)
+    let token = crate::repo_account::token_source(batch.repo, batch.account, tools.store, tools.gh)
         .await
         .map_err(|e| Stop::failed(format!("{e:#}")))?;
     let mut numbers: Vec<u64> = batch.wanted.iter().map(|w| w.number).collect();
@@ -480,22 +480,37 @@ async fn github(
         input.as_str(),
         "graphql",
     ];
-    let mut cmd = tools.gh.command(&args);
-    cmd.envs([
-        ("GH_TOKEN", token.as_str()),
-        ("GH_ENTERPRISE_TOKEN", token.as_str()),
-        ("GH_HOST", host),
-    ]);
-    meter.take()?;
-    let out = match tokio::time::timeout(TIMEOUT, tools.gh.run(&mut cmd)).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return Err(failed(format!("{e:#}"))),
-        Err(_) => {
-            return Err(failed(
-                "gh api graphql didn't answer in a minute".to_owned(),
-            ));
+    let failed = &failed;
+    let ask = |token: String| {
+        let taken = meter.take();
+        let mut cmd = tools.gh.command(&args);
+        cmd.envs([
+            ("GH_TOKEN", token.as_str()),
+            ("GH_ENTERPRISE_TOKEN", token.as_str()),
+            ("GH_HOST", host),
+        ]);
+        async move {
+            if let Err(stop) = taken {
+                return Ok(Err(stop));
+            }
+            Ok(
+                match tokio::time::timeout(TIMEOUT, tools.gh.run(&mut cmd)).await {
+                    Ok(Ok(out)) => Ok(out),
+                    Ok(Err(e)) => Err(failed(format!("{e:#}"))),
+                    Err(_) => Err(failed(
+                        "gh api graphql didn't answer in a minute".to_owned(),
+                    )),
+                },
+            )
         }
     };
+    let refused = |out: &Result<std::process::Output, Stop>| {
+        out.as_ref().is_ok_and(crate::github::token_refused)
+    };
+    let out = token
+        .call(host, &batch.account.login(), refused, ask)
+        .await
+        .map_err(|e| Stop::failed(format!("{e:#}")))??;
     // gh exits with an error when GraphQL answers errors too, which it prints with the data.
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     let repository = &answer["data"]["repository"];

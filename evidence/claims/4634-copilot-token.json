@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "COPILOT-TOKEN-RENEWED",
+      "area": "github",
+      "claim": "An agent whose Copilot sign-in comes from the GitHub CLI reads its token again before each run, and starts another Copilot CLI when the token isn't the one its CLI started with: after the token expired, near its expiry, when gh renews it, and after a new sign-in, without a restart of the agent. Runs that need another CLI at once share one. A run under way finishes on its own CLI, which ends after it. A token that doesn't change, or doesn't come from gh, causes no replacement, and a frozen CLI is still replaced.",
+      "tests": [
+        "lib::llm::copilot::renewal::a_run_after_the_token_expired_works_without_a_restart",
+        "lib::llm::copilot::renewal::a_cli_whose_token_is_near_its_expiry_is_replaced_before_the_run",
+        "lib::llm::copilot::renewal::a_new_sign_in_is_used_by_the_next_run",
+        "lib::llm::copilot::renewal::a_run_under_way_finishes_on_its_cli_which_ends_after_it",
+        "lib::llm::copilot::renewal::two_runs_at_once_start_one_new_cli",
+        "lib::llm::copilot::renewal::a_token_that_doesnt_expire_causes_no_replacement",
+        "lib::llm::copilot::renewal::a_token_that_isnt_from_gh_is_not_renewed_and_a_frozen_cli_is_still_replaced"
+      ]
+    },
+    {
+      "id": "COPILOT-TOKEN-RECOVERY",
+      "area": "github",
+      "claim": "A run whose gh-backed Copilot credentials are refused, when its session is created or while its model works, goes on once on another CLI with the token gh gives then: in its session, or from the start in the same folder, with its images, if the session can't be resumed. If they are refused again, it fails with the first sign-in error and isn't tried again. If gh can't be read, a CLI that works is kept, and why is told only when the run fails. A quota, policy, rate limit, model or network error starts no other CLI and reads as before.",
+      "tests": [
+        "lib::llm::copilot::renewal::a_token_refused_in_the_middle_of_a_run_is_recovered_once",
+        "lib::llm::copilot::renewal::a_run_that_starts_again_on_another_cli_keeps_its_images",
+        "lib::llm::copilot::renewal::a_fresh_token_refused_too_fails_with_the_sign_in_error_and_no_further_retry",
+        "lib::llm::copilot::renewal::a_failed_read_from_gh_keeps_a_cli_that_works_and_is_told_only_if_the_run_fails",
+        "lib::llm::copilot::renewal::only_an_authorization_error_starts_another_cli"
+      ]
+    }
+  ]
+}

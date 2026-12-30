@@ -730,7 +730,10 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
         }
     }
     // SAFETY: this test binary has a single test, so nothing reads the environment concurrently.
-    unsafe { std::env::set_var("PROOFKIN_GH", &fake) };
+    unsafe {
+        std::env::set_var("PROOFKIN_GH", &fake);
+        std::env::set_var("PROOFKIN_TEST_GH_LOCKS", tmp.path().join("gh-locks"));
+    }
     let body = "Made by agents.\n\nIncludes signed evidence.\n";
     let pr = creds
         .create_pr(&repo, "p2p/boss/1-1", "Add the feature", body)

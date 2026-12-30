@@ -1,7 +1,7 @@
 //! Installing the Node bridge on machines without the source code, and `doctor`
 //! checks of everything an agent needs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::agent::{Agent, AgentConfig};
+use crate::gh_auth::GhCli;
 use crate::llm::Provider;
 use crate::llm::copilot::find_copilot_cli;
 use crate::mcp_preset::devbox::Install;
 use crate::mcp_preset::{AzAccount, McpPreset};
-use crate::profile::{Profile, SecretStore, data_root};
+use crate::profile::{CopilotAuth, GithubAuth, Profile, SecretStore, data_root};
 use crate::protocol::{ShareTool, ShareToolchain, ToolchainOrigin};
+use crate::repo_account::RepoAccount;
 use crate::shares::Share;
 use crate::toolchain::{CiHistory, Status as RustStatus};
 
@@ -227,7 +229,11 @@ async fn github_policy_ready(profile: &Profile) -> Result<bool> {
         );
         return Ok(true);
     }
-    let creds = match profile.github() {
+    let account = match profile.github() {
+        Ok(creds) => creds.with_token().await,
+        Err(error) => Err(error),
+    };
+    let creds = match account {
         Ok(creds) => creds,
         Err(error) => return Ok(report(false, "github account", format!("{error:#}"))),
     };
@@ -1641,14 +1647,77 @@ fn machine_lines(
     [line("device", &device), line("devbox", &devbox)]
 }
 
+/// Doctor's lines on the GitHub CLI accounts of `profile` (a digital worker's owner's), none
+/// without one: that its agent asks gh for the token each time, with the token's expiry when
+/// the account's host says one, and gh's setting for new sign-ins, when gh knows it. They are
+/// for information: what gh or GitHub doesn't say doesn't make the machine unready. `said`
+/// keeps what was found of each account, as profiles share them.
+async fn gh_account_lines(
+    profile: &Profile,
+    gh: &GhCli,
+    said: &mut BTreeMap<(String, String), String>,
+) -> Vec<String> {
+    let Ok(owner) = profile.account_profile() else {
+        return Vec::new();
+    };
+    let mut accounts = BTreeSet::new();
+    if let Some(GithubAuth::Gh { user, host }) = &owner.config.github {
+        accounts.insert((host.to_lowercase(), user.clone()));
+    }
+    if let Some(CopilotAuth::Gh { user, host }) = &owner.config.copilot {
+        accounts.insert((host.to_lowercase(), user.clone()));
+    }
+    for kept in crate::repo_account::kept_github_accounts(&owner).unwrap_or_default() {
+        if let RepoAccount::GhAuth { user } = kept.account {
+            accounts.insert((kept.repo.host.to_lowercase(), user));
+        }
+    }
+    if accounts.is_empty() {
+        return Vec::new();
+    }
+    let line = |said: &str| format!("  {:<7} {:<14} {said}", "gh", profile.name);
+    let mut lines = Vec::new();
+    for (host, login) in accounts {
+        let key = (host.clone(), login.to_lowercase());
+        if !said.contains_key(&key) {
+            let now = match gh.token(&host, &login).await {
+                Ok(token) => match gh.token_expiry(&host, &token).await {
+                    Some(expiry) => format!("; the token it gives now expires {expiry}"),
+                    None => String::new(),
+                },
+                Err(e) => format!("; it gives none now: {e}"),
+            };
+            said.insert(key.clone(), now);
+        }
+        lines.push(line(&format!(
+            "{login} on {host}: this agent reads the token from gh each time it uses it, so a \
+             new one needs no restart{}",
+            said[&key]
+        )));
+    }
+    if let Some(expiring) = gh.expiring_credentials().await {
+        let (setting, new) = if expiring {
+            ("enabled", "expire and are renewed by gh")
+        } else {
+            ("disabled", "don't expire")
+        };
+        lines.push(line(&format!(
+            "expiring_credentials is {setting}: new gh sign-ins on this machine {new} (it says \
+             nothing of the ones gh has)"
+        )));
+    }
+    lines
+}
+
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
 /// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo,
 /// uses its self-hosted relays and lookup, asks GitHub about its linked repositories, and shows
 /// each one's GitHub event subscription (see [`github_events_lines`]). It
 /// checks what the built-in MCP servers the profiles offer need, the Dev Box server's installs
 /// too (see [`built_in_mcp_lines`]), says for each profile whether this machine is
-/// company-managed and its Dev Box (see [`machine_lines`]), and checks the work folders of
-/// `profile`, else of each profile, for this OS (see [`work_folder_lines`]).
+/// company-managed and its Dev Box (see [`machine_lines`]), says of `profile`, else of each
+/// profile, how its GitHub CLI accounts are read (see [`gh_account_lines`]), and checks its
+/// work folders for this OS (see [`work_folder_lines`]).
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let profile = match profile {
         Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
@@ -1800,6 +1869,7 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     } else {
         crate::device::detect().await
     };
+    let (gh, mut gh_said) = (GhCli::new(), BTreeMap::new());
     for name in profiles {
         let check_peers = profile.as_ref().is_none_or(|p| p.name == name);
         let profile = Profile::open(&name)?;
@@ -1820,6 +1890,11 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         );
         for line in machine_lines(&profile, &detected, probe.as_deref()) {
             println!("{line}");
+        }
+        if check_peers {
+            for line in gh_account_lines(&profile, &gh, &mut gh_said).await {
+                println!("{line}");
+            }
         }
         if check_peers && profile.is_running() {
             match Agent::request_running_machines(&profile).await {
@@ -1895,7 +1970,83 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gh_auth::expiring_gh::ExpiringGh;
     use crate::llm::policy::{RustToolchain, tests::link_dir};
+    use crate::repo_account::{Connected, RepoAccounts, RepoRef};
+
+    /// Issue #4634: for information, never a failure.
+    #[tokio::test]
+    async fn doctor_says_a_gh_account_is_read_fresh_and_its_expiry_only_as_github_gives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = ExpiringGh::new(dir.path());
+        fake.sign_in("github.com", "octo", Some(3600));
+        let (program, prefix) = fake.command();
+        let gh = GhCli::with_program(program, prefix).with_locks(fake.locks());
+        let mut boss = Profile::open_in(&dir.path().join("profiles"), "boss").unwrap();
+        boss.save().unwrap();
+        let lines =
+            async |profile: &Profile| gh_account_lines(profile, &gh, &mut BTreeMap::new()).await;
+        assert_eq!(lines(&boss).await, [""; 0], "no gh account");
+
+        boss.config.github = Some(GithubAuth::Gh {
+            user: "octo".into(),
+            host: "github.com".into(),
+        });
+        boss.config.copilot = Some(CopilotAuth::Gh {
+            user: "octo".into(),
+            host: "github.com".into(),
+        });
+        boss.save().unwrap();
+        let read = "  gh      boss           octo on github.com: this agent reads the token from \
+                    gh each time it uses it, so a new one needs no restart";
+        let new_ones = |said: &str| {
+            format!(
+                "  gh      boss           expiring_credentials is {said} (it says nothing of the \
+                 ones gh has)"
+            )
+        };
+        let enabled =
+            new_ones("enabled: new gh sign-ins on this machine expire and are renewed by gh");
+        // 08:00 and an hour.
+        let expires = format!("{read}; the token it gives now expires 2027-01-15 09:00:00 UTC");
+        assert_eq!(lines(&boss).await, [expires.clone(), enabled.clone()]);
+
+        // The setting alone doesn't make the token one that expires.
+        fake.set("sends_expiry", false.into());
+        assert_eq!(lines(&boss).await, [read.to_owned(), enabled.clone()]);
+        // Nor does it make one that expires last.
+        fake.set("sends_expiry", true.into());
+        fake.set("expiring_credentials", "disabled".into());
+        let disabled = new_ones("disabled: new gh sign-ins on this machine don't expire");
+        assert_eq!(lines(&boss).await, [expires.clone(), disabled]);
+        // An older gh doesn't know the setting.
+        fake.set("expiring_credentials", serde_json::Value::Null);
+        assert_eq!(lines(&boss).await, [expires]);
+
+        // A connected repository's account, which gh can't renew: its reason, without a token.
+        fake.sign_in("github.com", "alice", Some(3600));
+        fake.refuse("github.com", "alice");
+        fake.pass(3600);
+        let accounts = RepoAccounts {
+            accounts: vec![Connected {
+                repo: RepoRef::parse("acme/app").unwrap(),
+                account: RepoAccount::GhAuth {
+                    user: "alice".into(),
+                },
+            }],
+        };
+        let kept = serde_json::to_string(&accounts).unwrap();
+        std::fs::write(RepoAccounts::path(&boss.dir), kept).unwrap();
+        let said = lines(&boss).await;
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].contains("alice on github.com: this agent reads the token from gh each time")
+                && said[0].contains("it gives none now: no GitHub CLI token for alice")
+                && !said[0].contains(&fake.kept_token("github.com", "alice")),
+            "{said:?}"
+        );
+        assert_eq!(fake.report().no_refresh, 0);
+    }
 
     #[test]
     fn doctor_shows_the_copilot_environment_for_each_linked_toolchain_home() {

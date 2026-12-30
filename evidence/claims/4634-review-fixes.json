@@ -1,0 +1,63 @@
+{
+  "claims": [
+    {
+      "id": "GH-TOKEN-HELD-BY-GH",
+      "area": "github",
+      "claim": "A gh that answers holds its turn itself from before it starts until it ends, so the next call about its accounts waits for it even when its agent ended right after it started gh. When that hold can't be taken, gh isn't started. A call whose caller has gone stops waiting for its turn and never asks gh.",
+      "tests": [
+        "lib::gh_auth::asking::gh_holds_its_turn_itself_from_its_start_so_the_next_call_waits_for_it",
+        "lib::gh_auth::asking::gh_isnt_started_when_the_next_call_couldnt_tell_that_it_runs",
+        "lib::gh_auth::asking::a_call_whose_caller_has_gone_stops_waiting_for_its_turn"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-SHARED-ANSWER",
+      "area": "github",
+      "claim": "Callers in one agent that want the same gh account's token at once share one answer of gh, and those that wait share the next: 50 at once start one or two gh. A failure goes only to those that waited for it. The lists of gh's accounts the web UI shows share one answer until gh switches account, or a change or a request for a refresh has gh asked again.",
+      "tests": [
+        "lib::gh_auth::shared::fifty_callers_at_once_start_one_or_two_gh_and_share_what_it_says",
+        "lib::gh_auth::shared::a_failure_goes_to_those_that_wait_and_isnt_kept",
+        "lib::gh_auth::shared::the_accounts_are_shared_until_gh_switches_account"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-RENEWAL-SURVIVES-A-STOP",
+      "area": "github",
+      "claim": "An agent that stops waits for the gh that renews a sign-in and starts no other. A service's supervisor that is asked to end asks its agent to end, waits for it and starts no other, and its systemd unit asks only the supervisor, which on Linux then waits for any gh its agents left answering. On Windows, a gh that renews goes on when the supervisor's job ends the agent, and the next agent waits for it.",
+      "tests": [
+        "lib::gh_auth::asking::an_agent_that_stops_waits_for_the_gh_that_renews_and_starts_no_other",
+        {"test": "lib::gh_auth::asking::gh_finishes_when_a_service_ends_its_agent_on_windows", "os": "windows"},
+        "lib::service::supervisor::a_stopped_supervisor_asks_its_agent_to_end_waits_for_it_and_starts_no_other",
+        "lib::service::scheduler::linux_enables_replaces_queries_and_removes_the_user_unit"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-NO-UNKNOWN-SECRET",
+      "area": "github",
+      "claim": "The reason gh gives for a token it couldn't give is told without any word in it of 20 characters or more with a digit, so also without a credential whose format isn't known, such as one of 40 hex digits.",
+      "tests": [
+        "lib::gh_auth::a_credential_of_no_known_format_isnt_repeated_from_ghs_error"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-WHERE-NEEDED",
+      "area": "github",
+      "claim": "Reading a clone's history and fast-forwarding it to what was fetched work when gh gives no token, unless a Git filter would run. Fetching a plugin from the host of the profile's GitHub account fails with gh's reason when the account gives no token, and isn't tried as nobody.",
+      "tests": [
+        "lib::github::git::a_clone_is_read_and_fast_forwarded_when_gh_gives_no_token",
+        "lib::plugins::a_git_fetch_says_when_its_account_gives_no_token"
+      ]
+    },
+    {
+      "id": "COPILOT-TOKEN-RECOVERY-EDGES",
+      "area": "github",
+      "claim": "Credentials refused when a Copilot session is created again without the effort its model refused, or when the models are listed for the owner or to see whether a run's model takes its images, are recovered once on another CLI too. A resumed run is given its task again only if the session's history, read again when that fails, says it hasn't it; if it can't be read, the run fails. A run that no other CLI started for fails with the sign-in error and why none started.",
+      "tests": [
+        "lib::llm::copilot::renewal::a_token_refused_once_the_model_ran_at_its_own_effort_is_recovered",
+        "lib::llm::copilot::renewal::a_token_refused_for_the_models_is_recovered_once",
+        "lib::llm::copilot::renewal::a_resumed_run_gets_its_task_again_only_if_its_history_says_it_hasnt_it",
+        "lib::llm::copilot::renewal::a_refused_run_says_why_no_other_cli_started"
+      ]
+    }
+  ]
+}
