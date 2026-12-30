@@ -284,7 +284,7 @@ impl BoardsRun {
         let Some(task) = self.tasks.get(&step.id).cloned() else {
             return;
         };
-        let kept_by = (m365 && !step.approve && !step.pr).then(|| self.agent.clone());
+        let kept_by = stays_off(step, state, m365).then(|| self.agent.clone());
         let run = run_name(self.info.plan, &self.run_id);
         let (active, closed, back) = (
             self.task_states.in_progress.clone(),

@@ -30,6 +30,7 @@ folder the worker shares. Use your own names.
 - [Slow work and overload](#slow-work-and-overload)
 - [Moving a step to another peer](#moving-a-step-to-another-peer)
 - [Plan check messages](#plan-check-messages)
+- [A schedule that says "done · nothing proven"](#a-schedule-that-says-done--nothing-proven)
 - [After a deploy or upgrade](#after-a-deploy-or-upgrade)
 - [Reaching the web UI remotely](#reaching-the-web-ui-remotely)
 - [Install, sign-in and connection errors](#install-sign-in-and-connection-errors)
@@ -113,6 +114,7 @@ name or number that changes.
 | `attempt 3 of 3: the model is working, going on past the 1 h limit (once)` | The last attempt's model run reached the provider's time limit after changing files, so it goes on once more from where it stopped. The step's checks then decide as usual; a second time-out fails the step. | Wait. If the step fails, split it or give it more `attempts=`. |
 | `attempt 2 of 3: the model is working, told what failed (files it may not change)` | In a `--worktrees` folder, the earlier attempt's work changed files its task may not change, such as a file in `.proofkin/` its step doesn't name; this one is told each and why, to put it back and keep the rest of its work ([more](security-model.md#what-tasks-may-do)). | Wait. If the last attempt leaves one, the step fails with `the model changed files its task may not change` (below). |
 | `attempt 1 of 3: running check test (3 of 4); fmt failed, clippy passed` | The worker runs the step's checks (`verify=`), in order, after the model. | Wait. A check waiting for a check slot counts in the peer's `checks_waiting` ([Slow work](#slow-work-and-overload)). |
+| `Not done: <why>`, or `Its answer doesn't match expect=<pattern>` | The step's model answered, but its last line was `NOT DONE: <why>`, or the answer didn't match the step's `expect=` (the answer follows; `Its answer is empty` when there was none). The steps after it are skipped, and the boss doesn't try the step again or resume the run by itself ([more](plans.md#step-answers)). | Fix what it says, such as a tool that isn't signed in, then [resume the run](#resuming-by-hand). If the work was done, correct the pattern in the plan and run it again. |
 | `the model changed nothing` | The attempt left no change, and a later step builds on this step's work. A model that ran git commit itself, though told not to, still changed what its commits changed: the runtime folds them into the task's one signed commit and its result says so; only commits that end where the step started (a change and its revert) count as nothing. | Make the task clearer, or resume with `--send-back`. |
 | `the patch may not change .proofkin/plan-conventions.md: .proofkin/plan-conventions.md is in .proofkin/, whose plan conventions and skills every later step follows: a task may change it only when its step names the file as one it changes` | The step applies earlier work (`apply=`, `base=`) that changes a file in the repository's `.proofkin/` that neither the step's own words nor those of the steps that made that work (along its own chain, #2795) name as one it changes, or that a step named without changing it in the commit the boss recorded, or that several of those steps changed but not every one named (#2899), so nothing is applied and the step fails. A worker from before #2795 checks the work against the step's own words only. Its model's edits there get the same reason, without the `the patch may not change` start (in the agent's terminal as `copilot: denied …` or `claude: denied …`). A path after *Read first*, *Follow* or *see* doesn't count as one it changes ([more](security-model.md#what-tasks-may-do)). | Name the file as a file it changes in the text of the step that makes that change, then run the plan again. |
 | `the model changed files its task may not change, so none of its work was committed: .proofkin/skills/x.md is in .proofkin/, whose plan conventions and skills every later step follows: a task may change it only when its step names the file as one it changes` | In a `--worktrees` folder, the task's model changed a file in the repository's `.proofkin/` that the step's own words don't name as one it changes, past its file tools: with a shell command, through Codex, or in a commit of its own. All of a task's work is checked before it is committed: while the task has attempts left, the next one is told each such file and why, to put it back and keep the rest of its work. Once its last attempt leaves one, the step fails, naming each such file (the first 20), and none of its work is committed, not even as unfinished work. A file no task may write (`<path> may contain credentials`, `<path> is tool configuration that could run code; edit it yourself`) or a link (`<path> is a symbolic link or submodule, which a task may not commit`) fails it the same way ([more](security-model.md#what-tasks-may-do)). | If the step should change the file, name it in the step's text as a file it changes, then run the plan again. Otherwise tell the step to leave it alone. |
@@ -227,7 +229,17 @@ It never resumes on its own:
 - checks that ran and failed;
 - rejected sign-offs;
 - cancelled runs;
-- work a model says it can't do;
+- work a model says it can't do: its answer's last line is `NOT DONE: <why>`, or the answer
+  doesn't match the step's `expect=` ([a step that fails on its answer](plans.md#step-answers)).
+  The step's card says **Failed**, with the model's reason (`Not done: <why>`, or `Its answer
+  doesn't match expect=<pattern>` and the answer, secrets redacted); the steps after it are
+  skipped. A scheduled run fails the same way: the schedule's card says **Failed** and
+  `last_status` is `failed` in `GET /api/schedules`, so the next run still starts on time.
+  Read the reason, fix what it names (a tool that isn't signed in, a folder the model
+  couldn't read, a step's words that left out what it needed), then use **Resume…** or let the
+  schedule's next run try again. If the work was done and the answer only worded it
+  differently, change the step's `expect=` instead. For a scheduled plan, see also
+  [a schedule that says "done · nothing proven"](#a-schedule-that-says-done--nothing-proven);
 - a plan with `resume: off` in its text;
 - any run while automatic resumes are off (`proofkin plans auto-resume off --profile boss`,
   or the **Plans** card).
@@ -2117,7 +2129,37 @@ The plan check runs as you type in the web UI and before a plan starts.
 | `belton-devbox-ai is a personal machine, and folder 'app' there is a work repository (it is on GitHub Enterprise, contoso.ghe.com): work repositories stay on managed machines. Pin the step to a member on a managed machine.` On a machine not known to be managed it says `belton-devbox-ai is a machine not known to be managed, and …` and ends ``…Pin the step to a member on a managed machine, or, if belton-devbox-ai's machine is company-managed, run `proofkin agent device managed` there and start its agent again.`` For a step with Microsoft 365 content it says `…, and the step carries Microsoft 365 content: Microsoft 365 content stays on managed machines.`; for a step or sign-off given the results of a step in a work repository's folder, `…, and the step is given the results of step 'build' in folder 'app', a work repository's (it is on GitHub Enterprise, contoso.ghe.com): work repositories stay on managed machines.` | An error: the step is pinned to a member whose machine isn't company-managed, in a folder there that is a [work repository's](work-repositories.md#what-makes-a-repository-a-work-repository), it is given the results of a step in one (directly or through other steps, whatever its own folder), or it carries [Microsoft 365 content](work-repositories.md#microsoft-365-content). A fallback (`or #squad`) doesn't help: the pinned member is still refused. Pin the step to a member on a managed machine, or send it to a squad, whose placement skips such members. If the machine is company-managed, run `proofkin agent device managed --profile <its profile>` there, start its agent again, and check the plan again. |
 | `no online member of #devs that can run it is on a managed machine: belton-devbox-ai skipped: a personal machine; work repositories stay on managed machines` | An error: the step goes to #devs (or `#any`) in a work repository's folder, it is given the results of a step in one, or it carries Microsoft 365 content, and every online member that can run it is on a machine that isn't company-managed, so placement would skip each. Bring a member on a managed machine online, add one to the squad, or, if a member's machine is company-managed, run `proofkin agent device managed --profile <its profile>` there and start its agent again. |
 | `Reading an old copy of folder 'shop' (acme/shop): its clone in /home/alice/.proofkin-repos/alice/shop stays at commit 1a2b3c4, made 41 hours ago, not brought up to date with its repository: the update would overwrite its local changes` | A warning (`old_clone`): the boss couldn't bring its clone of the folder's repository up to date, so it read the clone's plan conventions and skills as they are. The plan still runs. In the clone, do what the reason says: stash the local changes (`git stash`); switch back to the linked branch (`it has branch … checked out, not main`); push the commits the repository hasn't, or move them to another branch (`its main has 2 commits the repository's hasn't`). For `couldn't fetch the repository's main`, check that the repository's host can be reached and that its account works: `proofkin github status --profile alice` names the profile's GitHub account, and a repository connected to an account of its own (on Azure Repos, every one) uses that account ([Repository accounts](repository-accounts.md#after-it-is-connected)). For `a task works in it now`, wait for the task to end. The next check brings the clone up to date ([the boss's linked clones](lifecycle.md#linked-clones)). |
+| `nothing in this plan can tell a run that did its work from one that didn't: add expect= to its step` | A warning on a scheduled plan with no claims and no `expect=`: a model that couldn't do its work still answers, so its step ends done and each run would count as done. Add `expect=*word*` to the step, naming a word only its finished answer says, and say in its text to answer with it ([more](#a-schedule-that-says-done--nothing-proven)). |
+| `expect=` is refused, or its message says the pattern must match the whole answer | `expect=` is for steps a model runs, once, with one word and no spaces ([more](plans.md#step-answers)). A pattern without any `*` takes only the whole answer: write `expect=*word*` to find a word anywhere in it. |
 | `it asks to change a path no task may change: config/.env.local may contain credentials. If it only reads or mentions the path, name it after "Read first:", "Follow" or "see"` | An error on a model step, so the plan doesn't start: its own words ask to change a path no task may change wherever it runs, and the reason is the one its task would be given: `<path> may contain credentials` (`.env` or a `.env.*` file, `*.pem`, an SSH key such as `id_ed25519` or anything under `.ssh`, in `.proofkin/` too), `<path> is tool configuration that could run code; edit it yourself` (`.git/hooks/pre-commit`, `.git/config` and the rest of `.git/`, `.vscode/`, `.github/hooks/`, `.mcp.json`, `.gitmodules` and the like) or `<path> is outside the workspace` (an absolute path, `~/…`, or a path `..` leads out of its folder). Such a name counts with or without an extension (#2443). The check counts the files a step changes as the overlap warnings do: a path counts only in a sentence that says the step changes it (*Change*, *Add … to*, *Edit*, *Remove … from* or *Create*, or a list under one), not where it says not to change it (*don't change X*, *leave X as it is*) or cites it (*as X asks*). If the step only reads or mentions the path (a test that `.proofkin/x.pem` stays refused, or *add `.env` to .gitignore*, say), put it after *Read first:*, *Follow* or *see*; otherwise make that change yourself, as no task may. A file in `.proofkin/` that isn't a credential file passes once the step names it as a file it changes ([more](security-model.md#what-tasks-may-do)). |
+
+## A schedule that says "done · nothing proven"
+
+A scheduled run whose plan has no `claim:` lines, and whose steps all ended done, shows
+**done · nothing proven** on the schedule's card, in its past runs and in **Last run**, and
+`unverified` as `last_status` and as the `status` of its entry in `recent_runs` in
+`GET /api/schedules`. It is neither passed nor failed, and a schedule whose claims were
+proven stays **Passed**. It says that nothing in the run could tell whether the steps did
+their work. A step whose model never did its work (a tool it couldn't reach, a folder it
+couldn't read) still answers, so the step ends done.
+
+- **See what a run said.** Open the run's step in **Tasks** (**Show in Tasks** while it runs,
+  its plan after) to read the step's answer. A model that couldn't do its work usually says so
+  there.
+- **Make the step fail on its answer.** Add [`expect=`](plans.md#step-answers) to the
+  plan's step, with a word only a finished answer says, and tell the step's model to answer
+  with it: `check @keeper:work expect=*checked* Read both Dev Boxes, then answer "checked" and
+  what you found`. Write the pattern with a `*` at each end, so a word anywhere in the answer
+  counts. An answer that doesn't match fails the step and the run: the schedule shows
+  **Failed**, and the step's card says why. The model is also told to end its answer with
+  `NOT DONE: <why>` when it couldn't do the work, which fails the step the same way without an
+  `expect=`.
+- **Or prove something.** A plan with a claim that a check or a sign-off proves shows
+  **Passed** when the claim is proven. A scheduled run must end on its own, so a sign-off makes
+  the schedule wait for you ([a run that waits for a person](plans.md#scheduled-plans)).
+- **Change the plan.** **Edit** on the schedule's card, then **Save changes**: the
+  plan check warns while no claim and no `expect=` are there. Runs already saved stay
+  `unverified`; the next run starts with the new plan.
 
 ## After a deploy or upgrade
 

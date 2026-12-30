@@ -978,6 +978,7 @@ impl RunRecord {
             pin: Default::default(),
             os: Vec::new(),
             read_only: false,
+            expect: None,
         };
         // The task as the plan step it amounts to.
         let mut text: String = claims
@@ -1136,9 +1137,10 @@ impl RunRecord {
                     StepState::Failed {
                         evidence: Some(e),
                         error,
+                        judged,
                         peer,
                         ..
-                    } => (e, error, peer.as_ref()),
+                    } => (e, judged.as_ref().unwrap_or(error), peer.as_ref()),
                     _ => return None,
                 };
                 let check = self
@@ -2247,6 +2249,7 @@ mod tests {
             peer: Some("worker".into()),
             error: "Pull request #7 was closed without being merged".into(),
             machine_stop: None,
+            judged: None,
             evidence: Some(shipped(None)),
             verified: true,
             model: None,
@@ -2523,6 +2526,7 @@ mod tests {
                 model: None,
                 note: None,
                 machine_stop: None,
+                judged: None,
             },
         );
         let report = RunRecord::new("boss", "x", text, &plan, &states, 0).render_markdown();
@@ -2884,6 +2888,7 @@ mod tests {
             model_refused: None,
             quota_refused: false,
             timing: Vec::new(),
+            answer: None,
         };
         assert!(RunRecord::worth_keeping(&task, &delivered));
         let mut run = RunRecord::for_task(
@@ -2942,6 +2947,7 @@ mod tests {
             model_refused: None,
             quota_refused: false,
             timing: Vec::new(),
+            answer: None,
         };
         assert!(!RunRecord::worth_keeping(&question, &answer));
         // Without checks, a run's title is its task.

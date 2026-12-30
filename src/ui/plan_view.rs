@@ -1398,6 +1398,7 @@ mod tests {
             model: Some("gpt-5.1 (high reasoning)".into()),
             note: None,
             machine_stop: None,
+            judged: None,
         };
         show_state(&mut task, &failed, 20_000, none);
         assert_eq!(
@@ -1432,6 +1433,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: Some("w1 stopped   before it finished\nthe task".into()),
+            judged: None,
         };
         show_state(&mut task, &stopped, 9_000, none);
         let card = serde_json::to_value(&task.card).unwrap();

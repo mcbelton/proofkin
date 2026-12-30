@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
+use super::answers;
 use super::checking::{
     copilot_version_note, labels_warning, preflight, same_peer_note, supersedes_version_note,
     work_item_version_note,
@@ -36,7 +37,7 @@ use super::placement::{
     folder_queue_card, pause_wait, queued_folder, signed_out, still_branch_here, waits_for_member,
 };
 use super::priority::RunLine;
-use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
+use super::prompts::{Earlier, NOT_DONE_NOTE, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
     PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci, plan_checks,
     pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_sources, reviewers_for, round_provider,
@@ -421,6 +422,7 @@ impl UpgradeWait {
             model: None,
             note: None,
             machine_stop: Some(why),
+            judged: None,
         }
     }
 }
@@ -3469,6 +3471,9 @@ pub(crate) async fn run_plan_reporting(
                         }
                         task.prompt = guarded;
                     }
+                    if step.runs_model() {
+                        task.prompt += NOT_DONE_NOTE;
+                    }
                     if let Some(levels) = step.team {
                         task.team = Some(crate::team::TeamRequest {
                             levels,
@@ -4432,6 +4437,14 @@ pub(crate) async fn run_plan_reporting(
                     }
                     _ => result,
                 };
+                // What its model says of its work, before anything takes it as done (#4569).
+                let (result, judged) = match plan.steps.iter().find(|step| step.id == id) {
+                    Some(step) => {
+                        let remade = holder_waits.remakes.work(&id).is_some();
+                        answers::judge(step, remade, result)
+                    }
+                    None => (result, None),
+                };
                 // How its task ended, and who took it back from its peer to move it, if anyone
                 // did, for the run's ledger (#2267).
                 let taken = match moving.get(&id) {
@@ -4951,7 +4964,7 @@ pub(crate) async fn run_plan_reporting(
                     },
                     Err(e) => StepState::from_error(Some(peer), &e),
                 };
-                let state = gave_up.unwrap_or(state);
+                let state = gave_up.unwrap_or(state).judged_on(judged);
                 // A review told to change nothing whose checks failed on the work it reviews
                 // doesn't end the plan: that work is fixed with what it found, then the review
                 // runs again, for at most FIX_ROUNDS rounds; then its owner chooses (#2531).

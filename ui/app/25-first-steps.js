@@ -2157,6 +2157,10 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
   if (!needs && t.status === "running" && t.pull_request && t.progress?.held_reviews?.length) {
     node.append(heldReviewsNode(t.progress.held_reviews));
   }
+  // Why it failed, before its details are read: a peer or a model may have written it, so as text.
+  if (summary && t.step && t.status === "failed" && t.reason && retry?.kind !== "resumed") {
+    node.append(el("p", { class: "task-meta task-why", text: t.reason }));
+  }
   const retryNode = stepRetryNode(t, retry);
   if (retryNode) node.append(retryNode);
   const addressNode = needs ? null : stepRetryNode(t, addressReviewsChoice(t, t.progress));

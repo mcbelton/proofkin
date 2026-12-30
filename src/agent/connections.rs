@@ -2277,6 +2277,7 @@ async fn run_connection(
                             failed_sign_ins: None,
                             quota: inner.answer_quota(&peer_id, None),
                             timing: None,
+                            answer: None,
                         });
                         continue;
                     };
@@ -2387,6 +2388,7 @@ async fn run_connection(
                             failed_sign_ins: None,
                             quota: None,
                             timing: None,
+                            answer: None,
                         };
                         let _ = tx.send(msg);
                     }
@@ -2496,6 +2498,7 @@ async fn run_connection(
                     failed_sign_ins,
                     quota,
                     timing,
+                    answer,
                 } => {
                     // Where its hourly quota for this agent stands, and whether it refused the
                     // task for it (#2205).
@@ -2591,6 +2594,7 @@ async fn run_connection(
                                 .take(MAX_TIMED_ATTEMPTS)
                                 .map(crate::llm::timing::AttemptTiming::checked)
                                 .collect(),
+                            answer,
                         }),
                     );
                     inner.upgrade_steps_changed(peer_id);
@@ -2976,6 +2980,7 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         failed_sign_ins: None,
         quota: None,
         timing: None,
+        answer: None,
     }
 }
 
@@ -3012,6 +3017,7 @@ impl Inner {
                 failed_sign_ins: served.failed_sign_ins.map(Box::new),
                 quota,
                 timing: (!served.timing.is_empty()).then_some(served.timing),
+                answer: served.answer,
             },
             Err(e) => {
                 // Its provider refused the model at session start (#1963): the task never ran,
@@ -3040,6 +3046,7 @@ impl Inner {
                     failed_sign_ins: None,
                     quota,
                     timing: None,
+                    answer: None,
                 }
             }
         }
@@ -4537,6 +4544,7 @@ pub(super) mod tests {
                     failed_sign_ins: None,
                     quota: None,
                     timing: None,
+                    answer: None,
                 },
             );
         }
@@ -4649,6 +4657,7 @@ pub(super) mod tests {
                 failed_sign_ins: None,
                 quota: None,
                 timing: None,
+                answer: None,
             }
         };
         inner.finish_serving((peer, 1), pull.clone(), result(1, followed));

@@ -1,0 +1,340 @@
+//! What a model step's own answer says of its work (#4569). A model that couldn't do its work
+//! still answers, so its step would end done: here the boss that runs the plan reads the
+//! answer, before it is saved as knowledge, proves a claim or reaches a later step. The step
+//! fails when the answer's last line starts with [`NOT_DONE`], or when it doesn't match the
+//! step's `expect=`. Its peer never learns the pattern: a peer of any release only gets the
+//! step's task.
+
+use anyhow::Result;
+
+use super::{MAX_DEP_CHARS, Step, StepState, cut_text};
+use crate::agent::Delivered;
+use crate::evidence::{EvidenceKind, KEPT_WORK_COMMITTED};
+
+/// How the last line of an answer starts whose model couldn't do its work.
+pub(super) const NOT_DONE: &str = "NOT DONE:";
+
+/// `result` of `step` as its model's answer leaves it: one whose answer fails the step is not
+/// ok, with why as its output, and what it sent back, as its peer signed it, comes with it.
+/// `remade`: the step is made again from its kept work.
+pub(super) fn judge(
+    step: &Step,
+    remade: bool,
+    result: Result<Delivered>,
+) -> (Result<Delivered>, Option<String>) {
+    let Ok(mut delivered) = result else {
+        return (result, None);
+    };
+    // Its kept work committed as it was: no model ran, and the answer that came with that work
+    // was judged when it was made (#2176).
+    let committed =
+        remade && delivered.answer.is_none() && delivered.output.starts_with(KEPT_WORK_COMMITTED);
+    if !step.runs_model() || committed || !answered(&delivered) {
+        return (Ok(delivered), None);
+    }
+    let Some(why) = failure(step.expect.as_deref(), answer(&delivered)) else {
+        return (Ok(delivered), None);
+    };
+    delivered.ok = false;
+    let output = std::mem::replace(&mut delivered.output, why);
+    (Ok(delivered), Some(output))
+}
+
+/// Whether `delivered` holds an answer to judge: its task ran to the end, whatever its checks
+/// said. A result whose evidence isn't its peer's fails for that instead.
+fn answered(delivered: &Delivered) -> bool {
+    let ran = match &delivered.evidence {
+        Some(evidence) => delivered.verified && evidence.kind == EvidenceKind::Task,
+        None => delivered.ok,
+    };
+    ran && !delivered.refused && delivered.stopped.is_none() && delivered.model_refused.is_none()
+}
+
+/// What the model of `delivered` answered, without what its peer wrote around it: where its
+/// peer says it is, else, from an older peer, all of the output before its summary.
+fn answer(delivered: &Delivered) -> &str {
+    let said = delivered
+        .answer
+        .clone()
+        .and_then(|at| delivered.output.get(at))
+        .unwrap_or_else(|| crate::factory::runner::answer_of(&delivered.output));
+    crate::llm::changes::without_summary(said).trim()
+}
+
+/// Why `answer` fails a step whose `expect=` is `expect`, if it does. It holds the model's own
+/// words, so it is redacted.
+fn failure(expect: Option<&str>, answer: &str) -> Option<String> {
+    let answer = answer.trim();
+    let said = if let Some(why) = answer
+        .lines()
+        .next_back()
+        .and_then(|last| last.trim_start().strip_prefix(NOT_DONE))
+    {
+        match crate::redact::redact(why.trim()).0 {
+            why if why.is_empty() => "Not done: its model didn't say why".to_owned(),
+            why => format!("Not done: {}", cut_text(&why, MAX_DEP_CHARS)),
+        }
+    } else {
+        let pattern = expect?;
+        if answer.is_empty() {
+            format!("Its answer is empty: it doesn't match expect={pattern}")
+        } else if matches(pattern, answer) {
+            return None;
+        } else {
+            let answer = crate::redact::redact(answer).0;
+            format!(
+                "Its answer doesn't match expect={pattern}\n\nIts answer:\n\n{}",
+                cut_text(&answer, MAX_DEP_CHARS)
+            )
+        }
+    };
+    Some(said)
+}
+
+/// Whether the whole of `answer` matches `pattern`, letter case ignored: `*` stands for any
+/// text, line breaks included, and every other character for itself.
+fn matches(pattern: &str, answer: &str) -> bool {
+    // Letter by letter, so a letter's lowercase never depends on those around it.
+    let lower = |text: &str| -> String { text.chars().flat_map(char::to_lowercase).collect() };
+    let mut plain = String::new();
+    for c in lower(pattern).chars() {
+        match c {
+            '?' => plain += "[?]",
+            '[' => plain += "[[]",
+            c => plain.push(c),
+        }
+    }
+    crate::llm::policy::wildcard_matches(&plain, &lower(answer))
+}
+
+impl StepState {
+    /// The state of a step its answer failed (see [`judge`]), which keeps `output`, all its peer
+    /// sent back: what its signed evidence is checked against.
+    pub(crate) fn judged_on(mut self, output: Option<String>) -> Self {
+        if let StepState::Failed { judged, .. } = &mut self {
+            *judged = output;
+        }
+        self
+    }
+
+    /// Whether the step's own answer failed it (#4569): nothing the boss does by itself tries it
+    /// again.
+    pub(crate) fn failed_on_answer(&self) -> bool {
+        matches!(
+            self,
+            StepState::Failed {
+                judged: Some(_),
+                ..
+            }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::Evidence;
+    use crate::plan::{NOT_DONE_NOTE, Plan};
+
+    /// What a peer from before answers were marked sends back for a step whose model said
+    /// `answer`: that, then its summary.
+    fn older(answer: &str) -> Delivered {
+        Delivered {
+            ok: true,
+            output: format!("{answer}\n\n---\n**Model** `gpt-5` (copilot)\n"),
+            ..Delivered::default()
+        }
+    }
+
+    /// The step `line` says.
+    fn step(line: &str) -> Step {
+        Plan::parse(line).unwrap().steps.remove(0)
+    }
+
+    /// Why a step with `expect=pattern` fails on `answer`, if it does.
+    fn fails(pattern: &str, answer: &str) -> Option<String> {
+        let step = step(&format!("sync @w1:app expect={pattern} Sync it"));
+        let (result, judged) = judge(&step, false, Ok(older(answer)));
+        let delivered = result.unwrap();
+        assert_eq!(delivered.ok, judged.is_none());
+        judged.map(|output| {
+            assert_eq!(output, older(answer).output, "what its peer sent is kept");
+            delivered.output
+        })
+    }
+
+    #[test]
+    fn a_pattern_matches_the_whole_answer_whatever_its_letter_case() {
+        assert_eq!(fails("done", "done"), None);
+        assert_eq!(fails("DONE", "\nDone \n"), None);
+        assert_eq!(fails("*DÉJÀ*", "All of it, déjà vu"), None);
+        // Without any *, only the whole answer matches.
+        assert!(fails("done", "All done").is_some());
+        assert!(fails("done", "done, all of it").is_some());
+        assert!(fails("done*", "All done").is_some());
+        // *word* finds it in the middle of an answer of several lines.
+        let answer = "I looked at both.\n\nThe calendars are Synced now.\nNothing is left.";
+        assert_eq!(fails("*synced*", answer), None);
+        assert_eq!(fails("i*looked*left.", answer), None);
+        assert!(fails("*failed*", answer).is_some());
+    }
+
+    #[test]
+    fn every_character_but_the_star_stands_for_itself() {
+        for (pattern, matching, other) in [
+            ("a.c", "a.c", "abc"),
+            ("a?c", "a?c", "abc"),
+            ("[ab]", "[ab]", "a"),
+            ("a+", "a+", "aa"),
+            ("(x|y)", "(x|y)", "x"),
+            ("^ok$", "^ok$", "ok"),
+            (r"\d", r"\d", "5"),
+        ] {
+            assert_eq!(fails(pattern, matching), None, "{pattern}");
+            assert!(fails(pattern, other).is_some(), "{pattern} isn't {other}");
+        }
+        assert_eq!(fails("*[done]?*", "It is [DONE]? Yes."), None);
+    }
+
+    #[test]
+    fn a_mismatch_names_the_pattern_then_gives_the_answer_redacted_and_cut() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let why = fails("*synced*", &format!("I can't: {token} is refused.")).unwrap();
+        assert!(
+            why.starts_with("Its answer doesn't match expect=*synced*\n\nIts answer:\n\nI can't: "),
+            "{why}"
+        );
+        assert!(!why.contains(&token), "{why}");
+        // Not its peer's summary, which isn't the model's.
+        assert!(!why.contains("**Model**"), "{why}");
+
+        let long = fails("*synced*", &"no ".repeat(MAX_DEP_CHARS)).unwrap();
+        assert!(long.ends_with("[... truncated]"), "it is cut");
+        assert!(long.chars().count() < MAX_DEP_CHARS + 200);
+    }
+
+    #[test]
+    fn an_empty_answer_never_matches() {
+        for pattern in ["*done*", "*"] {
+            for answer in ["", " \n\n "] {
+                assert_eq!(
+                    fails(pattern, answer).unwrap(),
+                    format!("Its answer is empty: it doesn't match expect={pattern}")
+                );
+            }
+        }
+        // A step that expects nothing may answer nothing.
+        let (result, judged) = judge(&step("sync @w1:app Sync it"), false, Ok(older("")));
+        assert!(result.unwrap().ok && judged.is_none());
+    }
+
+    #[test]
+    fn a_last_line_not_done_fails_the_step_and_the_same_words_earlier_do_not() {
+        let any = step("sync @w1:app Sync it");
+        let why = |answer: &str| {
+            let (result, judged) = judge(&any, false, Ok(older(answer)));
+            judged.map(|_| result.unwrap().output)
+        };
+        assert_eq!(
+            why("I tried twice.\nNOT DONE: the calendar tool is signed out\n\n").as_deref(),
+            Some("Not done: the calendar tool is signed out")
+        );
+        assert_eq!(
+            why("NOT DONE:").as_deref(),
+            Some("Not done: its model didn't say why")
+        );
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let said = why(&format!("NOT DONE: {token} is refused")).unwrap();
+        assert!(!said.contains(&token), "{said}");
+
+        for done in [
+            "NOT DONE: at first.\nThen I signed in, and it is synced.",
+            "I would have said NOT DONE: but it is synced.",
+            "Not done: this line isn't in the words it was told",
+            // An answer that repeats its task isn't one that couldn't do it.
+            NOT_DONE_NOTE,
+        ] {
+            assert_eq!(why(done), None, "{done}");
+        }
+        // It says so whatever the step expects.
+        assert_eq!(
+            fails("*synced*", "Not all is synced.\nNOT DONE: no access").as_deref(),
+            Some("Not done: no access")
+        );
+    }
+
+    #[test]
+    fn what_a_peer_writes_around_the_answer_is_not_judged() {
+        let answer = "The calendar is away.\nNOT DONE: no access";
+        let before = "The first try.\n\nAttempt 2 of 2, after checks failed: test\n\n";
+        let mut delivered = Delivered {
+            ok: true,
+            output: format!("{before}{answer}\n\nA secret was removed.\n\n---\n**Model** `m`\n"),
+            answer: Some(before.len()..before.len() + answer.len()),
+            ..Delivered::default()
+        };
+        let any = step("sync @w1:app Sync it");
+        let judged = |delivered: &Delivered| {
+            let (result, judged) = judge(&any, false, Ok(delivered.clone()));
+            judged.map(|_| result.unwrap().output)
+        };
+        assert_eq!(judged(&delivered).as_deref(), Some("Not done: no access"));
+        // A place that isn't in the output is ignored.
+        delivered.answer = Some(5..usize::MAX);
+        assert_eq!(judged(&delivered), None);
+
+        // The files it changed in a folder without worktrees follow the answer.
+        let changed = "\n\n---\n**Files changed in the workspace (1):**\n- added `NOT DONE:`\n";
+        assert_eq!(
+            judged(&older(&format!("{answer}{changed}"))).as_deref(),
+            Some("Not done: no access")
+        );
+        assert_eq!(fails("synced", &format!("Synced{changed}")), None);
+    }
+
+    #[test]
+    fn only_a_model_step_whose_model_answered_is_judged() {
+        let not_done = || older("NOT DONE: no access");
+        let model = step("sync @w1:app expect=synced Sync it");
+        let unjudged = |step: &Step, remade: bool, delivered: Delivered| {
+            let (result, judged) = judge(step, remade, Ok(delivered.clone()));
+            assert_eq!(result.unwrap(), delivered);
+            assert_eq!(judged, None);
+        };
+        for line in [
+            "lead team @w1:app Do it",
+            "ask @workiq What changed?",
+            "ok approve @w1 Fine?",
+        ] {
+            unjudged(&step(line), false, not_done());
+        }
+        // Refused, or stopped before it answered.
+        let refused = Delivered {
+            ok: false,
+            refused: true,
+            ..not_done()
+        };
+        unjudged(&model, false, refused);
+        let key = iroh::SecretKey::generate().public();
+        let checks_failed = Delivered {
+            ok: false,
+            evidence: Some(Evidence::new(EvidenceKind::Task, "w1", key, key, 1)),
+            verified: true,
+            ..not_done()
+        };
+        let stopped = Delivered {
+            stopped: Some("w1 stopped before it finished the task".to_owned()),
+            ..checks_failed.clone()
+        };
+        unjudged(&model, false, stopped);
+        // One whose checks failed too says why itself.
+        let (result, judged) = judge(&model, false, Ok(checks_failed));
+        assert!(judged.is_some());
+        assert_eq!(result.unwrap().output, "Not done: no access");
+
+        // Its kept work committed again without its model: there is no new answer.
+        let kept = older(KEPT_WORK_COMMITTED);
+        unjudged(&model, true, kept.clone());
+        assert!(judge(&model, false, Ok(kept)).1.is_some());
+    }
+}

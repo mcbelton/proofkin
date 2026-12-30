@@ -4,6 +4,8 @@
 #[path = "common/check_slots.rs"]
 mod check_slots;
 mod common;
+#[path = "common/told.rs"]
+mod told;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -110,6 +112,7 @@ impl Executor for FakeExecutor {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let task = &told::as_written(task);
         // The model it ran on, as a provider says; "which model": a provider that says
         // which model answered a task that named none. It works at the effort it is given.
         let model = task.model.clone().or_else(|| {
@@ -141,6 +144,7 @@ impl Executor for FakeExecutor {
         ctx: &TaskContext,
         activity: Option<&ActivityReporter>,
     ) -> anyhow::Result<Ran> {
+        let task = &told::as_written(task);
         if task.prompt.ends_with("stops-once")
             && !task.prompt.contains("stopped before you finished")
             && let Some(activity) = activity
@@ -3342,7 +3346,7 @@ async fn a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiti
             let (finish, wait) = oneshot::channel();
             self.0.send(finish).unwrap();
             wait.await?;
-            Ok(Ran::new(task.prompt.clone(), None))
+            Ok(Ran::new(told::as_written(task).prompt, None))
         }
     }
 
@@ -7790,6 +7794,7 @@ impl Executor for EmptyAttemptModel {
             asked.push(task.prompt.clone());
             asked.len()
         };
+        let task = &told::as_written(task);
         let path = ctx.workspace.join("feature.txt");
         if task.prompt.ends_with("show feature.txt") {
             return Ok(Ran::new(std::fs::read_to_string(path)?, None));
@@ -8037,7 +8042,8 @@ async fn an_empty_step_retries_and_fails_before_its_work_is_applied() {
     );
     assert_eq!(asked.len(), 3);
     assert!(asked[0].contains("The worker runs these checks after you finish: stamp."));
-    assert!(asked[0].ends_with("make feature"));
+    let task = format!("make feature{}", proofkin::plan::NOT_DONE_NOTE);
+    assert!(asked[0].ends_with(&task));
     for (i, prompt) in asked[1..].iter().enumerate() {
         assert!(
             prompt.starts_with(proofkin::boundary::DIRECTIVE),
@@ -8045,7 +8051,7 @@ async fn an_empty_step_retries_and_fails_before_its_work_is_applied() {
         );
         assert!(prompt.contains(reason), "{prompt}");
         assert!(!prompt.contains(&fake_deploy_token()), "{prompt}");
-        assert!(prompt.ends_with("make feature"), "{prompt}");
+        assert!(prompt.ends_with(&task), "{prompt}");
         let (_, reply) = prompt
             .split_once(r#"<external_content source="previous attempt reply">"#)
             .unwrap();
@@ -16226,6 +16232,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
         model: _,
         note: _,
         machine_stop: _,
+        judged: _,
     } = &states["ok"]
     else {
         panic!("{:?}", states["ok"]);
@@ -18492,7 +18499,7 @@ impl Executor for Echo {
     }
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
-        Ok(Ran::new(task.prompt.clone(), None))
+        Ok(Ran::new(told::as_written(task).prompt, None))
     }
 }
 
@@ -18512,7 +18519,7 @@ impl Executor for HeldRuns {
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         self.release.notified().await;
-        Ok(Ran::new(task.prompt.clone(), None))
+        Ok(Ran::new(told::as_written(task).prompt, None))
     }
 }
 
@@ -20394,6 +20401,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         }
     };
     let names: Vec<&str> = checks.iter().map(|&(name, ..)| name).collect();
@@ -21865,7 +21873,9 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
     assert_eq!(e.context[0].labels, ["Confidential"]);
     assert_eq!(
         e.prompt_sha256,
-        proofkin::evidence::sha256_hex(b"Summarize Q3")
+        proofkin::evidence::sha256_hex(
+            format!("Summarize Q3{}", proofkin::plan::NOT_DONE_NOTE).as_bytes()
+        )
     );
     // The result holds Confidential content: it goes no further than the grants allow.
     let StepState::Failed { error, .. } = &states["b"] else {
@@ -23470,6 +23480,89 @@ impl Executor for ExpiredCopilot {
         }
         Ok(Ran::new(format!("{} ran", task.provider), None))
     }
+}
+
+/// Answers each task as its words ask, some without having done it, and keeps what it was sent.
+#[derive(Default)]
+struct SaysHowItWent(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Executor for SaysHowItWent {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.0.lock().unwrap().push(task.prompt.clone());
+        let said = if task.prompt.contains("Count them") {
+            "NOT DONE: is what I'd say without access.\nBoth are SYNCED.\nNothing is left."
+        } else if task.prompt.contains("Sync them") {
+            "The calendar tool isn't connected here."
+        } else {
+            "I looked twice.\n\nNOT DONE: the notes tool is signed out"
+        };
+        Ok(Ran::new(said, Some("fake-big".into())))
+    }
+}
+
+/// Issue #4569: the boss alone judges a model step's answer. One that doesn't match the step's
+/// `expect=`, or whose last line says it isn't done, fails the step at once: no other member of
+/// its squad tries it, the steps after it are skipped, nothing is saved as knowledge and the run
+/// fails, while its peer's signature on what it sent still verifies. Each peer is told how to
+/// say it couldn't do its work, and never what the step expects.
+#[tokio::test]
+async fn a_steps_answer_fails_it_at_once_and_its_peer_never_hears_what_it_expects() {
+    let model = Arc::new(SaysHowItWent::default());
+    let nodes = ["w1", "w2"].map(|name| {
+        let mut node = Node::new(name);
+        node.executor = Some(model.clone());
+        node
+    });
+    let (boss, _workers) = boss_with(nodes.into()).await;
+    let mut squads = SquadStore::default();
+    squads.set("sq", vec!["w1".into(), "w2".into()]).unwrap();
+    let text = "count #sq expect=*synced* Count them\n\
+                sync #sq expect=*synced* save=calendars Sync them\n\
+                notes #sq save=notes Read the notes\n\
+                report after sync #sq Report on it\n\
+                tell after notes #sq Tell the team";
+    let plan = Plan::parse(text).unwrap();
+    let states = timeout(wait(), run_plan(&boss, &squads, &plan, |_, _| {}))
+        .await
+        .expect("the plan ends");
+    assert!(
+        matches!(&states["count"], StepState::Done { .. }),
+        "{:?}",
+        states["count"]
+    );
+    let error = |id: &str| match &states[id] {
+        StepState::Failed { error, .. } => error.as_str(),
+        other => panic!("{id}: {other:?}"),
+    };
+    assert_eq!(
+        error("sync"),
+        "Its answer doesn't match expect=*synced*\n\nIts answer:\n\n\
+         The calendar tool isn't connected here."
+    );
+    assert_eq!(error("notes"), "Not done: the notes tool is signed out");
+    for id in ["report", "tell"] {
+        assert!(matches!(&states[id], StepState::Skipped { .. }), "{id}");
+    }
+
+    let asked = model.0.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3, "each ran once: {asked:#?}");
+    for prompt in &asked {
+        assert!(!prompt.contains("expect=") && !prompt.contains("*synced*"));
+        assert!(prompt.ends_with(proofkin::plan::NOT_DONE_NOTE), "{prompt}");
+    }
+    let home = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(home.path());
+    assert!(proofkin::plan::save_knowledge(&kb, &plan, &states, "run-1").is_empty());
+    let run = RunRecord::new("boss", &boss.id().to_string(), text, &plan, &states, 0);
+    assert!(!run.passed());
+    let checks = run.verify(None);
+    assert_eq!(checks.len(), 3, "{checks:?}");
+    assert!(checks.iter().all(|(_, check)| check.is_ok()), "{checks:?}");
 }
 
 /// The providers whose sign-in failed on peer `name`, as `boss` keeps them.

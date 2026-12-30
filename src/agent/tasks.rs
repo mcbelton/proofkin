@@ -1144,6 +1144,7 @@ impl Inner {
             failed_sign_ins: None,
             usage: None,
             timing: Vec::new(),
+            answer: None,
         })
     }
 
@@ -1430,12 +1431,16 @@ impl Inner {
     }
 
     /// What this agent's memory gives a task from peer `id`, ranked against `task` if
-    /// the topics the peer may have (see [`Inner::may_have`]) don't fit whole.
+    /// the topics the peer may have (see [`Inner::may_have`]) don't fit whole. The note every
+    /// model step's task ends with is no part of what it is about.
     fn recall(&self, id: &EndpointId, task: &str) -> crate::factory::memory::Recall {
         let Some(memory) = &self.memory else {
             return crate::factory::memory::Recall::default();
         };
-        memory.recall(task, |labels| self.may_have(id, labels))
+        let about = task
+            .strip_suffix(crate::plan::NOT_DONE_NOTE)
+            .unwrap_or(task);
+        memory.recall(about, |labels| self.may_have(id, labels))
     }
 
     /// Runs `checks` in `workspace`, `deps` first. `lock` is what `Cargo.lock` was when the task
@@ -2186,6 +2191,8 @@ Your task:
         let mut fixed_checks = crate::repo_lessons::FixedChecks::default();
         let mut perf_reports = Vec::<crate::perf::PerfReport>::new();
         let (mut reports, mut used) = (Vec::<String>::new(), 0);
+        // Which of the reports is its model's latest answer (#4569).
+        let mut answered = None::<usize>;
         let mut check_comparisons = CheckComparisons::new();
         let mut failed_before = Vec::<String>::new();
         // The last attempt ended because the model's run stopped, not because checks failed.
@@ -2594,6 +2601,7 @@ Your task:
             effort = ran.effort.or(effort);
             window_used = ran.context.or(window_used);
             usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
+            answered = (!kept).then_some(reports.len());
             reports.push(ran.output);
             if let Some(wt) = &mut worktree {
                 // What the model changed, by any means (its file tools, a shell command, Codex,
@@ -2990,9 +2998,14 @@ Your task:
         }
         // Each later attempt's report follows a line saying why it was made.
         let mut output = String::new();
+        // Where the answer the task ends on starts, for its requester to judge (#4569).
+        let mut answer_from = None;
         for (i, part) in reports.iter().enumerate() {
             if i > 0 {
                 output += "\n\n";
+            }
+            if stopped.is_none() && answered == Some(i) && i + 1 == reports.len() {
+                answer_from = Some(output.len());
             }
             output += if i == 0 {
                 part.as_str()
@@ -3000,6 +3013,10 @@ Your task:
                 part.trim_end()
             };
         }
+        let answer = answer_from.map(|at| {
+            let (before, answer) = output.split_at(at);
+            (before.to_owned(), answer.trim_end().to_owned())
+        });
         if let Some(note) = &kept {
             output = format!("{}\n\n{note}", output.trim_end());
         }
@@ -3127,6 +3144,7 @@ Your task:
         }
         // Results leave this machine: secrets the model or a check printed stay here.
         output = crate::redact::redact_with_note(&output, &self.name);
+        let answer = answer.and_then(|(before, answer)| answer_range(&output, &before, &answer));
         // The model is named in the signed output, with its reasoning effort and context
         // window, so the record vouches for them too (older requesters verify it as
         // before: it is part of the output's hash).
@@ -3194,6 +3212,7 @@ Your task:
             failed_sign_ins,
             usage,
             timing: timings.finish(),
+            answer,
         })
     }
 
@@ -3267,6 +3286,17 @@ pub(super) fn with_task_notes(mut output: String, notes: &[String]) -> String {
         output += note;
     }
     output
+}
+
+/// Where in `output`, with its secrets removed, its model's `answer` is, which `before` came
+/// before (#4569): None if it can't be told, and the requester then finds it by itself.
+fn answer_range(output: &str, before: &str, answer: &str) -> Option<std::ops::Range<usize>> {
+    let start = crate::redact::redact(before).0.len().min(output.len());
+    let answer = crate::redact::redact(answer).0;
+    output
+        .get(start..)?
+        .starts_with(&answer)
+        .then(|| start..start + answer.len())
 }
 
 /// Refuses a task that only reads ([`LlmTask::read_only`]) that carries what reading can't
@@ -3516,6 +3546,24 @@ fn commit_subject(task: &LlmTask) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_result_says_where_its_models_answer_is_once_secrets_are_removed() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let before = format!("A first try with {token}\n\nAttempt 2 of 2\n\n");
+        let answer = format!("It used {token}.\nNOT DONE: no access");
+        let sent = |answer: &str| {
+            let output = with_task_notes(format!("{before}{answer}"), &["A note".to_owned()]);
+            crate::redact::redact_with_note(&output, "w1")
+        };
+        let output = sent(&answer);
+        let at = answer_range(&output, &before, &answer).unwrap();
+        assert_eq!(output[at], crate::redact::redact(&answer).0);
+        // An empty answer after an earlier attempt's is still empty, not that attempt's.
+        let output = sent("");
+        assert!(answer_range(&output, &before, "").unwrap().is_empty());
+        assert_eq!(answer_range("Something else", "", &answer), None);
+    }
     use crate::Ran;
     use crate::protocol::Message;
 

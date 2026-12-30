@@ -684,6 +684,7 @@ mod tests {
             model: None,
             note: Some(note.into()),
             machine_stop: None,
+            judged: None,
         };
         let states = BTreeMap::from([
             ("make".to_owned(), done("worker", None)),

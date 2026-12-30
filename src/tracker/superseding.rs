@@ -964,6 +964,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         }
     }
 

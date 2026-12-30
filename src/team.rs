@@ -657,16 +657,7 @@ impl TeamRunner {
         // Work IQ and the retrospective stay local: the record goes to the requester.
         record.workiq.clear();
         record.lessons = None;
-        // So do the pull requests its steps ended with (#2468): a requester that doesn't know
-        // them would drop them and find the signed record changed. So does what each step's
-        // work was made on (#2480): a requester on an older release would drop it, and so not
-        // check the signature of the evidence it goes in.
-        for s in &mut record.steps {
-            if let StepState::Done { pull, built_on, .. } = &mut s.state {
-                *pull = None;
-                *built_on = None;
-            }
-        }
+        for_any_release(&mut record);
 
         let mut output = format!(
             "Team run {} by {}: {}\n",
@@ -871,10 +862,79 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
     cut
 }
 
+/// Leaves out of `record`, which goes to its requester signed, what a requester on an older
+/// release doesn't know: it would drop that, and find the signed record changed. The record
+/// saved here keeps it.
+fn for_any_release(record: &mut RunRecord) {
+    record.plan_text = crate::plan::without_expect(&record.plan_text);
+    for s in &mut record.steps {
+        s.step.expect = None;
+        match &mut s.state {
+            // The pull request a step ended with (#2468), and what its work was made on (#2480).
+            StepState::Done { pull, built_on, .. } => {
+                *pull = None;
+                *built_on = None;
+            }
+            // What a step its own answer failed was sent back (#4569), so also the evidence
+            // signed for it, which nothing left there could be checked against.
+            StepState::Failed {
+                judged,
+                evidence,
+                verified,
+                ..
+            } if judged.is_some() => {
+                *judged = None;
+                *evidence = None;
+                *verified = false;
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evidence::{Evidence, EvidenceKind};
     use crate::llm::Provider;
+
+    /// Issue #4569: a requester on any release reads the record of a team whose lead's plan
+    /// expects answers, and finds it as it was signed.
+    #[test]
+    fn a_team_record_leaves_out_expect_and_what_a_failed_answer_was_signed_for() {
+        let text = "dev @alice:app expect=*done* Do it\nqa after dev @bob:app Say expect=x";
+        let key = iroh::SecretKey::generate().public();
+        let failed = StepState::Failed {
+            peer: Some("alice".into()),
+            error: "Not done: no access".into(),
+            evidence: Some(Evidence::new(EvidenceKind::Task, "alice", key, key, 1)),
+            verified: true,
+            model: None,
+            note: None,
+            machine_stop: None,
+            judged: Some("NOT DONE: no access".into()),
+        };
+        let states = BTreeMap::from([
+            ("dev".to_owned(), failed),
+            (
+                "qa".to_owned(),
+                StepState::Skipped {
+                    reason: "step dev did not succeed".into(),
+                },
+            ),
+        ]);
+        let plan = Plan::parse(text).unwrap();
+        let mut record = RunRecord::new("lead", "x", text, &plan, &states, 0);
+        for_any_release(&mut record);
+        let sent = serde_json::to_string(&record).unwrap();
+        assert!(!sent.contains("expect=*"), "{sent}");
+        for field in ["\"expect\"", "\"judged\"", "\"evidence\""] {
+            assert!(!sent.contains(field), "{field} is in {sent}");
+        }
+        // The reason still goes to it, and what the steps are told is as it was.
+        assert!(sent.contains("Not done: no access"), "{sent}");
+        assert!(sent.contains("Say expect=x"), "{sent}");
+    }
 
     const TEAM: &str = "claim: T-1 {task} works\n\
         dev #devs:app verify=test attempts=2 claims=T-1 {task}\n\
@@ -1160,6 +1220,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: machine_stop.map(str::to_owned),
+            judged: None,
         };
         let gone = sub_step(&plan.steps[0], &failed(Some("connection to alice closed")));
         assert_eq!(

@@ -969,6 +969,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         }
     }
 
@@ -1208,6 +1209,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: Some(format!("worker stopped: its token {token} was revoked")),
+            judged: None,
         };
         let pushed = "Pushed to https://bob:s3cr3tpw@github.com/acme/app.";
         plan_of(
@@ -1276,6 +1278,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: Some(format!("{} {token} was revoked", "x".repeat(190))),
+            judged: None,
         };
         plan_of(&s, 56, vec![("build", stopped)]);
 
@@ -1534,6 +1537,7 @@ mod tests {
                 model: None,
                 note: None,
                 machine_stop: Some("the agent stopped".to_owned()),
+                judged: None,
             };
             let states = BTreeMap::from([("build".to_owned(), failed)]);
             let parsed = Plan::parse(written).unwrap();

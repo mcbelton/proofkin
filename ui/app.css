@@ -1240,7 +1240,7 @@ textarea { resize: vertical; }
 .tag.done { background: var(--success-soft); color: var(--success); }
 .tag.failed { background: var(--danger-soft); color: var(--danger); }
 .tag.cancelled { background: var(--warn-soft); color: var(--warn); }
-.tag.waiting, .tag.skipped { background: var(--surface-2); color: var(--muted); }
+.tag.waiting, .tag.skipped, .tag.unverified { background: var(--surface-2); color: var(--muted); }
 .tag.waiting[data-wait="external"] { background: var(--info-soft); color: var(--info); }
 .tag.waiting[data-wait="person"] { background: var(--warn-soft); color: var(--warn); }
 @media (forced-colors: active) {

@@ -504,13 +504,25 @@ impl Schedule {
         // An older release kept the link when a later slot couldn't start, but not its verdict.
         let status = self
             .last_status()
-            .filter(|status| matches!(*status, "passed" | "failed" | "cancelled"))
+            .filter(|status| matches!(*status, "passed" | "unverified" | "failed" | "cancelled"))
             .unwrap_or("unknown");
         self.remember_run(id, started_unix, status);
     }
 
-    /// The last run's state: `running`, `passed`, `failed`,
-    /// `not-run` (it couldn't start), `missed` or `cancelled`.
+    /// Older releases saved a run that proved nothing as passed in its history. The verdict
+    /// that tells them apart is kept only for the last run.
+    fn correct_last_run(&mut self) {
+        if self.last_status() == Some("unverified")
+            && let Some(id) = &self.last_run_id
+            && let Some(run) = self.recent_runs.iter_mut().find(|run| run.id == *id)
+        {
+            run.status = "unverified".into();
+        }
+    }
+
+    /// The last run's state: `running`, `passed` (every claim proven), `unverified` (its steps
+    /// are done, but its plan has no claims), `failed`, `not-run` (it couldn't start), `missed`
+    /// or `cancelled`.
     pub fn last_status(&self) -> Option<&'static str> {
         let r = self.last_result.as_deref()?;
         Some(if r == "running" {
@@ -531,6 +543,8 @@ impl Schedule {
     }
 }
 
+/// The status of a run without claims, or none for the verdict of any other: `unverified` when
+/// all its steps are done, as nothing proves that they did their work, else `failed`.
 pub(crate) fn claimless_status(
     verdict: &str,
     all_steps_done: Option<bool>,
@@ -539,11 +553,11 @@ pub(crate) fn claimless_status(
     if !checked_pull && !verdict.starts_with("NO CLAIMS") {
         return None;
     }
-    let passed = all_steps_done.unwrap_or_else(|| {
+    let done = all_steps_done.unwrap_or_else(|| {
         // Older checked pull requests have their own success verdict without a count.
         checked_pull || verdict_steps_done(verdict) == Some(true)
     });
-    Some(if passed { "passed" } else { "failed" })
+    Some(if done { "unverified" } else { "failed" })
 }
 
 fn verdict_steps_done(verdict: &str) -> Option<bool> {
@@ -658,7 +672,12 @@ impl ScheduleStore {
         }
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let mut store: Self =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        for schedule in &mut store.schedules {
+            schedule.correct_last_run();
+        }
+        Ok(store)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -1233,7 +1252,7 @@ mod tests {
             why: None,
         };
         for (second, expected) in [
-            (done.clone(), "passed"),
+            (done.clone(), "unverified"),
             (StepState::failed(None, "check failed".into()), "failed"),
             (skipped, "failed"),
             (cancelled, "cancelled"),
@@ -1252,9 +1271,10 @@ mod tests {
             let mut saved = ScheduleStore::load(&path).unwrap().schedules.remove(0);
             assert_eq!(saved.last_result, Some(run.verdict_line()));
             assert_eq!(saved.last_status(), Some(expected), "{states:?}");
+            assert_eq!(saved.recent_runs[0].status, expected, "{states:?}");
             if expected != "cancelled" {
                 // A conflicting count must not override the recorded step states.
-                let count = if expected == "passed" { "1/2" } else { "2/2" };
+                let count = if expected == "failed" { "2/2" } else { "1/2" };
                 saved.last_result = Some(format!("NO CLAIMS: {count} steps done"));
                 assert_eq!(saved.last_status(), Some(expected), "{states:?}");
             }
@@ -1262,10 +1282,10 @@ mod tests {
     }
 
     #[test]
-    fn older_schedules_without_claims_pass_only_for_a_complete_nonempty_count() {
+    fn older_schedules_without_claims_are_unverified_only_for_a_complete_nonempty_count() {
         let mut schedule = Schedule::new("smoke", "every 1h", "check @worker Check", "").unwrap();
         for (count, expected) in [
-            ("12/12", "passed"),
+            ("12/12", "unverified"),
             ("0/1", "failed"),
             ("1/2", "failed"),
             ("2/1", "failed"),
@@ -1278,6 +1298,42 @@ mod tests {
                 "NO CLAIMS: {count} steps done (add claim: lines to prove something)"
             ));
             assert_eq!(schedule.last_status(), Some(expected), "{count}");
+        }
+        // A pull request merged with its checks passed proves no claim either.
+        schedule.last_result =
+            Some("no claims; pull request #7 merged at abc with its checks passed".into());
+        for (all_steps_done, expected) in [
+            (None, "unverified"),
+            (Some(true), "unverified"),
+            (Some(false), "failed"),
+        ] {
+            schedule.last_all_steps_done = all_steps_done;
+            assert_eq!(schedule.last_status(), Some(expected), "{all_steps_done:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_run_an_older_release_called_passed_loads_as_unverified_without_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedules.json");
+        for (verdict, expected) in [
+            ("NO CLAIMS: 1/1 steps done", "unverified"),
+            ("PASS: 1/1 claims proven, 1/1 steps done", "passed"),
+        ] {
+            let mut old = Schedule::new("smoke", "every 1h", "check @worker Check", "").unwrap();
+            let ran_unix = old.created_unix;
+            old.last_run_unix = Some(ran_unix);
+            old.last_result = Some(verdict.into());
+            old.last_run_id = Some("run-2".into());
+            old.remember_run("run-1".into(), ran_unix, "failed");
+            old.remember_run("run-2".into(), ran_unix, "passed");
+            let mut store = ScheduleStore::default();
+            store.add(old);
+            store.save(&path).unwrap();
+            let saved = ScheduleStore::load(&path).unwrap().schedules.remove(0);
+            assert_eq!(saved.last_status(), Some(expected));
+            assert_eq!(saved.recent_runs[0].status, expected);
+            assert_eq!(saved.recent_runs[1].status, "failed");
         }
     }
 
@@ -1702,6 +1758,7 @@ mod tests {
         for (last_result, status) in [
             ("PASS: 1/1 claims proven", "passed"),
             ("NO CLAIMS: 0/1 steps done", "failed"),
+            ("NO CLAIMS: 1/1 steps done", "unverified"),
             ("not run yet (trying again): worker is offline", "unknown"),
         ] {
             for online in [false, true] {

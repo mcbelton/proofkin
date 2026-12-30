@@ -107,15 +107,15 @@ impl Snapshot {
     }
 }
 
+/// How the summary of a task's changes starts, before how many files changed.
+const SUMMARY: &str = "\n\n---\n**Files changed in the workspace (";
+
 /// Markdown summary appended to a task result, or empty if nothing changed.
 pub fn summary(changes: &[Change]) -> String {
     if changes.is_empty() {
         return String::new();
     }
-    let mut out = format!(
-        "\n\n---\n**Files changed in the workspace ({}):**\n",
-        changes.len()
-    );
+    let mut out = format!("{SUMMARY}{}):**\n", changes.len());
     for change in changes.iter().take(MAX_LISTED) {
         let mark = match change.kind {
             ChangeKind::Added => "added",
@@ -128,6 +128,19 @@ pub fn summary(changes: &[Change]) -> String {
         out += &format!("- ... and {} more\n", changes.len() - MAX_LISTED);
     }
     out
+}
+
+/// `output` without the [`summary`] at its end, if it has one.
+pub(crate) fn without_summary(output: &str) -> &str {
+    let Some(at) = output.rfind(SUMMARY) else {
+        return output;
+    };
+    let listed = output[at + SUMMARY.len()..].trim_end().lines().skip(1);
+    if listed.into_iter().all(|line| line.starts_with("- ")) {
+        &output[..at]
+    } else {
+        output
+    }
 }
 
 /// Runs `task` and, if `access` lets it edit files, appends the workspace changes it

@@ -693,6 +693,9 @@ pub struct Delivered {
     /// What each of the task's model attempts spent its time on, as the peer timed it (#2470;
     /// older peers don't say).
     pub timing: Vec<crate::llm::timing::AttemptTiming>,
+    /// Where in `output` its model's own answer is, in bytes, as the peer says (#4569; older
+    /// peers don't).
+    pub answer: Option<std::ops::Range<usize>>,
 }
 
 /// The first id for the tasks an agent gives peers: the one kept at `path` (see
@@ -1420,6 +1423,8 @@ struct Served {
     usage: Option<Usage>,
     /// What each of its model attempts spent its time on (#2470).
     timing: Vec<crate::llm::timing::AttemptTiming>,
+    /// Where in `output` its model's own answer is (see [`Delivered::answer`]).
+    answer: Option<std::ops::Range<usize>>,
 }
 
 struct Inner {

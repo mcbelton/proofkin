@@ -261,6 +261,10 @@ impl Automatic {
         for (step, state) in ended {
             match state {
                 StepState::Done { .. } | StepState::Skipped { .. } => {}
+                // Its own answer failed it (#4569): trying again is its owner's to say.
+                StepState::Failed {
+                    judged: Some(_), ..
+                } => return Ok(None),
                 StepState::Failed {
                     peer,
                     machine_stop: Some(why),
@@ -557,6 +561,7 @@ impl ContinuedPull {
                 peer,
                 error,
                 machine_stop,
+                judged: _,
                 evidence: _,
                 verified: _,
                 model: _,
@@ -3297,6 +3302,37 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    /// Issue #4569: a run a step's own answer failed isn't resumed on its own, not even for the
+    /// step beside it that its machine stopped. Its owner still resumes it by hand.
+    #[test]
+    fn a_run_a_steps_answer_failed_is_resumed_only_by_its_owner() {
+        let runs = tempfile::tempdir().unwrap();
+        let text = "a @w:app one\nb @w:app two\nc after a,b @w:app three";
+        let state = |state: Value| -> StepState { serde_json::from_value(state).unwrap() };
+        let stopped = state(json!({
+            "status": "failed", "peer": "w", "error": "w went away",
+            "machine_stop": "w went away",
+        }));
+        let not_done = state(json!({
+            "status": "failed", "peer": "w", "error": "Not done: no access",
+            "judged": "NOT DONE: no access",
+        }));
+        let skipped = StepState::Skipped {
+            reason: "step a did not succeed".into(),
+        };
+        let resumes = |a: &StepState, b: &StepState| {
+            let ended = [("a", a.clone()), ("b", b.clone()), ("c", skipped.clone())];
+            saved(runs.path(), "boss-id", text, &ended);
+            let run = RunRecord::load(runs.path(), "run-1").unwrap();
+            automatic::pending_of(&run).is_some()
+        };
+        assert!(resumes(&stopped, &stopped));
+        assert!(!resumes(&not_done, &not_done));
+        assert!(!resumes(&stopped, &not_done));
+        let resumed = prepare(runs.path(), "run-1", "boss-id", &Ask::default()).unwrap();
+        assert_eq!(resumed.runs, ["a", "b", "c"]);
     }
 
     #[test]
