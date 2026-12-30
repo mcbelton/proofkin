@@ -189,8 +189,8 @@ use playbooks::{
 };
 use repo_links::{
     add_ci_offer, add_ci_open, branch_changes, branch_proof, delete_task_branch, github_sign_in,
-    keep_clones_current, link_repo, linked, linked_clones, new_repo, open_pr, plan_clones,
-    repo_branches, repo_fit, sync_repo, tell_kept_clones, unlink_repo, yes,
+    keep_clones_current, link_repo, linked_clones, new_repo, open_pr, plan_clones, repo_branches,
+    repo_fit, sync_repo, tell_kept_clones, unlink_repo, yes,
 };
 pub use running_ui::{
     approvals_in_running_ui, backlog_plan_in_running_ui, backlog_status_in_running_ui,
@@ -1851,14 +1851,21 @@ impl Shared {
         self.publish_peers(false);
     }
 
-    /// The profile's projects (see [`listed_projects`]).
+    /// The profile's projects (see [`listed_projects`]), each with its `documents_problem` when
+    /// none of its repositories' documents can be read (see [`documents::documents_problem`]).
     fn projects_json(&self, peers: &[PeerInfo]) -> Value {
-        let profile = &self.info.profile;
+        let profile = &self.profile_now();
         let store =
             crate::project::ProjectStore::load(&profile.projects_path()).unwrap_or_default();
-        listed_projects(&store.projects, peers, |project| {
+        let mut listed = listed_projects(&store.projects, peers, |project| {
             crate::tracker::project_tracked_in(profile, project, peers)
-        })
+        });
+        for (i, project) in store.projects.iter().enumerate() {
+            if let Some(problem) = documents::documents_problem(profile, project, peers) {
+                listed[i]["documents_problem"] = json!(problem);
+            }
+        }
+        listed
     }
 
     /// An evidence run was saved: pages list it, and the Squads card says again how long

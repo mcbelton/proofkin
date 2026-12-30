@@ -1346,6 +1346,7 @@ textarea { resize: vertical; }
 .list li.squad > .squad-members { flex-basis: 100%; }
 .list li.project { align-items: flex-start; flex-wrap: wrap; }
 .list li.project .row-actions { flex-wrap: wrap; }
+.project-docs-problem { flex-basis: 100%; margin: 0; overflow-wrap: anywhere; }
 .project-repos { margin: 6px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; overflow-wrap: anywhere; }
 .row-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .list li.worker { align-items: flex-start; }

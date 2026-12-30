@@ -1,8 +1,8 @@
 //! The Documents view (#1040): a folder's Markdown documents (`spec/`, `design/`,
 //! `review/`, `docs/` and `README.md`) with their Mermaid diagrams. They come from a run's
 //! result (the files its steps' patches created), a folder this agent shares (read now,
-//! read-only), or a linked repository at a branch or a pull request's head (read through
-//! GitHub with the profile's account). The web UI serves them as a preview
+//! read-only), or a linked repository at a branch or a pull request's head (read on its own
+//! GitHub host with the account it has there). The web UI serves them as a preview
 //! ([`crate::preview::Previews`]) under [`DOCS_CSP`]: an opaque origin with no network,
 //! where `ui/docs-reader.js` draws them with `ui/markdown.js` and the vendored Mermaid
 //! (`vendor/mermaid`). The list and the preview carry metadata and review findings only;
@@ -203,13 +203,13 @@ pub(crate) fn keep_first(docs: Documents<'_>, most: usize) -> (Documents<'_>, us
     (ordered(docs).into_iter().take(most).collect(), more)
 }
 
-/// A project's documents (#1158): those of each of its repositories, given as `owner/repo`
-/// with theirs, under `owner/repo/`.
+/// A project's documents (#1158): those of each of its repositories, given as the folder
+/// `owner/repo` with theirs, under `owner/repo/`.
 pub(crate) fn combine(repos: Vec<(String, Documents<'_>)>) -> Documents<'_> {
     let mut docs = Documents::new();
-    for (slug, theirs) in repos {
+    for (folder, theirs) in repos {
         for (path, doc) in theirs {
-            docs.insert(format!("{slug}/{path}"), doc);
+            docs.insert(format!("{folder}/{path}"), doc);
         }
     }
     docs
@@ -329,16 +329,16 @@ pub enum At {
     Commit(String),
 }
 
-/// The commit each GitHub repository (`owner/repo`) of a listing was read at.
+/// The commit each GitHub repository (`host/owner/repo`) of a listing was read at.
 pub(crate) type Revisions = BTreeMap<String, String>;
 
 impl At {
-    /// Where to open a listed document of `slug`: at the commit in `revisions`, so that new
-    /// commits don't mix with the list, or `self` without any. None when the listing didn't
-    /// read `slug`.
-    pub(crate) fn pinned(self, slug: &str, revisions: Option<&Revisions>) -> Option<At> {
+    /// Where to open a listed document of `repo` (`host/owner/repo`): at the commit in
+    /// `revisions`, so that new commits don't mix with the list, or `self` without any. None
+    /// when the listing didn't read `repo`.
+    pub(crate) fn pinned(self, repo: &str, revisions: Option<&Revisions>) -> Option<At> {
         match revisions {
-            Some(revisions) => revisions.get(slug).cloned().map(At::Commit),
+            Some(revisions) => revisions.get(repo).cloned().map(At::Commit),
             None => Some(self),
         }
     }

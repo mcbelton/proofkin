@@ -10,19 +10,25 @@
 // `gh auth token --hostname <host> --user <login>` prints that account's token. `gh api graphql
 // --hostname <host> --input -` answers, as `gh api --include` prints GitHub's answer, the queries
 // a tracker reads a repository, its issues and their comments with, and those Lead reads an issue
-// (LeadIssue) and what a number is (MentionKinds) with; `gh api --method GET
-// repos/<owner/repo>/issues/<N>` answers an issue's state, and `.../pulls/<N>` a pull request's. A
-// token of another host gets a 401, as GitHub gives, and a repository or an issue the host doesn't
-// have gets a null (a 404 from the last two calls). Any other call fails.
+// (LeadIssue) and what a number is (MentionKinds) with, and the Documents view lists a revision's
+// documents (Docs) with; `gh api --method GET repos/<owner/repo>/issues/<N>` answers an issue's
+// state, `.../pulls/<N>` a pull request's, and `.../git/blobs/<oid>` a listed document. `gh api
+// --hostname <host> repos/<owner/repo>` answers that an account reads the repository, as
+// connecting it asks. A token of another host gets a 401, as GitHub gives, and a repository, an
+// issue or a document the host doesn't have gets a null (a 404 from the calls with an address).
+// Any other call fails.
 //
 // hosts.json beside <log> replaces the table above: by host, its `accounts` (tokens, by login)
 // and `repos` (by owner/repo: `visibility`, null when GitHub doesn't say, `pulls`, by number:
-// `merged`, and `issues`, by number:
+// `merged`, `docs`, by branch (HEAD: the default one): each document's text by its path, and
+// `issues`, by number:
 // `title`, `body`, `state`, `labels` (names), `parent` ({ number, repo }) and `comments` (each
 // { author, body, bot, hidden, created })).
 //
-// Each call adds a line to <log>: its arguments, the host it asked, the token it asked with, and
-// the name of the query it sent. A host with no line got no request.
+// Each call adds a line to <log>: its arguments, the host it asked, the token it asked with, the
+// name of the query it sent and the repository (owner/repo) it asked about. A host with no line
+// got no request.
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -71,8 +77,8 @@ const hostname = flag("--hostname") || process.env.GH_HOST || "github.com";
 const token = process.env.GH_TOKEN || null;
 const host = hosts[hostname] || { accounts: {}, repos: {} };
 
-function record(query) {
-  const call = { args, host: hostname, token, query };
+function record(query, repo = null) {
+  const call = { args, host: hostname, token, query, repo };
   fs.appendFileSync(log, `${JSON.stringify(call)}\n`);
 }
 
@@ -127,16 +133,66 @@ function signedIn() {
   return account;
 }
 
+function notFound() {
+  answer("404 Not Found", { message: "Not Found" });
+  console.error("gh: Not Found (HTTP 404)");
+  process.exitCode = 1;
+}
+
+const sha = (text) => crypto.createHash("sha1").update(text).digest("hex");
+const commitOf = (slug, branch) => sha(`${hostname}/${slug}@${branch}`);
+
+// A document's blob, or a folder's entries: `docs` holds each document's text by its path.
+function object(docs, at) {
+  const text = docs[at];
+  if (text !== undefined) return { oid: sha(text), isBinary: false, byteSize: Buffer.byteLength(text) };
+  const inside = Object.keys(docs).filter((file) => file.startsWith(`${at}/`));
+  if (!inside.length) return null;
+  const names = [...new Set(inside.map((file) => file.slice(at.length + 1).split("/")[0]))];
+  return {
+    entries: names.map((name) => {
+      const blob = docs[`${at}/${name}`] !== undefined;
+      const mode = blob ? 0o100644 : 0o040000;
+      return { name, type: blob ? "blob" : "tree", mode, object: object(docs, `${at}/${name}`) };
+    }),
+  };
+}
+
+function documents(slug, docs, variables) {
+  const { rev } = variables;
+  const branch = Object.keys(docs).find((name) => name === rev || commitOf(slug, name) === rev);
+  const at = (expression) =>
+    branch === undefined ? null : object(docs[branch], expression.slice(rev.length + 1));
+  const found = { commit: branch === undefined ? null : { oid: commitOf(slug, branch) } };
+  for (const name of ["readme", "spec", "design", "review", "docs"]) {
+    found[name] = at(variables[name]);
+  }
+  return found;
+}
+
+function blob(slug, oid) {
+  const texts = Object.values(host.repos[slug]?.docs || {}).flatMap((docs) => Object.values(docs));
+  const text = texts.find((given) => sha(given) === oid);
+  if (text === undefined) {
+    notFound();
+    return;
+  }
+  answer("200 OK", { encoding: "base64", content: Buffer.from(text).toString("base64") });
+}
+
 function rest(endpoint) {
-  record(null);
-  if (!signedIn()) return;
+  const [, asked, oid] = endpoint.match(/^repos\/([^/]+\/[^/]+)\/git\/blobs\/(\w+)$/) || [];
   const [, slug, kind, number] =
     endpoint.match(/^repos\/([^/]+\/[^/]+)\/(issues|pulls)\/(\d+)$/) || [];
+  record(null, asked || slug);
+  if (!signedIn()) return;
+  if (asked) {
+    blob(asked, oid);
+    return;
+  }
   const found = host.repos[slug]?.[kind]?.[number];
   if (!found) {
-    answer("404 Not Found", { message: "Not Found" });
-    console.error("gh: Not Found (HTTP 404)");
-    process.exitCode = 1;
+    notFound();
     return;
   }
   if (kind === "pulls") {
@@ -149,11 +205,16 @@ function rest(endpoint) {
 }
 
 function graphql({ query, variables }) {
-  record(query.match(/^\s*(?:query|mutation)\s+(\w+)/)?.[1] || null);
+  const slug = `${variables.owner}/${variables.name}`;
+  record(query.match(/^\s*(?:query|mutation)\s+(\w+)/)?.[1] || null, slug);
   const account = signedIn();
   if (!account) return;
-  const slug = `${variables.owner}/${variables.name}`;
   const repo = host.repos[slug];
+  if (/^\s*query Docs\(/.test(query)) {
+    const repository = repo ? documents(slug, repo.docs || {}, variables) : null;
+    answer("200 OK", { data: { repository } });
+    return;
+  }
   if (/^\s*query Repo\(/.test(query)) {
     const repository = repo
       ? { id: `R_${hostname}_${slug}`, url: `https://${hostname}/${slug}`, visibility: repo.visibility }
@@ -212,6 +273,16 @@ if (args[0] === "auth" && args[1] === "token") {
   graphql(JSON.parse(fs.readFileSync(0, "utf8")));
 } else if (args[0] === "api" && args[1] === "--method" && args[2] === "GET") {
   rest(args[3]);
+} else if (args[0] === "api" && args[1] === "--hostname" && /^repos\/[^/]+\/[^/]+$/.test(args[3])) {
+  const slug = args[3].slice("repos/".length);
+  record(null, slug);
+  if (signedIn()) {
+    if (host.repos[slug]) {
+      console.log(JSON.stringify({ private: true, permissions: { pull: true } }));
+    } else {
+      notFound();
+    }
+  }
 } else {
   record(null);
   console.error(`unexpected call: ${args.join(" ")}`);
