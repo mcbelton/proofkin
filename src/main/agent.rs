@@ -644,7 +644,10 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         let interrupted = tokio::select! {
             interrupted = agent_interrupt(service) => interrupted,
             _ = agent.wait_restarting() => Ok(()),
-            _ = agent.wait_worker_offline() => Ok(()),
+            _ = agent.wait_worker_offline() => {
+                proofkin::workers::end_if_stuck_offline(&agent);
+                Ok(())
+            }
         };
         if let Some(workers) = &workers {
             workers.stop_all().await;
@@ -945,7 +948,10 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         let line = tokio::select! {
             stopped = &mut interrupt => break stopped,
             _ = agent.wait_restarting() => break Ok(()),
-            _ = agent.wait_worker_offline() => break Ok(()),
+            _ = agent.wait_worker_offline() => {
+                proofkin::workers::end_if_stuck_offline(&agent);
+                break Ok(());
+            }
             line = async {
                 match &mut stdin {
                     Some(lines) => lines.recv().await,

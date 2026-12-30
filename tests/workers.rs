@@ -94,6 +94,111 @@ fn is_online(w: &Value) -> bool {
     w["online"] == true && w["process"]["state"] == "running"
 }
 
+/// The longest an ending of a test here gets. It outlasts the limits a stop has of its own
+/// (`src/workers.rs`: 20 s in all, or 60 s for a worker that went offline), so what the stop
+/// says it gave up on comes first, and is well below the 300 s at which nextest ends a test
+/// without a word on what it waited for (issue #4663).
+const ENDING: Duration = Duration::from_secs(90);
+
+/// Waits for `ending`, the call `call` of `whose`. Once [`ENDING`] has passed it fails, naming
+/// both and what `seen`, which only runs then, finds.
+async fn end(
+    whose: &str,
+    call: &str,
+    ending: impl Future<Output = ()>,
+    seen: impl Future<Output = String>,
+) {
+    if tokio::time::timeout(ENDING, ending).await.is_err() {
+        let (secs, seen) = (ENDING.as_secs(), seen.await);
+        panic!("{whose}: {call} didn't end within {secs} s{seen}");
+    }
+}
+
+/// Stops the workers of `agent`'s owner, within [`ENDING`]. Its failure names those that still
+/// run, and what `said` has of what their stops gave up on.
+async fn stop_all(supervisor: &Supervisor, agent: &Agent, said: impl Said) {
+    let seen = async {
+        let running = Profile::open(agent.name())
+            .and_then(|owner| workers::workers_of(&owner))
+            .map(|mut all| {
+                all.retain(|w| matches!(supervisor.process(w), Process::Running { .. }));
+                all.into_iter().map(|w| w.name).collect::<Vec<_>>()
+            });
+        format!("; still running: {running:?}{}", gave_up(said).await)
+    };
+    let whose = format!("the workers of {}", agent.name());
+    end(&whose, "Supervisor::stop_all", supervisor.stop_all(), seen).await;
+}
+
+/// Stops `agent`, within [`ENDING`].
+async fn shutdown(agent: &Agent) {
+    let whose = format!("agent {}", agent.name());
+    let nothing = std::future::ready(String::new());
+    end(&whose, "Agent::shutdown", agent.shutdown(), nothing).await;
+}
+
+/// What `said` has of what the stops of workers gave up on, for a failure's message.
+async fn gave_up(said: impl Said) -> String {
+    let mut lines = said.lines().await;
+    lines.retain(|line| line.starts_with("The stop of digital worker "));
+    format!("; stops that gave up: {lines:?}")
+}
+
+/// Where an owner's agent says what it does: its events, or the feed of the web UI that takes
+/// them.
+trait Said {
+    async fn lines(self) -> Vec<String>;
+}
+
+impl Said for &mut UnboundedReceiver<Event> {
+    async fn lines(self) -> Vec<String> {
+        std::iter::from_fn(|| self.try_recv().ok())
+            .filter_map(|event| match event {
+                Event::PeerControl { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl Said for &Ui {
+    async fn lines(self) -> Vec<String> {
+        let state = self.call("GET", "/api/state", Value::Null);
+        let Ok((_, state)) = tokio::time::timeout(Duration::from_secs(10), state).await else {
+            return vec!["The stop of digital worker ?: the web UI didn't answer".to_owned()];
+        };
+        let feed = state["feed"].as_array().into_iter().flatten();
+        feed.filter_map(|line| line["text"].as_str())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// An ending that never comes fails, and its message names whose it was, the call it waited for
+/// and what a stop said it gave up on.
+#[tokio::test(start_paused = true)]
+async fn an_ending_held_open_fails_and_names_what_it_waited_for() {
+    let (says, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let on = "The stop of digital worker stuck gave up after 10 s waiting for its tasks to stop";
+    for text in ["Digital worker stuck started", on] {
+        let text = text.to_owned();
+        says.send(Event::PeerControl { warn: true, text }).unwrap();
+    }
+    let held = tokio::spawn(async move {
+        let never = std::future::pending();
+        let seen = gave_up(&mut events);
+        end("the workers of keeper", "Supervisor::stop_all", never, seen).await;
+    });
+    let failed = held.await.unwrap_err().into_panic();
+    assert_eq!(
+        *failed.downcast::<String>().unwrap(),
+        format!(
+            "the workers of keeper: Supervisor::stop_all didn't end within 90 s; stops that gave \
+             up: [{on:?}]"
+        )
+    );
+}
+
 /// The profiles home of this binary's tests: the environment is set once, before any
 /// of them reads it.
 fn shared_home() -> &'static Path {
@@ -278,8 +383,8 @@ async fn a_worker_paused_from_the_workers_card_waits_at_your_request_until_resum
             "**Model** `codex-default-model` (codex)",
         ]
     );
-    supervisor.stop_all().await;
-    agent.shutdown().await;
+    stop_all(&supervisor, &agent, &ui).await;
+    shutdown(&agent).await;
 }
 
 #[tokio::test]
@@ -349,8 +454,8 @@ async fn a_digital_worker_goes_offline_after_its_step_and_online_starts_it_again
     .unwrap()
     .unwrap();
     assert!(result.contains("back online"), "{result}");
-    supervisor.stop_all().await;
-    agent.shutdown().await;
+    stop_all(&supervisor, &agent, &ui).await;
+    shutdown(&agent).await;
 }
 
 #[tokio::test]
@@ -398,8 +503,8 @@ async fn a_plan_restarts_its_own_digital_worker_after_offline() {
     }
     assert_eq!(agent.peers()[0].id, peer);
     assert!(!worker.reload().unwrap().config.standby);
-    supervisor.stop_all().await;
-    agent.shutdown().await;
+    stop_all(&supervisor, &agent, &ui).await;
+    shutdown(&agent).await;
 }
 
 #[tokio::test]
@@ -753,7 +858,7 @@ async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
         .collect();
     assert_eq!(started, [("early".to_owned(), true)]);
     ui.until("early", "online", is_online).await;
-    supervisor.stop_all().await;
+    stop_all(&supervisor, &agent, &ui).await;
     ui.until("early", "stopped with its owner", |w| {
         w["process"]["state"] == "stopped"
     })
@@ -766,7 +871,7 @@ async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
     }
     let (_, listed) = ui.call("GET", "/api/workers", Value::Null).await;
     assert_eq!(listed["workers"], json!([]));
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A stand-in, in `dir`, for the program a worker runs: it takes no instance lock, and
@@ -876,7 +981,7 @@ async fn a_running_worker_is_deleted_in_one_request_though_its_lock_outlasts_its
     assert_eq!(deleted["deleted"], "slow");
     assert!(!slow.dir.exists());
     let_go.await.unwrap();
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A worker whose instance lock is still held once it is stopped (its process didn't
@@ -902,7 +1007,38 @@ async fn a_worker_whose_lock_stays_held_is_not_deleted_and_the_refusal_says_why(
     let (status, deleted) = ui.call("DELETE", "/api/workers/stuck", Value::Null).await;
     assert_eq!(status, 200, "{deleted}");
     assert!(!stuck.dir.exists());
-    agent.shutdown().await;
+    shutdown(&agent).await;
+}
+
+/// Another process may still hold the profile of a worker whose own process ended: its stop
+/// says so, and the worker isn't started on that profile until it is let go.
+#[tokio::test]
+async fn a_worker_whose_stop_gave_up_on_its_lock_starts_again_only_once_the_lock_is_free() {
+    let bin = tempfile::tempdir().unwrap();
+    let (agent, supervisor, ui) = owner_with_stand_ins("holdout-owner", bin.path()).await;
+    let holdout = create_and_start(&ui, "holdout").await;
+    let lock = holdout.lock_instance().unwrap();
+    let (status, stopped) = ui
+        .call("POST", "/api/workers/holdout/stop", Value::Null)
+        .await;
+    assert_eq!(status, 409, "{stopped}");
+    let why = stopped["error"].as_str().unwrap();
+    assert!(
+        why.contains("the stop of digital worker holdout gave up on its profile's lock"),
+        "{why}"
+    );
+    let start = "/api/workers/holdout/start";
+    let (status, refused) = ui.call("POST", start, Value::Null).await;
+    assert_ne!(status, 200, "{refused}");
+    assert_eq!(
+        refused["error"],
+        format!("'holdout' can't start again yet: {why}")
+    );
+    drop(lock);
+    let (status, started) = ui.call("POST", start, Value::Null).await;
+    assert_eq!(status, 200, "{started}");
+    assert!(supervisor.stop("holdout").await.unwrap());
+    shutdown(&agent).await;
 }
 
 /// `GET /api/workers` gives what each worker is set up with, for its row and Edit dialog: all
@@ -1035,7 +1171,7 @@ async fn the_workers_list_gives_each_workers_settings_folders_servers_memory_and
         json!({ "context": [], "lessons": null, "retention_days": null })
     );
     assert_eq!(bare["release"], Value::Null);
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A worker that runs a factory agent's release names that agent and release.
@@ -1070,7 +1206,7 @@ async fn the_workers_list_names_the_factory_agent_and_release_a_deployed_worker_
         shown["release"],
         json!({ "agent": "fin-analyst", "version": "1.2.0", "state": DeployState::Running })
     );
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// Gives `owner`'s factory agent `name`, which follows its skills `skills`: drafted from a
@@ -1165,7 +1301,7 @@ async fn a_deployed_workers_skills_are_its_releases_whatever_its_owner_has_now()
     pinned(&ui.until("pinned-helper", "its release", listed).await);
     let starts = json!({ "start_with_owner": false });
     pinned(&edited(&ui, "pinned-helper", starts).await);
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// The More… menu's log and audit log are the named worker's, stopped or not, and only a
@@ -1249,7 +1385,7 @@ async fn a_workers_log_and_audit_log_are_read_by_name_for_this_profiles_workers_
             assert!(refused["error"].is_string(), "{path}: {refused}");
         }
     }
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// Owner `name` for the edit tests, signed in to Codex and Work IQ. It shares the folders of
@@ -1493,7 +1629,7 @@ async fn editing_a_worker_changes_each_setting_alone_and_records_it() {
         .map(|words| format!("Changed digital worker edit-helper: {words}"))
         .collect();
     assert_eq!(fed, lines);
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// An edit with one thing the worker can't have is refused whole, naming the field: every
@@ -1614,7 +1750,7 @@ async fn an_edit_refused_for_one_setting_changes_nothing_and_names_it() {
     assert_eq!(status, 200, "the rest of each edit was fine: {edited}");
     let audited = edits_in_audit(&ui, "refusing-helper", "refusing-owner").await;
     assert_eq!(audited.len(), 1, "one edit is one record: {audited:?}");
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// Two edits that each replace a worker's folders, asked for at once: the worker ends up with
@@ -1659,7 +1795,7 @@ async fn folder_lists_sent_at_once_replace_each_other() {
         audited.contains(&added) && audited.contains(&replaced),
         "{audited:?}"
     );
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A worker's models set while edits of it are saved: each keeps what the others saved.
@@ -1704,7 +1840,7 @@ async fn models_set_during_an_edit_keep_what_the_edit_saved() {
     assert!(helper.config.start_with_owner);
     let codex = &helper.config.models[&proofkin::llm::Provider::Codex];
     assert_eq!(codex.allowed, ["one-model"]);
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// An edit that can't be saved whole leaves every file of the worker's profile as it was, and
@@ -1749,7 +1885,7 @@ async fn an_edit_that_fails_while_it_is_saved_is_undone() {
     let (status, edited) = ui.call("PATCH", "/api/workers/undoing-helper", body).await;
     assert_eq!(status, 200, "nothing else was wrong with it: {edited}");
     assert_eq!(edited["folders"], json!(["lab"]));
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A topic of the worker's changed by someone else while an edit is being saved, after the edit
@@ -1804,7 +1940,7 @@ async fn an_edit_that_is_undone_keeps_a_topic_changed_meanwhile() {
         .call("PATCH", "/api/workers/meanwhile-helper", body)
         .await;
     assert_eq!(status, 200, "{edited}");
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A worker that runs a factory agent's release gets its role, providers, folders, MCP servers,
@@ -1926,7 +2062,7 @@ async fn a_deployed_workers_edit_is_refused_for_what_its_release_sets() {
         assert!(error.starts_with(&why), "{error}");
         assert!(saved(&helper) == before, "changed though refused: {field}");
     }
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// The answer says `applies_on_start` only when the worker runs and reads what changed when it
@@ -1970,10 +2106,10 @@ async fn an_edit_says_when_a_running_worker_reads_it_only_at_its_next_start() {
     let marked = fed.iter().filter(|line| line.ends_with(later)).count();
     assert_eq!((fed.len(), marked), (8, 5), "{fed:?}");
 
-    assert!(supervisor.stop("running-helper").await);
+    assert!(supervisor.stop("running-helper").await.unwrap());
     let edited = edit(json!({ "role": "Reviews" })).await;
     assert_eq!(edited["applies_on_start"], Value::Null, "{edited}");
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A worker whose role, folders and memory change stays the same worker: its key, squads,
@@ -2052,7 +2188,7 @@ async fn an_edited_worker_keeps_its_key_squads_allowlists_and_folder_settings() 
         assert_eq!(as_json(&allowed("keeping-friend")), as_json(&friend));
         assert_eq!(on_owners(), on_owners_was);
     }
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A new digital worker `name` of `owner`, on its allowlist, with its folders `desk` and `lab`
@@ -2468,7 +2604,7 @@ async fn an_mcp_server_the_owner_pauses_is_paused_on_the_worker_until_it_is_resu
     let (out, _) = command(&args).await;
     assert!(!out.contains("mcp-pause-helper"), "{out}");
     assert_eq!(offered(), [true; 3]);
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// An update of a plugin can change how its server starts, and pauses it until its owner has
@@ -2808,7 +2944,7 @@ async fn a_worker_gets_only_the_servers_and_tools_it_is_given_in_each_folder() {
             ["MCP server tickets taken away in lab"],
         ])
     );
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// Keeps the MCP servers each task it runs is given.
@@ -2908,8 +3044,8 @@ async fn a_copy_wider_than_its_owners_folder_is_lowered_as_the_worker_starts() {
     );
     assert_eq!(access(alone), lowered);
     outside.kill().await.unwrap();
-    supervisor.stop_all().await;
-    agent.shutdown().await;
+    stop_all(&supervisor, &agent, &mut events).await;
+    shutdown(&agent).await;
 }
 
 /// Runs `proofkin` with `args` to its end: what it printed, and what it printed as errors.
@@ -3065,7 +3201,7 @@ async fn workers_follow_a_change_made_in_the_web_ui_and_the_answer_and_feed_say_
     assert_eq!(status, 200, "{answer}");
     let moved = folder(&owner, "lab").unwrap().path;
     assert_eq!(folder(&worker, "lab").unwrap().path, moved);
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// One worker's shared folders can't be read, and another's profile: the third follows all the
@@ -3122,7 +3258,7 @@ async fn a_worker_that_cant_be_updated_is_named_and_the_others_follow() {
         .await
         .unwrap_or_else(|_| panic!("the feed didn't name {name} twice"));
     }
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// Shares `path` as `name` on `worker` alone, as `proofkin share add` on its profile does, and
@@ -3192,7 +3328,7 @@ async fn the_workers_list_says_which_folders_their_owner_does_not_share() {
         ("lab", (elsewhere.to_str().unwrap(), false)),
     ]);
     assert_eq!(told, expected);
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A folder only a worker shares, shared by its owner too with the name and path the list gives
@@ -3227,7 +3363,7 @@ async fn a_folder_only_its_worker_shares_is_its_owners_too_once_shared_by_name_a
     .await;
     assert!(folder(&owner, "attic").is_some());
     assert!(folder(&worker, "attic").is_some());
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// The folder a factory evaluation has its worker work in is the owner's own doing: it isn't
@@ -3256,7 +3392,7 @@ async fn the_folder_a_workers_evaluation_runs_in_is_neither_warned_of_nor_taken_
     let error = refused["error"].as_str().unwrap();
     assert!(error.contains("evaluation runs in"), "{error}");
     assert!(saved(&worker) == before, "changed though refused");
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// `DELETE /api/workers/{name}/folders/{folder}` takes a folder its owner doesn't share off
@@ -3319,7 +3455,7 @@ async fn a_folder_its_owner_does_not_share_is_taken_off_that_worker_only() {
             json!(["folder lab removed"])
         ]
     );
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A task that waits for a slot gets what its owner's folder offers once it has one, not what it
@@ -3440,9 +3576,9 @@ async fn a_queued_task_of_a_worker_gets_only_what_is_still_offered_when_it_start
     let unnamed = || offering(&["read", "close"], false, &[]);
     let why = queued(&bob, &unnamed).await.unwrap_err();
     assert!(why.contains("doesn't name bob-laptop now"), "{why}");
-    bob.shutdown().await;
-    worker.shutdown().await;
-    agent.shutdown().await;
+    shutdown(&bob).await;
+    shutdown(&worker).await;
+    shutdown(&agent).await;
 }
 
 /// A worker's next task gets no more of a server than its owner's folder offers then: a tool
@@ -3554,8 +3690,8 @@ async fn a_workers_next_task_gets_only_what_its_owners_folder_still_offers() {
     assert!(next("tickets").await.is_err());
     assert_eq!(told().await, gone(true, &[]));
     assert_eq!(next("notes").await, Ok(vec![]));
-    worker.shutdown().await;
-    agent.shutdown().await;
+    shutdown(&worker).await;
+    shutdown(&agent).await;
 }
 
 /// A worker given all of Work IQ's tools, none of them listed, goes without those its owner's
@@ -3606,7 +3742,7 @@ async fn a_worker_given_every_work_iq_tool_is_told_which_of_them_are_gone() {
             "folder": "desk", "server": "workiq", "all": false, "tools": lost, "changes": false,
         }])
     );
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// Another person's peer uses a server a worker was given only while the owner's folder lets it
@@ -3747,10 +3883,10 @@ async fn a_peer_its_owner_no_longer_names_cant_use_a_workers_server() {
     mark(false);
     assert!(refusal(bob).await.is_some());
     for peer in peers {
-        peer.shutdown().await;
+        shutdown(&peer).await;
     }
-    worker.shutdown().await;
-    agent.shutdown().await;
+    shutdown(&worker).await;
+    shutdown(&agent).await;
 }
 
 /// A server, a tool or changes that a worker can't have are refused when it is created and when
@@ -3900,7 +4036,7 @@ async fn servers_a_worker_cant_have_are_refused_on_create_and_edit_and_change_no
     let worker = edited(&ui, "strict-helper", body).await;
     assert_eq!(worker["workiq"], false);
     assert_eq!(worker["mcp"].as_array().unwrap().len(), 1, "{worker}");
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// Work IQ's server is given for reading, without its change tools, unless `changes` is asked
@@ -3985,7 +4121,7 @@ async fn a_worker_gets_work_iqs_server_for_reading_unless_changes_is_asked() {
             json!(["MCP server workiq in desk set to all its tools, only for reading"]),
         ]
     );
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// Taking a folder off is refused, with nothing changed or recorded, for a worker of another
@@ -3995,27 +4131,27 @@ async fn a_worker_gets_work_iqs_server_for_reading_unless_changes_is_asked() {
 async fn taking_off_a_folder_is_refused_unless_it_is_the_workers_and_unshared() {
     let bin = tempfile::tempdir().unwrap();
     let folders = tempfile::tempdir().unwrap();
-    editing_owner("holding-owner", folders.path());
-    editing_owner("holding-stranger", folders.path());
-    let (agent, _, ui) = owner_with_stand_ins("holding-owner", bin.path()).await;
-    let (strange, _, theirs) = owner_with_stand_ins("holding-stranger", bin.path()).await;
-    for (ui, name) in [(&ui, "holding-helper"), (&theirs, "holding-foreign")] {
+    editing_owner("takeoff-owner", folders.path());
+    editing_owner("takeoff-stranger", folders.path());
+    let (agent, _, ui) = owner_with_stand_ins("takeoff-owner", bin.path()).await;
+    let (strange, _, theirs) = owner_with_stand_ins("takeoff-stranger", bin.path()).await;
+    for (ui, name) in [(&ui, "takeoff-helper"), (&theirs, "takeoff-foreign")] {
         let spec = json!({ "name": name, "folders": ["desk"] });
         let (status, created) = ui.call("POST", "/api/workers", spec).await;
         assert_eq!(status, 200, "{created}");
         let worker = Profile::open(name).unwrap();
         share_on_worker(&worker, "attic", &folders.path().join("attic"));
     }
-    let helper = Profile::open("holding-helper").unwrap();
-    let foreign = Profile::open("holding-foreign").unwrap();
+    let helper = Profile::open("takeoff-helper").unwrap();
+    let foreign = Profile::open("takeoff-foreign").unwrap();
     let before = (saved(&helper), saved(&foreign));
 
     for (worker, folder, why) in [
-        ("holding-foreign", "attic", "isn't a digital worker of"),
-        ("holding-owner", "desk", "isn't a digital worker of"),
-        ("holding-helper", "cellar", "has no folder 'cellar'"),
-        ("holding-helper", "data", "own data folder"),
-        ("holding-helper", "desk", "you share folder 'desk'"),
+        ("takeoff-foreign", "attic", "isn't a digital worker of"),
+        ("takeoff-owner", "desk", "isn't a digital worker of"),
+        ("takeoff-helper", "cellar", "has no folder 'cellar'"),
+        ("takeoff-helper", "data", "own data folder"),
+        ("takeoff-helper", "desk", "you share folder 'desk'"),
     ] {
         let path = format!("/api/workers/{worker}/folders/{folder}");
         let (status, refused) = ui.call("DELETE", &path, Value::Null).await;
@@ -4027,7 +4163,7 @@ async fn taking_off_a_folder_is_refused_unless_it_is_the_workers_and_unshared() 
         port: ui.port,
         token: "wrong".into(),
     };
-    let attic = "/api/workers/holding-helper/folders/attic";
+    let attic = "/api/workers/takeoff-helper/folders/attic";
     let (status, refused) = nobody.call("DELETE", attic, Value::Null).await;
     assert_eq!(status, 401, "{refused}");
 
@@ -4035,10 +4171,10 @@ async fn taking_off_a_folder_is_refused_unless_it_is_the_workers_and_unshared() 
         (saved(&helper), saved(&foreign)) == before,
         "changed though refused"
     );
-    let fed = edits_in_feed(&ui, "holding-helper").await;
+    let fed = edits_in_feed(&ui, "takeoff-helper").await;
     assert!(fed.is_empty(), "{fed:?}");
-    agent.shutdown().await;
-    strange.shutdown().await;
+    shutdown(&agent).await;
+    shutdown(&strange).await;
 }
 
 /// `GET /api/workers` says what the page needs to offer them: the MCP servers each of the
@@ -4104,7 +4240,7 @@ async fn the_workers_list_says_what_each_folder_offers_and_if_work_iq_is_signed_
     owner.save().unwrap();
     let (_, list) = ui.call("GET", current, Value::Null).await;
     assert_eq!(list["workiq"], false);
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// Has `owner` keep skill `name`, which says `text`.
@@ -4167,8 +4303,8 @@ async fn a_workers_next_task_follows_the_skills_it_has_as_its_owner_has_them_the
     edited(&ui, "skilled-helper", json!({ "skills": [] })).await;
     let got = prompt().await;
     assert!(got.starts_with(&with("")), "{got}");
-    supervisor.stop_all().await;
-    agent.shutdown().await;
+    stop_all(&supervisor, &agent, &ui).await;
+    shutdown(&agent).await;
 }
 
 /// A task of a worker follows only the skills whose sharing reaches the peer that asked for it, by
@@ -4322,9 +4458,9 @@ async fn a_workers_task_follows_only_the_skills_shared_with_the_peer_that_asked_
     assert_eq!(follows(stranger).await, ["for-all"]);
 
     for peer in asking {
-        peer.shutdown().await;
+        shutdown(&peer).await;
     }
-    worker.shutdown().await;
+    shutdown(&worker).await;
 }
 
 /// The API takes and gives a worker's skills as a list of names. Left out, a new worker has none
@@ -4391,7 +4527,7 @@ async fn a_workers_skills_are_given_kept_and_cleared_and_name_those_its_owner_de
             ["skills set to none"],
         ])
     );
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A skill its owner doesn't have, or keeps private, is refused when a worker is created and when
@@ -4437,7 +4573,7 @@ async fn a_skill_its_owner_cant_give_a_worker_is_refused_by_name_and_changes_not
         assert_eq!((status, &refused["error"]), (400, &json!(why)));
         assert!(saved(&helper) == before, "changed though refused: {why}");
     }
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// A worker given one tool of a server, a skill and Work IQ together has just those, of all its
@@ -4492,7 +4628,7 @@ async fn a_worker_given_a_tool_a_skill_and_work_iq_together_gets_only_those() {
             { "folder": "desk", "server": "tickets", "tools": ["comment"], "changes": false },
         ])
     );
-    agent.shutdown().await;
+    shutdown(&agent).await;
 }
 
 /// `owner`'s agent, what it says, and a supervisor that runs its workers with `exe` and
@@ -4709,8 +4845,8 @@ async fn a_worker_found_running_outside_unconnected_is_ended_there_and_started_h
         agent.peers().iter().any(|peer| peer.id == id)
     })
     .await;
-    supervisor.stop_all().await;
-    agent.shutdown().await;
+    stop_all(&supervisor, &agent, &mut events).await;
+    shutdown(&agent).await;
 }
 
 /// A worker that starts with its owner, found running outside its owner's agent but
@@ -4754,8 +4890,90 @@ async fn a_worker_found_running_outside_and_connected_is_left_there() {
     input.write_all(b"/quit\n").await.unwrap();
     drop(input);
     outside.wait().await.unwrap();
-    supervisor.stop_all().await;
-    agent.shutdown().await;
+    stop_all(&supervisor, &agent, &mut events).await;
+    shutdown(&agent).await;
+}
+
+/// The runtime of a stopped owner's agent ends, though a process its worker started runs on
+/// and keeps the worker's output open. On Windows a pipe is read by a blocking call, which a
+/// runtime that ends waits for: a test here then hangs after its last line, where no limit of
+/// its own is left to say so (issue #4663).
+#[test]
+fn an_owners_runtime_ends_though_a_process_its_worker_started_keeps_the_workers_output_open() {
+    // Only names a hang: what it limits is done at once, or never.
+    const HUNG: Duration = Duration::from_secs(60);
+    shared_home();
+    let bin = tempfile::tempdir().unwrap();
+    // The process holds the worker's output from before this file is there until it is gone.
+    let holding = bin.path().join("holding");
+    std::fs::write(
+        bin.path().join("holder.mjs"),
+        r#"import { existsSync, writeFileSync } from "node:fs";
+const holding = new URL("holding", import.meta.url);
+writeFileSync(holding, "");
+setInterval(() => existsSync(holding) || process.exit(), 50);
+"#,
+    )
+    .unwrap();
+    let exe = script(
+        bin.path(),
+        "leaving",
+        "@start \"\" /b node \"%~dp0holder.mjs\" <nul\r\n@findstr \"^\" >nul\r\n",
+        "#!/bin/sh\nnode \"${0%/*}/holder.mjs\" </dev/null &\ncat >/dev/null\n",
+    );
+
+    let (reached, steps) = std::sync::mpsc::channel();
+    let held = holding.clone();
+    let owner = std::thread::spawn(move || {
+        // The kind `#[tokio::test]` makes.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (agent, mut events, supervisor) =
+                supervising("leaver", exe, Waits::default()).await;
+            worker_starting_with(&agent, "leaving");
+            supervisor.start("leaving").unwrap();
+            tokio::time::timeout(HUNG, async {
+                while !held.is_file() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the worker's process never held its output");
+            stop_all(&supervisor, &agent, &mut events).await;
+            shutdown(&agent).await;
+        });
+        reached.send("stopped").unwrap();
+        drop(runtime);
+        reached.send("ended").unwrap();
+    });
+    // The worker's start and stop have limits of their own, which this outlasts.
+    match steps.recv_timeout(HUNG * 3) {
+        Ok(step) => assert_eq!(step, "stopped"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(owner.join().unwrap_err())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the owner's agent and its worker never stopped")
+        }
+    }
+    let ended = steps.recv_timeout(HUNG);
+    std::fs::remove_file(&holding).expect("the process held the output until now");
+    if ended.is_err() {
+        steps
+            .recv_timeout(HUNG)
+            .expect("the runtime hangs on something else than the worker's output");
+    }
+    owner.join().unwrap();
+    assert!(
+        ended.is_ok(),
+        "the owner's runtime hung for {} s after its agent and worker had stopped, until the \
+         process the worker had started ended: the read of the worker's output that \
+         Supervisor::launch (src/workers.rs) starts waited for that process to close it",
+        HUNG.as_secs()
+    );
 }
 
 /// A worker that stops on its own starts again, after a wait that doubles with each stop
@@ -4779,7 +4997,7 @@ async fn a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_s
         },
         ..Waits::default()
     };
-    let (agent, _events, supervisor) = supervising("foreman", failing, waits).await;
+    let (agent, mut events, supervisor) = supervising("foreman", failing, waits).await;
     let (flaky, _) = worker_starting_with(&agent, "flaky");
     let mut changes = supervisor.subscribe();
     supervisor.start("flaky").unwrap();
@@ -4816,7 +5034,7 @@ async fn a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_s
         assert!(pair[1].0 >= pair[0].2, "{stops:?}");
     }
     assert!(
-        supervisor.stop("flaky").await,
+        supervisor.stop("flaky").await.unwrap(),
         "it was waiting to start again"
     );
     assert!(matches!(
@@ -4829,6 +5047,6 @@ async fn a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_s
         supervisor.process(&flaky),
         Process::Stopped { .. }
     ));
-    supervisor.stop_all().await;
-    agent.shutdown().await;
+    stop_all(&supervisor, &agent, &mut events).await;
+    shutdown(&agent).await;
 }

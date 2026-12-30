@@ -268,9 +268,10 @@ pub(super) async fn deploy_agent(
     let worker = placed.record.worker.clone();
     if start {
         // Started again, so it runs with what it was just given (its memory and role).
-        supervisor.stop(&worker).await;
         supervisor
-            .start(&worker)
+            .stop(&worker)
+            .await
+            .and_then(|_| supervisor.start(&worker))
             .map_err(|e| refused(crate::factory::conflict(format!("{e:#}"))))?;
     }
     s.system(
@@ -329,8 +330,12 @@ pub(super) async fn rollback_agent(
             if let Ok(p) = crate::workers::worker_of(&profile, worker)
                 && matches!(supervisor.process(&p), Process::Running { .. })
             {
-                supervisor.stop(worker).await;
-                let _ = supervisor.start(worker);
+                match supervisor.stop(worker).await {
+                    Ok(_) => {
+                        let _ = supervisor.start(worker);
+                    }
+                    Err(why) => s.system("warn", format!("{worker} isn't started again: {why:#}")),
+                }
             }
         }
     }
@@ -362,7 +367,9 @@ pub(super) async fn set_lifecycle(
         lifecycle::set(&profile, &name, &body, &profile.name).map_err(refused)?;
     if let Some(supervisor) = &s.info.workers {
         for worker in &stopped {
-            supervisor.stop(worker).await;
+            if let Err(why) = supervisor.stop(worker).await {
+                s.system("warn", format!("{why:#}"));
+            }
         }
     }
     // A retired agent given its deletion date later stays retired.

@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::chat_actions::conflict;
 use super::runs::{AuditQuery, audit_of};
 use super::{ApiError, AppState, ControlBody, Shared, bad_request, cached, internal};
 use crate::agent::PeerInfo;
@@ -303,7 +303,8 @@ pub(super) async fn stop(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if !supervisor(&s)?.stop(&name).await {
+    let stopped = supervisor(&s)?.stop(&name).await;
+    if !stopped.map_err(|why| conflict(format!("{why:#}")))? {
         return Err(bad_request(format!(
             "'{name}' isn't running, or wasn't started by this agent"
         )));
@@ -470,15 +471,14 @@ pub(super) async fn delete(
     let sup = supervisor(&s)?;
     let me = s.info.profile.reload().map_err(internal)?;
     let worker = workers::worker_of(&me, &name).map_err(refused)?;
-    let conflict = |message: String| (StatusCode::CONFLICT, Json(json!({ "error": message })));
     if sup.process(&worker) == Process::Elsewhere {
         return Err(conflict(format!(
             "'{name}' is running outside this agent: stop it there (/quit or Ctrl+C), then delete it"
         )));
     }
-    if sup.stop(&name).await && worker.is_running() {
+    if let Err(why) = sup.stop(&name).await {
         return Err(conflict(format!(
-            "'{name}' was stopped, but its process didn't end, so it isn't deleted: try again in a moment"
+            "'{name}' was stopped, but its process didn't end, so it isn't deleted: try again in a moment ({why:#})"
         )));
     }
     let ended = workers::delete(&me, &name).map_err(|e| conflict(format!("{e:#}")))?;

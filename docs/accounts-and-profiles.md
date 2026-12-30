@@ -845,6 +845,14 @@ What a digital worker is, and what it does:
     this digital worker's input 30 s ago, and it hasn't stopped since: ending it` to its
     `agent.log`. A worker started independently without a terminal keeps running if its
     standard input closes.
+  - **Stopping it has limits** ([#4663](https://github.com/mcbelton/proofkin/issues/4663)).
+    It gets 10 s to quit, then its process is ended, which gets 5 s, and its profile's lock
+    another 5 s to be free. What a stop gave up on is in the feed or in its error. If the
+    process or the lock outlasts its limit, the worker can't start again until they are gone,
+    so two copies never run on one profile, and the error says why. **Offline** still waits
+    for the worker's running steps, however long they take. After them it has 60 s to stop,
+    then ends itself and says in its `agent.log` what its stop gave up on. A plan step that
+    takes it back online waits 15 s for that stop, then fails and says so.
   - **It starts again when it stops on its own** (it crashed, or was ended in Task
     Manager): 5 s after its first stop, then twice as long after each stop that follows,
     up to 5 minutes, so one that keeps failing doesn't restart in a tight loop; after a
@@ -979,7 +987,7 @@ What a digital worker is, and what it does:
   takes it off its owner's allowlist and out of its squads (a squad left empty goes). Its
   data folder stays. Stopping a worker waits (up to 5 seconds) until its process has let
   go of its profile, so the web UI deletes a running worker in one go; one whose process
-  didn't end isn't deleted, and the web UI says so. A worker running outside its owner's
+  didn't end, or whose profile is still in use, isn't deleted, and the web UI says so. A worker running outside its owner's
   agent isn't deleted until it stops. A factory agent's deployment on it ends (the agent
   and its releases stay; see [Agent factory](agent-factory.md)).
 - Work stays private unless shared: a peer reaches only the folders the worker or owner

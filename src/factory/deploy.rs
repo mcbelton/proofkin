@@ -1346,8 +1346,10 @@ async fn decide_canary(
     // Off the async threads: the shared folders may be locked a while.
     let (updated, settled) =
         tokio::task::spawn_blocking(move || settle_canary(&owner, &agent, &on, canary)).await??;
-    if settled == Settled::Stop {
-        host.supervisor.stop(worker).await;
+    if settled == Settled::Stop
+        && let Err(why) = host.supervisor.stop(worker).await
+    {
+        host.agent.report_worker_control(true, format!("{why:#}"));
     }
     if !passed {
         let _ = host.agent.alert(format!(

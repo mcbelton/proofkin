@@ -956,7 +956,7 @@ pub async fn start_worker(
     let connected = || agent.peers().iter().any(|p| p.id == worker.id);
     match supervisor.process(&worker.profile) {
         Process::Running { .. } if worker.changed => {
-            supervisor.stop(name).await;
+            supervisor.stop(name).await?;
             supervisor.start(name)?;
         }
         Process::Running { .. } => {}

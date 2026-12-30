@@ -186,29 +186,16 @@ impl KeyringServices {
 }
 
 /// Writes `value` to `path`, readable only by the current user (0600 on Unix,
-/// inheriting the user-profile ACL on Windows).
+/// inheriting the user-profile ACL on Windows). Nobody reads it half-written.
 fn write_private_file(path: &Path, value: &str) -> Result<()> {
     let dir = path.parent().expect("secret files live in a folder");
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("writing {}", path.display()))?;
-        file.write_all(value.as_bytes())?;
-        Ok(())
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, value).with_context(|| format!("writing {}", path.display()))
-    }
+    crate::store::write_atomic_private(path, value.as_bytes())
 }
 
 /// The setting (`PROOFKIN_IDENTITY_FILE`) naming the file an agent's identity key comes from
@@ -1018,6 +1005,10 @@ pub struct UiTunnel {
     #[serde(default)]
     pub on: bool,
 }
+
+/// How often, 10 ms apart, an agent that starts finds only looks at its profile's lock in the
+/// way before it says so (see [`Profile::hold_instance`]).
+const INSTANCE_LOOKS: u32 = 500;
 
 /// Held while an agent runs with a profile, so a profile runs in one agent at a
 /// time (two would share one identity). Released when dropped or when the process
@@ -2448,11 +2439,39 @@ impl Profile {
         if let Some(hex) = self.secret_get("identity")? {
             return self.parse_identity(&hex);
         }
+        self.create_identity(iroh::SecretKey::generate)
+    }
+
+    /// Creates the identity with `generate`, for a caller that found none, unless another did
+    /// since: then it is that one's. Without the lock, two that found none would each make a
+    /// key, and one of them hand out a key that isn't kept: a new digital worker, whose owner's
+    /// agent lists its workers while it creates one, would never get online (#4663).
+    fn create_identity(
+        &self,
+        generate: impl FnOnce() -> iroh::SecretKey,
+    ) -> Result<iroh::SecretKey> {
+        let _lock = self.lock_identity()?;
+        if let Some(hex) = self.secret_get("identity")? {
+            return self.parse_identity(&hex);
+        }
+        // Found before it was deleted, as by a list of its owner's workers: a key would bring
+        // its folder back, and its name couldn't be used again.
+        if self.config.owner.is_some() && !self.dir.is_dir() {
+            bail!("digital worker '{}' was deleted", self.name);
+        }
         self.check_new_identity()?;
-        let key = iroh::SecretKey::generate();
+        let key = generate();
         self.secret_set("identity", &data_encoding::HEXLOWER.encode(&key.to_bytes()))
             .context("saving the agent identity")?;
         Ok(key)
+    }
+
+    /// Held while this profile's identity is created, and while the profile is deleted. It lies
+    /// next to the profile's folder, which it would bring back in it; no profile's name starts
+    /// with a dot.
+    fn lock_identity(&self) -> Result<crate::store::FileLock> {
+        let target = self.dir.with_file_name(format!(".{}.identity", self.name));
+        crate::store::FileLock::acquire(&target)
     }
 
     /// The identity this profile's agent finds when its `PROOFKIN_HOME` is `home`, without
@@ -3132,6 +3151,7 @@ impl Profile {
         self.delete_audit_sink_header()?;
         self.delete_workiq_token()?;
         self.secret_delete(ACCOUNT_SIGNING_KEY)?;
+        let _lock = self.lock_identity()?;
         self.delete_identity()?;
         if self.dir.exists() {
             std::fs::remove_dir_all(&self.dir)
@@ -3194,21 +3214,44 @@ impl Profile {
     /// meanwhile, and no owner's agent ends this process to start one. None while an agent runs
     /// with it.
     pub fn hold_instance(&self) -> Result<Option<InstanceLock>> {
+        self.hold_instance_after_looks(|| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        })
+    }
+
+    /// [`Self::hold_instance`], calling `wait` while only looks ([`Self::is_running`]) are in
+    /// the way: each is over at once, and none is an agent, so none may keep one from starting
+    /// (#4663).
+    fn hold_instance_after_looks(&self, mut wait: impl FnMut()) -> Result<Option<InstanceLock>> {
+        use std::fs::TryLockError::{Error, WouldBlock};
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .open(self.instance_lock_path())
             .with_context(|| format!("opening {}", self.instance_lock_path().display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(InstanceLock { file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => {
-                Err(e).with_context(|| format!("locking profile '{}'", self.name))
+        let locking = || format!("locking profile '{}'", self.name);
+        for _ in 0..INSTANCE_LOOKS {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(InstanceLock { file })),
+                Err(WouldBlock) => {}
+                Err(Error(e)) => return Err(e).with_context(locking),
             }
+            // An agent holds it alone; looks share it.
+            match file.try_lock_shared() {
+                Ok(()) => file.unlock().with_context(locking)?,
+                Err(WouldBlock) => return Ok(None),
+                Err(Error(e)) => return Err(e).with_context(locking),
+            }
+            wait();
         }
+        bail!(
+            "profile '{}' can't be locked: other processes keep looking whether it runs",
+            self.name
+        );
     }
 
     /// The process that last took this profile's instance lock, as it recorded itself.
@@ -3224,7 +3267,8 @@ impl Profile {
         let Ok(file) = std::fs::File::open(self.instance_lock_path()) else {
             return false;
         };
-        match file.try_lock() {
+        // Shared, so that another look at the same moment isn't taken for an agent (#4663).
+        match file.try_lock_shared() {
             Ok(()) => {
                 drop(InstanceLock { file });
                 false
@@ -3489,6 +3533,47 @@ mod tests {
         assert!(profile.is_running());
         drop(lock);
         assert!(!profile.is_running());
+    }
+
+    /// A plan's step that takes a stopped worker online looks whether it runs just as the web
+    /// UI does (#4663).
+    #[test]
+    fn a_look_at_whether_an_agent_runs_isnt_taken_for_an_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "agent").unwrap();
+        drop(profile.lock_instance().unwrap());
+
+        // Another look, still going on.
+        let look = std::fs::File::open(profile.instance_lock_path()).unwrap();
+        look.try_lock_shared().unwrap();
+        assert!(!profile.is_running(), "nobody runs, somebody only looks");
+        drop(look);
+
+        let agent = profile.lock_instance().unwrap();
+        assert!(profile.is_running());
+        drop(agent);
+        assert!(!profile.is_running());
+    }
+
+    #[test]
+    fn an_agent_starts_though_somebody_looks_whether_it_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "agent").unwrap();
+        drop(profile.lock_instance().unwrap());
+
+        let look = std::fs::File::open(profile.instance_lock_path()).unwrap();
+        look.try_lock_shared().unwrap();
+        let mut look = Some(look);
+        let agent = profile
+            .hold_instance_after_looks(|| drop(look.take().expect("one look was in the way")))
+            .unwrap();
+        assert!(look.is_none(), "it waited for the look to end");
+        assert!(agent.is_some(), "a look isn't an agent");
+
+        let second = profile
+            .hold_instance_after_looks(|| panic!("waited for an agent"))
+            .unwrap();
+        assert!(second.is_none(), "one agent per profile");
     }
 
     #[test]
@@ -3889,6 +3974,85 @@ mod tests {
         // Its own identity, folders and data stay separate from the owner's.
         assert_ne!(helper.data_folder(), alice.data_folder());
         assert_ne!(helper.trust_path(), alice.trust_path());
+    }
+
+    /// Two that both found no identity get the same one, the one kept (#4663): an owner's agent
+    /// lists its workers, by their identities, while it creates one.
+    #[test]
+    fn two_that_find_no_identity_get_the_one_that_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let mut owner = Profile::open_in(root.path(), "owner").unwrap();
+        owner.config.codex = Some(CodexAuth::Login);
+        owner.save().unwrap();
+        let worker = owner.create_digital_worker("helper", None).unwrap();
+        assert!(worker.secret_get("identity").unwrap().is_none());
+
+        // Each has found none by now.
+        let lock = root.path().join(".helper.identity.lock");
+        let first = worker
+            .create_identity(|| {
+                assert!(
+                    lock.is_file(),
+                    "nobody else creates one between the last look and the save"
+                );
+                iroh::SecretKey::generate()
+            })
+            .unwrap();
+        let second = worker
+            .create_identity(|| panic!("a second key was made"))
+            .unwrap();
+        assert_eq!(second.public(), first.public());
+        assert_eq!(worker.identity().unwrap().public(), first.public());
+        assert!(!lock.exists(), "released");
+    }
+
+    /// A list of its owner's workers may still ask for the identity of one that is deleted
+    /// meanwhile: that makes no key, which would bring its folder back (#4663).
+    #[test]
+    fn a_digital_worker_asked_for_its_identity_while_it_is_deleted_stays_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let mut owner = Profile::open_in(root.path(), "owner").unwrap();
+        owner.config.codex = Some(CodexAuth::Login);
+        owner.save().unwrap();
+        for _ in 0..20 {
+            let worker = owner.create_digital_worker("helper", None).unwrap();
+            worker.identity().unwrap();
+            let listed = worker.clone();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while listed.dir.is_dir() {
+                        let _ = listed.identity();
+                    }
+                });
+                worker.delete().unwrap();
+            });
+            let refused = listed.identity().unwrap_err().to_string();
+            assert_eq!(refused, "digital worker 'helper' was deleted");
+            assert!(!listed.dir.exists(), "its name can be used again");
+        }
+    }
+
+    /// Callers of [`Profile::identity`] at once all get the identity that is kept (#4663).
+    #[test]
+    fn callers_at_once_get_one_identity() {
+        let root = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let profile = Profile::open_in(root.path(), &format!("p{round}")).unwrap();
+            let at_once = std::sync::Barrier::new(8);
+            let ids: Vec<_> = std::thread::scope(|scope| {
+                let callers: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            at_once.wait();
+                            profile.identity().unwrap().public()
+                        })
+                    })
+                    .collect();
+                callers.into_iter().map(|c| c.join().unwrap()).collect()
+            });
+            let kept = profile.identity().unwrap().public();
+            assert!(ids.iter().all(|id| *id == kept), "{ids:?}, kept {kept}");
+        }
     }
 
     #[test]
