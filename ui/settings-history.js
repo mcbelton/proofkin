@@ -446,7 +446,7 @@ function initSettingsHistory() {
       const open = settingsHistory.open;
       if (!open) return;
       const back = open.opener?.isConnected ? open.opener
-        : [...document.querySelectorAll("[data-history]")].find((h) => h.getAttribute("data-history") === open.key)?.querySelector("[data-history-open]");
+        : (open.opener?.id && document.getElementById(open.opener.id)) || [...document.querySelectorAll("[data-history]")].find((h) => h.getAttribute("data-history") === open.key)?.querySelector("[data-history-open]");
       back?.focus();
     });
   });

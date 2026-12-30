@@ -326,6 +326,49 @@ pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
     }
 }
 
+/// What a report says of which machine its agent is on: its home's, its host's and the guests
+/// it confirms.
+pub(crate) fn link(report: &MachineInfo) -> (&str, Option<&str>, &[String]) {
+    (&report.id, report.host.as_deref(), &report.guests)
+}
+
+/// The machine each of `peers` that reports one is on, for a boss to keep for when the peer is
+/// offline (#4448): the ID [`merge`] gives it, with the boss's own report `own`. A guest in WSL
+/// that joined its host's machine, as `kept` says by endpoint ID, stays there while no agent on
+/// that host reports, as none can confirm it then, and an agent of its home still names it.
+pub(crate) fn machines_to_keep(
+    mut peers: Vec<PeerInfo>,
+    own: Option<&MachineInfo>,
+    kept: &BTreeMap<String, String>,
+) -> Vec<(EndpointId, String)> {
+    let homes: Vec<Option<String>> = peers
+        .iter()
+        .map(|peer| Some(peer.machine.as_ref()?.id.clone()))
+        .collect();
+    let named: HashSet<(String, String)> = peers
+        .iter()
+        .filter_map(|peer| {
+            let report = peer.machine.as_ref()?;
+            Some((report.id.clone(), report.host.clone()?))
+        })
+        .collect();
+    merge(&mut peers, own);
+    let reports = |host: &String| {
+        own.is_some_and(|own| own.id == *host) || homes.iter().flatten().any(|home| home == host)
+    };
+    peers
+        .iter()
+        .zip(&homes)
+        .filter_map(|(peer, home)| {
+            let (now, home) = (&peer.machine.as_ref()?.id, home.as_ref()?);
+            let host = kept.get(&peer.id.to_string()).filter(|host| {
+                now == home && !reports(host) && named.contains(&(home.clone(), (*host).clone()))
+            });
+            Some((peer.id, host.unwrap_or(now).clone()))
+        })
+        .collect()
+}
+
 /// Keeps `report` in `slot` unless the report there is at least as busy.
 fn keep_busier(slot: Entry<'_, String, MachineInfo>, report: &MachineInfo) {
     match slot {
@@ -687,6 +730,51 @@ mod tests {
                 budgets: agents(&[("wsl", 1)], &[]),
                 ..guest
             }
+        );
+    }
+
+    /// #4448: a boss keeps a WSL agent on its Windows host's machine, also while the host's
+    /// agents are offline and can't confirm it, until the host reports without naming it. One
+    /// that moves to another machine is there at once.
+    #[test]
+    fn a_wsl_agent_is_kept_on_its_hosts_machine_while_the_host_is_offline() {
+        let [win, wsl] = std::array::from_fn(|_| endpoint());
+        let mut host = report(HOST, 0, None);
+        host.guests = vec![wsl.to_string()];
+        let mut guest = report(GUEST, 0, None);
+        guest.host = Some(HOST.to_owned());
+        let on_host = BTreeMap::from([(wsl.to_string(), HOST.to_owned())]);
+        let unknown = BTreeMap::new();
+        let alone = |report: &MachineInfo| vec![peer("wsl", wsl, report.clone())];
+        let both = |host: &MachineInfo| {
+            vec![
+                peer("win", win, host.clone()),
+                peer("wsl", wsl, guest.clone()),
+            ]
+        };
+        let is = |id: EndpointId, machine: &str| (id, machine.to_owned());
+
+        assert_eq!(
+            machines_to_keep(both(&host), None, &unknown),
+            [is(win, HOST), is(wsl, HOST)]
+        );
+        assert_eq!(
+            machines_to_keep(alone(&guest), None, &on_host),
+            [is(wsl, HOST)]
+        );
+        assert_eq!(
+            machines_to_keep(alone(&guest), None, &unknown),
+            [is(wsl, GUEST)],
+            "no host confirmed it yet"
+        );
+        host.guests.clear();
+        assert_eq!(
+            machines_to_keep(both(&host), None, &on_host),
+            [is(win, HOST), is(wsl, GUEST)]
+        );
+        assert_eq!(
+            machines_to_keep(alone(&report(OTHER, 0, None)), None, &on_host),
+            [is(wsl, OTHER)]
         );
     }
 

@@ -1,7 +1,10 @@
 // The boss's capacity proposals on each machine under Peers (#1114): what it proposes for which
 // peer, the evidence it saw, the limits it changes, when, and what became of it (applied within
-// the owner's ranges, sent to the owner, or not sent). Text only, never markup or styles.
+// the owner's ranges, sent to the owner, or not sent). Text only, never markup or styles. Then,
+// on the whole page (tests/whole-page.cjs), Apply… and its dialog (#4450): the agents are the
+// fixture's and each request goes to answer(), never to an agent.
 const assert = require("node:assert/strict");
+const vm = require("node:vm");
 const { loadApp, slice } = require("./app-loader.cjs");
 
 const vmApi = loadApp({}, slice("function machineGib(", "function machineResources("),
@@ -126,7 +129,8 @@ assert.equal(card.children[0].attrs.text,
   "Capacity proposal for office2 and reader: suggest a machine task budget of 1 for office2 and reader");
 assert.deepEqual(card.children.filter((c) => c.tag === "span" && c.attrs.class.startsWith("badge"))
   .map((c) => c.attrs.class), ["badge ok", "badge warn"]);
-const dismiss = card.children.at(-1);
+assert.equal(card.children.at(-1).attrs.class, "machine-proposal-actions");
+const dismiss = card.children.at(-1).children.at(-1);
 assert.deepEqual([dismiss.tag, dismiss.attrs.class, dismiss.attrs.type, dismiss.children],
   ["button", "btn small", "button", ["Dismiss"]]);
 assert.equal(dismiss.attrs["data-dismiss-proposal"], "1797212003123-0");
@@ -192,6 +196,199 @@ const button = (id) => page.document.root.querySelectorAll("[data-dismiss-propos
   .find((b) => b.getAttribute("data-dismiss-proposal") === id);
 assert.deepEqual(page.document.root.querySelectorAll("[data-dismiss-proposal]").map((b) => b.text), ["Dismiss", "Dismiss"]);
 
+// ---------- Apply… (#4450), on the whole page ----------
+const COMMAND = "proofkin agent limits --machine-tasks 5 --profile <its profile>";
+const ID = "1797212003123-0";
+const APPLY = `POST /api/capacity/proposals/${ID}/apply`;
+const [OFFICE, OFFICE2, BUILD] = ["alice-devbox-office", "alice-devbox-office2", "build-office"];
+
+async function applyCases() {
+  const whole = require("./whole-page.cjs");
+  const fixture = require("./peers-section-fixture.cjs");
+  const { $: at, answer: reply, context, document: doc, navigate, pageErrors, requests: sent, settle, toasts, win } = whole;
+  const text = (node) => node.textContent.replace(/\s+/g, " ").trim();
+  const texts = (nodes) => [...nodes].map(text);
+  reply("GET /api/state", { ...fixture.state, me: { ...fixture.state.me, version: whole.version } });
+  reply("GET /api/invites", []);
+  await whole.load();
+  navigate("#settings/peers");
+  // On a busy machine the page takes longer to build Settings and draw both lists.
+  const until = performance.now() + 60_000;
+  while (!at("#trust-list .trust-group") || !at("#peer-list .machine-group")) {
+    assert.ok(performance.now() < until, "the page draws the peers in both lists");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await settle();
+  }
+  await whole.idle();
+
+  const live = () => vm.runInContext("state", context);
+  /// The office machine's agents with 2 slots each, OFFICE's own budget 6 and the others without
+  /// one, and a budget of 5 proposed to `targets`, on the card of each.
+  const propose = (targets) => {
+    const machine = {
+      id: fixture.MACHINES.office, tasks_running: 3, checks_running: 0,
+      task_budget: 6, budgets: { enforced: { [OFFICE]: 6 }, without: [OFFICE2, BUILD] },
+    };
+    const agents = targets.map((t) => t.agent);
+    for (const p of live().peers) {
+      if (![OFFICE, OFFICE2, BUILD].includes(p.name)) continue;
+      Object.assign(p, { machine, load: { running: 0, queued: 0, slots: 2 } });
+      p.capacity_proposal = agents.includes(p.name) ? {
+        id: ID, peer: p.name, agents, text: "suggest a machine task budget of 5", evidence, changed: ["tasks on this machine 5"],
+        limits: { machine_tasks: 5 }, at_ms: now, status: "offered", why: "automatic limits are off", targets, applied_at_ms: null,
+      } : null;
+    }
+    win.renderPeers();
+  };
+  const ready = (agent) => ({ agent, status: "ready" });
+  const took = (agent) => ({ agent, status: "applied" });
+  const cards = () => at("#trust-list").querySelectorAll(".machine-proposal");
+  const buttonOf = (label) => [...cards()[0].querySelectorAll("button")].find((b) => text(b) === label);
+  const posts = () => sent.filter((r) => r.method !== "GET").map((r) => `${r.method} ${r.path}`);
+  const focused = (node, why) => assert.ok(node && doc.activeElement === node,
+    `${why}: the focus is on ${doc.activeElement?.id || doc.activeElement?.localName}`);
+  const click = async (node) => {
+    node.focus();
+    node.click();
+    await settle();
+  };
+  const dialog = () => at("#capacity-apply-dialog");
+  const submit = () => at("#capacity-apply-submit");
+
+  // Once, with its machine's group, in both lists; never in a peer's row.
+  propose([ready(OFFICE), ready(OFFICE2)]);
+  assert.equal(cards().length, 1);
+  assert.equal(text(cards()[0].closest(".trust-group").querySelector("h4")), "Machine 0f0f0f0f");
+  assert.equal(at("#trust-list").querySelectorAll("li.peer .machine-proposal").length, 0);
+  assert.equal(at("#peer-list").querySelectorAll(".machine-proposal").length, 1);
+  assert.equal(at("#peer-list").querySelectorAll(".machine-group .machine-proposal").length, 1);
+  // The evidence over the change, then what it costs: with OFFICE and OFFICE2 held to 5 between
+  // them, their 4 slots and BUILD's 2 still add up to 6.
+  const order = texts(cards()[0].children);
+  assert.ok(order.indexOf(evidence.join("")) < order.findIndex((t) => t.startsWith("Changes ")), order.join(" | "));
+  assert.ok(order.includes("The machine then still runs up to 6 tasks at once"), order.join(" | "));
+  propose([ready(OFFICE), ready(OFFICE2), ready(BUILD)]);
+  assert.ok(texts(cards()[0].children).includes("The machine then runs at most 5 tasks at once (now up to 6)"));
+  // An agent that runs on another machine now doesn't show it there too.
+  propose([ready(OFFICE), { agent: OFFICE2, status: "elsewhere", why: `${OFFICE2} runs on another machine now` }]);
+  live().peers.find((p) => p.name === OFFICE2).machine = { id: fixture.MACHINES.laptop };
+  win.renderPeers();
+  assert.equal(cards().length, 1);
+  assert.equal(at("#peer-list").querySelectorAll(".machine-proposal").length, 1);
+
+  // The dialog names the machine and each agent, with its budget now and after. Cancel sends
+  // nothing and goes back to Apply…, though a live update drew it again meanwhile.
+  propose([ready(OFFICE), ready(OFFICE2)]);
+  assert.equal(text(buttonOf("Dismiss").previousElementSibling), "Apply…", "beside Dismiss");
+  await click(buttonOf("Apply…"));
+  assert.ok(dialog().open);
+  assert.equal(text(at("#capacity-apply-h")), "Apply the capacity proposal for Machine 0f0f0f0f?");
+  assert.deepEqual(texts(at("#capacity-apply-agents").children),
+    [`${OFFICE}: task budget 6 now, 5 after`, `${OFFICE2}: task budget none now, 5 after`]);
+  assert.deepEqual(texts(at("#capacity-apply-evidence").children), evidence);
+  assert.ok(at("#capacity-apply-others").hidden, "none is left out");
+  assert.equal(text(submit()), "Apply to 2 agents");
+  focused(submit(), "it opens on its action");
+  win.renderPeers();
+  await click(at("#capacity-apply-cancel"));
+  assert.ok(!dialog().open);
+  assert.deepEqual(posts(), [], "nothing is sent before it is confirmed");
+  focused(buttonOf("Apply…"), "after Cancel");
+  win.renderPeers();
+  focused(buttonOf("Apply…"), "once the list is drawn again");
+
+  // Confirmed: one request for both agents, then the card shows it applied.
+  let finish;
+  reply(APPLY, () => new Promise((resolve) => { finish = resolve; }));
+  await click(buttonOf("Apply…"));
+  await click(submit());
+  assert.deepEqual(posts(), [APPLY]);
+  assert.deepEqual([text(submit()), submit().getAttribute("aria-disabled")], ["Applying…", "true"]);
+  assert.ok(buttonOf("Applying…"), "the card says so too");
+  await click(submit());
+  assert.equal(posts().length, 1, "not sent twice");
+  finish({ id: ID, applied_at_ms: now, targets: [took(OFFICE), took(OFFICE2)] });
+  await settle();
+  assert.ok(!dialog().open);
+  const badge = () => texts(cards()[0].querySelectorAll(".badge.ok"));
+  assert.deepEqual(badge(), [`Applied by you to ${OFFICE} and ${OFFICE2} · ${win.stamp(now)}`]);
+  assert.ok(!buttonOf("Apply…"), "nothing is left to apply");
+  assert.ok(buttonOf("Dismiss"));
+  assert.doesNotMatch(text(cards()[0]), /Sent to|The machine then/, "nothing of before it was applied");
+  focused(cards()[0], "on the card, as its button is gone");
+  assert.ok(toasts().at(-1).includes(`${OFFICE} and ${OFFICE2} took it`), toasts().join(", "));
+
+  // An agent the boss may not control: the card names its command, before and after, and the
+  // dialog doesn't list it as changed. With no other agent, there is no Apply….
+  const closed = { agent: BUILD, status: "not_allowed", why: `${BUILD} doesn't let this agent change its limits`, command: COMMAND };
+  const named = `${BUILD} doesn't let this agent change its limits. On its machine, run ${COMMAND}`;
+  const lines = () => texts(cards()[0].querySelectorAll(".machine-proposal-agents li"));
+  propose([ready(OFFICE), closed]);
+  assert.deepEqual(lines(), [named]);
+  assert.equal(text(cards()[0].querySelector("code")), COMMAND);
+  await click(buttonOf("Apply…"));
+  assert.deepEqual(texts(at("#capacity-apply-agents").children), [`${OFFICE}: task budget 6 now, 5 after`]);
+  assert.ok(!at("#capacity-apply-others").hidden);
+  assert.deepEqual(texts(at("#capacity-apply-others-list").children), [named]);
+  assert.equal(text(submit()), `Apply to ${OFFICE}`);
+  reply(APPLY, { id: ID, applied_at_ms: now, targets: [took(OFFICE), closed] });
+  await click(submit());
+  assert.deepEqual(badge(), [`Applied by you to ${OFFICE} · ${win.stamp(now)}`], "every agent it was sent to took it");
+  assert.deepEqual(lines(), [named]);
+  propose([closed]);
+  assert.ok(!buttonOf("Apply…"));
+  assert.deepEqual(lines(), [named]);
+
+  // One that fails: who took it, who didn't and why. It isn't shown as applied, and Apply… asks
+  // only those left. An agent that didn't answer isn't said to have refused.
+  propose([ready(OFFICE), ready(OFFICE2), ready(BUILD)]);
+  await click(buttonOf("Apply…"));
+  reply(APPLY, {
+    id: ID, applied_at_ms: now, targets: [
+      took(OFFICE),
+      { agent: OFFICE2, status: "refused", why: "machine tasks: 5 is over this agent's maximum of 1", command: COMMAND },
+      { agent: BUILD, status: "no_answer", why: `${BUILD} did not answer`, command: COMMAND },
+    ],
+  });
+  await click(submit());
+  assert.ok(!dialog().open);
+  assert.deepEqual(badge(), [], "not applied while one didn't take it");
+  assert.deepEqual(lines(), [
+    `${OFFICE} took it`,
+    `${OFFICE2} refused it: machine tasks: 5 is over this agent's maximum of 1. On its machine, run ${COMMAND}`,
+    `Not known whether ${BUILD} took it: ${BUILD} did not answer. On its machine, run ${COMMAND}`,
+  ]);
+  assert.ok(toasts().at(-1).includes(`${OFFICE2} refused it: machine tasks`), toasts().at(-1));
+  await click(buttonOf("Apply…"));
+  assert.deepEqual(texts(at("#capacity-apply-agents").children).map((t) => t.split(":")[0]), [OFFICE2, BUILD]);
+  await click(at("#capacity-apply-cancel"));
+
+  // Outdated: the boss's words in the dialog, which stays open, and nothing shown as applied.
+  propose([ready(OFFICE), ready(OFFICE2)]);
+  const outdated = "That proposal is out of date: its change is in effect already. No agent's limits were changed.";
+  reply(APPLY, { status: 409, body: { error: outdated } });
+  await click(buttonOf("Apply…"));
+  await click(submit());
+  assert.ok(dialog().open);
+  assert.equal(text(at("#capacity-apply-error")), outdated);
+  assert.equal(at("#capacity-apply-error").getAttribute("role"), "alert");
+  assert.equal(text(submit()), "Apply to 2 agents", "it may be tried again");
+  assert.deepEqual(badge(), []);
+  await click(at("#capacity-apply-cancel"));
+  await click(buttonOf("Apply…"));
+  assert.equal(text(at("#capacity-apply-error")), "", "opened again, without the error of before");
+  await click(at("#capacity-apply-cancel"));
+
+  // Dismiss in the allowlist: it leaves both lists, and the focus goes to the machine's heading.
+  reply(`POST /api/capacity/proposals/${ID}/dismiss`, { dismissed: ID, agents: 2 });
+  const heading = cards()[0].closest(".trust-group").querySelector("h4").id;
+  await click(buttonOf("Dismiss"));
+  assert.equal(posts().at(-1), `POST /api/capacity/proposals/${ID}/dismiss`);
+  assert.equal(doc.querySelectorAll(".machine-proposal").length, 0);
+  focused(at(`#${heading}`), "after Dismiss");
+  assert.deepEqual(pageErrors, []);
+}
+
 (async () => {
 let pending = button("A").attrs.onclick();
 assert.deepEqual(requests, [["/api/capacity/proposals/A/dismiss", "POST"]]);
@@ -220,7 +417,8 @@ assert.equal(page.document.activeElement, heading, "focus on the machine's headi
 assert.equal(heading.attrs.tabindex, "-1");
 assert.equal(page.document.root.querySelector(".machine-proposal"), null);
 
-console.log("ok: the machine card shows the boss's capacity proposals with their evidence");
+await applyCases();
+console.log("ok: the machine card shows the boss's capacity proposals with their evidence, and applies one once confirmed");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

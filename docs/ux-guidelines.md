@@ -267,10 +267,10 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
     less a card makes the owner work out, the less they click through.
 - **Badges** (`.badge`): short facts (access level, source, TSG state).
 - **Lists:** each item has a title line, a meta line, then actions. Actions sit on
-  the item, not hidden in menus, except a digital worker's less used ones (its **More…**,
-  #4328). A peer's title line is its name and what it is doing (its
-  load badge); meta lines are muted, never link-colored, and a long description shows two
-  lines with **More**.
+  the item, not hidden in menus, except the less used ones of a digital worker (its **More…**,
+  #4328) and of a peer on the allowlist (#4448). A peer's title line is its name and what it
+  is doing (its load badge); meta lines are muted, never link-colored, and a long description
+  shows two lines with **More**.
   - **Cards or a compact list.** A list of work (Tasks) can offer both: cards for reading, a
     compact list for scanning many, the owner's choice remembered per browser. In a compact
     list, numbers are tabular (`font-variant-numeric: tabular-nums`) and right-aligned, so
@@ -300,15 +300,18 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   words. The badge takes the theme's colors and the system's in forced colors; the small
   avatar (18 px) leaves it out, keeping the words, and its presence dot stays inside its box.
   A machine's mark (`machineMark()`), a screen drawn from the machine id its agents report,
-  sits after the name of each agent on that machine. Never an image from a peer.
+  sits after the name of each agent on that machine, except on the allowlist, whose groups
+  name the machine. Never an image from a peer.
 - **Menu buttons** (`menuButton()` in `ui/menu.js`): for a setting whose choices each need
   a line saying what they do (a peer's or digital worker's **Availability**). The button
   names the setting, not its value; the menu checks the current choice, disables the ones
   that don't apply, and opens above the page (it never clips in a scrolling panel). Arrow
   keys, Home and End move; Escape closes and focus goes back to the button. A list doesn't
-  redraw under an open menu (`deferWhileMenuOpen`). Never for an item's actions, with one
-  exception: a digital worker's **More…** (#4328), which holds what its row has no room for.
-  An action there that doesn't apply is disabled and says why.
+  redraw under an open menu (`deferWhileMenuOpen`). Never for an item's actions, with two
+  exceptions: **More…** on a digital worker (#4328) and on a peer of the allowlist (#4448),
+  which holds what its row has no room for. An action there that doesn't apply is disabled and
+  says why, and names its item to screen readers (an item's `name`). In a long list, give
+  `items` as a function: the menu is then built as it opens.
 - **Activity feed:** messages are bubbles; notices are left-aligned rows: a mark of their
   kind (warnings and errors tinted too), their words, then their time. A long notice shows
   its start, cut at a word, with **Show more**. Notices link only the GitHub issues and pull
@@ -465,6 +468,9 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   A section with many kinds of chips gives them in labelled groups (`spec.groups`), the
   rarer ones under a **More filters** disclosure that says how many are on; a group whose
   chips are values its items have (peers, repositories) finds them each time it draws.
+  A section with no find bar over it (the allowlist in Settings) can have a labelled text
+  filter in the toolbar (`spec.find`), an **All** chip that turns the others off (`all`),
+  counts on its chips (`spec.counts`) and its own words for the count (`spec.countText`).
   A section that only sorts says so: its toolbar is named "Sort …", not "Filter and sort …".
   A section that may hold only a few items draws its toolbar into a hidden host and shows it
   only while `paneFilterWanted()` says so (more than five items, or filters or a sort that

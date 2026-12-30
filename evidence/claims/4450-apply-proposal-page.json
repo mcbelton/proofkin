@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-UI-4450",
+      "area": "web-ui",
+      "claim": "A machine's capacity proposal shows once with its machine, among the connected peers and in the allowlist, not on each peer, with its evidence over the change and the most tasks the machine then runs (issue #4450). Apply…, beside Dismiss, opens a dialog that names the machine and each agent it changes, with its budget now and after, and sends nothing until it is confirmed: Cancel sends nothing. Confirmed, one request goes to the boss, and the card says Applied by you once each agent it was sent to took it; otherwise it says which took it, which refused and why, and which didn't answer, and Apply… then offers only those left. For an agent the boss may not control, the card names the command that sets the limits there. A refusal of an outdated proposal shows in the dialog in the boss's words. Tested on the whole page in node, with the boss's answers made up.",
+      "tests": [
+        "ui::the_machine_card_shows_the_bosss_capacity_proposal_with_its_evidence",
+        "ui::confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_before_discarding"
+      ]
+    }
+  ]
+}

@@ -11,12 +11,16 @@
 //! this machine's time zone, such as `away 00:20–06:00 daily`: see [`usual_absences`]. Only
 //! the times it was up count: a time it was down, as while it restarted, counts as neither
 //! away nor present.
+//!
+//! With the same notes it keeps when each peer was last connected and the machine it last
+//! reported (#4448), so the page can say both of a peer that is offline: see [`LastSeen`].
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chrono::{NaiveDate, NaiveTime, TimeZone};
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 
 /// How many days back the usual absences are learned from.
@@ -76,6 +80,24 @@ pub struct PeerPresence {
     /// the outage goes on until it connects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub away_since: Option<u64>,
+    /// When it was last connected (Unix seconds): when it went away, or while it is connected,
+    /// when it connected. None for a peer the agent never saw connect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected: Option<u64>,
+    /// The ID of the machine it last reported, as [`crate::machine_link::machines_to_keep`]
+    /// gives it. None until it reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// What an agent keeps of a peer for when it is offline (#4448): neither for a peer it never
+/// saw connect.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastSeen {
+    /// The ID of the machine it last reported.
+    pub machine: Option<String>,
+    /// When it was last connected (see [`PeerPresence::last_connected`]).
+    pub connected: Option<u64>,
 }
 
 /// A time a peer was away, in Unix seconds.
@@ -97,14 +119,14 @@ impl PresenceLog {
     /// Peer `peer` connected at `now`, ending the outage it was in. Whether what is saved
     /// changed.
     pub fn connected(&mut self, peer: &str, now: u64) -> bool {
-        let (presence, new) = self.entry(peer, now);
-        let Some(from) = presence.away_since.take() else {
-            return new;
-        };
-        if now > from {
-            presence.outages.push(Outage { from, to: now });
+        let (presence, _) = self.entry(peer, now);
+        presence.last_connected = Some(now);
+        if let Some(from) = presence.away_since.take() {
+            if now > from {
+                presence.outages.push(Outage { from, to: now });
+            }
+            presence.prune(now);
         }
-        presence.prune(now);
         true
     }
 
@@ -112,7 +134,41 @@ impl PresenceLog {
     pub fn disconnected(&mut self, peer: &str, now: u64) -> bool {
         let (presence, _) = self.entry(peer, now);
         presence.away_since = Some(now);
+        presence.last_connected = Some(now);
         true
+    }
+
+    /// Peer `peer` last reported machine `machine`. Whether what is saved changed: a peer that
+    /// never connected keeps none.
+    fn reported(&mut self, peer: &str, machine: String) -> bool {
+        match self.peers.get_mut(peer) {
+            Some(presence) if presence.machine.as_ref() != Some(&machine) => {
+                presence.machine = Some(machine);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Fills in when each peer was last connected in a log an earlier release saved without
+    /// it, as far as the log says: when its last outage ended, or when it went away, unless it
+    /// only counts as away from a start of the agent (see [`Self::missing`]). A peer the log
+    /// never saw connect gets none.
+    fn fill_last_connected(&mut self) {
+        let up = &self.up;
+        for presence in self.peers.values_mut() {
+            if presence.last_connected.is_some() {
+                continue;
+            }
+            let seen = match presence.away_since {
+                None => Some(presence.since),
+                Some(at) => {
+                    let watched = up.first().is_some_and(|first| first.from < at);
+                    (watched && up.iter().all(|up| up.from != at)).then_some(at)
+                }
+            };
+            presence.last_connected = presence.outages.last().map(|outage| outage.to).max(seen);
+        }
     }
 
     /// Peer `peer`, allowlisted, hadn't connected [`CONNECT_GRACE`] seconds after the agent
@@ -127,8 +183,15 @@ impl PresenceLog {
         true
     }
 
-    /// The agent started at `now`: a time it is up starts.
+    /// The agent started at `now`: a time it is up starts. The peers connected when it stopped
+    /// were so until about its last note that it was up.
     pub fn started(&mut self, now: u64) {
+        let stopped = self.up.last().map(|up| up.to);
+        for presence in self.peers.values_mut() {
+            if presence.away_since.is_none() {
+                presence.last_connected = presence.last_connected.max(stopped);
+            }
+        }
         self.up.push(Up { from: now, to: now });
         self.prune_up(now);
     }
@@ -368,6 +431,8 @@ pub struct PresenceBook {
     book: Mutex<Book>,
     /// The version last saved: a later save of an earlier version is skipped.
     written: Mutex<u64>,
+    /// Held while the peers' machines are read and noted (see [`Self::note_machines`]).
+    reading: Mutex<()>,
     learned: Mutex<Option<Learned>>,
 }
 
@@ -389,7 +454,7 @@ impl PresenceBook {
     /// The book saved at `path`; none without a path. One that can't be read starts empty,
     /// and says why.
     pub fn open(path: Option<PathBuf>) -> Self {
-        let log = path
+        let mut log: PresenceLog = path
             .as_deref()
             .and_then(|path| match std::fs::read(path) {
                 Ok(bytes) => serde_json::from_slice(&bytes)
@@ -402,6 +467,7 @@ impl PresenceBook {
                 }
             })
             .unwrap_or_default();
+        log.fill_last_connected();
         Self {
             path,
             book: Mutex::new(Book { log, version: 0 }),
@@ -455,13 +521,43 @@ impl PresenceBook {
         });
     }
 
+    /// Notes the machine each peer `read` gives is on, given those kept so far by endpoint ID,
+    /// and returns the peers whose machine changed. Saves the book only if one did. One reading
+    /// at a time, so an earlier one never replaces a later one.
+    pub(crate) fn note_machines(
+        self: &Arc<Self>,
+        read: impl FnOnce(&BTreeMap<String, String>) -> Vec<(EndpointId, String)>,
+    ) -> Vec<EndpointId> {
+        let _reading = self.reading.lock().unwrap();
+        let kept: BTreeMap<String, String> = {
+            let book = self.book.lock().unwrap();
+            book.log
+                .peers
+                .iter()
+                .filter_map(|(id, presence)| Some((id.clone(), presence.machine.clone()?)))
+                .collect()
+        };
+        let machines = read(&kept);
+        let mut moved = Vec::new();
+        self.change(|log| {
+            for (id, machine) in machines {
+                if log.reported(&id.to_string(), machine) {
+                    moved.push(id);
+                }
+            }
+            !moved.is_empty()
+        });
+        moved
+    }
+
     /// Changes the book with `change`, which says whether what is saved changed, and saves it
     /// then.
     fn change(self: &Arc<Self>, change: impl FnOnce(&mut PresenceLog) -> bool) {
         let changed = {
             let mut book = self.book.lock().unwrap();
-            book.version += 1;
-            change(&mut book.log)
+            let changed = change(&mut book.log);
+            book.version += u64::from(changed);
+            changed
         };
         if changed && self.path.is_some() {
             let book = self.clone();
@@ -501,6 +597,19 @@ impl PresenceBook {
     pub(crate) fn away_since(&self, id: &str) -> Option<u64> {
         let book = self.book.lock().unwrap();
         book.log.peers.get(id)?.away_since
+    }
+
+    /// The machine peer `id` last reported and when it was last connected.
+    pub(crate) fn last_seen(&self, id: &str) -> LastSeen {
+        let book = self.book.lock().unwrap();
+        book.log
+            .peers
+            .get(id)
+            .map(|presence| LastSeen {
+                machine: presence.machine.clone(),
+                connected: presence.last_connected,
+            })
+            .unwrap_or_default()
     }
 
     /// The times each peer is usually away (see [`usual_absences`]), by endpoint ID, in this
@@ -595,7 +704,9 @@ mod tests {
     fn a_peers_usual_absence_is_learned_from_its_outages_and_follows_its_history() {
         let mut log = PresenceLog::default();
         assert!(log.connected("w1", MIDNIGHT - HOUR), "a new peer is saved");
-        assert!(!log.connected("w1", MIDNIGHT - HOUR / 2), "nothing new");
+        assert!(log.connected("w1", MIDNIGHT - HOUR / 2), "its time is kept");
+        assert_eq!(log.peers["w1"].since, MIDNIGHT - HOUR);
+        assert!(log.peers["w1"].outages.is_empty(), "it was never away");
         nights(&mut log, 0, 7, 20 * MINUTE, 6 * HOUR);
         // An afternoon away once, and a night it was off until 09:00.
         log.disconnected("w1", MIDNIGHT + 2 * DAY + 14 * HOUR);
@@ -762,5 +873,106 @@ mod tests {
                 }
             ]
         );
+    }
+
+    /// Issue #4448: a peer offline when the agent starts again keeps the machine it last
+    /// reported and when it was last connected, though it counts as away from that start; one
+    /// connected when the agent stopped was so until the agent's last note that it was up. A
+    /// peer never seen has neither, also once it is missed. A machine reported again saves
+    /// nothing.
+    #[test]
+    fn an_offline_peer_keeps_its_machine_and_last_connected_time_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peer-presence.json");
+        let [left, stayed, never] = std::array::from_fn(|_| iroh::SecretKey::generate().public());
+        let key = |id: EndpointId| id.to_string();
+        let seen = |machine: &str, connected| LastSeen {
+            machine: Some(machine.to_owned()),
+            connected: Some(connected),
+        };
+        let book = Arc::new(PresenceBook::open(Some(path.clone())));
+        for id in [left, stayed] {
+            book.note_at(&key(id), true, MIDNIGHT + MINUTE);
+        }
+        let reports = || {
+            vec![
+                (left, "m1".to_owned()),
+                (stayed, "m2".to_owned()),
+                (never, "m3".to_owned()),
+            ]
+        };
+        assert_eq!(book.note_machines(|_| reports()), [left, stayed]);
+        assert_eq!(book.last_seen(&key(left)), seen("m1", MIDNIGHT + MINUTE));
+        std::fs::remove_file(&path).unwrap();
+        let again = book.note_machines(|kept| {
+            assert_eq!(kept[&key(left)], "m1");
+            reports()
+        });
+        assert!(again.is_empty(), "{again:?}");
+        assert!(!path.exists(), "the same machines again save nothing");
+        book.note_at(&key(left), false, MIDNIGHT + HOUR);
+        book.change(|log| {
+            was_up(log, MIDNIGHT, MIDNIGHT + 2 * HOUR);
+            true
+        });
+
+        let restart = MIDNIGHT + 9 * HOUR;
+        let book = Arc::new(PresenceBook::open(Some(path)));
+        book.change(|log| {
+            log.started(restart);
+            true
+        });
+        book.missing(&[left, stayed, never].map(key), restart);
+        assert_eq!(book.last_seen(&key(left)), seen("m1", MIDNIGHT + HOUR));
+        assert_eq!(
+            book.last_seen(&key(stayed)),
+            seen("m2", MIDNIGHT + 2 * HOUR)
+        );
+        assert_eq!(book.away_since(&key(stayed)), Some(restart));
+        assert_eq!(book.last_seen(&key(never)), LastSeen::default());
+        assert_eq!(book.away_since(&key(never)), Some(restart));
+    }
+
+    /// Issue #4448: a file an earlier release saved, with neither value, still loads with its
+    /// outages. When each peer was last connected is read from them where they say it: when it
+    /// went away, or connected last. One only missed since a start of the agent, and never
+    /// connected, has none; nor does any have a machine.
+    #[test]
+    fn a_file_of_an_earlier_release_loads_and_says_when_its_peers_were_last_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peer-presence.json");
+        let start = MIDNIGHT + 9 * HOUR;
+        let night = serde_json::json!([{ "from": MIDNIGHT + HOUR, "to": MIDNIGHT + 6 * HOUR }]);
+        let old = serde_json::json!({
+            "peers": {
+                "left": { "since": MIDNIGHT, "outages": night, "away_since": start + HOUR },
+                "missed": { "since": MIDNIGHT, "outages": night, "away_since": start },
+                "never": { "since": start, "away_since": start },
+                "here": { "since": MIDNIGHT },
+            },
+            "up": [
+                { "from": MIDNIGHT, "to": MIDNIGHT + 8 * HOUR },
+                { "from": start, "to": start + 2 * HOUR },
+            ],
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let book = Arc::new(PresenceBook::open(Some(path)));
+        book.change(|log| {
+            log.started(start + DAY);
+            true
+        });
+        for (peer, connected) in [
+            ("left", Some(start + HOUR)),
+            ("missed", Some(MIDNIGHT + 6 * HOUR)),
+            ("never", None),
+            ("here", Some(start + 2 * HOUR)),
+            ("unknown", None),
+        ] {
+            let seen = book.last_seen(peer);
+            assert_eq!((seen.machine, seen.connected), (None, connected), "{peer}");
+        }
+        let left = book.book.lock().unwrap().log.peers["left"].clone();
+        assert_eq!(left.outages.len(), 1);
+        assert_eq!(left.away_since, Some(start + HOUR));
     }
 }

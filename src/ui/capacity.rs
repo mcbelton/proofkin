@@ -10,7 +10,9 @@
 //! hour since one that lowers a budget (#2408), or a day passed without it being proposed
 //! again. The owner may dismiss it there; the boss then keeps the dismissal for a day,
 //! across restarts, and doesn't propose that change for that machine again meanwhile without
-//! new evidence (see [`crate::capacity::Dismissal`]).
+//! new evidence (see [`crate::capacity::Dismissal`]). Or the owner applies it there (#4450, see
+//! [`apply`]): one request sets its limits on each of the machine's agents that lets the boss,
+//! and the card says for a day how that ended at each.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -20,10 +22,11 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{ApiError, AppState, internal};
-use crate::agent::PeerInfo;
+use crate::agent::{Agent, LimitsRefused, PeerInfo};
 use crate::capacity::{
     DISMISSED_MS, Dismissal, Held, LimitProposal, LongCheck, Looks, Observed, Outcome,
 };
@@ -46,6 +49,8 @@ pub(super) struct Reviews {
     state: Mutex<State>,
     /// Where the owner's dismissals are kept across restarts; none: they aren't.
     path: Option<PathBuf>,
+    /// Held while a proposal is applied, so that applying it twice asks each agent once.
+    applying: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -67,11 +72,151 @@ struct State {
 }
 
 /// A proposal on its machine's card.
+#[derive(Clone)]
 struct Shown {
     card: Card,
     limits: ResourceLimits,
     at_ms: u64,
     value: Value,
+    /// How the owner's last Apply… ended at each agent it asked (#4450), and when one last took
+    /// the limits.
+    results: BTreeMap<String, Target>,
+    applied_at_ms: Option<u64>,
+}
+
+/// One of the agents a proposal goes to, for its owner to apply it (#4450): where it stands,
+/// `why` its limits aren't set there, and the `command` that sets them on its own machine when
+/// the boss can't.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Target {
+    agent: String,
+    status: Standing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Standing {
+    /// Apply… asks it.
+    Ready,
+    /// It isn't connected.
+    Offline,
+    /// It reports another machine than the proposal's, or none yet.
+    Elsewhere,
+    /// It doesn't let the boss change its limits, so it is sent nothing.
+    NotAllowed,
+    /// It has the proposal's limits, or is past them, without Apply….
+    InEffect,
+    /// It took the limits from Apply….
+    Applied,
+    /// It refused them, in its own words.
+    Refused,
+    /// It didn't say whether it took them.
+    NoAnswer,
+}
+
+impl Shown {
+    /// How `agent` stands now, by `peers`: what Apply… would do there, or did.
+    fn target(&self, agent: &str, peers: &[PeerInfo]) -> Target {
+        let result = self.results.get(agent);
+        if let Some(applied) = result.filter(|result| result.status == Standing::Applied) {
+            return applied.clone();
+        }
+        let live = self.live(agent, peers);
+        match result {
+            Some(result) if live.status == Standing::Ready => result.clone(),
+            _ => live,
+        }
+    }
+
+    fn live(&self, agent: &str, peers: &[PeerInfo]) -> Target {
+        let Some(peer) = peers.iter().find(|peer| peer.name == agent) else {
+            let why = format!("{agent} is not connected");
+            return self.stands(agent, Standing::Offline, Some(why));
+        };
+        match &peer.machine {
+            Some(machine) if machine.id == self.card.machine => {}
+            Some(_) => {
+                let why = format!("{agent} runs on another machine now");
+                return self.stands(agent, Standing::Elsewhere, Some(why));
+            }
+            None => {
+                let why = format!("{agent} hasn't said which machine it runs on yet");
+                return self.stands(agent, Standing::Elsewhere, Some(why));
+            }
+        }
+        if crate::capacity::in_effect(&self.limits, self.card.lowers, peer) {
+            return self.stands(agent, Standing::InEffect, None);
+        }
+        if !crate::capacity::may_set_limits(peer) {
+            let why = crate::capacity::not_allowed(agent);
+            return self.stands(agent, Standing::NotAllowed, Some(why));
+        }
+        self.stands(agent, Standing::Ready, None)
+    }
+
+    fn stands(&self, agent: &str, status: Standing, why: Option<String>) -> Target {
+        let command = matches!(
+            status,
+            Standing::NotAllowed | Standing::Refused | Standing::NoAnswer
+        )
+        .then(|| crate::capacity::limits_command(&self.limits));
+        Target {
+            agent: agent.to_owned(),
+            status,
+            why,
+            command,
+        }
+    }
+
+    fn targets(&self, peers: &[PeerInfo]) -> Vec<Target> {
+        let agents = self.card.agents.iter();
+        agents.map(|agent| self.target(agent, peers)).collect()
+    }
+
+    /// Why the proposal for `peer` no longer applies `now`, if it doesn't (see
+    /// [`Reviews::retire`]).
+    fn over(
+        &self,
+        peer: Option<&PeerInfo>,
+        history: &BTreeMap<String, Vec<MachineSample>>,
+        now: u64,
+    ) -> Option<&'static str> {
+        if let Some(applied) = self.applied_at_ms {
+            return (now.saturating_sub(applied) >= SHOWN_MS)
+                .then_some("it was applied a day ago or more");
+        }
+        if peer.is_some_and(|peer| crate::capacity::in_effect(&self.limits, self.card.lowers, peer))
+        {
+            return Some("its change is in effect already");
+        }
+        let age = now.saturating_sub(self.at_ms);
+        if age >= SHOWN_MS {
+            return Some("it was made a day ago or more");
+        }
+        if !self.card.lowers || age < HOUR_MS {
+            return None;
+        }
+        let limits = peer
+            .and_then(|peer| peer.machine.as_ref())
+            .map(|machine| machine.limits)
+            .unwrap_or_default();
+        let samples = history
+            .get(&self.card.machine)
+            .map_or(&[][..], Vec::as_slice);
+        crate::capacity::calm_hour(samples, &limits, now)
+            .then_some("its machine stayed under its floors and ceiling for the last hour")
+    }
+
+    /// Whether `other` proposes the same limits, whatever their values, for the same machine.
+    fn same_kind(&self, other: &Self) -> bool {
+        self.card.machine == other.card.machine
+            && self.limits.machine_tasks.is_some() == other.limits.machine_tasks.is_some()
+            && self.limits.tasks.is_some() == other.limits.tasks.is_some()
+    }
 }
 
 /// What a machine's card shows of a proposal besides what it says (#2408): its `id`, the same
@@ -107,24 +252,109 @@ impl Reviews {
                 ..State::default()
             }),
             path: Some(path),
+            applying: tokio::sync::Mutex::default(),
         }
     }
 
     /// The latest proposal for `peer` while it applies, as its machine's card shows it, or
-    /// null.
-    pub(super) fn shown(&self, peer: &str) -> Value {
+    /// null. By the current `peers`, its `targets` say where each of its agents stands, before
+    /// Apply… and after (#4450).
+    pub(super) fn shown(&self, peer: &str, peers: &[PeerInfo]) -> Value {
         let state = self.state.lock().unwrap();
-        state
-            .shown
-            .get(peer)
-            .map_or(Value::Null, |shown| shown.value.clone())
+        let Some(shown) = state.shown.get(peer) else {
+            return Value::Null;
+        };
+        let mut value = shown.value.clone();
+        value["targets"] = json!(shown.targets(peers));
+        value["applied_at_ms"] = json!(shown.applied_at_ms);
+        value
+    }
+
+    /// The proposal `id` to apply `now`, or why it can't be: no card shows it (dismissed, or
+    /// gone), or it is out of date, as it no longer applies at any agent that shows it or a
+    /// newer one for its machine replaced it at one of its agents.
+    fn to_apply(
+        &self,
+        id: &str,
+        peers: &[PeerInfo],
+        history: &BTreeMap<String, Vec<MachineSample>>,
+        now: u64,
+    ) -> Result<Shown, ApiError> {
+        let state = self.state.lock().unwrap();
+        let mut found = None;
+        let mut over = None;
+        for (name, shown) in state.shown.iter().filter(|(_, s)| s.card.id == id) {
+            let peer = peers.iter().find(|peer| &peer.name == name);
+            match shown.over(peer, history, now) {
+                Some(why) => over = Some(why),
+                None => found = Some(shown),
+            }
+        }
+        let shown = match (found, over) {
+            (Some(shown), _) => shown,
+            (None, Some(why)) => return Err(out_of_date(why)),
+            (None, None) => return Err(not_shown()),
+        };
+        let replaced = shown.card.agents.iter().any(|agent| {
+            state
+                .shown
+                .get(agent)
+                .is_some_and(|newer| newer.at_ms > shown.at_ms && newer.same_kind(shown))
+        });
+        if replaced {
+            return Err(out_of_date("a newer one for its machine replaced it"));
+        }
+        Ok(shown.clone())
+    }
+
+    /// Keeps how applying `applied` ended at each of its agents, for the cards that still show
+    /// it, and takes an older proposal for the same limits off the cards of those that took it.
+    /// When an agent last took it, if one did.
+    fn note_applied(&self, applied: &Shown, targets: &[Target], now: u64) -> Option<u64> {
+        let took: BTreeSet<&str> = targets
+            .iter()
+            .filter(|target| target.status == Standing::Applied)
+            .map(|target| target.agent.as_str())
+            .filter(|agent| {
+                let before = applied.results.get(*agent);
+                before.is_none_or(|before| before.status != Standing::Applied)
+            })
+            .collect();
+        let applied_at_ms = if took.is_empty() {
+            applied.applied_at_ms
+        } else {
+            Some(now)
+        };
+        let results: BTreeMap<String, Target> = targets
+            .iter()
+            .filter(|target| {
+                matches!(
+                    target.status,
+                    Standing::Applied | Standing::Refused | Standing::NoAnswer
+                )
+            })
+            .map(|target| (target.agent.clone(), target.clone()))
+            .collect();
+        let mut state = self.state.lock().unwrap();
+        state.shown.retain(|name, shown| {
+            if shown.card.id == applied.card.id {
+                shown.results = results.clone();
+                shown.applied_at_ms = applied_at_ms;
+                return true;
+            }
+            !(took.contains(name.as_str())
+                && shown.at_ms <= applied.at_ms
+                && shown.same_kind(applied))
+        });
+        applied_at_ms
     }
 
     /// Takes the proposals that no longer apply off their machines' cards (#2408): their change
     /// is in effect at their peer; they lower a budget, were made an hour ago or more and their
     /// machine stayed under its floors and ceiling since an hour, by its `history` (a calm
     /// machine is when a higher budget or a slot more still applies); or they were made a day
-    /// ago or more. Whether any went.
+    /// ago or more. One the owner applied stays for a day since, to say so (#4450). Whether any
+    /// went.
     fn retire(
         &self,
         peers: &[PeerInfo],
@@ -135,26 +365,7 @@ impl Reviews {
         let before = state.shown.len();
         state.shown.retain(|name, shown| {
             let peer = peers.iter().find(|peer| &peer.name == name);
-            if peer.is_some_and(|peer| {
-                crate::capacity::in_effect(&shown.limits, shown.card.lowers, peer)
-            }) {
-                return false;
-            }
-            let age = now.saturating_sub(shown.at_ms);
-            if age >= SHOWN_MS {
-                return false;
-            }
-            if !shown.card.lowers || age < HOUR_MS {
-                return true;
-            }
-            let limits = peer
-                .and_then(|peer| peer.machine.as_ref())
-                .map(|machine| machine.limits)
-                .unwrap_or_default();
-            let samples = history
-                .get(&shown.card.machine)
-                .map_or(&[][..], Vec::as_slice);
-            !crate::capacity::calm_hour(samples, &limits, now)
+            shown.over(peer, history, now).is_none()
         });
         state.shown.len() != before
     }
@@ -279,6 +490,7 @@ impl Reviews {
             "text": proposal.text,
             "evidence": proposal.evidence,
             "changed": proposal.limits.changed(),
+            "limits": proposal.limits,
             "at_ms": now,
         });
         if let (Some(shown), Ok(Value::Object(outcome))) =
@@ -295,6 +507,8 @@ impl Reviews {
                 limits: proposal.limits,
                 at_ms: now,
                 value: shown,
+                results: BTreeMap::new(),
+                applied_at_ms: None,
             },
         );
     }
@@ -356,13 +570,83 @@ pub(super) async fn dismiss(
 ) -> Result<Json<Value>, ApiError> {
     let agents = s.capacity.dismiss(&id, now_ms()).map_err(internal)?;
     if agents == 0 {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "That proposal is no longer shown." })),
-        ));
+        return Err(not_shown());
     }
     s.broadcast_peers();
     Ok(Json(json!({ "dismissed": id, "agents": agents })))
+}
+
+fn not_shown() -> ApiError {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "That proposal is no longer shown." })),
+    )
+}
+
+fn out_of_date(why: &str) -> ApiError {
+    let error = format!("That proposal is out of date: {why}. No agent's limits were changed.");
+    (StatusCode::CONFLICT, Json(json!({ "error": error })))
+}
+
+/// Sets the limits of the capacity proposal `id` on each of its machine's agents it goes to
+/// (#4450): `POST /api/capacity/proposals/{id}/apply`, without a body. It asks each agent as
+/// Machine limits… does, and answers how it ended at each: `{ id, applied_at_ms, targets }`,
+/// with the `targets` the card shows. An agent that took it already isn't asked again.
+pub(super) async fn apply(
+    Extract(s): Extract<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    // To its end even if the page goes away, so that the card says how it ended.
+    tokio::spawn(apply_to_agents(s, id))
+        .await
+        .map_err(internal)?
+}
+
+async fn apply_to_agents(s: AppState, id: String) -> Result<Json<Value>, ApiError> {
+    let _one = s.capacity.applying.lock().await;
+    let peers = s.agent.peers();
+    let history = s.agent.machine_history();
+    let shown = s.capacity.to_apply(&id, &peers, &history, now_ms())?;
+    let agents = shown.card.agents.iter();
+    let asked = agents.map(|name| ask(&s.agent, &shown, name, &peers));
+    let targets = futures_util::future::join_all(asked).await;
+    let applied_at_ms = s.capacity.note_applied(&shown, &targets, now_ms());
+    s.broadcast_peers();
+    Ok(Json(json!({
+        "id": id,
+        "applied_at_ms": applied_at_ms,
+        "targets": targets,
+    })))
+}
+
+/// Asks agent `name` to take the limits of `shown`, unless by `peers` it has them, can't be
+/// asked or doesn't let this agent; and how that ended.
+async fn ask(agent: &Agent, shown: &Shown, name: &str, peers: &[PeerInfo]) -> Target {
+    let target = shown.target(name, peers);
+    if !matches!(
+        target.status,
+        Standing::Ready | Standing::Refused | Standing::NoAnswer
+    ) {
+        return target;
+    }
+    let Some(peer) = peers.iter().find(|peer| peer.name == name) else {
+        return target;
+    };
+    let error = match super::settings::set_peer_limits(agent, peer.id, shown.limits, false).await {
+        Ok(_) => return shown.stands(name, Standing::Applied, None),
+        Err(error) => error,
+    };
+    let why = Some(error.to_string());
+    if error.is::<LimitsRefused>() {
+        return shown.stands(name, Standing::Refused, why);
+    }
+    // It may have gone away, or taken the limits without its answer arriving.
+    let live = shown.live(name, &agent.peers());
+    if live.status == Standing::Ready {
+        shown.stands(name, Standing::NoAnswer, why)
+    } else {
+        live
+    }
 }
 
 /// Reviews the peers' capacity every minute while the agent runs. A digital worker doesn't:
@@ -515,8 +799,15 @@ fn feed_text(proposal: &LimitProposal, outcome: &Outcome) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+    use crate::agent::{AgentConfig, Network};
     use crate::capacity::tests::{MACHINE, NOW, peer, sample};
+    use crate::profile::Profile;
+    use crate::protocol::ControlScope;
+    use crate::ui::develop::tests::trusted;
+    use crate::ui::images::tests::{Boss, boss};
 
     /// The card of a proposal to `agents` on [`MACHINE`].
     fn card(id: &str, agents: &[&str]) -> Card {
@@ -556,11 +847,11 @@ mod tests {
         assert!(reviews.due("w1", 10));
         reviews.show(&proposal, &offered, card("1-0", &["w1"]), now_ms());
         assert!(!reviews.due("w1", now_ms()), "one proposal an hour");
-        let shown = reviews.shown("w1");
+        let shown = reviews.shown("w1", &[]);
         assert_eq!(shown["status"], "offered");
         assert_eq!(shown["why"], "automatic limits are off");
         assert_eq!(shown["changed"], json!(["tasks on this machine 3"]));
-        assert!(reviews.shown("w2").is_null());
+        assert!(reviews.shown("w2", &[]).is_null());
     }
 
     /// #2408: reader runs without a task budget, office enforces 1. The budget of 1 proposed to
@@ -598,7 +889,7 @@ mod tests {
         };
         let reviews = Reviews::default();
         reviews.show(&proposal, &offered, shown_card, NOW);
-        let shown = reviews.shown("reader");
+        let shown = reviews.shown("reader", &[]);
         assert_eq!(shown["id"], format!("{NOW}-0"));
         assert_eq!(shown["agents"], json!(["reader"]));
         assert_eq!(shown["enforcing"], json!({ "office": 1 }));
@@ -612,11 +903,11 @@ mod tests {
             BTreeMap::from([(MACHINE.to_owned(), vec![sample])])
         };
         assert!(!reviews.retire(&peers, &short(later), later));
-        assert!(!reviews.shown("reader").is_null());
+        assert!(!reviews.shown("reader", &[]).is_null());
         // Reader enforces a budget of 1 now: it leaves the card.
         let applied = on(Some(1));
         assert!(reviews.retire(&applied, &short(later), later));
-        assert!(reviews.shown("reader").is_null());
+        assert!(reviews.shown("reader", &[]).is_null());
 
         // A calm machine: shown still within the hour, gone once it stayed calm an hour.
         reviews.show(&proposal, &offered, cards[0].clone(), NOW);
@@ -628,7 +919,7 @@ mod tests {
         assert!(!reviews.retire(&peers, &calm(NOW + 60_000), NOW + 60_000));
         assert!(!reviews.retire(&peers, &short(later), later));
         assert!(reviews.retire(&peers, &calm(later), later));
-        assert!(reviews.shown("reader").is_null());
+        assert!(reviews.shown("reader", &[]).is_null());
     }
 
     /// #2408: a higher budget proposed after a move, which the boss proposes once, stays on
@@ -660,16 +951,16 @@ mod tests {
         reviews.show(&proposal, &offered, raise.clone(), NOW);
         let later = NOW + 2 * HOUR_MS;
         assert!(!reviews.retire(&peers, &calm(later), later));
-        assert!(!reviews.shown("w1").is_null());
+        assert!(!reviews.shown("w1", &[]).is_null());
         let day = NOW + SHOWN_MS;
         assert!(reviews.retire(&peers, &calm(day), day));
-        assert!(reviews.shown("w1").is_null());
+        assert!(reviews.shown("w1", &[]).is_null());
 
         reviews.show(&proposal, &offered, raise, NOW);
         let mut applied = peers.clone();
         applied[0].machine.as_mut().unwrap().task_budget = Some(6);
         assert!(reviews.retire(&applied, &calm(later), later));
-        assert!(reviews.shown("w1").is_null());
+        assert!(reviews.shown("w1", &[]).is_null());
     }
 
     /// #2408: dismissing a proposal takes it off the card for each of its agents, and the boss
@@ -699,7 +990,7 @@ mod tests {
         assert_eq!(reviews.dismiss("7-1", NOW).unwrap(), 0);
         assert!(!path.exists());
         assert_eq!(reviews.dismiss("7-0", NOW + 1).unwrap(), 2);
-        assert!(reviews.shown("w1").is_null() && reviews.shown("w2").is_null());
+        assert!(reviews.shown("w1", &[]).is_null() && reviews.shown("w2", &[]).is_null());
         let kept = Dismissal {
             machine: MACHINE.into(),
             limits,
@@ -709,5 +1000,446 @@ mod tests {
         let restarted = Reviews::load(path);
         assert_eq!(restarted.dismissed(NOW + 2), [kept]);
         assert!(restarted.dismissed(NOW + 1 + DISMISSED_MS).is_empty());
+    }
+
+    fn budget(tasks: u32) -> ResourceLimits {
+        ResourceLimits {
+            machine_tasks: Some(tasks),
+            ..ResourceLimits::default()
+        }
+    }
+
+    fn propose(agent: &str, limits: ResourceLimits) -> LimitProposal {
+        LimitProposal {
+            peer: agent.into(),
+            limits,
+            text: "suggest a lower machine task budget".into(),
+            evidence: Vec::new(),
+        }
+    }
+
+    fn offered() -> Outcome {
+        Outcome::Offered {
+            why: "automatic limits are off".into(),
+        }
+    }
+
+    /// The `status` of each of `targets`, by its agent.
+    fn standings(targets: &Value) -> BTreeMap<String, String> {
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        let targets = targets.as_array().unwrap().iter();
+        targets
+            .map(|target| (text(&target["agent"]), text(&target["status"])))
+            .collect()
+    }
+
+    /// An agent on a machine of its own temporary Proofkin home, with a profile there, that lets
+    /// the boss control it as its grant says.
+    struct Worker {
+        agent: Agent,
+        profile: Profile,
+        _events: tokio::sync::mpsc::UnboundedReceiver<crate::agent::Event>,
+    }
+
+    impl Worker {
+        /// The task budget it has, by its profile.
+        fn budget(&self) -> Option<u32> {
+            let config = self.profile.reload().unwrap().config;
+            config.effective_limits().machine_tasks
+        }
+
+        /// The limits requests its audit log has.
+        fn asked(&self) -> usize {
+            let log = std::fs::read_to_string(self.profile.audit_path()).unwrap_or_default();
+            log.lines()
+                .filter(|line| line.contains("limits_by"))
+                .count()
+        }
+    }
+
+    /// Connects worker `name` on the machine with Proofkin home `machine` to `boss`, letting it
+    /// control what `grant` covers; none: nothing.
+    async fn worker(
+        boss: &Boss,
+        machine: &Path,
+        name: &str,
+        grant: Option<ControlScope>,
+    ) -> Worker {
+        let profile = Profile::open_in(machine, name).unwrap();
+        let mut config = AgentConfig::new(name, iroh::SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.machine_home = Some(machine.to_path_buf());
+        config.worktrees_dir = profile.dir.join("worktrees");
+        let mut owner = trusted("boss", boss.agent.id(), Vec::new());
+        owner.can_control = grant.is_some();
+        config.trust.allow(owner);
+        let scope = grant.unwrap_or_default();
+        config.trust.set_control_scope(&boss.agent.id(), scope);
+        config.trust.save(&profile.trust_path()).unwrap();
+        config.pause_profile = Some(profile.clone());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        boss.agent.allow(trusted(name, agent.id(), Vec::new()));
+        boss.agent.connect(agent.addr()).await.unwrap();
+        until("the worker reports its machine and grant", || {
+            boss.agent.peers().iter().any(|peer| {
+                peer.name == name
+                    && peer.machine.is_some()
+                    && peer.can_control == grant.is_some()
+                    && peer.control_scope == scope
+            })
+        })
+        .await;
+        Worker {
+            agent,
+            profile,
+            _events: events,
+        }
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// Shows a budget of 2 proposed to `agents`, as the boss's review does, and returns its id.
+    fn show_budget(boss: &Boss, agents: &[&str]) -> String {
+        let peers = boss.agent.peers();
+        let proposals: Vec<_> = agents.iter().map(|a| propose(a, budget(2))).collect();
+        let now = now_ms();
+        let cards = cards(&proposals, &peers, now);
+        let id = cards[0].id.clone();
+        for (proposal, card) in proposals.iter().zip(cards) {
+            assert_eq!(card.id, id, "one proposal for the machine");
+            let reviews = &boss.server.shared.capacity;
+            reviews.show(proposal, &offered(), card, now);
+        }
+        id
+    }
+
+    fn apply_path(id: &str) -> String {
+        format!("/api/capacity/proposals/{id}/apply")
+    }
+
+    /// The proposal on `agent`'s card, as the page gets it.
+    fn on_card(boss: &Boss, agent: &str) -> Value {
+        let peers = boss.agent.peers();
+        boss.server.shared.capacity.shown(agent, &peers)
+    }
+
+    /// #4450: one request sets the proposed budget on both agents of the machine, in their own
+    /// profiles and audit logs, and on no agent of another machine. The page's state says it
+    /// was applied, also once the budget is in effect and the minute's review looked, and
+    /// applying it again asks no agent again. The other limits a boss set there stay.
+    #[tokio::test]
+    async fn applying_a_proposal_sets_its_budget_on_each_agent_of_its_machine_only() {
+        let (machine, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let boss = boss().await;
+        let all = Some(ControlScope::default());
+        let w1 = worker(&boss, machine.path(), "w1", all).await;
+        let w2 = worker(&boss, machine.path(), "w2", all).await;
+        let far = worker(&boss, other.path(), "far", all).await;
+        let slots = ResourceLimits {
+            tasks: Some(1),
+            ..ResourceLimits::default()
+        };
+        boss.agent
+            .request_peer_limits("w1", slots, false)
+            .await
+            .unwrap();
+        let id = show_budget(&boss, &["w1", "w2"]);
+        let before = on_card(&boss, "w1");
+        assert_eq!(before["limits"], json!({ "machine_tasks": 2 }));
+        assert_eq!(before["applied_at_ms"], Value::Null);
+        let each = |status: &str| {
+            BTreeMap::from(["w1", "w2"].map(|agent| (agent.to_owned(), status.to_owned())))
+        };
+        assert_eq!(standings(&before["targets"]), each("ready"));
+
+        let (status, answer) = boss.post(&apply_path(&id), Value::Null).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["id"], id);
+        assert!(answer["applied_at_ms"].is_u64(), "{answer}");
+        assert_eq!(standings(&answer["targets"]), each("applied"));
+        assert_eq!(
+            [w1.budget(), w2.budget(), far.budget()],
+            [Some(2), Some(2), None]
+        );
+        assert_eq!([w1.asked(), w2.asked(), far.asked()], [2, 1, 0]);
+        let kept = w1.profile.reload().unwrap().config.effective_limits();
+        assert_eq!(kept.tasks, Some(1));
+
+        until("the boss sees the budget in effect", || {
+            let peers = boss.agent.peers();
+            let on = |name: &str| peers.iter().find(|peer| peer.name == name);
+            ["w1", "w2"].iter().all(|name| {
+                on(name).is_some_and(|peer| crate::capacity::in_effect(&budget(2), true, peer))
+            })
+        })
+        .await;
+        review(&boss.server.shared).await;
+        let mut page = Value::Null;
+        for _ in 0..600 {
+            let state = boss.get("/api/state?refresh=1").await.1;
+            let peers = state["peers"].as_array().unwrap().iter();
+            page = peers
+                .filter(|peer| peer["name"] == "w2")
+                .map(|peer| peer["capacity_proposal"].clone())
+                .next()
+                .unwrap_or_default();
+            if page["applied_at_ms"].is_u64() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(page["applied_at_ms"], answer["applied_at_ms"]);
+        assert_eq!(page["targets"], answer["targets"]);
+
+        let (status, again) = boss.post(&apply_path(&id), Value::Null).await;
+        assert_eq!((status, &again), (200, &answer));
+        assert_eq!([w1.asked(), w2.asked()], [2, 1]);
+        for worker in [w1, w2, far] {
+            worker.agent.shutdown().await;
+        }
+        boss.agent.shutdown().await;
+    }
+
+    /// #4450: an agent whose owner's range refuses the budget is named with its own words and
+    /// the command that sets it there, and one that went away as offline, while the other agent
+    /// gets it. Applying it again asks the one that refused again, not the one that took it.
+    #[tokio::test]
+    async fn applying_a_proposal_names_the_agents_that_fail_and_sets_the_others() {
+        let machine = tempfile::tempdir().unwrap();
+        let boss = boss().await;
+        let all = Some(ControlScope::default());
+        let w1 = worker(&boss, machine.path(), "w1", all).await;
+        let strict = worker(&boss, machine.path(), "strict", all).await;
+        let gone = worker(&boss, machine.path(), "gone", all).await;
+        let range = |most| crate::protocol::LimitRanges {
+            machine_tasks_max: Some(most),
+            ..Default::default()
+        };
+        strict
+            .profile
+            .update_limit_ranges(&range(1), false)
+            .unwrap();
+        let id = show_budget(&boss, &["w1", "strict", "gone"]);
+        gone.agent.shutdown().await;
+        until("the boss sees it gone", || {
+            !boss.agent.peers().iter().any(|peer| peer.name == "gone")
+        })
+        .await;
+
+        let (status, answer) = boss.post(&apply_path(&id), Value::Null).await;
+        assert_eq!(status, 200, "{answer}");
+        let command = "proofkin agent limits --machine-tasks 2 --profile <its profile>";
+        let refused = &answer["targets"][1];
+        assert_eq!(
+            answer["targets"][0],
+            json!({ "agent": "w1", "status": "applied" })
+        );
+        assert_eq!(refused["status"], "refused");
+        let why = refused["why"].as_str().unwrap();
+        assert!(
+            why.contains("machine tasks: 2 is over this agent's maximum of 1"),
+            "{why}"
+        );
+        assert_eq!(refused["command"], command);
+        assert_eq!(
+            answer["targets"][2],
+            json!({ "agent": "gone", "status": "offline", "why": "gone is not connected" })
+        );
+        assert_eq!(
+            [w1.budget(), strict.budget(), gone.budget()],
+            [Some(2), None, None]
+        );
+        assert_eq!(on_card(&boss, "strict")["targets"], answer["targets"]);
+
+        strict
+            .profile
+            .update_limit_ranges(&range(4), false)
+            .unwrap();
+        let (_, again) = boss.post(&apply_path(&id), Value::Null).await;
+        assert_eq!(again["targets"][1]["status"], "applied", "{again}");
+        assert_eq!([w1.asked(), strict.asked()], [1, 1]);
+        assert_eq!(strict.budget(), Some(2));
+        for worker in [w1, strict] {
+            worker.agent.shutdown().await;
+        }
+        boss.agent.shutdown().await;
+    }
+
+    /// #4450: an agent that grants the boss no control, or only of its availability, is sent
+    /// nothing. The card gives the command that sets the budget there before Apply… is used, and
+    /// the answer does too.
+    #[tokio::test]
+    async fn an_agent_the_boss_may_not_control_is_sent_nothing_and_has_its_command_given() {
+        let machine = tempfile::tempdir().unwrap();
+        let boss = boss().await;
+        let availability = ControlScope {
+            availability: true,
+            limits: false,
+        };
+        let w1 = worker(&boss, machine.path(), "w1", Some(ControlScope::default())).await;
+        let closed = worker(&boss, machine.path(), "closed", None).await;
+        let partly = worker(&boss, machine.path(), "partly", Some(availability)).await;
+        let id = show_budget(&boss, &["w1", "closed", "partly"]);
+        let refusal = |agent: &str| {
+            json!({
+                "agent": agent,
+                "status": "not_allowed",
+                "why": format!("{agent} doesn't let this agent change its limits"),
+                "command": "proofkin agent limits --machine-tasks 2 --profile <its profile>",
+            })
+        };
+        let before = on_card(&boss, "w1")["targets"].clone();
+        assert_eq!(before[0], json!({ "agent": "w1", "status": "ready" }));
+        assert_eq!(
+            [&before[1], &before[2]],
+            [&refusal("closed"), &refusal("partly")]
+        );
+
+        // A request sent to one would come back refused in its own words, and be in its feed.
+        let mut events = [closed._events, partly._events];
+        let (status, answer) = boss.post(&apply_path(&id), Value::Null).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["targets"][0]["status"], "applied");
+        assert_eq!(
+            [&answer["targets"][1], &answer["targets"][2]],
+            [&refusal("closed"), &refusal("partly")]
+        );
+        for events in &mut events {
+            while let Ok(event) = events.try_recv() {
+                if let crate::agent::Event::PeerControl { text, .. } = event {
+                    assert!(!text.contains("limits"), "{text}");
+                }
+            }
+        }
+        assert_eq!(w1.budget(), Some(2));
+        for profile in [&closed.profile, &partly.profile] {
+            assert!(profile.reload().unwrap().config.boss_limits.is_none());
+        }
+        for agent in [w1.agent, closed.agent, partly.agent] {
+            agent.shutdown().await;
+        }
+        boss.agent.shutdown().await;
+    }
+
+    /// #4450: a proposal that was dismissed, that no card shows, whose budget is in effect, whose
+    /// machine was calm for an hour, that is a day old or that a newer one replaced isn't
+    /// applied, even before the minute's review takes it off the card.
+    #[test]
+    fn an_outdated_or_dismissed_proposal_is_refused() {
+        let peers = [peer("w1", 2, 1, 0), peer("w2", 2, 1, 0)];
+        let reviews = Reviews::default();
+        let show = |id: &str, agents: &[&str], tasks: u32, at: u64| {
+            for agent in agents {
+                let proposal = propose(agent, budget(tasks));
+                reviews.show(&proposal, &offered(), card(id, agents), at);
+            }
+        };
+        let samples = |memory: u64, at: u64| {
+            let mut sample = sample(0, memory, 1, 0);
+            sample.at_ms = at - 60_000;
+            BTreeMap::from([(MACHINE.to_owned(), vec![sample])])
+        };
+        let refused = |peers: &[PeerInfo], memory: u64, at: u64| {
+            let (status, Json(body)) = reviews
+                .to_apply("7-0", peers, &samples(memory, at), at)
+                .err()
+                .unwrap();
+            (status.as_u16(), body["error"].as_str().unwrap().to_owned())
+        };
+        let outdated = |why: &str| {
+            let error =
+                format!("That proposal is out of date: {why}. No agent's limits were changed.");
+            (409, error)
+        };
+        let gone = (404, "That proposal is no longer shown.".to_owned());
+        assert_eq!(refused(&peers, 1, NOW), gone);
+
+        show("7-0", &["w1", "w2"], 2, NOW);
+        let hour = NOW + HOUR_MS;
+        let applies = reviews.to_apply("7-0", &peers, &samples(1, hour), hour);
+        assert!(applies.is_ok(), "its machine is short of memory still");
+        assert_eq!(
+            refused(&peers, 8, hour),
+            outdated("its machine stayed under its floors and ceiling for the last hour")
+        );
+        let day = NOW + SHOWN_MS;
+        assert_eq!(
+            refused(&peers, 1, day),
+            outdated("it was made a day ago or more")
+        );
+        let mut lowered = peers.clone();
+        lowered[0].machine.as_mut().unwrap().task_budget = Some(2);
+        assert!(
+            reviews
+                .to_apply("7-0", &lowered, &samples(1, NOW), NOW)
+                .is_ok(),
+            "w2 doesn't have it yet"
+        );
+        lowered[1].machine.as_mut().unwrap().task_budget = Some(1);
+        assert_eq!(
+            refused(&lowered, 1, NOW),
+            outdated("its change is in effect already")
+        );
+
+        show("8-0", &["w2"], 1, hour);
+        assert_eq!(
+            refused(&peers, 1, hour),
+            outdated("a newer one for its machine replaced it")
+        );
+        assert_eq!(reviews.dismiss("8-0", hour).unwrap(), 1);
+        assert_eq!(reviews.dismiss("7-0", hour).unwrap(), 1);
+        assert_eq!(refused(&peers, 1, hour), gone);
+    }
+
+    /// #4450: a proposal shows as applied for a day from when an agent took it, though it is in
+    /// effect and its machine calm, and takes the older one it replaced off that agent's card. An
+    /// agent that moved to another machine since isn't asked.
+    #[test]
+    fn an_applied_proposal_stays_on_the_card_for_a_day() {
+        let mut peers = [peer("w1", 2, 1, 0), peer("w2", 2, 1, 0)];
+        let reviews = Reviews::default();
+        reviews.show(
+            &propose("w1", budget(3)),
+            &offered(),
+            card("6-0", &["w1"]),
+            NOW,
+        );
+        let later = NOW + 1;
+        let both = card("7-0", &["w1", "w2"]);
+        reviews.show(&propose("w2", budget(2)), &offered(), both, later);
+        peers[1].machine.as_mut().unwrap().id = "elsewhere".into();
+        let shown = reviews
+            .to_apply("7-0", &peers, &BTreeMap::new(), later)
+            .ok()
+            .unwrap();
+        let moved = shown.target("w2", &peers);
+        assert_eq!(moved.status, Standing::Elsewhere);
+        assert_eq!(moved.why.as_deref(), Some("w2 runs on another machine now"));
+        let took = shown.stands("w1", Standing::Applied, None);
+        let applied = reviews.note_applied(&shown, &[took, moved], later);
+        assert_eq!(applied, Some(later));
+        assert!(reviews.shown("w1", &peers).is_null(), "the older one went");
+
+        for peer in &mut peers {
+            let machine = peer.machine.as_mut().unwrap();
+            machine.id = MACHINE.into();
+            machine.task_budget = Some(2);
+        }
+        let last = later + SHOWN_MS - 1;
+        assert!(!reviews.retire(&peers, &BTreeMap::new(), last));
+        let card = reviews.shown("w2", &peers);
+        assert_eq!(card["applied_at_ms"], later);
+        assert_eq!(card["targets"][0]["status"], "applied");
+        assert_eq!(card["targets"][1]["status"], "in_effect");
+        assert!(reviews.retire(&peers, &BTreeMap::new(), last + 1));
     }
 }

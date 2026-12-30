@@ -160,6 +160,19 @@ pub(super) struct Controls {
 
 type LimitsReply = oneshot::Sender<std::result::Result<ResourceLimits, String>>;
 
+/// A peer's refusal of a limits request, in the peer's words (see
+/// [`Agent::request_peer_limits`]): it answered, unlike one that is offline or too old.
+#[derive(Debug)]
+pub(crate) struct LimitsRefused(String);
+
+impl std::fmt::Display for LimitsRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LimitsRefused {}
+
 struct Request {
     peer: EndpointId,
     name: String,
@@ -489,7 +502,7 @@ impl Agent {
             .unwrap()
             .remove(&(id, request_id));
         match answer {
-            Ok(Ok(result)) => result.map_err(anyhow::Error::msg),
+            Ok(Ok(result)) => result.map_err(|reason| LimitsRefused(reason).into()),
             _ => bail!("{name} did not answer (an older release doesn't take limits requests)"),
         }
     }

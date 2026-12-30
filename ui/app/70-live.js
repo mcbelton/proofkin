@@ -941,6 +941,10 @@ function initSettingsControls() {
   if (keepAwake) showKeepAwake(keepAwake, true);
   $("#copy-ticket").addEventListener("click", copyTicket);
   $("#add-peer-btn").addEventListener("click", () => openAddDialog());
+  $("#trust-defaults").addEventListener("click", (e) => {
+    openAddDialog();
+    grantOpener = e.currentTarget;
+  });
   $("#invite-open").addEventListener("click", openInviteDialog);
   $("#add-squad-btn").addEventListener("click", () => openSquadDialog());
   $("#tracker-btn").addEventListener("click", openTrackerDialog);
@@ -1155,6 +1159,14 @@ function init() {
       $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
     }
   });
+  onDialogReady("#capacity-apply-dialog", () => {
+    const dialog = $("#capacity-apply-dialog");
+    $("#capacity-apply-form").addEventListener("submit", submitCapacityApply);
+    $("#capacity-apply-cancel").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => {
+      if (capacityApply && (focusLost() || dialog.contains(document.activeElement))) focusCapacityProposal(capacityApply);
+    });
+  });
   onDialogReady("#peer-caps-dialog", () => {
     $("#peer-caps-form").addEventListener("submit", submitPeerCaps);
     $("#peer-caps-cancel").addEventListener("click", () => $("#peer-caps-dialog").close());
@@ -1339,7 +1351,7 @@ function init() {
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#backlog-dialog", "#backlog-settings-dialog", "#backlog-item-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-new-dialog", "#kb-edit-dialog", "#kb-import-dialog",
-    "#peer-limits-dialog", "#peer-caps-dialog", "#checks-run-dialog", "#chat-memory-model-dialog", "#chat-memory-chars-dialog",
+    "#peer-limits-dialog", "#capacity-apply-dialog", "#peer-caps-dialog", "#checks-run-dialog", "#chat-memory-model-dialog", "#chat-memory-chars-dialog",
     "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog", "#owner-merge-dialog",

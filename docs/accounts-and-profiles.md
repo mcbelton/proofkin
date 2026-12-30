@@ -509,14 +509,44 @@ enforce its task budget of 1; reader runs without one and starts tasks regardles
 when none does, *Without a task budget, its agents run up to 8 tasks*. A proposal leaves the
 card once it no longer applies: its change is in effect at its agent; for a lower budget, the
 machine stayed under its floors and ceiling for an hour since; or a day passed without the
-boss proposing it again. The owner may dismiss a machine's proposal
-with its **Dismiss** button (`POST /api/capacity/proposals/{id}/dismiss`), which takes it off
-every card it is on and shows a refusal under the button. The boss keeps the dismissal for a
-day, across restarts, and doesn't propose that change for that machine again meanwhile,
-unless new evidence comes: memory or disk ran short 3 times since, or a check went past
-twice its usual time since.
+boss proposing it again. The owner may apply it to the machine's agents with its **Apply…**
+button, as below, or dismiss it with its **Dismiss** button (`POST
+/api/capacity/proposals/{id}/dismiss`), which takes it off every card it is on and shows a
+refusal under the button. The boss keeps the dismissal for a day, across restarts, and doesn't
+propose that change for that machine again meanwhile, unless new evidence comes: memory or disk
+ran short 3 times since, or a check went past twice its usual time since.
 
-The boss applies a proposal itself only when both of these hold:
+The owner may have the boss apply a machine's proposal to each of its agents in one request:
+with **Apply…** on [the machine's card](web-ui.md), which lists each agent's limit now and after
+and asks first, or with `POST /api/capacity/proposals/{id}/apply`. The boss asks each agent as
+it does for a change of one peer's machine limits: with the same permission checks, within the
+ranges its owner set, and with an entry in that agent's audit log. Its other limits stay. The
+answer's `targets` has each agent's `status`:
+
+| Status | What it means |
+| --- | --- |
+| `ready` | Apply asks this agent. You see it only before you apply. |
+| `applied` | It took the limits. |
+| `in_effect` | It had them already, or a budget past them, so it wasn't asked. |
+| `offline` | It isn't connected, so it wasn't asked. |
+| `elsewhere` | It runs on another machine now, or hasn't said which yet, so it wasn't asked. |
+| `not_allowed` | It doesn't let this boss change its limits, so it was sent nothing. |
+| `refused` | It refused, for the reason in `why`. |
+| `no_answer` | It didn't say whether it took them. |
+
+An agent that isn't set doesn't stop the others. For one that doesn't let the boss, refused or
+didn't answer, `command` is what sets the limits on its own machine, such as `proofkin agent
+limits --machine-tasks 2 --profile <its profile>`. Each peer's `capacity_proposal` in
+`/api/state` has the same `targets` before anything is applied, so the command is there from
+the start. Applying again asks only the agents that haven't taken the limits.
+
+The boss changes nothing when the proposal was dismissed or is gone (404), or is out of date
+(409, with the reason): its change is in effect already, it no longer applies, or a newer
+proposal for the machine replaced it. An applied proposal stays on the card for a day, with
+`applied_at_ms` and how it ended at each agent, unless it is dismissed, a newer one replaces
+it or the boss restarts.
+
+Without the owner asking, the boss applies a proposal only when both of these hold:
 - **Automatic limits** is on. It is off by default; find it in **Settings** under the
   agent's settings, next to the other plan settings.
 - The peer grants the boss control of its limits, and the change is within the owner's

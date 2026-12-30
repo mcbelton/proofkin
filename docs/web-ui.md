@@ -227,7 +227,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   only its counts, as in "4/4 busy · 2 queued".
   If an older peer reports no work but still has a task of yours, it says "waiting".
   A paused peer shows "paused · finishing 2" (for example), then "paused" when it has
-  no work left. Hover to see who paused it; **Squads** shows the same state on each member.
+  no work left. Hover to see who paused it; **Squads** shows the same state under a squad's **Members**.
   Without control permission, a peer card's **Pause**/**Resume** affects only work this
   agent sends to that peer, and **Pause** is shown only if it can take work from this agent.
   With permission its **Availability** menu offers **Online**, **Paused**, **Offline when
@@ -251,17 +251,60 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   report no machine come last, under **Machine not reported**. The headings are real
   headings for screen readers, the chips are text (never colour alone) and their colours
   meet WCAG AA in both themes.
+
+  When the boss proposes other limits for a machine ([capacity](accounts-and-profiles.md#capacity)),
+  the proposal shows once, with its machine, never on each of its peers: under the machine's
+  heading here, and in the allowlist while that is sorted by **Machine**. It says what the boss
+  saw, then what changes and what that costs (*The machine then runs at most 5 tasks at once
+  (now up to 6)*).
+  - **Apply…** opens a dialog that names the machine and each agent it changes, with its limit
+    now and after, and the agents it leaves out, with why. Nothing changes until you choose
+    **Apply to 2 agents** there. The card then says **Applied by you to office and office2**
+    once each agent it was sent to took it; otherwise it says which took it and which didn't,
+    with the reason, and **Apply…** asks only those left.
+  - For an agent that doesn't let this one change its limits, the card gives the command to
+    run on its machine instead. With no agent to ask, there is no **Apply…**.
+  - **Dismiss** takes the proposal off.
 - **Allowlist**: add a peer by pasting their ticket (optionally letting them delegate, with an
   hourly limit and an access level: read only, edit files, or full, and with their GitHub
   account, which [pull request steps](pull-request-steps.md)
   ask to review), change what one may do or its GitHub account (**Change…**: it stays
   connected), or remove one; changes are saved to the profile's `peers.json` and take
-  effect at once (removed peers are disconnected). Peers on the allowlist may connect and
-  chat; one that may also run tasks on this agent's accounts says **Runs tasks here**, with
-  its access, hourly limit and folders. One that may run tasks, or ran some, also says what
-  its tasks used of this agent's accounts today and this month, and its caps; **Usage
-  caps…** on one that may run tasks sets them (see [What peers' tasks use of your
-  accounts](internet-p2p.md#peer-usage)).
+  effect at once (removed peers are disconnected). A new peer's defaults are said once, above
+  the list; **Choose others in Add peer…** opens the form that sets them for one peer.
+
+  The list has a compact row per peer, grouped by machine (#4448). Each group names its
+  machine once (**This machine · 01234567** first, **Machine not known** last), with how many
+  peers it has and how many are online; an offline peer stays with the machine it last
+  reported. In a group, digital workers come first, then your peers, then other people's. A
+  row says:
+  - whose the peer is, and whether it is held or paused;
+  - its state: *Connected · idle* or what it runs, *Offline since …*, or *Never seen*;
+  - what it may do: **Chat only**, or **Runs tasks:** with its access, hourly limit and
+    folders, and **M365** when it may receive Microsoft 365 content;
+  - only for a grant that differs from its default, **Modified:** with the value and its
+    **Reset**.
+
+  Over more than five peers, a toolbar finds one:
+  - **Filter by name**, and the chips **All**, **Connected**, **Offline**, **Runs tasks
+    here**, **Paused** (held ones too) and **Modified** (a grant differs from its default).
+    Each chip says how many peers it would show with what else is on. Connected and Offline
+    together show both; any others must all match.
+  - The total: *11 peers · 9 online*, or *3 of 11 peers · 1 online* while it filters.
+  - **Sort** by **Machine** (the groups), **Name** or **Last seen** (connected ones first).
+    The last two show one list, whose rows name their machine.
+  - **Clear** resets them all. When no peer matches, the list offers it too.
+
+  This browser remembers the filter, the chips and the sort, and live updates keep them. A
+  link to a peer that they hide clears them.
+
+  **Details** opens the rest under the row: each grant with where it comes from, its GitHub
+  account, its Microsoft 365 labels, what its tasks used of this agent's accounts today and
+  this month with its caps, when it is usually away, its typical check times, its machine's
+  readings and its entry's last change. **Change…** is on the row; **More…** holds
+  **Rename…**, **Caps…** (see [What peers' tasks use of your
+  accounts](internet-p2p.md#peer-usage)), **Pause** or **Resume**, **Machine limits…**,
+  **History…** and **Remove…**, which asks first. One that doesn't apply is off and says why.
 
   The feed reports a refused connection from an unknown peer once when it first tries
   after each agent start, then at most once an hour with a count of the retries. Choose
@@ -279,11 +322,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `unknown` (content without label information is never granted) and `off` (clearing the
   first box is how a peer gets none), saying why in the dialog's words rather than the
   CLI's, and the peer keeps the grant it had. **Change…** shows the peer's grant, and clearing
-  the first box removes it; adding a peer again without ticking it keeps the one it had. The
-  list shows a granted peer's grant ("M365: General, Public · Work IQ tools"); see the
-  [Security model](security-model.md).
-- **Rename…** on a connected peer's card or its allowlist entry sets the name this agent
-  shows for that peer, its *shown-as name* (#1890): *Office 2* for `belton-devbox`, say.
+  the first box removes it; adding a peer again without ticking it keeps the one it had. A
+  granted peer's row says **M365**, and its **Details** the grant ("M365: General, Public ·
+  Work IQ tools"); see the [Security model](security-model.md).
+- **Rename…** on a connected peer's card, or in **More…** on its allowlist row, sets the name
+  this agent shows for that peer, its *shown-as name* (#1890): *Office 2* for
+  `belton-devbox`, say.
   Only the owner can set it (like the rest of the web UI's API, `PUT
   /api/peers/{id}/shown-as` with `{"name"}` answers only your own session). It is kept in
   the profile under the peer's real name, each change is audited under that real name and
@@ -1195,18 +1239,23 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   A2A client) hand work to your peers: turn it on or off, copy the addresses and ready-made
   client setups, show or replace the token ([Connect other agents](connect-other-agents.md)).
   Their tasks show up under **Tasks**, marked *asked by another agent*.
-- **Squads**: create, view (members, who is online, running tasks, what each runs), change
-  (**Change…**: who is in it) and remove squads. The squad dialog says what each peer would
-  take as a member (its providers with their default model and reasoning, and the folders
-  it shares with you, marked when they have a team plan), or why no step can go to it: an
-  agent that only delegates (no providers, no team plan) takes none, and the card marks it
-  **takes no steps**. A squad whose members all take none isn't saved.
-  The built-in **#any** comes first: every peer on your allowlist, with who is online. It
-  has no **Change…** or **Remove**, and **New squad** refuses the name `any`. A squad named
+- **Squads** (in **Settings › Peers and allowlist**, below the allowlist): one row for each
+  squad, with `#name`, its members' avatars with their online dots and how many there are (*4
+  members · 3 online*), and **Members**, **Edit…** and **Remove**. **Members** lists them under
+  the row, each once, with whether it is online and what it runs. **Edit…** changes who is in
+  it, and **New squad** creates one. The squad dialog says what each peer would take as a member
+  (its providers with their default model and reasoning, and the folders it shares with you,
+  marked when they have a team plan), or why no step can go to it: an agent that only delegates
+  (no providers, no team plan) takes none, and the row marks it **takes no steps**. A squad
+  whose members all take none isn't saved.
+  The built-in **#any** comes first and says *every peer on your allowlist*, with how many
+  there are and how many are online, and doesn't list them again. It
+  has no **Edit…** or **Remove**, and **New squad** refuses the name `any`. A squad named
   `any` saved before `#any` was built in says that it hides it, and offers only **Remove**.
-  Under each member, once an evidence run says, a short line says how long its checks
-  typically take by folder, and which last timed out (see
-  [Squads and plans](plans.md#squads-and-plans)).
+  A peer's **Typical check times**, a short line of how long its checks typically take by
+  folder and which last timed out, are in the peer's details in the allowlist (see
+  [Squads and plans](plans.md#squads-and-plans)), once for the peer however many squads it
+  is in, and in a tooltip on the member.
   Digital workers show their owner and role in the peer list.
 - **Waiting for your approval**: approval requests from plans (yours or teammates'), with
   what you're approving and Approve / Reject (a rejection needs a reason), and **Ask for

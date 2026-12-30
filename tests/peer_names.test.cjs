@@ -47,7 +47,7 @@ const state = {
 };
 const stubs = new Map();
 const sandbox = Object.assign(loadApp({}), {
-  document, Node, state,
+  document, Node, state, innerWidth: 1280, innerHeight: 900, requestAnimationFrame() {},
   localStorage: { getItem: () => null, setItem() {} },
   avatar: () => null,
   loadBadge: () => null,
@@ -78,6 +78,7 @@ vm.runInContext([
   statement("let feedShow"),
   statement("let chatRefsDrawn"),
 ].join("\n"), sandbox, { filename: "app.js" });
+vm.runInContext(fs.readFileSync(path.join(ui, "menu.js"), "utf8"), sandbox, { filename: "menu.js" });
 const run = (code) => vm.runInContext(code, sandbox);
 
 // The page wires the Rename dialog as app.js's start does.
@@ -106,14 +107,15 @@ state.me.display_name = null;
 run("renderMe()");
 assert.deepEqual(named($("#me-name")), ["boss", "", ""]);
 
-/** Peer `id`'s card in list `list`. */
-const card = (list, id) => document.querySelectorAll(`${list} li.peer`)
+/** Connected peer `id`'s card, and its row on the allowlist. */
+const card = (id) => document.querySelectorAll("#peer-list li.peer")
   .find((li) => li.querySelector(`[data-rename="${id}"]`));
+const row = (id) => $(`#trust-peer-${id}`);
 const drawn = () => {
   run("renderPeers(); renderFeed()");
   return {
-    connected: card("#peer-list", office), allowlisted: card("#trust-list", office),
-    other: card("#peer-list", w1), lines: $("#feed").querySelectorAll(".msg .meta"),
+    connected: card(office), allowlisted: row(office),
+    other: card(w1), lines: $("#feed").querySelectorAll(".msg .meta"),
   };
 };
 
@@ -163,10 +165,13 @@ sandbox.api = (url, options) => {
 };
 
 (async () => {
-  // Rename… on its allowlist entry opens the dialog on the name it is shown by, which says
-  // nothing changes on the peer.
-  const rename = page.allowlisted.querySelector(`[data-rename="${office}"]`);
-  assert.deepEqual([rename.textContent, rename.getAttribute("aria-label")], ["Rename…", "Rename Office 2"]);
+  // Rename… in its allowlist row's More… opens the dialog on the name it is shown by, which
+  // says nothing changes on the peer.
+  const more = () => $(`#trust-more-${office}`);
+  more().focus();
+  $(`#trust-more-${office}-menu`).showPopover();
+  const rename = page.allowlisted.querySelectorAll("[role=menuitem]")
+    .find((item) => item.querySelector(".visually-hidden").textContent === "Rename Office 2");
   await fire(rename, "click");
   const dialog = $("#peer-name-dialog");
   const input = $("#peer-name");
@@ -191,7 +196,7 @@ sandbox.api = (url, options) => {
   assert.deepEqual([save.textContent, save.disabled], ["Save name", false]);
 
   // Cleared: the real name shows again everywhere, with no tooltip or description of a real
-  // name, and the focus goes back to Rename… on the entry, drawn again.
+  // name, and the focus goes back to the row's More…, drawn again.
   input.value = "  ";
   submitted = fire($("#peer-name-form"), "submit");
   answer.resolve({ id: office, name: "belton-devbox-office2", shown_as: null });
@@ -202,7 +207,7 @@ sandbox.api = (url, options) => {
   ]);
   assert.ok(!dialog.open);
   assert.deepEqual(Object.keys(state.peerNames), [], "it shows no peer by another name");
-  page = { connected: card("#peer-list", office), allowlisted: card("#trust-list", office), lines: $("#feed").querySelectorAll(".msg .meta") };
+  page = { connected: card(office), allowlisted: row(office), lines: $("#feed").querySelectorAll(".msg .meta") };
   for (const name of [page.connected.querySelector(".name"), page.allowlisted.querySelector(".name")]) {
     assert.deepEqual(named(name), ["belton-devbox-office2", "belton-devbox-office2", null]);
   }
@@ -210,7 +215,7 @@ sandbox.api = (url, options) => {
   assert.equal(page.lines[0].children[0].getAttribute("aria-description"), null);
   assert.equal(run('peerTargetText("belton-devbox-office2:app")'), "belton-devbox-office2:app");
   assert.deepEqual(mentions(), [["@belton-devbox-office2", null, null], ["@w1", null, null]]);
-  assert.equal(document.activeElement, page.allowlisted.querySelector(`[data-rename="${office}"]`));
+  assert.equal(document.activeElement, more());
   console.log("ok: the header shows the owner's display name; a renamed peer shows its shown-as name with its real name in its tooltip until it is cleared; a peer's owner's display name shows");
 })().catch((e) => {
   console.error(e);
