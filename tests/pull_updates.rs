@@ -200,6 +200,9 @@ enum Case {
     /// As `ReviewMainConflictsFails`, but the round's model's resolution also changes a file
     /// main changed without a conflict (#2973).
     ReviewMainConflictsOutside,
+    /// As `ReviewMainConflicts`, but the provider's sign-in fails as the round's model resolves
+    /// the conflict: the round waits, and its next try goes on with its checked fix (#4476).
+    ReviewMainConflictsSignedOut,
 }
 
 /// The README a model's resolution of the review fix's conflict with main writes (#2973).
@@ -251,6 +254,7 @@ impl Case {
             Self::ReviewBaseline
                 | Self::ReviewRegression
                 | Self::ReviewMainMoves
+                | Self::ReviewMainConflictsSignedOut
                 | Self::ReviewMainConflicts
                 | Self::ReviewMainConflictsFails
                 | Self::ReviewMainConflictsUnchecked
@@ -262,7 +266,8 @@ impl Case {
     fn review_conflicts(self) -> bool {
         matches!(
             self,
-            Self::ReviewMainConflicts
+            Self::ReviewMainConflictsSignedOut
+                | Self::ReviewMainConflicts
                 | Self::ReviewMainConflictsFails
                 | Self::ReviewMainConflictsUnchecked
                 | Self::ReviewMainConflictsOutside
@@ -384,6 +389,12 @@ impl Executor for Resolver {
             let text = fs::read_to_string(&readme)?;
             for want in ["<<<<<<<", "review fixed", "main moved"] {
                 assert!(text.contains(want), "missing {want:?} in {text}");
+            }
+            if self.case == Case::ReviewMainConflictsSignedOut && n == 1 {
+                anyhow::bail!(
+                    "Copilot task failed: Authorization error. Your credentials may be expired \
+                     or invalid."
+                );
             }
             if self.case == Case::ReviewMainConflictsFails && n <= 2 {
                 anyhow::bail!("the model crashed");
@@ -3383,6 +3394,14 @@ fn review_round_resolves_a_base_that_conflicts_at_push_and_pushes_once() {
 }
 
 #[test]
+fn a_failed_sign_in_while_resolving_the_base_keeps_the_checked_fix_for_the_next_try() {
+    with_fake_gh(
+        "a_failed_sign_in_while_resolving_the_base_keeps_the_checked_fix_for_the_next_try",
+        &[Case::ReviewMainConflictsSignedOut],
+    );
+}
+
+#[test]
 fn a_base_conflict_the_round_cannot_resolve_is_left_out_and_the_conflict_round_follows() {
     with_fake_gh(
         "a_base_conflict_the_round_cannot_resolve_is_left_out_and_the_conflict_round_follows",
@@ -3988,6 +4007,7 @@ async fn run_case(gh: &Path, case: Case) {
         | Case::ReviewMainConflictsFails
         | Case::ReviewMainConflictsUnchecked
         | Case::ReviewMainConflictsOutside
+        | Case::ReviewMainConflictsSignedOut
             if cfg!(windows) =>
         {
             r#"findstr /c:"review fixed" README.md"#
@@ -3996,7 +4016,8 @@ async fn run_case(gh: &Path, case: Case) {
         | Case::ReviewMainConflicts
         | Case::ReviewMainConflictsFails
         | Case::ReviewMainConflictsUnchecked
-        | Case::ReviewMainConflictsOutside => "grep -F 'review fixed' README.md",
+        | Case::ReviewMainConflictsOutside
+        | Case::ReviewMainConflictsSignedOut => "grep -F 'review fixed' README.md",
         Case::CheckTimeout | Case::ManualRetry | Case::RetryProgress | Case::ResumeStopped => {
             concat!(
                 r#"node -e "const text = require('fs').readFileSync('README.md', 'utf8');"#,
@@ -4329,7 +4350,8 @@ async fn run_case(gh: &Path, case: Case) {
             assert_eq!(pushes.pop().as_ref(), Some(&signed), "{log}");
             pushes
         };
-        if case == Case::ReviewMainConflicts {
+        let signed_out = case == Case::ReviewMainConflictsSignedOut;
+        if case == Case::ReviewMainConflicts || signed_out {
             // The fix, with main's conflicting commit merged in and resolved by the round's
             // model right before the round's only push (#2973).
             let main = git(&seed, &["rev-parse", "HEAD"]);
@@ -4354,7 +4376,9 @@ async fn run_case(gh: &Path, case: Case) {
             );
             assert!(summary.contains("1 fixed, 0 declined"), "{summary}");
             assert_eq!(comments(gh).len(), 1, "{summary}");
-            assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+            // A failed sign-in repeats only the resolution, not the review fix (#4476).
+            let runs = if signed_out { 3 } else { 2 };
+            assert_eq!(resolver.calls.load(Ordering::SeqCst), runs);
             assert_eq!(pushes(), [head.clone()]);
         } else if case.review_conflicts() {
             // The fix alone: the push leaves main out and says why (#2973).
@@ -4495,7 +4519,14 @@ async fn run_case(gh: &Path, case: Case) {
             "checking whether both-intents fails without the change"
         };
         assert!(progress.iter().any(|p| p.text.contains(checked)));
-        if case == Case::ReviewMainConflicts {
+        if signed_out {
+            let waits = |p: &proofkin::protocol::Progress| {
+                p.sign_in.as_ref().is_some_and(|sign_in| sign_in.failed)
+                    && p.text.contains("goes on with its checked work")
+            };
+            assert!(progress.iter().any(waits), "its card says it waits");
+        }
+        if case == Case::ReviewMainConflicts || signed_out {
             // Its one push is the only one: CI ran once.
             assert_eq!(pushes(), [head.clone()]);
         }

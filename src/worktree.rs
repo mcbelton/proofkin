@@ -12,7 +12,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -109,6 +109,31 @@ type Inherited = BTreeMap<String, Option<(String, String)>>;
 pub struct Handover {
     asked: AtomicBool,
     left: StdMutex<Option<String>>,
+    /// The worktree that went, when what is left in it couldn't be read.
+    unread: StdMutex<Option<UnreadWorktree>>,
+}
+
+/// A worktree that stays on disk because what is left in it couldn't be read as a patch when it
+/// went (#4476): its [`Handover`] reads it again each time it is asked for that, and removes the
+/// worktree once it could. No task takes its slot, and housekeeping leaves it, meanwhile.
+#[derive(Debug)]
+struct UnreadWorktree {
+    repo: PathBuf,
+    hooks: PathBuf,
+    path: PathBuf,
+    base: String,
+}
+
+impl UnreadWorktree {
+    /// What is left in it, and removes it: none when somebody removed it. It blocks.
+    fn read(&self) -> Result<Option<String>> {
+        if !self.path.try_exists().unwrap_or(true) {
+            return Ok(None);
+        }
+        let left = left_patch(&self.path, &self.hooks, &self.base)?;
+        remove_worktree(&self.repo, &self.hooks, &self.path);
+        Ok(left)
+    }
 }
 
 impl Handover {
@@ -121,10 +146,59 @@ impl Handover {
         self.asked.load(Ordering::SeqCst)
     }
 
-    /// What the worktree left, once it went: none if it wasn't asked, changed nothing, or
-    /// left more than [`MAX_PATCH_BYTES`].
+    /// What the worktree left, once it went, for another peer: none if it wasn't asked, changed
+    /// nothing, or left more than [`MAX_PATCH_BYTES`], which stays for [`Self::take_here`].
     pub fn take(&self) -> Option<String> {
-        self.left.lock().unwrap().take()
+        self.read_left()
+            .take_if(|patch| patch.len() <= MAX_PATCH_BYTES)
+    }
+
+    /// What the worktree left, once it went, for this peer's own next try, however large.
+    pub(crate) fn take_here(&self) -> Option<String> {
+        self.read_left().take()
+    }
+
+    /// The size of what the worktree left, in bytes, once it went: none when nothing is there.
+    pub(crate) fn size(&self) -> Option<usize> {
+        self.read_left().as_ref().map(String::len)
+    }
+
+    /// How many files what the worktree left changes, once it went: none when nothing is there.
+    pub(crate) fn files(&self) -> Option<usize> {
+        // A line of a file starts with a space, `+` or `-` in it.
+        let files = |patch: &String| {
+            let lines = patch.lines();
+            lines.filter(|line| line.starts_with("diff --git ")).count()
+        };
+        self.read_left().as_ref().map(files)
+    }
+
+    /// The worktree that stays because what is left in it can't be read, once that was tried
+    /// again.
+    pub(crate) fn unread(&self) -> Option<PathBuf> {
+        drop(self.read_left());
+        let unread = self.unread.lock().unwrap();
+        unread.as_ref().map(|worktree| worktree.path.clone())
+    }
+
+    /// What the worktree left, read again first if it couldn't be as the worktree went.
+    fn read_left(&self) -> MutexGuard<'_, Option<String>> {
+        let mut left = self.left.lock().unwrap();
+        let mut unread = self.unread.lock().unwrap();
+        if let Some(worktree) = unread.as_ref() {
+            match worktree.read() {
+                Ok(patch) => {
+                    *left = patch;
+                    *unread = None;
+                }
+                Err(error) => eprintln!(
+                    "still could not hand on what is left in {}, which stays: {error:#}",
+                    worktree.path.display()
+                ),
+            }
+        }
+        drop(unread);
+        left
     }
 }
 
@@ -2054,6 +2128,20 @@ impl Worktree {
         self.handover = Some(to);
     }
 
+    /// Has the worktree hand on, as what is left in it, the work committed as `commit` since
+    /// `from`: a round's checked work, which it hasn't pushed (#4476).
+    pub(crate) async fn hand_on_commit(
+        &mut self,
+        to: Arc<Handover>,
+        from: &str,
+        commit: &str,
+    ) -> Result<()> {
+        self.reset_to(commit).await?;
+        self.base = from.to_owned();
+        self.hand_on(to);
+        Ok(())
+    }
+
     /// Applies `patch` to the worktree's files, as [`Self::apply_for_step`] does for a task whose
     /// step names no file it changes.
     pub async fn apply(&self, patch: &str) -> Result<Applied> {
@@ -3021,20 +3109,6 @@ impl Worktree {
         Ok(Some(commit.trim().to_owned()))
     }
 
-    /// What is left in the worktree but build and tool caches, as a binary patch from its base
-    /// (see [`Worktree::hand_on`]): None if nothing is, or it is larger than
-    /// [`MAX_PATCH_BYTES`]. It blocks.
-    fn left_patch(&self) -> Result<Option<String>> {
-        git_blocking(&self.path, &self.hooks, &["add", "-A"])?;
-        unstage_caches(&self.path, &self.hooks, None, None)?;
-        let patch = git_blocking(
-            &self.path,
-            &self.hooks,
-            &["diff", "--cached", "--binary", &self.base],
-        )?;
-        Ok((!patch.is_empty() && patch.len() <= MAX_PATCH_BYTES).then_some(patch))
-    }
-
     /// Attaches `text` to `commit` as a note under [`NOTES_REF`].
     pub async fn note(&self, commit: &str, text: &str) -> Result<()> {
         self.note_under(NOTES_REF, commit, text).await
@@ -3195,17 +3269,45 @@ pub(crate) async fn read_note_under(
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
 }
 
+/// What is left in worktree `path` but build and tool caches, as a binary patch from `base`
+/// (see [`Worktree::hand_on`]): None if nothing is. It blocks.
+fn left_patch(path: &Path, hooks: &Path, base: &str) -> Result<Option<String>> {
+    git_blocking(path, hooks, &["add", "-A"])?;
+    unstage_caches(path, hooks, None, None)?;
+    let patch = git_blocking(path, hooks, &["diff", "--cached", "--binary", base])?;
+    Ok((!patch.is_empty()).then_some(patch))
+}
+
+/// Removes worktree `path` of `repo` with what is in it. It blocks.
+fn remove_worktree(repo: &Path, hooks: &Path, path: &Path) {
+    let path = path.to_string_lossy();
+    let args = ["worktree", "remove", "--force", &path];
+    if let Err(error) = git_blocking(repo, hooks, &args) {
+        eprintln!("could not remove worktree {path}: {error:#}");
+    }
+}
+
 impl Drop for Worktree {
     /// Hands on or commits what is left if asked, puts the slot's caches aside, then removes
-    /// the worktree.
+    /// the worktree. One it couldn't hand on what is left of stays (see [`UnreadWorktree`]).
     fn drop(&mut self) {
+        let mut stays = false;
         if let Some(to) = self.handover.take().filter(|to| to.asked()) {
-            match self.left_patch() {
+            match left_patch(&self.path, &self.hooks, &self.base) {
                 Ok(left) => *to.left.lock().unwrap() = left,
-                Err(error) => eprintln!(
-                    "could not hand on what is left in {}: {error:#}",
-                    self.path.display()
-                ),
+                Err(error) => {
+                    eprintln!(
+                        "could not hand on what is left in {}, which stays: {error:#}",
+                        self.path.display()
+                    );
+                    *to.unread.lock().unwrap() = Some(UnreadWorktree {
+                        repo: self.repo.clone(),
+                        hooks: self.hooks.clone(),
+                        path: self.path.clone(),
+                        base: self.base.clone(),
+                    });
+                    stays = true;
+                }
             }
         }
         if let Some(message) = self.unfinished.take()
@@ -3224,13 +3326,8 @@ impl Drop for Worktree {
                 self.path.display()
             );
         }
-        let path = self.path.to_string_lossy();
-        if let Err(error) = git_blocking(
-            &self.repo,
-            &self.hooks,
-            &["worktree", "remove", "--force", &path],
-        ) {
-            eprintln!("could not remove worktree {path}: {error:#}");
+        if !stays {
+            remove_worktree(&self.repo, &self.hooks, &self.path);
         }
     }
 }

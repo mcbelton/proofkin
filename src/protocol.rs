@@ -227,6 +227,11 @@ pub enum Message {
         /// neither an attempt nor the model's failure.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_refused: Option<crate::model_refusals::ModelRefused>,
+        /// The providers whose sign-in failed as the task ran, on any of its routes (#4476),
+        /// once one did. Not in the signed record, which older requesters couldn't verify with
+        /// it. Older peers don't say: their error is read for it instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_sign_ins: Option<Box<crate::model_refusals::FailedSignIns>>,
         /// The receiver's hourly task quota on the sender as it stands with this answer, and
         /// whether the sender refused the task for it (#2205). Older peers don't say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -386,6 +391,15 @@ pub enum Message {
     /// conflict: the boss's merge queue merges a head only once it contains the latest base.
     PullUpdate {
         task_id: u64,
+    },
+    /// The sign-in that this pull request step's round waits for works again, as another task
+    /// of its provider's showed (#4476): the round goes on now, not at its next try. Sent only
+    /// to a peer that said the sign-in failed ([`Progress::sign_in`]), again while it says the
+    /// round waits. Older peers ignore it.
+    PullSignedIn {
+        task_id: u64,
+        /// The failure it is about, as [`RoundSignIn::at`] says: a later one still waits.
+        at: u64,
     },
     /// Ask this pull request step, whose CI didn't start on its head, to start it again now
     /// with an empty commit of the head's tree (#1367). Older peers ignore it.
@@ -2111,6 +2125,34 @@ pub struct Progress {
     /// `usual`, to keep [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci_rustc: Option<Box<str>>,
+    /// For a pull request step: how the sign-in of its rounds' model provider last went at the
+    /// folder's agent (#4476), once one failed there. Every progress says so while it stands.
+    /// Older agents don't say. Boxed, as `usual`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<Box<RoundSignIn>>,
+}
+
+/// How a pull request step's round found its model provider's sign-in (see
+/// [`Progress::sign_in`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundSignIn {
+    pub provider: Provider,
+    /// It failed: the round waits, having cost nothing, for its requester to run it on another
+    /// peer. False once a later model run of the provider's answered there.
+    pub failed: bool,
+    /// When (Unix seconds, the folder's agent's clock).
+    pub at: u64,
+    /// How many files the round changed and hadn't committed, which it keeps to hand on. None
+    /// when it keeps none, or can't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<usize>,
+    /// What it keeps is too large to hand on: the round stays there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub too_large: bool,
+    /// What it changed couldn't be read to hand on: the round stays there with the worktree
+    /// that holds it, until that can be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 /// The `.proofkin/` change of a ready pull request whose merge the boss left to its owner
@@ -2415,6 +2457,14 @@ impl Progress {
             text: text.into(),
             ..Self::default()
         }
+    }
+
+    /// The failed sign-in that a pull request step's round waits at its peer for (#4476). None
+    /// for anything else, a round that runs again included.
+    pub(crate) fn waits_for_sign_in(&self) -> Option<&RoundSignIn> {
+        self.sign_in
+            .as_deref()
+            .filter(|sign_in| sign_in.failed && self.waiting == Some(Waiting::Retry))
     }
 }
 
@@ -3307,6 +3357,7 @@ mod tests {
             }),
             round: None,
             model_refused: None,
+            failed_sign_ins: None,
             quota: None,
             timing: None,
         };
@@ -3418,6 +3469,7 @@ mod tests {
             usage: None,
             round: None,
             model_refused: None,
+            failed_sign_ins: None,
             quota: None,
             timing: None,
         };

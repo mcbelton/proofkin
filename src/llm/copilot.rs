@@ -349,6 +349,11 @@ pub struct CopilotBackend {
     /// Its CLI answered no probe after the machine slept or before a run had a session, or no
     /// request to stop a session (#4360): new runs need another one.
     frozen: Arc<AtomicBool>,
+    /// The token and host its CLI signed in with, which it keeps.
+    signed_in_with: (String, String),
+    /// Its last call failed on that sign-in (#4476): new runs need another one, once its
+    /// profile has another token.
+    signed_out: AtomicBool,
 }
 
 /// How long a stopped session may take to abort, in awake time: a CLI that didn't answer by
@@ -416,12 +421,39 @@ impl CopilotBackend {
             models: tokio::sync::Mutex::new(None),
             home: Some(home),
             frozen: Arc::default(),
+            signed_in_with: (creds.token, creds.host),
+            signed_out: AtomicBool::new(false),
         })
     }
 
     /// Whether its CLI stopped answering, so that no new run can go on it.
     pub(super) fn is_frozen(&self) -> bool {
         self.frozen.load(Ordering::SeqCst)
+    }
+
+    /// Whether its last call failed on its sign-in (see [`Self::note_sign_in`]).
+    pub(super) fn is_signed_out(&self) -> bool {
+        self.signed_out.load(Ordering::SeqCst)
+    }
+
+    /// Whether its CLI signed in with the token of `creds`.
+    pub(super) fn started_with(&self, creds: &CopilotCredentials) -> bool {
+        let (token, host) = &self.signed_in_with;
+        *token == creds.token && *host == creds.host
+    }
+
+    /// Keeps whether its sign-in failed (#4476), as what a call to Copilot gave says. A failure
+    /// of another kind says nothing of it.
+    pub(super) fn note_sign_in<T>(&self, called: &Result<T>) {
+        match called {
+            Ok(_) => self.signed_out.store(false, Ordering::SeqCst),
+            Err(error) => {
+                let error = format!("{error:#}");
+                if crate::model_refusals::sign_in_failed(Provider::Copilot, &error, None, false) {
+                    self.signed_out.store(true, Ordering::SeqCst);
+                }
+            }
+        }
     }
 
     /// `login@host` this instance is authenticated as; fails if Copilot rejects the token.

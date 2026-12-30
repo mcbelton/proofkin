@@ -12,7 +12,7 @@ use super::forecast::HeavyWork;
 use super::placement::{
     Choice, FolderUse, FullMachine, NoFreeSlot, budget_full, choose_peer_with, folder_use,
     maker_skipped_text, off_machine, origin_name, own_machine_why, round_folder_use,
-    waits_for_member,
+    signed_out_wait, waits_for_member,
 };
 use super::pull_requests::pr_branch_sources;
 use super::step_clock::{StepClock, TimedOut};
@@ -60,9 +60,14 @@ fn loads(agent: &Agent, peers: &[PeerInfo]) -> Loads {
 }
 
 /// Why a squad step may move to another member: it never ran on its peer (refused,
-/// or the peer stopped first), or the peer dropped and didn't come back.
+/// or the peer stopped first), its provider's sign-in failed there (#4476), or the peer dropped
+/// and didn't come back.
 pub fn movable(result: &Result<Delivered>) -> Option<String> {
     match result {
+        Ok(Delivered {
+            model_refused: Some(refusal),
+            ..
+        }) if refusal.sign_in => Some(refusal.summary()),
         Ok(d) if d.refused => Some(
             d.output
                 .lines()
@@ -724,6 +729,15 @@ pub(super) fn pick_peer(
         && let Some(why) = leaves_out(peer)
     {
         bail!("{why}");
+    }
+    // Its provider's sign-in failed there when this very step ran there (#4476): it isn't sent
+    // back until that ends.
+    if let Target::Peer(name) = &step.target
+        && route.is_some_and(|route| route.signed_out.contains(name))
+        && let Some(peer) = all.iter().find(|p| &p.name == name)
+        && let Some(wait) = signed_out_wait(step, peer)
+    {
+        return Err(wait.into());
     }
     let peers: Vec<PeerInfo> = all
         .into_iter()

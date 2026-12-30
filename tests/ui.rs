@@ -637,6 +637,7 @@ impl ReleasePeer {
             usage: None,
             round: None,
             model_refused: None,
+            failed_sign_ins: None,
             quota: None,
             timing: None,
         })
@@ -9153,6 +9154,7 @@ async fn a_late_result_of_the_attempt_a_restart_stopped_changes_nothing() {
         usage: None,
         round: None,
         model_refused: None,
+        failed_sign_ins: None,
         quota: None,
         timing: None,
     };
@@ -13789,6 +13791,151 @@ async fn a_signoff_with_no_earlier_work_lists_no_changes() {
 }
 
 struct StoppingProvider;
+
+/// A worker whose Copilot sign-in expired (#4476), while it holds true.
+struct ExpiredSignIn(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl Executor for ExpiredSignIn {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        anyhow::ensure!(
+            !self.0.load(std::sync::atomic::Ordering::SeqCst),
+            "Copilot task failed: Authorization error. Your credentials may be expired or \
+             invalid. (Request ID: C0DE:1F2A:77AB)"
+        );
+        Ok(Ran::new("signed in again", None))
+    }
+}
+
+/// #4476: a task sent to a squad whose member's Copilot sign-in failed goes on to another
+/// member. `/api/state` gives the peer's warning, with the command to sign in there, and the
+/// feed says it once, neither with the provider's error; both "auto" and the squad pass the peer
+/// over after that. A task sent to it by name still goes there, and its success ends the
+/// warning.
+#[tokio::test]
+async fn a_failed_provider_sign_in_warns_in_the_state_and_the_feed_until_a_task_succeeds() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let expired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (w1, _e1) = auto_resume_worker(
+        &profile,
+        "w1",
+        SecretKey::generate(),
+        ExpiredSignIn(expired.clone()),
+    )
+    .await;
+    let (w2, _e2) = auto_resume_worker(&profile, "w2", SecretKey::generate(), Echo).await;
+    let (page, server) = signoff_page(profile, None).await;
+    connect_resume_worker(&page, "w1", &w1).await;
+    connect_resume_worker(&page, "w2", &w2).await;
+
+    let send = async |target: &str, ends: &str| {
+        let body = json!({
+            "provider": "copilot", "prompt": "hello", "target": target, "share": "app",
+        });
+        let sent = page.call("POST", "/api/tasks", Some(body)).await;
+        assert_eq!(sent.status, 200, "{}", sent.body);
+        let id = sent.json()["id"].clone();
+        wait_status(&page, id.as_u64().unwrap(), ends).await;
+        let task = task_detail(page.port, &page.token, &id).await;
+        task["target"].as_str().unwrap().to_owned()
+    };
+    let warnings = async |name: &str| {
+        let state = page.call("GET", "/api/state", None).await.json();
+        let peers = state["peers"].as_array().unwrap();
+        let peer = peers.iter().find(|peer| peer["name"] == name).unwrap();
+        peer["sign_in_warnings"].clone()
+    };
+    let said = async || {
+        let mut feed = resume_feed(&page).await;
+        feed.retain(|line| line.contains("sign-in failed"));
+        feed
+    };
+
+    assert_eq!(send("#any", "done").await, "w2", "it moved on");
+    let warned = warnings("w1").await;
+    let text = warned[0]["text"].as_str().unwrap().to_owned();
+    let command =
+        "proofkin auth login copilot --gh-user <login> --host <host> --profile <its profile>";
+    assert_eq!(warned.as_array().unwrap().len(), 1);
+    assert_eq!(warned[0]["provider"], "copilot");
+    assert_eq!(warned[0]["command"], command);
+    assert_eq!(warned[0]["falls_back"], false);
+    assert!(warned[0]["since_ms"].as_u64().unwrap() > 1_600_000_000_000);
+    assert!(
+        text.starts_with("Copilot sign-in failed on w1 at ")
+            && text.ends_with(&format!(": sign in again there (`{command}`)")),
+        "{text}"
+    );
+    assert_eq!(warnings("w2").await, json!([]));
+    assert_eq!(said().await, [text.as_str()]);
+
+    assert_eq!(send("auto", "done").await, "w2");
+    let by_name = w1.id().to_string();
+    assert_eq!(send(&by_name, "failed").await, "w1");
+    assert_eq!(said().await.len(), 1, "the feed says it once");
+
+    expired.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(send(&by_name, "done").await, "w1");
+    assert_eq!(warnings("w1").await, json!([]));
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// #4476: with a sign-in warning on every peer that serves the provider, "auto" sends no task
+/// and says where to sign in. A task sent to the peer by name still goes there, and once one
+/// succeeds "auto" picks the peer again.
+#[tokio::test]
+async fn auto_sends_no_task_while_every_peer_has_a_sign_in_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let expired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (w1, _e1) = auto_resume_worker(
+        &profile,
+        "w1",
+        SecretKey::generate(),
+        ExpiredSignIn(expired.clone()),
+    )
+    .await;
+    let (page, server) = signoff_page(profile, None).await;
+    connect_resume_worker(&page, "w1", &w1).await;
+    let send = async |target: &str| {
+        let body = json!({
+            "provider": "copilot", "prompt": "hello", "target": target, "share": "app",
+        });
+        page.call("POST", "/api/tasks", Some(body)).await
+    };
+    let by_name = w1.id().to_string();
+    for (target, ends) in [
+        ("auto", "failed"),
+        (by_name.as_str(), "failed"),
+        (by_name.as_str(), "done"),
+        ("auto", "done"),
+    ] {
+        if ends == "done" {
+            expired.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        let sent = send(target).await;
+        assert_eq!(sent.status, 200, "{}", sent.body);
+        wait_status(&page, sent.json()["id"].as_u64().unwrap(), ends).await;
+        if ends == "failed" {
+            let refused = send("auto").await;
+            assert_eq!(refused.status, 400, "{}", refused.body);
+            for says in [
+                "Copilot sign-in failed on w1 at ",
+                "proofkin auth login copilot",
+            ] {
+                assert!(refused.body.contains(says), "{}", refused.body);
+            }
+        }
+    }
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
 
 #[async_trait]
 impl Executor for StoppingProvider {
@@ -28165,7 +28312,9 @@ fn a_peer_whose_repository_github_refuses_shows_what_to_do_in_a_warning_chip() {
 /// #1963: a peer whose provider refused a model shows a warning on its card (the model, since
 /// when, the provider's own words and to check its sign-in and plan) until the boss no longer
 /// reports it, and a plan step's card says why squad placement skipped such a peer, or why a
-/// step pinned to it waits, unless its progress says so already
+/// step pinned to it waits, unless its progress says so already. #4476: a provider's failed
+/// sign-in shows on the card too, beside a refused model, with the time and the command that signs
+/// in again, as text, until the boss no longer reports it
 /// (tests/model-refusals.test.cjs, run in node).
 #[test]
 fn a_peers_model_refusal_shows_on_its_card_until_the_boss_no_longer_reports_it() {
@@ -33542,6 +33691,7 @@ async fn a_peers_tool_summary_shows_live_in_the_asking_chat_and_goes_with_its_tu
         usage: None,
         round: None,
         model_refused: None,
+        failed_sign_ins: None,
         quota: None,
         timing: None,
     })

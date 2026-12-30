@@ -29,7 +29,7 @@ use copilot::renewal::CliSource;
 
 use crate::auth::ProviderTools;
 use crate::mcp::McpServer;
-use crate::profile::Profile;
+use crate::profile::{CopilotCredentials, Profile};
 
 #[derive(
     Debug,
@@ -874,7 +874,7 @@ pub struct SdkExecutor {
     copilot_source: Option<Arc<dyn CliSource>>,
     bridge: Option<Shared<Bridge>>,
     accounts: Vec<(Provider, String)>,
-    /// What starts another provider process; none in a test's executor.
+    /// What starts another bridge; none in a test's executor.
     config: Option<ExecutorConfig>,
 }
 
@@ -935,6 +935,52 @@ impl<T> Shared<T> {
         *self.current.write().unwrap() = next.clone();
         Ok(next)
     }
+
+    /// The process for a new run once this one's sign-in failed, as `failed` says (#4476):
+    /// another one, if `start` gives one for it, tried once; else this one still.
+    async fn signed_in<Start>(
+        &self,
+        failed: impl Fn(&T) -> bool,
+        start: impl Fn(Arc<T>) -> Start,
+    ) -> Result<Arc<T>>
+    where
+        Start: Future<Output = Result<Option<T>>>,
+    {
+        let current = self.get();
+        if !failed(&current) {
+            return Ok(current);
+        }
+        let _replacing = self.replacing.lock().await;
+        let current = self.get();
+        if !failed(&current) {
+            return Ok(current);
+        }
+        let Some(next) = start(current.clone()).await? else {
+            return Ok(current);
+        };
+        let next = Arc::new(next);
+        *self.current.write().unwrap() = next.clone();
+        Ok(next)
+    }
+}
+
+/// A profile's Copilot sign-in as it is now, which `auth login` may have changed since the agent
+/// started (#4476).
+struct CurrentSignIn(Profile);
+
+#[async_trait]
+impl CliSource for CurrentSignIn {
+    async fn credentials(&self) -> Result<CopilotCredentials> {
+        self.0.reload()?.credentials().await
+    }
+
+    async fn gh_credentials(&self) -> Result<Option<CopilotCredentials>> {
+        self.0.reload()?.gh_credentials().await
+    }
+
+    async fn start(&self, creds: CopilotCredentials) -> Result<CopilotBackend> {
+        self.0.start(creds).await
+    }
 }
 
 /// The providers of `providers` that run through the Node bridge.
@@ -983,11 +1029,49 @@ impl SdkExecutor {
             profile: Some(profile.clone()),
             models: std::sync::RwLock::new(profile.models()),
             copilot,
-            copilot_source: Some(Arc::new(profile.clone())),
+            copilot_source: Some(Arc::new(CurrentSignIn(profile.clone()))),
             bridge,
             accounts,
             config: Some(config),
         }))
+    }
+
+    /// What `call` gets of its Copilot CLI. A CLI keeps the token it started with: one whose
+    /// last call failed on its sign-in is replaced first, once its profile has another token
+    /// (#4476). [`copilot::renewal`] renews the GitHub CLI's tokens besides, also during a call.
+    async fn on_copilot<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
+        self.sign_in_again().await?;
+        let called = call.await;
+        if let Some(copilot) = &self.copilot {
+            copilot.get().note_sign_in(&called);
+        }
+        called
+    }
+
+    /// Replaces its Copilot CLI if its sign-in failed and its profile has another token now,
+    /// which must be of the same account.
+    async fn sign_in_again(&self) -> Result<()> {
+        let (Some(copilot), Some(source)) = (&self.copilot, self.copilot_source.as_deref()) else {
+            return Ok(());
+        };
+        let sign_in = |last: Arc<CopilotBackend>| async move {
+            // With no token to read, the last one's own failure says what is wrong.
+            let creds = source.credentials().await.ok();
+            let Some(creds) = creds.filter(|creds| !last.started_with(creds)) else {
+                return Ok(None);
+            };
+            let backend = source.start(creds).await?;
+            let account = (Provider::Copilot, backend.account().await?);
+            if !self.accounts.contains(&account) {
+                let account = account.1;
+                bail!("Copilot is signed in as {account} now; restart the agent to use it");
+            }
+            eprintln!("  copilot: started another CLI, as its profile signed in again");
+            Ok(Some(backend))
+        };
+        // Starting one is rare and its future large.
+        Box::pin(copilot.signed_in(CopilotBackend::is_signed_out, sign_in)).await?;
+        Ok(())
     }
 
     /// Its Node bridge for a new run.
@@ -1012,8 +1096,8 @@ impl SdkExecutor {
     pub async fn copilot_models(&self) -> Result<Vec<crate::models::Offered>> {
         match &self.copilot {
             Some(_) => {
-                self.ask_copilot(|copilot| async move { copilot.list_models().await })
-                    .await
+                let ask = |copilot: Arc<CopilotBackend>| async move { copilot.list_models().await };
+                self.on_copilot(self.ask_copilot(ask)).await
             }
             None => Ok(Vec::new()),
         }
@@ -1135,8 +1219,9 @@ impl Executor for SdkExecutor {
         images::check_task(&task)?;
         if !task.images.is_empty() && task.provider == Provider::Copilot {
             let model = task.model.as_deref();
-            self.ask_copilot(|copilot| async move { copilot.takes_images(model).await })
-                .await?;
+            let ask =
+                |copilot: Arc<CopilotBackend>| async move { copilot.takes_images(model).await };
+            self.on_copilot(self.ask_copilot(ask)).await?;
         }
         if task.exact_effort
             && let Some(effort) = &task.effort
@@ -1172,8 +1257,8 @@ impl Executor for SdkExecutor {
         let run = async {
             let ran = match task.provider {
                 Provider::Copilot => {
-                    self.run_on_copilot(task, ctx, &choice.allowed, activity)
-                        .await
+                    let run = self.run_on_copilot(task, ctx, &choice.allowed, activity);
+                    self.on_copilot(run).await
                 }
                 Provider::Claude | Provider::Codex => {
                     let bridge = self.working_bridge().await?;
@@ -1257,6 +1342,88 @@ pub(crate) mod tests {
         crate::awake::fake::sleep(time);
         tokio::time::sleep(crate::awake::TICK + std::time::Duration::from_secs(1)).await;
         tokio::time::resume();
+    }
+
+    /// A profile whose stored Copilot token `auth login` changes, and the fake CLIs it starts:
+    /// each started one's token works, for the account octo@github.com.
+    struct Renewed {
+        token: Arc<std::sync::Mutex<&'static str>>,
+        workspace: PathBuf,
+        started: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    fn copilot_token(token: &str) -> CopilotCredentials {
+        CopilotCredentials {
+            token: token.to_owned(),
+            host: "github.com".to_owned(),
+            home: PathBuf::new(),
+        }
+    }
+
+    #[async_trait]
+    impl CliSource for Renewed {
+        async fn credentials(&self) -> Result<CopilotCredentials> {
+            Ok(copilot_token(*self.token.lock().unwrap()))
+        }
+
+        async fn gh_credentials(&self) -> Result<Option<CopilotCredentials>> {
+            Ok(None)
+        }
+
+        async fn start(&self, creds: CopilotCredentials) -> Result<CopilotBackend> {
+            self.started.lock().unwrap().push(creds.token.clone());
+            let github = copilot::fake_cli::GitHub::default();
+            let workspace = self.workspace.clone();
+            let cli = copilot::fake_cli::FakeCli::signed_in(workspace, &creds.token, &github);
+            Ok(cli.signed_in_with(creds, false).backend)
+        }
+    }
+
+    /// #4476: a Copilot CLI keeps the token it started with. Once a run failed on that, the
+    /// next one runs on another CLI if its profile signed in again meanwhile, as the same
+    /// account, and else on the same CLI.
+    #[tokio::test]
+    async fn a_run_after_a_new_copilot_sign_in_uses_its_token_without_a_restart() {
+        let workspace = tempfile::tempdir().unwrap();
+        for account in ["octo@github.com", "other@github.com"] {
+            let token = Arc::new(std::sync::Mutex::new("old"));
+            let started = Arc::default();
+            let cli =
+                copilot::fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new())
+                    .signed_in_with(copilot_token("old"), true);
+            let mut executor = SdkExecutor::with_copilot(cli.backend);
+            let sdk = Arc::get_mut(&mut executor).unwrap();
+            sdk.accounts = vec![(Provider::Copilot, account.to_owned())];
+            sdk.copilot_source = Some(Arc::new(Renewed {
+                token: token.clone(),
+                workspace: workspace.path().to_owned(),
+                started: Arc::clone(&started),
+            }));
+            let task = LlmTask::new(Provider::Copilot, "fix it");
+            let ctx = TaskContext::new(Access::ReadOnly, workspace.path());
+            let run = async || match executor.execute(&task, &ctx).await {
+                Ok(ran) => ran.output,
+                Err(error) => format!("{error:#}"),
+            };
+            for _ in 0..2 {
+                let error = run().await;
+                assert!(
+                    crate::model_refusals::sign_in_failed(Provider::Copilot, &error, None, false),
+                    "{error}"
+                );
+            }
+            assert!(started.lock().unwrap().is_empty(), "the same token");
+
+            *token.lock().unwrap() = "new";
+            if account == "other@github.com" {
+                let error = run().await;
+                assert!(error.contains("restart the agent to use it"), "{error}");
+                continue;
+            }
+            assert_eq!(run().await, "done");
+            assert_eq!(run().await, "done");
+            assert_eq!(*started.lock().unwrap(), ["new"], "one other CLI");
+        }
     }
 
     /// #4360: once a provider's process stopped answering, the runs after it share one other,

@@ -23432,3 +23432,375 @@ async fn a_step_pinned_to_a_peer_that_refused_its_model_waits_with_the_reason() 
         "it ran the model again"
     );
 }
+
+/// What Copilot says of an expired sign-in, as issue #4476 quotes it, in a runner's words.
+const SIGN_IN_EXPIRED: &str = "Copilot task failed: Authorization error. Your credentials may be \
+                               expired or invalid. (Request ID: C0DE:1F2A:77AB)";
+
+/// A machine whose Copilot sign-in expired (#4476): while `expired`, its Copilot tasks fail as
+/// the provider does; its Claude tasks run. It only knows its error's text, as a worker on any
+/// release does.
+struct ExpiredCopilot {
+    expired: Arc<AtomicBool>,
+    /// How many Copilot tasks it was given.
+    asked: Arc<AtomicUsize>,
+}
+
+impl ExpiredCopilot {
+    fn node(name: &'static str, expired: &Arc<AtomicBool>, asked: &Arc<AtomicUsize>) -> Node {
+        let mut node = Node::new(name);
+        node.executor = Some(Arc::new(Self {
+            expired: expired.clone(),
+            asked: asked.clone(),
+        }));
+        node
+    }
+}
+
+#[async_trait]
+impl Executor for ExpiredCopilot {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot, Provider::Claude]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        if task.provider == Provider::Copilot {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!self.expired.load(Ordering::SeqCst), "{SIGN_IN_EXPIRED}");
+        }
+        Ok(Ran::new(format!("{} ran", task.provider), None))
+    }
+}
+
+/// The providers whose sign-in failed on peer `name`, as `boss` keeps them.
+fn signed_out_on(boss: &Agent, name: &str) -> Vec<Provider> {
+    let peers = boss.peers();
+    let peer = peers.iter().find(|p| p.name == name).unwrap();
+    let failures = peer.refusals.iter().filter(|refusal| refusal.sign_in);
+    failures.map(|refusal| refusal.provider).collect()
+}
+
+/// Issue #4476: a squad step whose member's Copilot sign-in failed goes on to another member
+/// with the one attempt it has, past one that shares the expired sign-in, and never back to
+/// either; the next step goes to neither. Their Claude work still goes to them. A task sent to
+/// one by name still goes there, and one that succeeds ends its warning only.
+#[tokio::test]
+async fn a_failed_sign_in_moves_a_squad_step_on_and_later_steps_skip_the_peer() {
+    let expired = Arc::new(AtomicBool::new(true));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (boss, workers) = boss_with(vec![
+        ExpiredCopilot::node("w1", &expired, &asked),
+        ExpiredCopilot::node("w2", &expired, &asked),
+        Node::new("w3").serving(vec![Provider::Copilot]),
+    ])
+    .await;
+    let mut squads = SquadStore::default();
+    let all = vec!["w1".into(), "w2".into(), "w3".into()];
+    squads.set("sq", all).unwrap();
+    squads.set("one", vec!["w1".into()]).unwrap();
+    let plan = Plan::parse(
+        "build #sq hello\n\
+         next after build #sq model=fake-big hello again\n\
+         other after next #one using claude hello",
+    )
+    .unwrap();
+    let mut log = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &squads, &plan, |id, state| {
+            log.push((id.to_owned(), state.clone()));
+        }),
+    )
+    .await
+    .expect("the plan ends");
+    let ran_by = |id: &str| match &states[id] {
+        StepState::Done { peer, .. } => peer.clone(),
+        other => panic!("{id}: {other:?}"),
+    };
+    assert_eq!(ran_by("build"), "w3");
+    assert_eq!(ran_by("next"), "w3", "whatever the model");
+    assert_eq!(ran_by("other"), "w1", "its Claude sign-in works");
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "w1 and w2 once each: {log:?}"
+    );
+    assert!(
+        log.iter().any(|(id, state)| matches!(
+            state,
+            StepState::Running { peer, progress: Some(progress) }
+                if id == "build" && peer == "w3"
+                    && progress.text.contains("moved here: w2: Copilot sign-in failed at ")
+        )),
+        "its card says why it moved: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|(_, state)| format!("{state:?}").contains("Request ID")),
+        "the provider's raw error isn't shown: {log:?}"
+    );
+    assert_eq!(signed_out_on(&boss, "w1"), [Provider::Copilot]);
+    assert_eq!(signed_out_on(&boss, "w2"), [Provider::Copilot]);
+
+    let task = || LlmTask::new(Provider::Copilot, "hello by name");
+    let failed = boss
+        .delegate_verified(workers[0].id(), task())
+        .await
+        .unwrap();
+    assert!(!failed.ok && failed.model_refused.is_some_and(|refusal| refusal.sign_in));
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        3,
+        "it went to w1 all the same"
+    );
+    // The owner signs in again there.
+    expired.store(false, Ordering::SeqCst);
+    let ran = boss
+        .delegate_verified(workers[0].id(), task())
+        .await
+        .unwrap();
+    assert!(ran.ok && ran.model_refused.is_none(), "{ran:?}");
+    assert!(signed_out_on(&boss, "w1").is_empty(), "the warning clears");
+    assert_eq!(signed_out_on(&boss, "w2"), [Provider::Copilot]);
+}
+
+/// Issue #4476: with no other member signed in, a squad step waits at the boss, as does a step
+/// pinned to the peer once it failed there itself, each card saying where to sign in. It isn't
+/// sent back until a task of the provider's succeeds there; then it runs, its attempt unused.
+#[tokio::test]
+async fn a_step_with_no_signed_in_member_waits_until_the_sign_in_works_again() {
+    for (text, says) in [
+        (
+            "build #sq hello",
+            "waiting for a member of #sq signed in to Copilot: w1 skipped: Copilot sign-in \
+             failed at ",
+        ),
+        (
+            "build @w1 hello",
+            "waiting: Copilot sign-in failed on w1 at ",
+        ),
+    ] {
+        let expired = Arc::new(AtomicBool::new(true));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (boss, workers) = boss_with(vec![ExpiredCopilot::node("w1", &expired, &asked)]).await;
+        let mut squads = SquadStore::default();
+        squads.set("sq", vec!["w1".into()]).unwrap();
+        let plan = Plan::parse(text).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let run = run_plan(&boss, &squads, &plan, move |_, state| {
+            let _ = tx.send(state.clone());
+        });
+        let signs_in = async {
+            let waited = loop {
+                match rx.recv().await.expect("the run goes on") {
+                    StepState::WaitingForPeer { progress } => break progress.text,
+                    StepState::Failed { error, .. } => panic!("it waits, not fails: {error}"),
+                    _ => {}
+                }
+            };
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "{text}: not sent back");
+            expired.store(false, Ordering::SeqCst);
+            let task = LlmTask::new(Provider::Copilot, "hello by name");
+            let ran = boss.delegate_verified(workers[0].id(), task).await.unwrap();
+            assert!(ran.ok, "{ran:?}");
+            waited
+        };
+        let (states, waited) = timeout(wait(), async { tokio::join!(run, signs_in) })
+            .await
+            .unwrap_or_else(|_| panic!("{text}: it runs once signed in"));
+        assert!(waited.starts_with(says), "{waited}");
+        assert!(
+            matches!(&states["build"], StepState::Done { peer, .. } if peer == "w1"),
+            "{text}: {:?}",
+            states["build"]
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "{text}");
+    }
+}
+
+/// Issue #4476: the work a member did before its sign-in failed goes with the step, and that
+/// move leaves the step's one hand-on for a machine stop: the next member stops too, and a
+/// third finishes from the work of both.
+#[tokio::test]
+async fn work_done_before_a_failed_sign_in_goes_to_the_next_member() {
+    struct Relay(&'static str);
+
+    #[async_trait]
+    impl Executor for Relay {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+            let (first, second) = (
+                ctx.workspace.join("first.txt"),
+                ctx.workspace.join("second.txt"),
+            );
+            if self.0 == "m1" {
+                std::fs::write(first, "m1's work\n")?;
+                anyhow::bail!("{SIGN_IN_EXPIRED}");
+            }
+            anyhow::ensure!(
+                std::fs::read_to_string(first)?.contains("m1's work")
+                    && task
+                        .prompt
+                        .contains("Its work is applied in your workspace"),
+                "it got m1's work: {}",
+                task.prompt
+            );
+            if self.0 == "m2" {
+                anyhow::ensure!(
+                    task.prompt.contains(
+                        "Another member (m1) worked on this and stopped: Copilot sign-in failed at "
+                    ) && !task.prompt.contains("Request ID"),
+                    "{}",
+                    task.prompt
+                );
+                std::fs::write(second, "m2's work\n")?;
+                anyhow::bail!("Copilot task failed: timed out after 1200s");
+            }
+            anyhow::ensure!(std::fs::read_to_string(second)?.contains("m2's work"));
+            std::fs::write(ctx.workspace.join("finished.txt"), "finished\n")?;
+            Ok(Ran::new("finished", None))
+        }
+    }
+
+    let repo = git_repo();
+    let mut boss = Node::new("boss");
+    let mut members = Vec::new();
+    for name in ["m1", "m2", "m3"] {
+        let mut member = checked_worker(name, repo.path(), "finished.txt", &mut boss);
+        member.executor = Some(Arc::new(Relay(name)));
+        members.push(member.start().await);
+    }
+    let (boss, _be) = boss.start().await;
+    for (member, _) in &members {
+        boss.connect(member.addr()).await.unwrap();
+    }
+    wait_for_peers(&boss, 3).await;
+    let plan = Plan::parse("work #any:app verify=test attempts=1 Finish the work").unwrap();
+    let squads = SquadStore::default();
+    let mut log = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &squads, &plan, |_, state| log.push(state.clone())),
+    )
+    .await
+    .expect("the step ends");
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "m3"),
+        "{log:?}"
+    );
+    assert_eq!(signed_out_on(&boss, "m1"), [Provider::Copilot]);
+    assert!(signed_out_on(&boss, "m2").is_empty(), "it timed out");
+}
+
+/// Issue #4476: a task with attempts left doesn't try again on a worker whose sign-in failed. It
+/// stops at once with the work done before, and the failed call is no attempt of its own.
+#[tokio::test]
+async fn a_failed_sign_in_ends_a_tasks_attempts_at_once_without_counting_one() {
+    /// Each run adds a file, and the sign-in fails from run `.1` on.
+    struct ExpiresAt(Arc<AtomicUsize>, usize);
+
+    #[async_trait]
+    impl Executor for ExpiresAt {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+            let run = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            std::fs::write(ctx.workspace.join(format!("run{run}.txt")), "work\n")?;
+            anyhow::ensure!(run < self.1, "{SIGN_IN_EXPIRED}");
+            Ok(Ran::new("not finished yet", None))
+        }
+    }
+
+    for expires_at in [1, 2] {
+        let repo = git_repo();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut boss = Node::new("boss");
+        let mut worker = checked_worker("w1", repo.path(), "finished.txt", &mut boss);
+        worker.executor = Some(Arc::new(ExpiresAt(runs.clone(), expires_at)));
+        let (worker, _we) = worker.start().await;
+        let (boss, _be) = boss.start().await;
+        boss.connect(worker.addr()).await.unwrap();
+        wait_for_peers(&boss, 1).await;
+        let task = LlmTask::new(Provider::Copilot, "Finish the work")
+            .in_share("app")
+            .with_checks(vec!["test".into()], Some(3));
+        let failed = boss.delegate_verified(worker.id(), task).await.unwrap();
+
+        assert!(!failed.ok, "{failed:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), expires_at, "it didn't retry");
+        let attempts = failed.evidence.as_ref().unwrap().attempts;
+        assert_eq!(attempts as usize, expires_at - 1);
+        let patch = failed.patch.as_deref().expect("its work is kept");
+        assert!(
+            patch.contains(&format!("+++ b/run{expires_at}.txt")),
+            "{patch}"
+        );
+        assert!(failed.model_refused.is_some_and(|refusal| refusal.sign_in));
+        assert_eq!(signed_out_on(&boss, "w1"), [Provider::Copilot]);
+    }
+}
+
+/// Issue #4476: the same words in a model's answer, beside a failed check, or in another
+/// service's error are the ordinary failures they were: the step fails with its attempt used
+/// and the peer keeps getting work.
+#[tokio::test]
+async fn a_sign_in_errors_words_elsewhere_stay_an_ordinary_failure() {
+    struct Quoting;
+
+    #[async_trait]
+    impl Executor for Quoting {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+            anyhow::ensure!(
+                task.prompt.contains("quote it"),
+                "MCP server docs: {SIGN_IN_EXPIRED}"
+            );
+            Ok(Ran::new(SIGN_IN_EXPIRED, None))
+        }
+    }
+
+    let repo = git_repo();
+    let mut boss = Node::new("boss");
+    let mut quoting = checked_worker("m1", repo.path(), "missing.txt", &mut boss);
+    quoting.executor = Some(Arc::new(Quoting));
+    let other = checked_worker("m2", repo.path(), "missing.txt", &mut boss);
+    let (quoting, _qe) = quoting.start().await;
+    let (other, _oe) = other.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(quoting.addr()).await.unwrap();
+    boss.connect(other.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+
+    let plan = Plan::parse("work #any:app verify=test attempts=1 quote it").unwrap();
+    let mut sent = Vec::new();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, state| {
+            if let StepState::Running { peer, .. } = state {
+                sent.push(peer.clone());
+            }
+        }),
+    )
+    .await
+    .expect("the step ends");
+    assert!(
+        matches!(&states["work"], StepState::Failed { .. }),
+        "{:?}",
+        states["work"]
+    );
+    sent.dedup();
+    assert_eq!(sent, ["m1"], "it used its attempt there");
+
+    let task = LlmTask::new(Provider::Copilot, "ask the docs");
+    let failed = boss.delegate_verified(quoting.id(), task).await.unwrap();
+    assert!(!failed.ok && failed.model_refused.is_none(), "{failed:?}");
+    assert!(signed_out_on(&boss, "m1").is_empty());
+}

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{CopilotBackend, SandboxSupport};
 use crate::models::Offered;
+use crate::profile::CopilotCredentials;
 
 /// What each message the fake CLI got attached: each attachment as the SDK sent it
 /// (`attachment`), with the SHA-256 of what its file held while the model ran (`held`).
@@ -281,6 +282,9 @@ impl GitHub {
 /// A response's fields, and the notification sent before it.
 type Reply = (Value, Option<Value>);
 
+/// What Copilot says of an expired token.
+const EXPIRED: &str = "Authorization error. Your credentials may be expired or invalid.";
+
 /// A Copilot backend talking to a fake CLI, which stops once the backend is dropped.
 pub(crate) struct FakeCli {
     pub(crate) backend: CopilotBackend,
@@ -300,6 +304,8 @@ struct Hangs {
     frozen: Arc<AtomicBool>,
     /// It answers a request for a session only after the next ping.
     slow: Arc<AtomicBool>,
+    /// Its token expired: Copilot refuses each message.
+    expired: Arc<AtomicBool>,
 }
 
 impl FakeCli {
@@ -365,12 +371,17 @@ impl FakeCli {
         ));
         let backend = CopilotBackend {
             client,
-            token: token.unwrap_or_default(),
+            token: token.clone().unwrap_or_default(),
             login: None,
             sandbox: SandboxSupport::Unknown,
             models: tokio::sync::Mutex::new(Some(models)),
             home,
             frozen: Arc::default(),
+            signed_in_with: (
+                token.unwrap_or_else(|| "token".to_owned()),
+                "github.com".to_owned(),
+            ),
+            signed_out: AtomicBool::new(false),
         };
         Self {
             backend,
@@ -384,6 +395,13 @@ impl FakeCli {
     /// Freezes it from now on, as a message with [`FREEZES`] does.
     pub(crate) fn freeze(&self) {
         self.hangs.frozen.store(true, Ordering::SeqCst);
+    }
+
+    /// Has it signed in with `creds`, whose token `expired` or didn't.
+    pub(crate) fn signed_in_with(mut self, creds: CopilotCredentials, expired: bool) -> Self {
+        self.backend.signed_in_with = (creds.token, creds.host);
+        self.hangs.expired.store(expired, Ordering::SeqCst);
+        self
     }
 
     /// Has it answer a request for a session only after the next ping.
@@ -520,6 +538,23 @@ async fn fake_copilot_cli(
                     "sessionId": frame["params"]["sessionId"],
                     "workspacePath": cwd,
                 }})
+            }
+            "session.sendAndWait" if hangs.expired.load(Ordering::SeqCst) => {
+                json!({"error": {"code": -32601, "message": "Method not found"}})
+            }
+            // The SDK sends so instead to a CLI without the method above, and takes how the
+            // turn ended from the session's events.
+            "session.send" if hangs.expired.load(Ordering::SeqCst) => {
+                let failed = json!({
+                    "id": "failed", "timestamp": "2026-01-01T00:00:00Z", "parentId": null,
+                    "type": "session.error",
+                    "data": {"errorType": "authentication", "message": EXPIRED},
+                });
+                let event = json!({"jsonrpc": "2.0", "method": "session.event", "params": {
+                    "sessionId": frame["params"]["sessionId"], "event": failed,
+                }});
+                write_frame(&mut write, &event).await;
+                json!({"result": {"messageId": "asked"}})
             }
             "session.sendAndWait" => {
                 let session = frame["params"]["sessionId"].as_str().or(created.as_deref());

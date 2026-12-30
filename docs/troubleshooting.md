@@ -1560,6 +1560,89 @@ until the agent restarts. Until you upgrade it, sign in with
 `gh auth login --no-expiring`, or run `gh config set expiring_credentials disabled` first and
 then sign in, and restart the agent. A machine whose sign-ins don't expire isn't affected.
 
+## A peer whose provider sign-in fails
+
+A provider's sign-in on a worker's machine can expire or be revoked. Its tasks then fail at once,
+whatever their model: with Copilot, `Copilot task failed: Authorization error. Your credentials
+may be expired or invalid. (Request ID: …)`. The boss reads this from the failed task's error, so
+the worker can be on any release
+([#4476](https://github.com/mcbelton/proofkin/issues/4476)). It recognizes these errors of the
+task's own provider:
+
+- Copilot: the message above, and `Copilot rejected this profile's token: …`;
+- Claude: `Not logged in · Please run /login`, the same with `Invalid API key` or `OAuth token
+  revoked`, and `Failed to authenticate. API Error: 401 …`;
+- Codex: `401 Unauthorized`, `unexpected status 401 Unauthorized…`, `exceeded retry limit, last
+  status: 401 Unauthorized` and `Your access token could not be refreshed…`;
+- any of them: `<provider> is not signed in for profile '<p>'; run: proofkin auth login …`.
+
+The same words in a model's answer, a tool's output or a check's log, and a sign-in to GitHub, git
+or an MCP server that fails, stay ordinary failures. The boss doesn't read a team's or a check's
+task for this. The worker of a pull request step reads it itself and tells the boss, so that worker
+must be on v0.56.44 or later:
+[a round whose sign-in fails](pull-request-steps.md#round-sign-in-failed) moves to another member
+and costs nothing.
+
+When a sign-in fails, the boss:
+
+- counts it as none of the step's attempts. A squad or `#any` step goes to another member, with the
+  work it had done if the peer signed it, and never back to a peer with the warning (two peers on
+  one machine can share the expired sign-in). A step pinned with `or #squad` goes to its squad, and
+  one pinned without waits. A task you sent to a squad yourself goes to another member too, and
+  starts over there;
+- skips the peer for that provider, whatever the model. Its other providers still get work, and a
+  task or step sent to it by name still goes there. With a warning on every peer that could take a
+  task, **Auto** sends it to none and says where to sign in;
+- warns in the feed, once, and in `sign_in_warnings` on the peer in `GET /api/state` (the
+  `provider`, `since_ms`, the `command` that signs in again, the `text`, and `falls_back`, true
+  while the peer still gets that provider's work, as below), without the provider's raw error or
+  request ID. The peer's **Peers** card says
+  `· Copilot sign-in failed at 22:02`, and its **Details** give the command, beside any model the
+  peer refused.
+
+From v0.56.44, the worker doesn't try such a task again itself, whatever `attempts` it has left,
+and doesn't count the failed call as an attempt. A deployed agent whose release passed on another
+model goes on on that one ([agent factory](agent-factory.md)): the boss still warns of the failed
+sign-in, but doesn't skip the peer for it while the other model does the work, and the peer's
+**Details** say so. When no model of the release could do the task, the worker names each provider
+whose sign-in failed, and the boss warns of each and skips the peer for it. The task moves on
+without using an attempt only if every model failed on its sign-in: with another failure among
+them, it is an ordinary failure, and its attempt counts.
+
+The warning ends when a task of that provider succeeds on that peer, or the model of a pull request
+step's round there answers. The boss keeps it only while it runs, so restarting the boss clears it
+too, except where a pull request step's round still waits for that sign-in: its worker says so
+again.
+
+| Message | What to do |
+| --- | --- |
+| `Copilot sign-in failed on w1 at 22:02: sign in again there (…)` | On w1's machine, run the command it gives (below), then send w1 a task by name to end the warning. |
+| `moved here: w1: Copilot sign-in failed at 22:02`, `handed on: w1 stopped: Copilot sign-in failed at 22:02` | Nothing for the step: another member has it. Sign in on w1. |
+| `waiting for a member of #qa signed in to Copilot: …; sign in on one, then send it a Copilot task by name` | No member of the squad is signed in. Sign in on one and send it a task by name, or add a member. |
+| `waiting: Copilot sign-in failed on w1 at 22:02: …, then send it a Copilot task by name, or move it (Move to…)` | The step is pinned to w1 and failed there. Sign in on w1 and send it a task by name, or [move the step](#moving-a-step-to-another-peer) to another peer. |
+| `its round waits for w1: Copilot sign-in failed on w1 at 22:02: sign in again there (…); no other member of #qa can start it now: …` | A pull request step's round waits on w1 with its work ([more](pull-request-steps.md#round-sign-in-failed)). Sign in on w1 and send it a task by name: the round then goes on by itself. Or add a member that can take it. |
+
+On the peer's machine, sign the profile in again, then check it with
+`proofkin auth status --profile <its profile>`:
+
+- `proofkin auth login copilot --profile <its profile> --gh-user <login>`, with `--host <host>`
+  for an account on another host than github.com, or `--token` to give a GitHub token;
+- `proofkin auth login claude --profile <its profile>`
+- `proofkin auth login codex --profile <its profile>` (a browser sign-in), or `--api-key`.
+
+After a new Copilot sign-in of the same account, the agent's next Copilot run uses it with no
+restart (from v0.56.44). After a sign-in to another account, or on an older release, restart the
+agent.
+
+A peer's agent can't be signed in from the boss, and the boss can't pause one that doesn't allow
+it control, so signing in again on its machine is the way out. If you can't do it soon, take the
+peer out of the squads that send it work.
+
+The warning clears once a task of that provider succeeds on the peer. A short one sent to it by
+name tells you at once, for example `/delegate copilot@w1 say ok` in the agent's prompt
+([commands](commands.md)). A task of another provider leaves the warning. If the task fails again,
+the warning stays with the new time.
+
 ## Why is my pull request waiting in the merge queue?
 
 With automatic merges on (`proofkin plans merge auto --profile boss`), the boss merges ready
