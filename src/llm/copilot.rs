@@ -335,8 +335,6 @@ fn shell_temp(access: Access, question_only: bool, workspace: &Path) -> Option<P
 /// signed-in user or inherited `GH_TOKEN`-style variables.
 pub struct CopilotBackend {
     client: Client,
-    /// The token its CLI started with, which it uses until it ends (see [`renewal`]).
-    token: String,
     login: Option<String>,
     sandbox: SandboxSupport,
     /// The models this account may use, as last listed: what reasoning efforts each
@@ -349,7 +347,8 @@ pub struct CopilotBackend {
     /// Its CLI answered no probe after the machine slept or before a run had a session, or no
     /// request to stop a session (#4360): new runs need another one.
     frozen: Arc<AtomicBool>,
-    /// The token and host its CLI signed in with, which it keeps.
+    /// The token and host its CLI signed in with, which it keeps until it ends (see
+    /// [`renewal`]).
     signed_in_with: (String, String),
     /// Its last call failed on that sign-in (#4476): new runs need another one, once its
     /// profile has another token.
@@ -415,7 +414,6 @@ impl CopilotBackend {
         };
         Ok(Self {
             client,
-            token: creds.token,
             login,
             sandbox,
             models: tokio::sync::Mutex::new(None),

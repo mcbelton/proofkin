@@ -371,7 +371,6 @@ impl FakeCli {
         ));
         let backend = CopilotBackend {
             client,
-            token: token.clone().unwrap_or_default(),
             login: None,
             sandbox: SandboxSupport::Unknown,
             models: tokio::sync::Mutex::new(Some(models)),

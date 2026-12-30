@@ -218,7 +218,7 @@ impl SdkExecutor {
             return Ok((current, None));
         };
         match source.gh_credentials().await {
-            Ok(Some(creds)) if creds.token != current.token => {}
+            Ok(Some(creds)) if !current.started_with(&creds) => {}
             Ok(_) => return Ok((current, None)),
             Err(why) => return Ok((current, Some(why))),
         }
@@ -258,7 +258,7 @@ impl SdkExecutor {
             Err(_) if usable && refused.is_some() => return Ok(current),
             Err(why) => return Err(NoOther::Unread(why)),
         };
-        if usable && creds.token == current.token {
+        if usable && current.started_with(&creds) {
             return Ok(current);
         }
         let next = self.start_copilot(source, creds).await;
