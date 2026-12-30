@@ -830,10 +830,7 @@ fn mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it() {
     assert_eq!(adx["command"], "npx");
     assert_eq!(adx["args"], command("4.0.0-beta.11"));
     assert_eq!(adx["tools"], all_tools);
-    assert!(
-        adx["access"].is_null(),
-        "full access, like other local servers"
-    );
+    assert_eq!(adx["access"], "read-only");
     assert_eq!(
         adx["preset"],
         json!({"name": "azure-data-explorer", "version": "4.0.0-beta.11"})
@@ -949,6 +946,122 @@ fn mcp_add_azure_data_explorer_adds_the_pinned_preset_and_mcp_list_names_it() {
         home.proofkin_ok(&["mcp", "list", "--profile", "alice"]),
         list
     );
+}
+
+#[test]
+fn mcp_add_and_list_say_when_a_folder_allows_less_access_than_a_server_needs() {
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    let share = |name: &str, access: &str| {
+        let args = ["share", "add", name, path, "--access", access];
+        home.proofkin_ok(&[&args[..], &["--profile", "alice"]].concat());
+    };
+    let add = |folder: &str, name: &str, access: &[&str]| {
+        let args = ["mcp", "add", folder, name];
+        let command = ["--profile", "alice", "--", "node", "server.js"];
+        home.proofkin_ok(&[&args[..], access, &command].concat())
+    };
+    // What `mcp list` shows of one server: its line and those below it, up to the next one's.
+    let listed = |label: &str| {
+        let list = home.proofkin_ok(&["mcp", "list", "--profile", "alice"]);
+        let mut lines = list
+            .lines()
+            .skip_while(|line| line.split_whitespace().next() != Some(label));
+        let first = lines.next().unwrap_or_else(|| panic!("no {label}: {list}"));
+        let rest = lines.take_while(|line| line.starts_with("   "));
+        std::iter::once(first)
+            .chain(rest)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    share("desk", "workspace-write");
+    share("docs", "read-only");
+    share("lab", "full");
+
+    // Offered all the same, at the default access, with why no task can use it.
+    let desk = "warning: no task in desk can use it: the folder allows at most workspace-write; \
+                offer it with --access workspace-write or less";
+    let out = add("desk", "browser", &[]);
+    assert!(out.contains("with at least full access"), "{out}");
+    assert!(out.contains(desk), "{out}");
+    let shown = listed("desk/browser");
+    assert!(
+        shown.contains("full+ access") && shown.contains(desk),
+        "{shown}"
+    );
+
+    // Servers imported from a configuration file need full access by default too.
+    let config = home.path().join("mcp.json");
+    let servers = json!({"mcpServers": {"imported": {"command": "node", "args": ["server.js"]}}});
+    std::fs::write(&config, servers.to_string()).unwrap();
+    let import = |access: &[&str]| {
+        let args = ["mcp", "import", config.to_str().unwrap(), "--share", "desk"];
+        let rest = ["--replace", "--profile", "alice"];
+        home.proofkin_ok(&[&args[..], &rest, access].concat())
+    };
+    let out = import(&[]);
+    assert!(out.contains(desk), "{out}");
+    let out = import(&["--access", "workspace-write"]);
+    assert!(!out.contains("no task in"), "{out}");
+
+    // Nothing is lower than read-only.
+    let docs = "warning: no task in docs can use it: the folder allows at most read-only; offer \
+                it with --access read-only";
+    let out = add("docs", "browser", &["--access", "workspace-write"]);
+    assert!(out.lines().any(|line| line.ends_with(docs)), "{out}");
+    let shown = listed("docs/browser");
+    assert!(shown.lines().any(|line| line.ends_with(docs)), "{shown}");
+
+    // Within the folder's access, at it or below, neither says so.
+    for (folder, name, access) in [
+        ("desk", "write", &["--access", "workspace-write"][..]),
+        ("desk", "read", &["--access", "read-only"]),
+        ("docs", "read", &["--access", "read-only"]),
+        ("lab", "browser", &[]),
+    ] {
+        let out = add(folder, name, access);
+        let shown = listed(&format!("{folder}/{name}"));
+        assert!(!out.contains("no task in"), "{folder}/{name}: {out}");
+        assert!(!shown.contains("no task in"), "{shown}");
+    }
+
+    // One already offered is marked once its folder allows less, and keeps its access.
+    share("lab", "workspace-write");
+    let shown = listed("lab/browser");
+    assert!(
+        shown.contains("full+ access") && shown.contains("no task in lab can use it"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn mcp_add_offers_the_built_in_presets_at_read_only_unless_access_is_given() {
+    let home = Home::new();
+    let path = home.path().to_str().unwrap();
+    home.fake_npm();
+    let folder = ["share", "add", "app", path, "--access", "workspace-write"];
+    home.proofkin_ok(&[&folder[..], &["--profile", "alice"]].concat());
+    let profile = Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    for preset in ["--devbox", "--azure-data-explorer"] {
+        for (given, access) in [
+            (&[][..], Access::ReadOnly),
+            (&["--access", "workspace-write"], Access::WorkspaceWrite),
+            (&["--access", "full"], Access::Full),
+        ] {
+            let args = ["mcp", "add", "app", "server", preset, "--profile", "alice"];
+            let out = home.proofkin_ok(&[&args[..], given].concat());
+            let says = format!("with at least {access} access");
+            assert!(out.contains(&says), "{preset} {given:?}: {out}");
+            let shares = profile.shares().unwrap();
+            let saved = &shares.get("app").unwrap().mcp["server"];
+            assert_eq!(saved.access, access, "{preset} {given:?}");
+            assert_eq!(
+                out.contains("no task in app can use it"),
+                access == Access::Full,
+                "{preset} {given:?}: {out}"
+            );
+        }
+    }
 }
 
 #[test]
