@@ -2611,14 +2611,15 @@ then the Tasks pane. Text only a screen reader hears (`.visually-hidden`) is pos
 new pane that scrolls in itself needs `position: relative` in its stylesheet (`ui/app.css`, or
 `ui/docs-reader.css` for the Documents reader), or that text stretches the page.
 It also checks that the page stays where it is behind a modal dialog (#4551), at 961 × 600 with
-the page scrolled down: behind a digital worker's **Edit…** and an inbox handler's **Change…**,
-the wheel and a swipe over the backdrop and Page Down, Page Up, End and Home don't scroll it,
-while the wheel over the dialog's content scrolls that content. With the lock turned off, the
-same wheel and swipe do scroll the page behind the worker's dialog; behind the handler's they
-don't even then, so for both it also checks the lock itself: the page's `overflow` is `hidden`
-while the dialog is open, and not before or after. Closing "Discard …?" over a dialog keeps the page still,
-closing both lets it scroll, and an open menu never holds it. A worker's **Edit…** partly above
-the window, clicked where it shows, has the focus again once its dialog closes, as does a
+the page scrolled down: behind **Add peer**, a digital worker's **Edit…** and an inbox handler's
+**Change…**, the wheel and a swipe over the backdrop and Page Down, Page Up, End and Home don't
+scroll it, while the wheel over the dialog's content scrolls that content. With the lock turned
+off, the same wheel and swipe do scroll the page behind **Add peer**, which scrolls as a whole;
+behind the other two, which are `overflow: hidden` with a part that scrolls, they don't even
+then, so for all three it also checks the lock itself: the page's `overflow` is `hidden` while
+the dialog is open, and not before or after. Closing "Discard …?" over a dialog keeps the page
+still, closing both lets it scroll, and an open menu never holds it. A worker's **Edit…** partly
+above the window, clicked where it shows, has the focus again once its dialog closes, as does a
 handler's **Change…** drawn again as **Save** closes its dialog, and the page
 never moves; nor do the update banner, stuck to the window's top, and a toast. In a 600 px wide
 window, the wheel doesn't scroll the Documents reader behind a diagram's **Open large**, and

@@ -151,11 +151,22 @@ test.describe("behind a modal dialog", () => {
 
   /** Each dialog: `ready` shows its opener and returns it; `title`, `content` (in what scrolls),
    * `field` and `cancel` are parts of it. `needsLock`: whether the wheel or a swipe over its
-   * backdrop scrolls the page without the lock. Measured in Edge, the handler's doesn't, probably
-   * as the dialog itself is `overflow: hidden`: there, only expectLocked shows the lock is on. */
+   * backdrop scrolls the page without the lock. The worker's and the handler's don't, probably as
+   * the dialog itself is `overflow: hidden`, with only its form's middle scrolling: there, only
+   * expectLocked shows the lock is on. Add peer scrolls as a whole, as a dialog does by default, so
+   * it shows that the lock keeps the page still. tests/ux_screens.test.cjs holds each `needsLock`
+   * to ui/app.css (#4656). */
+  const ADD_PEER_DIALOG = {
+    name: "Add peer", id: "add-dialog", title: "#add-h", content: "#add-intro",
+    field: "#add-name", cancel: "#add-cancel", needsLock: true,
+    async ready(page) {
+      await page.evaluate(() => { location.hash = "#settings/peers"; });
+      return page.locator("#add-peer-btn");
+    },
+  };
   const WORKER_DIALOG = {
     name: "Edit… of a digital worker", id: "worker-dialog", title: "#worker-h", content: 'label[for="worker-role"]',
-    field: "#worker-role", cancel: "#worker-cancel", needsLock: true,
+    field: "#worker-role", cancel: "#worker-cancel", needsLock: false,
     async ready(page) {
       await serveWorker(page);
       await page.evaluate(() => { location.hash = "#settings/workers"; });
@@ -291,7 +302,7 @@ test.describe("behind a modal dialog", () => {
     await expect.poll(() => page.evaluate(() => window.scrollY), "the wheel scrolls the page").toBeGreaterThan(at);
   }
 
-  for (const dialog of [WORKER_DIALOG, HANDLER_DIALOG]) {
+  for (const dialog of [ADD_PEER_DIALOG, WORKER_DIALOG, HANDLER_DIALOG]) {
     test(`the page stays where it is behind ${dialog.name}, by the wheel or a key, and scrolls again once it closes`, async ({ signedIn: page }) => {
       const opener = await dialog.ready(page);
       const at = await scrollDownTo(page, opener);
@@ -339,7 +350,7 @@ test.describe("behind a modal dialog", () => {
   test.describe("on a touch screen", () => {
     test.use({ hasTouch: true });
 
-    for (const dialog of [WORKER_DIALOG, HANDLER_DIALOG]) {
+    for (const dialog of [ADD_PEER_DIALOG, WORKER_DIALOG, HANDLER_DIALOG]) {
       test(`a swipe over the backdrop of ${dialog.name} leaves the page where it is`, async ({ signedIn: page }) => {
         const opener = await dialog.ready(page);
         const at = await scrollDownTo(page, opener);

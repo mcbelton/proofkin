@@ -28947,6 +28947,14 @@ fn toasts_meet_wcag_aa_contrast_in_light_and_dark() {
     ux_screens_cases("toasts");
 }
 
+/// The UX check's page-scroll tests (#4551) turn the page's lock off and expect the wheel over a
+/// dialog's backdrop to scroll the page only for a dialog whose own style lets it: not for one
+/// that ui/app.css makes `overflow: hidden`, as a digital worker's Edit… became (#4656).
+#[test]
+fn the_page_scroll_check_expects_scrolling_only_behind_dialogs_that_let_it() {
+    ux_screens_cases("scroll-lock");
+}
+
 /// The UX check's fake GitHub CLI (e2e/agent/gh.cjs, tests/ux_fake_gh.test.cjs, #2698) takes
 /// back the state's lock a gh call killed while holding it left, and an old one that names no
 /// owner; waits on a running writer's lock, never taking it, and keeps its write; leaves the

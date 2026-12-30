@@ -4,10 +4,12 @@
 // to it: each step's and peer's name (draft-login-form, builder-one:app) sits whole in one
 // text, in an element that doesn't wrap, never cut off with an ellipsis, in its chips, its
 // steps' titles, what they wait for and their progress. `toasts` applies ui/app.css's rules to a
-// toast and an error's: each meets WCAG AA contrast in the light and dark themes. tests/ui.rs
+// toast and an error's: each meets WCAG AA contrast in the light and dark themes. `scroll-lock`
+// holds what e2e/tests/page-scroll.spec.mjs expects of each dialog to ui/app.css. tests/ui.rs
 // runs this with node.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const path = require("node:path");
 const { loadApp, statement } = require("./app-loader.cjs");
 
 const css = fs.readFileSync(process.argv[2], "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
@@ -177,8 +179,28 @@ function toasts() {
   }
 }
 
+// The dialogs e2e/tests/page-scroll.spec.mjs opens on a scrolled page (#4551). `needsLock` there
+// says that the wheel over a dialog's backdrop scrolls the page once the lock is off, which the
+// spec then checks. A dialog that is itself `overflow: hidden` doesn't let it (#4656).
+function scrollLock() {
+  const spec = fs.readFileSync(path.join(__dirname, "..", "e2e", "tests", "page-scroll.spec.mjs"), "utf8");
+  const dialogs = [...spec.matchAll(/const \w+_DIALOG = \{[^}]*?\bid: "([\w-]+)"[^}]*?\bneedsLock: (true|false)/g)]
+    .map(([, id, needsLock]) => ({ id, needsLock: needsLock === "true" }));
+  const declared = [...spec.matchAll(/const \w+_DIALOG\b/g)].length;
+  assert.ok(declared > 0 && dialogs.length === declared,
+    `each of the spec's ${declared} dialogs is read: ${JSON.stringify(dialogs)}`);
+  assert.ok(dialogs.some((d) => d.needsLock), "a dialog of the spec shows that the lock is what keeps the page still");
+  const overflowOf = (selector) => rules.filter(([s, d]) => s === selector && d.overflow).at(-1)?.[1].overflow;
+  for (const { id, needsLock } of dialogs) {
+    const overflow = overflowOf(`#${id}`) ?? overflowOf("dialog");
+    assert.equal(needsLock, overflow !== "hidden",
+      `page-scroll.spec.mjs has needsLock: ${needsLock} for #${id}, which ui/app.css makes overflow: ${overflow}`);
+  }
+}
+
 if (section === "text") textSizes();
 else if (section === "names") names();
 else if (section === "toasts") toasts();
-else assert.fail(`say which section to run: text, names, toasts (not ${section})`);
+else if (section === "scroll-lock") scrollLock();
+else assert.fail(`say which section to run: text, names, toasts, scroll-lock (not ${section})`);
 console.log(`ok: ${section}`);
