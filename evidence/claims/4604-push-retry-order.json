@@ -1,0 +1,49 @@
+{
+  "claims": [
+    {
+      "id": "PR-PUSH-FAILED-GOES-FIRST-4604",
+      "area": "pull-requests",
+      "claim": "While a review round's checked commit waits for its push on a head, no CI fix starts there, so none moves the branch from under that commit. Try another round pushes a CI fix's kept commit while the head stays the same, also if the failed check passed on a re-run while that try waited for a slot or GitHub's connection. Comments made since the failed push are left to the next round, and the push still counts as one CI fix (issue #4604).",
+      "tests": [
+        "pull_reviews::a_review_rounds_unpushed_commit_goes_before_a_ci_fix_on_the_same_head",
+        "pull_reviews::a_kept_ci_fix_is_pushed_again_though_its_check_passed_meanwhile",
+        "pull_reviews::a_kept_ci_fix_pushed_after_a_new_comment_still_counts_once"
+      ]
+    },
+    {
+      "id": "PR-PUSH-REFUSED-COMMIT-4604",
+      "area": "pull-requests",
+      "claim": "A review round's or CI fix's commit is pushed again only if GitHub refused it for the sign-in or the account's access, such as a 403. If GitHub refused the commit for what is in it, such as a secret (GH013) or a workflow file without the workflow scope, or the reason can't be told, the next round a person or a new review comment asks for runs the model with GitHub's refusal in its prompt (issue #4604).",
+      "tests": [
+        "pull_reviews::a_commit_refused_for_what_is_in_it_is_replaced_and_one_refused_for_access_is_kept",
+        "lib::pulls::maintenance::only_a_refusal_of_the_commit_or_an_unclear_one_gives_the_commit_up"
+      ]
+    },
+    {
+      "id": "PR-PUSH-FAILED-GRANT-4604",
+      "area": "pull-requests",
+      "claim": "Address review comments with files to allow, sent while a review round's commit waits for its push, gives that commit one more try. If the push is refused again, the round's comment says that the permission wasn't used, and later polls push and comment nothing (issue #4604).",
+      "tests": [
+        "pull_reviews::a_grant_given_while_a_commit_waits_for_its_push_asks_for_one_try_only"
+      ]
+    },
+    {
+      "id": "PR-CI-UNPUSHED-LIMIT-4604",
+      "area": "pull-requests",
+      "claim": "After two CI fixes in a row that couldn't be pushed, on any heads and also after a restart, the next one waits for a person, who can still ask for it. A fix that is pushed starts the count over (issue #4604).",
+      "tests": [
+        "pull_reviews::new_heads_start_no_third_ci_fix_after_two_that_couldnt_be_pushed",
+        "lib::pulls::reviews::two_unpushed_ci_fixes_in_a_row_stop_the_automatic_ones"
+      ]
+    },
+    {
+      "id": "PR-PUSH-FAILED-OTHER-BASE-4604",
+      "area": "pull-requests",
+      "claim": "A review round's or CI fix's commit whose push failed is never pushed once the pull request merges into another branch than the one it was made for, also if that changed while the try waited for a slot. An ordinary round runs instead, and its comment says why (issue #4604).",
+      "tests": [
+        "pull_reviews::a_kept_commit_isnt_pushed_after_the_pull_request_got_another_base",
+        "lib::pulls::reviews::a_review_rounds_unpushed_work_stays_while_a_later_push_can_use_it"
+      ]
+    }
+  ]
+}

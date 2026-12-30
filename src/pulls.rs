@@ -2078,7 +2078,9 @@ pub trait PullRequests: Send + Sync {
         bail!("this agent doesn't reopen pull request reviews")
     }
 
-    /// The linked clone and the account that fetched and pushed the pull request's work.
+    /// The linked clone and the account that fetched and pushed the pull request's work. Each
+    /// call reads the account's token again, so a caller whose token was refused gets a fresh
+    /// one here (#4604).
     async fn merge_repository(&self, _share: &str) -> Result<(Repo, GithubCredentials)> {
         bail!("this agent doesn't update pull requests")
     }

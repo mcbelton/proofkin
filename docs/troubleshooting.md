@@ -137,11 +137,14 @@ name or number that changes.
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped, or one of its checks timed out or ran out of disk space or memory. It is tried again after 10 minutes, then after 30. A CI fix leaves a timed-out whole suite to CI and runs the tests CI's log names instead. If `failing-tests` times out on an idle worker, the next try uses [smaller batches](pull-request-steps.md#ci-fix-timeout). | Wait for the automatic retry. |
 | ``review round (review rounds 1 of 3, CI fixes 0 of 2) · attempt 2 of 2: the model is addressing pull request review comments, going on from its last run's 14 changed files (it timed out after 60 minutes)`` | The round's model run reached its 60-minute limit with an attempt left. Its next run goes on in the same folder from what the last one changed, told what changed, which checks it ran and its last notes, rather than starting over (#1677, [more](#when-a-rounds-model-times-out)). | Wait. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: the model timed out after 60 minutes; the next try goes on from its 14 changed files` | The round's model run timed out on its last attempt. A review round or CI fix keeps what it changed and hadn't committed for its next try, as a moved round does: that try applies it (`review round (review rounds 1 of 3, CI fixes 0 of 2): applied what its last try changed and hadn't committed when the model timed out after 60 minutes; its model goes on from them`) and its model goes on from there. A run that changed nothing (`…, having changed nothing; the next try starts over`), and a conflict update, start over ([more](#when-a-rounds-model-times-out)). | Wait, or **Try again** now. If a round keeps timing out, split what its review threads ask into a follow-up issue. |
+| `review comments need a person: the work passed its checks, but git push failed: … (tried again with a fresh token)`, ``CI needs a person: `test`. the work passed its checks, but git push failed: …`` | GitHub refused the push of a review round's or CI fix's checked work, and also the same commit pushed once more with the account's token read again (#4604). Only the push failed: the model and the checks were done, so it spends none of the pull request's rounds and marks no thread as tried. The clone keeps the commit, as `refs/proofkin/kept/<commit>`, and a review round keeps its replies ([more](#when-a-push-fails)). | Fix what the refusal names (the row below for a refused token or missing write access). Then **Try another round** on the card (`proofkin pr retry <PR>`) pushes the same commit and posts a review round's replies, without running the model again. If GitHub refused the commit for what is in it (a secret or a workflow file, say), or the branch moved, the pull request got another base, the agent restarted or the clone lost the commit meanwhile, an ordinary round runs the model instead and says why. |
+| `git push failed: github.com refused the token (401): …` (or `git fetch failed`, `git clone failed`), `git push failed: remote: Write access to repository not granted…` (403) | The host refused the token of the account Proofkin uses for the repository: with a 401 the token is invalid, expired or revoked; with a 403, which keeps the host's own words, the account can't write to the repository. Proofkin's own git calls send only that token: they use none of the machine's credential helpers, such as Git Credential Manager, and never prompt. | Run `proofkin doctor --profile <profile>` on that machine: its `github` lines say what GitHub refused and what to do. For a 401, `gh auth status` checks the sign-in and `gh auth login` signs in again. If a round's push failed, then press **Try another round** (the row above). |
 | `a call to GitHub failed (TLS handshake timeout); trying again in 5 s` | A review round's or CI fix's call to GitHub failed for a moment: a TLS handshake or other timeout, a connection reset or refused, a host name that didn't resolve, HTTP 502, 503 or 504, or a secondary rate limit. It is made again up to three more times, after 5, 15 and 40 seconds; a reply or comment only when GitHub surely didn't get it. Sign-in and permission errors aren't ([more](#when-github-fails-during-a-round)). | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
 | `waiting for GitHub: trying again at 14:05 UTC: the last try's call to GitHub kept failing: ...` | The call above, or a push, still failed after its own tries. The review round or CI fix waits as after a machine stop: it is tried again after 10 minutes, then after 30. It keeps its model's work once that passed its checks, and comments only when it ends, so its review threads aren't marked as tried meanwhile. | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
 | `gh's answer couldn't be read: ...; the boss checks it again` | The GitHub CLI's answer to one of the boss's merge checks wasn't JSON: it was cut off, or gh itself failed reading JSON. The checks asked again after 5, 15 and 40 seconds, and every answer was unreadable. The pull request keeps its place in the merge queue, and the boss checks it again; it doesn't leave the merge to you for this (#3351). | Wait. If it keeps happening, check that `gh` works on the boss's machine (`gh api user`). |
 | `review round (review rounds 1 of 3, CI fixes 0 of 2): going on with its last try's checked work, without running the model again`, ``CI fix (review rounds 0 of 3, CI fixes 1 of 2): going on with its last try's checked fix of failed check `test`, without running the model again`` | An earlier try's call to GitHub kept failing after the model's work passed its checks. This try pushes that work unless GitHub has it, then replies to and resolves the review threads it hasn't. A head that moved before the round pushed or replied drops that work: the model works again on the new head. Once a review round pushed or replied, it goes on only while the head still has what it pushed or replied about ([more](#when-github-fails-during-a-round)). | Wait. |
 | `review comments need a person: GitHub's connection kept failing (TLS handshake timeout): ...`, ``CI needs a person: `test`: GitHub's connection kept failing (TLS handshake timeout)`` | GitHub failed the round's last try too, and the round has no tries left. Unless it pushed its fix or replied to a thread first, it doesn't count as one of the pull request's rounds, and doesn't mark its review threads as tried. | Once GitHub answers again, use **Address review comments** for open threads or **Try another round** for CI. |
+| `git push failed: remote: Duplicate header: "Authorization"` (HTTP 400), on a release before this one | A machine's git credential helper (Git for Windows sets `manager`, Git Credential Manager) added its own stored credentials as a second Authorization header after GitHub refused the agent's token. The agent's own git calls no longer use credential helpers or prompts, so the error names the refused token instead (`refused the token (401)`, in a row above). | Do as for a refused token. Upgrade the worker if it still says this. |
 | `waiting for GitHub checks to start`, `waiting for GitHub checks to finish`, `waiting for GitHub to report mergeability` | The boss watches the pull request and waits for GitHub. | Wait. If CI never starts, check the repository's workflows. |
 | `CI didn't start on abc1234: the ci workflow's run ended in startup_failure (<url>)` | GitHub didn't start the head's CI, often during a GitHub Actions incident. The step pushes an empty commit to start it again once GitHub reports Actions operational, twice at most ([more](ci-start.md)). | Wait, or **Run CI again** now. |
 | `pull request #12 is open: waiting for it to be merged (<url>)`, `waiting for it to be merged` | The pull request is open, green or waiting for its CI, and nothing needs a person. | Merge it, or turn on automatic merges. |
@@ -1330,8 +1333,10 @@ moment, the round tries again by itself instead of asking a person (#1588).
   person: `test`: GitHub's connection kept failing (TLS handshake timeout)``). The round doesn't
   count as one of the pull request's rounds or mark its threads as tried, unless it pushed its
   fix or replied to a thread first: then it counts, and its comment names any commit it pushed.
-  Its kept work is dropped. Once GitHub answers again, **Address review comments** can
-  retry open threads. **Try another round** retries a CI fix regardless of reviews left.
+  If the push was what failed, its checked work stays (`Kept for a later push: commit
+  1a2b3c4 and its reply.`); otherwise it is dropped. Once GitHub answers again, **Try
+  another round** pushes work that stayed without running the model again, and otherwise retries
+  a CI fix regardless of reviews left. **Address review comments** can retry open threads.
 - **A person at once.** The round doesn't wait on what waiting doesn't mend: a sign-in or
   permission GitHub refused, an enterprise policy, review threads Proofkin can't read, or a
   person's thread it declined when it fixed none. Nor on HTTP 500, or a push GitHub refuses
@@ -1341,7 +1346,38 @@ moment, the round tries again by itself instead of asking a person (#1588).
   so their failure doesn't wait for GitHub, even in the words of a connection that failed. The
   step then asks a person. The round counts as one of the pull request's rounds, and a review
   round's comment marks its threads as tried, so no later round takes them up by itself: fix
-  what it names, then use **Address review comments** for open threads.
+  what it names, then use **Address review comments** for open threads. A round that failed
+  only at its push does neither ([more](#when-a-push-fails)).
+
+## When a push fails
+
+A review round or CI fix whose checks passed can still fail at its push. A push GitHub
+refuses with a 401 (`github.com refused the token (401): …`) or a 403 (`Write access to
+repository not granted`) doesn't wait for GitHub's connection: waiting doesn't mend it.
+
+- **One more push.** The round pushes its commit again with a fresh token.
+- **Then it keeps its work.** If that push fails too, the step says the push failed, on the
+  card and in the round's comment. The round keeps its commit and doesn't count as one of
+  the pull request's rounds, and a review round doesn't mark its threads as tried, as for a
+  failure of GitHub's connection (above). Its card offers **Try another round**, which pushes
+  the same commit without running the model again. If the branch moved, the pull request got
+  another base, the agent restarted or the clone lost the commit, an ordinary round runs and says
+  why ([more](pull-request-steps.md#a-failed-push)).
+- **A commit GitHub refuses for what is in it** isn't pushed again: a secret (`GH013`), a file
+  over the size limit, a workflow file with a token that lacks the `workflow` scope, or a reason
+  Proofkin can't tell. **Try another round** then runs the model again, with GitHub's refusal in
+  its prompt. If the change needs a workflow file, give the token that scope first
+  (`gh auth refresh --scopes workflow`).
+- **What to do.** Check the account's sign-in (`gh auth status` on the worker, `gh auth login`
+  to sign in again) and its write access to the repository (`proofkin doctor --profile
+  <profile>`), then press **Try another round**.
+- **Credential helpers.** The agent's own git calls (push, fetch and fast-forward) send the
+  account's token and use no credential helper and no prompt: `credential.helper` is empty
+  and `GCM_INTERACTIVE=never`. In earlier releases, a machine's helper, such as Git
+  Credential Manager on Git for Windows, added its own stored credentials as a second
+  Authorization header when GitHub answered 401, and GitHub refused that with `Duplicate
+  header: "Authorization"` (HTTP 400), which hid the refused token. Plugin clones and a
+  model's commands keep their own settings.
 
 ## When a round's model times out
 

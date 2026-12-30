@@ -164,6 +164,33 @@ const pullState = (prior) => {
 // push and pass subsequent pushes (and all other commands) to real git.
 if (args[0] === "-C") {
   const ref = `refs/heads/${state.branch}`;
+  // With `state.refusedTokens`, each push of the branch is recorded in `branch-pushes` with its
+  // token and commit, and one with a token listed there is refused as GitHub refuses an expired
+  // one (#4604). From then on `gh auth token` answers `state.freshToken`.
+  if (state.refusedTokens && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {
+    const basic = process["env"].GIT_CONFIG_VALUE_0.split(" ").at(-1);
+    const token = Buffer.from(basic, "base64").toString().split(":")[1];
+    const commit = args.at(-1).split(":")[0];
+    appendShared(path.join(__dirname, "branch-pushes"), JSON.stringify({ token, commit }));
+    if (state.refusedTokens.includes(token)) {
+      replaceShared(path.join(__dirname, "worker-token"), state.freshToken);
+      const said = "fatal: Authentication failed for 'https://github.com/acme/app.git/'";
+      fs.writeSync(2, said + String.fromCharCode(10));
+      process.exit(128);
+    }
+  }
+  // With `state.refusedFetches`, once a push was refused, a fetch with a token listed in
+  // `state.refusedTokens` is too.
+  if (state.refusedFetches && args[2] === "fetch"
+      && readShared(path.join(__dirname, "worker-token")) === state.freshToken) {
+    const basic = (process["env"].GIT_CONFIG_VALUE_0 ?? "").split(" ").at(-1);
+    const token = Buffer.from(basic, "base64").toString().split(":")[1];
+    if (state.refusedTokens.includes(token)) {
+      const said = "fatal: Authentication failed for 'https://github.com/acme/app.git/'";
+      fs.writeSync(2, said + String.fromCharCode(10));
+      process.exit(128);
+    }
+  }
   // While `state.pushFails` holds git's words, each push of the branch fails with them, as when
   // GitHub's connection fails (#1588).
   if (state.pushFails && args[2] === "push" && args.at(-1).endsWith(`:${ref}`)) {

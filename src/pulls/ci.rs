@@ -3327,6 +3327,7 @@ impl KeptRound {
             replies: Vec::new(),
             fact: None,
             late: None,
+            unpushed: None,
         }
     }
 
