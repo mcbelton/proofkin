@@ -1138,11 +1138,12 @@ if (fails) {
   process.exit(1);
 }
 // The boss's first calls of each operation `state.bossFails` names fail that many times, as
-// when its sign-in is refused for a moment (#3363).
+// when its permission is refused for a moment (#3363). Not its token (HTTP 401): Proofkin asks gh
+// for the token again then and makes the call once more, so one failure wouldn't show (#4634).
 const bossFailed = prior.filter((c) => c.op === "BossGithubFailed" && c.variables.op === op).length;
 if (boss && bossFailed < (state.bossFails?.[op] ?? 0)) {
   record({ op: "BossGithubFailed", variables: { op } });
-  fs.writeSync(2, "gh: Bad credentials (HTTP 401)" + String.fromCharCode(10));
+  fs.writeSync(2, "gh: Resource not accessible by integration (HTTP 403)" + String.fromCharCode(10));
   process.exit(1);
 }
 
