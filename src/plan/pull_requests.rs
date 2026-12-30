@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use iroh::EndpointId;
 
 use super::checking::unable;
+use super::placement::PausedSquad;
 use super::round_moves::{RoundMember, can_take};
 use super::{
     MAX_REVIEWERS, Plan, Recipients, RunContext, SquadStore, Step, StepState, Target, ancestors,
@@ -500,6 +501,28 @@ pub(super) fn signed_out_members(
         return Vec::new();
     }
     failed.into_iter().map(|peer| peer.name.clone()).collect()
+}
+
+/// The wait of pull request step `step` while nobody can take `pull` over but members online
+/// among `peers` whose release would drop what its round had changed (#4476): it goes to none of
+/// them, and waits here for another, or for one of them to upgrade.
+pub(super) fn changes_wait(
+    pull: &crate::resume::ContinuedPull,
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+) -> Option<PausedSquad> {
+    let members: Vec<&PeerInfo> = match &step.target {
+        Target::Peer(name) => peers.iter().filter(|peer| &peer.name == name).collect(),
+        Target::Squad(squad) => squads.online(squad, peers)?,
+        Target::Workiq => return None,
+    };
+    let why: Vec<String> = members
+        .into_iter()
+        .filter(|peer| can_take(step, peer))
+        .filter_map(|peer| pull.drops_changes(peer))
+        .collect();
+    (!why.is_empty()).then(|| PausedSquad(format!("waiting: {}", why.join("; "))))
 }
 
 /// The branch pull request step `step` follows, as `states` says (#2205): that of the open pull

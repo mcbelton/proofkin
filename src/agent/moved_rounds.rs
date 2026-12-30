@@ -7,6 +7,7 @@
 //! model provider's sign-in failed here (#4476), until its requester moves the step.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use super::{Inner, PullAsks};
 use crate::llm::Provider;
 use crate::llm::policy::Workspace;
 use crate::protocol::RoundSignIn;
-use crate::pulls::maintenance::CommentUpdates;
+use crate::pulls::maintenance::{CommentUpdates, MachineStop};
 use crate::pulls::{MovedRound, Opened, RoundRequest};
 use crate::worktree::{Handover, MAX_PATCH_BYTES, Worktree};
 
@@ -111,6 +112,35 @@ impl PullAsks {
         self.take_kept();
     }
 
+    /// The worktree that holds what the last try here of the round on `head` (the CI fix of
+    /// `check`, or a review round) kept, while that can't be read (#4476).
+    fn unread_round(&self, head: &str, check: Option<&str>) -> Option<PathBuf> {
+        let round = self.round.lock().unwrap();
+        let round = round.as_ref()?;
+        let same = round.stopped.is_some() && round.head == head && round.check.as_deref() == check;
+        same.then(|| round.left.unread()).flatten()
+    }
+
+    /// A failed sign-in stopped the round's merge of its base before its push (`why`), after
+    /// its work was checked and committed on `head` (#4476): that work is handed on where the
+    /// worktree hands on to, for the peer the step moves to. None when no round of `check` (or
+    /// review round) is known here.
+    pub(super) fn keep_checked_round(
+        &self,
+        head: &str,
+        check: Option<&str>,
+        why: &str,
+    ) -> Option<Arc<Handover>> {
+        let mut round = self.round.lock().unwrap();
+        let round = round
+            .as_mut()
+            .filter(|round| round.check.as_deref() == check)?;
+        round.head = head.to_owned();
+        round.stopped = Some(why.to_owned());
+        round.left.ask();
+        Some(Arc::clone(&round.left))
+    }
+
     /// The round's model answered and its checks run on that (`Some`), or its model works on
     /// an attempt (`None`).
     pub(super) fn round_answered(&self, answer: Option<Answer>) {
@@ -129,22 +159,41 @@ impl PullAsks {
 
     /// The round it handed on, once its worktree went: none when no round was in progress,
     /// or it changed nothing. A request of its owner's whose round waits goes with what an
-    /// earlier try of it on the same head changed, if one kept that (#4476).
+    /// earlier try of it on the same head changed, if one kept that (#4476). A round handed on
+    /// here that never started goes on as it came ([`Self::untaken`]).
     pub(super) fn moved_round(&self) -> Option<MovedRound> {
+        let untaken = self
+            .untaken()
+            .filter(|round| round.patch.len() <= MAX_PATCH_BYTES);
         let Some(pending) = self.pending_round.lock().unwrap().take() else {
-            return self.left_round(Handover::take);
+            return self.left_round(Handover::take).or(untaken);
         };
-        let head = self.head.lock().unwrap().as_deref()?.to_owned();
+        let head = self.head.lock().unwrap().clone();
+        let head = match head {
+            Some(head) => head.to_string(),
+            None => untaken.as_ref()?.head.clone(),
+        };
         let kept = self
             .keeps_round()
             .then(|| self.left_round(Handover::take))
             .flatten()
-            .filter(|round| round.head == head);
+            .filter(|round| round.head == head)
+            .or(untaken);
         Some(MovedRound {
             pending: Some(pending),
             head,
             ..kept.unwrap_or_default()
         })
+    }
+
+    /// The work handed on here for a round that hasn't started, such as one still waiting for
+    /// a slot, while the pull request's head is the one it is on.
+    fn untaken(&self) -> Option<MovedRound> {
+        let head = self.head.lock().unwrap().clone();
+        let handed = self.handed.lock().unwrap();
+        let (_, round) = handed.as_ref()?;
+        let fits = !round.patch.is_empty() && head.is_none_or(|head| *head == *round.head);
+        fits.then(|| round.clone())
     }
 
     /// The round in progress, or its stopped try, with what its worktree left as `take` gives
@@ -179,9 +228,19 @@ impl PullAsks {
         };
         let mut sign_in = sign_in.clone();
         let mut note = None;
-        if sign_in.files.is_some() {
+        let left = {
             let round = self.round.lock().unwrap();
-            match round.as_ref().and_then(|round| round.left.size()) {
+            round.as_ref().map(|round| Arc::clone(&round.left))
+        };
+        if left.as_ref().is_some_and(|left| left.unread().is_some()) {
+            sign_in.unread = true;
+            note = Some(
+                "those changes couldn't be read as its worktree went, so that stays here with \
+                 them, and the next try reads them again"
+                    .to_owned(),
+            );
+        } else if sign_in.files.is_some() {
+            match left.and_then(|left| left.size()) {
                 Some(size) if size > MAX_PATCH_BYTES => {
                     sign_in.too_large = true;
                     note = Some(format!(
@@ -220,6 +279,7 @@ impl PullAsks {
             at: crate::runs::unix_now(),
             files: None,
             too_large: false,
+            unread: false,
         });
     }
 
@@ -282,8 +342,9 @@ const KEEP_LEFT: Duration = Duration::from_secs(24 * 3600);
 impl Inner {
     /// What step `task_id`'s round, waiting here for a sign-in that failed, hands on as the
     /// step stops (#4476) stays here too: its requester may never hear of it, and work too
-    /// large to hand on goes nowhere. `moved` is what it hands on. The step goes on with it if
-    /// it comes back without it (see [`Self::round_left`]).
+    /// large to hand on goes nowhere, even when its round hadn't started again. `moved` is what
+    /// it hands on. The step goes on with it if it comes back without it (see
+    /// [`Self::round_left`]).
     pub(super) fn keep_round_left(
         &self,
         id: &EndpointId,
@@ -294,13 +355,17 @@ impl Inner {
         let Some((pull, _, asks)) = served.pulls.get(&(*id, task_id)) else {
             return;
         };
-        if !asks.sign_in_over() {
+        let too_large = asks
+            .untaken()
+            .filter(|round| round.patch.len() > MAX_PATCH_BYTES);
+        if !asks.sign_in_over() && too_large.is_none() {
             return;
         }
         let round = moved
             .filter(|round| !round.patch.is_empty())
             .cloned()
-            .or_else(|| asks.left_round(Handover::take_here));
+            .or_else(|| asks.left_round(Handover::take_here))
+            .or(too_large);
         let mut left = self.rounds_left.lock().unwrap();
         left.retain(|_, (since, _)| since.elapsed() < KEEP_LEFT);
         if let Some(round) = round {
@@ -343,6 +408,30 @@ impl Inner {
     ) {
         if let Some(asks) = self.pull_asks(id, task_id) {
             wt.hand_on(asks.begin_round(head, check, threads, continued));
+        }
+    }
+
+    /// Stops the try of step `task_id`'s round on `head` (the CI fix of `check`, or a review
+    /// round) while what its last try here kept can't be read: starting over would lose it
+    /// (#4476). [`Inner::carry_round`] goes on with it once it can be.
+    pub(super) fn kept_can_be_read(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        head: &str,
+        check: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let unread = self
+            .pull_asks(id, task_id)
+            .and_then(|asks| asks.unread_round(head, check));
+        match unread {
+            Some(path) => Err(MachineStop(format!(
+                "git can't read what the last try changed, which is kept in {}: make that folder \
+                 readable again, or remove it to start over",
+                path.display()
+            ))
+            .into()),
+            None => Ok(()),
         }
     }
 

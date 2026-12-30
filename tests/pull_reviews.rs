@@ -24553,6 +24553,18 @@ async fn squad_member(
     version: &str,
     model: Arc<dyn Executor>,
 ) -> Agent {
+    squad_member_with(f, member_key, name, version, model, |_| ()).await
+}
+
+/// [`squad_member`], its configuration as `setup` leaves it.
+async fn squad_member_with(
+    f: &Fixture,
+    member_key: SecretKey,
+    name: &str,
+    version: &str,
+    model: Arc<dyn Executor>,
+    setup: impl FnOnce(&mut AgentConfig),
+) -> Agent {
     let root = f.dir.path();
     let clone = root.join(format!("{name}-clone"));
     let origin = f.reviewer.origin.to_str().unwrap();
@@ -24607,6 +24619,7 @@ async fn squad_member(
     let mut allowed = f.worker.trusted().get(&f.boss.id()).unwrap().clone();
     allowed.can_upgrade = false;
     config.trust.allow(allowed);
+    setup(&mut config);
     let (member, _member_events) = Box::pin(Agent::bind(config)).await.unwrap();
     f.boss.connect(member.addr()).await.unwrap();
     wait_for("the boss to see the member can push to acme/app", || {
@@ -24666,6 +24679,9 @@ impl Executor for FailingRound {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        if task.prompt == HOLD_SLOT {
+            return std::future::pending().await;
+        }
         let end = *self.end.lock().unwrap();
         if task.prompt.contains(SIGNED_IN_TASK) {
             anyhow::ensure!(end == RunEnd::Answers, "it isn't signed in");
@@ -24772,6 +24788,19 @@ impl SquadRound {
         others: Vec<Arc<FailingRound>>,
         retry: Option<Duration>,
     ) -> Self {
+        Self::with_worker(gh, round, ship, first, others, retry, |_| ()).await
+    }
+
+    /// [`Self::with`], worker's configuration as `setup` leaves it.
+    async fn with_worker(
+        gh: &Path,
+        round: FailedRound,
+        ship: &'static str,
+        first: Arc<FailingRound>,
+        others: Vec<Arc<FailingRound>>,
+        retry: Option<Duration>,
+        setup: impl FnOnce(&mut AgentConfig),
+    ) -> Self {
         let version = proofkin::pulls::KEPT_REQUEST_SINCE;
         let threads = match round {
             FailedRound::CiFix => Vec::new(),
@@ -24784,7 +24813,10 @@ impl SquadRound {
             None,
             None,
             Some(version),
-            |worker, _| worker.executor = Some(first),
+            |worker, _| {
+                worker.executor = Some(first);
+                setup(worker);
+            },
         )
         .await;
         if let Some(retry) = retry {
@@ -24836,11 +24868,29 @@ impl SquadRound {
 
     /// The squad's next member comes up, its model `model`.
     async fn join(&mut self, model: Arc<FailingRound>) {
+        self.join_with(model, |_| ()).await;
+    }
+
+    /// [`Self::join`], the member's configuration as `setup` leaves it.
+    async fn join_with(&mut self, model: Arc<FailingRound>, setup: impl FnOnce(&mut AgentConfig)) {
         let at = self.others.len();
         let version = proofkin::pulls::KEPT_REQUEST_SINCE;
         let key = self.keys[at].clone();
-        let member = squad_member(&self.f, key, OTHERS[at], version, model).await;
+        let member = squad_member_with(&self.f, key, OTHERS[at], version, model, setup).await;
         self.others.push(member);
+    }
+
+    /// Waits until the step, on worker, offers its owner to address the review comments.
+    async fn offers_review(&self) {
+        wait_for("the manual review offer", || {
+            self.said("worker", |card| card.address_reviews)
+        })
+        .await;
+    }
+
+    /// The owner asks to address the review comments.
+    fn address_reviews(&self) {
+        proofkin::pulls::retry::request_address_reviews(&self.owner, "7").unwrap();
     }
 
     /// Runs the plan, taking up `sent`, the step's task before the boss restarted.
@@ -24993,12 +25043,9 @@ async fn round_off_a_failed_sign_in(gh: &Path, round: FailedRound) {
             squad.f.fail_ci_here();
         }
         FailedRound::Owners => {
-            wait_for("the manual review offer", || {
-                squad.said("worker", |card| card.address_reviews)
-            })
-            .await;
+            squad.offers_review().await;
             assert!(worker.readmes().is_empty());
-            proofkin::pulls::retry::request_address_reviews(&squad.owner, "7").unwrap();
+            squad.address_reviews();
         }
     }
     let f = &squad.f;
@@ -25178,6 +25225,183 @@ fn a_round_waiting_for_a_sign_in_goes_to_a_member_that_appears_first() {
             squad.merge("member").await;
         },
     );
+}
+
+/// Issue #4476: an owner's round whose sign-in failed on worker goes to member, whose only slot
+/// fills before the round starts there. Queued there, it goes on to third (#1670), with what it
+/// had changed on worker and without a second request.
+#[test]
+fn a_round_only_queued_where_it_went_goes_on_to_a_third_member_with_its_edits() {
+    with_fake_gh(
+        "a_round_only_queued_where_it_went_goes_on_to_a_third_member_with_its_edits",
+        async |gh| {
+            let worker = FailingRound::new("worker", RunEnd::SignInFails);
+            let member = FailingRound::new("member", RunEnd::Answers);
+            let third = FailingRound::new("third", RunEnd::Answers);
+            let mut squad = SquadRound::with(
+                gh,
+                FailedRound::Owners,
+                SQUAD_SHIP,
+                worker.clone(),
+                vec![],
+                Some(NO_RETRY),
+            )
+            .await;
+            let limits = Profile::open_in(&gh.join("limits"), "member").unwrap();
+            limits.save().unwrap();
+            let one = proofkin::protocol::ResourceLimits {
+                machine_tasks: Some(1),
+                ..Default::default()
+            };
+            limits.update_limits(&one, false).unwrap();
+            let machine = gh.join("member-machine");
+            squad
+                .join_with(member.clone(), |config| {
+                    config.machine_home = Some(machine);
+                    config.pause_profile = Some(limits);
+                })
+                .await;
+
+            // Once worker's round ran, no look at the review threads ends until the slot is full.
+            squad.offers_review().await;
+            let pause = Arc::new(StatusPause::default());
+            *squad.f.actions.pause_threads.lock().unwrap() = Some(pause.clone());
+            squad.address_reviews();
+            timeout(TEST_WAIT, async {
+                while worker.readmes().is_empty() {
+                    let read = timeout(Duration::from_millis(50), pause.read.notified()).await;
+                    if read.is_ok() && worker.readmes().is_empty() {
+                        pause.resume.notify_one();
+                    }
+                }
+            })
+            .await
+            .expect("the round to run on worker");
+            wait_for("the step to go to member", || {
+                squad.said("member", |_| true)
+            })
+            .await;
+            let hold = LlmTask::new(Provider::Copilot, HOLD_SLOT).in_share("app");
+            let member_id = squad.others[0].id();
+            let _held = squad.f.boss.send_task(member_id, hold, None).unwrap();
+            wait_for("member's only slot to fill", || {
+                let peers = squad.f.boss.peers();
+                peers
+                    .iter()
+                    .any(|p| p.name == "member" && p.load.is_some_and(|load| load.running == 1))
+            })
+            .await;
+            *squad.f.actions.pause_threads.lock().unwrap() = None;
+            pause.resume.notify_one();
+            let full = "waiting for a free slot on this machine: 1 of 1 in use";
+            wait_for("the round to queue on member", || {
+                squad.said("member", |card| card.text.contains(full))
+            })
+            .await;
+
+            squad.join(third.clone()).await;
+            wait_for("the round to end on third", || {
+                !squad.f.summaries().is_empty()
+            })
+            .await;
+            let signed = "valid signed work\n";
+            let edited = format!("{signed}edited by worker\n");
+            assert_eq!(worker.readmes(), [signed]);
+            assert!(member.readmes().is_empty(), "it only queued there");
+            assert_eq!(third.readmes(), [edited.as_str()]);
+            assert_eq!(squad.readme(), format!("{edited}edited by third"));
+            squad.f.wait_polls(2).await;
+            assert_eq!(squad.f.summaries().len(), 1);
+            assert_eq!(squad.went(), ["worker", "member", "third"]);
+            squad.merge("third").await;
+        },
+    );
+}
+
+/// Issue #4476: worker upgrades while an owner's round waits there for its sign-in. The step
+/// goes back to it on the new release with the round's edits and the owner's request, which
+/// nobody makes again.
+#[test]
+fn a_round_waiting_for_a_sign_in_goes_on_with_its_edits_after_its_worker_upgraded() {
+    with_fake_gh(
+        "a_round_waiting_for_a_sign_in_goes_on_with_its_edits_after_its_worker_upgraded",
+        async |gh| upgrade_in_a_sign_in_wait(gh, SQUAD_SHIP).await,
+    );
+}
+
+/// Issue #4476: so does the round of a step its plan pins to worker.
+#[test]
+fn a_pinned_round_waiting_for_a_sign_in_goes_on_after_its_worker_upgraded() {
+    with_fake_gh(
+        "a_pinned_round_waiting_for_a_sign_in_goes_on_after_its_worker_upgraded",
+        async |gh| upgrade_in_a_sign_in_wait(gh, PINNED_SHIP).await,
+    );
+}
+
+async fn upgrade_in_a_sign_in_wait(gh: &Path, ship: &'static str) {
+    let worker = FailingRound::new("worker", RunEnd::SignInFails);
+    let releases = Profile::open_in(&gh.join("releases"), "worker").unwrap();
+    releases.set_install_releases(true).unwrap();
+    let updater = Arc::new(NewRelease::default());
+    let mut squad = SquadRound::with_worker(
+        gh,
+        FailedRound::Owners,
+        ship,
+        worker.clone(),
+        vec![],
+        Some(NO_RETRY),
+        |config| {
+            config.upgrade_profile = Some(releases);
+            config.updater = Some(updater.clone());
+        },
+    )
+    .await;
+    squad.offers_review().await;
+    // A member whose sign-in failed too is no place for the round, also while worker is away.
+    let member = FailingRound::new("member", RunEnd::SignInFails);
+    squad.join(member.clone()).await;
+    let task = LlmTask::new(Provider::Copilot, "Edit the README.").in_share("app");
+    let failed = squad.f.boss.delegate_verified(squad.others[0].id(), task);
+    let failed = timeout(TEST_WAIT, failed).await.unwrap().unwrap();
+    assert!(!failed.ok && squad.signed_out("member"), "{failed:?}");
+    let ran = member.readmes().len();
+    squad.address_reviews();
+    wait_for("the owner's round to wait for the sign-in", || {
+        squad.said("worker", |card| {
+            card.waiting == Some(Waiting::Retry)
+                && card.sign_in.is_some()
+                && card.queued_request == Some(RoundRequest::AddressReviews)
+        })
+    })
+    .await;
+
+    updater.found.notify_one();
+    timeout(TEST_WAIT, squad.f.worker.wait_restarting())
+        .await
+        .expect("the wait doesn't hold the upgrade back");
+    squad.f.worker.shutdown().await;
+    // Its owner signed in again meanwhile.
+    *worker.end.lock().unwrap() = RunEnd::Answers;
+    let mut config = (squad.f.make_worker)();
+    config.version = proofkin::pulls::KEPT_REQUEST_SINCE.into();
+    config.executor = Some(worker.clone());
+    let (upgraded, _) = Box::pin(Agent::bind(config)).await.unwrap();
+    squad.f.worker = upgraded;
+    squad.f.boss.connect(squad.f.worker.addr()).await.unwrap();
+
+    wait_for("the round to end on worker", || {
+        !squad.f.summaries().is_empty()
+    })
+    .await;
+    let signed = "valid signed work\n";
+    let edited = format!("{signed}edited by worker\n");
+    assert_eq!(worker.readmes(), [signed, edited.as_str()]);
+    assert_eq!(squad.readme(), format!("{edited}edited by worker"));
+    squad.f.wait_polls(2).await;
+    assert_eq!(squad.f.summaries().len(), 1);
+    assert_eq!(squad.went(), ["worker"]);
+    assert_eq!(member.readmes().len(), ran);
+    squad.merge("worker").await;
 }
 
 /// Issue #4476: a review round that fails for anything else still counts, marks its thread as

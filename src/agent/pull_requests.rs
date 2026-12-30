@@ -4709,6 +4709,7 @@ impl Inner {
                 .await?;
             // It hands on its work if the step moves while it runs, and goes on with the work
             // the peer it moved from handed on for it (#1600).
+            self.kept_can_be_read(id, task_id, &tip.commit, None)?;
             let threads_key = reviews::review_key(&reviewing.iter().collect::<Vec<_>>());
             let handed = self
                 .carry_round(
@@ -4857,7 +4858,15 @@ impl Inner {
                     None,
                     pulls.maintenance_check_timeout(),
                 ))
-                .await?;
+                .await;
+                let late = match late {
+                    Ok(late) => late,
+                    Err(error) => {
+                        return Err(self
+                            .keep_checked_work(id, task_id, &mut wt, kept, error)
+                            .await);
+                    }
+                };
                 // A check changed the merge's checks left to the pull request's CI after it timed
                 // out here (#3365): the replies to the threads the round fixed say so, as they say
                 // it of the round's own checks.
@@ -4871,6 +4880,9 @@ impl Inner {
                     }
                 }
                 kept.late = Some(late);
+                if let Some(asks) = self.pull_asks(id, task_id) {
+                    asks.drop_kept();
+                }
                 status = read().await?;
             }
             // The model's checked work is kept if a call to GitHub fails for a moment now: each is

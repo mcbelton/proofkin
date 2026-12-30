@@ -850,6 +850,7 @@ mod tests {
                     at: 1,
                     files: None,
                     too_large: false,
+                    unread: false,
                 })),
                 ..Progress::new(Phase::PullRequest, "waiting for a sign-in")
             });

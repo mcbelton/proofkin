@@ -1460,13 +1460,21 @@ ship after ok pr @alice:shop
   - The round goes on there by itself, with its work, once the warning clears: when a task of
     that provider's succeeds on the worker, so sign in and send it one by name. The worker also
     tries the round again every 30 minutes. If a member that can take it appears first, it goes
-    there. The wait survives a restart of the boss.
+    there. The wait survives a restart of the boss, and doesn't hold back an upgrade of the
+    worker: the step goes on once the worker is back, with the round's work and your request.
+  - A round that moved on and only waits to start where it went, for a free slot say, still
+    has its work: if it moves again, that goes along.
   - Changes too large to hand on stay on the worker, and so does the round. If the step moved
     without the round's changes, its card says so and where they are (`w1 didn't hand on what
     its round changed and hadn't committed (3 files): it stays on w1 while its agent runs`).
     That worker keeps them for up to a day, for the step if it comes back.
+  - If the worker can't read what the round changed, it keeps the round's worktree, and the round
+    stays there until it can.
+  - A sign-in that fails while the round resolves a conflict with the base before its push stops
+    the round the same way. It keeps the work it had checked, and its next try goes on from it.
   - A round you gave file permissions doesn't move: they are for that worker only. A round
-    you asked for moves with its changes only to a member on v0.56.44 or later.
+    you asked for moves with its changes only to a member on v0.56.44 or later. It waits while
+    only older members could take it.
 - A round whose model run hits its 60-minute limit keeps its work (#1677). With attempts
   left, its next attempt goes on in the same worktree, told what the last run changed, the
   checks it ran and its last notes, and the step's card says how far it got (`… going on

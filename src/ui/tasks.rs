@@ -397,17 +397,28 @@ pub(super) fn start_task_with(
             // (#2311): the others are left out, and why is said when none is left.
             let refused =
                 |p: &PeerInfo| crate::plan::hand_refusal(&s.agent, task.share.as_deref(), p);
+            // Nor to one whose sign-in to the provider failed (#4476): only a task sent to it by
+            // name tries that again.
+            let signed_out = |p: &PeerInfo| {
+                let failed = |refusal: &&crate::model_refusals::Refusal| {
+                    refusal.sign_in && refusal.provider == body.provider
+                };
+                let warning = p.refusals.iter().find(failed)?.warning(&p.name);
+                Some(format!(
+                    "{warning}. Then send it a task by name: Auto skips it until one succeeds."
+                ))
+            };
             let peer =
                 serving
                     .iter()
-                    .filter(|p| refused(p).is_none())
-                    .min_by_key(|p| {
-                        let signed_out = p.signed_out(body.provider);
-                        (p.pause().is_some(), signed_out, !takes(p), !admits(p))
-                    })
+                    .filter(|p| refused(p).is_none() && signed_out(p).is_none())
+                    .min_by_key(|p| (p.pause().is_some(), !takes(p), !admits(p)))
                     .cloned()
                     .ok_or_else(|| {
-                        bad_request(serving.first().and_then(refused).unwrap_or_else(|| {
+                        let allowed = serving.iter().filter(|p| refused(p).is_none());
+                        let why = allowed.filter_map(signed_out).next();
+                        let why = why.or_else(|| serving.first().and_then(refused));
+                        bad_request(why.unwrap_or_else(|| {
                             format!("no connected peer serves {}", body.provider)
                         }))
                     })?;

@@ -38,9 +38,9 @@ use super::placement::{
 use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
-    PullRequestRoutes, branch_holder, delegated_review, left_to_ci, plan_checks, pr_ask, pr_branch,
-    pr_branch_sources, pr_commit, pr_sources, reviewers_for, round_provider, signed_out_members,
-    signoff_steps, sources_rely_on_ci,
+    PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci, plan_checks,
+    pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_sources, reviewers_for, round_provider,
+    round_signed_out, signed_out_members, signoff_steps, sources_rely_on_ci,
 };
 use super::releases;
 use super::remakes;
@@ -53,7 +53,7 @@ use super::rework::{
 };
 use super::round_moves::{
     RoundMember, RoundMove, RoundWaits, cant_move, not_handed_on, noted, round_left_out,
-    round_move, round_squad,
+    round_move, round_on, round_squad,
 };
 use super::routing::{
     StepMove, Work, checked_work_maker, fresh_recipients, gone_peer, gone_wait, held_by_machine,
@@ -970,6 +970,28 @@ fn queued_request(state: &StepState) -> Option<crate::pulls::RoundRequest> {
     }
 }
 
+/// `pull`, which a step's round would take along to another member, with the changes its peer was
+/// sent (`asked`) and no round `began` on there (#4476), and its owner's request it waits with,
+/// as `state` says: placement then leaves out the members that would drop them.
+fn with_untaken(
+    mut pull: crate::resume::ContinuedPull,
+    asked: Option<&crate::pulls::PullRequestAsk>,
+    began: bool,
+    state: &StepState,
+) -> crate::resume::ContinuedPull {
+    let sent = asked
+        .and_then(|ask| ask.carried_round())
+        .filter(|sent| !began && !sent.patch.is_empty());
+    if let Some(sent) = sent {
+        pull.request.round = Some(Box::new(crate::pulls::MovedRound {
+            pending: queued_request(state),
+            unmatched: false,
+            ..sent.clone()
+        }));
+    }
+    pull
+}
+
 /// What a step's card says once it is sent to `peer`: `text` (why it went there), and for a
 /// squad step whose model hasn't started there (`unstarted`, #1286), that it waits for it,
 /// not that it runs.
@@ -1358,11 +1380,13 @@ pub(crate) async fn run_plan_reporting(
             &carries,
             |peer| {
                 let refusal = if let Some(pull) = pull {
-                    (!pull.accepts_peer(step, peer)).then(|| {
-                        format!(
-                            "{} no longer shares a folder that can take over this pull request",
-                            peer.name
-                        )
+                    pull.drops_changes(peer).or_else(|| {
+                        (!pull.accepts_peer(step, peer)).then(|| {
+                            format!(
+                                "{} no longer shares a folder that can take over this pull request",
+                                peer.name
+                            )
+                        })
                     })
                 } else if moved_away(step) && !remaking {
                     None
@@ -1383,6 +1407,14 @@ pub(crate) async fn run_plan_reporting(
                     })
             },
         )
+        .map_err(|error| {
+            let waits =
+                pause_wait(&error).is_some() || waits_for_member(&error) || error.is::<PeerGone>();
+            match pull.and_then(|pull| changes_wait(pull, step, &peers, &squads)) {
+                Some(wait) if !waits => wait.into(),
+                _ => error,
+            }
+        })
     };
     // Where each step pinned to a peer goes when its peer stays away (#1943): its folder's
     // squad in this plan, else in its plan conventions, else #any.
@@ -2511,6 +2543,20 @@ pub(crate) async fn run_plan_reporting(
                             if let Some(pull) = pull {
                                 blocked
                                     .extend(signed_out_members(member, step, pull, &peers, squads));
+                                // It waits for its peer to come back from its upgrade rather
+                                // than go to another member where its sign-in fails too.
+                                let upgrades = upgrade_waits
+                                    .get(&step.id)
+                                    .is_some_and(|wait| wait.peer == member.peer);
+                                if upgrades && blocked.is_empty() {
+                                    let provider = round_provider(pull, step);
+                                    blocked = peers
+                                        .iter()
+                                        .filter(|peer| peer.name != member.peer)
+                                        .filter(|peer| round_signed_out(provider, peer).is_some())
+                                        .map(|peer| peer.name.clone())
+                                        .collect();
+                                }
                             }
                             blocked
                         }
@@ -2905,6 +2951,15 @@ pub(crate) async fn run_plan_reporting(
                         }
                         Err(error)
                             if error.is::<PeerGone>()
+                                && matches!(states[&step.id], StepState::WaitingForPeer { .. }) =>
+                        {
+                            continue;
+                        }
+                        // Its peer stopped a round of it to upgrade (#4476), and no other member
+                        // can take that over while it is away: it waits for it, up to its grace.
+                        Err(_)
+                            if pull.is_some()
+                                && upgrade_waits.get(&step.id).is_some_and(|wait| !wait.over())
                                 && matches!(states[&step.id], StepState::WaitingForPeer { .. }) =>
                         {
                             continue;
@@ -4000,6 +4055,8 @@ pub(crate) async fn run_plan_reporting(
             let decided = match taken {
                 Err(why) => RoundMove::Stays(cant_move(&peer, &queued, &why)),
                 Ok(pull) => {
+                    let began = round_waits.began(&id);
+                    let pull = with_untaken(pull, pull_asks.get(&id), began, &states[&id]);
                     let on_squad = Step {
                         target: Target::Squad(squad.clone()),
                         ..planned.clone()
@@ -4128,6 +4185,8 @@ pub(crate) async fn run_plan_reporting(
                 let decided = match takeover(None, "") {
                     Err(cant) => RoundMove::Stays(cant_hand_on(&peer, &why, &cant)),
                     Ok(pull) => {
+                        let began = round_waits.began(&id);
+                        let pull = with_untaken(pull, pull_asks.get(&id), began, &states[&id]);
                         let on_squad = Step {
                             target: Target::Squad(squad.clone()),
                             ..planned.clone()
@@ -4371,6 +4430,7 @@ pub(crate) async fn run_plan_reporting(
                 let rejoined = restarts.ended(&id);
                 // What its peer said of it before its task ended, still on its way, comes after
                 // this: none of it is what the step's next task says (#1670).
+                let began = round_waits.began(&id);
                 round_waits.ended(&id, progress_rx.len());
                 round_drains.moved(&id);
                 let clock = clocks.remove(&id);
@@ -4379,7 +4439,9 @@ pub(crate) async fn run_plan_reporting(
                 let did = made.remove(&id);
                 let task_id = task_ids.remove(&id);
                 // Its task ended: a move hands on what its next task asks for (#1519).
-                pull_asks.remove(&id);
+                let sent_round = pull_asks
+                    .remove(&id)
+                    .and_then(|ask| ask.carried_round().cloned());
                 let handover = handovers.remove(&id);
                 ctx.moves.set_pull_refusal(&id, None);
                 let handed = handing.remove(&id);
@@ -4394,6 +4456,9 @@ pub(crate) async fn run_plan_reporting(
                             .err()
                             .and_then(|e| e.downcast_ref::<StepMoved>())
                             .and_then(|moved| moved.round.clone());
+                        // Its round never began there: what it had changed before goes on
+                        // (#4476).
+                        let round = round_on(round, sent_round.as_ref(), began);
                         // Moved for a failed sign-in, it says what stayed behind (#4476).
                         let sign_in = routes
                             .get(&id)
@@ -4588,6 +4653,47 @@ pub(crate) async fn run_plan_reporting(
                     upgrade_waits.remove(&id);
                     None
                 };
+                // Its peer stopped the round it follows its pull request with, to upgrade say:
+                // the round goes on where the step goes, that peer once it is back among them,
+                // with what it changed and the owner's request it waits for (#4476).
+                let mut waits_there = false;
+                if step.pr
+                    && let Ok(delivered) = &result
+                    && !delivered.ok
+                    && (upgrading || delivered.round.is_some())
+                    && let Some(mut handover) = handover
+                    && let Some(round) =
+                        round_on(delivered.round.clone(), sent_round.as_ref(), began)
+                {
+                    handover.request.round = Some(round);
+                    handover.request.why = format!(
+                        "{peer} stopped it{}",
+                        if upgrading {
+                            " to install a Proofkin upgrade"
+                        } else {
+                            ""
+                        }
+                    );
+                    let route = routes.entry(id.clone()).or_default();
+                    route.pull = Some(handover);
+                    route.queued_request = queued_request(&states[&id]);
+                    if upgrade_wait.is_some()
+                        && let Target::Squad(squad) = &step.target
+                        && let StepState::Running {
+                            progress: Some(progress),
+                            ..
+                        } = &states[&id]
+                        && let Some(sign_in) = progress.waits_for_sign_in()
+                    {
+                        waits_there = true;
+                        route.member = Some(RoundMember {
+                            squad: squad.clone(),
+                            peer: peer.clone(),
+                            drained_from: None,
+                            sign_in: Some(sign_in.clone()),
+                        });
+                    }
+                }
                 if matches!(step.target, Target::Peer(_))
                     && let Some(text) = &upgrade_wait
                 {
@@ -4643,7 +4749,7 @@ pub(crate) async fn run_plan_reporting(
                 let handed = routes
                     .get(&id)
                     .is_some_and(|route| route.handoff.is_some() && !route.signed_out_handoff);
-                if let Some(movement) = step_move(step, &result, handed) {
+                if let Some(movement) = step_move(step, &result, handed).filter(|_| !waits_there) {
                     let route = routes.entry(id.clone()).or_default();
                     route.tried.insert(peer.clone());
                     if let StepMove::Stopped { result, .. } = &movement {

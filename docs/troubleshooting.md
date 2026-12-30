@@ -1528,12 +1528,16 @@ When a sign-in fails, the boss:
   one pinned without waits. A task you sent to a squad yourself goes to another member too, and
   starts over there;
 - skips the peer for that provider, whatever the model. Its other providers still get work, and a
-  task or step sent to it by name still goes there;
+  task or step sent to it by name still goes there. With a warning on every peer that could take a
+  task, **Auto** sends it to none and says where to sign in;
 - warns in the feed, once, and in `sign_in_warnings` on the peer in `GET /api/state` (the
   `provider`, `since_ms`, the `command` that signs in again, and the `text`), without the
   provider's raw error or request ID. The peer's **Peers** card says
   `· Copilot sign-in failed at 22:02`, and its **Details** give the command, beside any model the
   peer refused.
+
+From v0.56.44, the worker doesn't try such a task again itself, whatever `attempts` it has left,
+and doesn't count the failed call as an attempt.
 
 The warning ends when a task of that provider succeeds on that peer, or the model of a pull request
 step's round there answers. The boss keeps it only while it runs, so restarting the boss clears it
@@ -1555,6 +1559,10 @@ On the peer's machine, sign the profile in again, then check it with
   for an account on another host than github.com, or `--token` to give a GitHub token;
 - `proofkin auth login claude --profile <its profile>`
 - `proofkin auth login codex --profile <its profile>` (a browser sign-in), or `--api-key`.
+
+After a new Copilot sign-in of the same account, the agent's next Copilot run uses it with no
+restart (from v0.56.44). After a sign-in to another account, or on an older release, restart the
+agent.
 
 A peer's agent can't be signed in from the boss, and the boss can't pause one that doesn't allow
 it control, so signing in again on its machine is the way out. If you can't do it soon, take the

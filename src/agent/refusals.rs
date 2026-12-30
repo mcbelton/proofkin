@@ -329,6 +329,7 @@ mod tests {
             at,
             files: None,
             too_large: false,
+            unread: false,
         };
         let warned = || {
             let kept = boss.inner.model_refusals.lock().unwrap();

@@ -2133,6 +2133,10 @@ pub struct RoundSignIn {
     /// What it keeps is too large to hand on: the round stays there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub too_large: bool,
+    /// What it changed couldn't be read to hand on: the round stays there with the worktree
+    /// that holds it, until that can be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 /// The `.proofkin/` change of a ready pull request whose merge the boss left to its owner

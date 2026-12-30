@@ -96,7 +96,10 @@ impl QueuedRound {
     /// Why it can't leave its peer, whichever member would take it: what a failed sign-in
     /// stopped it with doesn't go along (#4476).
     pub(super) fn bound(&self) -> Option<&'static str> {
-        if self.sign_in.as_ref()?.too_large {
+        let sign_in = self.sign_in.as_ref()?;
+        if sign_in.unread {
+            Some("what it changed and hadn't committed can't be read to hand on yet")
+        } else if sign_in.too_large {
             Some("what it changed and hadn't committed is too large to hand on")
         } else if self.request == Some(RoundRequest::GrantedReviews) {
             Some("the file permissions its owner gave it are for that peer only")
@@ -112,12 +115,8 @@ impl QueuedRound {
         let request = self.request?;
         let since = crate::pulls::KEPT_REQUEST_SINCE;
         request.refusal(member).or_else(|| {
-            (sign_in.files.is_some() && member.older_than(since)).then(|| {
-                format!(
-                    "{} needs Proofkin v{since} or later to go on with its changes",
-                    member.name
-                )
-            })
+            (sign_in.files.is_some() && member.older_than(since))
+                .then(|| crate::pulls::needs_kept_request(&member.name))
         })
     }
 
@@ -225,7 +224,7 @@ impl RoundWait {
     fn saw(&mut self, progress: &Progress) {
         if progress.last_round.is_some() {
             self.begun = false;
-        } else if progress.phase == Phase::Running && progress.attempt.is_some() {
+        } else if model_runs(progress) {
             self.begun = true;
         }
         match QueuedRound::of(progress).filter(|round| !self.begun || round.sign_in.is_some()) {
@@ -261,6 +260,11 @@ impl RoundWait {
     }
 }
 
+/// Whether the model of a pull request step's round works on it, as its peer says.
+fn model_runs(progress: &Progress) -> bool {
+    progress.phase == Phase::Running && progress.attempt.is_some()
+}
+
 /// A run's pull request steps, and those whose round waits on their peer (#1670).
 pub(super) struct RoundWaits {
     /// The run's pull request steps on a squad: only their rounds move.
@@ -269,6 +273,8 @@ pub(super) struct RoundWaits {
     /// is a wait of theirs here (#4476).
     pinned: HashSet<String>,
     waits: HashMap<String, RoundWait>,
+    /// The steps whose task had a round's model run, or a round end, on its peer (#4476).
+    began: HashSet<String>,
     /// How many progress reports the run took in, of all its steps; and, by step whose task
     /// ended, how many it will have taken in once it took in those still on their way then
     /// (see [`RoundWaits::ended`]).
@@ -289,6 +295,7 @@ impl RoundWaits {
             steps: ids(steps),
             pinned: ids(pinned),
             waits: HashMap::new(),
+            began: HashSet::new(),
             taken: 0,
             stale: HashMap::new(),
             left: HashMap::new(),
@@ -310,6 +317,9 @@ impl RoundWaits {
             }
             self.stale.remove(id);
         }
+        if progress.last_round.is_some() || model_runs(progress) {
+            self.began.insert(id.to_owned());
+        }
         if pinned && progress.waits_for_sign_in().is_none() {
             self.waits.remove(id);
             return;
@@ -323,10 +333,16 @@ impl RoundWaits {
     /// task waits, which would move it back, or on, from where it went (#1670).
     pub(super) fn ended(&mut self, id: &str, pending: usize) {
         self.waits.remove(id);
+        self.began.remove(id);
         if self.steps.contains(id) || self.pinned.contains(id) {
             self.stale
                 .insert(id.to_owned(), self.taken + pending as u64);
         }
+    }
+
+    /// Whether a round began on step `id`'s peer since its task was sent there (#4476).
+    pub(super) fn began(&self, id: &str) -> bool {
+        self.began.contains(id)
     }
 
     /// Whether a round waits on its peer: the run looks again soon.
@@ -599,6 +615,33 @@ pub(super) fn not_handed_on(
     ))
 }
 
+/// The round pull request step goes on with once its peer stopped it, answering with `returned`
+/// (#4476). The boss had sent that peer `sent`: while no round had begun there (`began`), what
+/// that one had changed goes on when the peer returned no changes for the same head, such as
+/// one on an older release. The owner's request goes on only as the peer returned it, or it
+/// could run twice.
+pub(super) fn round_on(
+    returned: Option<Box<MovedRound>>,
+    sent: Option<&MovedRound>,
+    began: bool,
+) -> Option<Box<MovedRound>> {
+    if began || returned.as_ref().is_some_and(|r| !r.patch.is_empty()) {
+        return returned;
+    }
+    let sent = sent
+        .filter(|sent| !sent.patch.is_empty())
+        .filter(|sent| returned.as_ref().is_none_or(|r| r.head == sent.head));
+    let Some(sent) = sent else {
+        return returned;
+    };
+    let (pending, unmatched) = returned.map_or((None, false), |r| (r.pending, r.unmatched));
+    Some(Box::new(MovedRound {
+        pending,
+        unmatched,
+        ..sent.clone()
+    }))
+}
+
 /// `text`, a step's card, saying `note` in place of `before`, what it said before, if anything.
 pub(super) fn noted(text: &str, before: Option<&str>, note: &str) -> String {
     let text = before.map_or_else(
@@ -750,6 +793,7 @@ mod tests {
                 at: 9 * 3600 + 5 * 60,
                 files: (files > 0).then_some(files),
                 too_large: false,
+                unread: false,
             })),
             ..Progress::new(
                 Phase::PullRequest,
@@ -846,6 +890,9 @@ mod tests {
         let mut large = round(1, None);
         large.sign_in.as_mut().unwrap().too_large = true;
         assert!(large.bound().unwrap().contains("too large"));
+        let mut unread = round(1, None);
+        unread.sign_in.as_mut().unwrap().unread = true;
+        assert!(unread.bound().unwrap().contains("can't be read"));
         let granted = round(0, Some(RoundRequest::GrantedReviews));
         assert!(granted.bound().unwrap().contains("permissions"));
 
@@ -865,6 +912,113 @@ mod tests {
         );
         peers[1].version = Some(crate::pulls::KEPT_REQUEST_SINCE.into());
         assert!(moves(&peers, &round(1, asked)));
+    }
+
+    /// Issue #4476: an owner's round that moves with what it had changed is placed only with a
+    /// member whose release takes both, wherever its step goes: with none online, the step waits
+    /// for one, though an older member could take the round without its changes.
+    #[test]
+    fn a_moved_request_with_changes_is_never_placed_with_a_member_that_would_drop_them() {
+        use crate::plan::pull_requests::{changes_wait, signed_out_members};
+        let (mut peers, squads) = devboxes(&[0, 0]);
+        let step = ship();
+        let key = iroh::SecretKey::generate().public();
+        let kind = crate::evidence::EvidenceKind::Task;
+        let pull = |pending: Option<RoundRequest>, patch: &str| {
+            let round = MovedRound {
+                pending,
+                head: "c1".into(),
+                patch: patch.into(),
+                ..Default::default()
+            };
+            serde_json::from_value::<crate::resume::ContinuedPull>(serde_json::json!({
+                "request": {
+                    "pull": {"number": 7, "url": "https://github.com/acme/app/pull/7"},
+                    "signed": crate::evidence::Evidence::new(kind, "w1", key, key, 1),
+                    "from": "w1",
+                    "why": "Copilot sign-in failed on w1",
+                    "round": round,
+                },
+                "repo": {"host": "github.com", "slug": "acme/app"},
+            }))
+            .unwrap()
+        };
+        let asked = Some(RoundRequest::RetryCi);
+        let both = pull(asked, "diff --git a/a b/a");
+        let moved = RoundMember {
+            squad: "devboxes".into(),
+            peer: "w2".into(),
+            drained_from: None,
+            sign_in: sign_in_failed(1).sign_in.map(|sign_in| *sign_in),
+        };
+        warn(&mut peers[0]);
+        peers[0].version = Some(crate::pulls::KEPT_REQUEST_SINCE.into());
+        peers[1].version = Some("0.56.43".into());
+
+        assert!(both.accepts_peer(&step, &peers[0]));
+        assert!(!both.accepts_peer(&step, &peers[1]));
+        let left_out = signed_out_members(&moved, &step, &both, &peers, &squads);
+        assert!(left_out.is_empty(), "back to w1, which has its work");
+        let waits = changes_wait(&both, &step, &peers[1..], &squads).expect("it waits");
+        assert!(
+            waits.0.starts_with("waiting: w2 needs Proofkin v"),
+            "{}",
+            waits.0
+        );
+        for partial in [pull(asked, ""), pull(None, "diff --git a/a b/a")] {
+            assert!(partial.accepts_peer(&step, &peers[1]));
+            assert!(changes_wait(&partial, &step, &peers[1..], &squads).is_none());
+            let left_out = signed_out_members(&moved, &step, &partial, &peers, &squads);
+            assert_eq!(left_out, ["w1"]);
+        }
+
+        peers[1].version = Some(crate::pulls::KEPT_REQUEST_SINCE.into());
+        assert!(both.accepts_peer(&step, &peers[1]));
+        assert!(changes_wait(&both, &step, &peers[1..], &squads).is_none());
+        let left_out = signed_out_members(&moved, &step, &both, &peers, &squads);
+        assert_eq!(left_out, ["w1"]);
+    }
+
+    /// Issue #4476: a round that never began on the peer its step leaves goes on with what the
+    /// boss had sent there when that peer returns no changes for the same head, and with the
+    /// owner's request only as the peer returned it. Once one began there, what the peer
+    /// returned is all there is.
+    #[test]
+    fn a_round_that_never_began_keeps_the_changes_it_was_sent_with() {
+        let round = |head: &str, patch: &str, pending| MovedRound {
+            pending,
+            head: head.into(),
+            patch: patch.into(),
+            ..Default::default()
+        };
+        let asked = Some(RoundRequest::RetryCi);
+        let sent = round("c1", "sent", asked);
+        let on = |returned: Option<&MovedRound>, began| {
+            round_on(returned.cloned().map(Box::new), Some(&sent), began)
+                .map(|round| (round.patch.to_string(), round.pending))
+        };
+        let none = round("c1", "", asked);
+        assert_eq!(on(Some(&none), false), Some(("sent".into(), asked)));
+        assert_eq!(on(None, false), Some(("sent".into(), None)));
+        let own = round("c1", "own", None);
+        assert_eq!(on(Some(&own), false), Some(("own".into(), None)));
+        let newer = round("c2", "", asked);
+        assert_eq!(on(Some(&newer), false), Some((String::new(), asked)));
+        assert_eq!(on(None, true), None);
+        assert_eq!(on(Some(&none), true), Some((String::new(), asked)));
+
+        // Queued there, it hasn't begun; its model running there begins it, until the step goes.
+        let plan = "impl @w1:app Work\nship after impl pr @w1:app update=off";
+        let mut waits = RoundWaits::new(&Plan::parse(plan).unwrap());
+        let queued = Progress::new(Phase::Queued, "waiting for a free slot on w1");
+        waits.saw("ship", &queued);
+        assert!(!waits.began("ship"));
+        let mut runs = Progress::new(Phase::Running, "CI fix 1 of 3");
+        runs.attempt = Some(1);
+        waits.saw("ship", &runs);
+        assert!(waits.began("ship"));
+        waits.ended("ship", 0);
+        assert!(!waits.began("ship"));
     }
 
     /// Issue #4476: a round a failed sign-in stopped waits for its peer when no other member can

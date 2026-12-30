@@ -787,6 +787,7 @@ impl RetryRound {
             at: crate::runs::unix_now(),
             files: stop.files.filter(|files| *files > 0),
             too_large: false,
+            unread: false,
         });
         let delay = if sign_in.is_some() {
             delays.last()

@@ -13788,6 +13788,57 @@ async fn a_failed_provider_sign_in_warns_in_the_state_and_the_feed_until_a_task_
     server.stopped().await.unwrap();
 }
 
+/// #4476: with a sign-in warning on every peer that serves the provider, "auto" sends no task
+/// and says where to sign in. A task sent to the peer by name still goes there, and once one
+/// succeeds "auto" picks the peer again.
+#[tokio::test]
+async fn auto_sends_no_task_while_every_peer_has_a_sign_in_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let expired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (w1, _e1) = auto_resume_worker(
+        &profile,
+        "w1",
+        SecretKey::generate(),
+        ExpiredSignIn(expired.clone()),
+    )
+    .await;
+    let (page, server) = signoff_page(profile, None).await;
+    connect_resume_worker(&page, "w1", &w1).await;
+    let send = async |target: &str| {
+        let body = json!({
+            "provider": "copilot", "prompt": "hello", "target": target, "share": "app",
+        });
+        page.call("POST", "/api/tasks", Some(body)).await
+    };
+    let by_name = w1.id().to_string();
+    for (target, ends) in [
+        ("auto", "failed"),
+        (by_name.as_str(), "failed"),
+        (by_name.as_str(), "done"),
+        ("auto", "done"),
+    ] {
+        if ends == "done" {
+            expired.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        let sent = send(target).await;
+        assert_eq!(sent.status, 200, "{}", sent.body);
+        wait_status(&page, sent.json()["id"].as_u64().unwrap(), ends).await;
+        if ends == "failed" {
+            let refused = send("auto").await;
+            assert_eq!(refused.status, 400, "{}", refused.body);
+            for says in [
+                "Copilot sign-in failed on w1 at ",
+                "proofkin auth login copilot",
+            ] {
+                assert!(refused.body.contains(says), "{}", refused.body);
+            }
+        }
+    }
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
 #[async_trait]
 impl Executor for StoppingProvider {
     fn providers(&self) -> Vec<Provider> {

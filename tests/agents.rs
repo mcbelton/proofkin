@@ -23687,6 +23687,56 @@ async fn work_done_before_a_failed_sign_in_goes_to_the_next_member() {
     assert!(signed_out_on(&boss, "m2").is_empty(), "it timed out");
 }
 
+/// Issue #4476: a task with attempts left doesn't try again on a worker whose sign-in failed. It
+/// stops at once with the work done before, and the failed call is no attempt of its own.
+#[tokio::test]
+async fn a_failed_sign_in_ends_a_tasks_attempts_at_once_without_counting_one() {
+    /// Each run adds a file, and the sign-in fails from run `.1` on.
+    struct ExpiresAt(Arc<AtomicUsize>, usize);
+
+    #[async_trait]
+    impl Executor for ExpiresAt {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Copilot]
+        }
+
+        async fn execute(&self, _task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+            let run = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            std::fs::write(ctx.workspace.join(format!("run{run}.txt")), "work\n")?;
+            anyhow::ensure!(run < self.1, "{SIGN_IN_EXPIRED}");
+            Ok(Ran::new("not finished yet", None))
+        }
+    }
+
+    for expires_at in [1, 2] {
+        let repo = git_repo();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut boss = Node::new("boss");
+        let mut worker = checked_worker("w1", repo.path(), "finished.txt", &mut boss);
+        worker.executor = Some(Arc::new(ExpiresAt(runs.clone(), expires_at)));
+        let (worker, _we) = worker.start().await;
+        let (boss, _be) = boss.start().await;
+        boss.connect(worker.addr()).await.unwrap();
+        wait_for_peers(&boss, 1).await;
+        let task = LlmTask::new(Provider::Copilot, "Finish the work")
+            .in_share("app")
+            .with_checks(vec!["test".into()], Some(3));
+        let failed = boss.delegate_verified(worker.id(), task).await.unwrap();
+
+        assert!(!failed.ok, "{failed:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), expires_at, "it didn't retry");
+        let attempts = failed.evidence.as_ref().unwrap().attempts;
+        assert_eq!(attempts as usize, expires_at - 1);
+        let patch = failed.patch.as_deref().expect("its work is kept");
+        assert!(
+            patch.contains(&format!("+++ b/run{expires_at}.txt")),
+            "{patch}"
+        );
+        assert!(failed.model_refused.is_some_and(|refusal| refusal.sign_in));
+        assert_eq!(signed_out_on(&boss, "w1"), [Provider::Copilot]);
+    }
+}
+
 /// Issue #4476: the same words in a model's answer, beside a failed check, or in another
 /// service's error are the ordinary failures they were: the step fails with its attempt used
 /// and the peer keeps getting work.

@@ -635,11 +635,14 @@ impl Inner {
             }
         }
         // Its work went with the stop: a round in progress its requester asked for hands on
-        // what it changed and hadn't committed (#1600).
+        // what it changed and hadn't committed (#1600). Stopped before it followed its pull
+        // request, it hands on the round it came with.
         let moved = stop
             .as_ref()
-            .and_then(|_| self.pull_asks(id, task_id))
-            .and_then(|asks| asks.moved_round());
+            .and_then(|_| match self.pull_asks(id, task_id) {
+                Some(asks) => asks.moved_round(),
+                None => task.pull_request.as_ref()?.carried_round().cloned(),
+            });
         if stop.is_some() {
             self.keep_round_left(id, task_id, moved.as_ref());
         }
@@ -2374,6 +2377,12 @@ Your task:
             if silent {
                 self.workspaces.end_session(&ctx.workspace);
             }
+            // Its provider's sign-in failed on this machine, not the work: another try here fails
+            // the same way. It goes back at once with what it did, that call not counted (#4476).
+            let signed_out = ran.as_ref().is_err_and(|error| {
+                let said = format!("{error:#}");
+                crate::model_refusals::sign_in_failed(prompt.provider, &said, None, false)
+            });
             let ran = match ran {
                 Ok(ran) => ran,
                 // Questions never retry or make workspace changes. Keep the error type for audit.
@@ -2462,7 +2471,7 @@ Your task:
                 }
                 // The run stopped before the model finished (it ran out of time, or its
                 // provider failed): the next attempt goes on from what it changed.
-                Err(e) if used < attempts => {
+                Err(e) if used < attempts && !signed_out => {
                     report(
                         used,
                         Observation::AttemptEnded {
@@ -2521,6 +2530,9 @@ Your task:
                             )
                             .await;
                         continue;
+                    }
+                    if signed_out && !goes_on {
+                        used -= 1;
                     }
                     stopped = Some(if silent {
                         format!("{e:#}")

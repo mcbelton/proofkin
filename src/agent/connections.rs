@@ -2254,7 +2254,13 @@ async fn run_connection(
                         inner.upgrades.try_work(Some(peer_upgrade::WorkKind::PeerTask))
                     };
                     let Some(work) = work else {
-                        // A machine stop: a plan step waits for this agent to come back (#1264).
+                        // A machine stop: a plan step waits for this agent to come back (#1264),
+                        // and goes on with the round it came with (#4476).
+                        let carried = task
+                            .pull_request
+                            .as_ref()
+                            .and_then(|ask| ask.carried_round())
+                            .cloned();
                         let _ = tx.send(Message::TaskResult {
                             task_id,
                             ok: false,
@@ -2265,7 +2271,7 @@ async fn run_connection(
                             stopped: Some(peer_upgrade::UPGRADING.into()),
                             model: None,
                             usage: None,
-                            round: None,
+                            round: carried.map(Box::new),
                             model_refused: None,
                             quota: inner.answer_quota(&peer_id, None),
                             timing: None,

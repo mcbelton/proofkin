@@ -2411,6 +2411,7 @@ impl Inner {
                 };
                 // It hands on its work if the step moves while it runs, and goes on with the
                 // work the peer it moved from handed on for it (#1600).
+                self.kept_can_be_read(id, task_id, &tip.commit, Some(checks.as_str()))?;
                 let handed = self
                     .carry_round(
                         id,
@@ -2576,7 +2577,9 @@ impl Inner {
                         Ok(late) => late,
                         Err(error) => {
                             let Some(why) = error.downcast_ref::<MainNotReady>() else {
-                                return Err(error);
+                                return Err(self
+                                    .keep_checked_work(id, task_id, &mut wt, kept, error)
+                                    .await);
                             };
                             let note = retry.main.not_ready(why);
                             retry.kept = None;
@@ -2584,6 +2587,9 @@ impl Inner {
                         }
                     };
                     kept.late = Some(late);
+                    if let Some(asks) = self.pull_asks(id, task_id) {
+                        asks.drop_kept();
+                    }
                 }
                 if (held || retry.main.waiting())
                     && kept.late.as_ref().is_none_or(|late| late.commit.is_none())
@@ -4071,7 +4077,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// push does. The round then pushes the merge, once, as part of the same round. The push
     /// leaves the base out, and says why, when the model can't resolve them or may not change
     /// their files, or when the checks fail or change files, or the resolution changes other
-    /// files: the step's conflict round merges it next. The worktree is at `on` then. With
+    /// files: the step's conflict round merges it next. The worktree is at `on` then. A failed
+    /// sign-in of the model's provider stops the round's try instead ([`SignInStop`], #4476), as
+    /// it stops the round's own work. With
     /// `LeaveToCi`, a settled merge's checks leave a check changed that times out to the
     /// pull request's CI, as [`Self::merge_base_before_push`]'s do.
     #[allow(clippy::too_many_arguments)]
@@ -4207,6 +4215,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 wt.reset_to(on).await?;
                 return Ok(left_out(&crate::redact::redact(&why).0));
             }
+            // Its try waits for the sign-in: nothing was wrong with the conflicts (#4476).
+            Err(error) if error.is::<SignInStop>() => {
+                wt.reset_to(on).await?;
+                return Err(error);
+            }
             Err(error) => {
                 wt.reset_to(on).await?;
                 let why = if error.is::<OutsideConflicts>() {
@@ -4232,6 +4245,54 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             base: Some(fetched.to_owned()),
             timed_out,
         })
+    }
+
+    /// What the try of a review round or CI fix fails with once `error` stopped the merge of its
+    /// base before its push. When a failed sign-in did (#4476), the round's checked work `kept`
+    /// waits for its next try here, and `wt` hands it on, if the step moves meanwhile, as it
+    /// hands on work its model hadn't finished: from the commit that work was made on.
+    pub(super) async fn keep_checked_work(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        wt: &mut Worktree,
+        kept: &KeptRound,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        let stop = match error.downcast::<SignInStop>() {
+            Ok(stop) => stop,
+            Err(error) => return error,
+        };
+        let Some(commit) = &kept.commit else {
+            return stop.into();
+        };
+        let why = self.sign_in_failed_here(stop.provider);
+        let to = self
+            .pull_asks(id, task_id)
+            .and_then(|asks| asks.keep_checked_round(&kept.head, kept.check.as_deref(), &why));
+        let mut files = None;
+        if let Some(to) = to {
+            let from = kept.merged.as_deref().unwrap_or(&kept.head);
+            match wt.hand_on_commit(to, from, commit).await {
+                Ok(()) => files = left_count(wt, true).await,
+                Err(error) => eprintln!(
+                    "{}: could not hand on the checked work {commit}: {error:#}",
+                    self.name
+                ),
+            }
+        }
+        SignInStop {
+            provider: stop.provider,
+            why: format!("{why}; the next try goes on with its checked work"),
+            files,
+        }
+        .into()
+    }
+
+    /// "Copilot's sign-in failed on w1".
+    fn sign_in_failed_here(&self, provider: Provider) -> String {
+        let name = model_refusals::provider_name(provider);
+        format!("{name}'s sign-in failed on {}", self.name)
     }
 
     /// Runs the folder's pull request checks on head `tip` merged with its `base` branch, in
@@ -5202,8 +5263,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             ) =>
                         {
                             let files = left_count(wt, counts_files).await;
-                            let name = model_refusals::provider_name(provider);
-                            let why = format!("{name}'s sign-in failed on {}", self.name);
+                            let why = self.sign_in_failed_here(provider);
                             let why = kept_for_next_try(here.as_deref(), &why, files);
                             return Err(SignInStop {
                                 provider,
@@ -6468,6 +6528,45 @@ mod tests {
             std::fs::write(ctx.workspace.join("a.txt"), format!("{held}finished\n"))?;
             Ok(Ran::new("Reason: finished the fix", None))
         }
+    }
+
+    /// Issue #4476: a round handed on here that never started goes on as it came when its step
+    /// leaves, with the owner's request that waits for it if there is one, unless the pull
+    /// request's head moved on. Taken for its round, it isn't handed on again.
+    #[test]
+    fn a_round_handed_on_here_that_never_started_goes_on_with_its_work() {
+        let asks = PullAsks::default();
+        let handed = crate::pulls::MovedRound {
+            head: "c1".into(),
+            threads: vec!["fix".into()],
+            patch: "worker's edits".into(),
+            ..Default::default()
+        };
+        let hand = || *asks.handed.lock().unwrap() = Some(("w1".to_owned(), handed.clone()));
+        let moved = || {
+            asks.moved_round()
+                .map(|round| (round.patch.to_string(), round.threads.len(), round.pending))
+        };
+        let asked = crate::pulls::RoundRequest::AddressReviews;
+        hand();
+        assert_eq!(
+            moved(),
+            Some(("worker's edits".into(), 1, None)),
+            "no head yet"
+        );
+        *asks.head.lock().unwrap() = Some("c1".into());
+        assert_eq!(moved(), Some(("worker's edits".into(), 1, None)));
+        asks.request_waits(asked);
+        assert_eq!(moved(), Some(("worker's edits".into(), 1, Some(asked))));
+
+        *asks.head.lock().unwrap() = Some("c2".into());
+        assert_eq!(moved(), None);
+        asks.request_waits(asked);
+        assert_eq!(moved(), Some((String::new(), 0, Some(asked))));
+
+        *asks.head.lock().unwrap() = Some("c1".into());
+        asks.handed.lock().unwrap().take();
+        assert_eq!(moved(), None);
     }
 
     /// Issue #1600: a CI fix whose step moved here goes on with what the round on the peer it
@@ -9442,6 +9541,52 @@ mod tests {
             assert!(inner.round_left(&fx.requester, URL).is_none(), "taken once");
             fx.agent.shutdown().await;
         }
+    }
+
+    /// Issue #4476: when git can't read what a round a failed sign-in stopped had changed, its
+    /// worktree stays with that, the round stays here and says so, and its next try waits rather
+    /// than start over. Once git can read it, that try goes on with the changes and the worktree
+    /// goes.
+    #[tokio::test]
+    async fn a_round_whose_changes_cannot_be_read_keeps_its_worktree_until_they_can() {
+        let mut model = Staller::new(1, true, None);
+        model.signed_out = true;
+        let fx = TimingOut::new(model).await;
+        let (wt, carried) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        let Err(error) = fx.run(&wt, &mut retry, carried).await else {
+            panic!("the try stopped as its sign-in failed");
+        };
+        let kept = wt.path.clone();
+        let link = std::fs::read_to_string(kept.join(".git")).unwrap();
+        let lock = Path::new(link.trim().strip_prefix("gitdir: ").unwrap()).join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+        drop(wt);
+        assert!(kept.join("b1.txt").exists(), "its changes stay on disk");
+
+        assert!(retry.put_off(&error, crate::pulls::maintenance::RETRY_DELAYS));
+        let note = fx.asks.waits_for_sign_in(retry.scheduled().sign_in());
+        assert!(note.is_some_and(|note| note.contains("couldn't be read")));
+        let told = fx.asks.sign_in.lock().unwrap().clone().unwrap();
+        assert_eq!((told.unread, told.files), (true, Some(2)));
+        let ready = || {
+            let inner = &fx.agent.inner;
+            inner.kept_can_be_read(&fx.requester, 7, &fx.head, Some("CI / build"))
+        };
+        let waits = ready().unwrap_err();
+        assert!(waits.is::<MachineStop>(), "{waits:#}");
+        assert!(waits.to_string().contains(&kept.display().to_string()));
+        assert!(kept.exists());
+
+        std::fs::remove_file(&lock).unwrap();
+        ready().unwrap();
+        assert!(!kept.exists(), "nothing is left in it");
+        let (wt, carried) = fx.worktree().await;
+        assert!(carried.is_some());
+        let text = std::fs::read_to_string(wt.path.join("a.txt")).unwrap();
+        assert_eq!(text.replace("\r\n", "\n"), "one\nrun 1\n");
+        drop(wt);
+        fx.agent.shutdown().await;
     }
 
     /// Issue #1677: a CI fix whose model times out on both attempts without changing anything
