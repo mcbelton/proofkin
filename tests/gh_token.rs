@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Barrier, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -148,9 +148,13 @@ fn sixteen_threads_ask_for_the_fake_gh_and_git_while_both_run() {
         drop(ran);
         assert_eq!(first_runs.iter().count(), 2, "a fake didn't run");
         for _ in 0..500 {
+            let start = Barrier::new(16);
             thread::scope(|round| {
                 for _ in 0..16 {
-                    round.spawn(|| assert_eq!(programs(&gh), written));
+                    round.spawn(|| {
+                        start.wait();
+                        assert_eq!(programs(&gh), written);
+                    });
                 }
             });
         }
