@@ -2128,6 +2128,9 @@ struct Store {
     deps: bool,
     #[serde(skip_serializing_if = "release_auto::Settings::is_default")]
     release_auto: release_auto::Settings,
+    /// Its owner let the boss release it although it is protected (#4742).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release_permission: Option<release_auto::Permission>,
     #[serde(skip_serializing_if = "Option::is_none")]
     release_flow: Option<release_flow::State>,
     /// The lessons waiting for a lessons pull request, oldest first.

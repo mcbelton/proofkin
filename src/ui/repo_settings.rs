@@ -18,13 +18,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::cached::{self, Cached, Refresh};
-use super::{ApiError, AppState, bad_request, factory, internal, repo_skill};
+use super::{ApiError, AppState, bad_request, factory, internal, repo_skill, sessions};
 use crate::profile::Profile;
 use crate::repo_account::{Cli, OsCredentialStore, RepoAccount, az_signed_in};
 use crate::repo_lessons::{By, release_auto};
@@ -32,10 +32,10 @@ use crate::repo_lessons::{By, release_auto};
 pub(super) async fn release_auto(
     State(s): State<AppState>,
     Path(name): Path<String>,
-) -> Result<Json<release_auto::Settings>, ApiError> {
+) -> Result<Json<release_auto::Shown>, ApiError> {
     let profile = s.profile_now();
     let repo = repo_skill::linked(&profile, &name)?;
-    release_auto::Settings::read(&profile, &repo)
+    release_auto::Shown::read(&profile, &repo)
         .map(Json)
         .map_err(internal)
 }
@@ -43,20 +43,30 @@ pub(super) async fn release_auto(
 pub(super) async fn change_release_auto(
     State(s): State<AppState>,
     Path(name): Path<String>,
+    caller: Option<Extension<sessions::Caller>>,
     body: Result<Json<release_auto::Change>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<release_auto::Settings>, ApiError> {
+) -> Result<Json<release_auto::Shown>, ApiError> {
     let Json(change) = body.map_err(|e| bad_request(e.body_text()))?;
+    let owner = if change.allow_protected.is_some() {
+        super::release_flow::permission_owner(&s, caller.map(|Extension(c)| c)).await?
+    } else {
+        factory::owner(&s)
+    };
     let profile = s.profile_now();
     let repo = repo_skill::linked(&profile, &name)?;
     let by = By {
-        name: factory::owner(&s),
+        name: owner,
         id: s.agent.id().to_string(),
     };
-    let settings = change
-        .save(&profile, &repo, &by, "the web UI")
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let refused = |e| bad_request(format!("{e:#}"));
+    let role = change.role(&profile, &repo).await.map_err(refused)?;
+    change
+        .save_with(role.as_ref(), &profile, &repo, &by, "the web UI")
+        .map_err(refused)?;
     super::release_flow::refresh(&s);
-    Ok(Json(settings))
+    release_auto::Shown::read(&profile, &repo)
+        .map(Json)
+        .map_err(internal)
 }
 
 /// Share the snapshot so a read only copies a pointer under the cache's lock.

@@ -23,7 +23,7 @@ use crate::check_cost::Meter;
 use crate::check_slots::{CheckSlots, SlotWait};
 use crate::factory::routing::Fallback;
 use crate::llm::Provider;
-use crate::profile::INHERITED_CREDENTIAL_VARS;
+use crate::profile::{INHERITED_CREDENTIAL_VARS, MODEL_SHELL_VAR};
 
 /// Most model attempts a task may ask for (each failed check run starts another).
 pub const MAX_ATTEMPTS: u32 = 5;
@@ -1382,6 +1382,8 @@ pub(crate) fn check_environment(cmd: &mut Command) {
     removed_from_checks(|key| {
         cmd.env_remove(key);
     });
+    // It runs code a model wrote.
+    cmd.env(MODEL_SHELL_VAR, "1");
 }
 
 /// Return whether our deadline expired separately: process output must not be able to
@@ -2410,6 +2412,15 @@ pub(crate) fn refused_prompt(task: &str, refused: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4742: a check runs code a model wrote, so it can't do what only the owner may.
+    #[test]
+    fn a_checks_commands_are_marked_as_a_models() {
+        let mut cmd = Command::new("proofkin");
+        check_environment(&mut cmd);
+        let mark = (MODEL_SHELL_VAR.as_ref(), Some("1".as_ref()));
+        assert!(cmd.as_std().get_envs().any(|var| var == mark));
+    }
 
     /// Issue #2309: a fan-in's prompt says which side deleted each file git couldn't merge
     /// three ways and where the other's version is, without claiming markers in it; with

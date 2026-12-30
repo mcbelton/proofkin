@@ -22,7 +22,7 @@ use super::{
 };
 use crate::develop::EventKind;
 use crate::plan::Plan;
-use crate::release_publish::{self, GitHub};
+use crate::release_publish::{self, Gate, GitHub};
 use crate::tracker::{Api, Reply};
 use crate::ui::Shared;
 use crate::upgrade::Version;
@@ -471,8 +471,15 @@ fn publish(s: &Arc<Shared>, origin: &Origin, release: &Release, arguments: &Valu
     tokio::spawn(async move {
         let prefix = format!("{LEAD}: release {tag} of {repo}");
         let mut progress = |line: String| shared.system("info", format!("{prefix}: {line}"));
-        let published =
-            release_publish::publish(api.as_ref(), &repo, &request, &mut progress).await;
+        let host = profile
+            .github()
+            .map_or_else(|_| "github.com".to_owned(), |creds| creds.host);
+        let published = match Gate::find(&profile, &host, &repo) {
+            Ok(gate) => {
+                release_publish::publish(api.as_ref(), &gate, &repo, &request, &mut progress).await
+            }
+            Err(error) => Err(error),
+        };
         shared
             .develop
             .release

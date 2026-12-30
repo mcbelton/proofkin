@@ -1,6 +1,6 @@
 use super::*;
 use proofkin::repo_lessons::By;
-use proofkin::repo_lessons::release_auto::{Change, Settings, Trigger};
+use proofkin::repo_lessons::release_auto::{Change, Shown, Trigger};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum AutoSetting {
@@ -35,6 +35,10 @@ pub(super) struct AutoArgs {
     /// Follow the default branch's required workflows again (the default).
     #[arg(long, conflicts_with = "workflow")]
     branch_protection: bool,
+    /// With on: let the boss release a protected repository. Needs the admin or maintain role
+    /// there and a confirmation typed at a terminal, which no option skips.
+    #[arg(long)]
+    allow_protected: bool,
     /// Print settings as JSON.
     #[arg(long)]
     json: bool,
@@ -49,6 +53,7 @@ pub(super) enum ReleaseCommand {
 examples:
   proofkin release auto --repo shop --profile boss
   proofkin release auto on --after 5 --workflow ci --workflow ux --repo acme/shop --profile boss
+  proofkin release auto on --repo OWNER/REPO --allow-protected --profile boss
   proofkin release auto off --repo shop --profile boss")]
     Auto(AutoArgs),
     /// Release notes: the pull requests merged into the default branch since the last
@@ -108,7 +113,7 @@ examples:
 
 pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
     match command {
-        ReleaseCommand::Auto(args) => auto(args)?,
+        ReleaseCommand::Auto(args) => auto(args).await?,
         ReleaseCommand::Notes {
             repo,
             since,
@@ -157,7 +162,35 @@ pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
     Ok(())
 }
 
-fn auto(args: AutoArgs) -> Result<()> {
+/// Asks before the boss may release a protected repository, on standard error so `--json`'s
+/// output stays JSON.
+fn confirm_protected(
+    repo: &str,
+    terminal: bool,
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    if !terminal {
+        bail!(
+            "nothing was changed: {repo} is protected, and there is no terminal to confirm on. \
+             Run this command yourself in a terminal"
+        );
+    }
+    write!(
+        out,
+        "{repo} is protected. If you allow its releases, this boss will tag, publish and deploy \
+         {repo} by itself.\nType {repo} to confirm: "
+    )?;
+    out.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case(repo) {
+        bail!("nothing was changed: you didn't type {repo}");
+    }
+    Ok(())
+}
+
+async fn auto(args: AutoArgs) -> Result<()> {
     let change = Change {
         enabled: match args.setting {
             Some(AutoSetting::On) => Some(true),
@@ -174,24 +207,36 @@ fn auto(args: AutoArgs) -> Result<()> {
             args.schedule.map(Trigger::Schedule)
         },
         workflows: (args.branch_protection || !args.workflow.is_empty()).then_some(args.workflow),
+        allow_protected: args.allow_protected.then_some(true),
     };
     let profile = Profile::open(&args.profile.name)?;
     let repo = repo::linked_repo(&profile, &args.repo)?;
-    let settings = if change == Change::default() {
-        Settings::read(&profile, &repo)?
-    } else {
+    if change != Change::default() {
         if matches!(args.setting, Some(AutoSetting::Show)) {
-            bail!("show cannot change the trigger or workflows");
+            bail!("show cannot change the settings");
         }
         let by = By {
             name: profile.name.clone(),
             id: profile.identity()?.public().to_string(),
         };
-        change.save(&profile, &repo, &by, "the command line")?
-    };
+        let role = change.role(&profile, &repo).await?;
+        if let Some(role) = &role {
+            let stdin = std::io::stdin();
+            let terminal = stdin.is_terminal() && std::io::stderr().is_terminal();
+            confirm_protected(
+                &role.repo,
+                terminal,
+                &mut stdin.lock(),
+                &mut std::io::stderr(),
+            )?;
+        }
+        change.save_with(role.as_ref(), &profile, &repo, &by, "the command line")?;
+    }
+    let shown = Shown::read(&profile, &repo)?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&settings)?);
+        println!("{}", serde_json::to_string_pretty(&shown)?);
     } else {
+        let settings = shown.settings;
         let state = if settings.enabled { "on" } else { "off" };
         let trigger = match settings.trigger {
             Trigger::After(n) => format!("after {n} merged items"),
@@ -207,6 +252,43 @@ fn auto(args: AutoArgs) -> Result<()> {
         println!("automatic releases of {}: {state}", repo.slug);
         println!("  start: {trigger}");
         println!("  default branch workflows: {workflows}");
+        if let (Some(by), Some(at)) = (shown.protected_by, shown.protected_at) {
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(at);
+            let at = chrono::DateTime::<chrono::Local>::from(at).format("%Y-%m-%d %H:%M");
+            println!("  protected: releases allowed by {by} on {at}");
+        } else if shown.protected {
+            println!("  protected: releases refused (on --allow-protected allows them)");
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_protected_release_is_confirmed_only_by_its_name_typed_at_a_terminal() {
+        let asked = |terminal: bool, typed: &str| {
+            let (mut input, mut out) = (typed.as_bytes(), Vec::new());
+            let answer = confirm_protected("acme/shop", terminal, &mut input, &mut out);
+            (
+                answer.map_err(|e| e.to_string()),
+                String::from_utf8(out).unwrap(),
+            )
+        };
+        let (confirmed, question) = asked(true, " Acme/Shop\n");
+        assert_eq!(confirmed, Ok(()));
+        assert!(
+            question.contains("will tag, publish and deploy acme/shop by itself"),
+            "{question}"
+        );
+        for typed in ["", "\n", "y\n", "yes\n", "acme/other\n"] {
+            let refused = asked(true, typed).0.unwrap_err();
+            assert!(refused.contains("nothing was changed"), "{refused}");
+        }
+        let (refused, question) = asked(false, "acme/shop\n");
+        assert!(refused.unwrap_err().contains("no terminal"));
+        assert_eq!(question, "");
+    }
 }

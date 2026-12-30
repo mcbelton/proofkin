@@ -417,11 +417,22 @@ function profilesWordRefusal(words) {
   return null;
 }
 
+/** Whether a command (in lower case) allows releases of a protected repository (#4742), as
+ * allows_protected_release in src/llm/policy.rs finds it. */
+function allowsProtectedRelease(lower) {
+  const said = lower.replace(/['"`^\\]/g, "");
+  const words = said.split(/[\s;|&()<>,={}]+/);
+  return said.includes("allow-protected") && words.includes("release") && words.includes("auto");
+}
+
 /** Best-effort scan of a shell command (same rules as Workspace::check_command); not a sandbox. */
 export function commandRefusal(cwd, text) {
   if (typeof text !== "string" || !text) return "missing command";
   const lower = text.toLowerCase();
   if (lower.includes("://")) return "shell commands may not access URLs";
+  if (allowsProtectedRelease(lower)) {
+    return "only a boss's owner may allow releases of a protected repository, not a model";
+  }
   const tokens = text.split(/[\s'"`;|&()<>,={}]+/).filter(Boolean);
   // Every word as written, options and switches too: the shell may build what comes before a
   // `.proofkin` in it. Before the home folder's names, so that a command that names both is

@@ -765,10 +765,11 @@ pub(in crate::ui) mod tests {
             _: &Profile,
             repo: Option<&str>,
         ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)> {
-            if let Some(repo) = repo.filter(|repo| *repo != "acme/app") {
+            let repo = repo.unwrap_or("acme/app");
+            if !["acme/app", "mcbelton/proofkin"].contains(&repo) {
                 bail!("this agent isn't signed in to GitHub for {repo}");
             }
-            Ok((self.release.clone(), "acme/app".to_owned()))
+            Ok((self.release.clone(), repo.to_owned()))
         }
 
         fn reader(
@@ -2922,6 +2923,36 @@ pub(in crate::ui) mod tests {
                 .any(|entry| entry.outcome != crate::audit::Outcome::Done),
             "{audit:?}"
         );
+        f.agent.shutdown().await;
+    }
+
+    /// #4742: the owner's yes to the lead's request doesn't lift the refusal either.
+    #[tokio::test]
+    async fn a_leads_release_publish_of_a_protected_repository_is_refused_even_once_approved() {
+        let f = fixture(false).await;
+        gather_for(&f, Duration::from_secs(1));
+        let id = f.session().await;
+        f.script(vec![
+            vec![(
+                "release_publish",
+                json!({ "version": "v1.3.0", "notes": "Notes", "repo": "mcbelton/proofkin" }),
+            )],
+            vec![],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Publish the release").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        let _ = f.answer(&request_of(&session), true, None).await.unwrap();
+
+        let session = f.messages(&id, 6).await;
+        let woke = &session["messages"][4];
+        assert_eq!(kinds(woke), ["release_not_published"], "{session}");
+        let text = woke["text"].as_str().unwrap();
+        assert!(
+            text.contains("releases of mcbelton/proofkin are protected"),
+            "{text}"
+        );
+        assert!(f.github.release.calls().is_empty(), "GitHub isn't asked");
         f.agent.shutdown().await;
     }
 

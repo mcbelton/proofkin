@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-PERMISSION-FORM-4742",
+      "area": "ui",
+      "claim": "The automatic releases form shows the choice to let the boss release a repository only for a protected one, off by default. Choosing it turns automatic releases on with it, and turning automatic releases on never chooses it. Allowing asks first, naming the repository and that the boss will tag, publish and deploy it by itself, and cancelling sends nothing. Once on, it says who allowed it and when. Turning either one off turns both off and asks nothing. A refusal shows right under the choice in the server's words. A release stopped that way says so on its card, isn't in Needs you or its count, and Settings doesn't list its repository as on.",
+      "tests": [
+        "ui::settings_change_automatic_releases_and_all_four_triggers_per_github_repository",
+        "ui::release_cards_time_each_stage_and_needs_you_opens_the_held_release",
+        "lib::ui::live::a_refused_backlog_draft_returns_in_needs_you_when_the_boss_restarts"
+      ]
+    }
+  ]
+}

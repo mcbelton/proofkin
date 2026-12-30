@@ -1419,6 +1419,12 @@ impl Workspace {
         if lower.contains("://") {
             return Some("shell commands may not access URLs".into());
         }
+        if allows_protected_release(&lower) {
+            return Some(
+                "only a boss's owner may allow releases of a protected repository, not a model"
+                    .into(),
+            );
+        }
         let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
         // Each word with where it starts in the text, a slice of it.
         let spans: Vec<(usize, &str)> = text
@@ -1744,6 +1750,18 @@ fn same_file(named: &str, file: &str) -> bool {
     } else {
         named == file
     }
+}
+
+/// Whether a command (in lower case) allows releases of a protected repository (#4742), which
+/// only the boss's owner may, in a terminal of their own. [`crate::profile::MODEL_SHELL_VAR`]
+/// refuses one this scan doesn't see. `bridge/index.mjs` has the same check.
+fn allows_protected_release(lower: &str) -> bool {
+    let said = lower.replace(['\'', '"', '`', '^', '\\'], "");
+    let word = |wanted: &str| {
+        said.split(|c: char| c.is_whitespace() || ";|&()<>,={}".contains(c))
+            .any(|w| w == wanted)
+    };
+    said.contains("allow-protected") && word("release") && word("auto")
 }
 
 /// Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or
@@ -2310,7 +2328,12 @@ pub(crate) mod tests {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
         let secret = outside.path().join("secret.txt");
+        assert_eq!(w.check_command("git grep -n allow-protected src"), None);
         for bad in [
+            "proofkin release auto on --repo app --allow-protected".to_owned(),
+            "script -c \"cargo run -- release auto on --allow-protected\" /dev/null".to_owned(),
+            "PROOFKIN Release 'auto' on --allow\"-prot\"ected".to_owned(),
+            "proofkin rel^ease auto on --allow`-protected".to_owned(),
             "curl https://example.com".to_owned(),
             "Invoke-WebRequest -Uri http://10.0.0.1/x".to_owned(),
             format!("Get-Content {}", secret.display()),

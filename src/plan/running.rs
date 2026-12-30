@@ -42,6 +42,7 @@ use super::pull_requests::{
     pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_sources, reviewers_for, round_provider,
     round_signed_out, signed_out_members, signoff_steps, sources_rely_on_ci,
 };
+use super::release_bump::may_open;
 use super::releases;
 use super::remakes;
 use super::restarts::{KeptClocks, Restarts, clock_again};
@@ -3481,7 +3482,8 @@ pub(crate) async fn run_plan_reporting(
                         let ask = pull
                             .and_then(|pull| pull.ask(step, &peer))
                             .map_or_else(|| pr_ask(plan, original, &states, &peer.name), Ok);
-                        match ask {
+                        // A release's bump opens it only while its owner lets it (#4742).
+                        match may_open(ctx, step, &peer).and(ask) {
                             Ok(mut ask) => {
                                 // Its own labels, then those the plan conventions of its
                                 // folder's repository give its pull requests, as this boss's
@@ -6829,5 +6831,40 @@ mod tests {
             assert!(split.adds_up(), "{split:?}");
         }
         assert_eq!(build.time["run-1"], ledger.totals.time);
+    }
+
+    /// #4742: a run that bumps a protected release opens its pull request only while its owner
+    /// allows the release, looked at before anything else about the pull request is. Any other
+    /// run isn't asked.
+    #[tokio::test]
+    async fn a_releases_bump_opens_its_pull_request_only_while_its_owner_allows_it() {
+        use crate::plan::testing::{BUMP, BUMP_EMPTY, BUMP_REFUSED, BUMPER};
+        use crate::repo_lessons::release_flow::tests::{protected_bump, turn_off};
+
+        let (_root, profile, repo) = protected_bump().await;
+        let agent = boss_with(BUMPER).await;
+        let plan = Plan::parse(BUMP).unwrap();
+        for (release, off, expected) in [
+            (true, false, BUMP_EMPTY),
+            (true, true, BUMP_REFUSED),
+            (false, true, BUMP_EMPTY),
+        ] {
+            if release && off {
+                turn_off(&profile, &repo);
+            }
+            let ctx = RunContext {
+                owner_profile: Some(profile.clone()),
+                release,
+                ..RunContext::default()
+            };
+            let states =
+                run_plan_with(&agent, &SquadStore::default(), &plan, &ctx, |_, _| {}).await;
+            let StepState::Failed { error, .. } = &states["ship"] else {
+                panic!("{states:?}");
+            };
+            let case = format!("release: {release}, turned off: {off}");
+            assert!(error.contains(expected), "{case}: {error}");
+        }
+        agent.shutdown().await;
     }
 }

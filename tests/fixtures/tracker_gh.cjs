@@ -7,6 +7,7 @@ const args = process.argv.slice(2);
 //   hosts.json what `gh auth status --json hosts` answers (no account without it)
 //   auth-status.json  the same, after the ms slow-auth-status says, as a slow CLI would take
 //   block-auth-status  signal auth-status-blocked and wait for block-auth-status to be removed
+//   repos.json what `gh api repos/OWNER/REPO` answers by OWNER/REPO (404 for any other)
 const file = (name) => path.join(__dirname, name);
 fs.appendFileSync(file("calls.log"), `${args.join(" ")}\n`);
 if (fs.existsSync(file("slow-gh"))) {
@@ -42,6 +43,16 @@ if (args[0] === "api" && args.includes("repos/acme/app/contents/dates.md?ref=mai
   const file = Buffer.from("Linked release calendar");
   console.log(JSON.stringify({ type: "file", size: file.length, encoding: "base64", content: file.toString("base64") }));
   process.exit(0);
+}
+if (args[0] === "api" && fs.existsSync(file("repos.json"))) {
+  const asked = args.map((arg) => arg.match("^repos/([^/]+/[^/]+)$")).find(Boolean);
+  if (asked) {
+    if (args[args.indexOf("--method") + 1] !== "GET") throw new Error(`Unexpected write: ${args}`);
+    const answer = JSON.parse(fs.readFileSync(file("repos.json"), "utf8"))[asked[1]];
+    console.log(JSON.stringify(answer || { message: "Not Found" }));
+    if (!answer) console.error("gh: Not Found (HTTP 404)");
+    process.exit(answer ? 0 : 1);
+  }
 }
 if (args[0] !== "api" || args[1] !== "graphql") throw new Error(`Unexpected arguments: ${args}`);
 const { query, variables } = JSON.parse(fs.readFileSync(0, "utf8"));

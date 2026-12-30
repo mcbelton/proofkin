@@ -123,7 +123,7 @@ mod sharing;
 mod step_clock;
 pub(crate) mod superseded;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 mod upgrade_rounds;
 pub mod waits;
 
@@ -1999,6 +1999,10 @@ pub struct RunContext {
     pub owner_profile: Option<crate::profile::Profile>,
     /// Only the repository's release flow supplies this, never the plan or a peer.
     pub release_bump: Option<ReleaseBump>,
+    /// It bumps the version of an automatic release, or resumes a run that did, as its record
+    /// says: it opens and merges its pull request only while the boss's owner lets it release
+    /// the repository (#4742).
+    pub release: bool,
     /// The skills, with the factory, its pinned steps' releases are resolved with and checked
     /// again with before each is sent (#3048), when it has no `owner_profile`: a team run's,
     /// its leader's profile's, which prepared its plan.

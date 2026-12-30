@@ -142,7 +142,8 @@ function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], ba
     });
   }
   for (const r of releases) {
-    if (!r.hold) continue;
+    // One its owner stopped waits for nothing (#4742): only its card says what was done.
+    if (!r.hold || r.enabled === false) continue;
     items.push({
       key: `release:${r.folder}`, rank: 0, what: r.version ? `Release v${r.version}` : "Automatic release",
       where: r.repo, why: r.hold, since_ms: r.held_ms,
@@ -412,14 +413,15 @@ function releaseCard(r) {
     trigger: "Waiting for the trigger", bump: "Version bump", merge: "Waiting for merge",
     checks: "Checks", ready: "Ready",
   }[r.stage] ?? r.stage;
+  const stopped = r.enabled === false;
   return el("li", { class: "task", tabindex: "-1", "data-release": r.folder },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", text: r.version ? `${r.repo} · v${r.version}` : r.repo }),
-      r.hold ? statusNode("needs_you") : null),
-    el("div", { class: "small" }, `${stage} · `,
-      el("span", { class: "elapsed", "data-start": r.entered_ms, "data-waiting": true },
+      r.hold && !stopped ? statusNode("needs_you") : null),
+    el("div", { class: "small" }, `${stage} · `, stopped ? `stopped ${stamp(r.held_ms)}`
+      : el("span", { class: "elapsed", "data-start": r.entered_ms, "data-waiting": true },
         `${duration(Date.now() - r.entered_ms)} so far`)),
-    r.hold ? el("p", { class: "small warn-text", text: `On hold: ${r.hold}` }) : null,
+    r.hold ? el("p", { class: "small warn-text", text: stopped ? r.hold : `On hold: ${r.hold}` }) : null,
     r.plan_id ? el("button", {
       type: "button", class: "btn small", "data-focus": "bump-plan",
       onclick: () => needsYouGo({ kind: "plan", id: r.plan_id, run: r.run }),

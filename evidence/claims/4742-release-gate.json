@@ -1,0 +1,58 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-GATE-REFUSES-4742",
+      "area": "evidence",
+      "claim": "Without its owner's permission, every way to release a protected repository refuses with \"releases of mcbelton/proofkin are protected\" and writes nothing: the automatic flow, its bump's plan before its pull request opens and before it merges, alone or in a batch, a run that resumes that plan from the command line or the web UI, proofkin release publish, and a lead's release_publish even once a person approved it. The bump's folder and the repository its pull request goes to must both be allowed.",
+      "tests": [
+        "lib::repo_lessons::release_flow::protected_repositories_cannot_be_enabled_or_resume_release_writes",
+        "lib::repo_lessons::release_flow::a_protected_releases_bump_may_go_on_only_while_its_owner_allows_it",
+        "lib::plan::release_bump::a_bump_is_permitted_only_where_both_its_folder_and_its_target_are",
+        "lib::plan::release_bump::a_release_run_opens_its_bump_only_with_the_owners_profile_and_permission",
+        "lib::plan::running::a_releases_bump_opens_its_pull_request_only_while_its_owner_allows_it",
+        "lib::plan::merges::a_batch_with_a_protected_releases_bump_merges_only_while_its_owner_allows_it",
+        "lib::plan::merges::a_protected_releases_bump_merges_alone_only_while_its_owner_allows_it",
+        "lib::plan::merges::a_releases_bump_joins_its_merge_queue_as_one",
+        "lib::resume::a_resumed_releases_bump_still_opens_only_while_its_owner_allows_it",
+        "lib::ui::plan_runs::a_releases_bump_resumed_in_the_web_ui_still_asks_for_its_owners_permission",
+        "lib::release_publish::protected_release_targets_are_refused_by_name_and_after_github_resolves_an_alias",
+        "lib::ui::develop::a_leads_release_publish_of_a_protected_repository_is_refused_even_once_approved"
+      ]
+    },
+    {
+      "id": "RELEASE-GATE-CONFIRMS-4742",
+      "area": "evidence",
+      "claim": "With the permission, a protected repository goes through every stage of the release flow. Right before each tag and each publication the boss reads the permission again and asks GitHub again for the repository's id, name and the account's role. An account that lost the admin or maintain role makes no tag and publishes nothing. A renamed repository, or another one that took its name, doesn't inherit the permission.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_protected_release_goes_through_every_stage_and_is_confirmed_right_before_each_write",
+        "lib::repo_lessons::release_flow::an_account_that_lost_its_role_makes_no_tag_and_publishes_nothing",
+        "lib::repo_lessons::release_flow::a_renamed_repository_or_another_under_its_name_does_not_inherit_the_permission",
+        "lib::release_publish::a_protected_repository_is_confirmed_again_right_before_each_tag_and_publication"
+      ]
+    },
+    {
+      "id": "RELEASE-GATE-STOPS-4742",
+      "area": "evidence",
+      "claim": "Taking the permission back stops a protected release before its next write, between two stages or while a stage works, deploying included. The release's status says that its owner took the permission back and what was already done.",
+      "tests": [
+        "lib::repo_lessons::release_flow::turning_a_protected_release_off_between_two_stages_stops_it_and_says_what_was_done",
+        "lib::repo_lessons::release_flow::taking_the_permission_back_while_a_stage_works_stops_its_next_write"
+      ]
+    },
+    {
+      "id": "RELEASE-GATE-OWNER-ONLY-4742",
+      "area": "evidence",
+      "claim": "A peer's message, a plan and a lead session can't allow the releases of a protected repository. Proofkin marks the shell of its models and checks, where release auto on --allow-protected refuses before it asks GitHub or anyone, and a model's shell command that names it is refused before it runs.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_peers_message_or_a_plan_cannot_lift_the_refusal",
+        "lib::ui::develop::a_leads_release_publish_of_a_protected_repository_is_refused_even_once_approved",
+        "ui::release_auto_allows_a_protected_repository_only_after_its_role_and_a_typed_confirmation",
+        "lib::llm::copilot::cli::a_copilot_client_runs_the_chosen_cli_signed_in_only_as_the_agents_account",
+        "lib::llm::bridge::the_bridge_marks_the_commands_of_its_models",
+        "lib::evidence::a_checks_commands_are_marked_as_a_models",
+        "lib::llm::policy::shell_commands_are_scanned_for_obvious_escapes",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    }
+  ]
+}

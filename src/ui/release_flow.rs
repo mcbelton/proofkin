@@ -8,23 +8,24 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use serde_json::json;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::{ApiError, AppState, Shared, draft_plan, internal, plan_start, repo_skill};
+use super::plan_controls::OwnerAsker;
+use super::sessions::Caller;
+use super::{ApiError, AppState, Shared, draft_plan, factory, internal, plan_start, repo_skill};
 use crate::agent::WorkKind;
 use crate::github::{Repo, RepoStore};
 use crate::plan::ReleaseBump;
 use crate::plan_draft::Ask;
-use crate::repo_account::{Cli, github_for};
 use crate::repo_lessons::release_auto::{Settings, check_repo};
+pub(super) use crate::repo_lessons::release_flow::VIA;
 use crate::repo_lessons::release_flow::{self as flow, Boss, Progress};
 use crate::runs::RunRecord;
 use crate::tracker::GhApi;
 use crate::upgrade::{self, Version, attestation};
-
-pub(super) const VIA: &str = "Automatic release";
 
 pub(super) async fn get(
     State(s): State<AppState>,
@@ -33,6 +34,32 @@ pub(super) async fn get(
     let profile = s.profile_now();
     let repo = repo_skill::linked(&profile, &name)?;
     flow::read(&profile, &repo).map(Json).map_err(internal)
+}
+
+/// Who asks to change a protected repository's permission (#4742): the owner, from a session of
+/// theirs. The agent's bare link names no session, so it isn't enough.
+pub(super) async fn permission_owner(
+    s: &AppState,
+    caller: Option<Caller>,
+) -> Result<String, ApiError> {
+    let who = match caller {
+        None => "the agent's link isn't a signed-in session".to_owned(),
+        Some(caller) => {
+            let local = caller.local;
+            match OwnerAsker::identify(s, local, Some(caller)).await? {
+                OwnerAsker::Owner { .. } if local => return Ok(factory::owner(s)),
+                OwnerAsker::Owner { by } => return Ok(by),
+                OwnerAsker::Peer(login) => format!("{login} isn't its owner"),
+                OwnerAsker::LinkSession => "a link's session doesn't say who opened it".to_owned(),
+                OwnerAsker::StandIn => "the stand-in can't make this decision".to_owned(),
+            }
+        }
+    };
+    let error = format!(
+        "only this boss's owner may change whether a protected repository can be released, from \
+         their own session on this computer or signed in with their own GitHub account: {who}"
+    );
+    Err((StatusCode::FORBIDDEN, Json(json!({ "error": error }))))
 }
 
 struct Hands(AppState);
@@ -242,13 +269,8 @@ pub(super) fn refresh(s: &AppState) {
 }
 
 async fn signed_in(profile: &crate::Profile, repo: &Repo) -> Result<GhApi> {
-    check_repo(repo)?;
-    let creds = github_for(profile, &repo.host, &repo.slug, &Cli::gh()).await?;
-    ensure!(
-        creds.host.eq_ignore_ascii_case(&repo.host),
-        "wrong GitHub host"
-    );
-    Ok(GhApi::new(creds))
+    check_repo(profile, repo)?;
+    crate::release_publish::repo_api(profile, repo).await
 }
 
 async fn look(s: &AppState, repo: &Repo) -> Result<()> {

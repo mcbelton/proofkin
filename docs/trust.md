@@ -564,6 +564,26 @@ owner turns the flow on for that repository
 - Each decision, an approval or a refusal, goes in the audit log with its reason, and an
   approval says that the policy gave it and no person did.
 
+## Releasing a protected repository
+
+([#4742](https://github.com/mcbelton/proofkin/issues/4742).) Releases of a protected
+repository such as `mcbelton/proofkin` are refused by default. The owner can lift the refusal
+for one linked repository on one boss, as
+[Releases](releases.md#releasing-a-protected-repository) describes.
+
+- **Only the owner can allow it:** by typing the repository's name at a terminal, or from
+  their own session in the web UI. A peer's message, a plan, a model, a
+  [lead session](lead-sessions.md) and a pull request can't, and the command refuses in the
+  shell of a model or of a check that Proofkin runs.
+- **It needs a role.** The profile's GitHub account must have the `admin` or `maintain` role
+  on the repository, which is checked again right before each tag and publication.
+- **It is kept by repository id, host and name, on that boss only.** A renamed repository, or
+  another one that took its name, doesn't inherit it, and no other boss gets it.
+- **It is read again before each write** of a release. Turning it off takes effect at once,
+  and a running release stops before its next write.
+- **The audit log records** who allowed it and who took it back, and when.
+- The flow's other gates are unchanged.
+
 ## Privacy
 
 - **What is kept, where, for how long and who can read it.** The data-handling tables:
