@@ -57,11 +57,17 @@ in **Plugins & tools**, shows its scope; hover it to read who it goes to and why
 says once that topics and skills from before scopes keep **Any peer** and that Microsoft 365
 labels still apply on top. Open a topic or a skill of yours to change it under **Sharing**:
 
-- one of the four scopes; for **Named peers**, the peers on your allowlist and the squads of
-  yours it goes to, besides your own peers;
-- for a topic, **Personal**, which picks **Private**, as saving makes it;
-- **Save sharing** sends only what changed, and says *Saving…* while it saves. A refusal shows
-  under the form, in the agent's words, keeping your choice; **Cancel** puts back what is saved.
+- one of the four scopes, in one row, with what the chosen one does under it; the same row is
+  in **New topic** ([the Knowledge page](web-ui.md)). **Import from Microsoft 365** doesn't ask
+  for a scope: open the imported topic to change it here. For **Named peers**, the peers on your
+  allowlist and the squads of yours it goes to, besides your own peers. **Filter peers and
+  squads** finds one by part of its name; those you picked stay in the list whatever the filter
+  says, and *Picked* names them all;
+- for a topic, **Personal**, beside the scopes, which picks **Private**, as saving makes it,
+  and says that the scope became **Private**;
+- **Save sharing** sends only what changed, and says *Saving…* while it saves. A refusal, or
+  what is still to pick, shows under the row in place of what the scope does, keeping your
+  choice; **Cancel** puts back what is saved.
 
 A built-in or plugin skill has no **Sharing** form: its dialog says it goes with every plan step
 that names it. The topic `owner-decisions` lists your decisions, each with **Edit decision** and

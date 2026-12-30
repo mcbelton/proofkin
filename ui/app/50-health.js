@@ -441,32 +441,38 @@ function topicTooLong(contextChars) {
 }
 
 /** A knowledge topic's text box, `id`, with its Markdown preview (ui/md-preview.js) and, as it
- * changes, the size the topic will keep, with a note when it is over what context= takes. New
+ * changes, the size the topic will keep, on the Markdown hint's line, with a note under it when
+ * it is over what context= takes. The box starts at 8 lines and grows with its text. New
  * topic writes a topic with it, and Edit changes one: `name` gives the topic's name, and `whole`
  * the whole topic, whose size it is, for the box's text. Returns `node`, to show, `input`, the
  * text box, whose value a script may set, and `size`, which counts again. */
 function topicEditor(id, name, whole) {
-  const input = el("textarea", { id, rows: "12", spellcheck: "true", "aria-describedby": `${id}-size` });
+  const input = el("textarea", { id, class: "topic-text", rows: "8", spellcheck: "true", "aria-describedby": `${id}-size` });
   const size = el("p", { class: "muted small", id: `${id}-size` });
   const long = el("p", { class: "warn-text small", id: `${id}-long`, role: "status" });
-  const node = el("div", { class: "field" }, el("label", { for: id, text: "Text" }), input, size, long);
+  const node = el("div", { class: "field" }, el("label", { for: id, text: "Text" }), input, long);
+  let sized = null;
   const show = () => {
     const text = whole(input.value);
     size.textContent = `Size: ${knowledgeChars(countChars(text))}`;
     const said = topicTooLong(topicContextChars(name(), text));
     // Said once as it goes over, not at every key.
     if (long.textContent !== said) long.textContent = said;
+    // Its rows grow the box where the stylesheet's field-sizing can't. Hidden (in its preview),
+    // its wraps can't be measured: the same text keeps the rows it had.
+    if (input.clientHeight || input.value !== sized) sizeChatQuestion(input, 8);
+    sized = input.value;
   };
-  mdPreview.attach(input, { name: "the topic", shown: "topic" }).onValue = show;
+  mdPreview.attach(input, { name: "the topic", shown: "topic", aside: size }).onValue = show;
   input.addEventListener("input", show);
   show();
   return { node, input, size: show };
 }
 
-/** Disables `form`'s fields, whose values a request sends, so that nothing typed meanwhile is
- * lost when it succeeds. Returns what enables them again. */
-function holdFields(form) {
-  const held = [...form.querySelectorAll("input, select, textarea")].filter((field) => !field.disabled);
+/** Disables `form`'s fields (those `fields` selects), whose values a request sends, so that
+ * nothing typed meanwhile is lost when it succeeds. Returns what enables them again. */
+function holdFields(form, fields = "input, select, textarea") {
+  const held = [...form.querySelectorAll(fields)].filter((field) => !field.disabled);
   for (const field of held) field.disabled = true;
   return () => {
     for (const field of held) field.disabled = false;
@@ -485,11 +491,14 @@ function kbNewWhole(text) {
 
 /** The New topic dialog's state: its text box and sharing fields (made with the dialog), whether
  * the owner chose a sharing (`shared`), whose sharing it shows (`like`, a topic that exists),
- * the refusal that shows until its field changes, a name the agent said is `taken`, whether it
- * is `saving`, what it `kept` from a save that failed once it was closed, and, once the topic is
- * saved, its `saved` name, answer and sharing. */
+ * the refusal that shows until its field changes, a name the agent said is `taken`, whether Save
+ * was pressed (`asked`), so that what is still empty is a problem too, whether it is `saving`,
+ * what it `kept` from a save that failed once it was closed, and, once the topic is saved, its
+ * `saved` name, answer and sharing. */
 function kbNew() {
-  kbNew.state ??= { shared: false, like: null, refused: null, taken: null, saving: false, kept: false, saved: null };
+  kbNew.state ??= {
+    shared: false, like: null, refused: null, taken: null, asked: false, saving: false, kept: false, saved: null,
+  };
   return kbNew.state;
 }
 
@@ -498,14 +507,15 @@ function kbNewSource() {
   return $("#kb-new-from").querySelector("input:checked")?.value ?? "write";
 }
 
-/** The field that holds the new topic's text, or says where it is. */
+/** The field that holds the new topic's text, or says where it is: for a file, Choose a file,
+ * as the file input itself isn't shown. */
 function kbNewSourceField() {
-  return { write: kbNew().editor.input, file: $("#kb-new-file"), link: $("#kb-new-link") }[kbNewSource()];
+  return { write: kbNew().editor.input, file: $("#kb-new-file-choose"), link: $("#kb-new-link") }[kbNewSource()];
 }
 
 /** What form field `field` holds now: the file picked, or the text typed. */
 function kbNewValue(field) {
-  return field.getAttribute("type") === "file" ? field.files?.[0] ?? null : field.value.trim();
+  return field.id === "kb-new-file-choose" ? $("#kb-new-file").files?.[0] ?? null : field.value.trim();
 }
 
 /** The topic called `name` that a new one would replace, if any. */
@@ -518,6 +528,58 @@ function showKbNewSource() {
   $("#kb-new-write").hidden = source !== "write";
   $("#kb-new-file-part").hidden = source !== "file";
   $("#kb-new-link-part").hidden = source !== "link";
+}
+
+/** Shows the file chosen for the new topic, by its name and size, with Remove; or none. */
+function showKbNewFile() {
+  const file = kbNewValue($("#kb-new-file-choose"));
+  $("#kb-new-file-chosen").replaceChildren(...(file ? [el("strong", { text: file.name }), `, ${bytesText(file.size)}`] : []));
+  $("#kb-new-file-remove").hidden = !file;
+}
+
+/** Wires New topic's drop area: Choose a file opens the picker, a file dropped there is chosen
+ * as if picked, and Remove takes it back. Each counts as an edit of Choose a file, the control
+ * that shows the file's problem and takes the focus; one that is too big says so at once. */
+function setUpKbNewFile() {
+  const dialog = $("#kb-new-dialog");
+  const input = $("#kb-new-file");
+  const choose = $("#kb-new-file-choose");
+  const area = $("#kb-new-drop");
+  const edited = () => {
+    showKbNewFile();
+    choose.dispatchEvent(new Event("input", { bubbles: true }));
+    checkKbNew(choose);
+  };
+  choose.addEventListener("click", () => input.click());
+  input.addEventListener("input", (e) => e.stopPropagation());
+  input.addEventListener("change", edited);
+  $("#kb-new-file-remove").addEventListener("click", () => {
+    input.value = "";
+    edited();
+    choose.focus();
+  });
+  const over = (on) => area.classList.toggle("image-drop", on);
+  const carriesFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
+  // The whole dialog takes the drag: beside the area, the browser would open the file in place
+  // of the page.
+  dialog.addEventListener("dragover", (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    const takes = area.contains(e.target) && !kbNew().saving;
+    e.dataTransfer.dropEffect = takes ? "copy" : "none";
+    over(takes);
+  });
+  area.addEventListener("dragleave", (e) => {
+    if (!e.relatedTarget || !area.contains(e.relatedTarget)) over(false);
+  });
+  dialog.addEventListener("drop", (e) => {
+    over(false);
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    if (!area.contains(e.target) || kbNew().saving || !e.dataTransfer.files.length) return;
+    input.files = e.dataTransfer.files;
+    edited();
+  });
 }
 
 /** Until the owner chooses, Sharing shows what the topic gets: Own peers for a new one, and for
@@ -533,14 +595,16 @@ function showKbNewSharing() {
   s.sharingNote.textContent = existing ? `Topic ${like} exists: this is its sharing now.` : "";
 }
 
-/** What is missing or wrong in the New topic form now (formReady), in its fields' order. */
+/** What is missing or wrong in the New topic form's fields now, in their order: [{ field, text,
+ * empty }], `empty` when nothing was given yet. No text starts with its field's name: each shows
+ * under its label. */
 function kbNewProblems() {
   const { refused } = kbNew();
   const nameField = $("#kb-new-name");
   const name = nameField.value.trim();
   const problems = [];
   if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/.test(name)) {
-    problems.push({ field: nameField, text: "Name the topic with letters, digits, '-', '_' and '.' (not starting with '.')." });
+    problems.push({ field: nameField, text: "Use letters, digits, '-', '_' and '.', not starting with '.'.", empty: !name });
   } else if (sharingDecisions("topic", name)) {
     problems.push({ field: nameField, text: `${name} is kept for the decisions Proofkin learns from you: choose another name.` });
   }
@@ -552,13 +616,132 @@ function kbNewProblems() {
       : value.size > 10 * 1024 * 1024 ? "This file is over 10 MB: choose a smaller one." : ""),
     link: () => (/^https?:\/\/\S+$/i.test(value) ? "" : "Give the whole address, starting with https:// or http://."),
   }[kbNewSource()]();
-  if (wrong) problems.push({ field, text: wrong });
+  if (wrong) problems.push({ field, text: wrong, empty: !value });
   // What the agent refused stands until its field changes.
   if (refused && kbNewValue(refused.field) === refused.value && [nameField, field].includes(refused.field)
     && !problems.some((p) => p.field === refused.field)) {
     problems[refused.field === nameField ? "unshift" : "push"]({ field: refused.field, text: refused.text });
   }
   return problems;
+}
+
+/** Shows the problem `text` of New topic's field `field` in place of its hint, which comes back
+ * as it is cleared (""): the field's description either way, and not live, as in fieldProblem. */
+function showKbNewProblem(field, text) {
+  const hint = $({
+    "kb-new-name": "#kb-new-name-hint",
+    "kb-new-text": "#kb-new-text-md-hint",
+    "kb-new-file-choose": "#kb-new-file-hint",
+    "kb-new-link": "#kb-new-link-hint",
+  }[field.id]);
+  const id = `${field.id}-problem`;
+  let node = document.getElementById(id);
+  if (!text && !node) return;
+  const [was, now] = text ? [hint.id, id] : [id, hint.id];
+  const said = (field.getAttribute("aria-describedby") ?? "").split(" ");
+  field.setAttribute("aria-describedby", said.map((t) => (t === was ? now : t)).join(" "));
+  hint.hidden = Boolean(text);
+  if (!text) {
+    node.remove();
+    field.removeAttribute("aria-invalid");
+    return;
+  }
+  if (!node) {
+    node = el("p", { class: "field-problem small", id, "data-problem-for": field.id });
+    hint.after(node);
+  }
+  node.textContent = text;
+  field.setAttribute("aria-invalid", "true");
+}
+
+/** Moves the focus to `field` of New topic, in the middle of what the dialog shows. */
+function goToKbNew(field) {
+  // First the focus, which brings the text box back from its preview.
+  field.focus();
+  field.scrollIntoView?.({ block: "center" });
+}
+
+/** Draws New topic's problems `list` (kbNewProblems), each by its field, clearing the others;
+ * with more than one, the sharing's own included, the footer says how many, politely, with a
+ * link to each ("2 problems: Name, Who gets it"). */
+function drawKbNewProblems(list) {
+  const s = kbNew();
+  for (const old of $("#kb-new-form").querySelectorAll("[data-problem-for]")) {
+    const field = document.getElementById(old.dataset.problemFor);
+    if (!list.some((p) => p.field === field)) showKbNewProblem(field, "");
+  }
+  for (const { field, text } of list) showKbNewProblem(field, text);
+  const places = list.map(({ field }) => ({ name: fieldLabelText(field), field: () => field }));
+  if (!s.saved && $("#kb-new-sharing-error").textContent) places.push({ name: "Who gets it", field: s.sharing.firstPick });
+  const count = `${places.length} problems: `;
+  const says = places.length > 1 ? count + places.map((p) => p.name).join(", ") : "";
+  const footer = $("#kb-new-problems");
+  // Said once, not at every key.
+  if (footer.textContent === says) return;
+  const links = places.map(({ name, field }) => el("a", {
+    href: `#${field().id || "kb-new-sharing"}`,
+    onclick: (e) => {
+      e.preventDefault();
+      goToKbNew(field());
+    },
+  }, name));
+  footer.replaceChildren(...(says ? [count, ...links.flatMap((link, i) => (i ? [", ", link] : [link]))] : []));
+}
+
+/** Checks again the fields of New topic that show a problem, and `field`, just left, if given.
+ * What is empty waits for Save. */
+function checkKbNew(field = null) {
+  const { asked } = kbNew();
+  const shown = [...$("#kb-new-form").querySelectorAll("[data-problem-for]")].map((n) => n.dataset.problemFor);
+  if (field) shown.push(field.id);
+  drawKbNewProblems(kbNewProblems().filter((p) => shown.includes(p.field.id) && (asked || !p.empty)));
+}
+
+/** Checks New topic as Save is pressed, all of it at once: whether it can be sent. The focus
+ * goes to the first problem. Once the topic is saved, only its sharing is left to check. */
+function kbNewReady() {
+  const s = kbNew();
+  s.asked = true;
+  const list = s.saved ? [] : kbNewProblems();
+  const shared = s.sharing.check();
+  drawKbNewProblems(list);
+  if (list.length || !shared) goToKbNew(list[0]?.field ?? s.sharing.firstPick());
+  return !list.length && shared;
+}
+
+/** Checks each field of New topic as it is left, unless the owner is on the way out: to Cancel,
+ * or to the question whether to discard. A field left by pressing the mouse is checked once the
+ * click is done, so that no message moves what is clicked. The sharing's fields are left
+ * together, and what they miss waits for Save, as an empty field does. */
+function watchKbNewLeaving() {
+  const dialog = $("#kb-new-dialog");
+  const sharing = $("#kb-new-sharing");
+  let pressed = false;
+  let left = null;
+  const check = () => {
+    const field = left;
+    left = null;
+    const at = document.activeElement;
+    const leaving = at === $("#kb-new-cancel") || (at && at !== document.body && !dialog.contains(at));
+    if (!field || at === field || leaving || !dialog.open || kbNew().saving || kbNew().saved) return;
+    if (!sharing.contains(field)) {
+      checkKbNew(field);
+    } else if (kbNew().asked && !sharing.contains(at)) {
+      kbNew().sharing.check();
+      checkKbNew();
+    }
+  };
+  dialog.addEventListener("mousedown", () => { pressed = true; }, { capture: true });
+  dialog.addEventListener("mouseup", () => {
+    pressed = false;
+    setTimeout(check, 0);
+  }, { capture: true });
+  dialog.addEventListener("focusout", (e) => {
+    if (![$("#kb-new-name"), kbNewSourceField()].includes(e.target) && !sharing.contains(e.target)) return;
+    left = e.target;
+    // Once the focus is where it goes.
+    if (!pressed) setTimeout(check, 0);
+  }, { capture: true });
 }
 
 /** Makes the New topic dialog's text box and sharing fields, once, and wires it up. */
@@ -569,36 +752,60 @@ function setUpKbNew() {
   $("#kb-new-write").replaceChildren(s.editor.node);
   s.sharing = sharingFields("topic", "kb-new-sharing");
   s.sharingNote = el("p", { class: "muted small", id: "kb-new-sharing-note", role: "status" });
-  s.sharingError = el("p", { class: "form-error", id: "kb-new-sharing-error", role: "alert" });
-  $("#kb-new-sharing").replaceChildren(s.sharingNote, ...s.sharing.nodes, s.sharingError);
-  $("#kb-new-sharing").addEventListener("change", () => {
-    s.shared = true;
-    s.sharingError.textContent = "";
-  });
+  $("#kb-new-sharing").replaceChildren(s.sharingNote, ...s.sharing.nodes);
+  $("#kb-new-sharing").addEventListener("change", () => { s.shared = true; });
   $("#kb-new-from").addEventListener("change", showKbNewSource);
+  setUpKbNewFile();
   $("#kb-new-name").addEventListener("input", () => {
     showKbNewSharing();
     s.editor.size();
   });
+  for (const type of ["input", "change"]) form.addEventListener(type, () => checkKbNew());
+  watchKbNewLeaving();
   form.addEventListener("submit", submitKbNew);
   form.hasUnsavedChanges = () => {
     if (s.saving) return false;
     if (s.saved) return Boolean(s.saved.sharingFailed);
-    return s.shared || [$("#kb-new-name"), s.editor.input, $("#kb-new-file"), $("#kb-new-link")].some((f) => Boolean(kbNewValue(f)));
+    return s.shared || [$("#kb-new-name"), s.editor.input, $("#kb-new-file-choose"), $("#kb-new-link")].some((f) => Boolean(kbNewValue(f)));
   };
   $("#kb-new-cancel").addEventListener("click", () => $("#kb-new-dialog").close());
+  $("#kb-new-another").addEventListener("click", () => {
+    emptyKbNew();
+    $("#kb-new-name").focus();
+  });
+  $("#kb-new-open").addEventListener("click", () => {
+    const { name } = s.saved;
+    $("#kb-new-dialog").close();
+    return openTopic(name);
+  });
   $("#kb-new-dialog").addEventListener("close", () => $("#kb-new-btn").focus({ preventScroll: true }));
 }
 
 /** Shows the whole New topic form (`stage` "form"), only its Sharing, for a topic saved without
- * it ("sharing"), or only what was done ("done"). */
+ * it ("sharing"), or only what was done, with Open topic and New topic ("done"). */
 function showKbNewStage(stage) {
   $("#kb-new-fields").hidden = stage !== "form";
   $("#kb-new-sharing").hidden = stage === "done";
   $("#kb-new-submit").hidden = stage === "done";
+  $("#kb-new-another").hidden = stage !== "done";
+  $("#kb-new-open").hidden = stage !== "done";
   $("#kb-new-submit").textContent = stage === "sharing" ? "Save sharing" : "Save topic";
   $("#kb-new-cancel").textContent = stage === "form" ? "Cancel" : "Close";
   $("#kb-new-dialog").dataset.discard = stage === "sharing" ? "the sharing you picked" : "this topic";
+}
+
+/** Empties the New topic form, for another topic. */
+function emptyKbNew() {
+  const s = kbNew();
+  $("#kb-new-form").reset();
+  s.editor.input.value = "";
+  Object.assign(s, { shared: false, like: undefined, refused: null, taken: null, asked: false, saved: null });
+  for (const id of ["#kb-new-result", "#kb-new-error"]) $(id).textContent = "";
+  showKbNewStage("form");
+  showKbNewSource();
+  showKbNewFile();
+  showKbNewSharing();
+  drawKbNewProblems([]);
 }
 
 /** Opens New topic: empty, unless it is still saving, or a save failed once it was closed and
@@ -606,16 +813,7 @@ function showKbNewStage(stage) {
 function openKbNew() {
   prepareDialog("#kb-new-dialog");
   const s = kbNew();
-  if (!s.saving && !s.kept) {
-    $("#kb-new-form").reset();
-    s.editor.input.value = "";
-    Object.assign(s, { shared: false, like: undefined, refused: null, taken: null, saved: null });
-    drawFormProblems($("#kb-new-form"), []);
-    for (const id of ["#kb-new-result", "#kb-new-error", "#kb-new-sharing-error"]) $(id).textContent = "";
-    showKbNewStage("form");
-    showKbNewSource();
-    showKbNewSharing();
-  }
+  if (!s.saving && !s.kept) emptyKbNew();
   s.kept = false;
   $("#kb-new-dialog").showModal();
   $("#kb-new-name").focus();
@@ -671,7 +869,7 @@ function showKbNewSaved() {
   const open = $("#kb-new-dialog").open;
   if (sharingFailed) {
     showKbNewStage("sharing");
-    if (open) s.sharingError.textContent = sharingFailed;
+    if (open) s.sharing.say(sharingFailed);
     else toast(`${sharingFailed} Open the topic to change its sharing.`, "error");
     return;
   }
@@ -703,13 +901,7 @@ async function submitKbNew(e) {
   s.refused = null;
   // The list may have changed since the name was typed.
   if (!s.saved) showKbNewSharing();
-  const ready = s.saved || formReady(form, kbNewProblems);
-  s.sharingError.textContent = s.sharing.missing();
-  if (!ready) return;
-  if (s.sharingError.textContent) {
-    s.sharing.firstPick().focus();
-    return;
-  }
+  if (!kbNewReady()) return;
   const choice = s.sharing.chosen();
   const name = $("#kb-new-name").value.trim();
   const source = kbNewSource();
@@ -728,7 +920,7 @@ async function submitKbNew(e) {
     if (!ok || !dialog.open) return;
   }
   const restore = markBusy(button, "Saving…");
-  const release = holdFields(form);
+  const release = holdFields(form, "input, select, textarea, #kb-new-drop button");
   s.saving = true;
   let refusal = null;
   try {
@@ -753,8 +945,8 @@ async function submitKbNew(e) {
     s.kept = !dialog.open;
     if (s.kept) {
       toast(`Topic ${name} wasn't saved: ${text}`, "error");
-      drawFormProblems(form, formProblemList(form, kbNewProblems));
-    } else if (refusal.field) formReady(form, kbNewProblems);
+      drawKbNewProblems(kbNewProblems());
+    } else if (refusal.field) kbNewReady();
     else if (focusLost()) button.focus();
     if (!refusal.taken) return;
   } else {
@@ -928,6 +1120,8 @@ function focusKbEdit() {
   const { editor, guide } = kbEdit();
   // Focusing the box puts it back from its preview, for a guide too.
   editor.input.focus();
+  // Only now that it shows can the lines its text wraps to be measured.
+  editor.size();
   editor.input.setSelectionRange(0, 0);
   editor.input.scrollTop = 0;
   if (guide) $("#kb-edit-monitor").focus();

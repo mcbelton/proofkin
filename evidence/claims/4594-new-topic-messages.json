@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "UI-NEW-TOPIC-MESSAGES-4594",
+      "area": "web ui",
+      "claim": "New topic, in the Knowledge panel (issue #4594), gives each field one message: a problem takes the place of the field's hint until it is fixed, is the field's description, and doesn't start with the field's label. A field is checked as it is left and on Save; one left empty waits for Save, one left by a press of the mouse is checked once the click is done, and nothing is checked on the way to Cancel, so closing needs one click. With more than one problem, who gets the topic included, the footer says how many in a polite status and links each (3 problems: Name, Text, Who gets it), and a link scrolls to its field and focuses it, bringing the text box back from its preview. In a real browser at 961 × 920 (the UX check, e2e/tests/kb-new-dialog.spec.mjs, in the light and the dark theme) a bad name says so as the field is left, two problems on Save are both linked with their fields shown above the buttons, and Personal says that the scope became Private.",
+      "tests": [
+        "ui::new_topic_checks_a_field_as_it_is_left_and_links_each_problem"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/kb-new-dialog.spec.mjs New topic at 961 × 920*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    },
+    {
+      "id": "UI-NEW-TOPIC-SAVED-4594",
+      "area": "web ui",
+      "claim": "Once New topic saved a topic (issue #4594), it says what was saved and offers Open topic, which closes the dialog and opens that topic, New topic, which starts an empty form shared with Own peers, and Close, which goes back to Knowledge with the topic listed. When its sharing is still to save, it offers only Save sharing and Close.",
+      "tests": [
+        "ui::new_topic_opens_what_it_saved_starts_another_or_closes"
+      ],
+      "live": [
+        {
+          "check": "e2e/tests/kb-new-dialog.spec.mjs New topic at 961 × 920*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

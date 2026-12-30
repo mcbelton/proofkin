@@ -45,7 +45,7 @@ const sandbox = Object.assign(loadApp({}), {
   fetch: (p, options) => fetch(base + p, options),
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
   state: {},
-  // The topic's text as the page shows it is Write / Preview's concern (md_preview.test.cjs).
+  // The topic's text as the page shows it is Edit / Preview's concern (md_preview.test.cjs).
   markdownShown: { topic: (text) => sandbox.el("div", { class: "md", text }) },
   stamp: (ms) => new Date(ms).toISOString(),
   console,

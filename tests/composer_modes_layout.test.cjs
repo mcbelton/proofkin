@@ -86,7 +86,7 @@ async function checkMode(page, mode, testInfo, expect) {
     await input.focus();
   }
   await tabTo(form.locator("#composer-images-add"));
-  if (mode === "develop") await tabTo(form.getByRole("radio", { name: "Write" }));
+  if (mode === "develop") await tabTo(form.getByRole("radio", { name: "Edit" }));
   else await tabTo(form.locator(`[popovertarget="${mode === "plan" ? "plan-options" : "task-tools"}"]`));
   await tabTo(form.locator(".composer-help"));
   if (mode !== "develop") await tabTo(form.locator("#send-btn"));
@@ -135,7 +135,7 @@ async function checkMode(page, mode, testInfo, expect) {
   } else {
     await form.getByRole("radio", { name: "Preview" }).click();
     await form.locator("#develop-input-preview").waitFor();
-    await form.getByRole("radio", { name: "Write" }).click();
+    await form.getByRole("radio", { name: "Edit" }).click();
     await input.waitFor();
     // A long reason wraps, its link in view. Set and measured at once: a live update puts the
     // seeded lead's own reason back.
