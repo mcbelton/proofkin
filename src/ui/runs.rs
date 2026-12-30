@@ -866,6 +866,7 @@ pub(super) async fn open_run_pull_request(
         output: None,
         started_ms: s.clock.ms(),
         finished_ms: None,
+        stopped_ms: None,
         plan: None,
         step: None,
         after: Vec::new(),
