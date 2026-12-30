@@ -122,6 +122,11 @@ function storageCases() {
   storage.map.set(key, JSON.stringify({ on: { is: ["gone", "done"] }, sort: "gone" }));
   assert.deepEqual(plain(F.paneFilterLoad(storage, key, SPEC)), { on: { is: ["done"] }, sort: "newest" },
     "a chip or sort the section no longer has is dropped");
+  // One it split into others stands for them, from the storage or an older link (#4602).
+  const split = { ...SPEC, renamed: { is: { ended: ["failed", "done"] } } };
+  storage.map.set(key, JSON.stringify({ on: { is: ["ended", "running"] }, sort: "newest" }));
+  assert.deepEqual(plain(F.paneFilterLoad(storage, key, split)), { on: { is: ["running", "failed", "done"] }, sort: "newest" });
+  assert.deepEqual(plain(F.paneFilterFromHash(split, "#tasks?is=ended").state.on), { is: ["failed", "done"] });
 
   const blocked = fakeStorage(true);
   assert.deepEqual(plain(F.paneFilterLoad(blocked, key, SPEC)), { on: {}, sort: "newest" }, "blocked storage: the defaults");

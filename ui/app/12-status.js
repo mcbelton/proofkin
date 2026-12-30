@@ -78,6 +78,19 @@ function statusOfTask(t) {
   return statusEntry(t.status) ? t.status : "waiting";
 }
 
+/** Whether the merge of step `t` is held and due (#4575): its pull request is ready, and the
+ * hold is all that keeps it from merging. The server's `state` says when a sign-off holds it
+ * too, which its progress doesn't tell the page. */
+function mergeHoldDue(t) {
+  return Boolean(t.paused?.merge && t.progress?.waiting === "merge" && statusOfTask(t) === "needs_you");
+}
+
+/** The pull request of step `t`, whose merge is held, in words: by its number once known. */
+function heldPullWords(t) {
+  const pull = t.progress?.pull ?? t.pull ?? t.card?.continuing_pull;
+  return pull ? `pull request #${pull.number}` : "its pull request";
+}
+
 /** The chip of status `key`: its icon and its word, in its colour, with `title` its tooltip. A
  * key the set doesn't have shows as Waiting, never as a word of its own. */
 function statusNode(key, title = undefined) {

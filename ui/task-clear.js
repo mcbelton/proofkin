@@ -6,10 +6,12 @@
 // the runs that resume it are one card, with one checkbox on its outer card, and clear
 // together (ui/plan-family.js). While the section's filters or the pane's find hide some cards
 // (ui/task-groups.js), Select failed, Select all finished and Clear finished act on the cards
-// shown and say how many are hidden. Clearing is recoverable, so each clear runs at once and
-// offers Undo under the Tasks head while the agent keeps what it cleared (#2672). The pure
-// helpers at the top are tested in node (tests/task_clear.test.cjs); the rest uses app.js
-// helpers ($, el, api, toast, busyButton, offerUndo, stamp, state, renderTasks) when it runs.
+// shown and say how many are hidden. They go by how each card's work ended, whichever group holds
+// it (#4602): a failed one can be in Needs you, Failed or Ended before today. Clearing is
+// recoverable, so each clear runs at once and offers Undo under the Tasks head while the agent
+// keeps what it cleared (#2672). The pure helpers at the top are tested in node
+// (tests/task_clear.test.cjs); the rest uses app.js helpers ($, el, api, toast, busyButton,
+// offerUndo, stamp, state, renderTasks) when it runs.
 "use strict";
 
 /** The plans and tasks ticked to clear, by key: "plan:ID" or "task:ID". */

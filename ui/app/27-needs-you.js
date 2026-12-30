@@ -22,9 +22,12 @@ function needsYouTaskWhy(t) {
   if (t.status !== "running" && t.status !== "waiting") return null;
   const p = t.progress ?? {};
   const since = t.waiting_since_ms ?? p.since_ms ?? t.started_ms ?? null;
-  if (p.waiting === "merge" && t.paused?.merge) {
+  if (mergeHoldDue(t)) {
     const by = t.paused.merge.by;
-    return { rank: 0, why: `Its merge is held${by ? ` by ${by}` : ""}: release the hold to merge it`, since_ms: t.paused.merge.at_ms ?? since };
+    return {
+      rank: 0, since_ms: t.paused.merge.at_ms ?? since,
+      why: `Merge held: ${heldPullWords(t)} is ready to merge. ${by ? `Held by ${by}: release` : "Release"} the hold to merge it`,
+    };
   }
   if (t.status !== "running") return null;
   if (p.needs?.cause) return { rank: 1, why: p.needs.cause, since_ms: since };
