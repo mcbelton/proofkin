@@ -48,7 +48,7 @@ function checkFirstView(scale, { live = false } = {}) {
       "cancelled", "plan:2677", "plan:2667", "plan:2661", "task:2659", "ended-earlier",
     ]);
   assert.equal(list.querySelectorAll("*").length, small ? 313 : 328, "Tasks elements");
-  const elements = live ? (small ? 2148 : 2162) : (small ? 1805 : 1820);
+  const elements = live ? (small ? 2150 : 2164) : (small ? 1807 : 1822);
   assert.equal(document.getElementsByTagName("*").length, elements, "first view elements");
 }
 

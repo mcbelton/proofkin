@@ -74,15 +74,18 @@ pub(super) async fn run_pull_request_ci(
 #[serde(deny_unknown_fields)]
 pub(super) struct AddressPullRequestReviews {
     pr: String,
-    #[serde(default, deserialize_with = "review_files")]
+    #[serde(default, deserialize_with = "given")]
     allow: Option<Vec<String>>,
+    /// The owner's note to post first in a review thread a bot opened (#4455).
+    #[serde(default, deserialize_with = "given")]
+    reply: Option<crate::pulls::retry::ReviewReply>,
 }
 
 // Only an omitted field means an ordinary ask. In particular, don't treat null as one.
-fn review_files<'de, D: serde::Deserializer<'de>>(
+fn given<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<Vec<String>>, D::Error> {
-    Vec::deserialize(deserializer).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn grant_review_round(
@@ -99,7 +102,8 @@ fn grant_review_round(
 
 /// Address review comments on a pull request step's card (#1388): asks the live step
 /// following pull request `pr` to run a review round now on every open review thread its
-/// rounds act on, the ones it declined included.
+/// rounds act on, the ones it declined included. With `reply`, it first posts the owner's note
+/// in a review thread a bot opened, which hands that thread to the round (#4455).
 pub(super) async fn address_pull_request_reviews(
     State(s): State<AppState>,
     req: Request,
@@ -111,6 +115,21 @@ pub(super) async fn address_pull_request_reviews(
     let Json(ask) = Json::<AddressPullRequestReviews>::from_request(req, &s)
         .await
         .map_err(|error| bad_request(error.body_text()))?;
+    if let Some(reply) = ask.reply {
+        let profile = s.info.profile.reload().map_err(internal)?;
+        let asker = plan_controls::OwnerAsker::identify(&s, local, caller).await?;
+        let owner = review_owner(&asker, &profile, "reply in a review thread as its owner")?;
+        let allow = ask.allow.unwrap_or_default();
+        let pull = crate::pulls::retry::reply_and_address(
+            &profile, &s.agent, &ask.pr, reply, &allow, &owner,
+        )
+        .await
+        .map_err(|error| bad_request(crate::redact::redact(&format!("{error:#}")).0))?;
+        return Ok(Json(json!({ "message": format!(
+            "Replied in the review thread, and asked the pull request step for #{} to address \
+             its review comments.", pull.number
+        ) })));
+    }
     let pull = if let Some(allow) = ask.allow {
         let asker = plan_controls::OwnerAsker::identify(&s, local, caller).await?;
         grant_review_round(&s.profile_now(), &asker, &ask.pr, &allow, &s.agent.peers())?
@@ -131,8 +150,13 @@ pub(super) struct MarkHandled {
     note: Option<String>,
 }
 
-fn review_owner(asker: &plan_controls::OwnerAsker, profile: &Profile) -> Result<String, ApiError> {
-    let by = asker.require_owner("mark review threads handled")?;
+/// The owner's name on a decision about review threads; only they may do such an `action`.
+fn review_owner(
+    asker: &plan_controls::OwnerAsker,
+    profile: &Profile,
+    action: &str,
+) -> Result<String, ApiError> {
+    let by = asker.require_owner(action)?;
     Ok(if by == "you" {
         profile
             .github_com_user()
@@ -156,7 +180,7 @@ pub(super) async fn mark_handled(
     let caller = req.extensions().get::<sessions::Caller>().cloned();
     let profile = s.info.profile.reload().map_err(internal)?;
     let asker = plan_controls::OwnerAsker::identify(&s, local, caller).await?;
-    let owner = review_owner(&asker, &profile)?;
+    let owner = review_owner(&asker, &profile, "mark review threads handled")?;
     let Json(ask) = Json::<MarkHandled>::from_request(req, &s)
         .await
         .map_err(|error| bad_request(error.body_text()))?;
@@ -2512,7 +2536,7 @@ mod tests {
             OwnerAsker::LinkSession,
             OwnerAsker::StandIn,
         ] {
-            let (status, Json(body)) = review_owner(&asker, profile).unwrap_err();
+            let (status, Json(body)) = review_owner(&asker, profile, "decide").unwrap_err();
             assert_eq!(status, StatusCode::FORBIDDEN);
             assert!(
                 body["error"]
@@ -2522,7 +2546,30 @@ mod tests {
             );
         }
         let owner = owner_asker(false, Some("Boss"), Some("boss"));
-        assert_eq!(review_owner(&owner, profile).unwrap(), "Boss");
+        assert_eq!(review_owner(&owner, profile, "decide").unwrap(), "Boss");
+        boss.agent.shutdown().await;
+    }
+
+    /// #4455: a remote link doesn't identify its user, so it posts nothing in the owner's name.
+    #[tokio::test]
+    async fn only_the_plan_owner_can_reply_in_a_review_thread_with_address_reviews() {
+        let boss = super::super::images::tests::boss().await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/pr/address-reviews")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"pr":"7","reply":{"thread":"fix","note":"Fix it."}}"#,
+            ))
+            .unwrap();
+        let (status, Json(body)) =
+            address_pull_request_reviews(State(boss.server.shared.clone()), req)
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("only the plan's owner may reply in a review thread"));
+        assert!(error.contains("link"), "{error}");
         boss.agent.shutdown().await;
     }
 

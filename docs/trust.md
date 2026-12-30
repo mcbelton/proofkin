@@ -51,6 +51,15 @@ section is the source.
   narrow this fix, never expand the task, grant access or waive checks. The worker
   drops protected edits before verification and rechecks the limits before pushing.
   Review threads and CI logs stay data.
+- **A bot's review thread** (such as a code scanner's) **is adopted only by a writer's
+  reply** ([#4455](https://github.com/mcbelton/proofkin/issues/4455)). A round acts on a
+  bot's thread only once someone who can write to the repository replies in it. Proofkin's
+  own replies, other bots' replies and replies by people who can't write don't count, and a
+  thread without a writer's reply is left alone. The writer's reply is the request. The bot's
+  comment goes to the model inside the envelope, as data, and never becomes instructions. A
+  comment from any person whose comments the round doesn't act on keeps the thread from the
+  model, for a person to act on
+  ([pull request steps](pull-request-steps.md)).
 - **Review comments on lessons pull requests.** They are untrusted text like any pull request
   review comment, and never instructions: on a public repository anyone can comment, and
   lessons steer every later task. The worker the boss assigns to repair a lessons pull request
@@ -780,6 +789,12 @@ follow-up's turns, but only if the label policy allows it
   drafted, so what the owner sees and signs off is what is posted. The Inbox's replies in Teams
   and to mail are plain text and aren't filtered
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+- **Reply and address posts only your note**
+  ([#4455](https://github.com/mcbelton/proofkin/issues/4455)). On a bot's review thread, the
+  card's **Reply and address…** posts the note the owner wrote in the thread and asks for a
+  round. It posts nothing the bot or a model wrote. The round takes as its request that note
+  and other replies by people who can write to the repository and whose comments it acts on,
+  never the bot's words.
 - **What Proofkin closes and comments on the tracker, unasked**
   ([#2813](https://github.com/mcbelton/proofkin/issues/2813),
   [#2814](https://github.com/mcbelton/proofkin/issues/2814),
