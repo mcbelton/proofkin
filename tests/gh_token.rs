@@ -62,6 +62,21 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Issue #4670: agents that start at once run the fake gh while others are told where it is, so
+/// that must not write it again.
+#[test]
+fn telling_an_agent_where_the_fake_gh_is_leaves_its_programs_as_they_were_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = ExpiringGh::new(dir.path());
+    let programs = || [gh.env()[0].1.clone(), gh.git()];
+    for program in programs() {
+        assert!(program.is_file(), "{}", program.display());
+        fs::write(program, "as it was").unwrap();
+    }
+    for program in programs() {
+        assert_eq!(fs::read_to_string(program).unwrap(), "as it was");
+    }
+}
 #[test]
 fn agents_that_read_one_account_at_once_renew_its_sign_in_once() {
     if read_as_told() {

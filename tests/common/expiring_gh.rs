@@ -72,6 +72,10 @@ impl ExpiringGh {
                 "push_fails_after_s": 0,
             }),
         );
+        // Once, before anything runs them: Linux refuses to write a program while it runs, and
+        // one being written can't be run (#4670).
+        gh.write_launcher("gh", "");
+        gh.write_launcher("git", "fake git ");
         gh
     }
 
@@ -159,7 +163,7 @@ impl ExpiringGh {
         let home = self.dir.join("home");
         let tmp = self.dir.join("tmp");
         vec![
-            ("PROOFKIN_GH", self.launcher("gh", "")),
+            ("PROOFKIN_GH", self.launcher("gh")),
             ("PROOFKIN_HOME", home.join(".proofkin")),
             ("GH_CONFIG_DIR", home.join("gh")),
             ("HOME", home.clone()),
@@ -172,33 +176,36 @@ impl ExpiringGh {
 
     /// A git, for `PROOFKIN_GIT`, whose pushes GitHub takes with this gh's tokens alone.
     pub fn git(&self) -> PathBuf {
-        self.launcher("git", "fake git ")
+        self.launcher("git")
     }
 
-    /// A program `name` that runs the script with `first` before its own arguments.
-    fn launcher(&self, name: &str, first: &str) -> PathBuf {
+    /// The program `name` that [`Self::new`] wrote.
+    fn launcher(&self, name: &str) -> PathBuf {
+        let file = if cfg!(windows) {
+            format!("{name}.cmd")
+        } else {
+            name.to_owned()
+        };
+        self.dir.join("bin").join(file)
+    }
+
+    /// Writes the program `name`, which runs the script with `first` before its own arguments.
+    fn write_launcher(&self, name: &str, first: &str) {
         let (program, prefix) = self.command();
         let [script, dir] = prefix.try_into().unwrap();
         let program = program.display();
-        let (file, run) = if cfg!(windows) {
-            (
-                format!("{name}.cmd"),
-                format!("@{program} \"{script}\" \"{dir}\" {first}%*\r\n"),
-            )
+        let run = if cfg!(windows) {
+            format!("@{program} \"{script}\" \"{dir}\" {first}%*\r\n")
         } else {
-            (
-                name.to_owned(),
-                format!("#!/bin/sh\nexec {program} '{script}' '{dir}' {first}\"$@\"\n"),
-            )
+            format!("#!/bin/sh\nexec {program} '{script}' '{dir}' {first}\"$@\"\n")
         };
-        let launcher = self.dir.join("bin").join(file);
+        let launcher = self.launcher(name);
         fs::write(&launcher, run).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        launcher
     }
 
     pub fn report(&self) -> Report {
