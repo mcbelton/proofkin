@@ -3,7 +3,7 @@
 //! A CLI keeps the token it started with until it ends. The GitHub CLI says nothing of a
 //! token's expiry, but renews one that has expired or soon will before it gives it: so a token
 //! that isn't the CLI's own is the sign that new runs need another CLI. A run whose credentials
-//! are refused all the same goes on once on another CLI, in its session if that can be resumed.
+//! are refused all the same goes on once on another CLI, in its session unless that is gone.
 //! Runs under way keep the CLI they are on, which ends with the last of them.
 
 use std::sync::Arc;
@@ -100,6 +100,16 @@ pub(super) fn refuses_credentials(error: &copilot_sdk::Error) -> bool {
 pub(super) fn credentials_refused(error: &anyhow::Error) -> bool {
     error.downcast_ref().is_some_and(refuses_credentials)
 }
+
+/// Whether `error`, the CLI's reply about a session, says that it has no such session.
+pub(super) fn lost_session(error: &copilot_sdk::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    !error.is_transport_failure() && text.contains("session not found")
+}
+
+/// How often a session is resumed before its run fails.
+pub(super) const RESUME_TRIES: usize = 3;
+pub(super) const RESUME_RETRY: Duration = Duration::from_millis(200);
 
 /// The options that resume session `id` with those a new one would get.
 pub(super) fn resume_options(id: SessionId, new: CreateSessionOptions) -> ResumeSessionOptions {
@@ -237,8 +247,8 @@ impl SdkExecutor {
         let current = copilot.get();
         let usable =
             !current.is_frozen() && refused.is_none_or(|refused| !Arc::ptr_eq(refused, &current));
-        if let Some(refused) = refused {
-            crate::gh_auth::refused(&refused.token);
+        if refused.is_some() {
+            crate::gh_auth::refused();
         }
         // Read only now: a token from before the wait may be older than the current CLI's.
         let creds = match source.gh_credentials().await {
@@ -418,9 +428,7 @@ mod tests {
             let gh = ExpiringGh::new(dir.path());
             gh.sign_in(HOST, LOGIN, lifetime);
             let (program, prefix) = gh.command();
-            let cli = GhCli::with_program(program, prefix)
-                .with_locks(gh.locks())
-                .with_reuse(std::time::Duration::ZERO);
+            let cli = GhCli::with_program(program, prefix).with_locks(gh.locks());
             let folder = dir.path().join("work");
             std::fs::create_dir(&folder).unwrap();
             let github = GitHub::default();
@@ -524,7 +532,7 @@ mod tests {
         until(|| agent.github.closed() == BTreeSet::from([old.clone()])).await;
     }
 
-    /// The run goes on in its session, without its task again; or, if that can't be resumed,
+    /// The run goes on in its session, without its task again; or, if that is gone,
     /// from the start in the same folder; or, refused before it had a session, with a first one.
     #[tokio::test]
     async fn a_token_refused_in_the_middle_of_a_run_is_recovered_once() {
@@ -600,6 +608,73 @@ mod tests {
                 assert_eq!(asked.len(), 1);
             }
         }
+    }
+
+    /// The session is still there, with what the task did, so the task isn't given to another.
+    #[tokio::test]
+    async fn a_session_that_cant_be_resumed_for_now_never_starts_its_task_again() {
+        for (failures, resumes, goes_on) in [(1, 2, true), (usize::MAX, RESUME_TRIES, false)] {
+            let agent = Agent::new(Some(HOUR), true).await;
+            let renew = async {
+                until(|| agent.github.asked().len() == 1).await;
+                agent.github.fail_resumes(failures);
+                agent.expire();
+                agent.github.let_go();
+            };
+            let prompt = format!("mend the roof {HOLDS}");
+            let (ran, ()) = tokio::join!(agent.run(&prompt), renew);
+            let opened = agent.github.opened(&agent.token());
+            assert_eq!(opened, vec!["session.resume"; resumes]);
+            let asked = agent.github.asked();
+            if goes_on {
+                assert_eq!(ran.unwrap(), "done");
+                assert_eq!(asked.len(), 2);
+                assert_eq!(asked[1].prompt, GO_ON);
+            } else {
+                let error = format!("{:#}", ran.unwrap_err());
+                let told = "resuming the Copilot session: ";
+                assert!(error.starts_with(told), "{error}");
+                assert_eq!(asked.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_is_resumed_without_the_effort_its_model_refuses() {
+        let agent = Agent::new(Some(HOUR), true).await;
+        let mut task = LlmTask::new(Provider::Copilot, format!("mend the roof {HOLDS}"));
+        task.effort = Some("high".to_owned());
+        let ctx = TaskContext::new(Access::ReadOnly, agent.folder());
+        let renew = async {
+            until(|| agent.github.asked().len() == 1).await;
+            agent.github.refuse_efforts();
+            agent.expire();
+            agent.github.let_go();
+        };
+        let (ran, ()) = tokio::join!(agent.executor.execute(&task, &ctx), renew);
+        assert_eq!(ran.unwrap().output, "done");
+        let opened = agent.github.opened(&agent.token());
+        assert_eq!(opened, ["session.resume", "session.resume"]);
+        assert_eq!(agent.github.asked()[1].prompt, GO_ON);
+    }
+
+    /// The first CLI's list is refused, so only the other one's says which tier that is.
+    #[tokio::test]
+    async fn a_run_whose_models_list_is_refused_keeps_its_context_window() {
+        let agent = Agent::new(None, true).await;
+        let old = agent.token();
+        agent.github.refuse(&old);
+        let mut task = LlmTask::new(Provider::Copilot, "paint the door");
+        task.model = Some(SEES_TOO.to_owned());
+        task.context_window = Some("max".to_owned());
+        let ctx = TaskContext::new(Access::ReadOnly, agent.folder());
+        let (ran, ()) = tokio::join!(agent.executor.execute(&task, &ctx), agent.sign_in_after(1));
+        let context = ran.unwrap().context.unwrap();
+        assert_eq!(context.tier.as_deref(), Some("long_context"));
+        assert_eq!(agent.github.opened(&old), ["models.list"]);
+        let opened = agent.github.opened(&agent.token());
+        assert_eq!(opened, ["models.list", "session.create"]);
+        assert_eq!(agent.github.asked().len(), 1);
     }
 
     #[tokio::test]

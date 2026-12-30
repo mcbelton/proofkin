@@ -11,8 +11,7 @@
 //!
 //! It is also where the agent asks gh for a token: [`read_token`], each time it uses one, as
 //! gh may have renewed the sign-in or signed the account in again since (issue #4634). Callers
-//! in one process share gh's answer for up to 30 seconds ([`shared`]); one GitHub refuses is
-//! dropped at once ([`refused`]).
+//! in one process that wait at the same time share gh's answer ([`shared`]), and none is kept.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -36,6 +35,7 @@ mod asking;
 mod shared;
 
 pub use asking::finish_before_exit;
+pub(crate) use asking::finish_before_service_ends;
 use asking::{Renews, Said, ask};
 use shared::{Done, Joined, KEPT_FOR, Shared};
 
@@ -138,8 +138,8 @@ pub struct Started {
     pub kill: oneshot::Sender<()>,
 }
 
-/// An account's token, as gh gave it at most 30 seconds ago. Use it and drop it: gh may give
-/// another the next time. Its `Debug` hides it.
+/// An account's token, as gh gave it. Use it and drop it: gh may give another the next time.
+/// Its `Debug` hides it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GhToken(String);
 
@@ -218,8 +218,8 @@ impl NoToken {
 
 /// The token of `login`'s sign-in to `host`, from gh, for one use. Ask again for the next: gh
 /// renews an expired sign-in before it answers, and keeps the new one itself. It works the
-/// same with a gh or a sign-in that never renews. An answer is given again for up to 30
-/// seconds; when GitHub refuses the token, say so with [`refused`] and ask once more.
+/// same with a gh or a sign-in that never renews. Callers at the same time share one answer;
+/// when GitHub refuses the token, say so with [`refused`] and ask once more.
 ///
 /// It blocks while gh answers; async code uses [`GhCli::token`].
 pub fn read_token(host: &str, login: &str) -> Result<GhToken, NoToken> {
@@ -236,17 +236,14 @@ struct Asker {
     account: Option<(String, String)>,
 }
 
-static TOKENS: LazyLock<Shared<Asker, GhToken>> = LazyLock::new(Shared::default);
-static SIGNED_IN: LazyLock<Shared<Asker, Vec<GhAccount>>> = LazyLock::new(Shared::default);
+static TOKENS: LazyLock<Shared<Asker, GhToken>> = LazyLock::new(|| Shared::keeping(Duration::ZERO));
+static SIGNED_IN: LazyLock<Shared<Asker, Vec<GhAccount>>> =
+    LazyLock::new(|| Shared::keeping(KEPT_FOR));
 
-/// GitHub refused `token`: the next caller has gh asked again.
-pub fn refused(token: &str) {
-    refused_where(|kept| kept == token);
-}
-
-/// [`refused`] for the token that `is_it` tells.
-pub(crate) fn refused_where(is_it: impl Fn(&str) -> bool) {
-    TOKENS.forget_kept(|kept| is_it(kept.as_str()));
+/// GitHub refused a token: later callers get what a gh that starts after now says, not the
+/// answer of one that runs already, which may have read the refused token.
+pub fn refused() {
+    TOKENS.forget_begun();
 }
 
 impl Asker {
@@ -376,8 +373,6 @@ pub struct GhCli {
     locks: PathBuf,
     /// How long a caller waits for a token or the accounts.
     wait: Duration,
-    /// How old an answer given again may be.
-    reuse: Duration,
 }
 
 impl Default for GhCli {
@@ -398,7 +393,6 @@ impl GhCli {
             program,
             prefix,
             wait: ANSWER_WAIT,
-            reuse: KEPT_FOR,
         }
     }
 
@@ -412,14 +406,6 @@ impl GhCli {
     /// past it.
     pub fn with_wait(mut self, wait: Duration) -> Self {
         self.wait = wait;
-        self
-    }
-
-    /// With an answer given again only if gh gave it less than `reuse` ago: zero for a test that
-    /// moves its fake's clock. Callers at the same time share one all the same.
-    #[cfg(test)]
-    pub(crate) fn with_reuse(mut self, reuse: Duration) -> Self {
-        self.reuse = reuse;
         self
     }
 
@@ -467,7 +453,7 @@ impl GhCli {
         TOKENS
             .join(
                 self.asker(account),
-                self.reuse,
+                Duration::ZERO,
                 ask,
                 move |said| token_in(said, &host, Some(&login)),
                 Box::new(waiter),
@@ -500,7 +486,7 @@ impl GhCli {
         };
         let joined = SIGNED_IN.join(
             self.asker(None),
-            self.reuse.min(max_age),
+            max_age,
             ask,
             |said| accounts_in(&said).map_err(NoToken::NotRun),
             Box::new(move |accounts| {
@@ -1188,12 +1174,9 @@ mod tests {
     use super::expiring_gh::ExpiringGh;
     use super::*;
 
-    /// It keeps no answer, as the fake's clock moves on at once.
     fn cli(fake: &ExpiringGh) -> GhCli {
         let (program, prefix) = fake.command();
-        GhCli::with_program(program, prefix)
-            .with_locks(fake.locks())
-            .with_reuse(Duration::ZERO)
+        GhCli::with_program(program, prefix).with_locks(fake.locks())
     }
 
     /// Waits until no renewal of `fake` runs, and says what it counted.

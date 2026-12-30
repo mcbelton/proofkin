@@ -1131,12 +1131,21 @@ pub fn home_is_the_accounts() -> bool {
 }
 
 fn standard_data_roots() -> Result<(PathBuf, PathBuf)> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .context("cannot find the home directory; set PROOFKIN_HOME")?;
-    Ok((
-        Path::new(&home).join(".proofkin"),
-        Path::new(&home).join(".p2pagents"),
-    ))
+    let home = user_home()?;
+    Ok((home.join(".proofkin"), home.join(".p2pagents")))
+}
+
+fn user_home() -> Result<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .context("cannot find the home directory; set PROOFKIN_HOME")
+}
+
+/// The folder of the locks of the user's gh (see [`crate::gh_auth`]). It is beside the Proofkin
+/// home, not in it: that can change from `~/.p2pagents` to `~/.proofkin` while agents run, and
+/// making the second for the locks would hide the first.
+pub(crate) fn gh_locks_root() -> Result<PathBuf> {
+    Ok(user_home()?.join(".proofkin-gh-locks"))
 }
 
 /// `current`, unless only `legacy` (its name before the rename) exists: existing
@@ -2882,14 +2891,10 @@ impl Profile {
             bail!("digital workers use their owner's GitHub account");
         }
         let read = || crate::gh_auth::read_token(host, user);
-        let token = read()?;
-        let mut login = github_login(token.as_str(), host);
+        let mut login = github_login(read()?.as_str(), host);
         if login.is_none() {
-            crate::gh_auth::refused(token.as_str());
-            let another = read()?;
-            if another != token {
-                login = github_login(another.as_str(), host);
-            }
+            crate::gh_auth::refused();
+            login = github_login(read()?.as_str(), host);
         }
         let login =
             login.with_context(|| format!("GitHub didn't accept {user}'s token on {host}"))?;

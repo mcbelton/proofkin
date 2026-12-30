@@ -859,9 +859,14 @@ pub fn kept_github_accounts(profile: &Profile) -> Result<Vec<Connected>> {
 }
 
 /// The token of an account a repository on `host` was connected to, for calls to `host` that
-/// are about no repository: of an account gh (`cli`) signed in if there is one, else a
-/// repository's own token. `None`: no repository there has an account whose token can be read.
-pub(crate) async fn github_token_on(profile: &Profile, host: &str, cli: &Cli) -> Option<String> {
+/// are about no repository, and whether it is gh's: of an account gh (`cli`) signed in if there
+/// is one, else a repository's own token. `None`: no repository there has an account whose token
+/// can be read.
+pub(crate) async fn github_token_on(
+    profile: &Profile,
+    host: &str,
+    cli: &Cli,
+) -> Option<(String, bool)> {
     let owner = profile.account_profile().ok()?;
     let mut kept = kept_github_accounts(&owner).ok()?;
     kept.retain(|kept| kept.repo.host.eq_ignore_ascii_case(host));
@@ -869,7 +874,7 @@ pub(crate) async fn github_token_on(profile: &Profile, host: &str, cli: &Cli) ->
     let store = OsCredentialStore::new(owner);
     for Connected { repo, account } in &kept {
         if let Ok(token) = token(repo, account, &store, cli).await {
-            return Some(token);
+            return Some((token, !account.keeps_token()));
         }
     }
     None

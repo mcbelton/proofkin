@@ -371,8 +371,6 @@ async fn a_forwards_token_mark_changes_when_gh_renews_its_accounts_token() {
         assert_eq!(runner.token_mark(slug).await, first);
 
         gh.pass(3600);
-        // An answer is given again for up to 30 s.
-        crate::gh_auth::refused(&token);
         let renewed = runner.token_mark(slug).await;
         assert!(renewed.is_some() && renewed != first);
         let next = runner.forward(slug, "push").await.unwrap().token_mark;
@@ -380,7 +378,6 @@ async fn a_forwards_token_mark_changes_when_gh_renews_its_accounts_token() {
 
         gh.refuse(HOST, login);
         gh.pass(3600);
-        crate::gh_auth::refused(&gh.kept_token(HOST, login));
         assert_eq!(runner.token_mark(slug).await, None);
     }
     assert_eq!(gh.report().no_refresh, 0);

@@ -257,6 +257,11 @@ impl GithubLookup {
     /// sign in there, else that of an account they connected a repository there with (#4424).
     /// github.com answers without a sign-in, so it gets only the owner's own.
     pub async fn token(&self, host: &str) -> Option<String> {
+        self.sign_in(host).await.map(|(token, _)| token)
+    }
+
+    /// [`Self::token`], and whether it is gh's, which is asked again once GitHub refuses it.
+    async fn sign_in(&self, host: &str) -> Option<(String, bool)> {
         let (profile, asked) = (self.profile.clone(), host.to_owned());
         let (profile, own) = tokio::task::spawn_blocking(move || {
             let profile = profile.reload().ok()?;
@@ -276,7 +281,8 @@ impl GithubLookup {
         if let Some(credentials) = own
             && let Ok(token) = credentials.token().await
         {
-            return Some(token);
+            let from_gh = matches!(credentials.token, crate::github::AccountToken::Gh(_));
+            return Some((token, from_gh));
         }
         if host.eq_ignore_ascii_case(DEFAULT_GITHUB_HOST) {
             return None;
@@ -291,18 +297,15 @@ impl GithubLookup {
         account: &GithubAccount,
         path: &str,
     ) -> Result<(u16, String, bool), String> {
-        let token = self.token(&account.host).await;
+        let (token, from_gh) = self.sign_in(&account.host).await.unzip();
         let answer = self.get_with(account, path, token.as_deref()).await?;
-        if answer.0 != 401 {
+        if answer.0 != 401 || from_gh != Some(true) {
             return Ok(answer);
         }
-        let Some(token) = token else {
-            return Ok(answer);
-        };
-        crate::gh_auth::refused(&token);
+        crate::gh_auth::refused();
         match self.token(&account.host).await {
-            Some(another) if another != token => self.get_with(account, path, Some(&another)).await,
-            _ => Ok(answer),
+            Some(token) => self.get_with(account, path, Some(&token)).await,
+            None => Ok(answer),
         }
     }
 

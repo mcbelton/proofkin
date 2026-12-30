@@ -145,8 +145,14 @@ fn agents_with_other_proofkin_homes_share_the_locks_of_the_users_gh() {
         .env()
         .into_iter()
         .find(|(name, _)| *name == "PROOFKIN_GH");
-    let programs = [("one", "node".into()), ("two", script.unwrap().1)];
-    for (name, program) in programs {
+    let script = script.unwrap().1;
+    // The user's own home has the name from before the rename, then both.
+    let programs = [
+        ("one", "node".into(), ".p2pagents"),
+        ("two", script, ".proofkin"),
+    ];
+    for (name, program, user_home) in programs {
+        fs::create_dir_all(user.join(user_home)).unwrap();
         let home = dir.path().join(name);
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
@@ -160,11 +166,12 @@ fn agents_with_other_proofkin_homes_share_the_locks_of_the_users_gh() {
             .unwrap();
         assert!(status.success());
         assert!(!home.join("gh-locks").exists());
-        let locks = fs::read_dir(user.join(".proofkin").join("gh-locks")).unwrap();
+        assert_eq!(fs::read_dir(user.join(user_home)).unwrap().count(), 0);
+        let locks = user.join(".proofkin-gh-locks");
         // The account's, and the one over every account.
-        assert_eq!(locks.count(), 2);
+        assert_eq!(fs::read_dir(&locks).unwrap().count(), 2);
         assert_eq!(gh.report().asked, usize::from(name == "two"));
-        fs::remove_dir_all(&user).unwrap();
+        fs::remove_dir_all(&locks).unwrap();
     }
 }
 

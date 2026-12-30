@@ -63,7 +63,7 @@ pub async fn run(name: &str) -> Result<()> {
     // Windows ends the supervisor itself.
     #[cfg(not(unix))]
     let stop = watch::channel(false).1;
-    supervise(
+    let ended = supervise(
         &profile,
         command,
         path.as_deref(),
@@ -71,7 +71,12 @@ pub async fn run(name: &str) -> Result<()> {
         tokio::time::sleep,
         stop,
     )
-    .await
+    .await;
+    // systemd ends what is left in the service's control group once this process has ended.
+    if cfg!(target_os = "linux") {
+        tokio::task::spawn_blocking(crate::gh_auth::finish_before_service_ends).await?;
+    }
+    ended
 }
 
 /// Becomes true once the scheduler asks this process to end.

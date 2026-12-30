@@ -1,0 +1,51 @@
+{
+  "claims": [
+    {
+      "id": "GH-TOKEN-KEPT-BY-NONE",
+      "area": "github",
+      "claim": "An agent keeps no token of gh's once those that waited for it have it, so a new sign-in is used by the next call. After GitHub refused a token, no call joins a gh that began before: the refused calls share a later one, and the earlier gh finishes. A call GitHub refused is made once more with what gh gives then, also when that is the same token; one with a token the owner gave isn't.",
+      "tests": [
+        "lib::gh_auth::shared::a_token_goes_only_to_those_that_wait_for_it",
+        "lib::gh_auth::shared::a_read_after_a_refusal_never_joins_one_that_gh_began_before_it",
+        "lib::github::a_refused_call_is_made_once_more_also_with_the_same_token_of_ghs"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-LOCKS-STAY",
+      "area": "github",
+      "claim": "Every agent of a user takes gh's locks in one folder beside the user's Proofkin home, whether that is named .p2pagents or .proofkin, and the locks create neither.",
+      "tests": [
+        "gh_token::agents_with_other_proofkin_homes_share_the_locks_of_the_users_gh"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-NO-FILTER-WITHOUT-ONE",
+      "area": "github",
+      "claim": "When gh gives no token, a clone's fast-forward that changes a file with a Git filter fails with gh's reason and checks nothing out, as the filter could fetch with another account; one that changes only other files goes on.",
+      "tests": [
+        "lib::github::git::a_fast_forward_that_runs_a_filter_fails_when_gh_gives_no_token",
+        "lib::github::git::a_clone_is_read_and_fast_forwarded_when_gh_gives_no_token"
+      ]
+    },
+    {
+      "id": "COPILOT-TOKEN-RESUME-NOT-REPEAT",
+      "area": "github",
+      "claim": "A run whose Copilot credentials were refused starts its task again only if its session is gone. When the session can't be resumed for another reason, it is tried again and then the run fails, and it is resumed without an effort its model refuses. A run whose models list was refused reads the list again on the other CLI, so it keeps its context window.",
+      "tests": [
+        "lib::llm::copilot::renewal::a_session_that_cant_be_resumed_for_now_never_starts_its_task_again",
+        "lib::llm::copilot::renewal::a_session_is_resumed_without_the_effort_its_model_refuses",
+        "lib::llm::copilot::renewal::a_run_whose_models_list_is_refused_keeps_its_context_window",
+        "lib::llm::copilot::renewal::a_token_refused_in_the_middle_of_a_run_is_recovered_once"
+      ]
+    },
+    {
+      "id": "GH-TOKEN-SERVICE-WAITS",
+      "area": "github",
+      "claim": "The wait of a Linux service's supervisor before it ends lasts until no gh of the user's still answers, whichever agent asked it, and its systemd unit allows the stop longer than that wait's 2 minutes.",
+      "tests": [
+        "lib::gh_auth::asking::a_service_that_ends_waits_for_the_gh_its_agents_left_answering",
+        "lib::service::scheduler::linux_enables_replaces_queries_and_removes_the_user_unit"
+      ]
+    }
+  ]
+}

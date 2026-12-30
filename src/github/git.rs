@@ -2,6 +2,8 @@
 //! sync with GitHub, and pushing task branches and their records, trying again when GitHub
 //! refuses a push for a moment.
 
+use tokio::io::AsyncWriteExt;
+
 use super::transient::{Said, http_status, retry_wait};
 use super::*;
 
@@ -97,6 +99,55 @@ fn local_git_env() -> Vec<(String, String)> {
     ]
 }
 
+/// Whether a fast-forward of the clone `dir` to `to` checks out no file that its attributes, as
+/// they are there, give a filter. False too when that can't be told, such as with a git before
+/// 2.40.
+async fn runs_no_filter(git: &Path, dir: &Path, to: &str) -> bool {
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(git);
+        cmd.arg("-C").arg(dir).args(args).envs(local_git_env());
+        for var in INHERITED_CREDENTIAL_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.kill_on_drop(true);
+        cmd
+    };
+    let changed = ["diff", "--name-only", "--no-renames", "--diff-filter=d"];
+    let changed = command(&[&changed[..], &["-z", "HEAD", to, "--"]].concat())
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    let Some(changed) = changed.ok().filter(|out| out.status.success()) else {
+        return false;
+    };
+    if changed.stdout.is_empty() {
+        return true;
+    }
+    let filters = command(&["check-attr", "-z", "--stdin", "--source", to, "filter"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut filters) = filters else {
+        return false;
+    };
+    let Some(mut stdin) = filters.stdin.take() else {
+        return false;
+    };
+    let (_, said) = tokio::join!(
+        async move { stdin.write_all(&changed.stdout).await },
+        filters.wait_with_output(),
+    );
+    let Some(said) = said.ok().filter(|out| out.status.success()) else {
+        return false;
+    };
+    // For each file: its path, `filter` and what that is.
+    let fields: Vec<_> = said.stdout.split(|byte| *byte == 0).collect();
+    let (files, _) = fields.as_chunks::<3>();
+    let unfiltered = |[_, _, filter]: &[&[u8]; 3]| matches!(*filter, b"unspecified" | b"unset");
+    !files.is_empty() && files.iter().all(unfiltered)
+}
+
 /// What bringing a folder's clone up to date did as a task was about to start in it (see
 /// [`GithubCredentials::update_clone`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,16 +227,29 @@ impl GithubCredentials {
             async move { cmd.output().await.context("running git") }
         };
         let run = &run;
+        let git = Path::new(&git);
         // The token is read for each try: it can expire while an earlier one ran or waited.
         retry_git(args, retry_delays, || async move {
-            // A fast-forward itself is local. Only a filter that fetches the files it checks
-            // out (Git LFS) uses the token, so it goes on without one.
-            let local =
-                stays_local(args) || (subcommand(args) == "merge" && self.token().await.is_err());
-            if local {
+            if stays_local(args) {
                 return run(local_git_env()).await;
             }
-            self.with_git_env(run).await
+            let mut ran = false;
+            let done = self
+                .with_git_env(|env| {
+                    ran = true;
+                    run(env)
+                })
+                .await;
+            // A fast-forward itself is local. Only a filter that fetches the files it checks out
+            // (Git LFS) uses the token, and without one it could use another account's.
+            if done.is_err()
+                && !ran
+                && let (Some(dir), ["merge", .., to]) = (dir, args)
+                && runs_no_filter(git, dir, to).await
+            {
+                return run(local_git_env()).await;
+            }
+            done
         })
         .await
     }
@@ -1131,6 +1195,65 @@ mod tests {
         git(&["merge", "-q", "--ff-only", "next"]).await;
         let log = git(&["log", "--format=%s"]).await;
         assert_eq!(log.lines().collect::<Vec<_>>(), ["next", "start"]);
+    }
+
+    /// A filter such as Git LFS's could fetch what it checks out as another account.
+    #[tokio::test]
+    async fn a_fast_forward_that_runs_a_filter_fails_when_gh_gives_no_token() {
+        let folder = tempfile::tempdir().unwrap();
+        let gh = crate::gh_auth::GhCli::with_program(folder.path().join("missing"), Vec::new())
+            .with_locks(folder.path().join("locks"));
+        let creds = GithubCredentials {
+            user: "octo".into(),
+            host: "github.com".into(),
+            token: AccountToken::Gh(gh),
+        };
+        let dir = folder.path().join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let git = async |args: &[&str]| creds.git(Some(&dir), args).await.unwrap();
+        let commit = async |files: &[(&str, &str)], branch: &str| {
+            for (name, content) in files {
+                std::fs::write(dir.join(name), content).unwrap();
+            }
+            git(&["add", "-A"]).await;
+            let author = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            let commit = ["-c", "commit.gpgsign=false", "commit", "-q", "-m", branch];
+            git(&[&author[..], &commit[..]].concat()).await;
+            git(&["branch", branch]).await;
+        };
+        // What plain git does here is told apart by the filter, which marks what it checks out.
+        let plain = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            let out = git.arg("-C").arg(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]).await;
+        plain(&["config", "core.autocrlf", "false"]);
+        plain(&["config", "filter.fetches.smudge", "echo fetched"]);
+        commit(&[("a.txt", "a")], "start").await;
+        commit(&[("a.txt", "b")], "text").await;
+        let filtered = [(".gitattributes", "*.bin filter=fetches"), ("a.bin", "id")];
+        commit(&filtered, "filtered").await;
+        commit(&[("a.txt", "c")], "text-again").await;
+        plain(&["checkout", "-q", "-B", "work", "start"]);
+
+        let merge = async |to: &str| {
+            let merge = ["merge", "-q", "--ff-only", to];
+            creds.git(Some(&dir), &merge).await
+        };
+        merge("text").await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "b");
+        let error = format!("{:#}", merge("filtered").await.unwrap_err());
+        assert!(error.contains("running the GitHub CLI"), "{error}");
+        assert!(!dir.join("a.bin").exists(), "it was checked out");
+        assert_eq!(git(&["log", "-1", "--format=%s"]).await, "text");
+
+        // Past it, a fast-forward that leaves the filtered file alone goes on.
+        plain(&["merge", "-q", "--ff-only", "filtered"]);
+        let checked_out = std::fs::read_to_string(dir.join("a.bin")).unwrap();
+        assert_eq!(checked_out.trim(), "fetched");
+        merge("text-again").await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "c");
     }
 
     #[test]

@@ -344,8 +344,9 @@ fn task_xml(exe: &str, args: &str, dir: &str, user: &str) -> String {
     )
 }
 
-/// `KillMode=mixed`: a stop asks only the supervisor to end, which asks the agent, which lets a
-/// gh that renews a sign-in finish. systemd kills what is left once the supervisor has ended.
+/// `KillMode=mixed`: a stop asks only the supervisor to end, which asks the agent, and then lets
+/// a gh that renews a sign-in finish. systemd kills what is left once the supervisor has ended,
+/// or after `TimeoutStopSec`: the 2 minutes the supervisor waits for gh, and one for the agent.
 fn user_unit(exe: &str, args: &str, dir: &str) -> String {
     let slash = char::from(0x5c);
     let mut quoted = String::new();
@@ -367,6 +368,7 @@ WorkingDirectory={dir}
 ExecStart="{quoted}" {args}
 Restart=on-failure
 KillMode=mixed
+TimeoutStopSec=180
 
 [Install]
 WantedBy=default.target

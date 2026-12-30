@@ -38,7 +38,8 @@ use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
 };
 use renewal::{
-    Failed, GO_ON, LeftOff, credentials_refused, refuses_credentials, resume_options, was_asked,
+    Failed, GO_ON, LeftOff, RESUME_RETRY, RESUME_TRIES, credentials_refused, lost_session,
+    refuses_credentials, resume_options, was_asked,
 };
 
 /// The longest one Copilot model run may take, in awake time, not counting the time its
@@ -363,10 +364,7 @@ async fn answers(session: Arc<Session>, frozen: Arc<AtomicBool>) -> bool {
     let asked = crate::awake::timeout(PROBE_LIMIT, metadata.is_processing()).await;
     match asked {
         Some(Ok(_)) => true,
-        Some(Err(error)) if !error.is_transport_failure() => !error
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("session not found"),
+        Some(Err(error)) if !error.is_transport_failure() => !lost_session(&error),
         Some(Err(_)) | None => {
             frozen.store(true, Ordering::SeqCst);
             false
@@ -563,7 +561,7 @@ impl CopilotBackend {
     }
 
     /// [`Self::run`], going on with what a run on another CLI `left`, if there was one: in its
-    /// session if this CLI can resume it, else from the start in the same folder.
+    /// session, or from the start in the same folder if that is gone.
     #[allow(clippy::too_many_arguments)]
     async fn run_from(
         &self,
@@ -618,8 +616,15 @@ impl CopilotBackend {
         let listed = match &task.model {
             Some(model) if task.effort.is_some() || task.context_window.is_some() => {
                 match self.listed(model).await {
-                    // Its session is refused too, and then goes on on another CLI.
-                    Err(error) if credentials_refused(&error) => None,
+                    // Another CLI reads the list again, so the run keeps its effort and window.
+                    Err(error) if credentials_refused(&error) => {
+                        let left = Some(Box::new(LeftOff {
+                            session: earlier,
+                            images,
+                            temp,
+                        }));
+                        return Err(Failed { error, left });
+                    }
                     listed => listed?,
                 }
             }
@@ -644,85 +649,69 @@ impl CopilotBackend {
             let tier = tier.map(|w| w.tier.as_str());
             session_options(task, workspace, &policy, allowed, deny_paths, effort, tier)
         };
-        let resumed = match earlier {
-            Some(id) => {
-                let options = resume_options(id, options(effort.as_deref(), tier.as_ref()));
-                let resume = self.client.resume_session(options);
-                match self.unless_frozen(resume).await? {
-                    Ok(session) => Some(session),
-                    Err(e) if refuses_credentials(&e) => {
-                        let left = Box::new(LeftOff {
-                            session: None,
-                            images,
-                            temp,
-                        });
-                        let error = anyhow::Error::from(e).context("creating Copilot session");
-                        return Err(Failed {
-                            error,
-                            left: Some(left),
-                        });
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "  copilot: starting a run again, as its session can't be resumed: {e:#}"
-                        );
-                        None
-                    }
+        // A session is opened again without the effort or the tier its CLI refuses. An earlier
+        // one is left for a new one only if it is gone: the task could do its work twice.
+        let (mut earlier, mut tries) = (earlier, 1);
+        let session = loop {
+            let options = options(effort.as_deref(), tier.as_ref());
+            let opened = match &earlier {
+                Some(id) => {
+                    let resume = resume_options(id.clone(), options);
+                    self.unless_frozen(self.client.resume_session(resume))
+                        .await?
                 }
-            }
-            None => None,
-        };
-        let goes_on = match &resumed {
-            Some(session) => self.unless_frozen(was_asked(session)).await??,
-            None => false,
-        };
-        let create = |options| self.unless_frozen(self.client.create_session(options));
-        let mut created = match resumed {
-            Some(session) => Ok(session),
-            None => create(options(effort.as_deref(), tier.as_ref())).await?,
-        };
-        let refuses = |e: &copilot_sdk::Error, what: &str| {
-            format!("{e:#}").to_ascii_lowercase().contains(what)
-        };
-        if let Err(e) = &created
-            && !task.exact_effort
-            && effort.is_some()
-            && refuses(e, "effort")
-        {
-            eprintln!(
-                "  copilot: reasoning effort {} refused ({e:#}); running at the model's own",
-                effort.as_deref().unwrap_or_default()
-            );
-            effort = None;
-            created = create(options(None, tier.as_ref())).await?;
-        } else if let Err(e) = &created
-            && tier.is_some()
-            && refuses(e, "tier")
-        {
-            // A CLI that doesn't take the tier: the model's normal window.
-            eprintln!(
-                "  copilot: context tier {} refused ({e:#}); running on the model's normal window",
-                tier.as_ref().map(|w| w.tier.as_str()).unwrap_or_default()
-            );
-            tier = None;
-            created = create(options(effort.as_deref(), None)).await?;
-        }
-        let session = match created {
-            Ok(session) => session,
-            Err(e) => {
-                let left = refuses_credentials(&e).then(|| {
-                    Box::new(LeftOff {
-                        session: None,
-                        images,
-                        temp,
-                    })
-                });
+                None => {
+                    self.unless_frozen(self.client.create_session(options))
+                        .await?
+                }
+            };
+            let e = match opened {
+                Ok(session) => break session,
+                Err(e) => e,
+            };
+            let refuses = |what: &str| format!("{e:#}").to_ascii_lowercase().contains(what);
+            if refuses_credentials(&e) {
                 let error = anyhow::Error::from(e).context("creating Copilot session");
+                let left = Some(Box::new(LeftOff {
+                    session: earlier,
+                    images,
+                    temp,
+                }));
                 return Err(Failed {
                     error: refused_at_start(task, error, false),
                     left,
                 });
+            } else if earlier.is_some() && lost_session(&e) {
+                eprintln!("  copilot: starting a run again, as its session is gone: {e:#}");
+                earlier = None;
+            } else if !task.exact_effort && effort.is_some() && refuses("effort") {
+                eprintln!(
+                    "  copilot: reasoning effort {} refused ({e:#}); running at the model's own",
+                    effort.as_deref().unwrap_or_default()
+                );
+                effort = None;
+            } else if tier.is_some() && refuses("tier") {
+                // A CLI that doesn't take the tier: the model's normal window.
+                eprintln!(
+                    "  copilot: context tier {} refused ({e:#}); running on the model's normal window",
+                    tier.as_ref().map(|w| w.tier.as_str()).unwrap_or_default()
+                );
+                tier = None;
+            } else if earlier.is_some() && tries < RESUME_TRIES {
+                tries += 1;
+                tokio::time::sleep(RESUME_RETRY).await;
+            } else {
+                let what = match earlier {
+                    Some(_) => "resuming the Copilot session",
+                    None => "creating Copilot session",
+                };
+                let error = anyhow::Error::from(e).context(what);
+                return Err(refused_at_start(task, error, false).into());
             }
+        };
+        let goes_on = match earlier {
+            Some(_) => self.unless_frozen(was_asked(&session)).await??,
+            None => false,
         };
         let session = Arc::new(session);
         // Its log stays while it runs, in this process's housekeeping or another's, and while

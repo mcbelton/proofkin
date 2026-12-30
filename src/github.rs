@@ -4,9 +4,9 @@
 //! branches agents' tasks committed to (`p2p/...`) and opens pull requests.
 //!
 //! An account's token is asked of the GitHub CLI when each call, push or fetch starts, never
-//! before ([`AccountToken`]): gh renews an expired one as it answers. Its answer serves the
-//! calls of the next 30 seconds too, unless GitHub refuses the token: then gh is asked again and
-//! the call made once more, so a new sign-in is used by the next call.
+//! before ([`AccountToken`]): gh renews an expired one as it answers. Its answer serves only
+//! the calls that wait for it then, so a new sign-in is used by the next call. If GitHub refuses
+//! the token, gh is asked again and the call made once more.
 //!
 //! The token never appears on a command line or in the clone's `.git/config`: git
 //! gets it as an HTTP header through `GIT_CONFIG_*` environment variables (like
@@ -92,7 +92,8 @@ impl AccountToken {
     }
 
     /// What `call` gets with the token of `user` on `host`. If that says the token was
-    /// `refused`, gh is asked again and `call` runs once more, unless gh gives the same token.
+    /// `refused`, gh is asked again and `call` runs once more, also when gh gives the same
+    /// token. One the owner gave isn't tried again.
     pub(crate) async fn call<T, Fut>(
         &self,
         host: &str,
@@ -103,21 +104,12 @@ impl AccountToken {
     where
         Fut: Future<Output = Result<T>>,
     {
-        let token = self.read(host, user).await?;
-        let answer = call(token.clone()).await?;
+        let answer = call(self.read(host, user).await?).await?;
         if matches!(self, Self::Given(_)) || !refused(&answer) {
             return Ok(answer);
         }
-        crate::gh_auth::refused(&token);
-        let another = self.read(host, user).await?;
-        if another == token {
-            return Ok(answer);
-        }
-        let answer = call(another.clone()).await?;
-        if refused(&answer) {
-            crate::gh_auth::refused(&another);
-        }
-        Ok(answer)
+        crate::gh_auth::refused();
+        call(self.read(host, user).await?).await
     }
 }
 
@@ -611,5 +603,34 @@ mod tests {
             token: "s3cret".into(),
         };
         assert!(!format!("{creds:?}").contains("s3cret"));
+    }
+
+    /// GitHub may refuse a token it takes again a moment later.
+    #[tokio::test]
+    async fn a_refused_call_is_made_once_more_also_with_the_same_token_of_ghs() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = crate::gh_auth::expiring_gh::ExpiringGh::new(dir.path());
+        fake.sign_in("github.com", "octo", None);
+        let (program, prefix) = fake.command();
+        let gh = GhCli::with_program(program, prefix).with_locks(fake.locks());
+        let calls = async |token: &AccountToken, refusals: usize| {
+            let mut tokens = Vec::new();
+            let call = |token| {
+                tokens.push(token);
+                let status = if tokens.len() > refusals { 200 } else { 401 };
+                async move { Ok(status) }
+            };
+            let refused = |status: &i32| *status == 401;
+            let status = token.call("github.com", "octo", refused, call).await;
+            (status.unwrap(), tokens)
+        };
+        let same = vec![fake.kept_token("github.com", "octo"); 2];
+        let from_gh = AccountToken::Gh(gh);
+        assert_eq!(calls(&from_gh, 1).await, (200, same.clone()));
+        assert_eq!(calls(&from_gh, usize::MAX).await, (401, same));
+        assert_eq!(fake.report().asked, 4);
+        let given = AccountToken::from("s3cret");
+        let once = vec!["s3cret".to_owned()];
+        assert_eq!(calls(&given, usize::MAX).await, (401, once));
     }
 }

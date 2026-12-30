@@ -64,6 +64,8 @@ struct Seen {
     refuses_efforts: bool,
     /// How many of the next requests for a session's history fail.
     failing_histories: usize,
+    /// How many of the next requests to resume a session fail, though it is there.
+    failing_resumes: usize,
     /// The `data` of the `session.error` that it answers each message with.
     refusal: Option<Value>,
     /// The events of each session.
@@ -89,6 +91,11 @@ impl GitHub {
     /// The next `times` requests for a session's history fail.
     pub(crate) fn fail_histories(&self, times: usize) {
         self.seen.lock().unwrap().failing_histories = times;
+    }
+
+    /// The next `times` requests to resume a session fail, though it is there.
+    pub(crate) fn fail_resumes(&self, times: usize) {
+        self.seen.lock().unwrap().failing_resumes = times;
     }
 
     /// Requests of the CLI with `token` for a session get the authorization error, once let go.
@@ -177,6 +184,10 @@ impl GitHub {
                             "supports": {"vision": true, "reasoningEffort": false},
                             "limits": {"max_context_window_tokens": 100_000},
                         },
+                        "billing": {"multiplier": 1, "tokenPrices": {
+                            "maxPromptTokens": 100_000,
+                            "longContext": {"maxPromptTokens": 1_000_000},
+                        }},
                     })
                 });
                 result(json!({ "models": models }))
@@ -204,6 +215,10 @@ impl GitHub {
                     });
                     seen.sessions.insert(session, vec![start]);
                     return None;
+                }
+                if seen.failing_resumes > 0 {
+                    seen.failing_resumes -= 1;
+                    return failed("the session can't be read for now");
                 }
                 if !seen.sessions.contains_key(&session) {
                     return failed(&format!("Session not found: {session}"));

@@ -7,10 +7,11 @@
 //! that is cancelled or stops waiting leaves gh to finish.
 //!
 //! An agent that stops asks gh nothing more and waits a while for the gh that answers
-//! ([`finish_before_exit`]), as what runs the agent may end all it started: a service's
-//! supervisor does, on Windows with its job and on Linux with its control group. On Windows gh
-//! also leaves that job where the job lets it. Killing the agent's whole process tree, or the
-//! machine going down, can still stop a renewal halfway.
+//! ([`finish_before_exit`]), as what runs the agent may end all it started. A service does: on
+//! Windows with its supervisor's job, which gh leaves where the job lets it; on Linux with its
+//! control group once the supervisor ends, so that waits longer for gh
+//! ([`finish_before_service_ends`]). Killing the agent's whole process tree, or the machine
+//! going down, can still stop a renewal halfway.
 //!
 //! The locks are the system's file locks, which end with the process that holds them. An
 //! agent that is killed alone leaves its gh running, so gh has a hold of its own: its stdin is
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -39,6 +40,9 @@ const EVERY: &str = "every";
 const RUNNING: &str = "running";
 /// How long an agent that stops waits for the gh that answers.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
+/// How long the supervisor of a service that ends waits for the gh its agents left answering:
+/// as long as a caller does. The systemd unit gives a stop longer.
+const SERVICE_EXIT_WAIT: Duration = super::ANSWER_WAIT;
 
 /// Lets calls start gh until this process is to end, and counts those that run.
 #[derive(Default)]
@@ -102,6 +106,49 @@ pub fn finish_before_exit() {
     }
 }
 
+/// Waits up to 2 minutes, once a service's agent has ended, for each gh of this user's that
+/// still answers: that of the agent, or of one of its digital workers. For a supervisor whose
+/// own end has the system end all its service started. It blocks.
+pub(crate) fn finish_before_service_ends() {
+    if !none_runs(&lock_folder(Path::new("gh"), &[]), SERVICE_EXIT_WAIT) {
+        eprintln!(
+            "the GitHub CLI still answers after {} s; the service ends without it",
+            SERVICE_EXIT_WAIT.as_secs()
+        );
+    }
+}
+
+/// Waits at most `wait` until no gh holds a file in `folder`; whether none does.
+fn none_runs(folder: &Path, wait: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        // One that can't be looked at isn't waited for: nothing says that a gh runs.
+        let files = running_files(folder).unwrap_or_default();
+        if !files
+            .iter()
+            .any(|path| matches!(hold(path, false), Ok(None)))
+        {
+            return true;
+        }
+        if started.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(TURN_POLL);
+    }
+}
+
+/// The files in `folder` that each gh that answers holds, and any that an ended one left.
+fn running_files(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.extension() == Some(OsStr::new(RUNNING)) {
+            files.push(path);
+        }
+    }
+    Ok(files)
+}
+
 /// The sign-ins a call to gh may renew.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Renews {
@@ -121,8 +168,8 @@ pub(super) struct Said {
 }
 
 /// The folder of the locks for `program` run with `prefix` before gh's arguments. Every agent
-/// of this user shares one in the account's own Proofkin home, whatever `PROOFKIN_HOME` says and
-/// whichever program or script `PROOFKIN_GH` names, as they share gh's sign-ins. A test's fake
+/// of this user shares one in the user's own home, whatever `PROOFKIN_HOME` says and whichever
+/// program or script `PROOFKIN_GH` names, as they share gh's sign-ins. A test's fake
 /// has other sign-ins: `PROOFKIN_TEST_GH_LOCKS` names its folder, and one run through its
 /// interpreter (only tests give a `prefix`) has a folder among the temporary files.
 pub(super) fn lock_folder(program: &Path, prefix: &[String]) -> PathBuf {
@@ -134,10 +181,11 @@ pub(super) fn lock_folder(program: &Path, prefix: &[String]) -> PathBuf {
         parts.extend(prefix.iter().map(String::as_bytes));
         return std::env::temp_dir().join(format!("proofkin-gh-locks-{}", name_of(&parts)));
     }
-    crate::profile::default_data_root()
-        .or_else(|_| crate::profile::data_root())
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("gh-locks")
+    crate::profile::gh_locks_root().unwrap_or_else(|_| {
+        crate::profile::data_root()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join("gh-locks")
+    })
 }
 
 /// A file name for `parts`, which may hold anything.
@@ -215,16 +263,8 @@ impl Held {
     /// finished, unless the caller has `gone` first. An error: that can't be told.
     fn wait_for_left(&self, gone: &AtomicBool) -> Result<()> {
         let left = if self.name == EVERY {
-            fs::read_dir(&self.folder)
-                .and_then(|entries| {
-                    entries
-                        .map(|entry| entry.map(|entry| entry.path()))
-                        .collect::<io::Result<Vec<_>>>()
-                })
+            running_files(&self.folder)
                 .with_context(|| format!("reading {}", self.folder.display()))?
-                .into_iter()
-                .filter(|path| path.extension() == Some(OsStr::new(RUNNING)))
-                .collect()
         } else {
             vec![
                 self.running(),
@@ -357,11 +397,21 @@ fn make_folder(folder: &Path) -> io::Result<()> {
 }
 
 /// A call to gh its caller waits for. Dropping it stops the wait, not gh.
-pub(super) struct Asked(Arc<AtomicBool>);
+pub(super) struct Asked {
+    gone: Arc<AtomicBool>,
+    begun: Arc<AtomicBool>,
+}
+
+impl Asked {
+    /// Whether its turn came, so that gh may have read the sign-in already.
+    pub(super) fn has_begun(&self) -> bool {
+        self.begun.load(Ordering::SeqCst)
+    }
+}
 
 impl Drop for Asked {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.gone.store(true, Ordering::Release);
     }
 }
 
@@ -386,24 +436,31 @@ fn ask_through(
     done: impl FnOnce(Result<Said>) + Send + 'static,
 ) -> io::Result<Asked> {
     let gone = Arc::new(AtomicBool::new(false));
-    let asked = Asked(gone.clone());
+    let begun = Arc::new(AtomicBool::new(false));
+    let asked = Asked {
+        gone: gone.clone(),
+        begun: begun.clone(),
+    };
     std::thread::Builder::new()
         .name("gh-sign-in".to_owned())
         .spawn(move || {
-            if let Some(said) = answer(&gate, &folder, &renews, command, &gone).transpose() {
+            let said = answer(&gate, &folder, &renews, command, &gone, &begun);
+            if let Some(said) = said.transpose() {
                 done(said);
             }
         })?;
     Ok(asked)
 }
 
-/// What gh said, or None if the caller has `gone` before its turn came.
+/// What gh said, or None if the caller has `gone` before its turn came. It has `begun` from
+/// just before gh starts.
 fn answer(
     gate: &Gate,
     folder: &Path,
     renews: &Renews,
     command: Command,
     gone: &AtomicBool,
+    begun: &AtomicBool,
 ) -> Result<Option<Said>> {
     let Some(held) = Held::take(folder, renews, gone)? else {
         return Ok(None);
@@ -414,6 +471,7 @@ fn answer(
         command.get_program().display()
     );
     let _entered = gate.enter()?;
+    begun.store(true, Ordering::SeqCst);
     let child = held.start(prepared(command), gone);
     let Some(child) = child.with_context(|| running.clone())? else {
         return Ok(None);
@@ -519,6 +577,22 @@ mod tests {
         let report = gh.report();
         assert_eq!((report.asked, report.refreshes), (1, 1), "{report:?}");
         assert_eq!((report.running, report.killed), (0, 0), "{report:?}");
+    }
+
+    /// The agent's own wait is over by then, and gh may be a digital worker's.
+    #[test]
+    fn a_service_that_ends_waits_for_the_gh_its_agents_left_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = expired(dir.path(), 3000);
+        assert!(none_runs(&gh.locks(), Duration::ZERO), "gh never ran");
+        let (asked, _answer) = asking(&gh, octo());
+        wait_until_it_renews(&gh);
+        drop(asked);
+        assert!(!none_runs(&gh.locks(), Duration::ZERO));
+        assert!(none_runs(&gh.locks(), WAIT));
+        let report = gh.report();
+        assert_eq!((report.running, report.refreshes), (0, 1), "{report:?}");
+        assert_eq!(report.killed, 0, "{report:?}");
     }
 
     /// The test runs itself again as the agent, in the job of a service's supervisor.
