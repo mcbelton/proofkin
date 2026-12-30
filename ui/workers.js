@@ -729,7 +729,7 @@ function renderWorkerProviders(picked = workerPicks("#worker-providers")) {
   const more = WORKER_PROVIDERS.filter((p) => p !== "copilot" && !signedIn.has(p));
   const terminal = more.length
     ? el("span", { class: "muted small" }, `To use ${more.map(providerLabel).join(" or ")}, sign ${workerState.profile} in from a terminal: `,
-      el("span", { class: "mono", text: `proofkin auth login ${more[0]} --profile ${workerState.profile}` }))
+      el("span", { class: "mono" }, ...wholeWords(`proofkin auth login ${more[0]} --profile ${workerState.profile}`)))
     : null;
   if (signedIn.has("copilot")) {
     if (terminal) box.append(terminal);
