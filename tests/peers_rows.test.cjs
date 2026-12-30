@@ -174,6 +174,47 @@ async function resets() {
   focused(row(name), "the focus goes to its row");
 }
 
+/// A Reset that gives more asks first. A live update draws the list again meanwhile, and Cancel
+/// gives the focus to the same Reset, or to the row once that is gone.
+async function resetCancelled() {
+  const name = "alice-devbox-office2";
+  const entry = shown().trusted.find((t) => t.name === name);
+  const { origins } = entry;
+  const lowered = {
+    ...origins,
+    tasks_per_hour: { value: 5, fallback: 20, modified: true, source: "set", level: "peer", shown: "Set for this peer" },
+  };
+  const chip = () => $(`#trust-reset-${idOf(name)}-tasks_per_hour`);
+  const inDetails = () => $(`#trust-origin-${idOf(name)}-tasks_per_hour`).querySelector("[data-reset]");
+  const before = sent().length;
+  const cancelled = async (reset, meanwhile) => {
+    reset.focus();
+    await fire(reset, "click");
+    assert.ok($("#confirm-dialog").open, "more than you set: it asks");
+    meanwhile?.();
+    draw();
+    assert.ok(!reset.isConnected, "drawn again under the question");
+    $("#confirm-dialog").close("cancel");
+    await settle();
+  };
+  entry.origins = lowered;
+  draw();
+  await cancelled(chip());
+  focused(chip(), "its chip, drawn again");
+  await cancelled(chip(), () => { entry.origins = origins; });
+  focused(row(name), "its chip is gone");
+
+  entry.origins = lowered;
+  draw();
+  await fire($(`#trust-details-toggle-${idOf(name)}`), "click");
+  await cancelled(inDetails());
+  focused(inDetails(), "the one in Details, not the chip");
+  await fire($(`#trust-details-toggle-${idOf(name)}`), "click");
+  assert.equal(sent().length, before, "Cancel sends nothing");
+  entry.origins = origins;
+  draw();
+}
+
 async function moreActions() {
   const peer = "alice-devbox-office2";
   const change = row(peer).querySelectorAll("button").find((b) => words(b) === "Change…");
@@ -283,6 +324,7 @@ async function defaultsLink() {
   otherRows();
   await details();
   await resets();
+  await resetCancelled();
   await moreActions();
   await defaultsLink();
   assert.deepEqual(pageErrors, []);

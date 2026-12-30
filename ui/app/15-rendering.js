@@ -959,7 +959,7 @@ function drawTrustList() {
   } else if (!shown.length) trust.append(trustNoneShown());
   else if (trustByMachine()) trust.append(...trustGroupNodes(shown));
   else trust.append(...shown.map((t) => trustRow(t, trustMachineWords(trustMachine(t)))));
-  refocus?.();
+  refocus?.().focus({ preventScroll: true });
 }
 
 /** The allowlist's toolbar (ui/pane-filter.js, #4448): a filter by name, chips that say how many
@@ -1058,7 +1058,7 @@ function trustRowGone(id) {
   return find ?? $("#add-peer-btn");
 }
 
-/** What puts the focus back once the allowlist is drawn again, when `focused` is in it: on the
+/** What finds where the focus goes once the allowlist is drawn again, when `focused` is in it: on the
  * same control (by its id, else its name in the same row or details), else on its grant's line,
  * its row, or where trustRowGone says once that is gone. On a machine's capacity proposal or heading,
  * the same control, else the proposal, else the heading, else its first peer as for a row. On
@@ -1068,7 +1068,7 @@ function trustFocus(focused) {
   const row = focused?.closest?.("#trust-list li.peer")?.id;
   const gone = (id) => trustRowGone(id.slice("trust-peer-".length));
   if (focused?.id === "trust-filter-none") {
-    return () => (byId(focused.id) ?? byId("trust-filter-find")).focus({ preventScroll: true });
+    return () => byId(focused.id) ?? byId("trust-filter-find");
   }
   if (!row) {
     const group = focused?.closest?.("#trust-list .trust-group");
@@ -1076,7 +1076,7 @@ function trustFocus(focused) {
     const heading = group.querySelector("h4").id;
     const first = group.querySelector("li.peer").id;
     const card = focused.closest(".machine-proposal")?.id;
-    return () => (byId(focused.id) ?? byId(card) ?? byId(heading) ?? byId(first) ?? gone(first)).focus({ preventScroll: true });
+    return () => byId(focused.id) ?? byId(card) ?? byId(heading) ?? byId(first) ?? gone(first);
   }
   const within = focused.closest(".trust-details")?.id ?? row;
   const label = focused.getAttribute("aria-label");
@@ -1084,7 +1084,7 @@ function trustFocus(focused) {
   return () => {
     const named = label ? [...(byId(within)?.querySelectorAll("button") ?? [])]
       .find((b) => b.getAttribute("aria-label") === label) : null;
-    (byId(focused.id) ?? named ?? byId(line) ?? byId(row) ?? gone(row)).focus({ preventScroll: true });
+    return byId(focused.id) ?? named ?? byId(line) ?? byId(row) ?? gone(row);
   };
 }
 
@@ -2547,6 +2547,8 @@ async function resetTrustGrant(t, g, button) {
       body: `${who} then gets its default: ${g.label.toLowerCase()} ${g.say(origin.fallback)}, more than the ${g.say(origin.value)} you set.`,
       confirm: `Reset to ${g.say(origin.fallback)}`,
       irreversible: true,
+      // A live update may draw the list again while it asks.
+      focusFallback: trustFocus(button),
     });
     if (!ok) return;
   }

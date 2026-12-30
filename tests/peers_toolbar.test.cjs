@@ -134,12 +134,41 @@ function sorts() {
   assert.equal(groups(), 3);
 }
 
+/// The polite status line says the toolbar's count, so a peer that connects or leaves is said
+/// even when as many show, and also while nothing filters.
+async function announced(clock) {
+  const status = () => words($("#trust-filter-status"));
+  const connect = async (on) => {
+    peer("bob-laptop").connected = on;
+    win.drawTrustList();
+    await clock.advance(1000);
+  };
+  await clock.advance(1000);
+  assert.equal(status(), "", "what the page first shows isn't said");
+  await connect(true);
+  assert.equal(status(), "11 peers · 10 online", "a live change is, with All on");
+  type("bob");
+  await clock.advance(1000);
+  assert.equal(status(), "1 of 11 peers · 1 online");
+  await connect(false);
+  assert.equal(status(), "1 of 11 peers · 0 online", "as many show, but it left");
+  $("#trust-filter-status").textContent = "";
+  await connect(false);
+  assert.equal(status(), "", "the same count isn't said again");
+  type("nobody");
+  await clock.advance(1000);
+  assert.equal(status(), "None of 11 shown. Clear shows them all.");
+  clear();
+  await clock.advance(1000);
+  assert.equal(status(), "11 peers · 9 online");
+}
+
 async function redraw(clock) {
   type("laptop");
   chip("Connected").click();
   sortBy("name");
   await clock.advance(1000);
-  assert.equal(words($("#trust-filter-status")), "1 of 11 shown, name", "the new count is announced");
+  assert.equal(words($("#trust-filter-status")), "1 of 11 peers · 1 online, name", "the new count is announced");
   for (const control of [find(), chip("Connected"), sort()]) {
     control.focus();
     // bob-laptop connects, or leaves: a live update, which draws the list again.
@@ -152,7 +181,7 @@ async function redraw(clock) {
     assert.deepEqual(names(), peer("bob-laptop").connected ? ["alice-laptop", "bob-laptop"] : ["alice-laptop"]);
   }
   await clock.advance(1000);
-  assert.equal(words($("#trust-filter-status")), "2 of 11 shown, name", "and so is a live change of it");
+  assert.equal(words($("#trust-filter-status")), "2 of 11 peers · 2 online, name", "and so is a live change of it");
   peer("bob-laptop").connected = false;
   clear();
 
@@ -216,6 +245,7 @@ function fewPeers() {
   navigate("#settings/peers");
   await settle();
   atFirst();
+  await announced(clock);
   eachChip();
   filterAndChips();
   sorts();

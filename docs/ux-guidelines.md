@@ -470,7 +470,8 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   chips are values its items have (peers, repositories) finds them each time it draws.
   A section with no find bar over it (the allowlist in Settings) can have a labelled text
   filter in the toolbar (`spec.find`), an **All** chip that turns the others off (`all`),
-  counts on its chips (`spec.counts`) and its own words for the count (`spec.countText`).
+  counts on its chips (`spec.counts`) and its own words for the count (`spec.countText`),
+  which the status line says too, each time they change, also while nothing filters.
   A section that only sorts says so: its toolbar is named "Sort …", not "Filter and sort …".
   A section that may hold only a few items draws its toolbar into a hidden host and shows it
   only while `paneFilterWanted()` says so (more than five items, or filters or a sort that

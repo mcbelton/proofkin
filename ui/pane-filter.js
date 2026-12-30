@@ -43,7 +43,8 @@
 // show. It is kept in the storage with the chips, not in the address, and Clear empties it. A
 // chip with `all: true` is on while no other is, and turns the others off. `counts: true` says
 // on each chip how many items it would show with what else is on, and `countText(shown, items)`
-// words the count by the toolbar.
+// words the count, by the toolbar and in the status line, which then says each change of it,
+// also while nothing filters.
 "use strict";
 
 /** How long the list must settle before the status line says how much it shows. */
@@ -263,12 +264,14 @@ function paneFilterCount(shown, total, active) {
 }
 
 /** What the status line says of the list: "3 of 41 shown", "All 41 shown", "Nothing to show",
- * with the order when it isn't the default ("3 of 41 shown, oldest first"). */
-function paneFilterStatus(shown, total, active, sortLabel = null) {
+ * with the order when it isn't the default ("3 of 41 shown, oldest first"). `counted`, the
+ * section's own words for the count, replaces them while it shows any. */
+function paneFilterStatus(shown, total, active, sortLabel = null, counted = null) {
   const words = !total ? "Nothing to show"
-    : !active ? `All ${total} shown`
-      : !shown ? `None of ${total} shown. Clear shows them all.`
-        : `${shown} of ${total} shown`;
+    : counted && shown ? counted
+      : !active ? `All ${total} shown`
+        : !shown ? `None of ${total} shown. Clear shows them all.`
+          : `${shown} of ${total} shown`;
   return sortLabel && total ? `${words}, ${sortLabel.toLowerCase()}` : words;
 }
 
@@ -431,9 +434,14 @@ function paneFilterBar(spec, options = {}) {
     const order = state.sort === paneFilterDefaults(spec).sort ? null
       : spec.sorts.find((s) => s.value === state.sort)?.label;
     const text = last.server ? paneFilterServerStatus(last.shown, last.total, active)
-      : paneFilterStatus(last.shown, last.total, active, order);
-    // A live update is said only while it filters, and only once what it shows changed.
-    if (!force && (!active || text === said)) return;
+      : paneFilterStatus(last.shown, last.total, active, order, last.words);
+    // A live update is said only once what it shows changed, and only while it filters, unless
+    // the section words its count: then what it first shows is noted, not said.
+    if (!force && (text === said || (!active && !last.words))) return;
+    if (!force && !active && !said) {
+      said = text;
+      return;
+    }
     force = false;
     said = text;
     status.textContent = text;
