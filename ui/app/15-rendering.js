@@ -2185,20 +2185,23 @@ function peerModelRefused(p) {
 
 /** A warning chip for each provider whose sign-in failed on peer `p` when a task of this agent's
  * ran there (#4476), as the boss keeps it until a task of that provider succeeds there: which,
- * where and since when, then under it the command that signs in again and what ends the warning.
- * Null when there is none. */
+ * where and since when, then under it the command that signs in again, whether steps skip the
+ * peer (not while its deployment falls back to another model) and what ends the warning. Null
+ * when there is none. */
 function peerSignInWarnings(p) {
   const warnings = p.sign_in_warnings ?? [];
   if (!warnings.length) return null;
   return el("span", { class: "peer-sign-ins" }, warnings.flatMap((w) => {
     const provider = providerLabel(w.provider);
+    const then = w.falls_back
+      ? `Squad and #any steps on ${provider} still go to ${p.name}, where another model does their work. This warning stays until ${provider} does a task there: send it one by name.`
+      : `Then send ${p.name} a ${provider} task by name: squad and #any steps on ${provider} skip it, and this warning stays, until one succeeds there.`;
     return [
       el("span", { class: "machine-warnings" }, el("span", {
         class: "badge warn",
         text: `${provider} sign-in failed on ${p.name} at ${stamp(w.since_ms)}: sign in again there`,
       })),
-      el("span", { class: "muted small" }, "On its machine, run ", el("code", { text: w.command }),
-        `. Then send ${p.name} a ${provider} task by name: squad and #any steps on ${provider} skip it, and this warning stays, until one succeeds there.`),
+      el("span", { class: "muted small" }, "On its machine, run ", el("code", { text: w.command }), `. ${then}`),
     ];
   }));
 }

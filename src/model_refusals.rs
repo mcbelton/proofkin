@@ -254,6 +254,30 @@ pub fn sign_in_failed(
     }
 }
 
+/// The providers whose sign-in failed as a worker ran a task (#4476), whichever of its routes
+/// they were on, as it tells the task's requester.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedSignIns {
+    /// Those that haven't answered since.
+    pub providers: Vec<Provider>,
+    /// The task stopped on them alone: every route of its last attempt failed on its sign-in,
+    /// so that attempt isn't counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only: bool,
+}
+
+impl FailedSignIns {
+    pub(crate) fn failed(&mut self, provider: Provider) {
+        if !self.providers.contains(&provider) {
+            self.providers.push(provider);
+        }
+    }
+
+    pub(crate) fn answered(&mut self, provider: Provider) {
+        self.providers.retain(|failed| *failed != provider);
+    }
+}
+
 /// The command that signs a peer's profile in to `provider`, run on the peer's machine, with
 /// what its owner fills in.
 pub fn sign_in_command(provider: Provider) -> &'static str {

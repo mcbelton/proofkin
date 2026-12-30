@@ -1414,6 +1414,8 @@ struct Served {
     /// The model that did the work, if the provider said (none for a team step).
     model: Option<String>,
     fallback: Option<Fallback>,
+    /// The providers whose sign-in failed as it ran (#4476), once one did.
+    failed_sign_ins: Option<crate::model_refusals::FailedSignIns>,
     /// What its model runs used, as the provider reported it (all its attempts').
     usage: Option<Usage>,
     /// What each of its model attempts spent its time on (#2470).

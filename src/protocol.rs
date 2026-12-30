@@ -227,6 +227,11 @@ pub enum Message {
         /// neither an attempt nor the model's failure.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_refused: Option<crate::model_refusals::ModelRefused>,
+        /// The providers whose sign-in failed as the task ran, on any of its routes (#4476),
+        /// once one did. Not in the signed record, which older requesters couldn't verify with
+        /// it. Older peers don't say: their error is read for it instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_sign_ins: Option<Box<crate::model_refusals::FailedSignIns>>,
         /// The receiver's hourly task quota on the sender as it stands with this answer, and
         /// whether the sender refused the task for it (#2205). Older peers don't say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3352,6 +3357,7 @@ mod tests {
             }),
             round: None,
             model_refused: None,
+            failed_sign_ins: None,
             quota: None,
             timing: None,
         };
@@ -3463,6 +3469,7 @@ mod tests {
             usage: None,
             round: None,
             model_refused: None,
+            failed_sign_ins: None,
             quota: None,
             timing: None,
         };

@@ -1141,6 +1141,7 @@ impl Inner {
             stopped: None,
             model: None,
             fallback: None,
+            failed_sign_ins: None,
             usage: None,
             timing: Vec::new(),
         })
@@ -2211,6 +2212,8 @@ Your task:
         let (mut going_past, mut went_past) = (false, false);
         // Whether an attempt came to nothing but failed sign-ins (#4476): it isn't counted.
         let mut only_signed_out = false;
+        // Whose sign-ins failed, on any route, for its requester to warn of each.
+        let mut failed_sign_ins = None::<crate::model_refusals::FailedSignIns>;
         // What each attempt's model runs spent their time on, for the run ledger (#2470).
         let mut timings = crate::llm::timing::Attempts::default();
         // A fan-in's checks on the work it joins, by attempt, for its result (#2974).
@@ -2392,6 +2395,16 @@ Your task:
             });
             // Whether that is all the attempt came to, on every route it ran on.
             only_signed_out = signed_out && (!goes_on || only_signed_out);
+            if signed_out {
+                failed_sign_ins
+                    .get_or_insert_default()
+                    .failed(prompt.provider);
+            } else if let Some(failed) = &mut failed_sign_ins
+                && ran.is_ok()
+                && !kept
+            {
+                failed.answered(prompt.provider);
+            }
             let ran = match ran {
                 Ok(ran) => ran,
                 // Questions never retry or make workspace changes. Keep the error type for audit.
@@ -3165,6 +3178,9 @@ Your task:
         {
             let _ = wt.note(commit, &record).await;
         }
+        if let Some(failed) = &mut failed_sign_ins {
+            failed.only = stopped.is_some() && only_signed_out;
+        }
         Ok(Served {
             ok: stopped.is_none() && evidence.checks.iter().all(|r| !r.blocks(defer_to_ci)),
             output,
@@ -3175,6 +3191,7 @@ Your task:
             // shows it as it is.
             model: crate::models::shown_model(model, effort.as_deref(), window_used.as_ref()),
             fallback,
+            failed_sign_ins,
             usage,
             timing: timings.finish(),
         })

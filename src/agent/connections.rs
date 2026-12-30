@@ -2274,6 +2274,7 @@ async fn run_connection(
                             usage: None,
                             round: carried.map(Box::new),
                             model_refused: None,
+                            failed_sign_ins: None,
                             quota: inner.answer_quota(&peer_id, None),
                             timing: None,
                         });
@@ -2383,6 +2384,7 @@ async fn run_connection(
                             usage: None,
                             round: None,
                             model_refused: None,
+                            failed_sign_ins: None,
                             quota: None,
                             timing: None,
                         };
@@ -2491,6 +2493,7 @@ async fn run_connection(
                     usage,
                     round,
                     model_refused,
+                    failed_sign_ins,
                     quota,
                     timing,
                 } => {
@@ -2553,6 +2556,7 @@ async fn run_connection(
                                 .as_ref()
                                 .filter(|_| verified)
                                 .and_then(|e| e.fallback.as_ref()),
+                            failed_sign_ins: failed_sign_ins.as_deref(),
                         };
                         (ok || !refused)
                             .then(|| inner.sign_in_answered(peer_id, &name, task_id, &answer))
@@ -2969,6 +2973,7 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         usage: None,
         round: None,
         model_refused: None,
+        failed_sign_ins: None,
         quota: None,
         timing: None,
     }
@@ -3004,6 +3009,7 @@ impl Inner {
                 usage: served.usage,
                 round: None,
                 model_refused: None,
+                failed_sign_ins: served.failed_sign_ins.map(Box::new),
                 quota,
                 timing: (!served.timing.is_empty()).then_some(served.timing),
             },
@@ -3031,6 +3037,7 @@ impl Inner {
                     // (#1600).
                     round: moved.map(Box::new),
                     model_refused,
+                    failed_sign_ins: None,
                     quota,
                     timing: None,
                 }
@@ -4527,6 +4534,7 @@ pub(super) mod tests {
                     usage: None,
                     round: None,
                     model_refused: None,
+                    failed_sign_ins: None,
                     quota: None,
                     timing: None,
                 },
@@ -4638,6 +4646,7 @@ pub(super) mod tests {
                 usage: None,
                 round: None,
                 model_refused: None,
+                failed_sign_ins: None,
                 quota: None,
                 timing: None,
             }

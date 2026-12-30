@@ -1567,15 +1567,20 @@ When a sign-in fails, the boss:
   task or step sent to it by name still goes there. With a warning on every peer that could take a
   task, **Auto** sends it to none and says where to sign in;
 - warns in the feed, once, and in `sign_in_warnings` on the peer in `GET /api/state` (the
-  `provider`, `since_ms`, the `command` that signs in again, and the `text`), without the
-  provider's raw error or request ID. The peer's **Peers** card says
+  `provider`, `since_ms`, the `command` that signs in again, the `text`, and `falls_back`, true
+  while the peer still gets that provider's work, as below), without the provider's raw error or
+  request ID. The peer's **Peers** card says
   `· Copilot sign-in failed at 22:02`, and its **Details** give the command, beside any model the
   peer refused.
 
 From v0.56.44, the worker doesn't try such a task again itself, whatever `attempts` it has left,
 and doesn't count the failed call as an attempt. A deployed agent whose release passed on another
 model goes on on that one ([agent factory](agent-factory.md)): the boss still warns of the failed
-sign-in, but doesn't skip the peer for it while the other model does the work.
+sign-in, but doesn't skip the peer for it while the other model does the work, and the peer's
+**Details** say so. When no model of the release could do the task, the worker names each provider
+whose sign-in failed, and the boss warns of each and skips the peer for it. The task moves on
+without using an attempt only if every model failed on its sign-in: with another failure among
+them, it is an ordinary failure, and its attempt counts.
 
 The warning ends when a task of that provider succeeds on that peer, or the model of a pull request
 step's round there answers. The boss keeps it only while it runs, so restarting the boss clears it

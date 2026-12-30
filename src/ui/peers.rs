@@ -1,8 +1,9 @@
 use super::*;
 
 /// The providers whose sign-in failed on `peer` when a task of this agent's ran there (#4476),
-/// for its card: which, since when, the command that signs in again there and the warning in
-/// words, until a task of the provider's succeeds there.
+/// for its card: which, since when, the command that signs in again there, the warning in words
+/// and whether the peer still gets the provider's work, as another model there does it, until a
+/// task of the provider's succeeds there.
 pub(super) fn sign_in_warnings(peer: &crate::agent::PeerInfo) -> Vec<Value> {
     peer.refusals
         .iter()
@@ -13,6 +14,7 @@ pub(super) fn sign_in_warnings(peer: &crate::agent::PeerInfo) -> Vec<Value> {
                 "since_ms": refusal.at.saturating_mul(1000),
                 "command": crate::model_refusals::sign_in_command(refusal.provider),
                 "text": refusal.warning(&peer.name),
+                "falls_back": refusal.falls_back,
             })
         })
         .collect()

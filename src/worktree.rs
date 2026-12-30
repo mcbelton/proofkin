@@ -163,6 +163,16 @@ impl Handover {
         self.read_left().as_ref().map(String::len)
     }
 
+    /// How many files what the worktree left changes, once it went: none when nothing is there.
+    pub(crate) fn files(&self) -> Option<usize> {
+        // A line of a file starts with a space, `+` or `-` in it.
+        let files = |patch: &String| {
+            let lines = patch.lines();
+            lines.filter(|line| line.starts_with("diff --git ")).count()
+        };
+        self.read_left().as_ref().map(files)
+    }
+
     /// The worktree that stays because what is left in it can't be read, once that was tried
     /// again.
     pub(crate) fn unread(&self) -> Option<PathBuf> {

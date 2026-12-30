@@ -291,6 +291,7 @@ mod tests {
             stopped: None,
             model: None,
             fallback: None,
+            failed_sign_ins: None,
             usage: None,
             timing: Vec::new(),
         }

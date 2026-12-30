@@ -723,6 +723,45 @@ async fn an_attempt_whose_every_route_is_signed_out_is_not_counted() {
     }
 }
 
+/// #4476: when no route could do the task, the requester warns of each provider whose sign-in
+/// failed, whichever route came first, and sends it no more work. Only a task that failed on
+/// sign-ins alone moves on for free.
+#[tokio::test]
+async fn each_failed_sign_in_of_a_failed_task_is_warned_of_and_only_those_alone_reroute_it() {
+    const CLAUDE_SIGNED_OUT: &str = "Not logged in · Please run /login";
+    let (copilot, claude) = (Provider::Copilot, Provider::Claude);
+    for (copilot_error, claude_error, failed, reroutes) in [
+        (COPILOT_ERROR, CLAUDE_SIGNED_OUT, vec![claude], false),
+        (COPILOT_SIGNED_OUT, CLAUDE_ERROR, vec![copilot], false),
+        (
+            COPILOT_SIGNED_OUT,
+            CLAUDE_SIGNED_OUT,
+            vec![copilot, claude],
+            true,
+        ),
+    ] {
+        let model = Arc::new(SwitchingModel::new(copilot_error, Some(claude_error)));
+        let w = world(routed(passing_pair()), model.clone()).await;
+        let done = w
+            .bob
+            .delegate_verified(w.worker.id(), copilot_task())
+            .await
+            .unwrap();
+        assert!(!done.ok && done.verified, "{done:?}");
+        assert_eq!(model.called_routes(), passing_pair());
+        let worker = w.bob.peers().remove(0);
+        let skipped: Vec<_> = [copilot, claude]
+            .into_iter()
+            .filter(|provider| worker.signed_out(*provider))
+            .collect();
+        assert_eq!(skipped, failed, "{copilot_error}, {claude_error}");
+        assert_eq!(worker.refusals.len(), failed.len());
+        let rerouted = done.model_refused.map(|refusal| refusal.provider);
+        assert_eq!(rerouted, reroutes.then_some(copilot), "{failed:?}");
+        assert_eq!(done.evidence.unwrap().attempts, u32::from(!reroutes));
+    }
+}
+
 #[tokio::test]
 async fn a_timeout_retries_the_original_route_without_falling_back() {
     let timeout = "Copilot task failed: timed out after 1200s";

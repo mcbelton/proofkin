@@ -239,7 +239,11 @@ impl PullAsks {
                  them, and the next try reads them again"
                     .to_owned(),
             );
-        } else if sign_in.files.is_some() {
+        } else {
+            // Its files may not have been counted as it stopped, though they were kept.
+            if sign_in.files.is_none() {
+                sign_in.files = left.as_ref().and_then(|left| left.files());
+            }
             match left.and_then(|left| left.size()) {
                 Some(size) if size > MAX_PATCH_BYTES => {
                     sign_in.too_large = true;
@@ -250,6 +254,7 @@ impl PullAsks {
                     ));
                 }
                 Some(_) => {}
+                None if sign_in.files.is_none() => {}
                 None => {
                     sign_in.files = None;
                     note = Some(

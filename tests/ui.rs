@@ -637,6 +637,7 @@ impl ReleasePeer {
             usage: None,
             round: None,
             model_refused: None,
+            failed_sign_ins: None,
             quota: None,
             timing: None,
         })
@@ -9153,6 +9154,7 @@ async fn a_late_result_of_the_attempt_a_restart_stopped_changes_nothing() {
         usage: None,
         round: None,
         model_refused: None,
+        failed_sign_ins: None,
         quota: None,
         timing: None,
     };
@@ -13862,6 +13864,7 @@ async fn a_failed_provider_sign_in_warns_in_the_state_and_the_feed_until_a_task_
     assert_eq!(warned.as_array().unwrap().len(), 1);
     assert_eq!(warned[0]["provider"], "copilot");
     assert_eq!(warned[0]["command"], command);
+    assert_eq!(warned[0]["falls_back"], false);
     assert!(warned[0]["since_ms"].as_u64().unwrap() > 1_600_000_000_000);
     assert!(
         text.starts_with("Copilot sign-in failed on w1 at ")
@@ -33686,6 +33689,7 @@ async fn a_peers_tool_summary_shows_live_in_the_asking_chat_and_goes_with_its_tu
         usage: None,
         round: None,
         model_refused: None,
+        failed_sign_ins: None,
         quota: None,
         timing: None,
     })

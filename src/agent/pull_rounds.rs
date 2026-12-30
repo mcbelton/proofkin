@@ -9717,6 +9717,46 @@ mod tests {
         }
     }
 
+    /// Issue #4476: when the files a round a failed sign-in stopped had changed couldn't be
+    /// counted as it stopped, but were kept as its worktree went, its requester still hears how
+    /// many they are, and whether they are too large to hand on.
+    #[tokio::test]
+    async fn edits_that_could_not_be_counted_still_keep_a_round_here_when_too_large() {
+        for large in [false, true] {
+            let mut model = Staller::new(1, true, None);
+            model.signed_out = true;
+            let fx = TimingOut::new(model).await;
+            let (wt, carried) = fx.worktree().await;
+            // Counting copies the worktree's index here; handing on doesn't.
+            let copy = wt.path.with_extension("index-copy");
+            std::fs::create_dir(&copy).unwrap();
+            let mut retry = RetryRound::default();
+            let Err(error) = fx.run(&wt, &mut retry, carried).await else {
+                panic!("the try stopped as its sign-in failed");
+            };
+            let stop = error.downcast_ref::<SignInStop>();
+            assert_eq!(stop.expect("a failed sign-in").files, None);
+            if large {
+                let line = "a line of a large file\n";
+                let lines = crate::worktree::MAX_PATCH_BYTES / line.len() + 1;
+                std::fs::write(wt.path.join("large.txt"), line.repeat(lines)).unwrap();
+            }
+            drop(wt);
+            std::fs::remove_dir(&copy).unwrap();
+
+            assert!(retry.put_off(&error, crate::pulls::maintenance::RETRY_DELAYS));
+            let note = fx.asks.waits_for_sign_in(retry.scheduled().sign_in());
+            let told = fx.asks.sign_in.lock().unwrap().clone().unwrap();
+            assert_eq!(told.too_large, large);
+            assert_eq!(told.files, Some(if large { 3 } else { 2 }));
+            assert_eq!(
+                note.is_some_and(|note| note.contains("too large to hand on")),
+                large
+            );
+            fx.agent.shutdown().await;
+        }
+    }
+
     /// Issue #4476: work too large to hand on, of a round a failed sign-in stopped, is still here
     /// for its step once an upgrade restarted the agent, for a day.
     #[tokio::test]

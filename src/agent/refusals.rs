@@ -10,7 +10,7 @@ use iroh::EndpointId;
 use super::{Agent, Event, Inner};
 use crate::factory::routing::Fallback;
 use crate::llm::Provider;
-use crate::model_refusals::{ModelRefused, Refusal};
+use crate::model_refusals::{FailedSignIns, ModelRefused, Refusal};
 use crate::protocol::{Message, Progress, RoundSignIn};
 
 impl Inner {
@@ -103,9 +103,10 @@ impl Inner {
     /// Reads what `peer` (`name`) answered this agent's task `task_id` with for its provider's
     /// sign-in (#4476): a failure of it is kept and returned, and a task the provider did ends
     /// one kept before. When `peer` fell back to another provider for a failed sign-in, that is
-    /// kept too, for its warning only: `peer` still does the provider's work. It reads nothing
-    /// of a team's, a check's or a pull request's task, which don't say whose sign-in they ran
-    /// on, nor of one `peer` wasn't given.
+    /// kept too, for its warning only: `peer` still does the provider's work. A `peer` that says
+    /// which sign-ins failed is taken at its word ([`Self::keep_sign_ins`]); an older one's error
+    /// is read for it. It reads nothing of a team's, a check's or a pull request's task, which
+    /// don't say whose sign-in they ran on, nor of one `peer` wasn't given.
     pub(super) fn sign_in_answered(
         &self,
         peer: EndpointId,
@@ -123,7 +124,11 @@ impl Inner {
                 _ => return None,
             }
         };
-        if let Some(Fallback { from, to, error }) = answer.fallback
+        let said = answer
+            .failed_sign_ins
+            .map(|said| self.keep_sign_ins(peer, name, provider, said, answer));
+        if said.is_none()
+            && let Some(Fallback { from, to, error }) = answer.fallback
             && from.provider != to.provider
             && crate::model_refusals::sign_in_failed(from.provider, error, None, false)
         {
@@ -141,6 +146,9 @@ impl Inner {
             }
             return None;
         }
+        if let Some(stopped) = said {
+            return stopped;
+        }
         let failed = crate::model_refusals::sign_in_failed(
             provider,
             answer.output,
@@ -148,6 +156,39 @@ impl Inner {
             answer.evidence,
         );
         failed.then(|| self.sign_in_failed(peer, name, provider, crate::runs::unix_now()))
+    }
+
+    /// Keeps each sign-in `peer` (`name`) says failed as it ran a task on `provider` (#4476),
+    /// `said`: for its warning only when another provider there did the work. Returns
+    /// `provider`'s when the task stopped on failed sign-ins alone, so that it costs nothing and
+    /// goes elsewhere. One that also failed for another reason is an ordinary failure.
+    fn keep_sign_ins(
+        &self,
+        peer: EndpointId,
+        name: &str,
+        provider: Provider,
+        said: &FailedSignIns,
+        answer: &Answer<'_>,
+    ) -> Option<Refusal> {
+        let falls_back = answer
+            .fallback
+            .is_some_and(|fell| !said.providers.contains(&fell.to.provider));
+        let mut own = None;
+        for (index, failed) in said.providers.iter().enumerate() {
+            if said.providers[..index].contains(failed) {
+                continue;
+            }
+            let failure = Refusal {
+                falls_back,
+                ..Refusal::signed_out(*failed, crate::runs::unix_now())
+            };
+            let kept = self.keep_sign_in(peer, name, failure);
+            if *failed == provider {
+                own = Some(kept);
+            }
+        }
+        // Only one that keeps the provider's work from `peer`, or the task could come back to it.
+        own.filter(|kept| said.only && kept.stops(provider))
     }
 
     /// What `progress`, which `peer` said of this agent's task `task_id`, says of the sign-in of
@@ -211,6 +252,8 @@ pub(super) struct Answer<'a> {
     pub(super) model: bool,
     /// The route that did the work instead of the task's own, and why, as signed.
     pub(super) fallback: Option<&'a Fallback>,
+    /// The sign-ins it says failed as the task ran: none from an older peer.
+    pub(super) failed_sign_ins: Option<&'a FailedSignIns>,
 }
 
 impl Agent {

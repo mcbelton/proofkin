@@ -114,6 +114,14 @@ assert.equal(card("w1").querySelector(".peer-models"), null, "no model was refus
 assert.equal(signInLine("w2"), null);
 assert.equal(card("w2").querySelector(".peer-sign-ins"), null);
 
+// Its deployment does the provider's work on another model: steps still go there, and it says so.
+state.peers[0] = peer("w1", { model_warnings: [], sign_in_warnings: [{ ...copilotOut, falls_back: true }] });
+render();
+assert.deepEqual(signInChips("w1"), ["Copilot sign-in failed on w1 at T2000: sign in again there"]);
+assert.equal(card("w1").querySelector(".peer-sign-ins .muted.small").textContent,
+  `On its machine, run ${copilotOut.command}. Squad and #any steps on Copilot still go to w1, where `
+  + "another model does their work. This warning stays until Copilot does a task there: send it one by name.");
+
 // Beside a refused model, both show; two providers' sign-ins each give their own command.
 state.peers[0] = peer("w1", { model_warnings: [warning], sign_in_warnings: [copilotOut, claudeOut] });
 render();

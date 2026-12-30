@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "PROVIDER-SIGN-IN-EACH-ROUTE",
+      "area": "plans",
+      "claim": "When no model of a deployment's release could do a task, the requester warns of each provider whose sign-in failed there, whichever model came first, and placement skips the peer for each. The task moves on without using an attempt only when every model failed on its sign-in: with another failure among them its attempt counts, and it is an ordinary failure (#4476).",
+      "tests": [
+        "deploy::each_failed_sign_in_of_a_failed_task_is_warned_of_and_only_those_alone_reroute_it"
+      ]
+    },
+    {
+      "id": "PROVIDER-SIGN-IN-ROUND-UNCOUNTED",
+      "area": "plans",
+      "claim": "A round stopped by a failed sign-in whose changed files couldn't be counted, but were kept, still tells its requester how many they are and whether they are too large to hand on, so that the round stays on its peer then (#4476).",
+      "tests": [
+        "lib::agent::pull_rounds::edits_that_could_not_be_counted_still_keep_a_round_here_when_too_large"
+      ]
+    },
+    {
+      "id": "PROVIDER-SIGN-IN-SHOWN-FALLBACK",
+      "area": "web-ui",
+      "claim": "The details of a peer whose deployment does a provider's work on another model, as that provider's sign-in failed there, say that squad and #any steps on the provider still go to it, not that they skip it (#4476).",
+      "tests": [
+        "ui::a_peers_model_refusal_shows_on_its_card_until_the_boss_no_longer_reports_it"
+      ]
+    }
+  ]
+}
