@@ -1849,10 +1849,30 @@ issues and sub-issues a person made. Each gets a comment naming the plan that di
 Once every issue the earlier run worked on is finished, its issue, if the run made it, closes
 as completed when nothing under it is open, as below.
 
-<a id="a-stopped-run-whose-issue-is-closed"></a>
+**Left over from before the fix.** Runs that ended before the release that fixes #2813 left
+such step issues open, and issues *In progress* on the board after their plan ended. The first
+`proofkin tracker sync --profile boss` (or **Check now** on the **Tracker** card) after the
+upgrade cleans them up once: it closes those step issues as not planned, as above, and takes
+each open issue *In progress* that no running plan on this agent works on back to the status it
+had before its last plan (*Ready* if that isn't known), clearing its `Agent` field and, when
+its last plan is known, commenting what it merged and left. One whose `Agent` names someone
+other than the last of this agent's runs on it left there (its agent on its own issue, a
+step's agent on that step's), or that none of this agent's runs worked on but whose `Agent`
+names someone, stays: it may be another agent's plan, running now. It runs only on a tracker
+sync, never on the running agent's periodic check, and reports what it did in the feed
+(or the command's output). It is recorded in the profile's `tracker-cleanups.json` once it ran
+with no problem; after a problem, such as a run kept for a restart that can't be read (then it
+changes nothing), the next sync tries again. To run it again, remove `"2813"` from that file.
 
-**A stopped run whose issue is closed.** A run that was cancelled or failed leaves its issues
-open, back to do. Once every issue it worked on (its `track: #N`, and those its steps name with
+A run's issue left open for its sub-issues is closed once they all are, checked every 10
+minutes by a running agent: the **Tracker** card lists it under *Left open until their
+sub-issues close*, and **Check now** (`proofkin tracker sync --profile boss`) closes what can
+be closed at once.
+
+### A stopped run whose issue is closed
+
+A run that was cancelled or failed leaves its issues open, back to do. Once every issue it
+worked on (its `track: #N`, and those its steps name with
 `issue=#N`) is closed, by anyone and for any reason, the agent closes as not planned the issues
 that run made: its step issues, and its own issue if it made one
 ([#4674](https://github.com/mcbelton/proofkin/issues/4674)). It looks when the run ends, then on
@@ -1893,26 +1913,6 @@ when the step runs again; nothing closes them this way while the resumed run goe
 it ends the same way, it decides again with a comment of its own. A run tracked in Azure Boards
 follows the same rule for its Tasks, with differences
 ([Closing what a stopped run left](azure-devops.md#closing-what-a-stopped-run-left)).
-
-**Left over from before the fix.** Runs that ended before the release that fixes #2813 left
-such step issues open, and issues *In progress* on the board after their plan ended. The first
-`proofkin tracker sync --profile boss` (or **Check now** on the **Tracker** card) after the
-upgrade cleans them up once: it closes those step issues as not planned, as above, and takes
-each open issue *In progress* that no running plan on this agent works on back to the status it
-had before its last plan (*Ready* if that isn't known), clearing its `Agent` field and, when
-its last plan is known, commenting what it merged and left. One whose `Agent` names someone
-other than the last of this agent's runs on it left there (its agent on its own issue, a
-step's agent on that step's), or that none of this agent's runs worked on but whose `Agent`
-names someone, stays: it may be another agent's plan, running now. It runs only on a tracker
-sync, never on the running agent's periodic check, and reports what it did in the feed
-(or the command's output). It is recorded in the profile's `tracker-cleanups.json` once it ran
-with no problem; after a problem, such as a run kept for a restart that can't be read (then it
-changes nothing), the next sync tries again. To run it again, remove `"2813"` from that file.
-
-A run's issue left open for its sub-issues is closed once they all are, checked every 10
-minutes by a running agent: the **Tracker** card lists it under *Left open until their
-sub-issues close*, and **Check now** (`proofkin tracker sync --profile boss`) closes what can
-be closed at once.
 
 ### Leftover step issues, board status and new issues
 
