@@ -11,7 +11,7 @@
     {
       "id": "WORKER-DIALOG-AGENTS-4326",
       "area": "digital workers",
-      "claim": "In the web UI's New digital worker and Edit dialogs, Run a factory agent lists the owner's factory agents (issue #4326). One with an active release goes to that agent's Deploy, which opens over the dialog, so what was typed stays; one without says why in the factory's words. The dialog says that Deploy makes a new worker named after the agent and, in Edit, that the edited worker stays as it is, and says when a worker of that name would be updated or makes Deploy refuse. No agents or skills yet, and ones that couldn't be read, are said apart.",
+      "claim": "In the web UI's New digital worker dialog, Run a factory agent lists the owner's factory agents (issue #4326). One with an active release goes to that agent's Deploy, which opens over the dialog, so what was typed stays; one without says why in the factory's words. The dialog says that Deploy makes a new worker named after the agent, and says when a worker of that name would be updated or makes Deploy refuse. Edit… has no such part and doesn't read the agents (issue #4550). No agents or skills yet, and ones that couldn't be read, are said apart.",
       "tests": [
         "ui::a_digital_workers_dialog_offers_work_iq_mcp_servers_skills_and_factory_agents"
       ]

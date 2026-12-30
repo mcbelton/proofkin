@@ -3195,6 +3195,41 @@ async fn the_workers_list_says_which_folders_their_owner_does_not_share() {
     agent.shutdown().await;
 }
 
+/// A folder only a worker shares, shared by its owner too with the name and path the list gives
+/// (Share it as yours…, #4549), is said to be the owner's, and stays the worker's.
+#[tokio::test]
+async fn a_folder_only_its_worker_shares_is_its_owners_too_once_shared_by_name_and_path() {
+    let bin = tempfile::tempdir().unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let (owner, [worker]) =
+        owner_with_workers("adopting-owner", folders.path(), ["adopting-helper"]);
+    share_on_worker(&worker, "attic", &folders.path().join("attic"));
+    let (agent, _, ui) = owner_with_stand_ins("adopting-owner", bin.path()).await;
+    let attic = |w: &Value| -> Option<Value> {
+        let shares = w["folder_shares"].as_array()?;
+        shares.iter().find(|f| f["name"] == "attic").cloned()
+    };
+    let shown = ui
+        .until("adopting-helper", "the folder only it shares", |w| {
+            attic(w).is_some()
+        })
+        .await;
+    let alone = attic(&shown).unwrap();
+    assert_eq!(alone["shared_by_owner"], false, "{alone}");
+    assert_eq!(folder(&owner, "attic"), None);
+
+    let body = json!({ "name": alone["name"], "path": alone["path"], "checks": [""] });
+    let (status, answer) = ui.call("POST", "/api/start/folder", body).await;
+    assert_eq!(status, 200, "{answer}");
+    ui.until("adopting-helper", "the folder as its owner's too", |w| {
+        attic(w).is_some_and(|f| f["shared_by_owner"] == true)
+    })
+    .await;
+    assert!(folder(&owner, "attic").is_some());
+    assert!(folder(&worker, "attic").is_some());
+    agent.shutdown().await;
+}
+
 /// The folder a factory evaluation has its worker work in is the owner's own doing: it isn't
 /// said to be the worker's alone, and can't be taken off while the evaluation runs.
 #[tokio::test]
