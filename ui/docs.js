@@ -169,8 +169,9 @@ const docsView = (() => {
         if (!reply) return;
         try {
           if (!allowed.has(path)) throw new Error("This document isn't available in this view.");
+          const { revisions, folders } = data;
           const answer = await api("/api/documents/open", {
-            method: "POST", body: JSON.stringify({ ...body, path, revisions: data.revisions }),
+            method: "POST", body: JSON.stringify({ ...body, path, revisions, folders }),
           });
           reply.postMessage(answer);
         } catch (err) {

@@ -160,13 +160,20 @@ pub(super) struct OpenDocumentBody {
     path: String,
     /// The listing's `revisions`: its GitHub documents are read at those commits.
     revisions: Option<crate::docs::Revisions>,
+    /// The listing's `folders`: a project's documents keep the paths they were listed under.
+    #[serde(default)]
+    folders: Folders,
 }
+
+/// The folder each repository (`host/owner/repo`) of a project's listing has its documents under.
+type Folders = std::collections::BTreeMap<String, String>;
 
 pub(super) async fn open_document(
     State(s): State<AppState>,
     Json(body): Json<OpenDocumentBody>,
 ) -> Result<Json<Value>, ApiError> {
-    documents(&s, body.source, Some(&body.path), body.revisions.as_ref()).await
+    let pinned = body.revisions.as_ref().map(|r| (r, &body.folders));
+    documents(&s, body.source, Some(&body.path), pinned).await
 }
 
 pub(super) async fn open_documents(
@@ -328,16 +335,18 @@ struct Source {
 
 /// Rebuild the same authorized index for both routes. A requested path selects an
 /// entry in that index; it is never used to build a filesystem path or a GitHub ref.
-/// `pinned` has the commits of the listing the path is from: they only choose the revision
-/// of repositories whose access is checked again here.
+/// `pinned` has the commits and folders of the listing the path is from: they only choose the
+/// revision, and in a project the folder, of repositories whose access is checked again here.
 async fn documents(
     s: &Shared,
     body: DocumentsBody,
     open: Option<&str>,
-    pinned: Option<&crate::docs::Revisions>,
+    pinned: Option<(&crate::docs::Revisions, &Folders)>,
 ) -> Result<Json<Value>, ApiError> {
     const LIST_AGAIN: &str = "the listed repositories changed: show the documents again";
+    let (pinned, listed_folders) = pinned.unzip();
     let mut revisions = crate::docs::Revisions::new();
+    let mut folders = Folders::new();
     let patches;
     let api;
     let mut sources: Vec<Result<Source, String>> = Vec::new();
@@ -454,14 +463,23 @@ async fn documents(
             let RepoRef { host, slug } = &readable.repo;
             let branch = clone_of(&linked, host, slug).map_or("HEAD", |r| r.branch.as_str());
             let at = At::Branch(branch.to_owned());
-            let Some(at) = at.pinned(&readable.repo.to_string(), pinned) else {
+            let key = readable.repo.to_string();
+            let Some(at) = at.pinned(&key, pinned) else {
                 continue;
             };
-            // The reader takes a path's first two parts as its repository.
-            let same = slugs.iter().filter(|s| s.eq_ignore_ascii_case(slug));
-            let folder = match same.count() > 1 && !host.eq_ignore_ascii_case(&own) {
-                true => format!("{slug}@{host}"),
-                false => slug.clone(),
+            let folder = if let Some(listed) = listed_folders {
+                // Worked out again, it could be the one another repository was listed under.
+                let Some(folder) = listed.get(&key) else {
+                    continue;
+                };
+                folder.clone()
+            } else {
+                // The reader takes a path's first two parts as its repository.
+                let same = slugs.iter().filter(|s| s.eq_ignore_ascii_case(slug));
+                match same.count() > 1 && !host.eq_ignore_ascii_case(&own) {
+                    true => format!("{slug}@{host}"),
+                    false => slug.clone(),
+                }
             };
             sources.push(match apis.of(&readable).await {
                 Ok(api) => Ok(Source {
@@ -488,6 +506,7 @@ async fn documents(
                 Ok((docs, label, commit)) => {
                     left_out.extend(walk.left_out(shown));
                     let key = source.readable.repo.to_string();
+                    folders.insert(key.clone(), source.folder.clone());
                     revisions.extend(commit.map(|commit| (key, commit)));
                     repos.push((source.folder.clone(), docs));
                     labels.push(label.replacen(slug, shown, 1));
@@ -588,6 +607,7 @@ async fn documents(
     answer["url"] = json!(format!("/preview/{cap}/"));
     answer["review"] = json!(has_review);
     answer["revisions"] = json!(revisions);
+    answer["folders"] = json!(folders);
     Ok(Json(answer))
 }
 

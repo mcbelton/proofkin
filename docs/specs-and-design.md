@@ -381,14 +381,16 @@ answer nor the sandbox page includes the documents' full text. To show
 [review findings](#review-documents-with-a-model) right away, the agent reads
 `review/ai-review.md` when listing the documents if it is within the limit. When it can't be
 read, the documents are still listed and `findings_error` says why. `revisions` has the commit
-each GitHub repository (`host/owner/repo`) was read at.
+each GitHub repository (`host/owner/repo`) was read at, and `folders` the folder each of a
+project's repositories is listed under.
 
 The agent's page makes both calls with the UI token. The sandbox never gets the token.
 When the reader asks for a document, the page sends `POST /api/documents/open` with the
-same source, a listed `path` and the listing's `revisions`. The agent checks access again and
-returns the document's text, or its size and `too_large: true` without text. Documents from
-GitHub open at the listed commit, even after new commits; **Show documents** reads the latest
-again. Only the sandbox renders the text, which
+same source, a listed `path` and the listing's `revisions` and `folders`. The agent checks
+access again and returns the document's text, or its size and `too_large: true` without text.
+Documents from GitHub open at the listed commit, even after new commits, and a project's only
+from the repository they were listed from, even after its repositories or the profile's host
+changed; **Show documents** reads the latest again. Only the sandbox renders the text, which
 arrives as inert data that [ui/docs-reader.js](../ui/docs-reader.js) draws with
 [ui/markdown.js](../ui/markdown.js), so raw HTML stays text apart from the empty anchors
 above. Links to available documents are buttons, and links outside the list show their address

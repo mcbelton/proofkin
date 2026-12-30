@@ -3,7 +3,7 @@
     {
       "id": "PROJECT-DOCUMENTS-ACCOUNTS-4576",
       "area": "plans",
-      "claim": "A project's Documents, and a linked repository's own, are read on each repository's own GitHub host with the account connected to it there, at the branch its clone on that host tracks, else at its default branch. A project's are shown under owner/repo/; when it names the same owner/repo on two hosts, the one on another host than the profile's is under owner/repo@host/, and each opens its own text. A token goes only to its account's host, and the profile's account is never used on another host (issue #4576).",
+      "claim": "A project's Documents, and a linked repository's own, are read on each repository's own GitHub host with the account connected to it there, at the branch its clone on that host tracks, else at its default branch. A project's are shown under owner/repo/; when it names the same owner/repo on two hosts, the one on another host than the profile's is under owner/repo@host/, and each opens its own text, never the other's, even after the project's repositories or the profile's host changed since the listing (POST /api/documents answers folders, which each open sends back). A token goes only to its account's host, and the profile's account is never used on another host (issue #4576).",
       "tests": [
         "ui::a_projects_documents_are_read_on_each_repositorys_host_with_its_own_account",
         "ui::a_projects_documents_of_one_name_on_two_hosts_never_mix",

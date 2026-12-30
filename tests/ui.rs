@@ -26154,6 +26154,7 @@ impl DocumentsOnHosts {
         let mut body = source.clone();
         body["path"] = json!(path);
         body["revisions"] = listed["revisions"].clone();
+        body["folders"] = listed["folders"].clone();
         let opened = self.call("POST", "/api/documents/open", body).await;
         assert_eq!(opened.status, 200, "{path}: {}", opened.body);
         opened.json()["text"].clone()
@@ -26276,7 +26277,7 @@ async fn a_projects_documents_are_read_on_each_repositorys_host_with_its_own_acc
 }
 
 /// The same owner/repo on two hosts in one project (#4576): each host's documents are listed,
-/// and each opens its own.
+/// and each opens its own, also once the profile's host or the project's repositories changed.
 #[tokio::test]
 async fn a_projects_documents_of_one_name_on_two_hosts_never_mix() {
     let test = "a_projects_documents_of_one_name_on_two_hosts_never_mix";
@@ -26291,6 +26292,37 @@ async fn a_projects_documents_of_one_name_on_two_hosts_never_mix() {
     assert_eq!(paths, [public, corp]);
     assert_eq!(page.open(&both, &listed, public).await, "# Public app");
     assert_eq!(page.open(&both, &listed, corp).await, "# App by default");
+
+    // Listed now, the folders would be the other way round.
+    let accounts = json!({ "accounts": [
+        { "host": "corp.ghe.com", "slug": "acme/app",
+          "account": { "kind": "gh-auth", "user": "alice_app" } },
+        { "host": "github.com", "slug": "acme/app",
+          "account": { "kind": "gh-auth", "user": "alice" } },
+    ] });
+    let path = proofkin::repo_account::RepoAccounts::path(&page.profile.dir);
+    std::fs::write(path, accounts.to_string()).unwrap();
+    let mut profile = page.profile.clone();
+    profile.config.github = Some(proofkin::profile::GithubAuth::Gh {
+        user: "alice_app".into(),
+        host: "corp.ghe.com".into(),
+    });
+    profile.save().unwrap();
+    let (_, paths) = page.list(both.clone()).await;
+    assert_eq!(paths, [public, "acme/app@github.com/README.md"]);
+    assert_eq!(page.open(&both, &listed, public).await, "# Public app");
+    assert_eq!(page.open(&both, &listed, corp).await, "# App by default");
+
+    page.save_project("both", &["corp.ghe.com/acme/app"]).await;
+    let (_, paths) = page.list(both.clone()).await;
+    assert_eq!(paths, [public]);
+    assert_eq!(page.open(&both, &listed, corp).await, "# App by default");
+    let mut body = json!({ "project": "both", "path": public, "revisions": listed["revisions"] });
+    let refused = page.call("POST", "/api/documents/open", body.clone()).await;
+    assert_eq!(refused.status, 400, "without folders: {}", refused.body);
+    body["folders"] = listed["folders"].clone();
+    let refused = page.call("POST", "/api/documents/open", body).await;
+    assert_eq!(refused.status, 404, "{}", refused.body);
     page.agent.shutdown().await;
 }
 
