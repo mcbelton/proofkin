@@ -1886,7 +1886,8 @@ The run's issues stay open:
 It happens once for each time a run ends, so an issue you reopen afterwards stays open. If GitHub
 fails a call, the next checks try again for up to 7 days, with no second comment, and the feed
 says what failed. A closed issue that is on the board goes to *Done*. A **Resume** while the
-agent is closing them is refused: resume the run again once that is done. **Resume** on such a run
+agent is closing them is refused, for that run and for any other tracked on one of them, such as
+a later run that took a step issue over: resume it again once that is done. **Resume** on such a run
 reopens the issue it was tracked on at once (its own, or the `track: #N` one), and a step's
 when the step runs again; nothing closes them this way while the resumed run goes on, and when
 it ends the same way, it decides again with a comment of its own. A run tracked in Azure Boards

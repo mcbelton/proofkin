@@ -143,6 +143,12 @@ impl Candidate {
         self.work.iter().chain(&self.after)
     }
 
+    /// The runs whose resume may take up what it closes: itself, those it resumes, and those that
+    /// share its issues.
+    fn sharing(&self) -> impl Iterator<Item = &String> {
+        self.mine.iter().chain(&self.others)
+    }
+
     /// The host and repository of its issue.
     fn repo(&self) -> (String, String) {
         let (host, repo) = self.record.location().unwrap_or_default();
@@ -170,9 +176,13 @@ impl Candidate {
 
 /// The saved runs of `profile` (only `only`, if given) whose issues close once those they worked
 /// on are: they ended without finishing, nothing resumed them or is about to, and they made
-/// issues that no other run works on or finished. Reads files only. With `kept_out`, the caller
-/// keeps resumes of `only` out itself (see [`ResumeHold::keep_out`]).
-fn candidates(profile: &Profile, only: Option<&str>, kept_out: bool) -> Result<Vec<Candidate>> {
+/// issues that no other run works on or finished. Reads files only. The caller keeps resumes of
+/// the runs `kept_out` out itself (see [`ResumeHold::keep_out`]).
+fn candidates(
+    profile: &Profile,
+    only: Option<&str>,
+    kept_out: &[String],
+) -> Result<Vec<Candidate>> {
     // Read before the saved runs: one that ends meanwhile is saved before it stops going.
     let going = profile.runs_in_progress_dir();
     let busy = Busy::read(&going);
@@ -199,7 +209,7 @@ fn candidates(profile: &Profile, only: Option<&str>, kept_out: bool) -> Result<V
         if let Some(tracked) = run.superseding.succeeded() {
             finished.extend(all_places(tracked));
         } else if !resumed.contains(id.as_str())
-            && waits_to_resume(profile, id, run, kept_out && only == Some(id.as_str()))
+            && waits_to_resume(profile, id, run, kept_out.contains(id))
         {
             waiting_runs.insert(id.as_str());
             let tracked = run.superseding.unfinished().map(|(tracked, _)| tracked);
@@ -421,7 +431,7 @@ pub(super) async fn pass(
     only: Option<&str>,
     notify: &Notify<'_>,
 ) -> Result<usize> {
-    let runs = find(profile, only, false).await?;
+    let runs = find(profile, only, Vec::new()).await?;
     if runs.is_empty() {
         return Ok(0);
     }
@@ -460,9 +470,13 @@ pub(super) async fn pass(
 }
 
 /// [`candidates`], off the async threads.
-async fn find(profile: &Profile, only: Option<&str>, kept_out: bool) -> Result<Vec<Candidate>> {
+async fn find(
+    profile: &Profile,
+    only: Option<&str>,
+    kept_out: Vec<String>,
+) -> Result<Vec<Candidate>> {
     let (profile, only) = (profile.clone(), only.map(str::to_owned));
-    tokio::task::spawn_blocking(move || candidates(&profile, only.as_deref(), kept_out)).await?
+    tokio::task::spawn_blocking(move || candidates(&profile, only.as_deref(), &kept_out)).await?
 }
 
 /// The issues one account reads the states of: its API, and where they are.
@@ -632,10 +646,19 @@ impl Pass<'_> {
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
         // Until the last change is made and saved: a resume that started between them would
-        // reopen issues that a later one closes.
-        let Some(_kept_out) = ResumeHold::keep_out(&dir, &run.id)? else {
-            return Ok(0);
-        };
+        // reopen issues that a later one closes. So would one of another run that shares them.
+        let mut kept_out = Vec::new();
+        for id in run.sharing() {
+            crate::profile::validate_name(id)?;
+            // An earlier run whose record is gone can't be resumed.
+            if !dir.join(id).is_dir() {
+                continue;
+            }
+            let Some(hold) = ResumeHold::keep_out(&dir, id)? else {
+                return Ok(0);
+            };
+            kept_out.push(hold);
+        }
         let saved = RunRecord::load(&dir, &run.id)?.tracked;
         let saved = saved.context("no tracking record")?.closed_work;
         if saved.as_ref().is_some_and(|saved| saved.done) {
@@ -985,7 +1008,8 @@ impl Pass<'_> {
     /// Whether `run`'s issues still are to close, as far as this machine knows: nobody resumed it
     /// meanwhile, or took one of them up.
     async fn still(&self, run: &Candidate, kept: &ClosedWork) -> Result<bool> {
-        let now = find(self.profile, Some(&run.id), true).await?;
+        let kept_out = run.sharing().cloned().collect();
+        let now = find(self.profile, Some(&run.id), kept_out).await?;
         let same = |now: &Candidate| {
             now.others == run.others && kept.close.iter().all(|issue| now.close.contains(issue))
         };
@@ -1152,8 +1176,9 @@ mod tests {
         requests: AtomicUsize,
         /// An issue's comments never end: each page has older ones, and none is the boss's.
         endless_comments: AtomicBool,
-        /// Where a resume of run r1 tries to start at each change, and what each came to.
-        resumes_in: std::sync::Mutex<Option<std::path::PathBuf>>,
+        /// The run a resume tries to start of at each change, after the folder of the runs, and
+        /// what each came to.
+        resumes_of: std::sync::Mutex<Option<(std::path::PathBuf, &'static str)>>,
         resumes: std::sync::Mutex<Vec<Result<(), String>>>,
     }
 
@@ -1161,9 +1186,9 @@ mod tests {
     impl Api for GitHub {
         async fn graphql(&self, query: &str, variables: Value) -> Result<Reply> {
             self.requests.fetch_add(1, Ordering::Relaxed);
-            let runs = self.resumes_in.lock().unwrap().clone();
-            if let Some(runs) = runs.filter(|_| query.starts_with("mutation")) {
-                let resume = ResumeHold::of(&runs, "r1");
+            let resumed = self.resumes_of.lock().unwrap().clone();
+            if let Some((runs, id)) = resumed.filter(|_| query.starts_with("mutation")) {
+                let resume = ResumeHold::of(&runs, id);
                 let resume = resume.map(drop).map_err(|e| format!("{e:#}"));
                 self.resumes.lock().unwrap().push(resume);
             }
@@ -1224,7 +1249,7 @@ mod tests {
                     fake: Fake::with(&open.iter().map(filed).collect::<Vec<_>>()),
                     requests: AtomicUsize::new(0),
                     endless_comments: AtomicBool::new(false),
-                    resumes_in: std::sync::Mutex::default(),
+                    resumes_of: std::sync::Mutex::default(),
                     resumes: std::sync::Mutex::default(),
                 }),
                 claims,
@@ -1305,6 +1330,21 @@ mod tests {
                 Ok(true)
             })
             .unwrap();
+        }
+
+        /// A look that closes `closes` issues while a resume of run `id` tries to start at each
+        /// of its changes: each is refused, and once the look is done one can start.
+        async fn look_refuses_resumes_of(&self, id: &'static str, closes: usize) {
+            let runs = self.profile.runs_dir();
+            *self.github.resumes_of.lock().unwrap() = Some((runs.clone(), id));
+            assert_eq!(self.look(None).await, closes);
+            let resumes = self.github.resumes.lock().unwrap().clone();
+            assert!(resumes.len() >= 2, "the comment and the closing");
+            for resume in &resumes {
+                let why = resume.as_ref().unwrap_err();
+                assert!(why.contains("are being closed now"), "{why}");
+            }
+            assert!(ResumeHold::of(&runs, id).is_ok());
         }
 
         /// The issues closed as not planned, in order.
@@ -1691,16 +1731,37 @@ mod tests {
         let boss = Boss::new("acme/resumed-meanwhile", &[10]);
         boss.run("r1", STEP, &cancelled()).await;
         boss.set_open(10, false);
-        let runs = boss.profile.runs_dir();
-        *boss.github.resumes_in.lock().unwrap() = Some(runs.clone());
-        assert_eq!(boss.look(None).await, 2);
-        let resumes = boss.github.resumes.lock().unwrap().clone();
-        assert!(resumes.len() >= 2, "the comment and the closing");
-        for resume in &resumes {
-            let why = resume.as_ref().unwrap_err();
-            assert!(why.contains("are being closed now"), "{why}");
-        }
-        assert!(ResumeHold::of(&runs, "r1").is_ok());
+        boss.look_refuses_resumes_of("r1", 2).await;
+    }
+
+    /// #4674: so is a resume of a later run that took the step issue over, which would take that
+    /// issue up again.
+    #[tokio::test]
+    async fn a_resume_of_a_run_that_took_an_issue_over_doesnt_start_while_a_look_closes_it() {
+        let boss = Boss::new("acme/taken-over-resumed", &[10]);
+        let r1 = boss.run("r1", TRACK, &cancelled()).await;
+        let r2 = boss.run("r2", TRACK, &failed(None)).await;
+        assert_eq!((r1.made, r2.made), (vec![at(11)], Vec::new()));
+        assert_eq!(r2.steps["check"], at(11));
+        boss.set_open(10, false);
+        boss.look_refuses_resumes_of("r2", 1).await;
+        assert_eq!(boss.not_planned(), [11]);
+    }
+
+    /// #4674: so is a second resume, as from a terminal, of the run that the ended one resumed:
+    /// both are tracked on the same issues.
+    #[tokio::test]
+    async fn a_second_resume_of_an_earlier_run_doesnt_start_while_a_look_closes_its_issues() {
+        let boss = Boss::new("acme/resumed-twice", &[10]);
+        let r1 = boss.run("r1", TRACK, &cancelled()).await;
+        let tracking = boss.start("r2", TRACK).await;
+        boss.end("r2", TRACK, tracking, &cancelled(), Some("r1"))
+            .await;
+        // As a resume keeps what the run it resumes made.
+        boss.change("r2", |tracked| tracked.made = r1.made);
+        boss.set_open(10, false);
+        boss.look_refuses_resumes_of("r1", 1).await;
+        assert_eq!(boss.not_planned(), [11]);
     }
 
     /// #4674: a boss that stopped right after it commented can't read all the comments on the
