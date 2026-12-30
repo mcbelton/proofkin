@@ -767,7 +767,7 @@ function hintCases() {
 
 function topicCases() {
   const p = page();
-  const { node, input } = p.run('topicEditor("kb-text", () => "releases", (text) => text)');
+  const { node, input, size } = p.run('topicEditor("kb-text", () => "releases", (text) => text)');
   p.document.body.append(node);
   const c = p.mdPreview.attach(input, {});
   const { rule } = themeColors();
@@ -794,10 +794,20 @@ function topicCases() {
   // Laid out, 20 px a line in a box of at least 8: the lines a paragraph wraps to count too.
   p.run('globalThis.getComputedStyle = () => ({ lineHeight: "20px" })');
   let wrapped = 10;
-  Object.defineProperty(input, "clientHeight", { configurable: true, get: () => 20 * Math.max(8, input.rows) });
-  Object.defineProperty(input, "scrollHeight", { configurable: true, get: () => Math.max(20 * wrapped, input.clientHeight) });
+  Object.defineProperty(input, "clientHeight", { configurable: true, get: () => (input.hidden ? 0 : 20 * Math.max(8, input.rows)) });
+  Object.defineProperty(input, "scrollHeight", { configurable: true, get: () => (input.hidden ? 0 : Math.max(20 * wrapped, input.clientHeight)) });
   input.value = "one long paragraph";
   assert.equal(input.rows, 10, "a line that wraps to ten gets ten");
+  // In its preview it can't be measured: counted again (as the topic's name changes), it keeps
+  // its rows, back in Edit too; emptied, it goes back to 8.
+  c.show(true);
+  size();
+  assert.equal(input.rows, 10, "previewed, it keeps its ten");
+  c.show(false);
+  assert.equal(input.rows, 10);
+  c.show(true);
+  input.value = "";
+  assert.equal(input.rows, 8, "emptied in its preview, it starts again");
   wrapped = 3;
   input.value = "a shorter one";
   assert.equal(input.rows, 8);

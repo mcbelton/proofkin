@@ -451,14 +451,17 @@ function topicEditor(id, name, whole) {
   const size = el("p", { class: "muted small", id: `${id}-size` });
   const long = el("p", { class: "warn-text small", id: `${id}-long`, role: "status" });
   const node = el("div", { class: "field" }, el("label", { for: id, text: "Text" }), input, long);
+  let sized = null;
   const show = () => {
     const text = whole(input.value);
     size.textContent = `Size: ${knowledgeChars(countChars(text))}`;
     const said = topicTooLong(topicContextChars(name(), text));
     // Said once as it goes over, not at every key.
     if (long.textContent !== said) long.textContent = said;
-    // Its rows grow the box where the stylesheet's field-sizing can't.
-    sizeChatQuestion(input, 8);
+    // Its rows grow the box where the stylesheet's field-sizing can't. Hidden (in its preview),
+    // its wraps can't be measured: the same text keeps the rows it had.
+    if (input.clientHeight || input.value !== sized) sizeChatQuestion(input, 8);
+    sized = input.value;
   };
   mdPreview.attach(input, { name: "the topic", shown: "topic", aside: size }).onValue = show;
   input.addEventListener("input", show);

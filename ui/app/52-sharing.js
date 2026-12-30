@@ -219,6 +219,9 @@ function sharingFields(kind, id) {
         input.removeAttribute("aria-describedby");
       }
     }
+    // It gets the focus when it hides every pick.
+    if (asks) filter.setAttribute("aria-describedby", error.id);
+    else filter.removeAttribute("aria-describedby");
     const now = chosen();
     named.hidden = now.scope !== "peers";
     for (const c of choices) {

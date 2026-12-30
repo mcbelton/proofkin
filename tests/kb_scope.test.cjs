@@ -250,6 +250,7 @@ async function run() {
   assert.equal($("#run-sharing-filter-status").getAttribute("role"), "status");
   await fire(form(), "submit");
   assert.equal(sandbox.document.activeElement, filter, "with none to pick, the filter gets the focus");
+  assert.equal(filter.getAttribute("aria-describedby"), "run-sharing-error", "and says what is missing");
   assert.ok((await fire(filter, "keydown", { key: "Enter" })).defaultPrevented);
   assert.equal(heard, 0);
   await filterBy("");
@@ -259,6 +260,7 @@ async function run() {
   // Picked, a peer stays in the list whatever the filter says, and the picks are named.
   await pick("@alice");
   assert.deepEqual(said(), [HINTS.peers], "picked, the hint is back");
+  assert.equal(filter.getAttribute("aria-describedby"), null);
   assert.equal(heard, 1, "a pick is an edit");
   await filterBy("devb");
   assert.deepEqual(shownPicks(), ["@alice", "#devboxes"]);
