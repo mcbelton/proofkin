@@ -649,7 +649,7 @@ function initRepoConnect() {
       const back = repoConnect.opener;
       repoConnect.opener = null;
       if (back?.isConnected) {
-        if (!back.hidden) back.focus();
+        if (!back.hidden) back.focus({ preventScroll: true });
       } else if (back && typeof startPage !== "undefined" && startPage.open) {
         // Get started drew its steps again meanwhile, without the button that opened this.
         startFocusNext();

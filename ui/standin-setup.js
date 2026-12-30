@@ -988,7 +988,7 @@ function standinSetupDrawProgress() {
 async function standinSetupClosed() {
   standinSetup.opening += 1;
   const key = standinSetup.key;
-  standinSetupButton(key)?.focus();
+  standinSetupButton(key)?.focus({ preventScroll: true });
   if (!$("#standin-dialog").open || !standinState.info) return;
   const rulesKept = Object.keys(standinRulesChanges()).length > 0;
   try {

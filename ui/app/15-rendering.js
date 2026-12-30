@@ -1165,7 +1165,7 @@ function closedPeerNameDialog() {
   const { opener, list, peer } = peerNameEdit;
   const back = opener?.isConnected ? opener
     : peer ? document.querySelector(`${list} [data-rename="${peer.id}"]`) : null;
-  back?.focus();
+  back?.focus({ preventScroll: true });
 }
 
 /** Peer `real` is shown as `shown` from now on, or by its real name (null), as the agent saved

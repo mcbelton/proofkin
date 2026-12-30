@@ -393,7 +393,7 @@ async function openModelsDialog(worker, opener) {
     const label = opener?.getAttribute("aria-label");
     const back = opener?.isConnected ? opener
       : label ? [...document.querySelectorAll("button[aria-label]")].find((b) => b.getAttribute("aria-label") === label) : null;
-    back?.focus();
+    back?.focus({ preventScroll: true });
   }, { once: true });
   dialog.showModal();
   $("#models-cancel").focus();

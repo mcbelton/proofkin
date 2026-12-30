@@ -53,6 +53,125 @@ async function progress(update, head = "780f682f") {
   await settle();
 }
 
+// #4455: a thread a bot opened says whose it is, and its owner can hand it to a round.
+async function botThreads() {
+  const unanswered = "No round acts on it until someone who can write to the repository replies in it.";
+  const markup = "<img src=x>[bot]";
+  const bots = [
+    { ...threads[0], why: unanswered, opened_by: "github-advanced-security", opened_by_kind: "scanner" },
+    { ...threads[1], opened_by: markup, opened_by_kind: "bot" },
+  ];
+  const others = [
+    { ...threads[1], id: "T3", opened_by: "copilot-pull-request-reviewer", opened_by_kind: "bot" },
+    { ...threads[1], id: "T4", opened_by: "Copilot-Pull-Request-Reviewer[bot]", opened_by_kind: "bot" },
+    { ...threads[1], id: "T5", opened_by: "octocat", opened_by_kind: "person" },
+    { ...threads[1], id: "T6", opened_by: "octocat", opened_by_kind: "newer" },
+    { ...threads[1], id: "T7" },
+  ];
+  const shown = { ...waiting, address_reviews: false,
+    needs: { cause: "7 review threads need you", threads: [...bots, ...others], actions: [mark] } };
+  const listed = () => card().querySelectorAll(".review-threads li");
+  const replies = () => buttons().filter((b) => words(b) === "Reply and address…");
+  await progress(shown);
+  assert.equal(words(listed()[0]),
+    `${file}:12, opened by github-advanced-security (a scanner): ${unanswered}Reply and address…`);
+  assert.equal(words(listed()[1]), `src/lib.rs, opened by ${markup} (a bot): ${threads[1].why}Reply and address…`,
+    "a thread a writer replied to says only why it waits");
+  assert.equal(card().querySelectorAll("img").length, 0, "a login is text, never markup");
+  for (const row of listed().slice(2)) assert.equal(words(row), `src/lib.rs: ${threads[1].why}`);
+  assert.deepEqual(replies().map((b) => b.getAttribute("aria-label")),
+    [`Reply and address…, ${file}:12`, "Reply and address…, src/lib.rs"]);
+  assert.ok(buttons().some((b) => words(b) === "Mark handled…"));
+
+  const route = "POST /api/pr/address-reviews";
+  const dialog = $("#reply-address-dialog");
+  const sent = posts().length;
+  const open = async (i) => {
+    replies()[i].focus();
+    replies()[i].click();
+    await settle();
+    assert.ok(dialog.open);
+  };
+  const submit = async () => {
+    $("#reply-address-submit").click();
+    await settle();
+  };
+  await open(0);
+  const note = $("#reply-address-note");
+  const error = $("#reply-address-error");
+  assert.equal(document.activeElement, note);
+  assert.equal(words($("#reply-address-h")), `Reply and address the thread at ${file}:12?`);
+  assert.match(words($("#reply-address-impact")), /posts your note in this thread on GitHub/);
+  assert.equal(words($("#reply-address-opener")), "Opened by github-advanced-security (a scanner).");
+
+  // An empty note isn't sent: its field says so until it has one.
+  for (const empty of ["", "   "]) {
+    note.value = empty;
+    await submit();
+    assert.equal(posts().length, sent);
+    assert.equal(note.getAttribute("aria-invalid"), "true");
+    assert.equal(document.activeElement, note);
+  }
+  assert.equal(words($("#reply-address-note-problem")), "Note: say what the round should change.");
+  const typed = " Filter the skills by who asked. ";
+  note.value = typed;
+  note.dispatchEvent(new Event("input", { bubbles: true }));
+  assert.equal(note.getAttribute("aria-invalid"), null);
+
+  // While it sends, another press or Enter sends nothing. A failure keeps the note.
+  let finish;
+  answer(route, () => new Promise((resolve) => {
+    finish = (error) => resolve({ status: 400, body: { error } });
+  }));
+  const button = $("#reply-address-submit");
+  await submit();
+  assert.deepEqual([words(button), button.getAttribute("aria-disabled")], ["Replying…", "true"]);
+  await submit();
+  $("#reply-address-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  assert.equal(posts().length, sent + 1);
+  assert.deepEqual(posts().at(-1).body, { pr: pull.url, reply: { thread: "T1", note: typed.trim() } });
+  finish("GitHub refused <b>the reply</b>.");
+  await settle();
+  assert.ok(dialog.open);
+  assert.equal(words(error), "GitHub refused <b>the reply</b>.");
+  assert.equal(note.value, typed);
+  assert.deepEqual([words(button), button.getAttribute("aria-disabled")], ["Reply and address", null]);
+
+  // Closed while it sends, a failure still keeps the note for that thread's next try.
+  await submit();
+  assert.equal(words(error), "");
+  $("#reply-address-cancel").click();
+  assert.ok(!dialog.open);
+  finish("GitHub didn't answer.");
+  await settle();
+  await open(1);
+  assert.deepEqual([note.value, words(error)], ["", ""], "another thread's note isn't offered");
+  $("#reply-address-cancel").click();
+  await open(0);
+  assert.deepEqual([note.value, words(error)], [typed, "GitHub didn't answer."]);
+
+  // The card is drawn again meanwhile: the focus goes back to the same thread's button.
+  await progress({ ...shown, warnings: ["drawn again"] });
+  answer(route, { message: "Replied and asked for a round." });
+  await submit();
+  assert.ok(!dialog.open);
+  assert.equal(posts().length, sent + 3);
+  const keys = posts().slice(sent).map((r) => r.headers["Idempotency-Key"]);
+  assert.ok(keys[0]);
+  assert.deepEqual(keys, [keys[0], keys[0], keys[0]], "a try again can't post the same note twice");
+  assert.equal(document.activeElement, replies()[0]);
+  await open(0);
+  assert.equal(note.value, "", "a note that was sent isn't offered again");
+  $("#reply-address-cancel").click();
+
+  // Only the step's owner acts on it; whose thread it is still shows.
+  context.applyEvent({ type: "task", task: { ...step, for_peer: "peer", progress: { ...shown, head: "780f682f" } } });
+  await settle();
+  assert.equal(replies().length, 0);
+  assert.ok(words(card()).includes("opened by github-advanced-security (a scanner)"));
+}
+
 (async () => {
   await load();
   assert.match(words(card()), /git push failed/, "the earlier try reported the rejected push");
@@ -189,6 +308,7 @@ async function progress(update, head = "780f682f") {
   assert.match(words(card()), /This head changed/);
   await progress({ ...waiting, needs }, "8e380a98");
   assert.doesNotMatch(words(card()), /This head changed/);
+  await botThreads();
   assert.deepEqual(pageErrors, []);
   console.log("ok: review waits show only their cause, threads and actions until the step moves on");
 })().catch((err) => {

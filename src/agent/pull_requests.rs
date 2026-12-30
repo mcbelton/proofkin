@@ -46,11 +46,15 @@ enum FollowEnd {
 }
 
 fn other_threads(reviews: &ReviewThreads) -> (String, String) {
-    let ignored = match reviews.ignored {
+    let (people, bots) = reviews.left_alone();
+    let mut ignored = match people {
         0 => String::new(),
         1 => "; 1 review thread from another account left alone".into(),
         n => format!("; {n} review threads from other accounts left alone"),
     };
+    if let Some(bots) = bots {
+        ignored.push_str(&format!("; {bots}"));
+    }
     let held = match reviews.held.len() {
         0 => String::new(),
         1 => "; 1 review thread with another collaborator's comments left for you".into(),

@@ -2214,6 +2214,24 @@ pub struct NeededThread {
     /// boss still reads this one last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// The login of the account that opened it (#4455). None from an older peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by_kind: Option<ThreadOpener>,
+}
+
+/// What kind of account opened a review thread (#4455).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadOpener {
+    /// A code scanner, such as github-advanced-security.
+    Scanner,
+    /// Another bot, GitHub's Copilot code review included.
+    Bot,
+    /// Anyone else, or a kind from a newer peer.
+    #[serde(other)]
+    Person,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2553,6 +2571,29 @@ pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, msg: &Message)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #4455: a thread saved before cards said who opened it still loads and is sent as it was,
+    /// and a kind from a newer peer reads as a person's.
+    #[test]
+    fn a_thread_that_needs_you_loads_without_who_opened_it_and_with_a_newer_kind() {
+        let older = r#"{"id":"T","path":"a.rs","why":"Open."}"#;
+        let thread: NeededThread = serde_json::from_str(older).unwrap();
+        assert_eq!((&thread.opened_by, thread.opened_by_kind), (&None, None));
+        let sent = serde_json::to_value(&thread).unwrap();
+        assert!(sent.get("opened_by").is_none() && sent.get("opened_by_kind").is_none());
+
+        for (kind, expected) in [
+            ("scanner", ThreadOpener::Scanner),
+            ("bot", ThreadOpener::Bot),
+            ("person", ThreadOpener::Person),
+            ("a newer kind", ThreadOpener::Person),
+        ] {
+            let mut sent = sent.clone();
+            sent["opened_by_kind"] = kind.into();
+            let thread: NeededThread = serde_json::from_value(sent).unwrap();
+            assert_eq!(thread.opened_by_kind, Some(expected), "{kind}");
+        }
+    }
 
     /// #4360: the silence goes beside `idle_secs`, is left out while none counts, and is none
     /// from a worker on an earlier release.

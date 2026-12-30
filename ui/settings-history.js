@@ -447,7 +447,7 @@ function initSettingsHistory() {
       if (!open) return;
       const back = open.opener?.isConnected ? open.opener
         : [...document.querySelectorAll("[data-history]")].find((h) => h.getAttribute("data-history") === open.key)?.querySelector("[data-history-open]");
-      back?.focus();
+      back?.focus({ preventScroll: true });
     });
   });
   settingsHistoryFill();

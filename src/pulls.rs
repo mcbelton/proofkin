@@ -3547,6 +3547,12 @@ pub(crate) trait MergeHost: Send + Sync {
     /// resolves it, and leaves it open: the ID of its comment.
     async fn reply_resolving(&self, thread: &str, body: &str) -> Result<String>;
 
+    /// Posts the owner's own words `body` in review thread `thread`, as they are: without a
+    /// mark of Proofkin's, so that they count as a person's reply (#4455).
+    async fn reply_as_owner(&self, _thread: &str, _body: &str) -> Result<()> {
+        bail!("{} review threads take no such reply", self.host_name())
+    }
+
     /// Resolves review thread `thread`.
     async fn resolve_thread(&self, thread: &str) -> Result<()>;
 
@@ -3769,6 +3775,10 @@ impl MergeHost for GithubCredentials {
 
     async fn reply_resolving(&self, thread: &str, body: &str) -> Result<String> {
         reviews::reply_resolving(&crate::tracker::GhApi::new(self.clone()), thread, body).await
+    }
+
+    async fn reply_as_owner(&self, thread: &str, body: &str) -> Result<()> {
+        reviews::reply_as_owner(&crate::tracker::GhApi::new(self.clone()), thread, body).await
     }
 
     async fn resolve_thread(&self, thread: &str) -> Result<()> {

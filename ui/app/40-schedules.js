@@ -1408,7 +1408,7 @@ function openPullDialog(runId, work, opener) {
   $("#pull-title").value = work.title;
   $("#pull-error").textContent = "";
   $("#pull-dialog").addEventListener("close", () => {
-    if (opener.isConnected) opener.focus();
+    if (opener.isConnected) opener.focus({ preventScroll: true });
   }, { once: true });
   $("#pull-dialog").showModal();
   $("#pull-title").focus();

@@ -2806,6 +2806,21 @@ impl Agent {
         })
     }
 
+    /// What the owner's decisions on the pull request step sent as task `task` are recorded
+    /// with, while its peer follows `pull`, whether or not it waits for them.
+    pub(crate) fn review_decisions(
+        &self,
+        task: u64,
+        pull: &crate::pulls::retry::PullRef,
+    ) -> Option<Arc<tokio::sync::Mutex<crate::plan::RunPauses>>> {
+        let pending = self.inner.pending.lock().unwrap();
+        let seen = &pending.get(&task)?.pull;
+        if seen.handed || seen.pull.as_ref() != Some(pull) {
+            return None;
+        }
+        seen.decisions.clone()
+    }
+
     /// Asks the connected peer `peer` (its endpoint ID) to merge the base branch into the
     /// pull request of the step it runs as task `task_id`; false if it isn't connected. Public
     /// for the integration tests, which ask as the boss's merge queue does.
