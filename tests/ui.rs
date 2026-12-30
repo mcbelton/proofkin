@@ -21834,14 +21834,14 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
     let catalog = call("GET", Value::Null).await.json();
     assert_eq!(
         catalog["azure_data_explorer"],
-        json!({"version": "4.0.0-beta.11", "tools": [
+        json!({"version": "4.0.0-beta.11", "access": "read-only", "tools": [
             "kusto_cluster_list", "kusto_cluster_get", "kusto_database_list",
             "kusto_table_list", "kusto_table_schema", "kusto_sample", "kusto_query",
         ]})
     );
     assert_eq!(
         catalog["devbox"],
-        json!({"version": "0.0.3-alpha.4", "tools": [
+        json!({"version": "0.0.3-alpha.4", "access": "read-only", "tools": [
             "devbox_resource", "project_resource", "pool_resource", "schedule_resource",
             "get_operation_status", "devbox_entra_id_check", "devbox_think", "search_doc",
             "devbox_action",
@@ -21919,6 +21919,51 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
     );
 }
 
+/// Issue #4487: `/api/mcp` gives each folder's most access and why no task can use a server that
+/// needs more, as `proofkin mcp add` says it, and so do the answers to an offer and an edit. A
+/// built-in server offered without an access is offered at read-only, another one at full.
+#[tokio::test]
+async fn the_mcp_api_says_when_a_folder_allows_less_access_than_a_server_needs() {
+    let home = tempfile::tempdir().unwrap();
+    let desk = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let mut shares = profile.shares().unwrap();
+    shares
+        .add("desk", desk.path(), Access::WorkspaceWrite)
+        .unwrap();
+    shares.save(&profile.shares_path()).unwrap();
+    let (_agent, port, token) = ui_of(home.path(), "owner").await;
+    let host = format!("127.0.0.1:{port}");
+    let call = async |method: &str, path: &str, body: Value| {
+        let body = (!body.is_null()).then(|| body.to_string());
+        let answer = request(port, method, path, &host, Some(&token), body.as_deref()).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        answer.json()
+    };
+
+    let web = json!({"share": "desk", "name": "web", "command_line": "node server.js"});
+    let web = call("POST", "/api/mcp", web).await["server"].clone();
+    assert_eq!(web["access"], "full");
+    assert_eq!(
+        web["unusable"],
+        "no task in desk can use it: the folder allows at most workspace-write; offer it with \
+         --access workspace-write or less"
+    );
+    let adx = json!({"share": "desk", "name": "adx", "azure_data_explorer": true});
+    let adx = call("POST", "/api/mcp", adx).await["server"].clone();
+    assert_eq!(adx["access"], "read-only");
+    assert_eq!(adx.get("unusable"), Some(&Value::Null));
+
+    let state = call("GET", "/api/mcp", Value::Null).await;
+    assert_eq!(state["shares"][0]["max_access"], "workspace-write");
+    assert_eq!(state["shares"][0]["mcp"], json!([adx, web]));
+
+    let edit = json!({"access": "workspace-write"});
+    let edited = call("PATCH", "/api/mcp/desk/web", edit).await;
+    assert_eq!(edited["server"]["access"], "workspace-write");
+    assert_eq!(edited["server"].get("unusable"), Some(&Value::Null));
+}
+
 /// Issue #886: the MCP server form offers the built-in Microsoft Dev Box server, with its version
 /// (0.0.3-alpha.4 unless another is given), what tasks may do with it (read, and start, stop or
 /// restart a dev box) and that they never create, delete or repair one; its tool and argument
@@ -21928,16 +21973,25 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
 /// installed once, pinned, in the agent's Proofkin home and checked, and saved with its rules
 /// and the narrower one typed in the form. The API refuses a Dev Box server with another
 /// built-in server, a cluster or a command, and a version for a server that isn't built in.
+/// Issue #4487: the form's access choices follow the picked folder (app allows full access, desk
+/// workspace-write and notes read-only) and the server's own default, and it warns about one
+/// that no task there could use.
 #[tokio::test]
 async fn ui_mcp_form_offers_devbox_preset() {
     use std::process::Stdio;
 
     let home = tempfile::tempdir().unwrap();
     let app = tempfile::tempdir().unwrap();
+    let desk = tempfile::tempdir().unwrap();
+    let notes = tempfile::tempdir().unwrap();
     let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
     profile.save().unwrap();
     let mut shares = profile.shares().unwrap();
     shares.add("app", app.path(), Access::Full).unwrap();
+    shares
+        .add("desk", desk.path(), Access::WorkspaceWrite)
+        .unwrap();
+    shares.add("notes", notes.path(), Access::ReadOnly).unwrap();
     shares.save(&profile.shares_path()).unwrap();
     // The fake npm (tests/fixtures/fake_npm.cjs), which installs the fake Dev Box server, but has
     // no version 0.0.5.

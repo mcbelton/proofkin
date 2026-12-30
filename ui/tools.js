@@ -29,7 +29,12 @@ const tools = {
   parsed: null,
 };
 
-const ACCESS_RANK = { "read-only": 0, "workspace-write": 1, full: 2 };
+/** The access a server may need, from the most to the least. */
+const ACCESS_CHOICES = [
+  ["full", "Full: only tasks with full access (safest)"],
+  ["workspace-write", "Edit files: tasks that may edit files, or more"],
+  ["read-only", "Read only: any task in the folder"],
+];
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const splitList = (text) => text.split(/[,\s]+/).map((t) => t.trim()).filter(Boolean);
 const accessText = (a) => (ACCESS_SHORT[a] ?? a).toLowerCase();
@@ -376,13 +381,29 @@ function buildMcpPanel() {
       buildOfferForm()));
 }
 
+/** Where access `a` is in ACCESS_CHOICES: a lower number is more access. */
+const accessPlace = (a) => ACCESS_CHOICES.findIndex(([value]) => value === a);
+
+/** The access choices, `most` first, then those below it, then those above it. */
+function accessOptions(most = "full") {
+  const at = accessPlace(most);
+  return [...ACCESS_CHOICES.slice(at), ...ACCESS_CHOICES.slice(0, at)]
+    .map(([value, text]) => el("option", { value, text }));
+}
+
 function accessSelect(value = "full") {
-  const select = el("select", {},
-    el("option", { value: "full", text: "Full: only tasks with full access (safest)" }),
-    el("option", { value: "workspace-write", text: "Edit files: tasks that may edit files, or more" }),
-    el("option", { value: "read-only", text: "Read only: any task in the folder" }));
+  const select = el("select", {}, ...accessOptions());
   select.value = value;
   return select;
+}
+
+/** Why no task in folder `sh` can use a server that needs more access than it allows. */
+function unusableWarning(sh) {
+  const most = ACCESS_SHORT[sh.max_access] ?? sh.max_access;
+  return [
+    el("strong", { text: "Warning: " }),
+    `No task in ${sh.name} can use it: the folder allows at most ${accessText(sh.max_access)} access. Choose ${most}${sh.max_access === "read-only" ? "" : " or less"}.`,
+  ];
 }
 
 function renderOffered() {
@@ -405,7 +426,6 @@ function renderOffered() {
 
 function offeredItem(sh, s) {
   const status = s.plugin_off ? ["skipped", "Plugin off"] : s.paused ? ["skipped", "Paused"] : ["done", "Offered"];
-  const unusable = ACCESS_RANK[s.access] > ACCESS_RANK[sh.max_access];
   const path = `/api/mcp/${encodeURIComponent(sh.name)}/${encodeURIComponent(s.name)}`;
   const item = el("li", { class: "tool-item" });
   item.append(...[
@@ -421,10 +441,7 @@ function offeredItem(sh, s) {
       text: `Needs ${accessText(s.access)} access · tools: ${s.tools.length ? s.tools.join(", ") : "all"}${s.plugin ? ` · from plugin ${s.plugin.plugin}` : ""}`,
     }),
     el("div", { class: "task-meta", text: `Used by: ${peersText(s)}` }),
-    unusable ? el("div", {
-      class: "task-meta warn-text",
-      text: `No task can use it: this folder gives peers' tasks at most ${accessText(sh.max_access)} access. Lower the access it needs.`,
-    }) : null,
+    s.unusable ? el("div", { class: "task-meta warn-text" }, ...unusableWarning(sh)) : null,
     el("div", { class: "task-actions" },
       s.plugin_off ? el("span", { class: "muted small", text: `Turn plugin ${s.plugin?.plugin} on to offer it.` }) : el("button", {
         type: "button", class: "btn small",
@@ -577,6 +594,7 @@ function buildOfferForm() {
   const f = {};
   tools.f = f;
   f.share = el("select", { id: "offer-share" });
+  f.share.addEventListener("change", syncOfferAccess);
   f.name = el("input", { type: "text", id: "offer-name", maxlength: "64", spellcheck: "false", autocomplete: "off", placeholder: "e.g. browser…" });
   f.from = el("div", { class: "segmented", role: "radiogroup", "aria-label": "Where the server comes from" },
     ...[["plugin", "From a plugin"], ["config", "From an MCP configuration"], ["hand", "By hand"], ["workiq", "Work IQ"], ["adx", "Azure Data Explorer"], ["devbox", "Microsoft Dev Box"]].map(([value, label]) =>
@@ -659,7 +677,17 @@ function buildOfferForm() {
       el("li", { text: "Tasks may never create, delete or repair a dev box, whatever tools or argument rules you add." })),
     field("@microsoft/devbox-mcp version", f.devboxVersion, "Leave blank for the tested version. Give an exact version, not latest or a range: Proofkin pins it."));
 
-  f.access = accessSelect("full");
+  f.access = accessSelect();
+  f.accessPicked = {};
+  f.access.addEventListener("change", () => {
+    f.accessPicked[accessPickedFor()] = f.access.value;
+    syncOfferAccess();
+  });
+  f.accessField = field("Least access a peer's task needs to use it", f.access,
+    "A server runs with your rights and may reach the network: Full lets only the tasks you trust most use it.");
+  f.accessWarning = el("span", { class: "small warn-text hint-text", id: `${f.access.id}-warning`, role: "status" });
+  f.accessField.append(f.accessWarning);
+  f.access.setAttribute("aria-describedby", `${f.access.getAttribute("aria-describedby")} ${f.accessWarning.id}`);
   f.tools = el("input", { type: "text", spellcheck: "false", autocomplete: "off", placeholder: "all of its tools…" });
   f.nameField = field("Name tasks use", f.name);
   f.toolField = field("Tools tasks may call", f.tools, "Separate with commas; blank allows all of its tools.");
@@ -676,8 +704,7 @@ function buildOfferForm() {
       f.nameField),
     el("div", { class: "field" }, el("span", { text: "Where it comes from" }), f.from),
     f.pluginBox, f.configBox, f.handBox, f.adxBox, f.devboxBox,
-    field("Least access a peer's task needs to use it", f.access,
-      "A server runs with your rights and may reach the network: Full lets only the tasks you trust most use it."),
+    f.accessField,
     f.toolField, f.rulesField, f.workiqBox,
     field("What it is for", f.description, "One line. Peers see it next to the name."),
     field("Other people's peers that may use it as you", f.peers, PEERS_HINT),
@@ -715,14 +742,7 @@ function syncOfferFrom() {
   const builtInName = builtInNames[tools.from];
   if (builtInName && (!f.name.value || Object.values(builtInNames).includes(f.name.value))) f.name.value = builtInName;
   const workiq = tools.from === "workiq";
-  if (workiq && f.otherAccess === undefined) {
-    f.otherAccess = f.access.value;
-    f.access.value = f.workiqAccess ?? "read-only";
-  } else if (!workiq && f.otherAccess !== undefined) {
-    f.workiqAccess = f.access.value;
-    f.access.value = f.otherAccess;
-    f.otherAccess = undefined;
-  }
+  syncOfferAccess();
   f.nameField.hidden = f.toolField.hidden = f.rulesField.hidden = workiq;
   f.workiqBox.hidden = !workiq;
   if (workiq && (!f.workiqPicker || (!f.workiqCatalog && tools.mcp.workiq))) {
@@ -730,6 +750,29 @@ function syncOfferFrom() {
     f.workiqPicker = workiqPicker([]);
     f.workiqBox.replaceChildren(f.workiqPicker.node);
   }
+}
+
+/** What an access picked by hand is kept for: Work IQ has its own, the other sources share one. */
+const accessPickedFor = () => (tools.from === "workiq" ? "workiq" : "other");
+
+/** Fits the access choice to the folder and the server: the folder's most access comes first, and
+ * the choice is the one picked by hand, else the server's own default, else the folder's most. */
+function syncOfferAccess() {
+  const f = tools.f;
+  const sh = tools.mcp.shares.find((s) => s.name === f.share.value);
+  const most = sh?.max_access ?? "full";
+  if (f.access.querySelector("option").value !== most) f.access.replaceChildren(...accessOptions(most));
+  const own = {
+    workiq: "read-only",
+    adx: tools.mcp.azure_data_explorer?.access,
+    devbox: tools.mcp.devbox?.access,
+  }[tools.from];
+  f.access.value = f.accessPicked[accessPickedFor()] ?? own ?? most;
+  // A server not offered yet has no `unusable` from the agent, so its choice is compared here.
+  const warning = accessPlace(f.access.value) < accessPlace(most) ? unusableWarning(sh) : [];
+  // Drawn only when it changes: screen readers hear it each time it is.
+  const text = warning.map((part) => part.textContent ?? part).join("");
+  if (f.accessWarning.textContent !== text) f.accessWarning.replaceChildren(...warning);
 }
 
 function syncHandKind() {
@@ -913,6 +956,7 @@ async function submitOffer(e) {
       if (!offered) return;
       toast(body.workiq ? `${body.share} offers the selected Work IQ tools` : `${body.share} offers ${body.name} to peers' tasks with ${accessText(body.access)} access or more`);
       if (body.workiq) f.workiqPicker = null;
+      f.accessPicked = {};
       for (const field of [f.name, f.tools, f.rules, f.description, f.peers, f.command, f.url, f.clusterUri, f.adxVersion, f.devboxVersion]) field.value = "";
       f.pairs.replaceChildren();
       addPairRow(false);

@@ -1,0 +1,34 @@
+{
+  "claims": [
+    {
+      "id": "MCP-ACCESS-ABOVE-FOLDER-4487",
+      "area": "security",
+      "claim": "An MCP server that needs more access than its folder gives tasks is still offered, and says that no task can use it: mcp add and mcp import print \"no task in FOLDER can use it: the folder allows at most ACCESS; offer it with --access ACCESS or less\" (without \"or less\" for a read-only folder), mcp list marks each such server with the same reason, also one offered before its folder's access was lowered, whose own access stays as it is, and the web UI's API gives the reason as the server's unusable field, null when the folder allows enough, when it lists, offers or edits a server. A server within the folder's access gets neither the warning nor the mark (issue #4487).",
+      "tests": [
+        "factory::mcp_add_and_list_say_when_a_folder_allows_less_access_than_a_server_needs",
+        "ui::the_mcp_api_says_when_a_folder_allows_less_access_than_a_server_needs"
+      ]
+    },
+    {
+      "id": "MCP-FORM-ACCESS-4487",
+      "area": "ui",
+      "claim": "The web UI's form that offers an MCP server lists the picked folder's most access first and picks it, except for the Dev Box and Azure Data Explorer servers, whose default comes from the agent, and Work IQ, all read-only. An access picked by hand stays when the folder or the server changes, until the server is offered; Work IQ's is kept apart. While the picked access is above the folder's most, the form says beside it, in a polite status that also describes the choice, that no task in the folder can use the server, the most the folder allows and to choose that or less, and it goes away once the access fits. A server the agent says no task can use has the same warning in the list of offered servers (issue #4487).",
+      "tests": [
+        "ui::ui_mcp_form_offers_devbox_preset"
+      ]
+    },
+    {
+      "id": "MCP-PRESET-ACCESS-4487",
+      "area": "security",
+      "claim": "The built-in Dev Box and Azure Data Explorer servers are offered at read-only access unless their owner gives another, with mcp add --devbox or --azure-data-explorer and in the web UI's API, whose list of built-in servers gives that default as access; an explicit --access wins, and other servers still default to full (issue #4487).",
+      "tests": [
+        "factory::mcp_add_offers_the_built_in_presets_at_read_only_unless_access_is_given",
+        "factory::mcp_add_and_list_say_when_a_folder_allows_less_access_than_a_server_needs",
+        "lib::mcp_preset::the_azure_data_explorer_preset_runs_the_pinned_read_only_kusto_server_with_its_rules",
+        "lib::mcp_preset::devbox_preset_pins_default_version",
+        "ui::ui_offers_the_azure_data_explorer_preset_with_its_rules",
+        "ui::the_mcp_api_says_when_a_folder_allows_less_access_than_a_server_needs"
+      ]
+    }
+  ]
+}

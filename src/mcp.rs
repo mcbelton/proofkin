@@ -6,7 +6,8 @@
 //!   environment variables or headers it needs (secrets stay on this machine);
 //! - which of its tools a task may call (none listed: all);
 //! - the least access a peer's task needs to use it (default `full`: a server
-//!   runs with the owner's rights and may reach the network).
+//!   runs with the owner's rights and may reach the network; the built-in ones and
+//!   Work IQ, whose tools don't touch the folder's files, default to `read-only`).
 //!
 //! Peers learn only the names of the servers they may use. A task asks for them by
 //! name (`mcp=browser` in a plan step); the worker refuses names the folder doesn't
@@ -554,6 +555,23 @@ impl McpServer {
     /// Whether a task at `access` may use the server (paused or not).
     pub fn allows(&self, access: Access) -> bool {
         access >= self.access
+    }
+
+    /// Why no task in the folder named `folder` can use it, when it needs more than `most`,
+    /// the most access that folder gives tasks.
+    pub fn unusable_in(&self, folder: &str, most: Access) -> Option<String> {
+        if self.allows(most) {
+            return None;
+        }
+        let or_less = if most == Access::ReadOnly {
+            ""
+        } else {
+            " or less"
+        };
+        Some(format!(
+            "no task in {folder} can use it: the folder allows at most {most}; offer it with \
+             --access {most}{or_less}"
+        ))
     }
 
     /// [`McpServer::validate`] for a Work IQ server: it is called `workiq` (plans know a

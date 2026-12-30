@@ -1,6 +1,7 @@
 // Cases for the MCP server form of Plugins & tools › MCP servers offering the built-in Microsoft
-// Dev Box server (#886), run by tests/ui.rs against an agent of its own: it shares its folder
-// app, and its npm is the fake one (tests/fixtures/fake_npm.cjs), which installs the fake Dev Box
+// Dev Box server (#886), and its access choices (#4487), run by tests/ui.rs against an agent of
+// its own: it shares its folders app (full access), desk (workspace-write) and notes (read-only),
+// and its npm is the fake one (tests/fixtures/fake_npm.cjs), which installs the fake Dev Box
 // server and has no version 0.0.5. The Plugins & tools dialog of ui/index.html is on a small fake
 // page (tests/fake-page.cjs), with the page's own scripts (ui/app.js, ui/markdown.js,
 // ui/md-preview.js and ui/tools.js) calling the agent's real endpoints.
@@ -87,6 +88,80 @@ async function refused({ tools = "", rules = "", version = "" }, refusal) {
   assert.deepEqual(await offered(), [], "nothing is offered");
 }
 
+/** The offered server `name` in the page's list, and the lines under its name. */
+function listed(name) {
+  const item = $("#mcp-offered").querySelectorAll(".tool-item")
+    .find((li) => li.querySelector(".task-title")?.textContent === name);
+  assert.ok(item, `${name} is listed as offered`);
+  return item.querySelectorAll(".task-meta").map((line) => line.textContent);
+}
+
+/** The access choices (#4487): their order and default for each folder and source, the warning
+ * about one no task in the folder could use, and the same warning in the list once offered. */
+async function accessCases() {
+  const f = page.tools.f;
+  const pick = (select, value) => {
+    select.value = value;
+    return fire(select, "change");
+  };
+  const from = (source) => fire(f.from.querySelectorAll("[role=radio]").find((b) => b.dataset.from === source), "click");
+  const order = () => f.access.querySelectorAll("option").map((o) => o.value);
+  const inDesk = "Warning: No task in desk can use it: the folder allows at most edit files access. Choose Edit files or less.";
+  const inNotes = "Warning: No task in notes can use it: the folder allows at most read only access. Choose Read only.";
+
+  // The folder's most access comes first, and is picked for a server without its own default.
+  for (const [folder, choices] of [
+    ["app", ["full", "workspace-write", "read-only"]],
+    ["desk", ["workspace-write", "read-only", "full"]],
+    ["notes", ["read-only", "full", "workspace-write"]],
+  ]) {
+    await pick(f.share, folder);
+    for (const [source, access] of [["hand", choices[0]], ["devbox", "read-only"], ["adx", "read-only"], ["workiq", "read-only"], ["config", choices[0]]]) {
+      await from(source);
+      assert.deepEqual(order(), choices, `${folder}, ${source}`);
+      assert.equal(f.access.value, access, `${folder}, ${source}`);
+      assert.equal(f.accessWarning.textContent, "", `${folder}, ${source}: tasks can use it`);
+    }
+  }
+
+  // The warning is said politely when it comes, and with the choice when that has the focus.
+  assert.equal(f.accessWarning.getAttribute("role"), "status");
+  assert.ok(f.access.getAttribute("aria-describedby").split(" ").includes(f.accessWarning.id));
+  assert.equal(f.access.getAttribute("aria-describedby").split(" ").length, 2, "its hint still describes it too");
+  assert.equal(f.accessWarning.parentNode, f.access.parentNode, "it is beside the choice");
+
+  // Picked by hand, an access stays when the folder or the server changes, and the warning
+  // follows. Work IQ keeps a choice of its own.
+  await from("hand");
+  await pick(f.share, "desk");
+  await pick(f.access, "full");
+  assert.equal(f.accessWarning.textContent, inDesk);
+  const said = f.accessWarning.childNodes[0];
+  await page.loadTools();
+  assert.equal(f.accessWarning.childNodes[0], said, "the same warning isn't said again when the lists load");
+  for (const [folder, warning] of [["notes", inNotes], ["app", ""], ["desk", inDesk]]) {
+    await pick(f.share, folder);
+    assert.deepEqual([f.access.value, f.accessWarning.textContent], ["full", warning], folder);
+  }
+  for (const [source, access, warning] of [["devbox", "full", inDesk], ["workiq", "read-only", ""], ["hand", "full", inDesk]]) {
+    await from(source);
+    assert.deepEqual([f.access.value, f.accessWarning.textContent], [access, warning], source);
+  }
+  await pick(f.access, "workspace-write");
+  assert.equal(f.accessWarning.textContent, "", "a lower choice takes the warning away");
+
+  // Offered all the same, it is marked in the list with that reason, and the next server starts
+  // from the folder's access again.
+  await pick(f.access, "full");
+  f.name.value = "web";
+  f.command.value = "node server.js";
+  await fire(f.submit.closest("form"), "submit");
+  assert.equal(f.error.textContent, "");
+  assert.ok(listed("web").includes(inDesk), listed("web").join("\n"));
+  assert.ok(!listed("devbox").some((line) => line.includes("can use it")), "a server tasks can use isn't marked");
+  assert.deepEqual([f.share.value, f.access.value, f.accessWarning.textContent], ["desk", "workspace-write", ""]);
+}
+
 async function run() {
   page.openTools("mcp");
   await page.loadTools();
@@ -147,12 +222,9 @@ async function run() {
   f.devboxVersion.value = "";
   await offer();
   assert.equal(f.error.textContent, "");
-  assert.equal(toasts.at(-1), "app offers devbox to peers' tasks with full access or more");
+  assert.equal(toasts.at(-1), "app offers devbox to peers' tasks with read only access or more");
   assert.deepEqual(await offered(), ["devbox"]);
-  const item = $("#mcp-offered").querySelectorAll(".tool-item")
-    .find((li) => li.querySelector(".task-title")?.textContent === "devbox");
-  assert.ok(item, "devbox is listed as offered");
-  const lines = item.querySelectorAll(".task-meta").map((line) => line.textContent);
+  const lines = listed("devbox");
   for (const line of [
     "Built in: Microsoft Dev Box (--devbox), @microsoft/devbox-mcp 0.0.3-alpha.4, reads and start, stop or restart; never "
       + "create, delete or repair",
@@ -162,8 +234,10 @@ async function run() {
   ]) assert.ok(lines.includes(line), `${line}\nnot in\n${lines.join("\n")}`);
   assert.deepEqual([f.tools.value, f.rules.value, f.devboxVersion.value], ["", "", ""]);
 
+  await accessCases();
+
   assert.equal(toasts.filter((t) => t.startsWith("error")).length, 0, `${toasts}`);
-  console.log("ok: the MCP server form offers the Dev Box preset with its version and what it allows, shows the agent's refusals, and installs it once offered");
+  console.log("ok: the MCP server form offers the Dev Box preset with its version and what it allows, shows the agent's refusals, installs it once offered, and warns about an access its folder doesn't allow");
 }
 
 run().catch((err) => {

@@ -623,8 +623,17 @@ server by hand, from a pasted (or loaded) MCP configuration, from a
 [Azure Data Explorer](#azure-data-explorer---azure-data-explorer), Microsoft Dev Box), type
 the values it needs (secrets in hidden fields; they are never shown again), its tools and its
 [argument rules](#argument-rules-tools-allowed-only-for-some-argument-values), and pause, edit
-or remove offered servers. It warns when a server needs more access than its folder ever
-gives, and shows a refused offer in the agent's words.
+or remove offered servers. It shows a refused offer in the agent's words.
+
+**A server offered with more access than its folder gives.** A server's `--access` is the least
+access a task needs to use it, and a folder gives tasks at most the access it was shared with
+(`share add --access`). A server offered above that can be used by no task in the folder.
+`proofkin mcp add` and `proofkin mcp import` say so when they offer it, and `proofkin mcp list`
+marks it (`no task in devbox-desk can use it: the folder allows at most workspace-write; offer it
+with --access workspace-write or less`). The web UI's offer form and its list of offered servers
+warn of the same, and the form lists the folder's most access first among the choices. Offer the
+server again with that access or less, or edit it in the web UI, for tasks in the folder to use
+it.
 
 **Giving a digital worker a server.** A worker has no server unless you give it one, in one of
 two ways:
@@ -650,7 +659,7 @@ look @alice:app mcp=browser Open http://localhost:3000 and report what the home 
 | | |
 | --- | --- |
 | What peers learn | Only the **names** of the servers they may use, per folder, and what their owner says each is for (`--description`). Never commands, URLs, environment variables or headers. |
-| Who can use a server | Your own peers whose access in that folder is at least the server's `--access` (default `full`: a server runs with your rights and may reach the network), and other people's peers only when you name them (see [Other people's peers use a server as you](#other-peoples-peers-use-a-server-as-you)). A paused server, or one whose plugin is off, is offered to nobody. |
+| Who can use a server | Your own peers whose access in that folder is at least the server's `--access` (default `full`, as a server runs with your rights and may reach the network; `read-only` for Work IQ and the Azure Data Explorer and Dev Box presets, whose tools don't touch the folder's files), and other people's peers only when you name them (see [Other people's peers use a server as you](#other-peoples-peers-use-a-server-as-you)). A paused server, or one whose plugin is off, is offered to nobody. |
 | What a task gets | Only the servers it asks for, and only their allowed tools (`--tool`, default all). A name the folder doesn't offer, or doesn't offer at the peer's access, is refused before the model starts. |
 | Copilot | The servers are added to the task's session and their allowed tools to its tool allowlist, under the names `mcp-<server>-<tool>`, so no server can pass for a built-in tool. The permission handler approves only those servers and tools. A post-tool hook puts every result in the external-content envelope, and the repository's own hooks never run. |
 | Claude | The servers are passed with `strictMcpConfig` (no other MCP configuration is loaded), their tools are pre-approved as `mcp__<server>__<tool>`, and the tool hook refuses any other. A post-tool hook puts every result in the external-content envelope. Server names can't contain `__`, so no server can pass for another. |
@@ -772,6 +781,11 @@ proofkin mcp add app adx --azure-data-explorer --cluster-uri https://mycluster.w
 - It runs Microsoft's Azure MCP server with only its Kusto tools, read-only:
   `npx -y @azure/mcp@<V> server start --namespace kusto --mode all --read-only`. `V` is the
   tested `4.0.0-beta.11` unless `--version` gives another.
+- **Offered at read-only access.** Without `--access`, the server is offered at `read-only`
+  rather than the usual `full`, since its tools don't touch the folder's files. So every task in
+  the folder that may use MCP servers can use it; a higher `--access` limits that to tasks with
+  at least that access, and above the folder's most access to none
+  ([see above](#mcp-servers-owner-controlled-tools-for-peers-tasks)).
 - Tasks may call `kusto_cluster_list`, `kusto_cluster_get`, `kusto_database_list`,
   `kusto_table_list`, `kusto_table_schema`, `kusto_sample` and `kusto_query`: the server's
   tools in that mode, all annotated read-only. `--tool` narrows them to fewer.
@@ -832,6 +846,12 @@ proofkin mcp add app devbox --devbox --version 0.0.3-alpha.4 --profile alice
   the tools of the tested version in `tools/list`; a server that lists others (a missing or a
   new tool) fails it, and tasks don't get the server until it passes. If the install fails, the
   server isn't added.
+- **Offered at read-only access.** Without `--access`, the server is offered at `read-only`
+  rather than the usual `full`, since its tools don't touch the folder's files. So every task in
+  the folder that may use MCP servers can use it, including the tools that start, stop and
+  restart dev boxes; a higher `--access` limits that to tasks with at least that access, and
+  above the folder's most access to none
+  ([see above](#mcp-servers-owner-controlled-tools-for-peers-tasks)).
 - **What it needs.** Node.js 18 or later; **your** Azure sign-in on this machine, which the
   server takes with `DefaultAzureCredential` (the Azure CLI, VS Code, Azure PowerShell or
   Windows SSO); and the **Dev Box User** role on the projects whose dev boxes tasks should reach.
