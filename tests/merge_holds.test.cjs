@@ -180,6 +180,12 @@ const holdBy = { merge: { by: "you", at_ms: 1000 } };
   assert.match(held(unsigned)[0].textContent, /^Merge held: waits for you once its pull request is ready\./);
   assert.match(unsigned.textContent, /Waiting for a sign-off/);
   assert.doesNotMatch(unsigned.textContent, /merge hold to be released/);
+  // Nor while main is failing, which releasing the hold doesn't change.
+  const failing = step({ paused: holdBy, state: "waiting" });
+  failing.progress.main_failing = 3;
+  const failingCard = card.taskNode(failing, true);
+  assert.match(failingCard.textContent, /Waiting to merge/);
+  assert.doesNotMatch(failingCard.textContent, /merge hold to be released|Waiting for a sign-off/);
 
   // A refusal shows in the server's words.
   answer = async () => { throw new Error("step ship's merge is already held"); };

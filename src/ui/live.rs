@@ -1029,15 +1029,17 @@ mod tests {
             at_ms: 1,
             from: None,
         });
-        for (waiting, signoff, due) in [
-            (None, false, false),
-            (Some(Waiting::Github), false, false),
-            (Some(Waiting::Merge), true, false),
-            (Some(Waiting::Merge), false, true),
+        for (waiting, signoff, failing, due) in [
+            (None, false, None, false),
+            (Some(Waiting::Github), false, None, false),
+            (Some(Waiting::Merge), true, None, false),
+            (Some(Waiting::Merge), false, Some(3), false),
+            (Some(Waiting::Merge), false, None, true),
         ] {
             let mut progress = Progress::new(Phase::PullRequest, "pull request #7");
             progress.waiting = waiting;
             progress.merge_signoff = signoff;
+            progress.main_failing = failing.map(Box::new);
             ship.progress = Some(progress);
             assert_eq!(ship.state() == Status::NeedsYou, due, "{waiting:?}");
             assert_eq!(needs_you(std::slice::from_ref(&ship)), usize::from(due));
@@ -1120,6 +1122,11 @@ mod tests {
         check(&ship, None);
         // Hold all merges stops it only once it is ready.
         check_with(std::slice::from_ref(&ship), true, Some("The merge is held"));
+        // Nor while its repository's failing main holds it too (#4575).
+        p.main_failing = Some(Box::new(3));
+        ship.progress = Some(p.clone());
+        check_with(std::slice::from_ref(&ship), true, None);
+        p.main_failing = None;
         p.waiting = Some(Waiting::Github);
         ship.progress = Some(p);
         check_with(std::slice::from_ref(&ship), true, None);

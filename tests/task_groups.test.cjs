@@ -177,6 +177,10 @@ function helperCases() {
     [[s("running", { progress: { phase: "queued" }, card: { started_ms: 1, attempts: 3 } })], "not-started"],
     [[s("running", { progress: { waiting: "folder" } })], "not-started"],
     [[s("done"), s("running", { progress: { phase: "queued" } })], "waiting"],
+    // Nothing runs while the connection to its peer is lost: it waits if it had started.
+    [[s("running", { progress: { phase: "reconnecting" }, card: { started_ms: 1 } })], "not-started"],
+    [[s("running", { progress: { phase: "reconnecting" }, card: { started_ms: 1, ran: true } })], "waiting"],
+    [[s("running", { progress: { phase: "reconnecting" } }), s("running")], "running"],
     [[s("running", { progress: { phase: "queued" }, card: { attempt: 2, attempts: 3 } })], "waiting"],
     [[s("waiting", { redo: { round: 2 } })], "waiting"],
     [[s("cancelled"), s("waiting")], "not-started"],

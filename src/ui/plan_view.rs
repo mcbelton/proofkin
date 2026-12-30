@@ -110,24 +110,34 @@ pub(super) struct StepCard {
 
 /// Whether a running step of `kind` that says `progress` is worked on, not only sent. What the
 /// boss itself says of a step it sent, moved or took up again after a restart is untimed: only
-/// what its peer reports has `since_ms`. A team step's lead says its model writes the plan
-/// before that has a slot, so its `running` doesn't count.
+/// what its peer reports has `since_ms`. A team step's lead is `running` before its model has a
+/// slot too, so that counts only while it says the model writes the team plan (`drafting`).
 fn began(kind: &str, progress: Option<&Progress>) -> bool {
-    let on_its_way = progress.is_some_and(|p| {
-        matches!(
-            p.phase,
-            Phase::Queued | Phase::PeerPaused | Phase::Reconnecting
-        ) || matches!(
-            p.waiting,
-            Some(Waiting::Folder | Waiting::Holder | Waiting::Upgrade)
-        )
-    });
-    if on_its_way {
+    if progress.is_some_and(on_its_way) {
         return false;
     }
     matches!(kind, "approval" | "availability" | "workiq")
-        || progress
-            .is_some_and(|p| p.since_ms.is_some() && !(kind == "team" && p.phase == Phase::Running))
+        || progress.is_some_and(|p| {
+            p.since_ms.is_some() && !(kind == "team" && p.phase == Phase::Running && !p.drafting)
+        })
+}
+
+/// Whether work that says `progress` isn't worked on now: it waits for a slot, a folder or its
+/// peer.
+fn on_its_way(progress: &Progress) -> bool {
+    matches!(
+        progress.phase,
+        Phase::Queued | Phase::PeerPaused | Phase::Reconnecting
+    ) || matches!(
+        progress.waiting,
+        Some(Waiting::Folder | Waiting::Holder | Waiting::Upgrade)
+    )
+}
+
+/// Takes in what the peer of single task `t` reports: its card says it ran, as a step's does.
+pub(super) fn task_reported(t: &mut TaskView, progress: Progress) {
+    t.card.ran |= !on_its_way(&progress);
+    t.progress = Some(progress);
 }
 
 /// How far a running step's attempt, or a pull request step's round in progress, got as its
@@ -1728,13 +1738,43 @@ mod tests {
                 assert!(task.card.ran, "it ran before {state:?}");
             }
         }
-        // A team step's lead says its model writes the plan before that has a slot.
+        // A team step's lead is running before its model has a slot to write the plan in.
         let says = |phase| Progress {
             since_ms: Some(1_000),
             ..Progress::new(phase, "the team plan")
         };
         assert!(!began("team", Some(&says(Phase::Running))));
         assert!(began("team", Some(&says(Phase::Team))));
+        // Cancelled while its next draft waits for a slot, it ran: its model wrote one.
+        let plan = Plan::parse("build team @w:app Build it").unwrap();
+        let mut team = step_view(2, 1, &plan.steps[0], None);
+        let queued = reported(Phase::Queued, "waiting for a free slot on w");
+        show_state(&mut team, &queued, 1_000, none);
+        assert!(!team.card.ran, "its first draft has no slot yet");
+        let drafting = Progress {
+            drafting: true,
+            ..says(Phase::Running)
+        };
+        for state in [running(Some(drafting)), queued, cancelled] {
+            show_state(&mut team, &state, 2_000, none);
+            assert!(team.card.ran, "{state:?}");
+        }
+    }
+
+    /// A single task's card says it ran once its peer reported work on it, and keeps that when
+    /// the connection drops: Tasks then lists it in Waiting, else in Not started.
+    #[test]
+    fn a_single_tasks_card_says_it_ran_once_its_peer_worked_on_it() {
+        let mut task = super::super::tests::task(1, "running", None);
+        let lost = Progress::new(Phase::Reconnecting, "lost the connection to w");
+        for progress in [Progress::new(Phase::Queued, "waiting"), lost.clone()] {
+            task_reported(&mut task, progress);
+            assert!(!task.card.ran);
+        }
+        task_reported(&mut task, Progress::new(Phase::Running, "the model works"));
+        task_reported(&mut task, lost.clone());
+        assert!(task.card.ran);
+        assert_eq!(task.progress, Some(lost));
     }
 
     /// Issue #2468: a pull request step that ends with its pull request merged keeps it in its

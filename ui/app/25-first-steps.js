@@ -132,7 +132,8 @@ function taskWait(t) {
   switch (waiting) {
     case "github": return { kind: "external", text: "Waiting on GitHub" };
     case "merge": if (!t.paused?.merge) return { kind: "external", text: "Waiting to merge" };
-      // Held, and a sign-off holds it too (#4575).
+      // Held, and its failing main or a sign-off holds it too (#4575).
+      if (t.progress.main_failing && !mergeHoldDue(t)) return { kind: "external", text: "Waiting to merge" };
       return { kind: "person", text: mergeHoldDue(t) ? "Waiting for the merge hold to be released" : "Waiting for a sign-off" };
     case "retry": return { kind: "external", text: "Waiting to retry" };
     case "peer": return { kind: "external", text: "Waiting for its peer" };

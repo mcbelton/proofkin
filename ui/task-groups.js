@@ -114,15 +114,15 @@ function taskGroupResumeQueued(steps) {
 
 /** Whether step or task `s` has started: it ran to its end, its peer has worked on it
  * (`card.ran`, kept while it queues again and once it is cancelled), it waits for a sign-off, or
- * it runs now, not only on its way to its peer (queued for a slot or a folder, or held for a peer
- * that is away). The time it was sent (`card.started_ms`) doesn't say so: a step still queued at
- * its peer has one. */
+ * it runs now, not only on its way to its peer (queued for a slot or a folder, held for a peer
+ * that is away, or its connection lost). The time it was sent (`card.started_ms`) doesn't say so:
+ * a step still queued at its peer has one. */
 function taskGroupStarted(s) {
   if (s.status === "done" || s.status === "failed") return true;
   if (s.status === "skipped") return false;
   if (s.card?.ran || s.card?.attempt || s.redo || s.approval_wait) return true;
   const { phase, waiting } = s.progress ?? {};
-  return s.status === "running" && !["queued", "peer_paused"].includes(phase)
+  return s.status === "running" && !["queued", "peer_paused", "reconnecting"].includes(phase)
     && !["folder", "holder", "upgrade"].includes(waiting);
 }
 
@@ -140,7 +140,8 @@ function taskGroupOf(steps, all = steps) {
     return steps.every((s) => s.status === "done") ? "done" : "cancelled";
   }
   const shown = (s) => (typeof shownStatus === "function" ? shownStatus(s) : s.status);
-  if (steps.some((s) => shown(s) === "running")) return "running";
+  // One whose connection dropped waits for its peer: nothing says it runs now.
+  if (steps.some((s) => shown(s) === "running" && s.progress?.phase !== "reconnecting")) return "running";
   const started = all.some(taskGroupStarted)
     || steps.some((s) => s.resumes && !all.some((x) => x.run === s.resumes));
   return started ? "waiting" : "not-started";

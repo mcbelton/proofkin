@@ -3,12 +3,13 @@
     {
       "id": "HELD-MERGE-DUE-4575",
       "area": "plans",
-      "claim": "A held merge needs its owner, in its step's state and in the Needs you count, only once its pull request is ready and the hold is all that keeps the boss from merging it: not while it waits on GitHub, nor while a sign-off holds it too. Until that sign-off is approved the step names it (\"ready to merge once sign-off `along` is approved; merge held by you until released\"), also when the boss watches the pull request without its peer;       then it says that only the hold is left. A plan waiting for that pull request's work needs its owner for the hold no earlier.",
+      "claim": "A held merge needs its owner, in its step's state and in the Needs you count, only once its pull request is ready and the hold is all that keeps the boss from merging it: not while it waits on GitHub, nor while a sign-off or its repository's failing main holds it too. While main is failing the step names the issue, current while it is held (\"ready to merge; held: main is failing (#3); merge held by you until released\"). Until that sign-off is approved the step names it (\"ready to merge once sign-off `along` is approved; merge held by you until released\"), also when the boss watches the pull request without its peer;       then it says that only the hold is left. A plan waiting for that pull request's work needs its owner for the hold no earlier.",
       "tests": [
               "lib::ui::live::an_overlap_wait_counts_once_when_ship_needs_help_or_fails_without_a_resume",
         "lib::ui::live::a_held_merge_needs_you_only_once_the_hold_alone_keeps_it_from_merging",
         "lib::plan::merges::a_held_pull_request_names_the_signoffs_that_hold_its_merge_too",
-        "pull_reviews::a_held_unattended_pull_request_names_the_signoff_it_waits_for_until_it_is_approved"
+        "pull_reviews::a_held_unattended_pull_request_names_the_signoff_it_waits_for_until_it_is_approved",
+        "pull_reviews::a_held_ready_pull_request_says_when_main_starts_and_stops_failing"
       ]
     }
   ]

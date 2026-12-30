@@ -7695,6 +7695,59 @@ fn during_a_real_break_a_ready_pull_request_waits_while_the_fix_merges_until_the
     );
 }
 
+/// Issue #4575: while main is failing (#3), releasing the hold on a ready pull request wouldn't
+/// merge it, so its step names the issue and the hold isn't due; both stay current while it is
+/// held, whether a peer follows the pull request or the boss watches it alone.
+#[test]
+fn a_held_ready_pull_request_says_when_main_starts_and_stops_failing() {
+    with_fake_gh(
+        "a_held_ready_pull_request_says_when_main_starts_and_stops_failing",
+        async |gh| {
+            const FAILING: &str =
+                "ready to merge; held: main is failing (#3); merge held by you until released";
+            const HELD: &str = "ready to merge; merge held by you: the boss merges it once";
+            for unattended in [false, true] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                let profile = f.queue_profile(PlanMergeQueue::Strict);
+                let pauses = RunPauses::default();
+                assert!(pauses.hold_merge("ship", "you"));
+                let run = if unattended {
+                    f.unattended_plan_in(
+                        &["ship after impl pr @worker:app update=off comments=off ci=off"],
+                        RunContext {
+                            pauses: pauses.clone(),
+                            ..RunContext::default()
+                        },
+                    )
+                } else {
+                    let (journal, _) = decline_journal();
+                    f.held_plan(&profile, "update=off ci=off", pauses.clone(), journal, None)
+                };
+                let shown = async |text: &str, failing: Option<u64>| {
+                    wait_for(text, || {
+                        run.updates.lock().unwrap().last().is_some_and(|p| {
+                            p.text.contains(text)
+                                && p.waiting == Some(Waiting::Merge)
+                                && p.main_failing.as_deref().copied() == failing
+                        })
+                    })
+                    .await;
+                };
+                shown(HELD, None).await;
+                main_failing(&profile, true);
+                shown(FAILING, Some(3)).await;
+                main_failing(&profile, false);
+                shown(HELD, None).await;
+                assert!(f.calls("MergeAttempt").is_empty(), "it is held");
+                assert!(pauses.release_merge("ship"));
+                let ship = run.finish().await;
+                assert!(matches!(ship, StepState::Done { .. }), "{ship:?}");
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
 /// Issue #1879: a pull request whose Closes names main's failing issue (#3) fixes main: the
 /// boss merges it through the hold.
 #[test]

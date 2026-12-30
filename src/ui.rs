@@ -861,11 +861,13 @@ impl TaskView {
 
     /// Whether only the hold on its merge keeps it from merging, so it waits for whoever holds
     /// it to release it (#4575): not before its pull request is ready, nor while a sign-off
-    /// holds the merge too.
+    /// or its repository's failing main holds the merge too.
     fn held_merge_due(&self) -> bool {
         self.paused.merge.is_some()
             && self.progress.as_ref().is_some_and(|progress| {
-                progress.waiting == Some(crate::protocol::Waiting::Merge) && !progress.merge_signoff
+                progress.waiting == Some(crate::protocol::Waiting::Merge)
+                    && !progress.merge_signoff
+                    && progress.main_failing.is_none()
             })
     }
 

@@ -3,9 +3,11 @@
     {
       "id": "STEP-CARD-RAN",
       "area": "web UI",
-      "claim": "A step's card says work on it began once its peer reported some, not once it was sent or queued there, and keeps that while the step queues again and once it is cancelled (#4602).",
+      "claim": "A step's card says work on it began once its peer reported some, not once it was sent or queued there, and keeps that while the step queues again and once it is cancelled (#4602). A team step's lead says when its model writes the team plan in a task slot, which counts as work. A single task's card says it ran the same way.",
       "tests": [
-        "lib::ui::plan_view::a_steps_card_says_it_ran_once_its_peer_worked_on_it_not_once_it_was_sent"
+        "lib::ui::plan_view::a_steps_card_says_it_ran_once_its_peer_worked_on_it_not_once_it_was_sent",
+        "lib::ui::plan_view::a_single_tasks_card_says_it_ran_once_its_peer_worked_on_it",
+        "agents::a_leads_model_writes_the_team_plan_of_each_team_step_and_its_owner_approves_it"
       ]
     }
   ]

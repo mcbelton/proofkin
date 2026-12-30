@@ -1203,9 +1203,14 @@ impl Inner {
                 for note in executor.notes(&ask, &ctx) {
                     text.push_str(&format!("; it {note}"));
                 }
-                self.send_progress(id, task_id, Progress::new(Phase::Running, text));
                 let ran = {
                     let _slot = self.take_slot(id, task_id, None).await;
+                    // Only now does it write: until then its card says it waits for a slot.
+                    let progress = Progress {
+                        drafting: true,
+                        ..Progress::new(Phase::Running, text)
+                    };
+                    self.send_progress(id, task_id, progress);
                     executor.execute(&ask, &ctx).await.with_context(|| {
                         format!("{}'s model couldn't write the team plan", self.name)
                     })?

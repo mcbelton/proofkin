@@ -12,9 +12,9 @@ In this order:
 
 | Group | What is in it |
 |---|---|
-| **Needs you** | A failed step that waits for your decision, unless later plans on its issues passed with their pull requests merged and closed every issue it worked on as completed (its card says *No longer needed*, #2785, #2975; while some are open it stays and says which were finished) or its run still goes on and an automatic resume or one you queued follows it (**Try again when the run stops**, #2961; a step that timed out after making progress can also **Try again now**, #2962, and runs again at once inside its run); or one still going that is paused (by you, or by its peer), has its merge held and due (its pull request is ready and the boss would merge it but for the hold, with no sign-off still to come, #4575; until then the plan stays in the group its work gives it, and the **Merge held** filter finds it either way), waits for a sign-off or question for you, has a merge left to you or yours to make, needs a person, or whose plan's start is blocked or waits on stuck work. |
+| **Needs you** | A failed step that waits for your decision, unless later plans on its issues passed with their pull requests merged and closed every issue it worked on as completed (its card says *No longer needed*, #2785, #2975; while some are open it stays and says which were finished) or its run still goes on and an automatic resume or one you queued follows it (**Try again when the run stops**, #2961; a step that timed out after making progress can also **Try again now**, #2962, and runs again at once inside its run); or one still going that is paused (by you, or by its peer), has its merge held and due (its pull request is ready and the boss would merge it but for the hold, with no sign-off still to come and main not failing, #4575; until then the plan stays in the group its work gives it, and the **Merge held** filter finds it either way), waits for a sign-off or question for you, has a merge left to you or yours to make, needs a person, or whose plan's start is blocked or waits on stuck work. |
 | **Running** | Work a model or check is doing now. |
-| **Waiting** | Work that has started and waits on something outside it: GitHub's checks, a review, its peer, a folder, a retry, or a slot for its next step. Its card says what for. |
+| **Waiting** | Work that has started and waits on something outside it: GitHub's checks, a review, its peer (its lost connection too), a folder, a retry, or a slot for its next step. Its card says what for. |
 | **Not started** | No step has started: queued for a slot, or waiting for other plans or pull requests (`wait:`) or for its start time. Its card names what it waits for, such as *after plan 4737 (#4476) and pull request #4600*. |
 | **Done** | Ended today, with every step done. |
 | **Failed** | Ended today with a failed step that needs nothing from you now: its automatic resume is queued (the card says when), or a later plan superseded it. A failed run that waits for your decision is in **Needs you**. |
@@ -34,8 +34,9 @@ resumed step is shown under the original plan.
 
 Holding a merge doesn't move a plan to **Needs you** by itself (#4575). The plan stays in the
 group its work gives it until the pull request is ready to merge and only waits for you to
-release the hold. While a sign-off holds it too, its card says *Waiting for a sign-off*. The
-**Merge held** filter finds it either way.
+release the hold. While a sign-off holds it too, its card says *Waiting for a sign-off*, and
+while its repository's main is failing, *Waiting to merge*. The **Merge held** filter finds it
+either way.
 
 A plan waiting for overlapping work stays in **Not started** (**Waiting**, if it resumes a run
 that had started) unless it needs a decision (#1094, #4176). When Proofkin is following the
