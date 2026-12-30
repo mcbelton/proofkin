@@ -112,15 +112,18 @@ function taskGroupResumeQueued(steps) {
   return Boolean(run && queued?.some((x) => x.run === run));
 }
 
-/** Whether step or task `s` has started: it ran to its end, its peer has worked on it
- * (`card.ran`, kept while it queues again and once it is cancelled), it waits for a sign-off, or
- * it runs now, not only on its way to its peer (queued for a slot or a folder, held for a peer
- * that is away, or its connection lost). The time it was sent (`card.started_ms`) doesn't say so:
- * a step still queued at its peer has one. */
+/** Whether step or task `s` has started: it is done, its peer has worked on it (`card.ran`, kept
+ * while it queues again and once it failed or is cancelled), it waits for a sign-off, or it runs
+ * now, not only on its way to its peer (queued for a slot or a folder, held for a peer that is
+ * away, or its connection lost). The time it was sent (`card.started_ms`) doesn't say so: a step
+ * still queued at its peer has one. Nor does having failed: a step fails unsent when its peer
+ * doesn't come back from an upgrade. One saved before `card.ran` was kept has its evidence or
+ * pull request. */
 function taskGroupStarted(s) {
-  if (s.status === "done" || s.status === "failed") return true;
+  if (s.status === "done") return true;
   if (s.status === "skipped") return false;
   if (s.card?.ran || s.card?.attempt || s.redo || s.approval_wait) return true;
+  if (s.status === "failed") return Boolean(s.evidence || s.pull);
   const { phase, waiting } = s.progress ?? {};
   return s.status === "running" && !["queued", "peer_paused", "reconnecting"].includes(phase)
     && !["folder", "holder", "upgrade"].includes(waiting);

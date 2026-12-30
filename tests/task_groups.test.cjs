@@ -198,14 +198,20 @@ function helperCases() {
     // A failed step of a run still going that is tried again with no one asking leaves Needs
     // you; one whose resume is only offered stays (#2961).
     [[s("failed", { retry: { kind: "automatic" } }), s("running")], "running"],
-    [[s("failed", { retry: { kind: "queued" } }), s("waiting")], "waiting"],
+    [[s("failed", { retry: { kind: "queued" }, card: { ran: true } }), s("waiting")], "waiting"],
     [[s("failed", { retry: { kind: "offer" } }), s("running")], "needs"],
     [[s("failed", { retry: { kind: "automatic" } }), s("failed"), s("running")], "needs"],
   ];
   for (const [steps, group] of cases) assert.equal(G.taskGroupOf(steps), group, JSON.stringify(steps));
   // A resumed run that waits to start has started, as its earlier run did, listed or cleared.
   const resuming = s("waiting", { run: "r2", resumes: "r1" });
-  assert.equal(G.taskGroupOf([resuming], [s("failed", { run: "r1" }), resuming]), "waiting");
+  for (const ran of [{ card: { ran: true } }, { card: { attempt: 1 } }, { evidence: "verified" }, { pull: { number: 7 } }]) {
+    assert.equal(G.taskGroupOf([resuming], [s("failed", { run: "r1", ...ran }), resuming]), "waiting", JSON.stringify(ran));
+  }
+  // It failed unsent, or sent and refused: its peer never came back from an upgrade.
+  for (const card of [undefined, { kind: "model", peer: "w1", started_ms: 1, attempts: 3, failure: "w1 went away" }]) {
+    assert.equal(G.taskGroupOf([resuming], [s("failed", { run: "r1", card }), resuming]), "not-started");
+  }
   assert.equal(G.taskGroupOf([resuming]), "waiting");
   assert.equal(G.taskGroupOf([resuming], [s("cancelled", { run: "r1" }), resuming]), "not-started");
   // Its earlier run was cancelled while queued at its peer: sent, never started.
@@ -884,9 +890,44 @@ function wordCases() {
     assert.equal(starts(), said);
     assert.doesNotMatch(card("not-started", "plan-160").textContent, /[Ss]tarted T/);
   }
+  // Its first run ended before anything ran, cancelled while queued or failed as its peer never
+  // came back from an upgrade, and its resume waits: nothing on its outer card says it started,
+  // and the resume says what it waits for. Once a run of the family worked, its title says so.
+  const resume = (plan, status, more = {}) => step(plan * 10, plan, "edit", status, { run: `r${plan}`, resumes: "r160", ...more });
+  const queue = resume(161, "waiting", { target: "w1:app", progress: { phase: "queued", text: "waiting for a free app folder on w1" } });
+  const outer = () => $("#plan-160").querySelector(".task-title").textContent;
+  sandbox.openPlans.set(160, true);
+  for (const status of ["cancelled", "failed"]) {
+    const sent = step(1600, 160, "edit", status, { run: "r160", card: { kind: "model", started_ms: 1 } });
+    draw(sent, queue);
+    const family = card("not-started", "plan-160");
+    assert.match(outer(), /^Plan 160 · added T/);
+    assert.doesNotMatch(family.textContent, /[Ss]tarted T/);
+    assert.equal(family.querySelector("#plan-161 .plan-starts").textContent, "Waits for a free app folder on w1.");
+    for (const tasks of [
+      [{ ...sent, card: { ...sent.card, ran: true } }, queue],
+      // Another run that resumed the first ran, though the newest doesn't resume that one.
+      [sent, resume(162, "cancelled", { card: { ran: true } }), resume(163, "waiting")],
+    ]) {
+      draw(...tasks);
+      card("waiting", "plan-160");
+      assert.match(outer(), /^Plan 160 · started T/);
+      assert.equal($("#plan-160 .plan-starts"), null);
+    }
+  }
+  sandbox.openPlans.delete(160);
   // A single task queued on its peer was sent there, not started.
   draw(task(4, "running", { progress: { phase: "queued", text: "waiting for a free slot on w1" } }));
   assert.match(card("not-started", "task-4").textContent, /for a slot.*Sent T/);
+  // One whose connection dropped, before it started or since, isn't said to run, now or as its
+  // timer ticks (data-waiting).
+  for (const [group, ran, said] of [["not-started", undefined, "Sent"], ["waiting", true, "Started"]]) {
+    draw(task(4, "running", { progress: { phase: "reconnecting", text: "reconnecting to w1" }, card: { started_ms: 1, ran } }));
+    const lost = card(group, "task-4");
+    assert.match(lost.textContent, new RegExp(`${said} T\\d+ · 1s so far`));
+    assert.doesNotMatch(lost.textContent, /running 1s/);
+    assert.ok(lost.querySelector(".elapsed").hasAttribute("data-waiting"));
+  }
 
   // Waiting: what for, and no word of its start.
   draw(step(150, 150, "edit", "done"), step(151, 150, "ship", "running", { progress: { waiting: "github" } }));

@@ -1992,9 +1992,10 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
       : t.via === "Schedule" ? " · started by a schedule"
         : t.via ? ` · asked by another agent (${t.via})` : t.for_peer ? ` · for ${t.for_peer}'s team step` : "";
   // A task the agent stopped in the middle (it restarted since) has no end time.
-  // A step that waits (see shownStatus) has been under way that long, not running.
+  // A step that waits (see shownStatus), or whose connection dropped, has been under way that
+  // long, not running.
   const status = shownStatus(t);
-  const waits = t.status === "running" && status === "waiting";
+  const waits = t.status === "running" && (status === "waiting" || t.progress?.phase === "reconnecting");
   const ran = t.status === "running" ? (waits ? `${duration(elapsed)} so far` : `running ${duration(elapsed)}`)
     : t.finished_ms ? `took ${duration(elapsed)}` : null;
   const paused = t.status === "waiting" && t.progress?.phase === "peer_paused";
@@ -2383,20 +2384,21 @@ function planStepPullLabel(s) {
 }
 
 /** A plan card's title: its plan ID, the plan its run resumes when the saved runs name it,
- * and when it started, or, while none of its steps has, when it was added (#4602). */
-function planTitle(planId, steps) {
+ * and when it started, or, while its work is `unstarted`, when it was added (#4602). */
+function planTitle(planId, steps, unstarted = workNotStarted(steps)) {
   const resumes = steps.find((s) => s.resumes)?.resumes;
   const earlier = resumes ? state.runs.find((r) => r.id === resumes)?.plan : null;
   const start = steps[0].plan_run?.started_ms ?? steps[0].started_ms;
-  return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · ${workNotStarted(steps) ? "added" : "started"} ${stamp(start)}`;
+  return `Plan ${planId}${earlier != null ? ` · resumes plan ${earlier}` : ""} · ${unstarted ? "added" : "started"} ${stamp(start)}`;
 }
 
 /** Whether the work of `steps` (a plan's, or a task alone: [it]) is in Tasks' Not started
- * (ui/task-groups.js, #4602): none of its steps has started, nor one of the runs it resumes. */
-function workNotStarted(steps) {
+ * (ui/task-groups.js, #4602): none of its steps has started, nor one of the runs it resumes, nor
+ * one of `kin`, the steps of all its family's runs. */
+function workNotStarted(steps, kin = steps) {
   if (typeof taskGroupOf !== "function" || !steps.some((s) => s.status === "waiting" || s.status === "running")) return false;
   const tasks = typeof state === "object" && state ? state.tasks ?? [] : [];
-  const all = [...steps];
+  const all = [...kin];
   const runs = new Set();
   // The runs a resumed run resumes are read as they are added.
   for (const { resumes } of all) {
@@ -2405,6 +2407,13 @@ function workNotStarted(steps) {
     all.push(...tasks.filter((t) => t.run === resumes));
   }
   return taskGroupOf(steps, all) === "not-started";
+}
+
+/** Whether the work of plan `fam`'s family (see planFamilies) is in Not started: its newest run
+ * says, as in Tasks' groups, whichever of its runs `fam` is. */
+function familyNotStarted(fam, plans) {
+  const kin = planFamilyMembers(plans, fam.root).flatMap((id) => plans.get(id).steps);
+  return workNotStarted(planFamilyNewest(plans, fam.root).steps, kin);
 }
 
 /** What wait `w` of the plan of `steps` waits for, by name (#4602): a plan with its issue,
@@ -2488,6 +2497,7 @@ function planNode(planId, steps, plans = null) {
   const statusOf = (s) => (fam ? planFamilyStatus(s, fam, statusOfTask) : statusOfTask(s));
   const going = (s) => s.status === "running" || s.status === "waiting";
   const ended = !steps.some(going);
+  const unstarted = fam ? familyNotStarted(fam, plans) : workNotStarted(steps);
   const lead = steps.find((s) => s.for_peer)?.for_peer;
   // Its steps rolled up, worst first: "1 failed · 2 need you · 5 done".
   const words = statusRollUp(steps.map(statusOf))?.text ?? "No steps";
@@ -2578,7 +2588,7 @@ function planNode(planId, steps, plans = null) {
   const head = el("div", { class: "plan-head" },
     el("span", {
       class: "task-title",
-      text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step · plan ${planId}` : planTitle(planId, steps),
+      text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step · plan ${planId}` : planTitle(planId, steps, unstarted),
     }),
     priority.badge ?? null,
     el("span", { class: "head-actions" },
@@ -2605,8 +2615,7 @@ function planNode(planId, steps, plans = null) {
       }, icon(ICONS.stop), "Cancel plan") : null));
   const open = openPlans.has(planId) ? openPlans.get(planId) : !ended;
   // Closed, its steps are drawn as it opens (#3184), but while the find looks through them.
-  const unstarted = workNotStarted(steps);
-  const starts = planStartsText(steps);
+  const starts = unstarted ? planStartsText(steps) : null;
   const stepList = () => el("ol", { class: "task-list" }, ...steps.map((s) => taskNode(s, !ended, unstarted)));
   let stepsDrawn = open || (typeof taskGroupsFindOn === "function" && taskGroupsFindOn());
   const details = el("details", { class: "plan-steps", open: open || undefined },
@@ -3778,7 +3787,7 @@ function drawGraphDialog() {
   }
   const later = fam.children.at(-1) ?? null;
   const resumedIn = (t) => (later != null && planFamilyStatus(t, fam, shownStatus) === "resumed" ? later : null);
-  const title = fam.parent != null ? planFamilyTitle(fam) : planTitle(shown.plan, fam.steps);
+  const title = fam.parent != null ? planFamilyTitle(fam) : planTitle(shown.plan, fam.steps, familyNotStarted(fam, plans));
   const caption = [
     fam.parent != null ? `It resumes plan ${fam.parent}.` : "",
     later != null ? `Plan ${later} resumes it: the steps it runs again say so.` : "",
