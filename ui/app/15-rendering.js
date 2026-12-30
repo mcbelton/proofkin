@@ -1642,9 +1642,10 @@ function capacityAsks(target) {
 }
 
 /** Peer `p`'s own machine task budget, null without one, as the boss merged its machine's. An
- * agent in WSL is in neither of the machine's lists: its budget is its own. */
+ * agent in WSL is among the machine's `guests`: its budget is its own, not its host's. */
 function peerTaskBudget(p) {
-  const { enforced = {}, without = [] } = p.machine?.budgets ?? {};
+  const { enforced = {}, without = [], guests = {} } = p.machine?.budgets ?? {};
+  if (Object.hasOwn(guests, p.name)) return guests[p.name];
   return enforced[p.name] ?? (without.includes(p.name) ? null : p.machine?.task_budget ?? null);
 }
 
@@ -1708,20 +1709,24 @@ function capacityStanding(target) {
 }
 
 /** What Apply… does or did with `proposal` on machine `id` of `peers` (#4450): the agents it
- * asks with what changes there, its cost, how it stands at the others, and the agents it was
- * applied to once each one it was sent to took it. An older boss doesn't say: no Apply…. */
+ * asks with what changes there, its cost, how it stands at the others, the agents it was
+ * applied to once none is left to ask, and why those left aren't asked once it is out of date
+ * (`late`). An older boss doesn't say: no Apply…. */
 function capacityApplyState(proposal, peers, id) {
   const targets = Array.isArray(proposal.targets) ? proposal.targets : [];
   const limits = proposal.limits ?? {};
   const known = typeof limits.machine_tasks === "number" || typeof limits.tasks === "number";
-  const asked = known ? targets.filter(capacityAsks).map((t) => t.agent) : [];
+  const left = targets.filter(capacityAsks).map((t) => t.agent);
+  const late = (left.length && proposal.out_of_date) || null;
+  const asked = known && !late ? left : [];
   const took = targets.filter((t) => t.status === "applied").map((t) => t.agent);
-  const applied = took.length > 0 && !targets.some((t) => ["refused", "no_answer"].includes(t.status));
+  const applied = took.length > 0 && !left.length;
   const priced = asked.length ? asked : targets.filter((t) => t.status === "not_allowed").map((t) => t.agent);
   return {
     machine: id ? `Machine ${id.slice(0, 8)}` : null,
     changes: capacityChanges(limits, asked, peers),
-    cost: known && id && !applied && priced.length ? capacityCost(limits, priced, peers, id) : null,
+    late: late && `Out of date for ${namesInWords(left.map(peerShown))}: ${late}`,
+    cost: known && id && !applied && !late && priced.length ? capacityCost(limits, priced, peers, id) : null,
     applied: applied ? { agents: took.map(peerShown), at_ms: proposal.applied_at_ms } : null,
     standings: targets.filter((t) => !(applied && t.status === "applied")).map(capacityStanding).filter(Boolean),
   };
@@ -1733,11 +1738,7 @@ function capacityApplyState(proposal, peers, id) {
  * and what Apply… does (#4450). One for the machine an agent left shows only there. */
 function machineProposals(peers, id = null) {
   const shown = new Map();
-  const left = (p) => {
-    const targets = p.capacity_proposal.targets ?? [];
-    return targets.some((t) => t.agent === p.name && t.status === "elsewhere")
-      && targets.some((t) => !["elsewhere", "offline"].includes(t.status));
-  };
+  const left = (p) => (p.capacity_proposal.targets ?? []).some((t) => t.agent === p.name && t.status === "elsewhere");
   for (const p of peers.filter((peer) => peer.capacity_proposal && !left(peer))) {
     const proposal = p.capacity_proposal;
     // Where the owner applied it, what the review did before no longer says how it stands.
@@ -1794,6 +1795,7 @@ function machineProposal(proposal, place = "peers") {
     }) : null,
     proposal.standings.length ? el("ul", { class: "small limit-evidence machine-proposal-agents", "aria-label": "At its agents" },
       proposal.standings.map(capacityStandingItem)) : null,
+    proposal.late ? el("span", { class: "muted small", text: proposal.late }) : null,
     proposal.id ? el("div", { class: "machine-proposal-actions" },
       proposal.changes.length ? el("button", {
         type: "button", class: "btn small", id: named("apply"), ...drawnBusy(proposal.applying),
@@ -1815,7 +1817,7 @@ function openCapacityApply(proposal, place) {
   prepareDialog("#capacity-apply-dialog");
   // Closed while it applied another proposal, its button still says so.
   capacityApply?.restore?.();
-  capacityApply = { id: proposal.id, place, restore: null };
+  capacityApply = { id: proposal.id, place, agents: proposal.changes.map((c) => c.agent), restore: null };
   const agents = namesInWords(proposal.agents);
   const limit = (n) => (n === null ? "none" : n);
   $("#capacity-apply-h").textContent = `Apply the capacity proposal for ${proposal.machine ?? agents}?`;
@@ -1835,8 +1837,9 @@ function openCapacityApply(proposal, place) {
   $("#capacity-apply-submit").focus();
 }
 
-/** Has the boss apply the dialog's proposal to each agent it asks (#4450). The card then says
- * which took it and which didn't, with why; a refusal of the whole shows in the dialog. */
+/** Has the boss apply the dialog's proposal to the agents it named (#4450), not to one that
+ * connected since. The card then says which took it and which didn't, with why; a refusal of
+ * the whole shows in the dialog. */
 async function submitCapacityApply(e) {
   e.preventDefault();
   const asked = capacityApply;
@@ -1849,7 +1852,8 @@ async function submitCapacityApply(e) {
   capacityApplying.add(asked.id);
   renderPeers();
   try {
-    const answer = await api(`/api/capacity/proposals/${encodeURIComponent(asked.id)}/apply`, { method: "POST" });
+    const answer = await api(`/api/capacity/proposals/${encodeURIComponent(asked.id)}/apply`,
+      { method: "POST", body: JSON.stringify({ agents: asked.agents }) });
     for (const p of state.peers) {
       if (p.capacity_proposal?.id !== asked.id) continue;
       Object.assign(p.capacity_proposal, { targets: answer.targets, applied_at_ms: answer.applied_at_ms });

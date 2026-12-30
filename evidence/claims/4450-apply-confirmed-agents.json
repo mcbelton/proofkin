@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-CONFIRMED-4450",
+      "area": "machines",
+      "claim": "Applying a capacity proposal with the agents its owner confirmed (issue #4450, POST /api/capacity/proposals/{id}/apply with agents) asks only those: another agent of the proposal, such as one that connected since the dialog opened, is sent nothing, stands as ready in the answer, and is asked when the proposal is applied to it later.",
+      "tests": [
+        "lib::ui::capacity::applying_a_proposal_asks_only_the_agents_the_owner_confirmed"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-REVIEW-4450",
+      "area": "machines",
+      "claim": "The boss's capacity review waits while a proposal is being applied (issue #4450), so a proposal that no longer applies by then stays on its machine's card, with how applying it ended.",
+      "tests": [
+        "lib::ui::capacity::a_review_keeps_the_proposal_being_applied"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-REST-4450",
+      "area": "machines",
+      "claim": "A capacity proposal that one agent took (issue #4450) is refused as out of date for the agents left once its machine stayed calm for an hour or a day passed since it was made; its card stays, with why and how each agent answered.",
+      "tests": [
+        "lib::ui::capacity::a_partly_applied_proposal_is_not_applied_to_the_rest_once_out_of_date"
+      ]
+    }
+  ]
+}

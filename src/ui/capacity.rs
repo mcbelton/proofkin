@@ -20,12 +20,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, State as Extract};
 use axum::http::StatusCode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{ApiError, AppState, internal};
+use super::{ApiError, AppState, bad_request, internal};
 use crate::agent::{Agent, LimitsRefused, PeerInfo};
 use crate::capacity::{
     DISMISSED_MS, Dismissal, Held, LimitProposal, LongCheck, Looks, Observed, Outcome,
@@ -49,7 +50,9 @@ pub(super) struct Reviews {
     state: Mutex<State>,
     /// Where the owner's dismissals are kept across restarts; none: they aren't.
     path: Option<PathBuf>,
-    /// Held while a proposal is applied, so that applying it twice asks each agent once.
+    /// Held while a proposal is applied, so that applying it twice asks each agent once, and
+    /// by the minute's review, so that it doesn't take a proposal off the card, or replace it,
+    /// before the card says how applying it ended.
     applying: tokio::sync::Mutex<()>,
 }
 
@@ -82,6 +85,9 @@ struct Shown {
     /// the limits.
     results: BTreeMap<String, Target>,
     applied_at_ms: Option<u64>,
+    /// Why Apply… no longer asks the agents left, once one took the limits (see
+    /// [`State::late`]).
+    late: Option<&'static str>,
 }
 
 /// One of the agents a proposal goes to, for its owner to apply it (#4450): where it stands,
@@ -116,6 +122,39 @@ enum Standing {
     Refused,
     /// It didn't say whether it took them.
     NoAnswer,
+}
+
+impl Standing {
+    /// Whether Apply… asks an agent that stands so.
+    fn asked(self) -> bool {
+        matches!(self, Self::Ready | Self::Refused | Self::NoAnswer)
+    }
+}
+
+impl State {
+    /// Why the proposal `shown` no longer applies `now` at the agents left to ask, once another
+    /// took it: its card stays for a day to say so, but what it saw may be over by then. None
+    /// while it applies at one of them, or none is left.
+    fn late(
+        &self,
+        shown: &Shown,
+        peers: &[PeerInfo],
+        history: &BTreeMap<String, Vec<MachineSample>>,
+        now: u64,
+    ) -> Option<&'static str> {
+        shown.applied_at_ms?;
+        let mut late = None;
+        for agent in &shown.card.agents {
+            if !shown.target(agent, peers).status.asked() {
+                continue;
+            }
+            let own = self.shown.get(agent);
+            let own = own.filter(|own| own.card.id == shown.card.id);
+            let peer = peers.iter().find(|peer| &peer.name == agent);
+            late = Some(own.unwrap_or(shown).outdated(peer, history, now)?);
+        }
+        late
+    }
 }
 
 impl Shown {
@@ -189,6 +228,17 @@ impl Shown {
             return (now.saturating_sub(applied) >= SHOWN_MS)
                 .then_some("it was applied a day ago or more");
         }
+        self.outdated(peer, history, now)
+    }
+
+    /// Why the proposal for `peer` no longer applies `now`, if it doesn't, whether or not an
+    /// agent took it.
+    fn outdated(
+        &self,
+        peer: Option<&PeerInfo>,
+        history: &BTreeMap<String, Vec<MachineSample>>,
+        now: u64,
+    ) -> Option<&'static str> {
         if peer.is_some_and(|peer| crate::capacity::in_effect(&self.limits, self.card.lowers, peer))
         {
             return Some("its change is in effect already");
@@ -258,7 +308,7 @@ impl Reviews {
 
     /// The latest proposal for `peer` while it applies, as its machine's card shows it, or
     /// null. By the current `peers`, its `targets` say where each of its agents stands, before
-    /// Apply… and after (#4450).
+    /// Apply… and after (#4450), and `out_of_date` why it no longer asks those left.
     pub(super) fn shown(&self, peer: &str, peers: &[PeerInfo]) -> Value {
         let state = self.state.lock().unwrap();
         let Some(shown) = state.shown.get(peer) else {
@@ -267,12 +317,13 @@ impl Reviews {
         let mut value = shown.value.clone();
         value["targets"] = json!(shown.targets(peers));
         value["applied_at_ms"] = json!(shown.applied_at_ms);
+        value["out_of_date"] = json!(shown.late);
         value
     }
 
     /// The proposal `id` to apply `now`, or why it can't be: no card shows it (dismissed, or
-    /// gone), or it is out of date, as it no longer applies at any agent that shows it or a
-    /// newer one for its machine replaced it at one of its agents.
+    /// gone), or it is out of date, as it no longer applies at any agent that shows it, or at any
+    /// left once one took it, or a newer one for its machine replaced it at one of its agents.
     fn to_apply(
         &self,
         id: &str,
@@ -303,6 +354,9 @@ impl Reviews {
         });
         if replaced {
             return Err(out_of_date("a newer one for its machine replaced it"));
+        }
+        if let Some(why) = state.late(shown, peers, history, now) {
+            return Err(out_of_date(why));
         }
         Ok(shown.clone())
     }
@@ -340,6 +394,7 @@ impl Reviews {
             if shown.card.id == applied.card.id {
                 shown.results = results.clone();
                 shown.applied_at_ms = applied_at_ms;
+                shown.late = None;
                 return true;
             }
             !(took.contains(name.as_str())
@@ -353,8 +408,8 @@ impl Reviews {
     /// is in effect at their peer; they lower a budget, were made an hour ago or more and their
     /// machine stayed under its floors and ceiling since an hour, by its `history` (a calm
     /// machine is when a higher budget or a slot more still applies); or they were made a day
-    /// ago or more. One the owner applied stays for a day since, to say so (#4450). Whether any
-    /// went.
+    /// ago or more. One the owner applied stays for a day since, to say so (#4450), and notes
+    /// when it no longer applies at the agents left. Whether any card changed.
     fn retire(
         &self,
         peers: &[PeerInfo],
@@ -367,7 +422,17 @@ impl Reviews {
             let peer = peers.iter().find(|peer| &peer.name == name);
             shown.over(peer, history, now).is_none()
         });
-        state.shown.len() != before
+        let mut changed = state.shown.len() != before;
+        let late: Vec<_> = state
+            .shown
+            .values()
+            .map(|shown| state.late(shown, peers, history, now))
+            .collect();
+        for (shown, late) in state.shown.values_mut().zip(late) {
+            changed |= shown.late != late;
+            shown.late = late;
+        }
+        changed
     }
 
     /// Notes the peers whose work is held for the processor ceiling `now`, and returns the
@@ -509,6 +574,7 @@ impl Reviews {
                 value: shown,
                 results: BTreeMap::new(),
                 applied_at_ms: None,
+                late: None,
             },
         );
     }
@@ -588,29 +654,58 @@ fn out_of_date(why: &str) -> ApiError {
     (StatusCode::CONFLICT, Json(json!({ "error": error })))
 }
 
+/// The agents the owner confirmed a proposal for, in the page's dialog.
+#[derive(Deserialize)]
+struct Confirmed {
+    agents: BTreeSet<String>,
+}
+
 /// Sets the limits of the capacity proposal `id` on each of its machine's agents it goes to
-/// (#4450): `POST /api/capacity/proposals/{id}/apply`, without a body. It asks each agent as
-/// Machine limits… does, and answers how it ended at each: `{ id, applied_at_ms, targets }`,
-/// with the `targets` the card shows. An agent that took it already isn't asked again.
+/// (#4450): `POST /api/capacity/proposals/{id}/apply`, without a body, or with `{ agents }` on
+/// those of them only. It asks each agent as Machine limits… does, and answers how it ended at
+/// each: `{ id, applied_at_ms, targets }`, with the `targets` the card shows. An agent that
+/// took it already isn't asked again.
 pub(super) async fn apply(
     Extract(s): Extract<AppState>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
+    let confirmed = if body.is_empty() {
+        None
+    } else {
+        let confirmed: Confirmed = serde_json::from_slice(&body).map_err(bad_request)?;
+        Some(confirmed.agents)
+    };
     // To its end even if the page goes away, so that the card says how it ended.
-    tokio::spawn(apply_to_agents(s, id))
+    tokio::spawn(apply_to_agents(s, id, confirmed))
         .await
         .map_err(internal)?
 }
 
-async fn apply_to_agents(s: AppState, id: String) -> Result<Json<Value>, ApiError> {
+/// Applies the proposal `id` to its agents, or only to those `confirmed`: another, such as one
+/// that connected since the owner was asked, is left as it stands.
+async fn apply_to_agents(
+    s: AppState,
+    id: String,
+    confirmed: Option<BTreeSet<String>>,
+) -> Result<Json<Value>, ApiError> {
     let _one = s.capacity.applying.lock().await;
     let peers = s.agent.peers();
     let history = s.agent.machine_history();
     let shown = s.capacity.to_apply(&id, &peers, &history, now_ms())?;
-    let agents = shown.card.agents.iter();
-    let asked = agents.map(|name| ask(&s.agent, &shown, name, &peers));
+    let (agent, shown, peers) = (&s.agent, &shown, &peers);
+    let asked = shown.card.agents.iter().map(|name| {
+        let left_out = confirmed.as_ref().is_some_and(|c| !c.contains(name));
+        async move {
+            if left_out {
+                shown.target(name, peers)
+            } else {
+                ask(agent, shown, name, peers).await
+            }
+        }
+    });
     let targets = futures_util::future::join_all(asked).await;
-    let applied_at_ms = s.capacity.note_applied(&shown, &targets, now_ms());
+    let applied_at_ms = s.capacity.note_applied(shown, &targets, now_ms());
     s.broadcast_peers();
     Ok(Json(json!({
         "id": id,
@@ -623,10 +718,7 @@ async fn apply_to_agents(s: AppState, id: String) -> Result<Json<Value>, ApiErro
 /// asked or doesn't let this agent; and how that ended.
 async fn ask(agent: &Agent, shown: &Shown, name: &str, peers: &[PeerInfo]) -> Target {
     let target = shown.target(name, peers);
-    if !matches!(
-        target.status,
-        Standing::Ready | Standing::Refused | Standing::NoAnswer
-    ) {
+    if !target.status.asked() {
         return target;
     }
     let Some(peer) = peers.iter().find(|peer| peer.name == name) else {
@@ -670,6 +762,7 @@ pub(super) fn watch(s: &AppState) {
 }
 
 async fn review(s: &AppState) {
+    let _one = s.capacity.applying.lock().await;
     let now = now_ms();
     let peers = s.agent.peers();
     let history = s.agent.machine_history();
@@ -1274,6 +1367,68 @@ mod tests {
         boss.agent.shutdown().await;
     }
 
+    /// #4450: an agent the owner didn't confirm, such as one that was offline when the dialog
+    /// opened and is back since, isn't asked, and may be asked later; the one confirmed is set.
+    #[tokio::test]
+    async fn applying_a_proposal_asks_only_the_agents_the_owner_confirmed() {
+        let machine = tempfile::tempdir().unwrap();
+        let boss = boss().await;
+        let all = Some(ControlScope::default());
+        let w1 = worker(&boss, machine.path(), "w1", all).await;
+        let back = worker(&boss, machine.path(), "back", all).await;
+        let id = show_budget(&boss, &["w1", "back"]);
+
+        let unclear = json!({ "agents": "w1" });
+        let (status, _) = boss.post(&apply_path(&id), unclear).await;
+        assert_eq!((status, w1.asked()), (400, 0));
+        let confirmed = json!({ "agents": ["w1"] });
+        let (status, answer) = boss.post(&apply_path(&id), confirmed).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(
+            answer["targets"],
+            json!([
+                { "agent": "w1", "status": "applied" },
+                { "agent": "back", "status": "ready" },
+            ])
+        );
+        assert_eq!([w1.budget(), back.budget()], [Some(2), None]);
+        assert_eq!([w1.asked(), back.asked()], [1, 0]);
+
+        let (_, rest) = boss.post(&apply_path(&id), Value::Null).await;
+        assert_eq!(rest["targets"][1]["status"], "applied", "{rest}");
+        assert_eq!([w1.asked(), back.asked()], [1, 1]);
+        for worker in [w1, back] {
+            worker.agent.shutdown().await;
+        }
+        boss.agent.shutdown().await;
+    }
+
+    /// #4450: the minute's review waits for a proposal being applied, which it would take off
+    /// the card by then, so the card says how applying it ended.
+    #[tokio::test]
+    async fn a_review_keeps_the_proposal_being_applied() {
+        let boss = boss().await;
+        let shared = &boss.server.shared;
+        let reviews = &shared.capacity;
+        let old = now_ms() - SHOWN_MS;
+        let proposal = propose("w1", budget(2));
+        reviews.show(&proposal, &offered(), card("7-0", &["w1"]), old);
+        let applied = reviews.state.lock().unwrap().shown["w1"].clone();
+
+        let applying = reviews.applying.lock().await;
+        let mut reviewing = std::pin::pin!(review(shared));
+        let waited = tokio::time::timeout(Duration::from_millis(200), &mut reviewing).await;
+        assert!(waited.is_err(), "it waits");
+        let took = applied.stands("w1", Standing::Applied, None);
+        let at = reviews.note_applied(&applied, &[took], now_ms());
+        drop(applying);
+        reviewing.await;
+        let shown = reviews.shown("w1", &[]);
+        assert_eq!(shown["applied_at_ms"], json!(at.unwrap()));
+        assert_eq!(shown["targets"][0]["status"], "applied");
+        boss.agent.shutdown().await;
+    }
+
     /// #4450: an agent that grants the boss no control, or only of its availability, is sent
     /// nothing. The card gives the command that sets the budget there before Apply… is used, and
     /// the answer does too.
@@ -1441,5 +1596,61 @@ mod tests {
         assert_eq!(card["targets"][0]["status"], "applied");
         assert_eq!(card["targets"][1]["status"], "in_effect");
         assert!(reviews.retire(&peers, &BTreeMap::new(), last + 1));
+    }
+
+    /// #4450: once an agent took a proposal, the one left is asked again only while the
+    /// proposal still applies: not after its machine's calm hour, nor a day after it was made.
+    /// The card stays, says so, and keeps how each agent answered.
+    #[test]
+    fn a_partly_applied_proposal_is_not_applied_to_the_rest_once_out_of_date() {
+        let peers = [peer("w1", 2, 1, 0), peer("w2", 2, 1, 0)];
+        let reviews = Reviews::default();
+        for name in ["w1", "w2"] {
+            let both = card("7-0", &["w1", "w2"]);
+            reviews.show(&propose(name, budget(2)), &offered(), both, NOW);
+        }
+        let samples = |memory: u64, at: u64| {
+            let mut sample = sample(0, memory, 1, 0);
+            sample.at_ms = at - 60_000;
+            BTreeMap::from([(MACHINE.to_owned(), vec![sample])])
+        };
+        let apply = |memory: u64, at: u64| {
+            let applied = reviews.to_apply("7-0", &peers, &samples(memory, at), at);
+            applied.map_err(|(status, Json(body))| (status.as_u16(), body["error"].to_string()))
+        };
+        let shown = apply(1, NOW).ok().unwrap();
+        let took = shown.stands("w1", Standing::Applied, None);
+        let refused = shown.stands("w2", Standing::Refused, Some("over its maximum".into()));
+        let at = NOW + HOUR_MS / 2;
+        reviews.note_applied(&shown, &[took.clone(), refused], at);
+
+        let hour = NOW + HOUR_MS;
+        assert!(
+            apply(1, hour).is_ok(),
+            "its machine is short of memory still"
+        );
+        assert!(!reviews.retire(&peers, &samples(1, hour), hour));
+        assert_eq!(reviews.shown("w1", &peers)["out_of_date"], Value::Null);
+
+        let calm = "its machine stayed under its floors and ceiling for the last hour";
+        let (status, error) = apply(8, hour).err().unwrap();
+        assert!(status == 409 && error.contains(calm), "{status} {error}");
+        assert!(reviews.retire(&peers, &samples(8, hour), hour));
+        for name in ["w1", "w2"] {
+            let card = reviews.shown(name, &peers);
+            assert_eq!(card["out_of_date"], calm);
+            assert_eq!(card["targets"][0]["status"], "applied");
+            assert_eq!(card["targets"][1]["status"], "refused");
+        }
+
+        let day = NOW + SHOWN_MS;
+        let (status, error) = apply(1, day).err().unwrap();
+        let old = "it was made a day ago or more";
+        assert!(status == 409 && error.contains(old), "{status} {error}");
+
+        // With none left to ask, applying it again still answers how it ended.
+        let both = [took, shown.stands("w2", Standing::Applied, None)];
+        reviews.note_applied(&shown, &both, at);
+        assert!(apply(8, day).is_ok());
     }
 }

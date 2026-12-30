@@ -275,7 +275,15 @@ pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
         let Some(mut machine) = base.cloned() else {
             continue;
         };
-        for guest in guests.values() {
+        for (home, guest) in guests {
+            if let Some(MachineInfo { budgets: own, .. }) = homes.get(home) {
+                let enforced = own
+                    .enforced
+                    .iter()
+                    .map(|(name, n)| (name.clone(), Some(*n)));
+                let without = own.without.iter().map(|name| (name.clone(), None));
+                machine.budgets.guests.extend(enforced.chain(without));
+            }
             machine.tasks_running = machine.tasks_running.saturating_add(guest.tasks_running);
             machine.checks_running = machine.checks_running.saturating_add(guest.checks_running);
             machine.checks_waiting = machine.checks_waiting.saturating_add(guest.checks_waiting);
@@ -661,13 +669,17 @@ mod tests {
         ];
         merge(&mut peers, None);
 
-        // The host's own agent enforces its budget; the guest's home's agents are in neither
-        // list, as their budget caps only their own home's tasks.
+        // The host's own agent enforces its budget; the guest's home's agents are apart, each
+        // with its own, as it caps only their own home's tasks.
+        let guests = ["copy", "worker", "wsl"].map(|name| (name.to_owned(), Some(1)));
         let joined = MachineInfo {
             tasks_running: 3,
             checks_running: 2,
             check_slots: Some(4),
-            budgets: agents(&[("win", 4)], &[]),
+            budgets: MachineBudgets {
+                guests: guests.into(),
+                ..agents(&[("win", 4)], &[])
+            },
             ..host.clone()
         };
         assert_eq!(*machine(&peers, "win"), joined);
@@ -679,6 +691,10 @@ mod tests {
                 ..joined.clone()
             }
         );
+        assert_eq!(machine(&peers, "wsl").budget_of("wsl"), Some(1), "its own");
+        let page = serde_json::to_value(machine(&peers, "wsl")).unwrap();
+        assert_eq!(page["joined_from"], GUEST, "the page tells its home apart");
+        assert_eq!(page["budgets"]["guests"]["wsl"], 1);
         assert_eq!(
             *machine(&peers, "stray"),
             MachineInfo {
@@ -787,6 +803,7 @@ mod tests {
                 .map(|&(name, budget)| (name.to_owned(), budget))
                 .collect(),
             without: without.iter().map(|&name| name.to_owned()).collect(),
+            guests: BTreeMap::new(),
         }
     }
 

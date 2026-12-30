@@ -77,7 +77,7 @@ function squadRow(s) {
         }, icon(ICONS.trash))),
     // Its members, under it the card's full width.
     open ? el("ul", { class: "squad-members", id: `${id}:members`, "aria-label": `Members of squad ${s.name}` },
-      s.members.map((m, i) => squadMemberNode(m, takes[i], `${id}:${i}`))) : null);
+      s.members.map((m, i) => squadMemberNode(m, takes[i], `${id}:member:${encodeURIComponent(m.name)}`))) : null);
 }
 
 /** Members on squad `s`'s row (of id `row`): opens them under it, or closes them; the focus

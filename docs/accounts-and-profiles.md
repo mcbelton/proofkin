@@ -520,12 +520,14 @@ The owner may have the boss apply a machine's proposal to each of its agents in 
 with **Apply…** on [the machine's card](web-ui.md), which lists each agent's limit now and after
 and asks first, or with `POST /api/capacity/proposals/{id}/apply`. The boss asks each agent as
 it does for a change of one peer's machine limits: with the same permission checks, within the
-ranges its owner set, and with an entry in that agent's audit log. Its other limits stay. The
-answer's `targets` has each agent's `status`:
+ranges its owner set, and with an entry in that agent's audit log. Its other limits stay. With
+the body `{"agents": ["office"]}` it asks only the agents named, as **Apply…** does with those
+its dialog listed; without a body, it asks them all. The answer's `targets` has each agent's
+`status`:
 
 | Status | What it means |
 | --- | --- |
-| `ready` | Apply asks this agent. You see it only before you apply. |
+| `ready` | Apply asks this agent. In an answer: it wasn't among the `agents` named, so it wasn't asked. |
 | `applied` | It took the limits. |
 | `in_effect` | It had them already, or a budget past them, so it wasn't asked. |
 | `offline` | It isn't connected, so it wasn't asked. |
@@ -544,7 +546,8 @@ The boss changes nothing when the proposal was dismissed or is gone (404), or is
 (409, with the reason): its change is in effect already, it no longer applies, or a newer
 proposal for the machine replaced it. An applied proposal stays on the card for a day, with
 `applied_at_ms` and how it ended at each agent, unless it is dismissed, a newer one replaces
-it or the boss restarts.
+it or the boss restarts. That doesn't make it last longer for the agents left: once it no
+longer applies there, `out_of_date` says why, and applying it again is refused (409).
 
 Without the owner asking, the boss applies a proposal only when both of these hold:
 - **Automatic limits** is on. It is off by default; find it in **Settings** under the

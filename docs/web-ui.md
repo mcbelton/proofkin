@@ -259,9 +259,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   (now up to 6)*).
   - **Apply…** opens a dialog that names the machine and each agent it changes, with its limit
     now and after, and the agents it leaves out, with why. Nothing changes until you choose
-    **Apply to 2 agents** there. The card then says **Applied by you to office and office2**
-    once each agent it was sent to took it; otherwise it says which took it and which didn't,
-    with the reason, and **Apply…** asks only those left.
+    **Apply to 2 agents** there, and an agent that connects after the dialog opened isn't
+    asked. The card then says **Applied by you to office and office2**
+    once no agent is left to ask; otherwise it says which took it and which didn't,
+    with the reason, and **Apply…** asks only those left. Once the proposal is out of date for
+    them, the card says why, without **Apply…**.
   - For an agent that doesn't let this one change its limits, the card gives the command to
     run on its machine instead. With no agent to ask, there is no **Apply…**.
   - **Dismiss** takes the proposal off.

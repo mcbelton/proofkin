@@ -275,6 +275,19 @@ async function applyCases() {
   win.renderPeers();
   assert.equal(cards().length, 1);
   assert.equal(at("#peer-list").querySelectorAll(".machine-proposal").length, 1);
+  // Nor when none of the proposal's agents is left on its machine.
+  propose([{ agent: OFFICE2, status: "elsewhere", why: `${OFFICE2} runs on another machine now` }]);
+  live().peers.find((p) => p.name === OFFICE2).machine = { id: fixture.MACHINES.laptop };
+  win.renderPeers();
+  assert.equal(doc.querySelectorAll(".machine-proposal").length, 0);
+  // An agent in the machine's WSL counts apart, held to its own budget of 1, not its host's.
+  propose([ready(OFFICE)]);
+  for (const p of live().peers.filter((peer) => [OFFICE, OFFICE2, BUILD].includes(peer.name))) {
+    const budgets = { enforced: { [OFFICE]: 6 }, without: [BUILD], guests: { [OFFICE2]: 1 } };
+    p.machine = { ...p.machine, budgets, ...(p.name === OFFICE2 ? { joined_from: "guest" } : {}) };
+  }
+  win.renderPeers();
+  assert.ok(texts(cards()[0].children).includes("The machine then still runs up to 5 tasks at once"), text(cards()[0]));
 
   // The dialog names the machine and each agent, with its budget now and after. Cancel sends
   // nothing and goes back to Apply…, though a live update drew it again meanwhile.
@@ -303,6 +316,8 @@ async function applyCases() {
   await click(buttonOf("Apply…"));
   await click(submit());
   assert.deepEqual(posts(), [APPLY]);
+  const confirmed = () => sent.filter((r) => r.method === "POST").at(-1).body;
+  assert.deepEqual(confirmed(), { agents: [OFFICE, OFFICE2] });
   assert.deepEqual([text(submit()), submit().getAttribute("aria-disabled")], ["Applying…", "true"]);
   assert.ok(buttonOf("Applying…"), "the card says so too");
   await click(submit());
@@ -362,6 +377,26 @@ async function applyCases() {
   await click(buttonOf("Apply…"));
   assert.deepEqual(texts(at("#capacity-apply-agents").children).map((t) => t.split(":")[0]), [OFFICE2, BUILD]);
   await click(at("#capacity-apply-cancel"));
+
+  // One that connects while the dialog says it isn't asked, isn't; Apply… then offers it.
+  propose([ready(OFFICE), { agent: OFFICE2, status: "offline", why: `${OFFICE2} is not connected` }]);
+  await click(buttonOf("Apply…"));
+  assert.equal(text(submit()), `Apply to ${OFFICE}`);
+  propose([ready(OFFICE), ready(OFFICE2)]);
+  reply(APPLY, { id: ID, applied_at_ms: now, targets: [took(OFFICE), ready(OFFICE2)] });
+  await click(submit());
+  assert.deepEqual(confirmed(), { agents: [OFFICE] });
+  assert.deepEqual(badge(), [], "not applied while one is left to ask");
+  assert.deepEqual(lines(), [`${OFFICE} took it`]);
+  assert.match(text(cards()[0]), /The machine then/, "what the one left costs");
+  assert.ok(buttonOf("Apply…"));
+
+  // Out of date by then for the one left: the card says so, without Apply….
+  for (const p of live().peers) if (p.capacity_proposal) p.capacity_proposal.out_of_date = "it was made a day ago or more";
+  win.renderPeers();
+  assert.ok(texts(cards()[0].children).includes(`Out of date for ${OFFICE2}: it was made a day ago or more`));
+  assert.deepEqual(lines(), [`${OFFICE} took it`]);
+  assert.ok(!buttonOf("Apply…"));
 
   // Outdated: the boss's words in the dialog, which stays open, and nothing shown as applied.
   propose([ready(OFFICE), ready(OFFICE2)]);

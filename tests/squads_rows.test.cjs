@@ -82,6 +82,23 @@ async function opened() {
     focused(at(), "it goes to the same control");
   }
   assert.equal(row("checkers").querySelectorAll(".squad-members li").length, 4);
+
+  // With its members in another order, the focus stays on the same peer; that one gone, it
+  // goes to Members.
+  const squad = shown().squads.find((s) => s.name === "checkers");
+  const { members } = squad;
+  const named = () => words(document.activeElement.firstElementChild);
+  row("checkers").querySelector("[tabindex]").focus();
+  const peer = named();
+  assert.ok(members.some((m) => m.name === peer), peer);
+  squad.members = [...members].reverse();
+  win.renderSquads();
+  assert.equal(named(), peer, "the same peer, not the same place");
+  squad.members = members.filter((m) => m.name !== peer);
+  win.renderSquads();
+  focused(toggle("checkers"), "its peer left the squad");
+  squad.members = members;
+  win.renderSquads();
 }
 
 /// A member's typical check times: in a tooltip on its name, by pointer and by keyboard.
