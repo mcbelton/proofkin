@@ -62,7 +62,8 @@ servers and WebSocket servers are left out.")]
         /// A value the servers need: NAME=VALUE (repeatable).
         #[arg(long = "set", value_name = "NAME=VALUE")]
         set: Vec<String>,
-        /// The least access a peer's task needs to use them.
+        /// The least access a peer's task needs to use them. No task can use a server that
+        /// needs more than the folder allows.
         #[arg(long, value_enum, default_value_t = Access::Full)]
         access: Access,
         /// Replace servers the folder offers under the same names.
@@ -209,7 +210,9 @@ pub(super) struct McpAddArgs {
     #[arg(long = "deny-arg", value_name = "TOOL:ARG")]
     deny_args: Vec<String>,
     /// The least access a peer's task needs to use the server (default: full, or
-    /// read-only for --workiq, which runs nothing here).
+    /// read-only for --workiq, which runs nothing here, and for --azure-data-explorer and
+    /// --devbox, whose tools don't touch the folder's files). No task can use a server that
+    /// needs more than the folder allows.
     #[arg(long, value_enum)]
     access: Option<Access>,
     /// What the server is for, in a line (peers see it next to its name).
@@ -235,8 +238,8 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
     use proofkin::mcp::{
         ArgRule, Fill, McpServer, McpTemplate, parse_config, parse_pairs, server_name,
     };
-    use proofkin::mcp_preset::McpPreset;
     use proofkin::mcp_preset::devbox::{Install, Npm};
+    use proofkin::mcp_preset::{McpPreset, PRESET_ACCESS};
     use proofkin::shares::McpOffer;
     use proofkin::workers::follow;
     let tools_text = |tools: &[String]| {
@@ -286,6 +289,8 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
             confirm_as_you(&as_you, yes)?;
             let access = access.unwrap_or(if workiq {
                 Access::ReadOnly
+            } else if azure_data_explorer || devbox {
+                PRESET_ACCESS
             } else {
                 Access::Full
             });
@@ -311,7 +316,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
             };
             // What installing a built-in server's package found, to tell with its preset.
             let mut installed = None;
-            let (server, _, followed) = if workiq {
+            let (server, shares, followed) = if workiq {
                 follow::update_shares(&profile, |shares| {
                     shares.offer_mcp(&offer, |_| {
                         let mut server = McpServer::workiq(Vec::new());
@@ -385,6 +390,9 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
                     format!("Peers ask for it with mcp={name} in a plan step.")
                 }
             );
+            if let Some(folder) = shares.get(&share) {
+                print_unusable(&format!("{share}/{name}"), folder, &server);
+            }
             print_rules(&format!("{share}/{name}"), &server);
             print_peers(&format!("{share}/{name}"), &server);
             for sentence in &as_you {
@@ -441,7 +449,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
             for (_, template) in &chosen {
                 values_from_env(template, &mut values);
             }
-            let (offered, _, followed) = follow::update_shares(&profile, |shares| {
+            let (offered, shares, followed) = follow::update_shares(&profile, |shares| {
                 let mut offered = Vec::new();
                 for (original, template) in &chosen {
                     let offer = McpOffer {
@@ -475,6 +483,9 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
                     server.describe(),
                     tools_text(&server.tools)
                 );
+                if let Some(folder) = shares.get(&share) {
+                    print_unusable(&format!("{share}/{name}"), folder, &server);
+                }
                 print_rules(&format!("{share}/{name}"), &server);
             }
             print_followed(&profile, &followed);
@@ -500,6 +511,7 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
                             .map(|f| format!("  (plugin {}: {})", f.plugin, f.server))
                             .unwrap_or_default(),
                     );
+                    print_unusable("", &share, server);
                     if !server.description.is_empty() {
                         println!("  {:<20} {}", "", server.description);
                     }
@@ -598,6 +610,13 @@ pub(super) async fn run_mcp(command: McpCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Prints why no task in `share` can use a server it offers, if none can.
+fn print_unusable(label: &str, share: &proofkin::shares::Share, server: &proofkin::mcp::McpServer) {
+    if let Some(why) = server.unusable_in(&share.name, share.max_access) {
+        println!("  {label:<20} warning: {why}");
+    }
 }
 
 /// Prints a server's argument rules, one a line, as its owner gives them.

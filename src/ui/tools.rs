@@ -13,15 +13,16 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{ApiError, AppState, Shared, bad_request, internal};
 use crate::llm::Access;
 use crate::mcp::{ArgRule, Fill, McpServer, McpTemplate};
-use crate::mcp_preset::McpPreset;
+use crate::mcp_preset::{McpPreset, PRESET_ACCESS};
 use crate::plugins::{Fetched, Inspection, Plugin, Source, display_source};
-use crate::shares::{DATA_SHARE, McpOffer, ShareStore, parse_task_limit};
+use crate::shares::{DATA_SHARE, McpOffer, Share, ShareStore, parse_task_limit};
 use crate::workers::follow::{self, Followed};
 
 /// How long a fetched plugin waits to be imported, and how many may wait.
@@ -155,12 +156,14 @@ fn offered_in(shares: &ShareStore, plugin: &str, server: &str) -> Vec<Value> {
         .collect()
 }
 
-/// An offered server for the page, without its values.
-fn server_json(name: &str, d: &McpServer) -> Value {
+/// A server `share` offers, for the page, without its values. `unusable` says why no task in
+/// the folder can use it, when it needs more access than the folder allows.
+fn server_json(share: &Share, name: &str, d: &McpServer) -> Value {
     json!({
         "name": name,
         "describe": d.describe(),
         "access": d.access,
+        "unusable": d.unusable_in(&share.name, share.max_access),
         "tools": d.tools,
         "workiq": d.workiq,
         "changes": d.changes,
@@ -177,6 +180,23 @@ fn server_json(name: &str, d: &McpServer) -> Value {
         "rules": d.arg_rules.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
         "peers": d.peers,
     })
+}
+
+/// For each access a server may need, why no task in `share` could use one that needs it, null
+/// when the folder allows enough: the offer form warns with it before a server is offered.
+fn unusable_at(share: &Share) -> Value {
+    Access::value_variants()
+        .iter()
+        .map(|&access| {
+            let server = McpServer {
+                access,
+                ..McpServer::local("", Vec::new())
+            };
+            let why = server.unusable_in(&share.name, share.max_access);
+            (access.to_string(), json!(why))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// Gives the saved shared folders to the agent (peers learn what changed) and refreshes the page.
@@ -424,7 +444,7 @@ pub(super) async fn remove_plugin(
 }
 
 /// The folders that can offer MCP servers, what each offers, the built-in servers' tested
-/// versions and tools, and the server templates of enabled plugins.
+/// versions, default access and tools, and the server templates of enabled plugins.
 pub(super) async fn mcp_state(State(s): State<AppState>) -> Json<Value> {
     use crate::workiq::{
         changes::{ACTION_TOOL, TOOLS},
@@ -441,17 +461,20 @@ pub(super) async fn mcp_state(State(s): State<AppState>) -> Json<Value> {
         },
         "azure_data_explorer": {
             "version": crate::mcp_preset::ADX_VERSION,
+            "access": PRESET_ACCESS,
             "tools": crate::mcp_preset::ADX_TOOLS,
         },
         "devbox": {
             "version": crate::mcp_preset::DEVBOX_VERSION,
+            "access": PRESET_ACCESS,
             "tools": crate::mcp_preset::DEVBOX_TOOLS,
         },
         "shares": shares.shares.iter().filter(|sh| sh.name != DATA_SHARE).map(|sh| json!({
             "name": sh.name,
             "path": sh.path,
             "max_access": sh.max_access,
-            "mcp": sh.mcp.iter().map(|(n, d)| server_json(n, d)).collect::<Vec<_>>(),
+            "unusable_at": unusable_at(sh),
+            "mcp": sh.mcp.iter().map(|(n, d)| server_json(sh, n, d)).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "templates": plugins.iter().filter(|p| p.enabled).flat_map(|p| p.mcp.iter().map(|(n, t)| json!({
             "plugin": p.name,
@@ -638,6 +661,8 @@ pub(super) async fn offer_mcp(
         name: body.name.trim().to_owned(),
         access: body.access.unwrap_or(if body.workiq {
             Access::ReadOnly
+        } else if body.azure_data_explorer || body.devbox {
+            PRESET_ACCESS
         } else {
             Access::Full
         }),
@@ -765,13 +790,21 @@ pub(super) async fn offer_mcp(
         server.headers = pairs(&body.headers);
         Box::new(|_| Ok(server))
     };
-    let (offer, (server, followed)) = {
+    let (offer, ((server, workiq), followed)) = {
         let offer = Arc::new(offer);
         let offered = offer.clone();
-        let changed = change_shares(&s, move |shares| shares.offer_mcp(&offered, make)).await?;
+        let changed = change_shares(&s, move |shares| {
+            let server = shares.offer_mcp(&offered, make)?;
+            let share = shares
+                .get(&offered.share)
+                .with_context(|| format!("no share named '{}'", offered.share))?;
+            Ok((server_json(share, &offered.name, &server), server.workiq))
+        })
+        .await?;
         (offer, changed)
     };
-    let subject = if server.workiq {
+    // A plugin's or a configuration's server may be Work IQ too.
+    let subject = if workiq {
         "eligible tasks"
     } else {
         "peers' tasks"
@@ -783,7 +816,7 @@ pub(super) async fn offer_mcp(
             offer.share, offer.name, offer.access
         ),
     );
-    let answer = json!({ "server": server_json(&offer.name, &server) });
+    let answer = json!({ "server": server });
     Ok(say_followed(&s, &followed, answer))
 }
 
@@ -1350,22 +1383,21 @@ pub(super) async fn edit_mcp(
             }
             Ok(())
         })?;
-        Ok(shares.get(&share).and_then(|sh| sh.mcp.get(&name)).cloned())
+        Ok(shares.get(&share).and_then(|sh| {
+            let server = sh.mcp.get(&name)?;
+            Some((server_json(sh, &name, server), server.paused))
+        }))
     })
     .await?;
-    let server = server.ok_or_else(|| internal("the server is gone"))?;
+    let (server, paused) = server.ok_or_else(|| internal("the server is gone"))?;
     shares_changed(
         &s,
         format!(
             "MCP server '{name}' in '{share}' {}",
-            if server.paused {
-                "is paused"
-            } else {
-                "is offered"
-            }
+            if paused { "is paused" } else { "is offered" }
         ),
     );
-    let answer = json!({ "server": server_json(&name, &server) });
+    let answer = json!({ "server": server });
     Ok(say_followed(&s, &followed, answer))
 }
 
