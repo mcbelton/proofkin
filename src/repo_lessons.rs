@@ -1183,7 +1183,9 @@ pub async fn finish(
             return Ok(());
         }
         let what = if gathering { "gather" } else { "propose" };
-        let github = Account::new(profile.github().map_err(|error| (what, error))?);
+        let creds = profile.github().map_err(|error| (what, error))?;
+        let creds = creds.with_token().await.map_err(|error| (what, error))?;
+        let github = Account::new(creds);
         after_run(executor, &github, &profile, &pulls, run, now, &notice)
             .await
             .map_err(|error| (what, error))

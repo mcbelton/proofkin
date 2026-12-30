@@ -75,8 +75,9 @@ Release lookups use `GH_TOKEN`, then `GITHUB_TOKEN` if `GH_TOKEN` is unset or bl
 no token. Without a token, GitHub allows 60 requests an hour per public IP address, and
 every machine behind the same address (a cloud devbox's or an office's) shares them. When
 that limit is used up, Proofkin asks the GitHub CLI for its sign-in: if `gh` is on `PATH`,
-it runs `gh auth token --hostname github.com` without input for at most 10 seconds, and
-looks the release up once more with that token. The result then says *GitHub's limit on
+it runs `gh auth token --hostname github.com` without input, waits at most 10 seconds for it
+(gh is [left to finish](repository-accounts.md#when-gh-renews-a-sign-in) after that), and looks
+the release up once more with that token. The result then says *GitHub's limit on
 requests without a token from this network was used up, so this used the GitHub CLI's
 sign-in*. The GitHub CLI is never asked when `GH_TOKEN` or `GITHUB_TOKEN` is set, or when
 the lookup without a token works. Its token is handled like `GH_TOKEN`: it goes only with

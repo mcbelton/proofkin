@@ -27,7 +27,11 @@ pub(super) async fn boss_hub(profile: &Profile, host: &str, slug: &str) -> anyho
             "the boss isn't signed in to GitHub on {host}"
         )));
     }
-    let creds = match repo_account::github_for(&profile, host, slug, &Cli::gh()).await {
+    let account = match repo_account::github_for(&profile, host, slug, &Cli::gh()).await {
+        Ok(creds) => creds.with_token().await,
+        Err(error) => Err(error),
+    };
+    let creds = match account {
         Ok(creds) => creds,
         Err(error) => {
             let why = format!("the boss can't use its GitHub account on {host}: {error:#}");

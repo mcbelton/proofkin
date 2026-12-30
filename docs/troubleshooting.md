@@ -1497,6 +1497,33 @@ too. Once the wait ends, placement sends the peer steps that need the model agai
 while its warning stays; changing `proofkin plans model-refusal` also changes the wait of
 refusals already kept.
 
+## Copilot task failed: authorization error
+
+A Copilot step or task fails with `Copilot task failed: Authorization error. Your credentials
+may be expired or invalid.` The Copilot account behind the agent's profile is signed in through
+the GitHub CLI (`proofkin auth login copilot --gh-user`), and gh's sign-in no longer works.
+
+The agent has already tried again by the time this shows: it reads the token from gh each time
+it uses it and, on an authorization error, starts its Copilot again from a token read fresh
+([Tokens the agent reads from gh](accounts-and-profiles.md#tokens-the-agent-reads-from-gh)).
+So the sign-in itself needs renewing.
+
+On the machine of the agent that failed, sign in that account again:
+
+```powershell
+gh auth login --hostname <host>    # the account the profile uses; check with gh auth status
+```
+
+No agent restart is needed: the next task reads the new sign-in. `proofkin auth status
+--profile <profile>` shows the account the profile uses.
+
+An agent on an earlier release reads the token only when it starts its Copilot, and keeps it for
+every run after. With gh 2.108, which signs in with tokens that last 8 hours by default, its
+Copilot then fails about 8 hours after the agent started, and signing in again changes nothing
+until the agent restarts. Until you upgrade it, sign in with
+`gh auth login --no-expiring`, or run `gh config set expiring_credentials disabled` first and
+then sign in, and restart the agent. A machine whose sign-ins don't expire isn't affected.
+
 ## Why is my pull request waiting in the merge queue?
 
 With automatic merges on (`proofkin plans merge auto --profile boss`), the boss merges ready
@@ -2081,8 +2108,10 @@ pull requests, workers that can't build, slow builds and plan check messages, st
 | `401 Unauthorized` (codex) | Sign the agent's profile in: `proofkin auth login codex --profile <profile>`. |
 | `<provider> is not signed in for profile '<p>'` | The agent's profile has no account for that provider; run the printed `auth login` command. Agents never borrow the machine's global sign-in. |
 | `no GitHub CLI token for <user> on <host>` | Sign that account in to gh: `gh auth login --hostname <host>` (or `proofkin github login --new --host <host> --profile <p>`), then check `gh auth status`. |
+| `the GitHub CLI hasn't answered within 120 s; it may be renewing a sign-in, so it was left to finish: try again` | gh, or another agent's call to it, was still running ([when gh renews a sign-in](repository-accounts.md#when-gh-renews-a-sign-in)). Don't end gh: a renewal stopped halfway can sign the account out. Try again; if it stays, check the machine's network and run `gh auth status` once gh has ended. |
 | `the GitHub account <user> can't use projects yet` | Its token lacks the `project` scope the tracker's board needs: **Grant access** on the Tracker card, or `proofkin github grant project --profile <p>`. |
 | `Copilot rejected this profile's token` | The token is invalid, expired, or the account has no Copilot access. Sign in again with `auth login copilot`. |
+| `Authorization error. Your credentials may be expired or invalid` (copilot) | GitHub refused the agent's Copilot token. With a sign-in from gh, the run was already tried on a new Copilot CLI with the token gh gives ([when gh renews a sign-in](repository-accounts.md#when-gh-renews-a-sign-in)), so sign in again with `gh auth login`; the next run uses it without a restart. With a token of the profile's own, run `proofkin auth login copilot --profile <profile>` and restart the agent. |
 | Windows Firewall prompt on first run | Allow it for direct (faster) connections; if blocked, agents still connect through the relays. |
 | `! refused connection from <id>` | That key is not on this profile's allowlist. If it should be: `proofkin peers allow <id> --profile <p> --name <n>`. |
 | `<id> is not on the allowlist` when dialing | Allowlist the peer first; agents only dial allowlisted keys. |

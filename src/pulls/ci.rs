@@ -1300,6 +1300,7 @@ async fn gh_output(
     args: &[&str],
     what: &str,
 ) -> Result<std::process::Output> {
+    let token = creds.token().await?;
     let mut cmd = Command::new(gh_program());
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     for var in INHERITED_CREDENTIAL_VARS {
@@ -1308,7 +1309,7 @@ async fn gh_output(
     Command::envs(
         &mut cmd,
         [
-            ("GH_TOKEN", creds.token.as_str()),
+            ("GH_TOKEN", token.as_str()),
             ("GH_HOST", creds.host.as_str()),
             ("GH_PROMPT_DISABLED", "1"),
         ],

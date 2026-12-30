@@ -204,7 +204,12 @@ pub(crate) async fn close_for(
     numbers: &[u64],
 ) -> Vec<String> {
     let cli = crate::repo_account::Cli::gh();
-    match crate::repo_account::github_for(profile, &merged.host, &merged.slug, &cli).await {
+    let account =
+        match crate::repo_account::github_for(profile, &merged.host, &merged.slug, &cli).await {
+            Ok(creds) => creds.with_token().await,
+            Err(e) => Err(e),
+        };
+    match account {
         Ok(creds) => close(&creds, merged, numbers).await,
         Err(e) => vec![format!(
             "couldn't reach {}: closed no pull request it supersedes ({e:#})",

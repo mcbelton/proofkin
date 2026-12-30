@@ -494,7 +494,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("gh has no token for carol on github.com")
+            err.contains("no GitHub CLI token for carol on github.com")
                 && err.contains("gh auth login --hostname github.com"),
             "{err}"
         );

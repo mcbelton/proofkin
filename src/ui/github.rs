@@ -50,11 +50,19 @@ pub(super) fn github_cache(profile: &Profile) -> Cached<GithubFound> {
 /// account has a token (`gh auth token`). An error is the server's, as the request answers it.
 pub(super) type TrackerFound = Result<Value, String>;
 
+/// Whether gh has a token for `profile`'s GitHub account.
+async fn signed_in(profile: &Profile) -> bool {
+    match profile.github() {
+        Ok(account) => account.token().await.is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Works [`TrackerFound`] out for `profile`, on a refresh's blocking thread.
 fn tracker_found(profile: &Profile) -> TrackerFound {
     cached::block_on(async {
         let profile = profile.reload()?;
-        let signed_in = profile.github().is_ok();
+        let signed_in = signed_in(&profile).await;
         let (main, tasks, other) = tokio::try_join!(
             tracker_details(&profile, Slot::Main),
             tracker_details(&profile, Slot::Tasks),
@@ -634,7 +642,7 @@ pub(super) async fn link_tracker(
     tracker_changed(&s).await;
     Ok(Json(json!({
         "linked": Slot::Main.path(&profile).is_file() || Slot::Main.boards_path(&profile).is_file(),
-        "signed_in": profile.github().is_ok(),
+        "signed_in": signed_in(&profile).await,
         "tracker": main.map(|prepared| prepared.info()),
         "tasks": tasks.map(|prepared| prepared.info()),
     })))

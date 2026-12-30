@@ -37,6 +37,7 @@ use super::{
     Acting, Action, Change, Draft, Made, label, label_of, labeled, made_u64, not_for, on_of,
 };
 use crate::azure_repos::{AzFiles, az_json};
+use crate::github::AccountToken;
 use crate::inbox::Ref;
 use crate::inbox::actions::handlers::ActionKind;
 use crate::inbox::actions::runs::{On, Proposal};
@@ -841,7 +842,7 @@ impl Action for File {
 pub(in crate::inbox::actions) struct Repository {
     repo: RepoRef,
     account: RepoAccount,
-    token: String,
+    token: AccountToken,
     cli: Cli,
 }
 
@@ -905,10 +906,16 @@ impl Repository {
         }
         Ok(Self {
             repo: connected.repo.clone(),
-            token: checked.token().to_owned(),
+            token: checked.token().clone(),
             account: checked.account,
             cli: cli.clone(),
         })
+    }
+
+    /// The account's token as it is now, for one call.
+    async fn token(&self) -> anyhow::Result<String> {
+        let login = self.account.login();
+        self.token.read(&self.repo.host, &login).await
     }
 
     /// The repository, as Proofkin names it.
@@ -983,6 +990,7 @@ impl Repository {
             ),
             None => None,
         };
+        let token = self.token().await.map_err(|e| failed(format!("{e:#}")))?;
         let host = self.repo.host.as_str();
         let mut args = vec!["api", "--hostname", host, "--method", method];
         if let Some(input) = &input {
@@ -991,8 +999,8 @@ impl Repository {
         args.push(endpoint);
         let mut cmd = self.cli.command(&args);
         cmd.envs([
-            ("GH_TOKEN", self.token.as_str()),
-            ("GH_ENTERPRISE_TOKEN", self.token.as_str()),
+            ("GH_TOKEN", token.as_str()),
+            ("GH_ENTERPRISE_TOKEN", token.as_str()),
             ("GH_HOST", host),
         ]);
         let out = tokio::time::timeout(GH_TIMEOUT, self.cli.run(&mut cmd))
@@ -1025,7 +1033,8 @@ impl Repository {
 
     /// az's answer to `args`, with the account.
     pub(in crate::inbox::actions) async fn az(&self, args: &[&str]) -> Result<Value, String> {
-        az_json(&self.cli, &self.account, &self.token, args)
+        let token = self.token().await.map_err(|e| format!("{e:#}"))?;
+        az_json(&self.cli, &self.account, &token, args)
             .await
             .map_err(|e| format!("{e:#}"))
     }
@@ -1406,10 +1415,11 @@ impl Repository {
         let target = format!("{host}/{}", self.repo.slug);
         let args = crate::pulls::ci::failed_job_log_args(&target, job);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let token = self.token().await?;
         let mut cmd = self.cli.command(&args);
         cmd.envs([
-            ("GH_TOKEN", self.token.as_str()),
-            ("GH_ENTERPRISE_TOKEN", self.token.as_str()),
+            ("GH_TOKEN", token.as_str()),
+            ("GH_ENTERPRISE_TOKEN", token.as_str()),
             ("GH_HOST", host),
         ]);
         let out = tokio::time::timeout(GH_TIMEOUT, self.cli.run(&mut cmd))

@@ -982,7 +982,11 @@ pub async fn check_link(
         slug: ask.slug.clone(),
     };
     crate::work_guard::check_clone(worker, &repo, false)?;
-    let creds = worker.github().map_err(|e| {
+    let account = match worker.github() {
+        Ok(creds) => creds.with_token().await,
+        Err(e) => Err(e),
+    };
+    let creds = account.map_err(|e| {
         anyhow!(
             "{} isn't signed in to GitHub, so it can't clone {}: {e:#}",
             worker.name,

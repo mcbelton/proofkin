@@ -2,6 +2,7 @@
 //! the Copilot SDK talks to the real one. It creates sessions and answers each message as its
 //! model would, naming each image the message attached (#1401).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,193 @@ pub(crate) const FALLS_SILENT: &str = "(the model falls silent)";
 
 /// In a message, freezes the fake CLI from then on: it answers nothing more.
 pub(crate) const FREEZES: &str = "(the CLI freezes)";
+
+/// In a message, has a signed-in fake CLI answer it only after [`GitHub::let_go`].
+pub(crate) const HOLDS: &str = "(the model works until it is let go)";
+
+/// The model that signed-in fake CLIs list, which takes images.
+pub(crate) const SEES: &str = "sees";
+
+/// A message that a signed-in fake CLI got.
+#[derive(Clone)]
+pub(crate) struct Asked {
+    /// The token its CLI started with.
+    pub(crate) token: String,
+    pub(crate) session: String,
+    /// The session's folder.
+    pub(crate) folder: Option<String>,
+    pub(crate) prompt: String,
+}
+
+/// GitHub, as the signed-in fake CLIs of one agent see it, with what they share: the sessions
+/// they keep on disk, and what they did. Its CLIs answer whatever tokens it refuses.
+#[derive(Clone, Default)]
+pub(crate) struct GitHub {
+    seen: Arc<Mutex<Seen>>,
+    let_go: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// The tokens it takes no more, for messages and for new sessions.
+    refused: BTreeSet<String>,
+    refused_sessions: BTreeSet<String>,
+    /// The `data` of the `session.error` that it answers each message with.
+    refusal: Option<Value>,
+    /// The events of each session.
+    sessions: BTreeMap<String, Vec<Value>>,
+    asked: Vec<Asked>,
+    /// The token of each request for a session, and its method.
+    opened: Vec<(String, String)>,
+    closed: BTreeSet<String>,
+}
+
+impl GitHub {
+    /// `token` has expired: its CLI gets the authorization error for each message.
+    pub(crate) fn refuse(&self, token: &str) {
+        self.seen.lock().unwrap().refused.insert(token.to_owned());
+    }
+
+    /// Requests of the CLI with `token` for a session get the authorization error, once let go.
+    pub(crate) fn refuse_sessions(&self, token: &str) {
+        let mut seen = self.seen.lock().unwrap();
+        seen.refused_sessions.insert(token.to_owned());
+    }
+
+    /// Each message fails with a `session.error` of this `data` from now on.
+    pub(crate) fn refuse_all(&self, data: Value) {
+        self.seen.lock().unwrap().refusal = Some(data);
+    }
+
+    /// No session so far can be resumed.
+    pub(crate) fn lose_sessions(&self) {
+        self.seen.lock().unwrap().sessions.clear();
+    }
+
+    /// Lets go what is held, now and from now on.
+    pub(crate) fn let_go(&self) {
+        self.let_go.send_replace(true);
+    }
+
+    /// The messages so far, in order.
+    pub(crate) fn asked(&self) -> Vec<Asked> {
+        self.seen.lock().unwrap().asked.clone()
+    }
+
+    /// The methods that asked the CLIs with `token` for a session, in order.
+    pub(crate) fn opened(&self, token: &str) -> Vec<String> {
+        let seen = self.seen.lock().unwrap();
+        let opened = seen.opened.iter().filter(|(by, _)| by == token);
+        opened.map(|(_, method)| method.clone()).collect()
+    }
+
+    /// The tokens of the CLIs that ended.
+    pub(crate) fn closed(&self) -> BTreeSet<String> {
+        self.seen.lock().unwrap().closed.clone()
+    }
+
+    async fn held(&self) {
+        let _ = self.let_go.subscribe().wait_for(|gone| *gone).await;
+    }
+
+    /// The authorization error, as `session.error` has it.
+    fn authorization_error() -> Value {
+        json!({
+            "errorType": "authentication",
+            "message": "Authorization error. Your credentials may be expired or invalid.",
+            "statusCode": 401,
+        })
+    }
+
+    /// What the CLI with `token` replies to `method`, if it isn't what each fake CLI does; and
+    /// the event it sends before.
+    async fn reply(&self, token: &str, method: &str, params: &Value) -> Option<Reply> {
+        let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
+        let result = |result: Value| Some((json!({ "result": result }), None));
+        match method {
+            "auth.getStatus" => result(json!({
+                "isAuthenticated": true, "host": "https://github.com", "login": "octo",
+            })),
+            "session.create" | "session.resume" => {
+                let refused = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.opened.push((token.to_owned(), method.to_owned()));
+                    seen.refused_sessions.contains(token)
+                };
+                if refused {
+                    self.held().await;
+                    let data = Self::authorization_error();
+                    let error = json!({"code": -32603, "message": data["message"], "data": data});
+                    return Some((json!({ "error": error }), None));
+                }
+                let mut seen = self.seen.lock().unwrap();
+                if method == "session.create" {
+                    let start = json!({
+                        "id": "start", "timestamp": "2026-01-01T00:00:00Z",
+                        "type": "session.start", "data": {},
+                        "folder": params["workingDirectory"],
+                    });
+                    seen.sessions.insert(session, vec![start]);
+                    return None;
+                }
+                if !seen.sessions.contains_key(&session) {
+                    let message = format!("Session not found: {session}");
+                    let error = json!({"code": -32603, "message": message});
+                    return Some((json!({ "error": error }), None));
+                }
+                result(json!({
+                    "sessionId": session, "workspacePath": params["workingDirectory"],
+                }))
+            }
+            "session.getMessages" => {
+                let seen = self.seen.lock().unwrap();
+                result(json!({"events": seen.sessions.get(&session)}))
+            }
+            "session.sendAndWait" => {
+                let prompt = params["prompt"].as_str().unwrap_or_default().to_owned();
+                let holds = prompt.contains(HOLDS);
+                {
+                    let mut seen = self.seen.lock().unwrap();
+                    let events = seen.sessions.get_mut(&session).unwrap();
+                    let folder = events[0]["folder"].as_str().map(str::to_owned);
+                    events.push(json!({
+                        "id": "asked", "timestamp": "2026-01-01T00:00:00Z",
+                        "type": "user.message", "data": {"content": prompt},
+                    }));
+                    seen.asked.push(Asked {
+                        token: token.to_owned(),
+                        session: session.clone(),
+                        folder,
+                        prompt,
+                    });
+                }
+                if holds {
+                    self.held().await;
+                }
+                let seen = self.seen.lock().unwrap();
+                let refused = seen.refused.contains(token).then(Self::authorization_error);
+                let data = seen.refusal.clone().or(refused)?;
+                // As the CLI ends a failed message: with the event, and an error that names it.
+                let id = format!("failed-{}", seen.asked.len());
+                let mut fields = data.clone();
+                fields["completionEventId"] = json!(id);
+                let error = json!({"code": -32603, "message": data["message"], "data": fields});
+                let event = json!({
+                    "jsonrpc": "2.0", "method": "session.event",
+                    "params": {"sessionId": session, "event": {
+                        "id": id, "timestamp": "2026-01-01T00:00:00Z",
+                        "type": "session.error", "data": data,
+                    }},
+                });
+                Some((json!({ "error": error }), Some(event)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A response's fields, and the notification sent before it.
+type Reply = (Value, Option<Value>);
 
 /// A Copilot backend talking to a fake CLI, which stops once the backend is dropped.
 pub(crate) struct FakeCli {
@@ -62,6 +250,28 @@ impl FakeCli {
         models: Vec<Offered>,
         home: Option<PathBuf>,
     ) -> Self {
+        Self::start_as(cwd, notes, models, home, None)
+    }
+
+    /// A backend whose CLI is signed in to `github` with `token`, works in `cwd` and lists the
+    /// model [`SEES`].
+    pub(crate) fn signed_in(cwd: PathBuf, token: &str, github: &GitHub) -> Self {
+        let sees = Offered {
+            id: SEES.to_owned(),
+            vision: Some(true),
+            ..Default::default()
+        };
+        let account = Some((token.to_owned(), github.clone()));
+        Self::start_as(cwd, false, vec![sees], None, account)
+    }
+
+    fn start_as(
+        cwd: PathBuf,
+        notes: bool,
+        models: Vec<Offered>,
+        home: Option<PathBuf>,
+        account: Option<(String, GitHub)>,
+    ) -> Self {
         let (client_write, cli_read) = tokio::io::duplex(1 << 16);
         let (cli_write, client_read) = tokio::io::duplex(1 << 16);
         let client = Client::from_streams(
@@ -75,6 +285,7 @@ impl FakeCli {
         let live = Live::default();
         let calls = Arc::<Mutex<Vec<String>>>::default();
         let hangs = Hangs::default();
+        let token = account.as_ref().map(|(token, _)| token.clone());
         tokio::spawn(fake_copilot_cli(
             (cli_read, cli_write),
             cwd,
@@ -83,9 +294,11 @@ impl FakeCli {
             home.clone().map(|home| (home, live.clone())),
             calls.clone(),
             hangs.clone(),
+            account,
         ));
         let backend = CopilotBackend {
             client,
+            token: token.unwrap_or_default(),
             login: None,
             sandbox: SandboxSupport::Unknown,
             models: tokio::sync::Mutex::new(Some(models)),
@@ -190,7 +403,9 @@ async fn write_frame(writer: &mut tokio::io::DuplexStream, value: &Value) {
 /// writes `notes.md` in `cwd` first; with `live`, it records in it whether the message's
 /// session was marked as running in that Copilot home. Anything else it doesn't know. It keeps
 /// each method called in `calls`, and leaves a message with [`FALLS_SILENT`] unanswered, and
-/// all after one with [`FREEZES`] or as `hangs` says.
+/// all after one with [`FREEZES`] or as `hangs` says. With `account`, its token and GitHub, it
+/// is signed in, and keeps its sessions there ([`GitHub::reply`]).
+#[allow(clippy::too_many_arguments)]
 async fn fake_copilot_cli(
     (mut read, mut write): (tokio::io::DuplexStream, tokio::io::DuplexStream),
     cwd: PathBuf,
@@ -199,6 +414,7 @@ async fn fake_copilot_cli(
     live: Option<(PathBuf, Live)>,
     calls: Arc<Mutex<Vec<String>>>,
     hangs: Hangs,
+    account: Option<(String, GitHub)>,
 ) {
     let mut created: Option<String> = None;
     let mut creating: Option<Value> = None;
@@ -219,7 +435,18 @@ async fn fake_copilot_cli(
         if hangs.frozen.load(Ordering::SeqCst) {
             continue;
         }
+        let signed_in = match &account {
+            Some((token, github)) => github.reply(token, method, &frame["params"]).await,
+            None => None,
+        };
         let reply = match method {
+            _ if signed_in.is_some() => {
+                let (reply, event) = signed_in.unwrap();
+                if let Some(event) = event {
+                    write_frame(&mut write, &event).await;
+                }
+                reply
+            }
             "session.create" => {
                 created = frame["params"]["sessionId"].as_str().map(str::to_owned);
                 json!({"result": {
@@ -274,5 +501,8 @@ async fn fake_copilot_cli(
         {
             write_frame(&mut write, &session).await;
         }
+    }
+    if let Some((token, github)) = account {
+        github.seen.lock().unwrap().closed.insert(token);
     }
 }

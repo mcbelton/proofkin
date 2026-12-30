@@ -25,6 +25,8 @@ pub(crate) use activity::ModelSilent;
 pub use bridge::Bridge;
 pub use copilot::CopilotBackend;
 
+use copilot::renewal::{CliSource, note_unread};
+
 use crate::auth::ProviderTools;
 use crate::mcp::McpServer;
 use crate::profile::Profile;
@@ -867,6 +869,9 @@ pub struct SdkExecutor {
     /// (changed while it runs: see [`Executor::set_models`]).
     models: std::sync::RwLock<crate::models::Models>,
     copilot: Option<Shared<CopilotBackend>>,
+    /// Gives the credentials of another Copilot CLI and starts it; none in most tests'
+    /// executors.
+    copilot_source: Option<Arc<dyn CliSource>>,
     bridge: Option<Shared<Bridge>>,
     accounts: Vec<(Provider, String)>,
     /// What starts another provider process; none in a test's executor.
@@ -951,7 +956,7 @@ impl SdkExecutor {
         let mut accounts = Vec::new();
 
         let copilot = if providers.contains(&Provider::Copilot) {
-            let backend = CopilotBackend::start(profile.copilot_credentials()?).await?;
+            let backend = CopilotBackend::start(profile.credentials().await?).await?;
             accounts.push((Provider::Copilot, backend.account().await?));
             Some(Shared::new(backend))
         } else {
@@ -978,28 +983,11 @@ impl SdkExecutor {
             profile: Some(profile.clone()),
             models: std::sync::RwLock::new(profile.models()),
             copilot,
+            copilot_source: Some(Arc::new(profile.clone())),
             bridge,
             accounts,
             config: Some(config),
         }))
-    }
-
-    /// Its Copilot CLI for a new run. Another one must be signed in to the same account.
-    async fn working_copilot(&self) -> Result<Arc<CopilotBackend>> {
-        let copilot = self.copilot.as_ref().context("Copilot isn't enabled")?;
-        let start = || async {
-            let config = (self.config.as_ref()).context("no profile to start it with")?;
-            let backend = CopilotBackend::start(config.profile.copilot_credentials()?).await?;
-            let account = (Provider::Copilot, backend.account().await?);
-            if !self.accounts.contains(&account) {
-                let account = account.1;
-                bail!("Copilot is signed in as {account} now; restart the agent to use it");
-            }
-            eprintln!("  copilot: started another CLI, as the last one stopped answering");
-            Ok(backend)
-        };
-        // Starting one is rare and its future large.
-        Box::pin(copilot.working(CopilotBackend::is_frozen, start)).await
     }
 
     /// Its Node bridge for a new run.
@@ -1023,7 +1011,11 @@ impl SdkExecutor {
     /// The models this agent's Copilot account may use (none without Copilot).
     pub async fn copilot_models(&self) -> Result<Vec<crate::models::Offered>> {
         match &self.copilot {
-            Some(_) => self.working_copilot().await?.list_models().await,
+            Some(_) => {
+                let (copilot, unread) = self.current_copilot().await?;
+                let models = copilot.list_models().await;
+                models.inspect_err(|_| note_unread(unread.as_ref()))
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -1046,10 +1038,23 @@ impl SdkExecutor {
             profile: None,
             models: std::sync::RwLock::new(crate::models::Models::new()),
             copilot: Some(Shared::new(copilot)),
+            copilot_source: None,
             bridge: None,
             accounts: Vec::new(),
             config: None,
         })
+    }
+
+    /// [`Self::with_copilot`], with a CLI that `source` starts now, and those it starts later.
+    #[cfg(test)]
+    async fn with_source(source: Arc<dyn CliSource>) -> Arc<Self> {
+        let creds = source.credentials().await.unwrap();
+        let first = source.start(creds).await.unwrap();
+        let account = first.account().await.unwrap();
+        let mut executor = Arc::into_inner(Self::with_copilot(first)).unwrap();
+        executor.accounts = vec![(Provider::Copilot, account)];
+        executor.copilot_source = Some(source);
+        Arc::new(executor)
     }
 }
 
@@ -1130,8 +1135,9 @@ impl Executor for SdkExecutor {
         // bridge checks it gives them to Claude and Codex).
         images::check_task(&task)?;
         if !task.images.is_empty() && task.provider == Provider::Copilot {
-            let copilot = self.working_copilot().await?;
-            copilot.takes_images(task.model.as_deref()).await?;
+            let (copilot, unread) = self.current_copilot().await?;
+            let takes = copilot.takes_images(task.model.as_deref()).await;
+            takes.inspect_err(|_| note_unread(unread.as_ref()))?;
         }
         if task.exact_effort
             && let Some(effort) = &task.effort
@@ -1167,18 +1173,7 @@ impl Executor for SdkExecutor {
         let run = async {
             let ran = match task.provider {
                 Provider::Copilot => {
-                    self.working_copilot()
-                        .await?
-                        .run(
-                            task,
-                            ctx.access,
-                            &ctx.workspace,
-                            &ctx.mcp,
-                            &choice.allowed,
-                            activity,
-                            ctx.sessions.as_ref(),
-                            ctx.timing.as_ref(),
-                        )
+                    self.run_on_copilot(task, ctx, &choice.allowed, activity)
                         .await
                 }
                 Provider::Claude | Provider::Codex => {

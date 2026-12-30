@@ -10238,6 +10238,7 @@ impl proofkin::github_events::Runner for FakeForwards {
             stdout: Box::new(out),
             stderr: Box::new(err),
             process: Box::new(()),
+            token_mark: None,
         })
     }
 }
@@ -12697,7 +12698,7 @@ fn redirect_join_repo(
     let repo_url = proofkin::github::GithubCredentials {
         user: "test-user".into(),
         host: "github.com".into(),
-        token: String::new(),
+        token: "".into(),
     }
     .url(slug);
     git(

@@ -1,8 +1,8 @@
 //! Listening on github.com (#2188): a pull request follow there listens to the pull request's
 //! events instead of looking. It takes them from the agent's shared subscription to the
 //! repository's events (see [`crate::github_events`]), which runs one `gh webhook forward` per
-//! repository for every part of Proofkin that listens there, renews it every 24 hours and
-//! connects it again once it ended. A follow asks it for the repository's `pull_request`,
+//! repository for every part of Proofkin that listens there, renews it every 24 hours or once
+//! gh gives another token, and connects it again once it ended. A follow asks it for the repository's `pull_request`,
 //! `pull_request_review`, `pull_request_review_comment`, `check_suite` and `push` events. An
 //! event wakes the follow, which reads the pull request again (see [`super::read`]) when it is
 //! about it: a review submitted, a comment on its lines, its state changed (closed, merged,

@@ -7,9 +7,12 @@ use serde_json::json;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use super::*;
+use crate::gh_auth::expiring_gh::ExpiringGh;
 use crate::github_events::{
     GithubEvent, INSTALL_EXTENSION, LOOK_DOWN, LOOK_UP_MIN, Status, Subject,
 };
+use crate::profile::GithubAuth;
+use crate::repo_account::{OsCredentialStore, RepoRef, keep_login};
 
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -46,6 +49,8 @@ struct FakeState {
     kill_takes: Duration,
     /// Whether a forward started while one it started before still ran.
     overlapped: bool,
+    /// The mark of the token gh gives now, if it gives one.
+    token_mark: Option<&'static str>,
 }
 
 /// A forward's connection, as the test sees it.
@@ -151,7 +156,12 @@ impl Runner for Fake {
             stdout: Box::new(out),
             stderr: Box::new(err),
             process: Box::new(Process(conn, state.kill_takes)),
+            token_mark: state.token_mark.map(str::to_owned),
         })
+    }
+
+    async fn token_mark(&self, _slug: &str) -> Option<String> {
+        self.state.lock().unwrap().token_mark.map(str::to_owned)
     }
 }
 
@@ -293,6 +303,84 @@ async fn a_forward_renews_daily_and_connects_again_after_a_minute_then_five_then
     assert!(hold.listening());
     // The two that ended at once never said they were ready, so they didn't connect.
     assert_eq!(hold.reconnects(), 3);
+}
+
+/// A forward keeps the token it started with (#4634), so it is renewed within 10 minutes once
+/// gh gives another, the old one ended first. While gh gives the same token, or can't give one,
+/// it runs on.
+#[tokio::test(start_paused = true)]
+async fn a_forward_is_renewed_once_gh_gives_another_token_than_it_started_with() {
+    let hub = Hub::default();
+    let fake = Arc::new(Fake::default());
+    let gives = |mark| fake.state.lock().unwrap().token_mark = mark;
+    gives(Some("one"));
+    let hold = hub.hold_with("octo/repo", fake.clone());
+    hold.settled().await;
+    settle().await;
+    after(7 * HOUR).await;
+    gives(None);
+    after(HOUR).await;
+    assert_eq!(fake.started().len(), 1);
+
+    gives(Some("two"));
+    after(10 * MINUTE).await;
+    assert_eq!(fake.started().len(), 2);
+    assert!(fake.conn(0).killed());
+    assert!(!fake.state.lock().unwrap().overlapped);
+    assert!(hold.listening());
+    assert_eq!(hold.reconnects(), 2);
+
+    after(8 * HOUR).await;
+    assert_eq!(fake.started().len(), 2);
+}
+
+/// Both runners start a forward with the token gh gives then for the account that reaches the
+/// repository, and tell once gh gives another, by a mark that doesn't hold the token.
+#[tokio::test]
+async fn a_forwards_token_mark_changes_when_gh_renews_its_accounts_token() {
+    let root = tempfile::tempdir().unwrap();
+    let gh = ExpiringGh::new(root.path());
+    gh.sign_in(HOST, "octo", Some(3600));
+    gh.sign_in(HOST, "hubot", Some(3600));
+    let (program, prefix) = gh.command();
+    let cli = Cli::with_program(program, prefix);
+    let mut profile = Profile::open_in(&root.path().join("profiles"), "laptop").unwrap();
+    profile.config.github = Some(GithubAuth::Gh {
+        user: "octo".into(),
+        host: HOST.into(),
+    });
+    profile.save().unwrap();
+    let store = Arc::new(OsCredentialStore::new(profile.clone()));
+    let app = RepoRef::parse("octo/app").unwrap();
+    let hubot = RepoAccount::GhAuth {
+        user: "hubot".into(),
+    };
+    keep_login(&profile.dir, &app, hubot, store.as_ref()).unwrap();
+    let accounts = Accounts::new(&profile.dir, cli.clone(), store);
+    let reached = Reached::new(profile, cli);
+
+    let runners: [(&dyn Runner, &str, &str); 2] = [
+        (&accounts, "octo/app", "hubot"),
+        (&reached, "octo/other", "octo"),
+    ];
+    for (runner, slug, login) in runners {
+        let first = runner.forward(slug, "push").await.unwrap().token_mark;
+        let token = gh.kept_token(HOST, login);
+        assert_eq!(first, Token::new(token.clone(), true).mark);
+        assert!(!first.as_ref().unwrap().contains(&token));
+        assert_eq!(runner.token_mark(slug).await, first);
+
+        gh.pass(3600);
+        let renewed = runner.token_mark(slug).await;
+        assert!(renewed.is_some() && renewed != first);
+        let next = runner.forward(slug, "push").await.unwrap().token_mark;
+        assert_eq!(next, renewed);
+
+        gh.refuse(HOST, login);
+        gh.pass(3600);
+        assert_eq!(runner.token_mark(slug).await, None);
+    }
+    assert_eq!(gh.report().no_refresh, 0);
 }
 
 /// A forward runs while any hold on its repository is kept and stops once none is: its

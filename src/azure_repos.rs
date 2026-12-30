@@ -326,7 +326,7 @@ impl AzureRepos {
         GithubCredentials {
             user: self.account.login(),
             host,
-            token: self.token.clone(),
+            token: self.token.clone().into(),
         }
     }
 

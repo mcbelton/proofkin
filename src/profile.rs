@@ -292,7 +292,7 @@ const AUDIT_SINK_HEADER: &str = "audit-sink-header";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "kebab-case")]
 pub enum CopilotAuth {
-    /// Token of an account signed in to the GitHub CLI, fetched at startup.
+    /// Token of an account signed in to the GitHub CLI, read from it each time it is used.
     Gh { user: String, host: String },
     /// Token stored in the OS credential store.
     Token { host: String },
@@ -1115,7 +1115,7 @@ fn data_root_in(home: Option<&OsStr>) -> Result<PathBuf> {
 }
 
 /// The Proofkin home without `PROOFKIN_HOME`.
-fn default_data_root() -> Result<PathBuf> {
+pub(crate) fn default_data_root() -> Result<PathBuf> {
     let (current, legacy) = standard_data_roots()?;
     Ok(current_or_legacy(current, legacy))
 }
@@ -2881,8 +2881,8 @@ impl Profile {
         if self.config.owner.is_some() {
             bail!("digital workers use their owner's GitHub account");
         }
-        let token = gh_token(user, host)?;
-        let login = github_login(&token, host)
+        let token = crate::gh_auth::read_token(host, user)?;
+        let login = github_login(token.as_str(), host)
             .with_context(|| format!("GitHub didn't accept {user}'s token on {host}"))?;
         self.config.github = Some(GithubAuth::Gh {
             user: user.to_owned(),
@@ -2916,7 +2916,9 @@ impl Profile {
         self.dir.join("tracker-cleanups.json")
     }
 
-    /// The GitHub account for repositories (a digital worker uses its owner's).
+    /// The GitHub account for repositories (a digital worker uses its owner's). It holds which
+    /// account to ask gh for, not its token: each use reads that as it starts, and fails then
+    /// when gh has none for the account.
     pub fn github(&self) -> Result<crate::github::GithubCredentials> {
         if self.config.owner.is_some() {
             return self.account_profile()?.github();
@@ -2925,7 +2927,7 @@ impl Profile {
             Some(GithubAuth::Gh { user, host }) => Ok(crate::github::GithubCredentials {
                 user: user.clone(),
                 host: host.clone(),
-                token: gh_token(user, host)?,
+                token: crate::github::AccountToken::Gh(crate::gh_auth::GhCli::new()),
             }),
             None => bail!(
                 "profile '{}' is not signed in to GitHub; run: proofkin github login --gh-user <login> --profile {}",
@@ -3299,6 +3301,18 @@ impl Profile {
         Ok(worker)
     }
 
+    /// Whether its Copilot token comes from the GitHub CLI, which gives another one once it
+    /// renewed the sign-in or the account signed in again.
+    pub fn copilot_from_gh(&self) -> Result<bool> {
+        let account = self.account_profile()?;
+        Ok(matches!(
+            account.config.copilot,
+            Some(CopilotAuth::Gh { .. })
+        ))
+    }
+
+    /// What its Copilot CLI starts with. It blocks while the GitHub CLI answers, which may renew
+    /// the sign-in first (see [`crate::gh_auth::read_token`]).
     pub fn copilot_credentials(&self) -> Result<CopilotCredentials> {
         if self.config.owner.is_some() {
             // The owner's sign-in, in the worker's own Copilot home (its own sessions).
@@ -3308,7 +3322,10 @@ impl Profile {
         }
         let (token, host) = match &self.config.copilot {
             None => return Err(self.not_signed_in(Provider::Copilot)),
-            Some(CopilotAuth::Gh { user, host }) => (gh_token(user, host)?, host.clone()),
+            Some(CopilotAuth::Gh { user, host }) => {
+                let token = crate::gh_auth::read_token(host, user)?;
+                (token.into_string(), host.clone())
+            }
             Some(CopilotAuth::Token { host }) => (self.secret(Provider::Copilot)?, host.clone()),
         };
         Ok(CopilotCredentials {
@@ -3381,26 +3398,6 @@ pub fn github_login(token: &str, host: &str) -> Option<String> {
     let out = child.wait_with_output().ok()?;
     let user: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     user.get("login")?.as_str().map(str::to_owned)
-}
-
-/// Token for `user@host` from the GitHub CLI (supports several signed-in accounts).
-pub fn gh_token(user: &str, host: &str) -> Result<String> {
-    let mut cmd = Command::new(crate::github::gh_program());
-    cmd.args(["auth", "token", "--user", user, "--hostname", host]);
-    for var in INHERITED_CREDENTIAL_VARS {
-        cmd.env_remove(var);
-    }
-    let out = cmd
-        .output()
-        .context("running `gh auth token` (is the GitHub CLI installed?)")?;
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if !out.status.success() || token.is_empty() {
-        bail!(
-            "no GitHub CLI token for {user} on {host} ({}); sign that account in with: gh auth login --hostname {host}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(token)
 }
 
 #[cfg(test)]

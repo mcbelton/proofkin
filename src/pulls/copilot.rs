@@ -120,6 +120,7 @@ pub(super) async fn update(
 /// Asks GitHub's Copilot code review for pull request `number` of `slug` with `creds`'s
 /// account; returns GitHub's HTTP status (2xx: asked; 409: already asked).
 pub(crate) async fn request(creds: &GithubCredentials, slug: &str, number: u64) -> Result<u16> {
+    let token = creds.token().await?;
     let mut cmd = Command::new(crate::github::gh_program());
     cmd.args([
         "api",
@@ -136,7 +137,7 @@ pub(crate) async fn request(creds: &GithubCredentials, slug: &str, number: u64) 
         cmd.env_remove(var);
     }
     cmd.envs([
-        ("GH_TOKEN", creds.token.as_str()),
+        ("GH_TOKEN", token.as_str()),
         ("GH_HOST", creds.host.as_str()),
         ("GH_PROMPT_DISABLED", "1"),
     ]);

@@ -8,8 +8,10 @@
 //! parts look every 60 s, and once [`Timing::ready_wait`] (30 s) passed without it, the
 //! repository says it isn't forwarding yet; if gh says so later, it listens from then. It
 //! renews every [`Timing::renew`] (24 hours), once the forward it replaces ended, as GitHub lets
-//! a repository have only one; one that ends connects again a minute later, then five, and a
-//! day later once it didn't connect [`MAX_TRIES`] times in a row. One that ends because another
+//! a repository have only one; and sooner once gh gives another token than the one it started
+//! with and keeps while it runs (#4634), which it checks every [`Timing::token_check`] (10
+//! minutes). One that ends connects again a minute later, then five, and a day later once it
+//! didn't connect [`MAX_TRIES`] times in a row. One that ends because another
 //! agent holds the repository's forward (`Hook already exists`, [`Why::HeldElsewhere`]) says
 //! so and tries again about every [`Timing::held_retry`] (10 minutes, with a little random
 //! jitter so agents don't try together), never a day later: the holder is another process, so
@@ -33,8 +35,9 @@ use tokio::task::JoinHandle;
 
 use super::tree::Tree;
 use super::{GithubEvent, HOST, Hub, Inner, Why};
+use crate::github::AccountToken;
 use crate::profile::Profile;
-use crate::repo_account::{Cli, CredentialStore, RepoAccounts};
+use crate::repo_account::{Cli, CredentialStore, RepoAccount, RepoAccounts};
 
 /// The events a forward asks for: those every part of the agent subscribes to.
 pub const EVENTS: &[&str] = &[
@@ -75,6 +78,8 @@ const HOOK_EXISTS: &str = "hook already exists";
 pub struct Timing {
     /// How long a connection lasts before it is renewed.
     pub renew: Duration,
+    /// How often it checks whether gh gives another token than the connection started with.
+    pub token_check: Duration,
     /// How long it waits to connect again after a connection that lasted, or a first failure.
     pub retry_soon: Duration,
     /// How long it waits after the second failure in a row.
@@ -98,6 +103,7 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             renew: Duration::from_secs(24 * 60 * 60),
+            token_check: Duration::from_secs(10 * 60),
             retry_soon: Duration::from_secs(60),
             retry_later: Duration::from_secs(5 * 60),
             lasted: Duration::from_secs(10 * 60),
@@ -126,6 +132,8 @@ pub struct Running {
     pub stdout: Box<dyn AsyncRead + Send + Unpin>,
     pub stderr: Box<dyn AsyncRead + Send + Unpin>,
     pub process: Box<dyn Send>,
+    /// The mark of the token it started with ([`Runner::token_mark`]), if that is gh's.
+    pub token_mark: Option<String>,
 }
 
 /// What runs a repository's forward.
@@ -137,6 +145,25 @@ pub trait Runner: Send + Sync {
     /// `gh webhook forward` for repository `slug` (`owner/name` on github.com) and the events
     /// `events` (comma-separated); or why it didn't start.
     async fn forward(&self, slug: &str, events: &str) -> Result<Running, String>;
+
+    /// The mark of the token a forward for `slug` would start with now: it tells one token
+    /// from another without keeping either. None when the token isn't gh's, or gh gives none.
+    async fn token_mark(&self, _slug: &str) -> Option<String> {
+        None
+    }
+}
+
+/// The token a forward starts with, and its mark if gh gave it ([`Runner::token_mark`]).
+struct Token {
+    token: String,
+    mark: Option<String>,
+}
+
+impl Token {
+    fn new(token: String, from_gh: bool) -> Self {
+        let mark = from_gh.then(|| crate::evidence::sha256_hex(token.as_bytes()));
+        Self { token, mark }
+    }
 }
 
 /// Runs forwards through gh, each with its repository's account as `profile_dir` connected it,
@@ -155,15 +182,9 @@ impl Accounts {
             store,
         }
     }
-}
 
-#[async_trait]
-impl Runner for Accounts {
-    async fn has_extension(&self) -> Option<bool> {
-        has_extension(&self.gh).await
-    }
-
-    async fn forward(&self, slug: &str, events: &str) -> Result<Running, String> {
+    /// Repository `slug` as it was connected, and its account's token now.
+    async fn token(&self, slug: &str) -> Result<(String, Token), String> {
         let accounts = RepoAccounts::load(&self.profile_dir).map_err(|e| format!("{e:#}"))?;
         let connected = accounts
             .accounts
@@ -180,7 +201,24 @@ impl Runner for Accounts {
         )
         .await
         .map_err(|e| format!("{e:#}"))?;
-        spawn(&self.gh, &connected.repo.slug, events, &token)
+        let from_gh = matches!(connected.account, RepoAccount::GhAuth { .. });
+        Ok((connected.repo.slug.clone(), Token::new(token, from_gh)))
+    }
+}
+
+#[async_trait]
+impl Runner for Accounts {
+    async fn has_extension(&self) -> Option<bool> {
+        has_extension(&self.gh).await
+    }
+
+    async fn forward(&self, slug: &str, events: &str) -> Result<Running, String> {
+        let (slug, token) = self.token(slug).await?;
+        spawn(&self.gh, &slug, events, token)
+    }
+
+    async fn token_mark(&self, slug: &str) -> Option<String> {
+        self.token(slug).await.ok()?.1.mark
     }
 }
 
@@ -198,6 +236,17 @@ impl Reached {
     pub fn new(profile: Profile, gh: Cli) -> Self {
         Self { profile, gh }
     }
+
+    /// The token now of the account that reaches repository `slug`.
+    async fn token(&self, slug: &str) -> Result<Token, String> {
+        let profile = self.profile.reload().map_err(|e| format!("{e:#}"))?;
+        let creds = crate::repo_account::github_for(&profile, HOST, slug, &self.gh)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let token = creds.token().await.map_err(|e| format!("{e:#}"))?;
+        let from_gh = matches!(creds.token, AccountToken::Gh(_));
+        Ok(Token::new(token, from_gh))
+    }
 }
 
 #[async_trait]
@@ -207,23 +256,24 @@ impl Runner for Reached {
     }
 
     async fn forward(&self, slug: &str, events: &str) -> Result<Running, String> {
-        let profile = self.profile.reload().map_err(|e| format!("{e:#}"))?;
-        let creds = crate::repo_account::github_for(&profile, HOST, slug, &self.gh)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
-        spawn(&self.gh, slug, events, &creds.token)
+        spawn(&self.gh, slug, events, self.token(slug).await?)
+    }
+
+    async fn token_mark(&self, slug: &str) -> Option<String> {
+        self.token(slug).await.ok()?.mark
     }
 }
 
 /// Starts `gh webhook forward` for repository `slug` on github.com and `events`
-/// (comma-separated), with `token`.
-fn spawn(gh: &Cli, slug: &str, events: &str, token: &str) -> Result<Running, String> {
+/// (comma-separated), with `token`, which gh keeps while it runs: each start reads it again,
+/// and [`Run::due`] ends one once gh gives another.
+fn spawn(gh: &Cli, slug: &str, events: &str, token: Token) -> Result<Running, String> {
     let repo = format!("--repo={slug}");
     let events = format!("--events={events}");
     let mut cmd = gh.command(&["webhook", "forward", &repo, &events]);
     cmd.envs([
-        ("GH_TOKEN", token),
-        ("GH_ENTERPRISE_TOKEN", token),
+        ("GH_TOKEN", token.token.as_str()),
+        ("GH_ENTERPRISE_TOKEN", token.token.as_str()),
         ("GH_HOST", HOST),
     ]);
     let mut tree = Tree::spawn(&mut cmd).map_err(|e| match e.kind() {
@@ -240,6 +290,7 @@ fn spawn(gh: &Cli, slug: &str, events: &str, token: &str) -> Result<Running, Str
         stdout: Box::new(stdout),
         stderr: Box::new(stderr),
         process: Box::new(tree),
+        token_mark: token.mark,
     })
 }
 
@@ -442,14 +493,39 @@ impl Run {
         if self.runner.has_extension().await == Some(false) {
             return Err((Why::NoExtension, None));
         }
-        let slug = self.repo.split_once('/').map_or("", |(_, slug)| slug);
         self.runner
-            .forward(slug, &EVENTS.join(","))
+            .forward(self.slug(), &EVENTS.join(","))
             .await
             .map_err(|said| {
                 let said = crate::redact::redact(&said).0;
                 (why_of(&said), Some(cut(&crate::runs::one_line(&said))))
             })
+    }
+
+    /// The repository as `owner/name`.
+    fn slug(&self) -> &str {
+        self.repo.split_once('/').map_or("", |(_, slug)| slug)
+    }
+
+    /// Waits until a forward that started with the token of `mark` is due to be renewed: after
+    /// [`Timing::renew`], or once gh gives another token. While gh gives none, it stays.
+    async fn due(&self, mark: Option<String>) {
+        let another_token = async {
+            let Some(mark) = mark else {
+                return std::future::pending().await;
+            };
+            loop {
+                tokio::time::sleep(self.timing.token_check).await;
+                let now = self.runner.token_mark(self.slug()).await;
+                if now.is_some_and(|now| now != mark) {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(self.timing.renew) => {}
+            () = another_token => {}
+        }
     }
 
     /// Publishes what `running` hears until it ends or is renewed; and whether it said it was
@@ -459,6 +535,7 @@ impl Run {
             stdout,
             stderr,
             process,
+            token_mark,
         } = running;
         let ready = AtomicBool::new(false);
         // A delivery also shows it is ready: GitHub sends none before the hook is active.
@@ -492,7 +569,7 @@ impl Run {
                 Ended::Said(why, detail)
             }
             () = startup => unreachable!("it waits for ever once it said"),
-            () = tokio::time::sleep(self.timing.renew) => {
+            () = self.due(token_mark) => {
                 drop(process);
                 // Its parts look every 60 s until the new forward says it is ready, and look
                 // again now.

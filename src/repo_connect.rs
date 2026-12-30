@@ -2088,7 +2088,7 @@ fn credentials(checked: &Checked, repo: &RepoRef) -> GithubCredentials {
     GithubCredentials {
         user: checked.account.login(),
         host: repo.host.clone(),
-        token: checked.token().to_owned(),
+        token: checked.token().clone(),
     }
 }
 

@@ -460,12 +460,7 @@ pub(super) async fn issues_credentials(
         TrackerAccount::Kept(kept) => {
             let owner = profile.account_profile()?;
             let store = crate::repo_account::OsCredentialStore::new(owner);
-            let token = crate::repo_account::token(&kept.repo, &kept.account, &store, cli).await?;
-            Ok(GithubCredentials {
-                user: kept.account.login(),
-                host: kept.repo.host,
-                token,
-            })
+            crate::repo_account::kept_credentials(kept, &store, cli).await
         }
         TrackerAccount::Profile => crate::repo_account::profile_github(profile, cli).await,
     }
@@ -1150,7 +1145,7 @@ mod tests {
             (
                 creds.host.as_str(),
                 creds.user.as_str(),
-                creds.token.as_str()
+                creds.token().await.unwrap().as_str()
             ),
             (GHE, "bob", "gh-bob-token"),
             "the GHE.com host's account mapped to the repository, not the profile's"
@@ -1701,7 +1696,7 @@ api @dev:api Add the orders endpoint
             (
                 creds.host.as_str(),
                 creds.user.as_str(),
-                creds.token.as_str()
+                creds.token().await.unwrap().as_str()
             ),
             (GHE, "bob", "gh-bob-token"),
             "not github.com/acme/web's issue 7, with the profile's account"
@@ -1864,7 +1859,7 @@ api @dev:api Add the orders endpoint
                 (
                     creds.host.as_str(),
                     creds.user.as_str(),
-                    creds.token.as_str()
+                    creds.token().await.unwrap().as_str()
                 ),
                 (GHE, user, token),
                 "{work}'s tracker acts with {work}'s account"

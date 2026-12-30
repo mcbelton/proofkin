@@ -273,8 +273,10 @@ impl GithubLookup {
         .await
         .ok()
         .flatten()?;
-        if let Some(credentials) = own {
-            return Some(credentials.token);
+        if let Some(credentials) = own
+            && let Ok(token) = credentials.token().await
+        {
+            return Some(token);
         }
         if host.eq_ignore_ascii_case(DEFAULT_GITHUB_HOST) {
             return None;
@@ -446,6 +448,7 @@ pub async fn register_signing_key(
         let profile = profile.clone();
         tokio::task::spawn_blocking(move || profile.github()).await??
     };
+    let token = credentials.token().await?;
     let http = crate::workiq::client::http_client(LOOKUP_TIMEOUT)?;
     let body = serde_json::json!({
         "title": title,
@@ -458,7 +461,7 @@ pub async fn register_signing_key(
         ))
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", "proofkin")
-        .bearer_auth(&credentials.token)
+        .bearer_auth(token)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(serde_json::to_string(&body)?)
         .send()

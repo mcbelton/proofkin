@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Profile;
 use crate::evidence::sha256_hex;
+use crate::gh_auth::GhCli;
 use crate::workiq::client::http_client_builder;
 
 pub mod attestation;
@@ -282,7 +283,7 @@ pub struct GhOnPath;
 impl GitHubCli for GhOnPath {
     async fn token(&self) -> Option<String> {
         let gh = find_gh(&std::env::var_os("PATH")?)?;
-        run_gh(&gh, GH_WAIT).await
+        token_from(&GhCli::with_program(gh, Vec::new()).with_wait(GH_WAIT)).await
     }
 }
 
@@ -294,32 +295,11 @@ fn find_gh(path: &OsStr) -> Option<PathBuf> {
         .find(|gh| gh.is_file())
 }
 
-/// Runs `gh auth token` without input for at most `wait`: any failure means no token. The
-/// token is never printed or logged.
-async fn run_gh(gh: &Path, wait: Duration) -> Option<String> {
-    let mut command = tokio::process::Command::new(gh);
-    command
-        .args(["auth", "token", "--hostname", "github.com"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    // Its own sign-in, not a token from this environment.
-    for var in crate::profile::INHERITED_CREDENTIAL_VARS {
-        command.env_remove(var);
-    }
-    let output = tokio::time::timeout(wait, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    let token = std::str::from_utf8(&output.stdout).ok()?.trim();
-    if output.status.success()
-        && !token.is_empty()
-        && token.bytes().all(|byte| byte.is_ascii_graphic())
-    {
-        Some(token.to_owned())
-    } else {
-        None
-    }
+/// The token `gh` gives: any failure means none. A gh that takes longer than its wait is left
+/// to finish, as it may be renewing its sign-in. The token is never printed or logged.
+async fn token_from(gh: &GhCli) -> Option<String> {
+    let token = gh.active_token("github.com").await.ok()?;
+    Some(token.into_string())
 }
 
 pub struct ReleaseUpdater {
@@ -1431,6 +1411,11 @@ mod tests {
     #[tokio::test]
     async fn the_github_cli_gives_its_trimmed_token_and_anything_else_means_none() {
         let dir = tempfile::tempdir().unwrap();
+        let gh_at = |program: &Path, wait: Duration| {
+            GhCli::with_program(program, Vec::new())
+                .with_locks(dir.path().join("locks"))
+                .with_wait(wait)
+        };
         let signed_in = fake_gh(
             dir.path(),
             "signed-in",
@@ -1438,7 +1423,7 @@ mod tests {
             "[ \"$*\" = \"auth token --hostname github.com\" ] || exit 3\necho '  gho_fake  '",
         );
         assert_eq!(
-            run_gh(&signed_in, GH_WAIT).await.as_deref(),
+            token_from(&gh_at(&signed_in, GH_WAIT)).await.as_deref(),
             Some("gho_fake")
         );
 
@@ -1463,18 +1448,28 @@ mod tests {
         );
         let missing = dir.path().join("missing");
         for gh in [&not_signed_in, &failing, &silent, &two_words, &missing] {
-            assert_eq!(run_gh(gh, GH_WAIT).await, None, "{}", gh.display());
+            let token = token_from(&gh_at(gh, GH_WAIT)).await;
+            assert_eq!(token, None, "{}", gh.display());
         }
 
+        // Answers only once `go` is there, or ends with its folder.
         let slow = fake_gh(
             dir.path(),
             "slow",
-            "ping -n 6 127.0.0.1 >nul\r\necho gho_fake",
-            "sleep 5\necho gho_fake",
+            ":wait\r\nif not exist \"%~dp0\" exit /b 1\r\nif not exist \"%~dp0go\" goto wait\r\n\
+             echo done> \"%~dp0finished\"\r\necho gho_fake",
+            "until [ -e \"${0%/*}/go\" ]; do [ -d \"${0%/*}\" ] || exit 1; sleep 0.1; done\n\
+             echo done > \"${0%/*}/finished\"\necho gho_fake",
         );
+        let slow = gh_at(&slow, Duration::from_secs(2));
+        assert_eq!(token_from(&slow).await, None);
+        // It is left to finish, as it may be renewing its sign-in.
+        fs::write(dir.path().join("go"), "").unwrap();
         let started = std::time::Instant::now();
-        assert_eq!(run_gh(&slow, Duration::from_millis(300)).await, None);
-        assert!(started.elapsed() < Duration::from_secs(4));
+        while !dir.path().join("finished").exists() {
+            assert!(started.elapsed() < Duration::from_secs(60), "gh was ended");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// An agent that finds another process installing a release where it runs from waits for

@@ -208,7 +208,11 @@ pub(super) async fn run_github(command: GithubCommand) -> Result<()> {
         }
         GithubCommand::Status { profile } => {
             let profile = Profile::open(&profile.name)?;
-            match profile.github() {
+            let account = match profile.github() {
+                Ok(account) => account.with_token().await,
+                Err(e) => Err(e),
+            };
+            match account {
                 Ok(c) => println!(
                     "profile '{}': GitHub as {}@{}",
                     profile.name, c.user, c.host

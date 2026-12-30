@@ -424,6 +424,23 @@ off).
 `proofkin doctor` also shows one Work IQ line per profile (signed in or not, and
 the connection) without calling Work IQ.
 
+### Doctor and GitHub CLI accounts
+
+([#4634](https://github.com/mcbelton/proofkin/issues/4634).) For a profile that uses an account
+of the GitHub CLI, `proofkin doctor` adds `gh` lines. They are information, never a failure:
+
+```text
+  gh      boss           octo on github.com: this agent reads the token from gh each time it uses it, so a new one needs no restart; the token it gives now expires 2027-01-15 09:00:00 UTC
+  gh      boss           expiring_credentials is enabled: new gh sign-ins on this machine expire and are renewed by gh (it says nothing of the ones gh has)
+```
+
+- The expiry is the one GitHub sends with its answers
+  (`GitHub-Authentication-Token-Expiration`). Without it, the line says nothing of an expiry.
+- `expiring_credentials` is gh's own setting (`gh config get expiring_credentials`), for the
+  sign-ins it adds from then on. A gh that doesn't know the setting has no such line.
+- When gh gives no token, the line ends with gh's reason. How agents take turns to ask gh is in
+  [Repository accounts](repository-accounts.md#when-gh-renews-a-sign-in).
+
 ### Doctor and Rust toolchains
 
 ([#3935](https://github.com/mcbelton/proofkin/issues/3935).) Each Rust check records the

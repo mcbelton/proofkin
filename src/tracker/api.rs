@@ -219,16 +219,18 @@ impl GhApi {
         }
     }
 
-    /// The GitHub CLI with only this account's credentials in its environment.
-    fn gh_command(&self) -> tokio::process::Command {
+    /// The GitHub CLI with only this account's credentials in its environment, its token read
+    /// now: for one call.
+    async fn gh_command(&self) -> Result<tokio::process::Command> {
         let Some(cli) = &self.cli else {
-            return self.creds.gh_command();
+            return self.creds.gh_command().await;
         };
+        let token = self.creds.token().await?;
         let mut cmd = cli.command(&[]);
-        cmd.env("GH_TOKEN", &self.creds.token)
-            .env("GH_ENTERPRISE_TOKEN", &self.creds.token)
+        cmd.env("GH_TOKEN", &token)
+            .env("GH_ENTERPRISE_TOKEN", &token)
             .env("GH_HOST", &self.creds.host);
-        cmd
+        Ok(cmd)
     }
 }
 
@@ -438,7 +440,7 @@ impl GhApi {
         args: &[&str],
         wait: Duration,
     ) -> Result<std::process::Output> {
-        let mut cmd = self.gh_command();
+        let mut cmd = self.gh_command().await?;
         cmd.arg("api")
             .args(args)
             .stdin(Stdio::null())
@@ -470,7 +472,7 @@ impl GhApi {
     /// Calls `gh api` with `body` as its input; the output starts with the status line and
     /// headers of GitHub's answer (`--include`).
     async fn run_with_body(&self, args: &[&str], body: &[u8]) -> Result<std::process::Output> {
-        let mut cmd = self.gh_command();
+        let mut cmd = self.gh_command().await?;
         cmd.arg("api")
             .args(args)
             .args(["--hostname", &self.creds.host, "--input", "-", "--include"])

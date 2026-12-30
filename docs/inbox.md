@@ -1252,8 +1252,8 @@ it started: a follow setting you change counts for the follows it starts next.
     with the extension gh runs for it, when the last of them ends or is stopped. An event wakes
     only the follows it is about. The boss relays the events a worker's plan step needs to that
     worker over the peer channel (see [GitHub events](github-events.md#one-subscription-per-repository)).
-  - The subscription is renewed every 24 hours, once the forward it replaces has stopped. When
-    it ends, it connects again a minute later, and if it ends again soon, five minutes later.
+  - The subscription is renewed every 24 hours, and within about 10 minutes once gh gives another
+    token for its account, each time once the forward it replaces has stopped. When it ends, it connects again a minute later, and if it ends again soon, five minutes later.
     After each connect, its follows read their pull requests again, for what they missed. It
     counts as listening only once the forward prints its ready line (30 seconds to do so; a
     late line counts from then), and its follows look every so often until it does.

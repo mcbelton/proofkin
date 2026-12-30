@@ -40,6 +40,47 @@ Which repository uses which account is kept in the profile's `repo-accounts.json
 holds no secrets. [Connect a repository](connect-repository.md) takes the account first, then
 clones the repository with it.
 
+## When gh renews a sign-in
+
+From 2.108.0, gh can keep sign-ins that expire
+([#4634](https://github.com/mcbelton/proofkin/issues/4634)). `gh auth token` and `gh auth status`
+then renew an expired one before they answer, and each renewal replaces what gh keeps. Two
+renewals of one account at once, or one stopped halfway, could sign it out. So whenever an agent
+asks gh for a token or its accounts:
+
+- it takes turns: one lock for each account (host and login), shared by every agent this user
+  runs on the machine and freed when its holder ends. `gh auth status`, which can renew any
+  account, waits for all of them;
+- it never stops gh while it answers. A caller waits up to 2 minutes, then says so and leaves gh
+  to finish; an agent that ends leaves it too, and the next one waits for it;
+- it never passes `--no-refresh`, and keeps no token.
+
+An agent asks it for the token of its profile's GitHub account, or of a repository's gh account,
+each time it calls GitHub, pushes or fetches, and again when it retries a push. A run that
+outlives its token goes on with the renewed one, and after you sign the account in again the next
+call uses the new sign-in, with no restart. If gh can't renew the sign-in, the call or push fails
+with `no GitHub CLI token for <user> on <host>` and the command that signs it in; no other
+account is used instead. `gh webhook forward`, which listens for GitHub's events, keeps the token
+it started with, so the agent asks gh every 10 minutes and starts it again once gh gives another,
+and at least once a day.
+
+The locks are empty files in `gh-locks` in the user's own Proofkin home (`~/.proofkin`), whatever
+`PROOFKIN_HOME` says, as gh's sign-ins are the user's too. While gh answers, a file beside the
+lock has gh's process ID. None holds an account name or a token. If `PROOFKIN_GH` names a
+script, its locks are in the temporary folder instead, by the script's path: set the same one
+for every agent on the machine, so that they share them. A `gh auth login` or `gh auth refresh`
+you run yourself doesn't take the lock.
+
+A Copilot CLI keeps the token it started with. So an agent whose Copilot sign-in comes from gh asks
+gh for the token before each run, and needs no restart when it changes:
+
+- if gh gives another token, after a renewal or a new sign-in, new runs share a new Copilot CLI.
+  Runs under way finish on the old one, which then ends;
+- if GitHub refuses the credentials during a run all the same, the run goes on once on a new CLI, in
+  its session, or from the start in the same folder if the session can't be resumed. If they are
+  refused again, it fails with the sign-in error;
+- if gh gives no token, the agent keeps the CLI it has, and says why only if the run fails.
+
 ## After it is connected
 
 The repository is then reached with its account, on its own host (issue #2191): a pull request

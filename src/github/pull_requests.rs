@@ -45,7 +45,7 @@ impl GithubCredentials {
         if !login_ok(login) {
             return Ok(RepoPermission::None);
         }
-        let mut cmd = self.gh_command();
+        let mut cmd = self.gh_command().await?;
         cmd.args([
             "api",
             "--hostname",
@@ -100,7 +100,7 @@ impl GithubCredentials {
         for var in INHERITED_CREDENTIAL_VARS {
             cmd.env_remove(var);
         }
-        cmd.env("GH_TOKEN", &self.token)
+        cmd.env("GH_TOKEN", self.token().await?)
             .env("GH_HOST", &self.host)
             .env("GH_PROMPT_DISABLED", "1");
         let mut child = cmd.spawn().context("running the GitHub CLI (gh)")?;
@@ -402,7 +402,7 @@ impl GithubCredentials {
         if head == signed {
             return Ok(());
         }
-        let mut cmd = self.gh_command();
+        let mut cmd = self.gh_command().await?;
         cmd.args([
             "api",
             "--hostname",
@@ -430,7 +430,7 @@ impl GithubCredentials {
         if base.starts_with('-') || base.contains("..") || base.contains(['?', '#', ' ']) {
             bail!("GitHub reported an unexpected base branch name");
         }
-        let mut cmd = self.gh_command();
+        let mut cmd = self.gh_command().await?;
         cmd.args([
             "api",
             "--hostname",
@@ -519,7 +519,7 @@ impl GithubCredentials {
         ];
         let out = RAW_API
             .read(&args, |args| async move {
-                let mut cmd = self.gh_command();
+                let mut cmd = self.gh_command().await?;
                 cmd.args(args);
                 tokio::time::timeout(Duration::from_secs(60), cmd.output())
                     .await
@@ -1057,7 +1057,7 @@ impl GithubCredentials {
         };
         let squash = (method == merge_rules::MergeMethod::Squash)
             .then(|| merge_rules::squash_message(&pull.title, ready.number, &pull.messages));
-        let mut cmd = self.gh_command();
+        let mut cmd = self.gh_command().await?;
         cmd.args([
             "pr",
             "merge",
@@ -1309,7 +1309,7 @@ impl GithubCredentials {
         for var in INHERITED_CREDENTIAL_VARS {
             cmd.env_remove(var);
         }
-        cmd.env("GH_TOKEN", &self.token)
+        cmd.env("GH_TOKEN", self.token().await?)
             .env("GH_HOST", &self.host)
             .env("GH_PROMPT_DISABLED", "1");
         let mut child = cmd

@@ -31,7 +31,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::github::GithubCredentials;
+use crate::github::{AccountToken, GithubCredentials};
 use crate::profile::{GithubAuth, INHERITED_CREDENTIAL_VARS, Profile};
 use crate::repo_access::RepoPermission;
 
@@ -675,6 +675,11 @@ impl Cli {
         }
     }
 
+    /// The same GitHub CLI, to read its sign-ins with (see [`crate::gh_auth`]).
+    pub(crate) fn gh_cli(&self) -> crate::gh_auth::GhCli {
+        crate::gh_auth::GhCli::with_program(&self.program, self.prefix.clone())
+    }
+
     fn name(&self) -> &'static str {
         match self.host {
             RepoHost::Github => "the GitHub CLI",
@@ -721,11 +726,12 @@ pub struct Reach {
 pub struct Checked {
     pub account: RepoAccount,
     pub reach: Reach,
-    token: String,
+    token: AccountToken,
 }
 
 impl Checked {
-    pub fn token(&self) -> &str {
+    /// Where its token comes from: a gh auth account's is asked of gh again at each use.
+    pub fn token(&self) -> &AccountToken {
         &self.token
     }
 }
@@ -735,7 +741,7 @@ impl fmt::Debug for Checked {
         f.debug_struct("Checked")
             .field("account", &self.account)
             .field("reach", &self.reach)
-            .field("token", &"<redacted>")
+            .field("token", &self.token)
             .finish()
     }
 }
@@ -797,8 +803,19 @@ pub async fn account_for(
         .get(repo)
         .with_context(|| format!("{repo} has no account; connect it first"))?
         .clone();
-    let token = token(repo, &account, store, cli).await?;
-    let reach = reach(cli, repo, &account, &token).await?;
+    let token = token_source(repo, &account, store, cli).await?;
+    checked(repo, account, token, cli).await
+}
+
+/// `account` with its `token`, once it has reached `repo` with it.
+async fn checked(
+    repo: &RepoRef,
+    account: RepoAccount,
+    token: AccountToken,
+    cli: &Cli,
+) -> Result<Checked> {
+    let now = token.read(&repo.host, &account.login()).await?;
+    let reach = reach(cli, repo, &account, &now).await?;
     Ok(Checked {
         account,
         reach,
@@ -859,7 +876,8 @@ pub(crate) async fn github_token_on(profile: &Profile, host: &str, cli: &Cli) ->
 
 /// The GitHub account the linked repository `slug` on `host` is reached with, as git and the
 /// GitHub CLI take it (#2191): the one it was connected to ([`kept_github`]), on its own host,
-/// its token from gh (`cli`) or the OS credential store; else the profile's GitHub account
+/// its token from gh (`cli`), asked at each use, or the OS credential store; else the profile's
+/// GitHub account
 /// ([`Profile::github`]). A pull request step's pushes, pull request and rounds, its clone's
 /// updates and the boss's merges take it, as a repository on Azure Repos takes the account it
 /// was connected to.
@@ -873,13 +891,16 @@ pub async fn github_for(
     let Some(kept) = kept_github(&owner, host, slug)? else {
         return profile_github(&owner, cli).await;
     };
-    let token = token(
-        &kept.repo,
-        &kept.account,
-        &OsCredentialStore::new(owner),
-        cli,
-    )
-    .await?;
+    kept_credentials(kept, &OsCredentialStore::new(owner), cli).await
+}
+
+/// `kept`'s account as git and the GitHub CLI take it, for each use to read its token.
+pub(crate) async fn kept_credentials(
+    kept: Connected,
+    store: &dyn CredentialStore,
+    cli: &Cli,
+) -> Result<GithubCredentials> {
+    let token = token_source(&kept.repo, &kept.account, store, cli).await?;
     Ok(GithubCredentials {
         user: kept.account.login(),
         host: kept.repo.host,
@@ -888,14 +909,14 @@ pub async fn github_for(
 }
 
 /// The profile's own GitHub account ([`Profile::github`], a digital worker's owner's), its
-/// token from gh (`cli`).
+/// token from gh (`cli`) at each use.
 pub(crate) async fn profile_github(profile: &Profile, cli: &Cli) -> Result<GithubCredentials> {
     let owner = profile.account_profile()?;
     match &owner.config.github {
         Some(GithubAuth::Gh { user, host }) => Ok(GithubCredentials {
             user: user.clone(),
             host: host.clone(),
-            token: gh_auth_token(cli, host, user).await?,
+            token: AccountToken::Gh(cli.gh_cli()),
         }),
         None => owner.github(),
     }
@@ -926,7 +947,21 @@ pub fn disconnect(profile_dir: &Path, repo: &RepoRef, store: &dyn CredentialStor
     Ok(before.is_some())
 }
 
-/// The token `account` uses for `repo`.
+/// Where the token `account` uses for `repo` comes from: a gh auth account's is asked of gh
+/// (`cli`) at each use, and another's is read now.
+async fn token_source(
+    repo: &RepoRef,
+    account: &RepoAccount,
+    store: &dyn CredentialStore,
+    cli: &Cli,
+) -> Result<AccountToken> {
+    Ok(match account {
+        RepoAccount::GhAuth { .. } => AccountToken::Gh(cli.gh_cli()),
+        _ => AccountToken::Given(token(repo, account, store, cli).await?),
+    })
+}
+
+/// The token `account` uses for `repo` now, for one use: ask again for the next.
 pub async fn token(
     repo: &RepoRef,
     account: &RepoAccount,
@@ -996,18 +1031,13 @@ pub(crate) fn tenant_ok(tenant: &str) -> bool {
 pub async fn check_login(repo: &RepoRef, account: RepoAccount, cli: &Cli) -> Result<Checked> {
     account.validate(repo)?;
     let token = match &account {
-        RepoAccount::GhAuth { user } => gh_auth_token(cli, &repo.host, user).await?,
-        RepoAccount::AzLogin { user } => az_login_token(cli, user).await?,
+        RepoAccount::GhAuth { .. } => AccountToken::Gh(cli.gh_cli()),
+        RepoAccount::AzLogin { user } => AccountToken::Given(az_login_token(cli, user).await?),
         RepoAccount::GithubToken | RepoAccount::AzureToken => {
             bail!("a token account isn't signed in on a machine: it keeps its token")
         }
     };
-    let reach = reach(cli, repo, &account, &token).await?;
-    Ok(Checked {
-        account,
-        reach,
-        token,
-    })
+    checked(repo, account, token, cli).await
 }
 
 /// Keeps `account`, a gh auth or az login account [`check_login`] checked, as `repo`'s account
@@ -1075,17 +1105,7 @@ async fn az_login_token(cli: &Cli, user: &str) -> Result<String> {
 }
 
 async fn gh_auth_token(cli: &Cli, host: &str, user: &str) -> Result<String> {
-    let out = cli
-        .run(&mut cli.command(&["auth", "token", "--user", user, "--hostname", host]))
-        .await?;
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if !out.status.success() || token.is_empty() {
-        bail!(
-            "gh has no token for {user} on {host} ({}); sign that account in with: gh auth login --hostname {host}",
-            shorten(String::from_utf8_lossy(&out.stderr).trim())
-        );
-    }
-    Ok(token)
+    Ok(cli.gh_cli().token(host, user).await?.into_string())
 }
 
 /// A token as given, without the spaces around it.
@@ -1369,7 +1389,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(checked.account, RepoAccount::GithubToken);
-        assert_eq!(checked.token(), "ghp_fixture_token");
+        assert_eq!(checked.token(), &AccountToken::from("ghp_fixture_token"));
         assert!(!format!("{checked:?}").contains("ghp_fixture_token"));
 
         let saved = all_text(&profile.dir);
@@ -1431,7 +1451,7 @@ mod tests {
         );
         let checked = account_for(&profile.dir, &repo, &store, &az).await.unwrap();
         assert_eq!(checked.account, RepoAccount::AzureToken);
-        assert_eq!(checked.token(), PAT);
+        assert_eq!(checked.token(), &AccountToken::from(PAT));
 
         let saved = all_text(&profile.dir);
         assert!(saved.contains("acme/app/app"), "{saved}");
@@ -1498,7 +1518,8 @@ mod tests {
             ]
         );
         let checked = account_for(tmp.path(), &app(), &store, &gh).await.unwrap();
-        assert_eq!(checked.token(), "gh-octo-token");
+        let token = checked.token().read("github.com", "octo").await.unwrap();
+        assert_eq!(token, "gh-octo-token");
 
         let nobody = RepoAccount::GhAuth {
             user: "nobody".into(),
@@ -1508,7 +1529,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("gh has no token for nobody on github.com"),
+            err.contains("no GitHub CLI token for nobody on github.com"),
             "{err}"
         );
         assert!(err.contains("gh auth login --hostname github.com"), "{err}");

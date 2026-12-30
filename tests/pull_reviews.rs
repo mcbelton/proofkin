@@ -24953,7 +24953,7 @@ fn when_gh_signed_out_the_connected_account_the_card_says_so() {
             let pulls = json!({ CORP: corp_pull(), "github.com": public_pull() });
             let plan = CorpPlan::start_with(gh, Some("signed-out"), false, pulls).await;
             plan.asked_no_one(
-                "the boss can't use its GitHub account on corp.ghe.com: gh has no token for \
+                "the boss can't use its GitHub account on corp.ghe.com: no GitHub CLI token for \
                  signed-out on corp.ghe.com (no oauth token found); sign that account in with: \
                  gh auth login --hostname corp.ghe.com",
             )

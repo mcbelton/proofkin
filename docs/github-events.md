@@ -33,8 +33,9 @@ and the parts below share it:
 - It counts as listening only once gh says it forwards (`Forwarding Webhook events from
   GitHub...`), not when gh starts ([#2803](https://github.com/mcbelton/proofkin/issues/2803));
   see [When it counts as listening](#when-it-counts-as-listening).
-- It is renewed every 24 hours, once the forward it replaces has stopped. While it is renewed,
-  it doesn't count as listening: its parts look every 60 s until the new forward is ready.
+- It is renewed every 24 hours, and within about 10 minutes once gh gives another token for its
+  account ([When gh renews a sign-in](repository-accounts.md#when-gh-renews-a-sign-in)), each
+  time once the forward it replaces has stopped. While it is renewed, it doesn't count as listening: its parts look every 60 s until the new forward is ready.
   When it ends, it
   connects again a minute later, and if it ends again soon, five minutes later. When it can't
   connect 3 times in a row, it tries again a day later, and says so. While gh has no webhook

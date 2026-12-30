@@ -269,7 +269,7 @@ pub struct GhProbe(pub GithubCredentials);
 impl RepoProbe for GhProbe {
     async fn get_repo(&self, host: &str, slug: &str) -> anyhow::Result<GhAnswer> {
         use anyhow::Context;
-        let mut cmd = self.0.gh_command();
+        let mut cmd = self.0.gh_command().await?;
         cmd.args(["api", "-i", &format!("repos/{slug}"), "--hostname", host])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -409,7 +409,12 @@ impl GithubPolicy for ProfilePolicy {
             };
         }
         let cli = Cli::gh();
-        match crate::repo_account::github_for(&self.0, &repo.host, &repo.slug, &cli).await {
+        let account =
+            match crate::repo_account::github_for(&self.0, &repo.host, &repo.slug, &cli).await {
+                Ok(creds) => creds.with_token().await,
+                Err(error) => Err(error),
+            };
+        match account {
             Ok(creds) => {
                 let user = creds.user.clone();
                 RepoCheck {

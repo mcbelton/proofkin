@@ -4903,7 +4903,7 @@ mod tests {
             (
                 creds.user.as_str(),
                 creds.host.as_str(),
-                creds.token.as_str()
+                creds.token().await.unwrap().as_str()
             ),
             ("octo", "octo-corp.ghe.com", "gh-octo-token")
         );
@@ -4911,13 +4911,13 @@ mod tests {
             "GIT_CONFIG_KEY_0".to_owned(),
             "http.https://octo-corp.ghe.com/.extraheader".to_owned(),
         );
-        assert!(creds.git_env().contains(&header));
+        assert!(creds.git_env().await.unwrap().contains(&header));
         let (_, creds) = pulls.merge_repository("proofkin").await.unwrap();
         assert_eq!(
             (
                 creds.user.as_str(),
                 creds.host.as_str(),
-                creds.token.as_str()
+                creds.token().await.unwrap().as_str()
             ),
             ("alice", "github.com", "gh-alice-token")
         );
@@ -4952,7 +4952,7 @@ mod tests {
             (
                 github.user.as_str(),
                 github.host.as_str(),
-                github.token.as_str()
+                github.token().await.unwrap().as_str()
             ),
             ("octo", "octo-corp.ghe.com", "gh-octo-token")
         );

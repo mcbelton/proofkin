@@ -2,6 +2,7 @@ mod cli;
 #[cfg(test)]
 pub(crate) mod fake_cli;
 mod permissions;
+pub(super) mod renewal;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +37,7 @@ use cli::{client_options, shell_env, start_client};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
 };
+use renewal::{Failed, GO_ON, LeftOff, refuses_credentials, resume_options, was_asked};
 
 /// The longest one Copilot model run may take, in awake time, not counting the time its
 /// model waits for its own checks ([`CheckCalls`]). A task with attempts left goes on in
@@ -330,6 +332,8 @@ fn shell_temp(access: Access, question_only: bool, workspace: &Path) -> Option<P
 /// signed-in user or inherited `GH_TOKEN`-style variables.
 pub struct CopilotBackend {
     client: Client,
+    /// The token its CLI started with, which it uses until it ends (see [`renewal`]).
+    token: String,
     login: Option<String>,
     sandbox: SandboxSupport,
     /// The models this account may use, as last listed: what reasoning efforts each
@@ -406,6 +410,7 @@ impl CopilotBackend {
         };
         Ok(Self {
             client,
+            token: creds.token,
             login,
             sandbox,
             models: tokio::sync::Mutex::new(None),
@@ -545,6 +550,28 @@ impl CopilotBackend {
         sessions: Option<&crate::housekeeping::SessionIds>,
         timing: Option<&super::timing::TimingRecorder>,
     ) -> Result<Ran> {
+        self.run_from(
+            task, access, workspace, mcp, allowed, activity, sessions, timing, None,
+        )
+        .await
+        .map_err(|failed| failed.error)
+    }
+
+    /// [`Self::run`], going on with what a run on another CLI `left`, if there was one: in its
+    /// session if this CLI can resume it, else from the start in the same folder.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_from(
+        &self,
+        task: &LlmTask,
+        access: Access,
+        workspace: &Path,
+        mcp: &BTreeMap<String, McpServer>,
+        allowed: &[String],
+        activity: Option<&ActivityReporter>,
+        sessions: Option<&crate::housekeeping::SessionIds>,
+        timing: Option<&super::timing::TimingRecorder>,
+        left: Option<Box<LeftOff>>,
+    ) -> Result<Ran, Failed> {
         let access = match (&self.sandbox, access) {
             (SandboxSupport::Unsupported(reason), Access::Full) => {
                 eprintln!(
@@ -571,11 +598,17 @@ impl CopilotBackend {
             closed: Default::default(),
         });
         let activity_workspace = activity.map(|_| policy.workspace.clone());
-        // The model's temp folder goes when its run does, unless it was there before.
-        let _temp = (access == Access::Full && !task.question_only)
-            .then(|| TempFolderGuard::new(temp_folder(workspace)));
-        // Its images, in its temp folder until its run ends, are attached to its message.
-        let images = ImageFiles::write(workspace, &task.images)?;
+        let (temp, images, earlier) = match left {
+            Some(left) => (left.temp, left.images, left.session),
+            None => {
+                // The model's temp folder goes when its run does, unless it was there before.
+                let temp = (access == Access::Full && !task.question_only)
+                    .then(|| TempFolderGuard::new(temp_folder(workspace)));
+                // Its images, in its temp folder until its run ends, are attached to its
+                // message.
+                (temp, ImageFiles::write(workspace, &task.images)?, None)
+            }
+        };
         // The model as the list says, when the task's effort or context window depends on it.
         let listed = match &task.model {
             Some(model) if task.effort.is_some() || task.context_window.is_some() => {
@@ -602,8 +635,44 @@ impl CopilotBackend {
             let tier = tier.map(|w| w.tier.as_str());
             session_options(task, workspace, &policy, allowed, deny_paths, effort, tier)
         };
+        let resumed = match earlier {
+            Some(id) => {
+                let options = resume_options(id, options(effort.as_deref(), tier.as_ref()));
+                let resume = self.client.resume_session(options);
+                match self.unless_frozen(resume).await? {
+                    Ok(session) => Some(session),
+                    Err(e) if refuses_credentials(&e) => {
+                        let left = Box::new(LeftOff {
+                            session: None,
+                            images,
+                            temp,
+                        });
+                        let error = anyhow::Error::from(e).context("creating Copilot session");
+                        return Err(Failed {
+                            error,
+                            left: Some(left),
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "  copilot: starting a run again, as its session can't be resumed: {e:#}"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let goes_on = match &resumed {
+            Some(session) => was_asked(session).await,
+            None => false,
+        };
         let create = |options| self.unless_frozen(self.client.create_session(options));
-        let session = match create(options(effort.as_deref(), tier.as_ref())).await? {
+        let created = match resumed {
+            Some(session) => Ok(session),
+            None => create(options(effort.as_deref(), tier.as_ref())).await?,
+        };
+        let session = match created {
             Ok(session) => session,
             Err(e)
                 if !task.exact_effort
@@ -633,8 +702,18 @@ impl CopilotBackend {
                     .map_err(|e| refused_at_start(task, e, false))?
             }
             Err(e) => {
+                let left = refuses_credentials(&e).then(|| {
+                    Box::new(LeftOff {
+                        session: None,
+                        images,
+                        temp,
+                    })
+                });
                 let error = anyhow::Error::from(e).context("creating Copilot session");
-                return Err(refused_at_start(task, error, false));
+                return Err(Failed {
+                    error: refused_at_start(task, error, false),
+                    left,
+                });
             }
         };
         let session = Arc::new(session);
@@ -741,8 +820,14 @@ impl CopilotBackend {
             let (session, frozen) = (session.clone(), self.frozen.clone());
             activity.probed_by(move || answers(session.clone(), frozen.clone()))
         });
-        let instructions = task_instructions(&task.prompt, policy.temp.is_some());
-        let wait = session.send_and_wait(task_message(instructions, images.files()));
+        let message = if goes_on {
+            // Its session has the task and the images.
+            task_message(GO_ON.to_owned(), &[])
+        } else {
+            let instructions = task_instructions(&task.prompt, policy.temp.is_some());
+            task_message(instructions, images.files())
+        };
+        let wait = session.send_and_wait(message);
         let checking = || checks.lock().unwrap().waiting(Instant::now());
         // An attempt that starts over goes on with the time its earlier run left.
         let limit = activity.map_or(TASK_TIMEOUT, |activity| activity.left_of(TASK_TIMEOUT));
@@ -799,9 +884,25 @@ impl CopilotBackend {
             }
         }
         let _ = session.disconnect().await;
-        let event = reply
-            .context("Copilot task failed")
-            .map_err(|e| refused_at_start(task, e, !used.is_empty()))?;
+        let refused = (reply.as_ref().err())
+            .and_then(|error| error.downcast_ref())
+            .is_some_and(refuses_credentials);
+        let event = match reply.context("Copilot task failed") {
+            Ok(event) => event,
+            Err(error) => {
+                let left = refused.then(|| {
+                    Box::new(LeftOff {
+                        session: Some(session.id().clone()),
+                        images,
+                        temp,
+                    })
+                });
+                return Err(Failed {
+                    error: refused_at_start(task, error, !used.is_empty()),
+                    left,
+                });
+            }
+        };
         let text = event
             .as_ref()
             .and_then(|e| e.data.get("content"))

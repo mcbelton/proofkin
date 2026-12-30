@@ -9,10 +9,9 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
+use crate::gh_auth::GhCli;
 use crate::llm::{CopilotBackend, Provider};
-use crate::profile::{
-    ClaudeAuth, CodexAuth, CopilotAuth, INHERITED_CREDENTIAL_VARS, Profile, gh_token,
-};
+use crate::profile::{ClaudeAuth, CodexAuth, CopilotAuth, INHERITED_CREDENTIAL_VARS, Profile};
 
 /// Keeps Codex credentials in the profile's `CODEX_HOME/auth.json`, not the OS keyring.
 pub const CODEX_FILE_STORE: &str = r#"cli_auth_credentials_store="file""#;
@@ -177,7 +176,7 @@ impl ProviderTools {
         let existed = profile.dir.join("profile.json").is_file();
         match (provider, method) {
             (Provider::Copilot, LoginMethod::GhUser { user, host }) => {
-                gh_token(&user, &host)?;
+                GhCli::new().token(&host, &user).await?;
                 profile.delete_secret(provider)?;
                 profile.config.copilot = Some(CopilotAuth::Gh { user, host });
             }

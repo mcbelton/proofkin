@@ -64,7 +64,7 @@ policies Proofkin waits for, and [Azure Repos](azure-repos.md) for each call.
 
 | Provider | Command | What it does |
 | --- | --- | --- |
-| `copilot` | `proofkin auth login copilot --profile P --gh-user <login> [--host <ghe-host>]` | Uses that GitHub CLI account's token (fetched from `gh` each time the agent starts) |
+| `copilot` | `proofkin auth login copilot --profile P --gh-user <login> [--host <ghe-host>]` | Uses that GitHub CLI account's token (fetched from `gh` each time the agent uses it, [see below](#tokens-the-agent-reads-from-gh)) |
 | `copilot` | `proofkin auth login copilot --profile P --token [--host <ghe-host>]` | Prompts for a GitHub token (fine-grained PAT with *Copilot Requests*, or a `gho_` OAuth token) and saves it in the profile's secret store |
 | `claude` | `proofkin auth login claude --profile P` | Browser sign-in (`claude auth login`) into the profile's own Claude config dir |
 | `claude` | `proofkin auth login claude --profile P --api-key` | Prompts for an Anthropic API key |
@@ -92,6 +92,33 @@ proofkin auth logout workiq --profile me   # removes the Work IQ account and its
 ```
 
 `auth status` also shows each profile's Work IQ account: user, tenant and connection.
+
+### Tokens the agent reads from gh
+
+gh keeps its tokens; the agent saves none of them. It reads a token from gh when it uses it,
+not once when it starts: the token Copilot runs with (a profile signed in with `--gh-user`),
+the profile's GitHub account's token for its pushes, fetches and API calls, and the tokens of
+the [repository accounts](repository-accounts.md) that use gh auth. A Copilot that has run past
+its token's expiry, or that answers with an authorization error, is replaced by one started
+from a token read again. Only when that one is refused too does the run fail with the sign-in
+error ([Troubleshooting](troubleshooting.md#copilot-task-failed-authorization-error)).
+`gh webhook forward`, which listens for [GitHub's events](github-events.md), also keeps the token
+it was started with: it is started again within about 10 minutes once gh gives another.
+
+This matters because gh 2.108 signs in with expiring credentials by default: `gh auth login`
+stores an access token that lasts 8 hours, and gh renews it when something asks it for the
+token (`gh auth token`, `gh auth status`). Earlier gh versions, and sign-ins made with
+`gh auth login --no-expiring` or after `gh config set expiring_credentials disabled`, keep a
+token that doesn't expire. The agent works with both. After signing in again with
+`gh auth login`, the agent uses the new sign-in at once, with no restart.
+
+Agents of different profiles on one machine can use the same gh account. They take turns
+reading it, so gh renews the token once, not several times at the same moment.
+
+`proofkin doctor --profile P` says that this agent reads the gh account's token fresh. gh doesn't
+say whether a sign-in expires, so doctor gives an expiry only when GitHub's answer has one. Its
+report of gh's `expiring_credentials` setting is about new sign-ins: it says nothing of the
+current one.
 
 ## Models
 

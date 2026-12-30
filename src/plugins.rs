@@ -382,7 +382,8 @@ async fn fetch_with(
             if let (Some(creds), Some(host)) = (creds, host)
                 && creds.host.eq_ignore_ascii_case(host)
             {
-                cmd.envs(creds.git_env());
+                // Without a token, only a public repository can be cloned.
+                cmd.envs(creds.git_env().await.unwrap_or_default());
             }
             let out = tokio::time::timeout(FETCH_TIMEOUT, cmd.output())
                 .await

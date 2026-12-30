@@ -161,15 +161,15 @@ async fn one(
 ) -> Result<(Vec<Arrived>, AccountCheckpoint), Stop> {
     let first = login.repos[0];
     let described = login.account.describe(first);
-    let token = crate::repo_account::token(first, login.account, tools.store, tools.gh)
-        .await
-        .map_err(|e| Stop::failed(format!("{e:#}")))?;
     let mut next = was.clone();
     let mut items = Vec::new();
     let mut endpoint = FIRST_PAGE.to_owned();
     let mut since = was.last_modified.clone();
     let mut poll = MIN_POLL_SECS;
     for page in 0..MAX_PAGES {
+        let token = crate::repo_account::token(first, login.account, tools.store, tools.gh)
+            .await
+            .map_err(|e| Stop::failed(format!("{e:#}")))?;
         meter.take()?;
         let answered = call(tools, login.host, &token, &endpoint, since.as_deref()).await;
         let answer = match answered {

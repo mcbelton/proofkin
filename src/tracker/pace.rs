@@ -382,7 +382,7 @@ mod tests {
             let creds = GithubCredentials {
                 user: user.into(),
                 host: "pace.example".into(),
-                token: String::new(),
+                token: "".into(),
             };
             GhApi::new(creds).pacer().expect("GitHub's API is paced")
         };

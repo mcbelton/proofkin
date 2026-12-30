@@ -59,6 +59,39 @@ fn no_hooks_path() -> String {
     }
 }
 
+/// Whether git with `args` only reads or changes the clone, so needs no token. One that isn't
+/// known gets it.
+fn stays_local(args: &[&str]) -> bool {
+    let mut words = args;
+    while let ["-c", _, rest @ ..] = words {
+        words = rest;
+    }
+    matches!(
+        words.first().copied().unwrap_or_default(),
+        "add"
+            | "branch"
+            | "cat-file"
+            | "check-ref-format"
+            | "commit"
+            | "init"
+            | "notes"
+            | "rev-list"
+            | "rev-parse"
+            | "symbolic-ref"
+            | "update-ref"
+    )
+}
+
+/// [`GithubCredentials::git_env`] for a command that [`stays_local`].
+fn local_git_env() -> Vec<(String, String)> {
+    vec![
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("GIT_CONFIG_COUNT".into(), "1".into()),
+        ("GIT_CONFIG_KEY_0".into(), "core.hooksPath".into()),
+        ("GIT_CONFIG_VALUE_0".into(), no_hooks_path()),
+    ]
+}
+
 /// What bringing a folder's clone up to date did as a task was about to start in it (see
 /// [`GithubCredentials::update_clone`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,13 +118,16 @@ pub enum TaskBase {
 }
 
 impl GithubCredentials {
-    /// git configuration (through the environment) that authenticates to the host, and runs
-    /// none of the repository's hooks: a clone's `.git/hooks` or its `core.hooksPath` folder
-    /// (husky's, lefthook's) would otherwise run on a fast-forward or a push, with the token
-    /// in their environment (#2523).
-    pub(crate) fn git_env(&self) -> Vec<(String, String)> {
-        let basic =
-            data_encoding::BASE64.encode(format!("x-access-token:{}", self.token).as_bytes());
+    /// git configuration (through the environment) that authenticates to the host with the
+    /// token as it is now, for one git command, and runs none of the repository's hooks: a
+    /// clone's `.git/hooks` or its `core.hooksPath` folder (husky's, lefthook's) would
+    /// otherwise run on a fast-forward or a push, with the token in their environment (#2523).
+    pub(crate) async fn git_env(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.git_env_with(&self.token().await?))
+    }
+
+    fn git_env_with(&self, token: &str) -> Vec<(String, String)> {
+        let basic = data_encoding::BASE64.encode(format!("x-access-token:{token}").as_bytes());
         vec![
             ("GIT_TERMINAL_PROMPT".into(), "0".into()),
             ("GIT_CONFIG_COUNT".into(), "2".into()),
@@ -126,7 +162,13 @@ impl GithubCredentials {
     ) -> Result<String> {
         // Like PROOFKIN_GH, PROOFKIN_GIT can select a fake in integration tests.
         let git = crate::profile::env_setting_os("GIT").unwrap_or_else(|| "git".into());
-        let env = self.git_env();
+        // Read for each try: a token can expire while an earlier one ran or waited.
+        let env = async || {
+            if stays_local(args) {
+                return Ok(local_git_env());
+            }
+            self.git_env().await
+        };
         retry_git(args, retry_delays, || {
             let mut cmd = Command::new(&git);
             if let Some(dir) = dir {
@@ -136,8 +178,8 @@ impl GithubCredentials {
             for var in INHERITED_CREDENTIAL_VARS {
                 cmd.env_remove(var);
             }
-            cmd.envs(env.iter().cloned());
-            async move { cmd.output().await }
+            let env = env();
+            async move { cmd.envs(env.await?).output().await.context("running git") }
         })
         .await
     }
@@ -747,11 +789,11 @@ impl GithubCredentials {
 async fn retry_git<F, Fut>(args: &[&str], retry_delays: &[u64], mut attempt: F) -> Result<String>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = std::io::Result<std::process::Output>>,
+    Fut: std::future::Future<Output = Result<std::process::Output>>,
 {
     let mut delays = retry_delays.iter().copied();
     loop {
-        let out = attempt().await.context("running git")?;
+        let out = attempt().await?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
         }

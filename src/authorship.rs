@@ -425,6 +425,10 @@ impl ProfileAccount {
             }
             None => crate::repo_account::profile_github(profile, &gh).await,
         };
+        let creds = match creds {
+            Ok(creds) => creds.with_token().await,
+            Err(error) => Err(error),
+        };
         let Ok(creds) = creds else {
             // A token's account is GitHub's to say.
             return login.map(|login| GithubUser::from_api(host, login, None, None));

@@ -133,7 +133,7 @@ pub(super) async fn read(repo: &Repo, creds: &GithubCredentials, run: NonZeroU64
     match GhApi::new(creds.clone()).rest("GET", &endpoint, None).await {
         Ok(listing) => {
             let api = crate::account_proof::api_base(&repo.host);
-            listed(&listing, &api, &repo.slug, &creds.token).await
+            listed(&listing, &api, &repo.slug, creds).await
         }
         Err(error) => Artifacts {
             skipped: vec![format!(
@@ -146,9 +146,10 @@ pub(super) async fn read(repo: &Repo, creds: &GithubCredentials, run: NonZeroU64
 }
 
 /// The artifacts `listing`, GitHub's list of a run's, names: downloaded from GitHub's REST API
-/// at `api` for repository `slug` with `token`, the smallest first, while they come to at most
-/// [`DOWNLOAD_MAX_BYTES`] and within [`ARTIFACTS_WAIT`]. A bigger one isn't downloaded.
-async fn listed(listing: &Value, api: &str, slug: &str, token: &str) -> Artifacts {
+/// at `api` for repository `slug` with `creds`, whose token each download reads, the smallest
+/// first, while they come to at most [`DOWNLOAD_MAX_BYTES`] and within [`ARTIFACTS_WAIT`]. A
+/// bigger one isn't downloaded.
+async fn listed(listing: &Value, api: &str, slug: &str, creds: &GithubCredentials) -> Artifacts {
     /// An artifact as GitHub lists it.
     #[derive(Deserialize)]
     struct Listed {
@@ -190,7 +191,10 @@ async fn listed(listing: &Value, api: &str, slug: &str, token: &str) -> Artifact
                 size(DOWNLOAD_MAX_BYTES)
             ));
         } else {
-            let downloading = download(api, slug, artifact.id, token, left);
+            let downloading = async {
+                let token = creds.token().await?;
+                download(api, slug, artifact.id, &token, left).await
+            };
             match tokio::time::timeout_at(until, downloading).await {
                 Ok(Ok(zip)) => {
                     left = left.saturating_sub(zip.len() as u64);
@@ -289,7 +293,8 @@ pub(crate) async fn named_zip(
         size(limit)
     );
     let api = crate::account_proof::api_base(&creds.host);
-    let downloading = download(&api, slug, artifact.id, &creds.token, limit);
+    let token = creds.token().await?;
+    let downloading = download(&api, slug, artifact.id, &token, limit);
     tokio::time::timeout(DOWNLOAD_WAIT, downloading)
         .await
         .context("its download took too long")?
@@ -819,7 +824,12 @@ mod tests {
             {"id": 2, "name": "old-report", "size_in_bytes": 10, "expired": true},
             {"id": 1, "name": "evidence-report", "size_in_bytes": zip.len(), "expired": false},
         ]});
-        let read = listed(&listing, &api, "acme/app", "ghs_secret").await;
+        let creds = GithubCredentials {
+            user: "worker".to_owned(),
+            host: "github.com".to_owned(),
+            token: "ghs_secret".into(),
+        };
+        let read = listed(&listing, &api, "acme/app", &creds).await;
         let token = Some("Bearer ghs_secret".to_owned());
         assert_eq!(
             *seen.lock().unwrap(),
@@ -864,7 +874,7 @@ mod tests {
         let creds = GithubCredentials {
             user: "worker".to_owned(),
             host: "github.com".to_owned(),
-            token: "ghs_unused".to_owned(),
+            token: "ghs_unused".into(),
         };
         let mut log = CiLog::read("CI log line\n", "the failed job's log", 1);
         log.read_artifacts(&FailedCheck::named("lint"), &repo, &creds)
