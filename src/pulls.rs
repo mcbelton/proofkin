@@ -4921,7 +4921,7 @@ mod tests {
             "GIT_CONFIG_KEY_0".to_owned(),
             "http.https://octo-corp.ghe.com/.extraheader".to_owned(),
         );
-        assert!(creds.git_env().await.unwrap().contains(&header));
+        assert!(creds.git_env_with("gh-octo-token").contains(&header));
         let (_, creds) = pulls.merge_repository("proofkin").await.unwrap();
         assert_eq!(
             (

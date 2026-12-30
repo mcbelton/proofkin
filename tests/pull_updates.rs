@@ -1136,6 +1136,7 @@ cat answer.json
     let mut child = Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", test, "--nocapture"]);
     let out = Command::envs(&mut child, [(GH_DIR, gh), ("PROOFKIN_GH", fake.as_path())])
+        .env("PROOFKIN_TEST_GH_LOCKS", gh.join("gh-locks"))
         .output()
         .unwrap();
     assert!(

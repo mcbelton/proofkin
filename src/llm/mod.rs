@@ -25,7 +25,7 @@ pub(crate) use activity::ModelSilent;
 pub use bridge::Bridge;
 pub use copilot::CopilotBackend;
 
-use copilot::renewal::{CliSource, note_unread};
+use copilot::renewal::CliSource;
 
 use crate::auth::ProviderTools;
 use crate::mcp::McpServer;
@@ -1012,9 +1012,8 @@ impl SdkExecutor {
     pub async fn copilot_models(&self) -> Result<Vec<crate::models::Offered>> {
         match &self.copilot {
             Some(_) => {
-                let (copilot, unread) = self.current_copilot().await?;
-                let models = copilot.list_models().await;
-                models.inspect_err(|_| note_unread(unread.as_ref()))
+                self.ask_copilot(|copilot| async move { copilot.list_models().await })
+                    .await
             }
             None => Ok(Vec::new()),
         }
@@ -1135,9 +1134,9 @@ impl Executor for SdkExecutor {
         // bridge checks it gives them to Claude and Codex).
         images::check_task(&task)?;
         if !task.images.is_empty() && task.provider == Provider::Copilot {
-            let (copilot, unread) = self.current_copilot().await?;
-            let takes = copilot.takes_images(task.model.as_deref()).await;
-            takes.inspect_err(|_| note_unread(unread.as_ref()))?;
+            let model = task.model.as_deref();
+            self.ask_copilot(|copilot| async move { copilot.takes_images(model).await })
+                .await?;
         }
         if task.exact_effort
             && let Some(effort) = &task.effort

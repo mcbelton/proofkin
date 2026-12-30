@@ -1,7 +1,7 @@
 //! The account a connected repository uses (Connect a repository, #1396). GitHub first:
 //!
 //! - [`RepoAccount::GhAuth`]: an account the GitHub CLI signed in (`gh auth login`). gh
-//!   keeps its token; Proofkin asks gh for it (`gh auth token`) each time it uses it.
+//!   keeps its token; Proofkin asks gh for it (`gh auth token`) as it uses it.
 //! - [`RepoAccount::GithubToken`]: a token the user gives, kept in the OS credential store
 //!   ([`OsCredentialStore`]) under [`token_key`], never in a file of the profile.
 //!
@@ -759,8 +759,8 @@ pub async fn connect(
 ) -> Result<Reach> {
     account.validate(repo)?;
     let token = match (&account, token) {
-        (RepoAccount::GhAuth { user }, None) => gh_auth_token(cli, &repo.host, user).await?,
-        (RepoAccount::AzLogin { user }, None) => az_login_token(cli, user).await?,
+        (RepoAccount::GhAuth { .. }, None) => AccountToken::Gh(cli.gh_cli()),
+        (RepoAccount::AzLogin { user }, None) => az_login_token(cli, user).await?.into(),
         (RepoAccount::GhAuth { .. }, Some(_)) => {
             bail!("a gh auth account takes no token: gh keeps it")
         }
@@ -768,7 +768,7 @@ pub async fn connect(
             bail!("an az login account takes no token: az keeps its sign-in")
         }
         (RepoAccount::GithubToken | RepoAccount::AzureToken, Some(token)) => {
-            clean_token(token)?.to_owned()
+            clean_token(token)?.into()
         }
         (RepoAccount::GithubToken | RepoAccount::AzureToken, None) => {
             bail!("give the token for {repo}")
@@ -776,9 +776,11 @@ pub async fn connect(
     };
     let reach = reach(cli, repo, &account, &token).await?;
     let key = token_key(repo);
-    if account.keeps_token() {
+    if account.keeps_token()
+        && let AccountToken::Given(token) = &token
+    {
         store
-            .set(&key, &token)
+            .set(&key, token)
             .with_context(|| format!("saving the token for {repo}"))?;
     }
     let keeps_token = account.keeps_token();
@@ -814,8 +816,7 @@ async fn checked(
     token: AccountToken,
     cli: &Cli,
 ) -> Result<Checked> {
-    let now = token.read(&repo.host, &account.login()).await?;
-    let reach = reach(cli, repo, &account, &now).await?;
+    let reach = reach(cli, repo, &account, &token).await?;
     Ok(Checked {
         account,
         reach,
@@ -949,7 +950,7 @@ pub fn disconnect(profile_dir: &Path, repo: &RepoRef, store: &dyn CredentialStor
 
 /// Where the token `account` uses for `repo` comes from: a gh auth account's is asked of gh
 /// (`cli`) at each use, and another's is read now.
-async fn token_source(
+pub(crate) async fn token_source(
     repo: &RepoRef,
     account: &RepoAccount,
     store: &dyn CredentialStore,
@@ -1121,11 +1122,19 @@ fn clean_token(token: &str) -> Result<&str> {
 }
 
 /// Asks `repo`'s host for `repo` with `account` and its `token`.
-async fn reach(cli: &Cli, repo: &RepoRef, account: &RepoAccount, token: &str) -> Result<Reach> {
-    let label = account.describe(repo);
+async fn reach(
+    cli: &Cli,
+    repo: &RepoRef,
+    account: &RepoAccount,
+    token: &AccountToken,
+) -> Result<Reach> {
+    let (label, login) = (account.describe(repo), account.login());
     match repo.host_kind() {
-        RepoHost::Github => reach_github(cli, repo, &label, token).await,
-        RepoHost::AzureRepos => reach_azure(cli, repo, account, &label, token).await,
+        RepoHost::Github => reach_github(cli, repo, &label, &login, token).await,
+        RepoHost::AzureRepos => {
+            let token = token.read(&repo.host, &login).await?;
+            reach_azure(cli, repo, account, &label, &token).await
+        }
     }
 }
 
@@ -1199,16 +1208,26 @@ fn azure_unreachable(repo: &RepoRef, account: &str, out: &Output) -> anyhow::Err
     }
 }
 
-/// Asks GitHub for `repo` with `token`.
-async fn reach_github(cli: &Cli, repo: &RepoRef, account: &str, token: &str) -> Result<Reach> {
+/// Asks GitHub for `repo` with the `token` of `login`.
+async fn reach_github(
+    cli: &Cli,
+    repo: &RepoRef,
+    account: &str,
+    login: &str,
+    token: &AccountToken,
+) -> Result<Reach> {
     let endpoint = format!("repos/{}", repo.slug);
-    let mut cmd = cli.command(&["api", "--hostname", &repo.host, &endpoint]);
-    cmd.envs([
-        ("GH_TOKEN", token),
-        ("GH_ENTERPRISE_TOKEN", token),
-        ("GH_HOST", repo.host.as_str()),
-    ]);
-    let out = cli.run(&mut cmd).await?;
+    let ask = |token: String| {
+        let mut cmd = cli.command(&["api", "--hostname", &repo.host, &endpoint]);
+        cmd.envs([
+            ("GH_TOKEN", token.as_str()),
+            ("GH_ENTERPRISE_TOKEN", token.as_str()),
+            ("GH_HOST", repo.host.as_str()),
+        ]);
+        async move { cli.run(&mut cmd).await }
+    };
+    let refused = crate::github::token_refused;
+    let out = token.call(&repo.host, login, refused, ask).await?;
     if !out.status.success() {
         return Err(unreachable(repo, account, &out));
     }

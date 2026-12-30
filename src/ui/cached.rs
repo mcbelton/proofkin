@@ -43,6 +43,8 @@ struct Inner<T> {
     max_age: Duration,
     delay: Option<Duration>,
     work: Box<dyn Fn() -> T + Send + Sync>,
+    /// Runs before the work of a refresh for a change (see [`Cached::before_catching_up`]).
+    before_catching_up: Option<Box<dyn Fn() + Send + Sync>>,
     /// What went wrong, when a state is a failure: it doesn't replace a state that isn't.
     failure: fn(&T) -> Option<String>,
     slot: Mutex<Slot<T>>,
@@ -71,6 +73,13 @@ enum Join {
 
 const CHECK_AGE: u8 = 1;
 const FORCE_REFRESH: u8 = 2;
+
+/// How old a state with this limit may get, unless a test says otherwise.
+pub(super) fn age_limit(max_age: Duration) -> Duration {
+    crate::profile::env_setting(MAX_AGE_SETTING)
+        .and_then(|ms| ms.parse().ok())
+        .map_or(max_age, Duration::from_millis)
+}
 
 impl<T: Clone> Published<T> {
     fn last(&self) -> Snapshot<T> {
@@ -157,9 +166,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
         failure: fn(&T) -> Option<String>,
         work: impl Fn() -> T + Send + Sync + 'static,
     ) -> Self {
-        let max_age = crate::profile::env_setting(MAX_AGE_SETTING)
-            .and_then(|ms| ms.parse().ok())
-            .map_or(max_age, Duration::from_millis);
+        let max_age = age_limit(max_age);
         let delay = crate::profile::env_setting(DELAY_SETTING)
             .and_then(|ms| ms.parse().ok())
             .map(Duration::from_millis);
@@ -169,6 +176,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
                 max_age,
                 delay,
                 work: Box::new(work),
+                before_catching_up: None,
                 failure,
                 published: None,
                 slot: Mutex::new(Slot {
@@ -193,6 +201,14 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Cached<T> {
     /// Stamp answers with the UI's clock. Cache expiry still uses `Instant`.
     pub fn with_clock(self, clock: super::clock::Clock) -> Self {
         self.inner.slot.lock().unwrap().clock = clock;
+        self
+    }
+
+    /// Runs `forget` before the work of each refresh for a change or `?refresh=1`, not of one for
+    /// the state's age: it drops what the work would use again from before the change.
+    pub fn before_catching_up(mut self, forget: impl Fn() + Send + Sync + 'static) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).unwrap();
+        inner.before_catching_up = Some(Box::new(forget));
         self
     }
 
@@ -604,6 +620,12 @@ fn refresh<T: Clone + PartialEq>(inner: &Inner<T>) {
         let began = Instant::now();
         if let Some(delay) = inner.delay {
             std::thread::sleep(delay);
+        }
+        if let Some(forget) = &inner.before_catching_up {
+            let catching_up = inner.slot.lock().unwrap().catching_up;
+            if catching_up {
+                forget();
+            }
         }
         let worked = catch_unwind(AssertUnwindSafe(|| (inner.work)()));
         let mut slot = inner.slot.lock().unwrap();

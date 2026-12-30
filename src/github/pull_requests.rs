@@ -45,17 +45,18 @@ impl GithubCredentials {
         if !login_ok(login) {
             return Ok(RepoPermission::None);
         }
-        let mut cmd = self.gh_command().await?;
-        cmd.args([
-            "api",
-            "--hostname",
-            &self.host,
-            &format!("repos/{slug}/collaborators/{login}/permission"),
-        ]);
-        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-            .await
-            .context("GitHub didn't answer the collaborator permission request")?
-            .context("running the GitHub CLI (gh)")?;
+        let endpoint = format!("repos/{slug}/collaborators/{login}/permission");
+        let out = self
+            .with_gh(|mut cmd| {
+                cmd.args(["api", "--hostname", &self.host, &endpoint]);
+                async move {
+                    tokio::time::timeout(Duration::from_secs(60), cmd.output())
+                        .await
+                        .context("GitHub didn't answer the collaborator permission request")?
+                        .context("running the GitHub CLI (gh)")
+                }
+            })
+            .await?;
         if !out.status.success() {
             let error = String::from_utf8_lossy(&out.stderr);
             if error.contains("(HTTP 404)") {
@@ -82,40 +83,32 @@ impl GithubCredentials {
         if !login_ok(login) {
             bail!("{login:?} isn't a GitHub login");
         }
-        let mut cmd = Command::new(gh_program());
-        cmd.args([
-            "api",
-            "--method",
-            "POST",
-            "--hostname",
-            &self.host,
-            &format!("repos/{}/pulls/{number}/requested_reviewers", repo.slug),
-            "--input",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-        for var in INHERITED_CREDENTIAL_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.env("GH_TOKEN", self.token().await?)
-            .env("GH_HOST", &self.host)
-            .env("GH_PROMPT_DISABLED", "1");
-        let mut child = cmd.spawn().context("running the GitHub CLI (gh)")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use tokio::io::AsyncWriteExt;
-            let body = serde_json::json!({ "reviewers": [login] }).to_string();
-            stdin
-                .write_all(body.as_bytes())
-                .await
-                .context("sending the request to the GitHub CLI")?;
-        }
-        let out = child
-            .wait_with_output()
-            .await
-            .context("running the GitHub CLI (gh)")?;
+        let endpoint = format!("repos/{}/pulls/{number}/requested_reviewers", repo.slug);
+        let body = serde_json::json!({ "reviewers": [login] }).to_string();
+        let out = self
+            .with_gh(|mut cmd| {
+                cmd.args(["api", "--method", "POST", "--hostname", &self.host])
+                    .args([&endpoint, "--input", "-"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                let body = body.as_bytes();
+                async move {
+                    let mut child = cmd.spawn().context("running the GitHub CLI (gh)")?;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        use tokio::io::AsyncWriteExt;
+                        stdin
+                            .write_all(body)
+                            .await
+                            .context("sending the request to the GitHub CLI")?;
+                    }
+                    child
+                        .wait_with_output()
+                        .await
+                        .context("running the GitHub CLI (gh)")
+                }
+            })
+            .await?;
         if out.status.success() {
             return Ok(());
         }
@@ -402,17 +395,7 @@ impl GithubCredentials {
         if head == signed {
             return Ok(());
         }
-        let mut cmd = self.gh_command().await?;
-        cmd.args([
-            "api",
-            "--hostname",
-            &self.host,
-            &format!("repos/{slug}/compare/{signed}...{head}?per_page=1"),
-        ]);
-        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-            .await
-            .context("GitHub didn't answer the commit comparison")?
-            .context("running the GitHub CLI (gh)")?;
+        let out = self.compare(slug, signed, head).await?;
         let compared = gh_answer(
             out.status.success(),
             &out.stdout,
@@ -425,22 +408,27 @@ impl GithubCredentials {
         Ok(())
     }
 
+    /// What gh says to GitHub's comparison of `head` to `base`.
+    async fn compare(&self, slug: &str, base: &str, head: &str) -> Result<std::process::Output> {
+        let endpoint = format!("repos/{slug}/compare/{base}...{head}?per_page=1");
+        self.with_gh(|mut cmd| {
+            cmd.args(["api", "--hostname", &self.host, &endpoint]);
+            async move {
+                tokio::time::timeout(Duration::from_secs(60), cmd.output())
+                    .await
+                    .context("GitHub didn't answer the commit comparison")?
+                    .context("running the GitHub CLI (gh)")
+            }
+        })
+        .await
+    }
+
     /// Whether `head` doesn't contain the current commit of the base branch `base`.
     pub(crate) async fn base_missing(&self, slug: &str, base: &str, head: &str) -> Result<bool> {
         if base.starts_with('-') || base.contains("..") || base.contains(['?', '#', ' ']) {
             bail!("GitHub reported an unexpected base branch name");
         }
-        let mut cmd = self.gh_command().await?;
-        cmd.args([
-            "api",
-            "--hostname",
-            &self.host,
-            &format!("repos/{slug}/compare/{base}...{head}?per_page=1"),
-        ]);
-        let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-            .await
-            .context("GitHub didn't answer the commit comparison")?
-            .context("running the GitHub CLI (gh)")?;
+        let out = self.compare(slug, base, head).await?;
         let compared = gh_answer(
             out.status.success(),
             &out.stdout,
@@ -519,12 +507,16 @@ impl GithubCredentials {
         ];
         let out = RAW_API
             .read(&args, |args| async move {
-                let mut cmd = self.gh_command().await?;
-                cmd.args(args);
-                tokio::time::timeout(Duration::from_secs(60), cmd.output())
-                    .await
-                    .context("GitHub didn't answer the pull request diff request")?
-                    .context("running the GitHub CLI (gh)")
+                self.with_gh(|mut cmd| {
+                    cmd.args(&args);
+                    async move {
+                        tokio::time::timeout(Duration::from_secs(60), cmd.output())
+                            .await
+                            .context("GitHub didn't answer the pull request diff request")?
+                            .context("running the GitHub CLI (gh)")
+                    }
+                })
+                .await
             })
             .await?;
         if !out.status.success() {
@@ -1057,42 +1049,41 @@ impl GithubCredentials {
         };
         let squash = (method == merge_rules::MergeMethod::Squash)
             .then(|| merge_rules::squash_message(&pull.title, ready.number, &pull.messages));
-        let mut cmd = self.gh_command().await?;
-        cmd.args([
-            "pr",
-            "merge",
-            &ready.number.to_string(),
-            "--repo",
-            &format!("{}/{slug}", self.host),
-            method.flag(),
-        ]);
-        if let Some((subject, _)) = &squash {
-            // A multiline body can't be passed as an argument to a Windows batch launcher.
-            cmd.args(["--subject", subject, "--body-file", "-"])
-                .stdin(Stdio::piped());
-        }
-        cmd.args(["--match-head-commit", &ready.head]);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let body = squash.map(|(_, body)| body).unwrap_or_default();
-        let run = async {
-            let mut child = cmd
-                .spawn()
-                .context("running the GitHub CLI (gh) to merge the pull request")?;
-            let stdin = child.stdin.take();
-            let send = async move {
-                use tokio::io::AsyncWriteExt;
-                if let Some(mut pipe) = stdin {
-                    pipe.write_all(body.as_bytes()).await?;
+        let (number, on) = (ready.number.to_string(), format!("{}/{slug}", self.host));
+        let body = squash.as_ref().map_or("", |(_, body)| body.as_str());
+        let out = self
+            .with_gh(|mut cmd| {
+                cmd.args(["pr", "merge", &number, "--repo", &on, method.flag()]);
+                if let Some((subject, _)) = &squash {
+                    // A multiline body can't be passed as an argument to a Windows batch launcher.
+                    cmd.args(["--subject", subject, "--body-file", "-"])
+                        .stdin(Stdio::piped());
                 }
-                std::io::Result::Ok(())
-            };
-            let (_, out) = tokio::join!(send, child.wait_with_output());
-            out.context("running the GitHub CLI (gh) to merge the pull request")
-        };
-        let Ok(out) = tokio::time::timeout(Duration::from_secs(60), run).await else {
-            return Err(MergeRefusal::new(MERGE_NO_ANSWER).into());
-        };
-        let out = out?;
+                cmd.args(["--match-head-commit", &ready.head]);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let run = async move {
+                    let mut child = cmd
+                        .spawn()
+                        .context("running the GitHub CLI (gh) to merge the pull request")?;
+                    let stdin = child.stdin.take();
+                    let send = async move {
+                        use tokio::io::AsyncWriteExt;
+                        if let Some(mut pipe) = stdin {
+                            pipe.write_all(body.as_bytes()).await?;
+                        }
+                        std::io::Result::Ok(())
+                    };
+                    let (_, out) = tokio::join!(send, child.wait_with_output());
+                    out.context("running the GitHub CLI (gh) to merge the pull request")
+                };
+                async move {
+                    match tokio::time::timeout(Duration::from_secs(60), run).await {
+                        Ok(out) => out,
+                        Err(_) => Err(MergeRefusal::new(MERGE_NO_ANSWER).into()),
+                    }
+                }
+            })
+            .await?;
         if !out.status.success() {
             return Err(MergeRefusal::new(String::from_utf8_lossy(&out.stderr).trim()).into());
         }
@@ -1283,49 +1274,40 @@ impl GithubCredentials {
         body: &str,
         draft: bool,
     ) -> Result<String> {
-        let mut cmd = Command::new(gh_program());
-        cmd.args([
-            "pr",
-            "create",
-            "--repo",
-            &format!("{}/{}", repo.host, repo.slug),
-            "--base",
-            &repo.branch,
-            "--head",
-            head,
-            "--title",
-            title,
-            "--body-file",
-            "-",
-        ])
-        // A multiline body can't be passed as an argument to a Windows batch launcher.
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-        if draft {
-            cmd.arg("--draft");
-        }
-        for var in INHERITED_CREDENTIAL_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.env("GH_TOKEN", self.token().await?)
-            .env("GH_HOST", &self.host)
-            .env("GH_PROMPT_DISABLED", "1");
-        let mut child = cmd
-            .spawn()
-            .context("running the GitHub CLI (gh) to open the pull request")?;
-        let stdin = child
-            .stdin
-            .take()
-            .context("opening a pipe to the GitHub CLI")?;
-        let send = async move {
-            use tokio::io::AsyncWriteExt;
-            let mut pipe = stdin;
-            pipe.write_all(body.as_bytes()).await
-        };
-        let (sent, out) = tokio::join!(send, child.wait_with_output());
-        let out = out.context("running the GitHub CLI (gh) to open the pull request")?;
+        let on = format!("{}/{}", repo.host, repo.slug);
+        let sent = std::sync::Mutex::new(Ok(()));
+        let out = self
+            .with_gh(|mut cmd| {
+                cmd.args(["pr", "create", "--repo", &on, "--base", &repo.branch])
+                    .args(["--head", head, "--title", title, "--body-file", "-"])
+                    // A multiline body can't be passed as an argument to a Windows batch launcher.
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                if draft {
+                    cmd.arg("--draft");
+                }
+                let sent = &sent;
+                async move {
+                    let mut child = cmd
+                        .spawn()
+                        .context("running the GitHub CLI (gh) to open the pull request")?;
+                    let stdin = child
+                        .stdin
+                        .take()
+                        .context("opening a pipe to the GitHub CLI")?;
+                    let send = async move {
+                        use tokio::io::AsyncWriteExt;
+                        let mut pipe = stdin;
+                        pipe.write_all(body.as_bytes()).await
+                    };
+                    let (now_sent, out) = tokio::join!(send, child.wait_with_output());
+                    *sent.lock().unwrap() = now_sent;
+                    out.context("running the GitHub CLI (gh) to open the pull request")
+                }
+            })
+            .await?;
+        let sent = sent.into_inner().unwrap();
         if !out.status.success() {
             bail!(
                 "opening the pull request failed: {}",

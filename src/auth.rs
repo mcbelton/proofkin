@@ -103,7 +103,12 @@ impl ProviderTools {
     pub async fn check(&self, profile: &Profile, provider: Provider) -> Result<String> {
         match provider {
             Provider::Copilot => {
-                let creds = profile.copilot_credentials()?;
+                // It waits while gh answers.
+                let read = {
+                    let profile = profile.clone();
+                    move || profile.copilot_credentials()
+                };
+                let creds = tokio::task::spawn_blocking(read).await??;
                 let backend = CopilotBackend::start(creds).await?;
                 let account = backend.account().await;
                 backend.stop().await;

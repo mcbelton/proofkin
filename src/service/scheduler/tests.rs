@@ -253,6 +253,7 @@ fn linux_enables_replaces_queries_and_removes_the_user_unit() {
     assert!(exec.starts_with(r#"ExecStart=""#));
     assert!(exec.ends_with(r#"proofkin.exe" service run --profile worker"#));
     assert!(unit.lines().any(|line| line == "Restart=on-failure"));
+    assert!(unit.lines().any(|line| line == "KillMode=mixed"));
     assert!(unit.lines().any(|line| line == "WantedBy=default.target"));
     assert_eq!(count(&calls, &["--user", "enable", "--now", name]), 2);
     assert_eq!(count(&calls, &["--user", "stop", name]), 1);

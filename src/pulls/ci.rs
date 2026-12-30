@@ -20,9 +20,7 @@ use super::reviews::{Page, confirmed};
 use super::{ChecksVerdict, MergedPullRequest, PullRequestCheck, checks_verdict};
 use crate::fix_main::{MainCi, stopped_step};
 use crate::github::jobs::{HeadJobs, Job};
-use crate::github::{
-    GithubCredentials, RAW_API, RawApi, Repeat, Repo, gh_program, retry_transient,
-};
+use crate::github::{GithubCredentials, RAW_API, RawApi, Repeat, Repo, retry_transient};
 use crate::llm::Access;
 use crate::llm::policy::{TEMP_DIR, temp_folder};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
@@ -1300,24 +1298,17 @@ async fn gh_output(
     args: &[&str],
     what: &str,
 ) -> Result<std::process::Output> {
-    let token = creds.token().await?;
-    let mut cmd = Command::new(gh_program());
-    cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-    for var in INHERITED_CREDENTIAL_VARS {
-        Command::env_remove(&mut cmd, var);
-    }
-    Command::envs(
-        &mut cmd,
-        [
-            ("GH_TOKEN", token.as_str()),
-            ("GH_HOST", creds.host.as_str()),
-            ("GH_PROMPT_DISABLED", "1"),
-        ],
-    );
-    tokio::time::timeout(Duration::from_secs(60), cmd.output())
+    creds
+        .with_gh(|mut cmd| {
+            cmd.args(args);
+            async move {
+                tokio::time::timeout(Duration::from_secs(60), cmd.output())
+                    .await
+                    .with_context(|| format!("GitHub didn't answer {what}"))?
+                    .with_context(|| format!("running gh for {what}"))
+            }
+        })
         .await
-        .with_context(|| format!("GitHub didn't answer {what}"))?
-        .with_context(|| format!("running gh for {what}"))
 }
 
 #[derive(Deserialize)]

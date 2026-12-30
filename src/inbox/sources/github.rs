@@ -167,12 +167,25 @@ async fn one(
     let mut since = was.last_modified.clone();
     let mut poll = MIN_POLL_SECS;
     for page in 0..MAX_PAGES {
-        let token = crate::repo_account::token(first, login.account, tools.store, tools.gh)
+        let token = crate::repo_account::token_source(first, login.account, tools.store, tools.gh)
             .await
             .map_err(|e| Stop::failed(format!("{e:#}")))?;
-        meter.take()?;
-        let answered = call(tools, login.host, &token, &endpoint, since.as_deref()).await;
-        let answer = match answered {
+        let (page_at, since_then) = (endpoint.as_str(), since.as_deref());
+        let ask = |token: String| {
+            let taken = meter.take();
+            async move {
+                Ok(match taken {
+                    Ok(()) => Ok(call(tools, login.host, &token, page_at, since_then).await),
+                    Err(stop) => Err(stop),
+                })
+            }
+        };
+        let refused = |answered: &Result<Result<Answer, String>, Stop>| matches!(answered, Ok(Ok(answer)) if answer.status == 401);
+        let answered = token
+            .call(login.host, &login.account.login(), refused, ask)
+            .await
+            .map_err(|e| Stop::failed(format!("{e:#}")))??;
+        let answer = match answered.and_then(|answer| answer.taken(login.host)) {
             Ok(answer) => answer,
             Err(why) => {
                 tools.record(
@@ -273,6 +286,22 @@ impl Answer {
         })
     }
 
+    /// It, if `host` gave what it was asked for or said nothing changed; else why not, in
+    /// Proofkin's words.
+    fn taken(self, host: &str) -> Result<Self, String> {
+        match self.status {
+            200 | 304 => Ok(self),
+            401 => Err(format!(
+                "GitHub refused the account's token (HTTP 401) on {host}"
+            )),
+            403 => Err(format!(
+                "the account may not read its notifications on {host} (HTTP 403): a token needs \
+                 the notifications scope, or the organization's approval (SSO)"
+            )),
+            status => Err(format!("GitHub answered {status} on {host}")),
+        }
+    }
+
     /// The header `name` (in lower case).
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -288,7 +317,7 @@ fn header_ok(value: &str) -> bool {
 }
 
 /// Asks `host` for `endpoint` with `token`, sending `since` as `If-Modified-Since`: GitHub's
-/// answer, a 304 included, or why there is none, in Proofkin's words.
+/// answer, whatever its status, or why there is none, in Proofkin's words.
 async fn call(
     tools: &Tools<'_>,
     host: &str,
@@ -315,15 +344,7 @@ async fn call(
     };
     // gh exits with an error for a 304, which it prints with its headers all the same.
     match Answer::parse(&String::from_utf8_lossy(&out.stdout)) {
-        Some(answer) if answer.status == 200 || answer.status == 304 => Ok(answer),
-        Some(answer) => Err(match answer.status {
-            401 => format!("GitHub refused the account's token (HTTP 401) on {host}"),
-            403 => format!(
-                "the account may not read its notifications on {host} (HTTP 403): a token needs \
-                 the notifications scope, or the organization's approval (SSO)"
-            ),
-            status => format!("GitHub answered {status} on {host}"),
-        }),
+        Some(answer) => Ok(answer),
         None => {
             let said = String::from_utf8_lossy(&out.stderr);
             let said = crate::redact::redact(said.trim()).0;

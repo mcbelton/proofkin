@@ -191,10 +191,7 @@ async fn listed(listing: &Value, api: &str, slug: &str, creds: &GithubCredential
                 size(DOWNLOAD_MAX_BYTES)
             ));
         } else {
-            let downloading = async {
-                let token = creds.token().await?;
-                download(api, slug, artifact.id, &token, left).await
-            };
+            let downloading = download(api, slug, artifact.id, creds, left);
             match tokio::time::timeout_at(until, downloading).await {
                 Ok(Ok(zip)) => {
                     left = left.saturating_sub(zip.len() as u64);
@@ -217,10 +214,16 @@ async fn listed(listing: &Value, api: &str, slug: &str, creds: &GithubCredential
 }
 
 /// The zip of artifact `id` of repository `slug`, of at most `limit` bytes, from GitHub's REST
-/// API at `api` with `token`. GitHub answers with a redirect to where it keeps the zip, at an
-/// address signed for the download: the round asks there without the token, which only
-/// GitHub's API gets.
-async fn download(api: &str, slug: &str, id: u64, token: &str, limit: u64) -> Result<Vec<u8>> {
+/// API at `api` with the token of `creds`. GitHub answers with a redirect to where it keeps the
+/// zip, at an address signed for the download: the round asks there without the token, which
+/// only GitHub's API gets.
+async fn download(
+    api: &str,
+    slug: &str,
+    id: u64,
+    creds: &GithubCredentials,
+    limit: u64,
+) -> Result<Vec<u8>> {
     let http = crate::workiq::client::http_client_builder(DOWNLOAD_WAIT)?
         .user_agent(concat!("proofkin/", env!("CARGO_PKG_VERSION")))
         // Tests answer as GitHub on this machine, over plain HTTP.
@@ -228,13 +231,17 @@ async fn download(api: &str, slug: &str, id: u64, token: &str, limit: u64) -> Re
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("could not build the HTTP client")?;
-    let mut answer = http
-        .get(format!("{api}/repos/{slug}/actions/artifacts/{id}/zip"))
-        .bearer_auth(token)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+    let refused = |answer: &reqwest::Response| answer.status() == reqwest::StatusCode::UNAUTHORIZED;
+    let mut answer = creds
+        .call(refused, |token| {
+            let asked = http
+                .get(format!("{api}/repos/{slug}/actions/artifacts/{id}/zip"))
+                .bearer_auth(token)
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .send();
+            async move { Ok(asked.await.map_err(reqwest::Error::without_url)?) }
+        })
+        .await?;
     for _ in 0..REDIRECTS {
         if !answer.status().is_redirection() {
             break;
@@ -293,8 +300,7 @@ pub(crate) async fn named_zip(
         size(limit)
     );
     let api = crate::account_proof::api_base(&creds.host);
-    let token = creds.token().await?;
-    let downloading = download(&api, slug, artifact.id, &token, limit);
+    let downloading = download(&api, slug, artifact.id, creds, limit);
     tokio::time::timeout(DOWNLOAD_WAIT, downloading)
         .await
         .context("its download took too long")?

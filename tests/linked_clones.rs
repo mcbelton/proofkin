@@ -62,7 +62,10 @@ fn fake_gh() -> Arc<tempfile::TempDir> {
     }
     // SAFETY: the tests of this binary set it only here, before they run any program, and
     // only while no test of this process holds the one set before.
-    unsafe { std::env::set_var("PROOFKIN_GH", &gh) };
+    unsafe {
+        std::env::set_var("PROOFKIN_GH", &gh);
+        std::env::set_var("PROOFKIN_TEST_GH_LOCKS", dir.path().join("gh-locks"));
+    }
     *held = Arc::downgrade(&dir);
     dir
 }

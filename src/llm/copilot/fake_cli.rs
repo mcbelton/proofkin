@@ -33,6 +33,9 @@ pub(crate) const HOLDS: &str = "(the model works until it is let go)";
 /// The model that signed-in fake CLIs list, which takes images.
 pub(crate) const SEES: &str = "sees";
 
+/// Another that their CLIs list, which takes images too. Their backends don't know it at first.
+pub(crate) const SEES_TOO: &str = "sees-too";
+
 /// A message that a signed-in fake CLI got.
 #[derive(Clone)]
 pub(crate) struct Asked {
@@ -54,23 +57,38 @@ pub(crate) struct GitHub {
 
 #[derive(Default)]
 struct Seen {
-    /// The tokens it takes no more, for messages and for new sessions.
+    /// The tokens it takes no more, for messages, for the models and for new sessions.
     refused: BTreeSet<String>,
     refused_sessions: BTreeSet<String>,
+    /// Whether its models take no reasoning effort.
+    refuses_efforts: bool,
+    /// How many of the next requests for a session's history fail.
+    failing_histories: usize,
     /// The `data` of the `session.error` that it answers each message with.
     refusal: Option<Value>,
     /// The events of each session.
     sessions: BTreeMap<String, Vec<Value>>,
     asked: Vec<Asked>,
-    /// The token of each request for a session, and its method.
+    /// The token of each request for a session or the models, and its method.
     opened: Vec<(String, String)>,
     closed: BTreeSet<String>,
 }
 
 impl GitHub {
-    /// `token` has expired: its CLI gets the authorization error for each message.
+    /// `token` has expired: its CLI gets the authorization error for each message, and for the
+    /// models once let go.
     pub(crate) fn refuse(&self, token: &str) {
         self.seen.lock().unwrap().refused.insert(token.to_owned());
+    }
+
+    /// Requests for a session with a reasoning effort fail from now on.
+    pub(crate) fn refuse_efforts(&self) {
+        self.seen.lock().unwrap().refuses_efforts = true;
+    }
+
+    /// The next `times` requests for a session's history fail.
+    pub(crate) fn fail_histories(&self, times: usize) {
+        self.seen.lock().unwrap().failing_histories = times;
     }
 
     /// Requests of the CLI with `token` for a session get the authorization error, once let go.
@@ -99,7 +117,7 @@ impl GitHub {
         self.seen.lock().unwrap().asked.clone()
     }
 
-    /// The methods that asked the CLIs with `token` for a session, in order.
+    /// The methods that asked the CLIs with `token` for a session or the models, in order.
     pub(crate) fn opened(&self, token: &str) -> Vec<String> {
         let seen = self.seen.lock().unwrap();
         let opened = seen.opened.iter().filter(|(by, _)| by == token);
@@ -129,21 +147,53 @@ impl GitHub {
     async fn reply(&self, token: &str, method: &str, params: &Value) -> Option<Reply> {
         let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
         let result = |result: Value| Some((json!({ "result": result }), None));
+        let failed = |message: &str| {
+            let error = json!({"code": -32603, "message": message});
+            Some((json!({ "error": error }), None))
+        };
+        let unauthorized = || {
+            let data = Self::authorization_error();
+            let error = json!({"code": -32603, "message": data["message"], "data": data});
+            Some((json!({ "error": error }), None))
+        };
         match method {
             "auth.getStatus" => result(json!({
                 "isAuthenticated": true, "host": "https://github.com", "login": "octo",
             })),
+            "models.list" => {
+                let refused = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.opened.push((token.to_owned(), method.to_owned()));
+                    seen.refused.contains(token)
+                };
+                if refused {
+                    self.held().await;
+                    return unauthorized();
+                }
+                let models = [SEES, SEES_TOO].map(|id| {
+                    json!({
+                        "id": id, "name": id,
+                        "capabilities": {
+                            "supports": {"vision": true, "reasoningEffort": false},
+                            "limits": {"max_context_window_tokens": 100_000},
+                        },
+                    })
+                });
+                result(json!({ "models": models }))
+            }
             "session.create" | "session.resume" => {
                 let refused = {
                     let mut seen = self.seen.lock().unwrap();
                     seen.opened.push((token.to_owned(), method.to_owned()));
+                    let effort = &params["inference"]["reasoningEffort"];
+                    if seen.refuses_efforts && !effort.is_null() {
+                        return failed("the model takes no reasoning effort");
+                    }
                     seen.refused_sessions.contains(token)
                 };
                 if refused {
                     self.held().await;
-                    let data = Self::authorization_error();
-                    let error = json!({"code": -32603, "message": data["message"], "data": data});
-                    return Some((json!({ "error": error }), None));
+                    return unauthorized();
                 }
                 let mut seen = self.seen.lock().unwrap();
                 if method == "session.create" {
@@ -156,16 +206,18 @@ impl GitHub {
                     return None;
                 }
                 if !seen.sessions.contains_key(&session) {
-                    let message = format!("Session not found: {session}");
-                    let error = json!({"code": -32603, "message": message});
-                    return Some((json!({ "error": error }), None));
+                    return failed(&format!("Session not found: {session}"));
                 }
                 result(json!({
                     "sessionId": session, "workspacePath": params["workingDirectory"],
                 }))
             }
             "session.getMessages" => {
-                let seen = self.seen.lock().unwrap();
+                let mut seen = self.seen.lock().unwrap();
+                if seen.failing_histories > 0 {
+                    seen.failing_histories -= 1;
+                    return failed("the session's events can't be read");
+                }
                 result(json!({"events": seen.sessions.get(&session)}))
             }
             "session.sendAndWait" => {

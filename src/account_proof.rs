@@ -292,13 +292,33 @@ impl GithubLookup {
         path: &str,
     ) -> Result<(u16, String, bool), String> {
         let token = self.token(&account.host).await;
+        let answer = self.get_with(account, path, token.as_deref()).await?;
+        if answer.0 != 401 {
+            return Ok(answer);
+        }
+        let Some(token) = token else {
+            return Ok(answer);
+        };
+        crate::gh_auth::refused(&token);
+        match self.token(&account.host).await {
+            Some(another) if another != token => self.get_with(account, path, Some(&another)).await,
+            _ => Ok(answer),
+        }
+    }
+
+    async fn get_with(
+        &self,
+        account: &GithubAccount,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<(u16, String, bool), String> {
         let http = crate::workiq::client::http_client(LOOKUP_TIMEOUT)
             .map_err(|error| format!("{error:#}"))?;
         let mut request = http
             .get(format!("{}{path}", api_base(&account.host)))
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "proofkin");
-        if let Some(token) = &token {
+        if let Some(token) = token {
             request = request.bearer_auth(token);
         }
         let response = request
@@ -448,25 +468,32 @@ pub async fn register_signing_key(
         let profile = profile.clone();
         tokio::task::spawn_blocking(move || profile.github()).await??
     };
-    let token = credentials.token().await?;
     let http = crate::workiq::client::http_client(LOOKUP_TIMEOUT)?;
-    let body = serde_json::json!({
+    let body = serde_json::to_string(&serde_json::json!({
         "title": title,
         "key": sshsig::public_key_line(key, title),
-    });
-    let response = http
-        .post(format!(
-            "{}/user/ssh_signing_keys",
-            api_base(&credentials.host)
-        ))
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "proofkin")
-        .bearer_auth(token)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::to_string(&body)?)
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("couldn't ask {}: {}", credentials.host, e.without_url()))?;
+    }))?;
+    let host = &credentials.host;
+    let response = credentials
+        .call(
+            |response: &reqwest::Response| response.status() == reqwest::StatusCode::UNAUTHORIZED,
+            |token| {
+                let asked = http
+                    .post(format!("{}/user/ssh_signing_keys", api_base(host)))
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "proofkin")
+                    .bearer_auth(token)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.clone())
+                    .send();
+                async move {
+                    asked
+                        .await
+                        .map_err(|e| anyhow::anyhow!("couldn't ask {host}: {}", e.without_url()))
+                }
+            },
+        )
+        .await?;
     let status = response.status().as_u16();
     let text = response.text().await.unwrap_or_default();
     match status {

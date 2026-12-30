@@ -37,7 +37,9 @@ use cli::{client_options, shell_env, start_client};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
 };
-use renewal::{Failed, GO_ON, LeftOff, refuses_credentials, resume_options, was_asked};
+use renewal::{
+    Failed, GO_ON, LeftOff, credentials_refused, refuses_credentials, resume_options, was_asked,
+};
 
 /// The longest one Copilot model run may take, in awake time, not counting the time its
 /// model waits for its own checks ([`CheckCalls`]). A task with attempts left goes on in
@@ -506,7 +508,8 @@ impl CopilotBackend {
     }
 
     /// `model` as the model list says (its reasoning efforts and context windows); `None`
-    /// if the list doesn't have it (or can't be read). An error only if its CLI is frozen.
+    /// if the list doesn't have it (or can't be read). An error only if its CLI is frozen or
+    /// GitHub refuses its credentials.
     async fn listed(&self, model: &str) -> Result<Option<crate::models::Offered>> {
         let cached = self.models.lock().await.clone();
         let models = match cached {
@@ -514,7 +517,9 @@ impl CopilotBackend {
             // A model the list didn't have: it may be new, so read the list again.
             _ => match self.list_models().await {
                 Ok(models) => models,
-                Err(error) if error.is::<ModelSilent>() => return Err(error),
+                Err(error) if error.is::<ModelSilent>() || credentials_refused(&error) => {
+                    return Err(error);
+                }
                 Err(_) => return Ok(None),
             },
         };
@@ -612,7 +617,11 @@ impl CopilotBackend {
         // The model as the list says, when the task's effort or context window depends on it.
         let listed = match &task.model {
             Some(model) if task.effort.is_some() || task.context_window.is_some() => {
-                self.listed(model).await?
+                match self.listed(model).await {
+                    // Its session is refused too, and then goes on on another CLI.
+                    Err(error) if credentials_refused(&error) => None,
+                    listed => listed?,
+                }
             }
             _ => None,
         };
@@ -664,43 +673,42 @@ impl CopilotBackend {
             None => None,
         };
         let goes_on = match &resumed {
-            Some(session) => was_asked(session).await,
+            Some(session) => self.unless_frozen(was_asked(session)).await??,
             None => false,
         };
         let create = |options| self.unless_frozen(self.client.create_session(options));
-        let created = match resumed {
+        let mut created = match resumed {
             Some(session) => Ok(session),
             None => create(options(effort.as_deref(), tier.as_ref())).await?,
         };
+        let refuses = |e: &copilot_sdk::Error, what: &str| {
+            format!("{e:#}").to_ascii_lowercase().contains(what)
+        };
+        if let Err(e) = &created
+            && !task.exact_effort
+            && effort.is_some()
+            && refuses(e, "effort")
+        {
+            eprintln!(
+                "  copilot: reasoning effort {} refused ({e:#}); running at the model's own",
+                effort.as_deref().unwrap_or_default()
+            );
+            effort = None;
+            created = create(options(None, tier.as_ref())).await?;
+        } else if let Err(e) = &created
+            && tier.is_some()
+            && refuses(e, "tier")
+        {
+            // A CLI that doesn't take the tier: the model's normal window.
+            eprintln!(
+                "  copilot: context tier {} refused ({e:#}); running on the model's normal window",
+                tier.as_ref().map(|w| w.tier.as_str()).unwrap_or_default()
+            );
+            tier = None;
+            created = create(options(effort.as_deref(), None)).await?;
+        }
         let session = match created {
             Ok(session) => session,
-            Err(e)
-                if !task.exact_effort
-                    && effort.is_some()
-                    && format!("{e:#}").to_ascii_lowercase().contains("effort") =>
-            {
-                eprintln!(
-                    "  copilot: reasoning effort {} refused ({e:#}); running at the model's own",
-                    effort.as_deref().unwrap_or_default()
-                );
-                effort = None;
-                create(options(None, tier.as_ref()))
-                    .await?
-                    .context("creating Copilot session")
-                    .map_err(|e| refused_at_start(task, e, false))?
-            }
-            // A CLI that doesn't take the tier: the model's normal window.
-            Err(e) if tier.is_some() && format!("{e:#}").to_ascii_lowercase().contains("tier") => {
-                eprintln!(
-                    "  copilot: context tier {} refused ({e:#}); running on the model's normal window",
-                    tier.as_ref().map(|w| w.tier.as_str()).unwrap_or_default()
-                );
-                tier = None;
-                create(options(effort.as_deref(), None))
-                    .await?
-                    .context("creating Copilot session")
-                    .map_err(|e| refused_at_start(task, e, false))?
-            }
             Err(e) => {
                 let left = refuses_credentials(&e).then(|| {
                     Box::new(LeftOff {

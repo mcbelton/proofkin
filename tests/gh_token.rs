@@ -123,25 +123,35 @@ fn an_agent_that_ends_leaves_gh_to_renew_and_the_next_reader_waits_for_it() {
     assert_eq!((report.overlaps, report.killed), (0, 0), "{report:?}");
 }
 
-/// gh keeps its sign-ins per user, so agents share the locks whatever their Proofkin home.
+/// gh keeps its sign-ins per user, so agents share the locks whatever their Proofkin home, and
+/// whether they run gh itself or a script that does.
 #[test]
 fn agents_with_other_proofkin_homes_share_the_locks_of_the_users_gh() {
     let test = "agents_with_other_proofkin_homes_share_the_locks_of_the_users_gh";
     if std::env::var_os(READER).is_some() {
-        // Node in gh's place: a program, not a script, that has no sign-in.
-        let refused = read_token("github.com", "octo").unwrap_err();
-        assert!(refused.to_string().contains("no GitHub CLI token for octo"));
+        // Neither has this sign-in.
+        let refused = read_token("github.com", "nobody").unwrap_err();
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("no GitHub CLI token for nobody"),
+            "{refused}"
+        );
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let gh = ExpiringGh::new(dir.path());
     let user = dir.path().join("user");
-    for name in ["one", "two"] {
+    let script = gh
+        .env()
+        .into_iter()
+        .find(|(name, _)| *name == "PROOFKIN_GH");
+    let programs = [("one", "node".into()), ("two", script.unwrap().1)];
+    for (name, program) in programs {
         let home = dir.path().join(name);
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .envs(gh.env())
-            .env("PROOFKIN_GH", "node")
+            .env("PROOFKIN_GH", program)
             .env("PROOFKIN_HOME", &home)
             .envs([("HOME", &user), ("USERPROFILE", &user)])
             .env(READER, "none")
@@ -150,10 +160,12 @@ fn agents_with_other_proofkin_homes_share_the_locks_of_the_users_gh() {
             .unwrap();
         assert!(status.success());
         assert!(!home.join("gh-locks").exists());
+        let locks = fs::read_dir(user.join(".proofkin").join("gh-locks")).unwrap();
+        // The account's, and the one over every account.
+        assert_eq!(locks.count(), 2);
+        assert_eq!(gh.report().asked, usize::from(name == "two"));
+        fs::remove_dir_all(&user).unwrap();
     }
-    let locks = fs::read_dir(user.join(".proofkin").join("gh-locks")).unwrap();
-    // The account's, and the one over every account.
-    assert_eq!(locks.count(), 2);
 }
 
 /// In a process [`as_an_agent`] starts: the folder of its fake gh and its profile.
@@ -215,7 +227,9 @@ fn choosing_the_profiles_account_waits_its_turn_and_never_shows_a_token() {
             );
             assert!(!error.contains(&expired), "it shows the token");
             let report = gh.report();
-            assert_eq!((report.asked, report.refreshes), (2, 2), "{report:?}");
+            // One that comes while the other waits shares its answer.
+            assert!((1..=2).contains(&report.asked), "{report:?}");
+            assert_eq!(report.refreshes, report.asked, "{report:?}");
             assert_eq!((report.overlaps, report.killed), (0, 0), "{report:?}");
         },
     );

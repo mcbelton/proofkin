@@ -918,6 +918,32 @@ impl Repository {
         self.token.read(&self.repo.host, &login).await
     }
 
+    /// What gh says to `args`, with the account; `slow` when it doesn't in a minute.
+    async fn run_gh(&self, args: &[&str], slow: &str) -> anyhow::Result<std::process::Output> {
+        let host = self.repo.host.as_str();
+        let run = |token: String| {
+            let mut cmd = self.cli.command(args);
+            cmd.envs([
+                ("GH_TOKEN", token.as_str()),
+                ("GH_ENTERPRISE_TOKEN", token.as_str()),
+                ("GH_HOST", host),
+            ]);
+            async move {
+                tokio::time::timeout(GH_TIMEOUT, self.cli.run(&mut cmd))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("{slow}"))?
+            }
+        };
+        self.token
+            .call(
+                host,
+                &self.account.login(),
+                crate::github::token_refused,
+                run,
+            )
+            .await
+    }
+
     /// The repository, as Proofkin names it.
     pub(in crate::inbox::actions) fn repo(&self) -> &RepoRef {
         &self.repo
@@ -990,22 +1016,16 @@ impl Repository {
             ),
             None => None,
         };
-        let token = self.token().await.map_err(|e| failed(format!("{e:#}")))?;
         let host = self.repo.host.as_str();
         let mut args = vec!["api", "--hostname", host, "--method", method];
         if let Some(input) = &input {
             args.extend(["--input", input.as_str()]);
         }
         args.push(endpoint);
-        let mut cmd = self.cli.command(&args);
-        cmd.envs([
-            ("GH_TOKEN", token.as_str()),
-            ("GH_ENTERPRISE_TOKEN", token.as_str()),
-            ("GH_HOST", host),
-        ]);
-        let out = tokio::time::timeout(GH_TIMEOUT, self.cli.run(&mut cmd))
+        let slow = format!("gh api {endpoint} didn't answer in a minute");
+        let out = self
+            .run_gh(&args, &slow)
             .await
-            .map_err(|_| failed(format!("gh api {endpoint} didn't answer in a minute")))?
             .map_err(|e| failed(format!("{e:#}")))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1415,16 +1435,8 @@ impl Repository {
         let target = format!("{host}/{}", self.repo.slug);
         let args = crate::pulls::ci::failed_job_log_args(&target, job);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let token = self.token().await?;
-        let mut cmd = self.cli.command(&args);
-        cmd.envs([
-            ("GH_TOKEN", token.as_str()),
-            ("GH_ENTERPRISE_TOKEN", token.as_str()),
-            ("GH_HOST", host),
-        ]);
-        let out = tokio::time::timeout(GH_TIMEOUT, self.cli.run(&mut cmd))
-            .await
-            .map_err(|_| anyhow::anyhow!("GitHub didn't give the job's log in a minute"))??;
+        let slow = "GitHub didn't give the job's log in a minute";
+        let out = self.run_gh(&args, slow).await?;
         crate::pulls::ci::failed_job_log_of(&out).map(|log| log.text)
     }
 

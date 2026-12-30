@@ -537,6 +537,7 @@ impl Run {
             process,
             token_mark,
         } = running;
+        let started_with = token_mark.clone();
         let ready = AtomicBool::new(false);
         // A delivery also shows it is ready: GitHub sends none before the hook is active.
         let on_ready = || {
@@ -566,6 +567,12 @@ impl Run {
         let ended = tokio::select! {
             (why, detail) = &mut heard => {
                 drop(process);
+                if let Some(mark) = started_with
+                    && detail.as_ref().is_some_and(|said| said.contains("HTTP 401"))
+                {
+                    let is_it = |token: &str| crate::evidence::sha256_hex(token.as_bytes()) == mark;
+                    crate::gh_auth::refused_where(is_it);
+                }
                 Ended::Said(why, detail)
             }
             () = startup => unreachable!("it waits for ever once it said"),

@@ -123,7 +123,10 @@ async fn the_repositorys_skill_is_proposed_by_pull_request_from_its_default_bran
         }
     }
     // SAFETY: this test binary has a single test, so nothing reads the environment concurrently.
-    unsafe { std::env::set_var("PROOFKIN_GH", &fake) };
+    unsafe {
+        std::env::set_var("PROOFKIN_GH", &fake);
+        std::env::set_var("PROOFKIN_TEST_GH_LOCKS", tmp.path().join("gh-locks"));
+    }
     let shown = |branch: &str, file: &str| {
         git(&origin, &["show", &format!("{branch}:{file}")]).replace("\r\n", "\n")
     };

@@ -1801,6 +1801,7 @@ exec node '{}' "$@"
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["--exact", test, "--nocapture"])
         .envs([(DIR, gh), ("PROOFKIN_GH", fake.as_path())])
+        .env("PROOFKIN_TEST_GH_LOCKS", gh.join("gh-locks"))
         // Tries for a failed job's log wait 50 ms apart here, not 150 s.
         .env("PROOFKIN_TEST_CI_LOG_WAIT_MS", "50")
         // And the boss tries a refused merge again 50 ms later, not 10 s.

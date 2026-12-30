@@ -2881,9 +2881,18 @@ impl Profile {
         if self.config.owner.is_some() {
             bail!("digital workers use their owner's GitHub account");
         }
-        let token = crate::gh_auth::read_token(host, user)?;
-        let login = github_login(token.as_str(), host)
-            .with_context(|| format!("GitHub didn't accept {user}'s token on {host}"))?;
+        let read = || crate::gh_auth::read_token(host, user);
+        let token = read()?;
+        let mut login = github_login(token.as_str(), host);
+        if login.is_none() {
+            crate::gh_auth::refused(token.as_str());
+            let another = read()?;
+            if another != token {
+                login = github_login(another.as_str(), host);
+            }
+        }
+        let login =
+            login.with_context(|| format!("GitHub didn't accept {user}'s token on {host}"))?;
         self.config.github = Some(GithubAuth::Gh {
             user: user.to_owned(),
             host: host.to_owned(),

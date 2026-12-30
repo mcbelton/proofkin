@@ -219,18 +219,27 @@ impl GhApi {
         }
     }
 
-    /// The GitHub CLI with only this account's credentials in its environment, its token read
-    /// now: for one call.
-    async fn gh_command(&self) -> Result<tokio::process::Command> {
-        let Some(cli) = &self.cli else {
-            return self.creds.gh_command().await;
+    /// [`GithubCredentials::with_gh`] with this account's GitHub CLI.
+    async fn with_gh<Fut>(
+        &self,
+        mut run: impl FnMut(tokio::process::Command) -> Fut,
+    ) -> Result<std::process::Output>
+    where
+        Fut: Future<Output = Result<std::process::Output>>,
+    {
+        let command = |token: &str| {
+            let Some(cli) = &self.cli else {
+                return self.creds.gh_command(token);
+            };
+            let mut cmd = cli.command(&[]);
+            cmd.env("GH_TOKEN", token)
+                .env("GH_ENTERPRISE_TOKEN", token)
+                .env("GH_HOST", &self.creds.host);
+            cmd
         };
-        let token = self.creds.token().await?;
-        let mut cmd = cli.command(&[]);
-        cmd.env("GH_TOKEN", &token)
-            .env("GH_ENTERPRISE_TOKEN", &token)
-            .env("GH_HOST", &self.creds.host);
-        Ok(cmd)
+        self.creds
+            .call(crate::github::token_refused, |token| run(command(&token)))
+            .await
     }
 }
 
@@ -440,17 +449,16 @@ impl GhApi {
         args: &[&str],
         wait: Duration,
     ) -> Result<std::process::Output> {
-        let mut cmd = self.gh_command().await?;
-        cmd.arg("api")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        tokio::time::timeout(wait, cmd.output())
-            .await
-            .map_err(|_| anyhow!("GitHub didn't answer within {}s", wait.as_secs()))?
-            .context("running the GitHub CLI (gh)")
+        self.with_gh(|mut cmd| {
+            cmd.arg("api").args(args);
+            async move {
+                tokio::time::timeout(wait, cmd.output())
+                    .await
+                    .map_err(|_| anyhow!("GitHub didn't answer within {}s", wait.as_secs()))?
+                    .context("running the GitHub CLI (gh)")
+            }
+        })
+        .await
     }
 
     async fn call(&self, query: &str, variables: &Value) -> Result<Reply> {
@@ -472,24 +480,30 @@ impl GhApi {
     /// Calls `gh api` with `body` as its input; the output starts with the status line and
     /// headers of GitHub's answer (`--include`).
     async fn run_with_body(&self, args: &[&str], body: &[u8]) -> Result<std::process::Output> {
-        let mut cmd = self.gh_command().await?;
-        cmd.arg("api")
-            .args(args)
-            .args(["--hostname", &self.creds.host, "--input", "-", "--include"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().context("running the GitHub CLI (gh)")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(body)
-                .await
-                .context("sending the request to the GitHub CLI")?;
-        }
-        tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_| anyhow!("GitHub didn't answer within {}s", CALL_TIMEOUT.as_secs()))?
-            .context("running the GitHub CLI (gh)")
+        self.with_gh(|mut cmd| {
+            cmd.arg("api")
+                .args(args)
+                .args(["--hostname", &self.creds.host, "--input", "-", "--include"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            async move {
+                let mut child = cmd.spawn().context("running the GitHub CLI (gh)")?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(body)
+                        .await
+                        .context("sending the request to the GitHub CLI")?;
+                }
+                tokio::time::timeout(CALL_TIMEOUT, child.wait_with_output())
+                    .await
+                    .map_err(|_| {
+                        anyhow!("GitHub didn't answer within {}s", CALL_TIMEOUT.as_secs())
+                    })?
+                    .context("running the GitHub CLI (gh)")
+            }
+        })
+        .await
     }
 
     /// Notes the token's rate limit from the headers `gh api --include` printed (see

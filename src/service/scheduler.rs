@@ -344,6 +344,8 @@ fn task_xml(exe: &str, args: &str, dir: &str, user: &str) -> String {
     )
 }
 
+/// `KillMode=mixed`: a stop asks only the supervisor to end, which asks the agent, which lets a
+/// gh that renews a sign-in finish. systemd kills what is left once the supervisor has ended.
 fn user_unit(exe: &str, args: &str, dir: &str) -> String {
     let slash = char::from(0x5c);
     let mut quoted = String::new();
@@ -364,6 +366,7 @@ Description=Proofkin agent
 WorkingDirectory={dir}
 ExecStart="{quoted}" {args}
 Restart=on-failure
+KillMode=mixed
 
 [Install]
 WantedBy=default.target

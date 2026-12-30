@@ -15,7 +15,7 @@ use crate::upgrade::Version;
 mod scheduler;
 mod supervisor;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 pub use supervisor::{Retry, run};
 

@@ -21,7 +21,7 @@ pub(super) struct GithubFound {
 
 /// Works [`GithubFound`] out for `profile`, on a refresh's blocking thread.
 fn github_found(profile: &Profile) -> GithubFound {
-    use crate::github::{RepoStore, gh_accounts, task_branches};
+    use crate::github::{RepoStore, task_branches};
     let repos = RepoStore::load(&profile.repos_path())
         .map(|store| store.repos)
         .unwrap_or_default();
@@ -34,15 +34,24 @@ fn github_found(profile: &Profile) -> GithubFound {
         found
     });
     GithubFound {
-        accounts: json!(gh_accounts()),
+        accounts: json!(kept_gh_accounts()),
         branches,
     }
+}
+
+/// The GitHub CLI's accounts for a refresh's work: the cards' refreshes for their age share gh's
+/// answer. A state made with it has [`forget_gh_accounts`] run before it catches up with a change.
+///
+/// [`forget_gh_accounts`]: crate::github::forget_gh_accounts
+pub(super) fn kept_gh_accounts() -> Vec<crate::gh_auth::GhAccount> {
+    crate::github::kept_gh_accounts(cached::age_limit(GITHUB_MAX_AGE))
 }
 
 /// `GET /api/github`'s kept state for `profile`.
 pub(super) fn github_cache(profile: &Profile) -> Cached<GithubFound> {
     let profile = profile.clone();
     Cached::new(GITHUB_MAX_AGE, move || github_found(&profile))
+        .before_catching_up(crate::github::forget_gh_accounts)
 }
 
 /// What `GET /api/tracker` needs slow work for (#3180): the trackers' details and the runs

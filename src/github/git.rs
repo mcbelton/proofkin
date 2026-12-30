@@ -59,21 +59,26 @@ fn no_hooks_path() -> String {
     }
 }
 
-/// Whether git with `args` only reads or changes the clone, so needs no token. One that isn't
-/// known gets it.
-fn stays_local(args: &[&str]) -> bool {
+fn subcommand<'a>(args: &[&'a str]) -> &'a str {
     let mut words = args;
     while let ["-c", _, rest @ ..] = words {
         words = rest;
     }
+    words.first().copied().unwrap_or_default()
+}
+
+/// Whether git with `args` only reads or changes the clone, so needs no token. One that isn't
+/// known gets it.
+fn stays_local(args: &[&str]) -> bool {
     matches!(
-        words.first().copied().unwrap_or_default(),
+        subcommand(args),
         "add"
             | "branch"
             | "cat-file"
             | "check-ref-format"
             | "commit"
             | "init"
+            | "log"
             | "notes"
             | "rev-list"
             | "rev-parse"
@@ -118,15 +123,11 @@ pub enum TaskBase {
 }
 
 impl GithubCredentials {
-    /// git configuration (through the environment) that authenticates to the host with the
-    /// token as it is now, for one git command, and runs none of the repository's hooks: a
-    /// clone's `.git/hooks` or its `core.hooksPath` folder (husky's, lefthook's) would
-    /// otherwise run on a fast-forward or a push, with the token in their environment (#2523).
-    pub(crate) async fn git_env(&self) -> Result<Vec<(String, String)>> {
-        Ok(self.git_env_with(&self.token().await?))
-    }
-
-    fn git_env_with(&self, token: &str) -> Vec<(String, String)> {
+    /// git configuration (through the environment) that authenticates to the host with `token`,
+    /// for one git command, and runs none of the repository's hooks: a clone's `.git/hooks` or
+    /// its `core.hooksPath` folder (husky's, lefthook's) would otherwise run on a fast-forward
+    /// or a push, with the token in their environment (#2523).
+    pub(crate) fn git_env_with(&self, token: &str) -> Vec<(String, String)> {
         let basic = data_encoding::BASE64.encode(format!("x-access-token:{token}").as_bytes());
         vec![
             ("GIT_TERMINAL_PROMPT".into(), "0".into()),
@@ -162,14 +163,7 @@ impl GithubCredentials {
     ) -> Result<String> {
         // Like PROOFKIN_GH, PROOFKIN_GIT can select a fake in integration tests.
         let git = crate::profile::env_setting_os("GIT").unwrap_or_else(|| "git".into());
-        // Read for each try: a token can expire while an earlier one ran or waited.
-        let env = async || {
-            if stays_local(args) {
-                return Ok(local_git_env());
-            }
-            self.git_env().await
-        };
-        retry_git(args, retry_delays, || {
+        let run = |env: Vec<(String, String)>| {
             let mut cmd = Command::new(&git);
             if let Some(dir) = dir {
                 cmd.arg("-C").arg(dir);
@@ -178,10 +172,35 @@ impl GithubCredentials {
             for var in INHERITED_CREDENTIAL_VARS {
                 cmd.env_remove(var);
             }
-            let env = env();
-            async move { cmd.envs(env.await?).output().await.context("running git") }
+            cmd.envs(env);
+            async move { cmd.output().await.context("running git") }
+        };
+        let run = &run;
+        // The token is read for each try: it can expire while an earlier one ran or waited.
+        retry_git(args, retry_delays, || async move {
+            // A fast-forward itself is local. Only a filter that fetches the files it checks
+            // out (Git LFS) uses the token, so it goes on without one.
+            let local =
+                stays_local(args) || (subcommand(args) == "merge" && self.token().await.is_err());
+            if local {
+                return run(local_git_env()).await;
+            }
+            self.with_git_env(run).await
         })
         .await
+    }
+
+    /// What the git command that `run` runs with the environment [`Self::git_env_with`] says,
+    /// run once more with a new token if the host refused the first ([`GithubCredentials::call`]).
+    pub(crate) async fn with_git_env<Fut>(
+        &self,
+        mut run: impl FnMut(Vec<(String, String)>) -> Fut,
+    ) -> Result<std::process::Output>
+    where
+        Fut: Future<Output = Result<std::process::Output>>,
+    {
+        self.call(git_token_refused, |token| run(self.git_env_with(&token)))
+            .await
     }
 
     /// The https URL of `slug` on this account's host.
@@ -783,6 +802,21 @@ impl GithubCredentials {
     }
 }
 
+/// Whether git's host refused the token of the git command that gave `out`. With no prompt, git
+/// then says it can't ask for another user or password.
+fn git_token_refused(out: &std::process::Output) -> bool {
+    let said = String::from_utf8_lossy(&out.stderr);
+    !out.status.success()
+        && [
+            "Authentication failed",
+            "could not read Username",
+            "could not read Password",
+            "returned error: 401",
+        ]
+        .iter()
+        .any(|refusal| said.contains(refusal))
+}
+
 /// Runs git (`attempt`) with `args`, and runs it again after each refusal that passes
 /// ([`push_retry_reason`]), first waiting each of `retry_delays` seconds in turn; without
 /// `retry_delays`, it runs git once.
@@ -1064,6 +1098,39 @@ mod tests {
         let hooks = format!("core.hooksPath={}", hook.parent().unwrap().display());
         git(&["-c", &hooks, "merge", "-q", "--ff-only", "next"]);
         assert!(mark.exists(), "plain git didn't run the post-merge hook");
+    }
+
+    /// A clone's history and its fast-forward to what was fetched need nothing of gh.
+    #[tokio::test]
+    async fn a_clone_is_read_and_fast_forwarded_when_gh_gives_no_token() {
+        let folder = tempfile::tempdir().unwrap();
+        let gh = crate::gh_auth::GhCli::with_program(folder.path().join("missing"), Vec::new())
+            .with_locks(folder.path().join("locks"));
+        let creds = GithubCredentials {
+            user: "octo".into(),
+            host: "github.com".into(),
+            token: AccountToken::Gh(gh),
+        };
+        assert!(creds.token().await.is_err());
+        let dir = folder.path().join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let git = async |args: &[&str]| creds.git(Some(&dir), args).await.unwrap();
+        let commit = async |message: &str| {
+            let author = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            let commit = ["-c", "commit.gpgsign=false", "commit", "-q"];
+            let how = ["--allow-empty", "-m", message];
+            git(&[&author[..], &commit[..], &how[..]].concat()).await
+        };
+        git(&["init", "-q"]).await;
+        commit("start").await;
+        git(&["branch", "base"]).await;
+        commit("next").await;
+        git(&["branch", "next"]).await;
+        git(&["symbolic-ref", "HEAD", "refs/heads/base"]).await;
+
+        git(&["merge", "-q", "--ff-only", "next"]).await;
+        let log = git(&["log", "--format=%s"]).await;
+        assert_eq!(log.lines().collect::<Vec<_>>(), ["next", "start"]);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! Runs under way keep the CLI they are on, which ends with the last of them.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -95,6 +96,11 @@ pub(super) fn refuses_credentials(error: &copilot_sdk::Error) -> bool {
         || text.contains("credentials may be expired or invalid")
 }
 
+/// [`refuses_credentials`], of what a request failed with.
+pub(super) fn credentials_refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref().is_some_and(refuses_credentials)
+}
+
 /// The options that resume session `id` with those a new one would get.
 pub(super) fn resume_options(id: SessionId, new: CreateSessionOptions) -> ResumeSessionOptions {
     let mut options = ResumeSessionOptions::new(id);
@@ -110,14 +116,30 @@ pub(super) fn resume_options(id: SessionId, new: CreateSessionOptions) -> Resume
     options
 }
 
-/// Whether the resumed `session` has its task's message already.
-pub(super) async fn was_asked(session: &Session) -> bool {
-    let events = session.get_raw_events().await.unwrap_or_default();
-    events.iter().any(|event| event["type"] == "user.message")
+/// How often the history of a resumed session is asked for before its run fails.
+const HISTORY_TRIES: usize = 3;
+const HISTORY_RETRY: Duration = Duration::from_millis(200);
+
+/// Whether the resumed `session` has its task's message already. An error doesn't say that it
+/// hasn't: sent again, the task could do its work twice.
+pub(super) async fn was_asked(session: &Session) -> Result<bool> {
+    let mut tries = 1;
+    loop {
+        match session.get_raw_events().await {
+            Ok(events) => return Ok(events.iter().any(|event| event["type"] == "user.message")),
+            Err(_) if tries < HISTORY_TRIES => {
+                tries += 1;
+                tokio::time::sleep(HISTORY_RETRY).await;
+            }
+            Err(error) => {
+                return Err(error).context("reading what the resumed Copilot session was asked");
+            }
+        }
+    }
 }
 
 /// Says why the GitHub CLI didn't give the token (`why`) before a request that failed.
-pub(in crate::llm) fn note_unread(why: Option<&anyhow::Error>) {
+fn note_unread(why: Option<&anyhow::Error>) {
     if let Some(why) = why {
         eprintln!("  copilot: its token couldn't be read from the GitHub CLI again: {why:#}");
     }
@@ -129,6 +151,21 @@ enum NoOther {
     NotFromGh,
     Unread(anyhow::Error),
     NotStarted(anyhow::Error),
+}
+
+impl NoOther {
+    /// `error`, the refusal of the credentials, with why nothing goes on on another CLI.
+    fn told_with(self, error: anyhow::Error) -> anyhow::Error {
+        let (what, why) = match self {
+            Self::NotFromGh => return error,
+            Self::Unread(why) => ("its token couldn't be read from the GitHub CLI again", why),
+            Self::NotStarted(why) => (
+                "no other CLI started with the token the GitHub CLI gives now",
+                why,
+            ),
+        };
+        anyhow!("{error:#} ({what}: {why:#})")
+    }
 }
 
 impl SdkExecutor {
@@ -165,9 +202,7 @@ impl SdkExecutor {
     /// Its Copilot CLI for a new run: another one if it is frozen, or if the GitHub CLI gives
     /// another token than it started with. If gh gives none, the CLI stays, and why comes with
     /// it, to be told if the run fails.
-    pub(in crate::llm) async fn current_copilot(
-        &self,
-    ) -> Result<(Arc<CopilotBackend>, Option<anyhow::Error>)> {
+    async fn current_copilot(&self) -> Result<(Arc<CopilotBackend>, Option<anyhow::Error>)> {
         let current = self.working_copilot().await?;
         let Some(source) = &self.copilot_source else {
             return Ok((current, None));
@@ -202,6 +237,9 @@ impl SdkExecutor {
         let current = copilot.get();
         let usable =
             !current.is_frozen() && refused.is_none_or(|refused| !Arc::ptr_eq(refused, &current));
+        if let Some(refused) = refused {
+            crate::gh_auth::refused(&refused.token);
+        }
         // Read only now: a token from before the wait may be older than the current CLI's.
         let creds = match source.gh_credentials().await {
             Ok(Some(creds)) => creds,
@@ -218,6 +256,31 @@ impl SdkExecutor {
         *copilot.current.write().unwrap() = next.clone();
         eprintln!("  copilot: started another CLI with the token the GitHub CLI gives now");
         Ok(next)
+    }
+
+    /// What `ask` gets of its Copilot CLI for a new run or for its owner: asked once more of
+    /// another one if GitHub refuses the CLI's credentials. If it refuses the other's too, it
+    /// fails as it did at first.
+    pub(in crate::llm) async fn ask_copilot<T, F>(
+        &self,
+        ask: impl Fn(Arc<CopilotBackend>) -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let (copilot, unread) = self.current_copilot().await?;
+        let error = match ask(copilot.clone()).await {
+            Err(error) if credentials_refused(&error) => error,
+            answered => return answered.inspect_err(|_| note_unread(unread.as_ref())),
+        };
+        let next = match Box::pin(self.replace_copilot(Some(&copilot))).await {
+            Ok(next) => next,
+            Err(none) => return Err(none.told_with(error)),
+        };
+        match ask(next).await {
+            Err(again) if credentials_refused(&again) => Err(error),
+            answered => answered,
+        }
     }
 
     /// Runs `task` on its Copilot CLI, and goes on once on another one if GitHub refuses the
@@ -257,16 +320,7 @@ impl SdkExecutor {
         };
         let next = match Box::pin(self.replace_copilot(Some(&copilot))).await {
             Ok(next) => next,
-            Err(NoOther::NotFromGh) => return Err(error),
-            Err(NoOther::NotStarted(why)) => {
-                eprintln!("  copilot: no other CLI started for a run it refused: {why:#}");
-                return Err(error);
-            }
-            Err(NoOther::Unread(why)) => {
-                return Err(anyhow!(
-                    "{error:#} (its token couldn't be read from the GitHub CLI again: {why:#})"
-                ));
-            }
+            Err(none) => return Err(none.told_with(error)),
         };
         // The refused CLI ends once no other run is on it.
         drop(copilot);
@@ -287,15 +341,14 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use serde_json::json;
 
     use super::*;
     use crate::gh_auth::GhCli;
     use crate::gh_auth::expiring_gh::ExpiringGh;
-    use crate::llm::copilot::fake_cli::{FakeCli, GitHub, HOLDS, SEES};
+    use crate::llm::copilot::fake_cli::{FakeCli, GitHub, HOLDS, SEES, SEES_TOO};
     use crate::llm::{Access, Executor};
 
     const HOST: &str = "github.com";
@@ -311,6 +364,8 @@ mod tests {
         folder: PathBuf,
         /// The tokens of the CLIs it started, in order.
         started: Mutex<Vec<String>>,
+        /// Whether none starts any more.
+        broken: AtomicBool,
     }
 
     #[async_trait]
@@ -335,6 +390,9 @@ mod tests {
         }
 
         async fn start(&self, creds: CopilotCredentials) -> Result<CopilotBackend> {
+            if self.broken.load(Ordering::SeqCst) {
+                bail!("the Copilot CLI is gone");
+            }
             self.started.lock().unwrap().push(creds.token.clone());
             // Long enough that runs that need another CLI at once would each start one.
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -360,7 +418,9 @@ mod tests {
             let gh = ExpiringGh::new(dir.path());
             gh.sign_in(HOST, LOGIN, lifetime);
             let (program, prefix) = gh.command();
-            let cli = GhCli::with_program(program, prefix).with_locks(gh.locks());
+            let cli = GhCli::with_program(program, prefix)
+                .with_locks(gh.locks())
+                .with_reuse(std::time::Duration::ZERO);
             let folder = dir.path().join("work");
             std::fs::create_dir(&folder).unwrap();
             let github = GitHub::default();
@@ -369,6 +429,7 @@ mod tests {
                 github: github.clone(),
                 folder,
                 started: Mutex::default(),
+                broken: AtomicBool::default(),
             });
             let executor = SdkExecutor::with_source(source.clone()).await;
             Self {
@@ -407,6 +468,15 @@ mod tests {
         fn expire(&self) {
             self.github.refuse(&self.token());
             self.gh.pass(HOUR);
+        }
+
+        /// Signs in again once the first CLI was asked for a session or the models `times`
+        /// times, and lets go what GitHub holds.
+        async fn sign_in_after(&self, times: usize) {
+            let first = self.started()[0].clone();
+            until(|| self.github.opened(&first).len() == times).await;
+            self.gh.sign_in(HOST, LOGIN, None);
+            self.github.let_go();
         }
     }
 
@@ -503,6 +573,91 @@ mod tests {
         assert_eq!(ran.unwrap(), "done");
         assert_eq!(agent.github.opened(&agent.token()), ["session.create"]);
         assert_eq!(agent.github.asked().len(), 1);
+    }
+
+    /// A resumed session whose history can't be read may have the task already.
+    #[tokio::test]
+    async fn a_resumed_run_gets_its_task_again_only_if_its_history_says_it_hasnt_it() {
+        for (failures, goes_on) in [(1, true), (usize::MAX, false)] {
+            let agent = Agent::new(Some(HOUR), true).await;
+            let renew = async {
+                until(|| agent.github.asked().len() == 1).await;
+                agent.github.fail_histories(failures);
+                agent.expire();
+                agent.github.let_go();
+            };
+            let prompt = format!("mend the roof {HOLDS}");
+            let (ran, ()) = tokio::join!(agent.run(&prompt), renew);
+            let asked = agent.github.asked();
+            if goes_on {
+                assert_eq!(ran.unwrap(), "done");
+                assert_eq!(asked.len(), 2);
+                assert_eq!(asked[1].prompt, GO_ON);
+            } else {
+                let error = format!("{:#}", ran.unwrap_err());
+                let told = "reading what the resumed Copilot session was asked: ";
+                assert!(error.starts_with(told), "{error}");
+                assert_eq!(asked.len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_refused_once_the_model_ran_at_its_own_effort_is_recovered() {
+        let agent = Agent::new(None, true).await;
+        agent.github.refuse_efforts();
+        agent.github.refuse_sessions(&agent.token());
+        let mut task = LlmTask::new(Provider::Copilot, "paint the door");
+        task.effort = Some("high".to_owned());
+        let ctx = TaskContext::new(Access::ReadOnly, agent.folder());
+        let (ran, ()) = tokio::join!(agent.executor.execute(&task, &ctx), agent.sign_in_after(2));
+        assert_eq!(ran.unwrap().output, "done");
+        assert_eq!(agent.started().len(), 2);
+        assert_eq!(agent.github.asked().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_run_says_why_no_other_cli_started() {
+        let agent = Agent::new(None, true).await;
+        agent.github.refuse(&agent.token());
+        agent.source.broken.store(true, Ordering::SeqCst);
+        let told = "no other CLI started with the token the GitHub CLI gives now";
+        assert_eq!(
+            agent.fails("try").await,
+            format!("{REFUSED} ({told}: the Copilot CLI is gone)")
+        );
+        assert_eq!(agent.github.asked().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_token_refused_for_the_models_is_recovered_once() {
+        // For the owner's list.
+        let agent = Agent::new(None, true).await;
+        agent.github.refuse(&agent.token());
+        let (models, ()) = tokio::join!(agent.executor.copilot_models(), agent.sign_in_after(1));
+        let models: Vec<_> = models.unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(models, [SEES, SEES_TOO]);
+        assert_eq!(agent.started().len(), 2);
+
+        // To see whether a run's model takes its images.
+        let agent = Agent::new(None, true).await;
+        agent.github.refuse(&agent.token());
+        let mut task = LlmTask::new(Provider::Copilot, "look");
+        task.model = Some(SEES_TOO.to_owned());
+        task.images = crate::llm::images::tests::sent();
+        let ctx = TaskContext::new(Access::ReadOnly, agent.folder());
+        let (ran, ()) = tokio::join!(agent.executor.execute(&task, &ctx), agent.sign_in_after(1));
+        let output = ran.unwrap().output;
+        assert!(output.starts_with("done: I was given"), "{output}");
+        assert_eq!(agent.started().len(), 2);
+
+        // Refused again, as gh has no other token.
+        let agent = Agent::new(None, true).await;
+        agent.github.refuse(&agent.token());
+        agent.github.let_go();
+        let error = format!("{:#}", agent.executor.copilot_models().await.unwrap_err());
+        assert!(error.contains("Authorization error"), "{error}");
+        assert_eq!(agent.started().len(), 2);
     }
 
     /// The images of a run that starts again on another CLI are still there for its model.

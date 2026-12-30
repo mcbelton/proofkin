@@ -626,7 +626,7 @@ impl ChooseJob {
     /// The head, the peer to ask if any, and why none is asked yet.
     async fn run(self) -> anyhow::Result<Chosen> {
         let hub = match boss_hub(&self.profile, &self.host, &self.slug).await? {
-            BossHub::Account(hub) => hub,
+            BossHub::Account(hub) => *hub,
             // The card names each peer that approves there, proven or not, and why it asks none.
             BossHub::NoAccount(why) => {
                 return Ok(Chosen {
