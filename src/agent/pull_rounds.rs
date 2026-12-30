@@ -9543,6 +9543,76 @@ mod tests {
         }
     }
 
+    /// Issue #4476: work too large to hand on, of a round a failed sign-in stopped, is still here
+    /// for its step once an upgrade restarted the agent, for a day.
+    #[tokio::test]
+    async fn work_too_large_to_hand_on_outlives_its_agents_restart() {
+        const URL: &str = "https://github.com/acme/app/pull/7";
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::open_in(home.path(), "w1").unwrap();
+        let start = || async {
+            let mut config = crate::agent::tests::local_peer("w1");
+            config.upgrade_profile = Some(profile.clone());
+            crate::agent::Agent::bind(config).await.unwrap().0
+        };
+        let requester = SecretKey::generate().public();
+        let round = crate::pulls::MovedRound {
+            head: "a".repeat(40),
+            patch: "+a line\n".repeat(crate::worktree::MAX_PATCH_BYTES / 8 + 1),
+            ..Default::default()
+        };
+        let leave = |agent: &crate::agent::Agent| {
+            let asks = PullAsks::default();
+            *asks.handed.lock().unwrap() = Some(("w1".to_owned(), round.clone()));
+            let pull = crate::pulls::retry::PullRef {
+                number: 7,
+                url: URL.to_owned(),
+            };
+            let step = (pull, Arc::default(), Arc::new(asks));
+            let inner = &agent.inner;
+            inner
+                .served
+                .lock()
+                .unwrap()
+                .pulls
+                .insert((requester, 7), step);
+            assert!(
+                inner
+                    .pull_asks(&requester, 7)
+                    .unwrap()
+                    .moved_round()
+                    .is_none()
+            );
+            inner.keep_round_left(&requester, 7, None);
+        };
+
+        let before = start().await;
+        leave(&before);
+        before.shutdown().await;
+        let after = start().await;
+        let other = SecretKey::generate().public();
+        assert!(after.inner.round_left(&other, URL).is_none());
+        let left = after.inner.round_left(&requester, URL);
+        assert!(left.is_some_and(|left| left == round));
+        assert!(
+            after.inner.round_left(&requester, URL).is_none(),
+            "taken once"
+        );
+
+        leave(&after);
+        after.shutdown().await;
+        for file in std::fs::read_dir(profile.dir.join("rounds-left")).unwrap() {
+            let path = file.unwrap().path();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            let day = Duration::from_secs(24 * 3600);
+            file.set_modified(std::time::SystemTime::now() - day)
+                .unwrap();
+        }
+        let later = start().await;
+        assert!(later.inner.round_left(&requester, URL).is_none());
+        later.shutdown().await;
+    }
+
     /// Issue #4476: when git can't read what a round a failed sign-in stopped had changed, its
     /// worktree stays with that, the round stays here and says so, and its next try waits rather
     /// than start over. Once git can read it, that try goes on with the changes and the worktree
@@ -9574,9 +9644,22 @@ mod tests {
             inner.kept_can_be_read(&fx.requester, 7, &fx.head, Some("CI / build"))
         };
         let waits = ready().unwrap_err();
-        assert!(waits.is::<MachineStop>(), "{waits:#}");
         assert!(waits.to_string().contains(&kept.display().to_string()));
         assert!(kept.exists());
+        // However long that lasts, it uses no try and its requester still hears why it is here.
+        for _ in 0..5 {
+            assert!(retry.put_off(&waits, crate::pulls::maintenance::RETRY_DELAYS));
+            assert!(!retry.done && !retry.stops_exhausted() && retry.already_tried());
+            let wait = retry.scheduled();
+            assert!(wait.message().contains("without using a try"));
+            fx.asks.waits_for_sign_in(wait.sign_in());
+            assert_eq!(fx.asks.sign_in.lock().unwrap().as_ref(), Some(&told));
+        }
+        // Its requester says the sign-in works at each of its looks: that wakes the step once.
+        fx.asks.sign_in_works(told.at);
+        assert_eq!(fx.asks.take_signed_in().as_ref(), Some(&told));
+        fx.asks.sign_in_works(told.at);
+        assert!(fx.asks.take_signed_in().is_none());
 
         std::fs::remove_file(&lock).unwrap();
         ready().unwrap();

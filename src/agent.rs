@@ -876,11 +876,9 @@ impl PeerInfo {
     }
 
     /// Whether `provider`'s sign-in failed there and no task of the provider's has succeeded
-    /// since (#4476).
+    /// since (#4476), with no other model there that does its work.
     pub fn signed_out(&self, provider: Provider) -> bool {
-        self.refusals
-            .iter()
-            .any(|refusal| refusal.sign_in && refusal.provider == provider)
+        self.refusals.iter().any(|refusal| refusal.stops(provider))
     }
 
     pub fn older_than_boss(&self) -> bool {
@@ -1303,8 +1301,9 @@ struct PullAsks {
     /// How the sign-in of its rounds' model provider last went, once one failed (#4476): each
     /// progress it reports says so.
     sign_in: Mutex<Option<crate::protocol::RoundSignIn>>,
-    /// When the failed sign-in its requester says works again failed (#4476).
-    signed_in: Mutex<Option<u64>>,
+    /// When the failed sign-in its requester says works again failed (#4476), and whether a
+    /// look of the step has taken that in.
+    signed_in: Mutex<Option<(u64, bool)>>,
     /// Report only, never permissions: the grants to include in the step's signed output.
     round_grants: Mutex<Vec<String>>,
     /// Whether `round_grants` has those of the rounds before this step moved here or its agent

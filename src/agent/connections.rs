@@ -2551,8 +2551,7 @@ async fn run_connection(
                             fallback: evidence
                                 .as_ref()
                                 .filter(|_| verified)
-                                .and_then(|e| e.fallback.as_ref())
-                                .map(|fallback| fallback.to.provider),
+                                .and_then(|e| e.fallback.as_ref()),
                         };
                         (ok || !refused)
                             .then(|| inner.sign_in_answered(peer_id, &name, task_id, &answer))

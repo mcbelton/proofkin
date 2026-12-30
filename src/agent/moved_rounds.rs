@@ -7,7 +7,7 @@
 //! model provider's sign-in failed here (#4476), until its requester moves the step.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use super::{Inner, PullAsks};
 use crate::llm::Provider;
 use crate::llm::policy::Workspace;
 use crate::protocol::RoundSignIn;
-use crate::pulls::maintenance::{CommentUpdates, MachineStop};
+use crate::pulls::maintenance::{CommentUpdates, UnreadStop};
 use crate::pulls::{MovedRound, Opened, RoundRequest};
 use crate::worktree::{Handover, MAX_PATCH_BYTES, Worktree};
 
@@ -284,10 +284,15 @@ impl PullAsks {
     }
 
     /// Its requester says the sign-in that failed here at `at` works again (#4476): the step's
-    /// next look, now, goes on with the rounds that wait for it. Nothing for any other failure.
+    /// next look, now, goes on with the rounds that wait for it. Nothing for any other failure,
+    /// nor when it says so again, as it does while a round still can't read its changes.
     pub(super) fn sign_in_works(&self, at: u64) {
-        if self.waits_since(at).is_some() {
-            *self.signed_in.lock().unwrap() = Some(at);
+        if self.waits_since(at).is_none() {
+            return;
+        }
+        let mut signed_in = self.signed_in.lock().unwrap();
+        if signed_in.is_none_or(|(known, _)| known != at) {
+            *signed_in = Some((at, false));
             self.wake.notify_one();
         }
     }
@@ -295,7 +300,12 @@ impl PullAsks {
     /// The failed sign-in its requester said works again since the step's last look, unless
     /// one failed after that.
     pub(super) fn take_signed_in(&self) -> Option<RoundSignIn> {
-        let at = self.signed_in.lock().unwrap().take()?;
+        let at = {
+            let mut signed_in = self.signed_in.lock().unwrap();
+            let (at, taken) = signed_in.as_mut().filter(|(_, taken)| !*taken)?;
+            *taken = true;
+            *at
+        };
         self.waits_since(at)
     }
 
@@ -336,24 +346,69 @@ impl PullAsks {
 /// it is kept.
 pub(super) type RoundsLeft = HashMap<(EndpointId, String), (Instant, MovedRound)>;
 
-/// How long a round is kept in [`RoundsLeft`].
+/// How long a round is kept in [`RoundsLeft`], and in the profile ([`SavedRounds`]).
 const KEEP_LEFT: Duration = Duration::from_secs(24 * 3600);
+
+/// The rounds of [`RoundsLeft`] in the folder of an agent's profile, a file each: an upgrade
+/// restarts the agent while a round waits for its sign-in, and the step that comes back then
+/// has no other copy of work too large to hand on.
+struct SavedRounds(PathBuf);
+
+impl SavedRounds {
+    fn path(&self, id: &EndpointId, url: &str) -> PathBuf {
+        let name = crate::evidence::sha256_hex(format!("{id} {url}").as_bytes());
+        self.0.join(format!("{name}.json"))
+    }
+
+    fn save(&self, id: &EndpointId, url: &str, round: &MovedRound) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(round)?;
+        crate::store::write_atomic_private(&self.path(id, url), &bytes)
+    }
+
+    /// The round saved for `id`'s step on pull request `url`. Taken once.
+    fn take(&self, id: &EndpointId, url: &str) -> anyhow::Result<Option<MovedRound>> {
+        let path = self.path(id, url);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        std::fs::remove_file(&path)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Removes the files older than [`KEEP_LEFT`].
+    fn drop_old(&self) {
+        let old = |path: &Path| {
+            let saved = path.metadata().and_then(|file| file.modified());
+            saved.is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= KEEP_LEFT))
+        };
+        for file in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
+            if old(&file.path()) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+    }
+}
 
 impl Inner {
     /// What step `task_id`'s round, waiting here for a sign-in that failed, hands on as the
     /// step stops (#4476) stays here too: its requester may never hear of it, and work too
     /// large to hand on goes nowhere, even when its round hadn't started again. `moved` is what
     /// it hands on. The step goes on with it if it comes back without it (see
-    /// [`Self::round_left`]).
+    /// [`Self::round_left`]), also once this agent restarted.
     pub(super) fn keep_round_left(
         &self,
         id: &EndpointId,
         task_id: u64,
         moved: Option<&MovedRound>,
     ) {
-        let served = self.served.lock().unwrap();
-        let Some((pull, _, asks)) = served.pulls.get(&(*id, task_id)) else {
-            return;
+        let (url, asks) = {
+            let served = self.served.lock().unwrap();
+            let Some((pull, _, asks)) = served.pulls.get(&(*id, task_id)) else {
+                return;
+            };
+            (pull.url.clone(), Arc::clone(asks))
         };
         let too_large = asks
             .untaken()
@@ -366,23 +421,50 @@ impl Inner {
             .cloned()
             .or_else(|| asks.left_round(Handover::take_here))
             .or(too_large);
+        let round = round.map(|round| MovedRound {
+            pending: None,
+            ..round
+        });
+        if let Some(saved) = self.saved_rounds() {
+            saved.drop_old();
+            if let Some(round) = &round
+                && let Err(error) = saved.save(id, &url, round)
+            {
+                eprintln!("could not keep the changes of {url}'s round for a restart: {error:#}");
+            }
+        }
         let mut left = self.rounds_left.lock().unwrap();
         left.retain(|_, (since, _)| since.elapsed() < KEEP_LEFT);
         if let Some(round) = round {
-            let round = MovedRound {
-                pending: None,
-                ..round
-            };
-            left.insert((*id, pull.url.clone()), (Instant::now(), round));
+            left.insert((*id, url), (Instant::now(), round));
         }
+    }
+
+    /// Where the rounds left here outlive this agent's restart: none without a profile it
+    /// upgrades with, as no upgrade restarts it then.
+    fn saved_rounds(&self) -> Option<SavedRounds> {
+        let profile = self.upgrades.profile.as_ref()?;
+        Some(SavedRounds(profile.dir.join("rounds-left")))
     }
 
     /// The round of pull request `url` that `id`'s step left here ([`Self::keep_round_left`]).
     /// Taken once.
     pub(super) fn round_left(&self, id: &EndpointId, url: &str) -> Option<MovedRound> {
-        let mut left = self.rounds_left.lock().unwrap();
-        let (since, round) = left.remove(&(*id, url.to_owned()))?;
-        (since.elapsed() < KEEP_LEFT).then_some(round)
+        let saved = self.saved_rounds().and_then(|saved| {
+            saved.drop_old();
+            saved.take(id, url).unwrap_or_else(|error| {
+                eprintln!("could not read the changes kept of {url}'s round: {error:#}");
+                None
+            })
+        });
+        let left = self
+            .rounds_left
+            .lock()
+            .unwrap()
+            .remove(&(*id, url.to_owned()));
+        left.filter(|(since, _)| since.elapsed() < KEEP_LEFT)
+            .map(|(_, round)| round)
+            .or(saved)
     }
 
     /// What the requester of pull request step `task_id` asked of it, while it follows its
@@ -413,7 +495,9 @@ impl Inner {
 
     /// Stops the try of step `task_id`'s round on `head` (the CI fix of `check`, or a review
     /// round) while what its last try here kept can't be read: starting over would lose it
-    /// (#4476). [`Inner::carry_round`] goes on with it once it can be.
+    /// (#4476). The round waits without using a try, and its requester still hears of the
+    /// failed sign-in that try stopped for. [`Inner::carry_round`] goes on with it once it can
+    /// be read.
     pub(super) fn kept_can_be_read(
         &self,
         id: &EndpointId,
@@ -421,18 +505,22 @@ impl Inner {
         head: &str,
         check: Option<&str>,
     ) -> anyhow::Result<()> {
-        let unread = self
-            .pull_asks(id, task_id)
-            .and_then(|asks| asks.unread_round(head, check));
-        match unread {
-            Some(path) => Err(MachineStop(format!(
+        let Some(asks) = self.pull_asks(id, task_id) else {
+            return Ok(());
+        };
+        let Some(path) = asks.unread_round(head, check) else {
+            return Ok(());
+        };
+        let sign_in = asks.sign_in.lock().unwrap().clone();
+        Err(UnreadStop {
+            why: format!(
                 "git can't read what the last try changed, which is kept in {}: make that folder \
                  readable again, or remove it to start over",
                 path.display()
-            ))
-            .into()),
-            None => Ok(()),
+            ),
+            sign_in: sign_in.filter(|sign_in| sign_in.failed),
         }
+        .into())
     }
 
     /// Readies `wt` for pull request step `task_id`'s round (`round`, as its card names it) on

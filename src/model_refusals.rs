@@ -280,6 +280,10 @@ pub struct Refusal {
     /// end, since only a sign-in ends it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sign_in: bool,
+    /// The peer's deployment did the work on another model its release passed (#4476), so it is
+    /// warned about but still gets the provider's work.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub falls_back: bool,
 }
 
 impl Refusal {
@@ -294,6 +298,7 @@ impl Refusal {
             at,
             until: at.saturating_add(wait.as_secs()),
             sign_in: false,
+            falls_back: false,
         }
     }
 
@@ -307,7 +312,13 @@ impl Refusal {
             at,
             until: at,
             sign_in: true,
+            falls_back: false,
         }
+    }
+
+    /// Whether it is a failed sign-in that keeps `provider`'s work from its peer.
+    pub fn stops(&self, provider: Provider) -> bool {
+        self.sign_in && !self.falls_back && self.provider == provider
     }
 
     /// Whether placement still skips its peer for the model at `now`: for a failed sign-in, for

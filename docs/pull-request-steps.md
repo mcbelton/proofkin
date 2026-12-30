@@ -1467,9 +1467,10 @@ ship after ok pr @alice:shop
   - Changes too large to hand on stay on the worker, and so does the round. If the step moved
     without the round's changes, its card says so and where they are (`w1 didn't hand on what
     its round changed and hadn't committed (3 files): it stays on w1 while its agent runs`).
-    That worker keeps them for up to a day, for the step if it comes back.
+    That worker keeps them for up to a day, also when an upgrade restarts it, for the step if it
+    comes back.
   - If the worker can't read what the round changed, it keeps the round's worktree, and the round
-    stays there until it can.
+    stays there until it can. It tries again every 30 minutes, without using a try.
   - A sign-in that fails while the round resolves a conflict with the base before its push stops
     the round the same way. It keeps the work it had checked, and its next try goes on from it.
   - A round you gave file permissions doesn't move: they are for that worker only. A round

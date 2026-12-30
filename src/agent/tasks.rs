@@ -2209,6 +2209,8 @@ Your task:
         // A last attempt whose run stopped at its provider's time limit while still at work
         // goes on once more (#2490): `going_past` runs it, `went_past` keeps it to once.
         let (mut going_past, mut went_past) = (false, false);
+        // Whether an attempt came to nothing but failed sign-ins (#4476): it isn't counted.
+        let mut only_signed_out = false;
         // What each attempt's model runs spent their time on, for the run ledger (#2470).
         let mut timings = crate::llm::timing::Attempts::default();
         // A fan-in's checks on the work it joins, by attempt, for its result (#2974).
@@ -2388,6 +2390,8 @@ Your task:
                 let said = format!("{error:#}");
                 crate::model_refusals::sign_in_failed(prompt.provider, &said, None, false)
             });
+            // Whether that is all the attempt came to, on every route it ran on.
+            only_signed_out = signed_out && (!goes_on || only_signed_out);
             let ran = match ran {
                 Ok(ran) => ran,
                 // Questions never retry or make workspace changes. Keep the error type for audit.
@@ -2424,6 +2428,9 @@ Your task:
                         },
                     );
                     let Some(next) = next else {
+                        if only_signed_out {
+                            used -= 1;
+                        }
                         stopped = Some(format!("the model's run stopped: {first}"));
                         reports.push(format!("{route}'s run failed: {why}"));
                         results.clear();
@@ -2536,7 +2543,7 @@ Your task:
                             .await;
                         continue;
                     }
-                    if signed_out && !goes_on {
+                    if only_signed_out {
                         used -= 1;
                     }
                     stopped = Some(if silent {

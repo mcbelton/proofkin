@@ -169,7 +169,7 @@ pub(super) fn signed_out<'a>(
 ) -> Option<&'a crate::model_refusals::Refusal> {
     peer.refusals
         .iter()
-        .find(|refusal| refusal.sign_in && refusal.provider == step.provider)
+        .find(|refusal| refusal.stops(step.provider))
         .filter(|_| step.runs_model())
 }
 
@@ -1936,6 +1936,11 @@ mod tests {
             "w1",
             "its Claude sign-in works"
         );
+        // A deployment that does Copilot's work on another model still gets it.
+        let mut covered = peers.clone();
+        covered[0].refusals[0].falls_back = true;
+        let copilot = parse("work #any:app do it");
+        assert_eq!(learned(&copilot, &covered, &squads, &history, &[]).0, "w1");
 
         let plain = parse("work #any:app do it");
         let error = choose_peer(

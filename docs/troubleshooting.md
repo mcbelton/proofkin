@@ -1537,7 +1537,9 @@ When a sign-in fails, the boss:
   peer refused.
 
 From v0.56.44, the worker doesn't try such a task again itself, whatever `attempts` it has left,
-and doesn't count the failed call as an attempt.
+and doesn't count the failed call as an attempt. A deployed agent whose release passed on another
+model goes on on that one ([agent factory](agent-factory.md)): the boss still warns of the failed
+sign-in, but doesn't skip the peer for it while the other model does the work.
 
 The warning ends when a task of that provider succeeds on that peer, or the model of a pull request
 step's round there answers. The boss keeps it only while it runs, so restarting the boss clears it

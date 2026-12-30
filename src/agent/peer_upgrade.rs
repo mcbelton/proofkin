@@ -261,7 +261,7 @@ pub struct UpgradeActivity {
 
 pub(super) struct Upgrades {
     pub(super) version: String,
-    profile: Option<Profile>,
+    pub(super) profile: Option<Profile>,
     updater: Option<Arc<dyn PeerUpdater>>,
     pub(super) work: Arc<RwLock<()>>,
     active: Arc<AsyncMutex<()>>,

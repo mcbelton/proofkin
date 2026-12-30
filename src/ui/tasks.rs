@@ -400,9 +400,8 @@ pub(super) fn start_task_with(
             // Nor to one whose sign-in to the provider failed (#4476): only a task sent to it by
             // name tries that again.
             let signed_out = |p: &PeerInfo| {
-                let failed = |refusal: &&crate::model_refusals::Refusal| {
-                    refusal.sign_in && refusal.provider == body.provider
-                };
+                let failed =
+                    |refusal: &&crate::model_refusals::Refusal| refusal.stops(body.provider);
                 let warning = p.refusals.iter().find(failed)?.warning(&p.name);
                 Some(format!(
                     "{warning}. Then send it a task by name: Auto skips it until one succeeds."

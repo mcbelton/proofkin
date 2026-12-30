@@ -468,10 +468,7 @@ pub(super) fn round_signed_out(provider: Provider, member: &PeerInfo) -> Option<
     } else {
         *member.capabilities.first()?
     };
-    member
-        .refusals
-        .iter()
-        .find(|refusal| refusal.sign_in && refusal.provider == runs)
+    member.refusals.iter().find(|refusal| refusal.stops(runs))
 }
 
 /// The members pull request step `step`, whose round moved to `member` for a failed sign-in,

@@ -681,6 +681,48 @@ async fn exhausting_the_passing_routes_keeps_the_first_error_and_reports_each_fa
     assert_eq!(entries[0].error.as_deref(), Some(first.as_str()));
 }
 
+const COPILOT_SIGNED_OUT: &str = "Copilot task failed: Authorization error. Your credentials may \
+                                  be expired or invalid. (Request ID: C0DE:1F2A:77AB)";
+
+/// #4476: a deployment that does a task on its release's next model, as the first one's sign-in
+/// failed, is warned about at the requester and still gets that provider's work.
+#[tokio::test]
+async fn a_fallback_from_a_failed_sign_in_still_warns_of_it() {
+    let model = Arc::new(SwitchingModel::new(COPILOT_SIGNED_OUT, None));
+    let w = world(routed(passing_pair()), model.clone()).await;
+    let done = w
+        .bob
+        .delegate_verified(w.worker.id(), copilot_task())
+        .await
+        .unwrap();
+    assert!(done.ok && done.verified, "{done:?}");
+    assert_eq!(model.called_routes(), passing_pair());
+    let worker = w.bob.peers().remove(0);
+    let warned: Vec<_> = worker
+        .refusals
+        .iter()
+        .map(|refusal| (refusal.provider, refusal.sign_in))
+        .collect();
+    assert_eq!(warned, [(Provider::Copilot, true)]);
+    assert!(!worker.signed_out(Provider::Copilot));
+}
+
+/// #4476: an attempt whose every route failed on its sign-in isn't counted; one that also failed
+/// for another reason is.
+#[tokio::test]
+async fn an_attempt_whose_every_route_is_signed_out_is_not_counted() {
+    for (claude, attempts) in [("Not logged in · Please run /login", 0), (CLAUDE_ERROR, 1)] {
+        let model = Arc::new(SwitchingModel::new(COPILOT_SIGNED_OUT, Some(claude)));
+        let w = world(routed(passing_pair()), model.clone()).await;
+        let task = copilot_task().with_checks(Vec::new(), Some(2));
+        let done = w.bob.delegate_verified(w.worker.id(), task).await.unwrap();
+        assert!(!done.ok && done.verified, "{done:?}");
+        assert_eq!(model.called_routes(), passing_pair());
+        assert_eq!(done.evidence.unwrap().attempts, attempts, "{claude}");
+        assert!(w.bob.peers()[0].signed_out(Provider::Copilot));
+    }
+}
+
 #[tokio::test]
 async fn a_timeout_retries_the_original_route_without_falling_back() {
     let timeout = "Copilot task failed: timed out after 1200s";

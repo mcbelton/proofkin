@@ -44,10 +44,29 @@ impl fmt::Display for SignInStop {
 
 impl std::error::Error for SignInStop {}
 
+/// What a round's last try kept can't be read yet (#4476): the round waits until it can be,
+/// however long that takes, rather than start over without it.
+#[derive(Debug, Clone)]
+pub(crate) struct UnreadStop {
+    pub(crate) why: String,
+    /// The failed sign-in that stopped that try, if one did: the round's requester still hears
+    /// of it, so that the round stays where that work is.
+    pub(crate) sign_in: Option<RoundSignIn>,
+}
+
+impl fmt::Display for UnreadStop {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for UnreadStop {}
+
 /// Whether `error` stopped a round's try for its machine: it stopped the try
-/// ([`MachineStop`]), or its model's sign-in failed there ([`SignInStop`]).
+/// ([`MachineStop`]), its model's sign-in failed there ([`SignInStop`]), or what its last try
+/// kept there can't be read ([`UnreadStop`]).
 pub(crate) fn stopped_here(error: &anyhow::Error) -> bool {
-    error.is::<MachineStop>() || error.is::<SignInStop>()
+    error.is::<MachineStop>() || error.is::<SignInStop>() || error.is::<UnreadStop>()
 }
 
 /// A review round's or CI fix's failure in its model's work or the checks of that work
@@ -88,6 +107,8 @@ pub(crate) enum Stop {
     Machine,
     /// The sign-in of its model's provider failed on this machine ([`SignInStop`]).
     SignIn(Provider),
+    /// What its last try kept can't be read yet ([`UnreadStop`]).
+    Unread,
     /// A call to GitHub kept failing for a moment through the call's own retries (#1588):
     /// GitHub's connection, a server error or a secondary rate limit.
     Github(Transient),
@@ -104,6 +125,9 @@ impl Stop {
         if let Some(stop) = error.downcast_ref::<SignInStop>() {
             return Some(Self::SignIn(stop.provider));
         }
+        if error.is::<UnreadStop>() {
+            return Some(Self::Unread);
+        }
         if error.is::<WorkFailed>() {
             return None;
         }
@@ -115,7 +139,7 @@ impl Stop {
     /// machine, whose error says what stopped it.
     pub(crate) fn gave_up(self) -> Option<String> {
         match self {
-            Self::Machine | Self::SignIn(_) => None,
+            Self::Machine | Self::SignIn(_) | Self::Unread => None,
             Self::Github(transient) => {
                 Some(format!("GitHub's connection kept failing ({transient})"))
             }
@@ -527,7 +551,8 @@ pub(crate) struct RetryWait {
     stop: Stop,
     /// It waits for a loaded machine, without counting a stop (#3365).
     loaded: bool,
-    /// The failed sign-in that stopped its try, for its requester (#4476).
+    /// The failed sign-in that stopped its try, or the one whose work it can't read yet, for
+    /// its requester (#4476).
     sign_in: Option<RoundSignIn>,
 }
 
@@ -557,6 +582,11 @@ impl RetryWait {
             ),
             Stop::SignIn(_) => format!(
                 "waiting for a sign-in: trying again at {at} UTC, without using a try: {}",
+                self.why,
+            ),
+            Stop::Unread => format!(
+                "waiting for its last try's changes: trying again at {at} UTC, without using a \
+                 try: {}",
                 self.why,
             ),
             Stop::Github(_) => format!(
@@ -761,7 +791,7 @@ impl RetryRound {
             || self
                 .wait
                 .as_ref()
-                .is_some_and(|wait| wait.sign_in.is_some())
+                .is_some_and(|wait| wait.sign_in.is_some() || wait.stop == Stop::Unread)
     }
 
     /// Puts the round off after its try failed with `error`, when that stopped the try before
@@ -769,8 +799,9 @@ impl RetryRound {
     /// are three tries in all: the first try and two delayed retries. A try whose check timed
     /// out on a loaded machine ([`Self::loaded`]) waits for the machine instead, without
     /// counting toward them, [`LOAD_WAITS`] times at most (#3365). One whose model's sign-in
-    /// failed ([`SignInStop`]) waits the last of `delays` and never counts (#4476). False when
-    /// `error` isn't a stop, or once every try stopped: then the round is done.
+    /// failed ([`SignInStop`]), or that can't read what the last one kept ([`UnreadStop`]),
+    /// waits the last of `delays` and never counts (#4476). False when `error` isn't a stop, or
+    /// once every try stopped: then the round is done.
     pub(crate) fn put_off(&mut self, error: &anyhow::Error, delays: [Duration; 2]) -> bool {
         let loaded = self.loaded.take();
         let Some(stop) = Stop::of(error) else {
@@ -789,7 +820,8 @@ impl RetryRound {
             too_large: false,
             unread: false,
         });
-        let delay = if sign_in.is_some() {
+        let sign_in = sign_in.or_else(|| error.downcast_ref::<UnreadStop>()?.sign_in.clone());
+        let delay = if matches!(stop, Stop::SignIn(_) | Stop::Unread) {
             delays.last()
         } else if loaded.is_some() {
             self.load_waits += 1;

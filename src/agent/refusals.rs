@@ -8,6 +8,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 
 use super::{Agent, Event, Inner};
+use crate::factory::routing::Fallback;
 use crate::llm::Provider;
 use crate::model_refusals::{ModelRefused, Refusal};
 use crate::protocol::{Message, Progress, RoundSignIn};
@@ -66,7 +67,13 @@ impl Inner {
     /// provider, the latest. The feed hears of the first; more of them until a sign-in ends it
     /// only change its time. Returns what it keeps.
     fn sign_in_failed(&self, peer: EndpointId, name: &str, provider: Provider, at: u64) -> Refusal {
-        let mut failure = Refusal::signed_out(provider, at);
+        self.keep_sign_in(peer, name, Refusal::signed_out(provider, at))
+    }
+
+    /// Keeps the failed sign-in `failure` of `peer` (`name`), as [`Self::sign_in_failed`] says.
+    /// One that kept work from the peer still does, though the peer fell back since.
+    fn keep_sign_in(&self, peer: EndpointId, name: &str, mut failure: Refusal) -> Refusal {
+        let provider = failure.provider;
         let known = {
             let mut kept = self.model_refusals.lock().unwrap();
             let list = kept.entry(peer).or_default();
@@ -75,7 +82,10 @@ impl Inner {
                 .position(|kept| kept.sign_in && kept.provider == provider)
                 .map(|index| list.remove(index));
             if let Some(known) = &known {
-                failure = Refusal::signed_out(provider, at.max(known.at));
+                failure = Refusal {
+                    falls_back: failure.falls_back && known.falls_back,
+                    ..Refusal::signed_out(provider, failure.at.max(known.at))
+                };
             }
             list.push(failure.clone());
             known.is_some()
@@ -92,9 +102,10 @@ impl Inner {
 
     /// Reads what `peer` (`name`) answered this agent's task `task_id` with for its provider's
     /// sign-in (#4476): a failure of it is kept and returned, and a task the provider did ends
-    /// one kept before. `fallback` is the provider that did the work when the task's own
-    /// couldn't. It reads nothing of a team's, a check's or a pull request's task, which don't
-    /// say whose sign-in they ran on, nor of one `peer` wasn't given.
+    /// one kept before. When `peer` fell back to another provider for a failed sign-in, that is
+    /// kept too, for its warning only: `peer` still does the provider's work. It reads nothing
+    /// of a team's, a check's or a pull request's task, which don't say whose sign-in they ran
+    /// on, nor of one `peer` wasn't given.
     pub(super) fn sign_in_answered(
         &self,
         peer: EndpointId,
@@ -112,10 +123,20 @@ impl Inner {
                 _ => return None,
             }
         };
+        if let Some(Fallback { from, to, error }) = answer.fallback
+            && from.provider != to.provider
+            && crate::model_refusals::sign_in_failed(from.provider, error, None, false)
+        {
+            let failure = Refusal {
+                falls_back: true,
+                ..Refusal::signed_out(from.provider, crate::runs::unix_now())
+            };
+            self.keep_sign_in(peer, name, failure);
+        }
         if answer.ok {
             // Work kept from an earlier member may pass its checks with no model asked.
             if !kept_work || answer.model {
-                let ran = answer.fallback.unwrap_or(provider);
+                let ran = answer.fallback.map_or(provider, |fell| fell.to.provider);
                 self.forget_refusals(peer, |kept| kept.sign_in && kept.provider == ran);
             }
             return None;
@@ -188,8 +209,8 @@ pub(super) struct Answer<'a> {
     pub(super) evidence: bool,
     /// Whether it names the model that did the work.
     pub(super) model: bool,
-    /// The provider that did the work, when it isn't the task's own.
-    pub(super) fallback: Option<Provider>,
+    /// The route that did the work instead of the task's own, and why, as signed.
+    pub(super) fallback: Option<&'a Fallback>,
 }
 
 impl Agent {
