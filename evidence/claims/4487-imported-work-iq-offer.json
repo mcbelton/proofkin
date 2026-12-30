@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "MCP-IMPORTED-WORK-IQ-OFFER-4487",
+      "area": "ui",
+      "claim": "Offering a Work IQ server from a pasted MCP configuration with the web UI's API says in the activity feed that it is offered to eligible tasks, as the built-in Work IQ choice does; another server from the same configuration is said to be offered to peers' tasks (issue #4487).",
+      "tests": [
+        "ui::an_imported_work_iq_server_is_said_to_be_offered_to_eligible_tasks"
+      ]
+    }
+  ]
+}

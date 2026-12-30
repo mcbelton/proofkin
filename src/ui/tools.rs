@@ -13,6 +13,7 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -179,6 +180,23 @@ fn server_json(share: &Share, name: &str, d: &McpServer) -> Value {
         "rules": d.arg_rules.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
         "peers": d.peers,
     })
+}
+
+/// For each access a server may need, why no task in `share` could use one that needs it, null
+/// when the folder allows enough: the offer form warns with it before a server is offered.
+fn unusable_at(share: &Share) -> Value {
+    Access::value_variants()
+        .iter()
+        .map(|&access| {
+            let server = McpServer {
+                access,
+                ..McpServer::local("", Vec::new())
+            };
+            let why = server.unusable_in(&share.name, share.max_access);
+            (access.to_string(), json!(why))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// Gives the saved shared folders to the agent (peers learn what changed) and refreshes the page.
@@ -455,6 +473,7 @@ pub(super) async fn mcp_state(State(s): State<AppState>) -> Json<Value> {
             "name": sh.name,
             "path": sh.path,
             "max_access": sh.max_access,
+            "unusable_at": unusable_at(sh),
             "mcp": sh.mcp.iter().map(|(n, d)| server_json(sh, n, d)).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "templates": plugins.iter().filter(|p| p.enabled).flat_map(|p| p.mcp.iter().map(|(n, t)| json!({
@@ -771,7 +790,7 @@ pub(super) async fn offer_mcp(
         server.headers = pairs(&body.headers);
         Box::new(|_| Ok(server))
     };
-    let (offer, (server, followed)) = {
+    let (offer, ((server, workiq), followed)) = {
         let offer = Arc::new(offer);
         let offered = offer.clone();
         let changed = change_shares(&s, move |shares| {
@@ -779,12 +798,13 @@ pub(super) async fn offer_mcp(
             let share = shares
                 .get(&offered.share)
                 .with_context(|| format!("no share named '{}'", offered.share))?;
-            Ok(server_json(share, &offered.name, &server))
+            Ok((server_json(share, &offered.name, &server), server.workiq))
         })
         .await?;
         (offer, changed)
     };
-    let subject = if body.workiq {
+    // A plugin's or a configuration's server may be Work IQ too.
+    let subject = if workiq {
         "eligible tasks"
     } else {
         "peers' tasks"

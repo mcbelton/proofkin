@@ -381,12 +381,9 @@ function buildMcpPanel() {
       buildOfferForm()));
 }
 
-/** Where access `a` is in ACCESS_CHOICES: a lower number is more access. */
-const accessPlace = (a) => ACCESS_CHOICES.findIndex(([value]) => value === a);
-
 /** The access choices, `most` first, then those below it, then those above it. */
 function accessOptions(most = "full") {
-  const at = accessPlace(most);
+  const at = ACCESS_CHOICES.findIndex(([value]) => value === most);
   return [...ACCESS_CHOICES.slice(at), ...ACCESS_CHOICES.slice(0, at)]
     .map(([value, text]) => el("option", { value, text }));
 }
@@ -768,8 +765,7 @@ function syncOfferAccess() {
     devbox: tools.mcp.devbox?.access,
   }[tools.from];
   f.access.value = f.accessPicked[accessPickedFor()] ?? own ?? most;
-  // A server not offered yet has no `unusable` from the agent, so its choice is compared here.
-  const warning = accessPlace(f.access.value) < accessPlace(most) ? unusableWarning(sh) : [];
+  const warning = sh?.unusable_at?.[f.access.value] ? unusableWarning(sh) : [];
   // Drawn only when it changes: screen readers hear it each time it is.
   const text = warning.map((part) => part.textContent ?? part).join("");
   if (f.accessWarning.textContent !== text) f.accessWarning.replaceChildren(...warning);

@@ -21920,8 +21920,9 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
 }
 
 /// Issue #4487: `/api/mcp` gives each folder's most access and why no task can use a server that
-/// needs more, as `proofkin mcp add` says it, and so do the answers to an offer and an edit. A
-/// built-in server offered without an access is offered at read-only, another one at full.
+/// needs more, as `proofkin mcp add` says it, and so do the answers to an offer and an edit; it
+/// says the same of each access a server may need, for the offer form. A built-in server offered
+/// without an access is offered at read-only, another one at full.
 #[tokio::test]
 async fn the_mcp_api_says_when_a_folder_allows_less_access_than_a_server_needs() {
     let home = tempfile::tempdir().unwrap();
@@ -21957,11 +21958,50 @@ async fn the_mcp_api_says_when_a_folder_allows_less_access_than_a_server_needs()
     let state = call("GET", "/api/mcp", Value::Null).await;
     assert_eq!(state["shares"][0]["max_access"], "workspace-write");
     assert_eq!(state["shares"][0]["mcp"], json!([adx, web]));
+    assert_eq!(
+        state["shares"][0]["unusable_at"],
+        json!({"read-only": null, "workspace-write": null, "full": web["unusable"]})
+    );
 
     let edit = json!({"access": "workspace-write"});
     let edited = call("PATCH", "/api/mcp/desk/web", edit).await;
     assert_eq!(edited["server"]["access"], "workspace-write");
     assert_eq!(edited["server"].get("unusable"), Some(&Value::Null));
+}
+
+/// Issue #4487: a Work IQ server offered from a pasted MCP configuration is Work IQ as much as
+/// the built-in choice, so the activity feed says it is for eligible tasks, not peers' tasks.
+#[tokio::test]
+async fn an_imported_work_iq_server_is_said_to_be_offered_to_eligible_tasks() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "owner").unwrap();
+    let mut shares = profile.shares().unwrap();
+    shares.add("app", app.path(), Access::Full).unwrap();
+    shares.save(&profile.shares_path()).unwrap();
+    let (_agent, port, token) = ui_of(home.path(), "owner").await;
+    let host = format!("127.0.0.1:{port}");
+
+    let config = json!({"mcpServers": {
+        "workiq": {"type": "http", "url": "https://workiq.svc.cloud.microsoft/mcp"},
+        "docs": {"type": "http", "url": "https://docs.example.com/mcp"},
+    }})
+    .to_string();
+    for (name, workiq, tasks) in [
+        ("workiq", true, "eligible tasks"),
+        ("docs", false, "peers' tasks"),
+    ] {
+        let body = json!({"share": "app", "name": name, "server": name, "config": config});
+        let body = body.to_string();
+        let offered = request(port, "POST", "/api/mcp", &host, Some(&token), Some(&body)).await;
+        assert_eq!(offered.status, 200, "{}", offered.body);
+        assert_eq!(offered.json()["server"]["workiq"], workiq);
+        let feed = request(port, "GET", "/api/feed", &host, Some(&token), None).await;
+        assert_eq!(
+            feed.json()["items"][0]["text"],
+            format!("'app' offers MCP server '{name}' to {tasks} with at least full access")
+        );
+    }
 }
 
 /// Issue #886: the MCP server form offers the built-in Microsoft Dev Box server, with its version
