@@ -693,6 +693,7 @@ pub(super) fn standalone_task(
         output: None,
         started_ms,
         finished_ms: None,
+        stopped_ms: None,
         plan: None,
         step: None,
         after: Vec::new(),

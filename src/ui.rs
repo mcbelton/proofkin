@@ -375,6 +375,10 @@ struct TaskView {
     output: Option<String>,
     started_ms: u128,
     finished_ms: Option<u128>,
+    /// For a task the agent stopped in the middle: when it was restored, cancelled, after the
+    /// restart. Apart from `finished_ms`, as how long it took isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped_ms: Option<u128>,
     /// For plan steps: the plan, the step id and the steps it waits for.
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<u64>,
@@ -5384,6 +5388,7 @@ mod tests {
             output: None,
             started_ms: 0,
             finished_ms: None,
+            stopped_ms: None,
             plan,
             step: None,
             after: Vec::new(),

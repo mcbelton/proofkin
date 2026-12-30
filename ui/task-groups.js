@@ -67,9 +67,10 @@ const TASK_GROUP_PRIORITIES = ["urgent", "high", "normal", "low"];
 const taskGroupGoing = (s) => s.status === "running" || s.status === "waiting";
 
 /** Whether step or task `s`, still going, waits for its owner: paused (by its owner, or by its
- * peer), its held merge due, a sign-off or question for the owner, a merge left to the owner or
- * theirs to make, a pull request step that needs a person, a .proofkin/ change for the owner to
- * approve, or its plan's start held by a blocked wait or stuck work. A held merge is due once
+ * peer), its held merge due, a sign-off or question for the owner, their approval to share
+ * knowledge with its peer before it is sent, a merge left to the owner or theirs to make, a pull
+ * request step that needs a person, a .proofkin/ change for the owner to approve, or its plan's
+ * start held by a blocked wait or stuck work. A held merge is due once
  * its pull request is ready (its progress `waiting` for `merge`) and nothing else holds it, which
  * the server's `state` says (as in mergeHoldDue, #4575). A step that goes on by itself once the
  * peer holding its branch is back (its progress `waiting` for `holder`, #4013) doesn't. */
@@ -79,6 +80,8 @@ function taskGroupWaitsForYou(s) {
   if (s.paused?.merge && s.progress?.waiting === "merge" && (!s.state || s.state === "needs_you")) return true;
   if (s.status === "waiting" && s.progress?.phase === "peer_paused" && !["holder", "upgrade"].includes(s.progress.waiting)) return true;
   if (s.approval_wait?.kind === "answer" && s.approval_wait.owner) return true;
+  // Only before it is sent: a running step's sign-off is its peer's owner's (Status::of_progress).
+  if (s.status === "waiting" && s.progress?.waiting === "signoff") return true;
   const p = s.progress ?? {};
   // As the Needs you strip lists them (needsYouTaskWhy); a .proofkin/ change its owner approved
   // is merged in its turn (#3040).
@@ -228,11 +231,12 @@ function taskGroupItems(tasks, links = [], now = Date.now()) {
     item.order = i;
     item.group = taskGroupOf(item.newest, item.steps);
     const times = (s, keys) => keys.map((k) => (k === "since_ms" ? s.progress?.since_ms : s[k])).filter((v) => typeof v === "number");
-    const finished = item.newest.flatMap((s) => times(s, ["finished_ms"]));
+    // Work an agent restart cut off has no finished_ms: it ended when it was restored.
+    const finished = item.newest.flatMap((s) => times(s, ["finished_ms", "stopped_ms"]));
     item.ended_ms = Math.max(0, ...(finished.length ? finished : item.newest.flatMap((s) => times(s, ["started_ms"]))));
     item.outcome = TASK_GROUP_OUTCOMES.includes(item.group) ? item.group : null;
     if (item.outcome && item.ended_ms < today) item.group = TASK_GROUP_EARLIER;
-    item.active_ms = Math.max(0, ...item.newest.flatMap((s) => times(s, ["started_ms", "finished_ms", "waiting_since_ms", "since_ms"])));
+    item.active_ms = Math.max(0, ...item.newest.flatMap((s) => times(s, ["started_ms", "finished_ms", "stopped_ms", "waiting_since_ms", "since_ms"])));
     const via = item.steps.map((s) => TASK_GROUP_VIA[s.via]).filter(Boolean);
     item.kinds = [item.kind === "plan" ? "plan" : t.chat ? "chat" : "task", ...new Set(via)];
     item.on = [...new Set(item.steps.flatMap((s) => [s.target, s.squad ? `squad:${s.squad}` : null]).filter(Boolean))];

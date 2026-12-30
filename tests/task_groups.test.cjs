@@ -165,6 +165,12 @@ function helperCases() {
     [[s("done"), s("waiting", { progress: { phase: "peer_paused", waiting: "holder" } })], "waiting"],
     [[s("waiting", { progress: { phase: "peer_paused", waiting: "upgrade" } })], "not-started"], // #4163
     [[s("waiting", { approval_wait: { kind: "answer", owner: true } })], "needs"],
+    // One waiting for its owner to approve sharing knowledge with its peer, before it is sent;
+    // once it runs, a sign-off is its peer's owner's.
+    [[s("waiting", { progress: { phase: "queued", waiting: "signoff" } })], "needs"],
+    [[s("done"), s("waiting", { progress: { phase: "queued", waiting: "signoff" } })], "needs"],
+    [[s("running"), s("waiting", { progress: { phase: "queued", waiting: "signoff" } })], "needs"],
+    [[s("running", { progress: { phase: "pull_request", waiting: "signoff" } })], "waiting"],
     [[s("waiting", { paused: { waits: [{ blocked: true }] } })], "needs"],
     [[s("waiting", { paused: { waits: [{ files: ["src/a.rs"] }] } })], "not-started"],
     [[s("running")], "running"],
@@ -244,6 +250,13 @@ function helperCases() {
   const at = (finished) => G.taskGroupItems([task(1, "done", { finished_ms: finished })], [], NOW)[0].group;
   assert.equal(at(midnight - 1), "ended-earlier");
   assert.equal(at(midnight + MINUTE), "done");
+  // Work an agent restart cut off ended when it was restored, not when it started.
+  const cutOff = (stopped) => ({ started_ms: midnight - 10 * MINUTE, finished_ms: undefined, stopped_ms: stopped });
+  const restored = (tasks) => G.taskGroupItems(tasks, [], NOW)[0].group;
+  assert.equal(restored([task(1, "cancelled", cutOff(midnight + 10 * MINUTE))]), "cancelled");
+  assert.equal(restored([task(1, "cancelled", cutOff(midnight - MINUTE))]), "ended-earlier");
+  assert.equal(restored([step(1, 1, "a", "done", { finished_ms: midnight - 5 * MINUTE }),
+    step(2, 1, "b", "cancelled", cutOff(midnight + 10 * MINUTE))]), "cancelled");
 
   assert.equal(G.taskGroupCount(5, 5), "5");
   assert.equal(G.taskGroupCount(2, 5), "2 of 5");
