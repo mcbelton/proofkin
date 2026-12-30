@@ -17,6 +17,7 @@ use crate::evidence::{
 use crate::github::{GithubCredentials, Repeat, Repo, retry_transient, retry_wait};
 use crate::llm::policy::{Workspace, WriteRefusals};
 use crate::llm::{Access, ActivityReporter, LlmTask, Provider, Ran, TaskContext};
+use crate::model_refusals;
 use crate::protocol::{Phase, Progress, Waiting};
 use crate::pulls::ci::rust::{RustChecks, clippy_job, runs_clippy};
 use crate::pulls::ci::{
@@ -25,8 +26,8 @@ use crate::pulls::ci::{
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
-    CiInstructions, KeptRound, LateMerge, MachineStop, PushFailed, RetryRound, Stop, ThreadChanges,
-    Unpushed, WorkFailed, branch_moved, failed_checks, why_failed,
+    CiInstructions, KeptRound, LateMerge, MachineStop, PushFailed, RetryRound, SignInStop, Stop,
+    ThreadChanges, Unpushed, WorkFailed, branch_moved, failed_checks, stopped_here, why_failed,
 };
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread, ReviewThreads, Since};
 use crate::pulls::round_model::{About, RoundPick};
@@ -794,7 +795,7 @@ fn conflict_round_why(error: &anyhow::Error, model_failed: bool) -> (String, boo
     let reason = crate::redact::redact(&format!("{error:#}")).0;
     let reason = crate::plan::cut_text(&crate::runs::one_line(&reason), 300);
     let reason = reason.trim_end_matches('.');
-    let stopped = error.is::<MachineStop>();
+    let stopped = stopped_here(error);
     let why = if model_failed && !stopped {
         format!("The round gave up because the model didn't finish: {reason}.")
     } else {
@@ -2419,6 +2420,7 @@ impl Inner {
                 };
                 // It hands on its work if the step moves while it runs, and goes on with the
                 // work the peer it moved from handed on for it (#1600).
+                self.kept_can_be_read(id, task_id, &tip.commit, Some(checks.as_str()))?;
                 let handed = self
                     .carry_round(
                         id,
@@ -2585,7 +2587,9 @@ impl Inner {
                         Ok(late) => late,
                         Err(error) => {
                             let Some(why) = error.downcast_ref::<MainNotReady>() else {
-                                return Err(error);
+                                return Err(self
+                                    .keep_checked_work(id, task_id, &mut wt, kept, error)
+                                    .await);
                             };
                             let note = retry.main.not_ready(why);
                             retry.kept = None;
@@ -2593,6 +2597,9 @@ impl Inner {
                         }
                     };
                     kept.late = Some(late);
+                    if let Some(asks) = self.pull_asks(id, task_id) {
+                        asks.drop_kept();
+                    }
                 }
                 if (held || retry.main.waiting())
                     && kept.late.as_ref().is_none_or(|late| late.commit.is_none())
@@ -3442,7 +3449,7 @@ impl Inner {
                     .await;
                     let fixed = match fix {
                         Ok(fixed) => fixed,
-                        Err(error) if error.is::<MachineStop>() => return Err(error),
+                        Err(error) if stopped_here(&error) => return Err(error),
                         Err(error) => {
                             let outside: Vec<String> = wt
                                 .staged_changes()
@@ -4226,7 +4233,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// push does. The round then pushes the merge, once, as part of the same round. The push
     /// leaves the base out, and says why, when the model can't resolve them or may not change
     /// their files, or when the checks fail or change files, or the resolution changes other
-    /// files: the step's conflict round merges it next. The worktree is at `on` then. With
+    /// files: the step's conflict round merges it next. The worktree is at `on` then. A failed
+    /// sign-in of the model's provider stops the round's try instead ([`SignInStop`], #4476), as
+    /// it stops the round's own work. With
     /// `LeaveToCi`, a settled merge's checks leave a check changed that times out to the
     /// pull request's CI, as [`Self::merge_base_before_push`]'s do.
     #[allow(clippy::too_many_arguments)]
@@ -4362,6 +4371,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 wt.reset_to(on).await?;
                 return Ok(left_out(&crate::redact::redact(&why).0));
             }
+            // Its try waits for the sign-in: nothing was wrong with the conflicts (#4476).
+            Err(error) if error.is::<SignInStop>() => {
+                wt.reset_to(on).await?;
+                return Err(error);
+            }
             Err(error) => {
                 wt.reset_to(on).await?;
                 let why = if error.is::<OutsideConflicts>() {
@@ -4387,6 +4401,54 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             base: Some(fetched.to_owned()),
             timed_out,
         })
+    }
+
+    /// What the try of a review round or CI fix fails with once `error` stopped the merge of its
+    /// base before its push. When a failed sign-in did (#4476), the round's checked work `kept`
+    /// waits for its next try here, and `wt` hands it on, if the step moves meanwhile, as it
+    /// hands on work its model hadn't finished: from the commit that work was made on.
+    pub(super) async fn keep_checked_work(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        wt: &mut Worktree,
+        kept: &KeptRound,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        let stop = match error.downcast::<SignInStop>() {
+            Ok(stop) => stop,
+            Err(error) => return error,
+        };
+        let Some(commit) = &kept.commit else {
+            return stop.into();
+        };
+        let why = self.sign_in_failed_here(stop.provider);
+        let to = self
+            .pull_asks(id, task_id)
+            .and_then(|asks| asks.keep_checked_round(&kept.head, kept.check.as_deref(), &why));
+        let mut files = None;
+        if let Some(to) = to {
+            let from = kept.merged.as_deref().unwrap_or(&kept.head);
+            match wt.hand_on_commit(to, from, commit).await {
+                Ok(()) => files = left_count(wt, true).await,
+                Err(error) => eprintln!(
+                    "{}: could not hand on the checked work {commit}: {error:#}",
+                    self.name
+                ),
+            }
+        }
+        SignInStop {
+            provider: stop.provider,
+            why: format!("{why}; the next try goes on with its checked work"),
+            files,
+        }
+        .into()
+    }
+
+    /// "Copilot's sign-in failed on w1".
+    fn sign_in_failed_here(&self, provider: Provider) -> String {
+        let name = model_refusals::provider_name(provider);
+        format!("{name}'s sign-in failed on {}", self.name)
     }
 
     /// Runs the folder's pull request checks on head `tip` merged with its `base` branch, in
@@ -5358,7 +5420,32 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         silent = Some(format!("{error:#}"));
                     }
                     let ran = match ran {
-                        Ok(ran) => ran,
+                        Ok(ran) => {
+                            if let Some(asks) = self.pull_asks(id, task_id) {
+                                asks.signed_in_again(provider);
+                            }
+                            ran
+                        }
+                        // It failed for this machine, not for its work: it costs nothing, and
+                        // its requester can run it on another peer (#4476).
+                        Err(error)
+                            if model_refusals::sign_in_failed(
+                                provider,
+                                &format!("{error:#}"),
+                                None,
+                                false,
+                            ) =>
+                        {
+                            let files = left_count(wt, counts_files).await;
+                            let why = self.sign_in_failed_here(provider);
+                            let why = kept_for_next_try(here.as_deref(), &why, files);
+                            return Err(SignInStop {
+                                provider,
+                                why,
+                                files,
+                            }
+                            .into());
+                        }
                         // Its work so far is kept (#1677): its next run goes on from it, or,
                         // with no attempts left, the round's next try.
                         Err(error)
@@ -6615,6 +6702,45 @@ mod tests {
             std::fs::write(ctx.workspace.join("a.txt"), format!("{held}finished\n"))?;
             Ok(Ran::new("Reason: finished the fix", None))
         }
+    }
+
+    /// Issue #4476: a round handed on here that never started goes on as it came when its step
+    /// leaves, with the owner's request that waits for it if there is one, unless the pull
+    /// request's head moved on. Taken for its round, it isn't handed on again.
+    #[test]
+    fn a_round_handed_on_here_that_never_started_goes_on_with_its_work() {
+        let asks = PullAsks::default();
+        let handed = crate::pulls::MovedRound {
+            head: "c1".into(),
+            threads: vec!["fix".into()],
+            patch: "worker's edits".into(),
+            ..Default::default()
+        };
+        let hand = || *asks.handed.lock().unwrap() = Some(("w1".to_owned(), handed.clone()));
+        let moved = || {
+            asks.moved_round()
+                .map(|round| (round.patch.to_string(), round.threads.len(), round.pending))
+        };
+        let asked = crate::pulls::RoundRequest::AddressReviews;
+        hand();
+        assert_eq!(
+            moved(),
+            Some(("worker's edits".into(), 1, None)),
+            "no head yet"
+        );
+        *asks.head.lock().unwrap() = Some("c1".into());
+        assert_eq!(moved(), Some(("worker's edits".into(), 1, None)));
+        asks.request_waits(asked);
+        assert_eq!(moved(), Some(("worker's edits".into(), 1, Some(asked))));
+
+        *asks.head.lock().unwrap() = Some("c2".into());
+        assert_eq!(moved(), None);
+        asks.request_waits(asked);
+        assert_eq!(moved(), Some((String::new(), 0, Some(asked))));
+
+        *asks.head.lock().unwrap() = Some("c1".into());
+        asks.handed.lock().unwrap().take();
+        assert_eq!(moved(), None);
     }
 
     /// Issue #1600: a CI fix whose step moved here goes on with what the round on the peer it
@@ -8756,6 +8882,8 @@ mod tests {
         gate: Option<Arc<tokio::sync::Notify>>,
         /// Told when a run that would time out falls silent instead (#4360).
         silent: Option<Arc<tokio::sync::Notify>>,
+        /// Whether a run that would time out fails on its provider's sign-in instead (#4476).
+        signed_out: bool,
         /// Whether its sessions answer a probe after a sleep.
         answers: bool,
         seen: std::sync::Mutex<Vec<(String, String)>>,
@@ -8768,6 +8896,7 @@ mod tests {
                 edits,
                 gate,
                 silent: None,
+                signed_out: false,
                 answers: true,
                 seen: std::sync::Mutex::default(),
             }
@@ -8808,6 +8937,12 @@ mod tests {
                 if let Some(silent) = &self.silent {
                     silent.notify_one();
                     std::future::pending::<()>().await;
+                }
+                if self.signed_out {
+                    anyhow::bail!(
+                        "Copilot task failed: Authorization error. Your credentials may be \
+                         expired or invalid. (Request ID: C0DE:1F2A:77AB)"
+                    );
                 }
                 return Err(crate::llm::ModelTimeout("timed out after 3600s".to_owned()).into());
             }
@@ -9526,6 +9661,227 @@ mod tests {
             "one\nrun 1\nrun 2\nfinished\n"
         );
         assert_eq!(fx.file_in(&fixed.tree, "b2.txt"), "added\n");
+        drop(wt);
+        fx.agent.shutdown().await;
+    }
+
+    /// Issue #4476: a CI fix whose model provider's sign-in failed stops at once, with its
+    /// attempts left. What it changed goes with its step as that moves, with the owner's request
+    /// it was for, and stays here too: the step finds it if it comes back without it. Changes
+    /// too large to hand on stay here only, and the step's card says so.
+    #[tokio::test]
+    async fn a_round_a_failed_sign_in_stopped_hands_on_its_edits_or_keeps_them_here() {
+        const URL: &str = "https://github.com/acme/app/pull/7";
+        for large in [false, true] {
+            let mut model = Staller::new(1, true, None);
+            model.signed_out = true;
+            let fx = TimingOut::new(model).await;
+            let (wt, carried) = fx.worktree().await;
+            let mut retry = RetryRound::default();
+            let Err(error) = fx.run(&wt, &mut retry, carried).await else {
+                panic!("the try stopped as its sign-in failed");
+            };
+            assert!(error.is::<SignInStop>(), "{error:#}");
+            assert_eq!(fx.model.seen.lock().unwrap().len(), 1, "no second attempt");
+            if large {
+                let line = "a line of a large file\n";
+                let lines = crate::worktree::MAX_PATCH_BYTES / line.len() + 1;
+                std::fs::write(wt.path.join("large.txt"), line.repeat(lines)).unwrap();
+            }
+            drop(wt);
+
+            assert!(retry.put_off(&error, crate::pulls::maintenance::RETRY_DELAYS));
+            let note = fx.asks.waits_for_sign_in(retry.scheduled().sign_in());
+            let told = fx.asks.sign_in.lock().unwrap().clone().unwrap();
+            assert_eq!((told.failed, told.files), (true, Some(2)));
+            assert_eq!(told.too_large, large);
+            assert_eq!(
+                note.is_some_and(|note| note.contains("too large to hand on")),
+                large
+            );
+
+            *fx.asks.head.lock().unwrap() = Some(fx.head.as_str().into());
+            let request = crate::pulls::RoundRequest::RetryCi;
+            fx.asks.request_waits(request);
+            let moved = fx.asks.moved_round().expect("the request goes along");
+            assert_eq!(moved.pending, Some(request));
+            assert_eq!(moved.patch.contains("+run 1"), !large);
+            let inner = &fx.agent.inner;
+            inner.keep_round_left(&fx.requester, 7, Some(&moved));
+            let left = inner.round_left(&fx.requester, URL).expect("it stays here");
+            assert_eq!((left.pending, &left.head), (None, &fx.head));
+            assert!(left.patch.contains("+run 1"));
+            assert_eq!(left.patch.contains("large.txt"), large);
+            assert!(inner.round_left(&fx.requester, URL).is_none(), "taken once");
+            fx.agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4476: when the files a round a failed sign-in stopped had changed couldn't be
+    /// counted as it stopped, but were kept as its worktree went, its requester still hears how
+    /// many they are, and whether they are too large to hand on.
+    #[tokio::test]
+    async fn edits_that_could_not_be_counted_still_keep_a_round_here_when_too_large() {
+        for large in [false, true] {
+            let mut model = Staller::new(1, true, None);
+            model.signed_out = true;
+            let fx = TimingOut::new(model).await;
+            let (wt, carried) = fx.worktree().await;
+            // Counting copies the worktree's index here; handing on doesn't.
+            let copy = wt.path.with_extension("index-copy");
+            std::fs::create_dir(&copy).unwrap();
+            let mut retry = RetryRound::default();
+            let Err(error) = fx.run(&wt, &mut retry, carried).await else {
+                panic!("the try stopped as its sign-in failed");
+            };
+            let stop = error.downcast_ref::<SignInStop>();
+            assert_eq!(stop.expect("a failed sign-in").files, None);
+            if large {
+                let line = "a line of a large file\n";
+                let lines = crate::worktree::MAX_PATCH_BYTES / line.len() + 1;
+                std::fs::write(wt.path.join("large.txt"), line.repeat(lines)).unwrap();
+            }
+            drop(wt);
+            std::fs::remove_dir(&copy).unwrap();
+
+            assert!(retry.put_off(&error, crate::pulls::maintenance::RETRY_DELAYS));
+            let note = fx.asks.waits_for_sign_in(retry.scheduled().sign_in());
+            let told = fx.asks.sign_in.lock().unwrap().clone().unwrap();
+            assert_eq!(told.too_large, large);
+            assert_eq!(told.files, Some(if large { 3 } else { 2 }));
+            assert_eq!(
+                note.is_some_and(|note| note.contains("too large to hand on")),
+                large
+            );
+            fx.agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4476: work too large to hand on, of a round a failed sign-in stopped, is still here
+    /// for its step once an upgrade restarted the agent, for a day.
+    #[tokio::test]
+    async fn work_too_large_to_hand_on_outlives_its_agents_restart() {
+        const URL: &str = "https://github.com/acme/app/pull/7";
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::Profile::open_in(home.path(), "w1").unwrap();
+        let start = || async {
+            let mut config = crate::agent::tests::local_peer("w1");
+            config.upgrade_profile = Some(profile.clone());
+            crate::agent::Agent::bind(config).await.unwrap().0
+        };
+        let requester = SecretKey::generate().public();
+        let round = crate::pulls::MovedRound {
+            head: "a".repeat(40),
+            patch: "+a line\n".repeat(crate::worktree::MAX_PATCH_BYTES / 8 + 1),
+            ..Default::default()
+        };
+        let leave = |agent: &crate::agent::Agent| {
+            let asks = PullAsks::default();
+            *asks.handed.lock().unwrap() = Some(("w1".to_owned(), round.clone()));
+            let pull = crate::pulls::retry::PullRef {
+                number: 7,
+                url: URL.to_owned(),
+            };
+            let step = (pull, Arc::default(), Arc::new(asks));
+            let inner = &agent.inner;
+            inner
+                .served
+                .lock()
+                .unwrap()
+                .pulls
+                .insert((requester, 7), step);
+            assert!(
+                inner
+                    .pull_asks(&requester, 7)
+                    .unwrap()
+                    .moved_round()
+                    .is_none()
+            );
+            inner.keep_round_left(&requester, 7, None);
+        };
+
+        let before = start().await;
+        leave(&before);
+        before.shutdown().await;
+        let after = start().await;
+        let other = SecretKey::generate().public();
+        assert!(after.inner.round_left(&other, URL).is_none());
+        let left = after.inner.round_left(&requester, URL);
+        assert!(left.is_some_and(|left| left == round));
+        assert!(
+            after.inner.round_left(&requester, URL).is_none(),
+            "taken once"
+        );
+
+        leave(&after);
+        after.shutdown().await;
+        for file in std::fs::read_dir(profile.dir.join("rounds-left")).unwrap() {
+            let path = file.unwrap().path();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            let day = Duration::from_secs(24 * 3600);
+            file.set_modified(std::time::SystemTime::now() - day)
+                .unwrap();
+        }
+        let later = start().await;
+        assert!(later.inner.round_left(&requester, URL).is_none());
+        later.shutdown().await;
+    }
+
+    /// Issue #4476: when git can't read what a round a failed sign-in stopped had changed, its
+    /// worktree stays with that, the round stays here and says so, and its next try waits rather
+    /// than start over. Once git can read it, that try goes on with the changes and the worktree
+    /// goes.
+    #[tokio::test]
+    async fn a_round_whose_changes_cannot_be_read_keeps_its_worktree_until_they_can() {
+        let mut model = Staller::new(1, true, None);
+        model.signed_out = true;
+        let fx = TimingOut::new(model).await;
+        let (wt, carried) = fx.worktree().await;
+        let mut retry = RetryRound::default();
+        let Err(error) = fx.run(&wt, &mut retry, carried).await else {
+            panic!("the try stopped as its sign-in failed");
+        };
+        let kept = wt.path.clone();
+        let link = std::fs::read_to_string(kept.join(".git")).unwrap();
+        let lock = Path::new(link.trim().strip_prefix("gitdir: ").unwrap()).join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+        drop(wt);
+        assert!(kept.join("b1.txt").exists(), "its changes stay on disk");
+
+        assert!(retry.put_off(&error, crate::pulls::maintenance::RETRY_DELAYS));
+        let note = fx.asks.waits_for_sign_in(retry.scheduled().sign_in());
+        assert!(note.is_some_and(|note| note.contains("couldn't be read")));
+        let told = fx.asks.sign_in.lock().unwrap().clone().unwrap();
+        assert_eq!((told.unread, told.files), (true, Some(2)));
+        let ready = || {
+            let inner = &fx.agent.inner;
+            inner.kept_can_be_read(&fx.requester, 7, &fx.head, Some("CI / build"))
+        };
+        let waits = ready().unwrap_err();
+        assert!(waits.to_string().contains(&kept.display().to_string()));
+        assert!(kept.exists());
+        // However long that lasts, it uses no try and its requester still hears why it is here.
+        for _ in 0..5 {
+            assert!(retry.put_off(&waits, crate::pulls::maintenance::RETRY_DELAYS));
+            assert!(!retry.done && !retry.stops_exhausted() && retry.already_tried());
+            let wait = retry.scheduled();
+            assert!(wait.message().contains("without using a try"));
+            fx.asks.waits_for_sign_in(wait.sign_in());
+            assert_eq!(fx.asks.sign_in.lock().unwrap().as_ref(), Some(&told));
+        }
+        // Its requester says the sign-in works at each of its looks: that wakes the step once.
+        fx.asks.sign_in_works(told.at);
+        assert_eq!(fx.asks.take_signed_in().as_ref(), Some(&told));
+        fx.asks.sign_in_works(told.at);
+        assert!(fx.asks.take_signed_in().is_none());
+
+        std::fs::remove_file(&lock).unwrap();
+        ready().unwrap();
+        assert!(!kept.exists(), "nothing is left in it");
+        let (wt, carried) = fx.worktree().await;
+        assert!(carried.is_some());
+        let text = std::fs::read_to_string(wt.path.join("a.txt")).unwrap();
+        assert_eq!(text.replace("\r\n", "\n"), "one\nrun 1\n");
         drop(wt);
         fx.agent.shutdown().await;
     }

@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "PROVIDER-SIGN-IN-ROUND-WORK-RESTART",
+      "area": "plans",
+      "claim": "Work too large to hand on, of a round a failed provider sign-in stopped, stays on its worker when an upgrade restarts the worker's agent: the step that comes back within a day goes on with it, once (#4476).",
+      "tests": [
+        "lib::agent::pull_rounds::work_too_large_to_hand_on_outlives_its_agents_restart"
+      ]
+    },
+    {
+      "id": "PROVIDER-SIGN-IN-ROUND-UNREAD-WAITS",
+      "area": "plans",
+      "claim": "While a worker can't read what a round stopped by a failed sign-in had changed, the round waits without using a try, however often it tries, and its requester keeps hearing which sign-in stopped it and that the changes can't be read, so it stays there. The requester saying again that the sign-in works doesn't wake the step again (#4476).",
+      "tests": [
+        "lib::agent::pull_rounds::a_round_whose_changes_cannot_be_read_keeps_its_worktree_until_they_can"
+      ]
+    },
+    {
+      "id": "PROVIDER-SIGN-IN-FALLBACK",
+      "area": "plans",
+      "claim": "A deployment that goes on on another model its release passed, as a provider's sign-in failed, still has the requester warn of that sign-in, and placement still sends it that provider's work. An attempt whose every route failed on its sign-in isn't counted; one with another failure is (#4476).",
+      "tests": [
+        "deploy::a_fallback_from_a_failed_sign_in_still_warns_of_it",
+        "deploy::an_attempt_whose_every_route_is_signed_out_is_not_counted",
+        "lib::plan::placement::placement_skips_a_peer_for_the_provider_whose_sign_in_failed_and_only_for_it"
+      ]
+    }
+  ]
+}

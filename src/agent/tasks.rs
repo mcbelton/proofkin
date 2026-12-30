@@ -635,11 +635,17 @@ impl Inner {
             }
         }
         // Its work went with the stop: a round in progress its requester asked for hands on
-        // what it changed and hadn't committed (#1600).
+        // what it changed and hadn't committed (#1600). Stopped before it followed its pull
+        // request, it hands on the round it came with.
         let moved = stop
             .as_ref()
-            .and_then(|_| self.pull_asks(id, task_id))
-            .and_then(|asks| asks.moved_round());
+            .and_then(|_| match self.pull_asks(id, task_id) {
+                Some(asks) => asks.moved_round(),
+                None => task.pull_request.as_ref()?.carried_round().cloned(),
+            });
+        if stop.is_some() {
+            self.keep_round_left(id, task_id, moved.as_ref());
+        }
         // What its attempt logged since it last reported reaches its requester (#2783).
         self.flush_log(id, task_id);
         self.last_progress.lock().unwrap().remove(&(*id, task_id));
@@ -1135,6 +1141,7 @@ impl Inner {
             stopped: None,
             model: None,
             fallback: None,
+            failed_sign_ins: None,
             usage: None,
             timing: Vec::new(),
         })
@@ -2203,6 +2210,10 @@ Your task:
         // A last attempt whose run stopped at its provider's time limit while still at work
         // goes on once more (#2490): `going_past` runs it, `went_past` keeps it to once.
         let (mut going_past, mut went_past) = (false, false);
+        // Whether an attempt came to nothing but failed sign-ins (#4476): it isn't counted.
+        let mut only_signed_out = false;
+        // Whose sign-ins failed, on any route, for its requester to warn of each.
+        let mut failed_sign_ins = None::<crate::model_refusals::FailedSignIns>;
         // What each attempt's model runs spent their time on, for the run ledger (#2470).
         let mut timings = crate::llm::timing::Attempts::default();
         // A fan-in's checks on the work it joins, by attempt, for its result (#2974).
@@ -2376,6 +2387,24 @@ Your task:
             if silent {
                 self.workspaces.end_session(&ctx.workspace);
             }
+            // Its provider's sign-in failed on this machine, not the work: another try here fails
+            // the same way. It goes back at once with what it did, that call not counted (#4476).
+            let signed_out = ran.as_ref().is_err_and(|error| {
+                let said = format!("{error:#}");
+                crate::model_refusals::sign_in_failed(prompt.provider, &said, None, false)
+            });
+            // Whether that is all the attempt came to, on every route it ran on.
+            only_signed_out = signed_out && (!goes_on || only_signed_out);
+            if signed_out {
+                failed_sign_ins
+                    .get_or_insert_default()
+                    .failed(prompt.provider);
+            } else if let Some(failed) = &mut failed_sign_ins
+                && ran.is_ok()
+                && !kept
+            {
+                failed.answered(prompt.provider);
+            }
             let ran = match ran {
                 Ok(ran) => ran,
                 // Questions never retry or make workspace changes. Keep the error type for audit.
@@ -2412,6 +2441,9 @@ Your task:
                         },
                     );
                     let Some(next) = next else {
+                        if only_signed_out {
+                            used -= 1;
+                        }
                         stopped = Some(format!("the model's run stopped: {first}"));
                         reports.push(format!("{route}'s run failed: {why}"));
                         results.clear();
@@ -2464,7 +2496,7 @@ Your task:
                 }
                 // The run stopped before the model finished (it ran out of time, or its
                 // provider failed): the next attempt goes on from what it changed.
-                Err(e) if used < attempts => {
+                Err(e) if used < attempts && !signed_out => {
                     report(
                         used,
                         Observation::AttemptEnded {
@@ -2523,6 +2555,9 @@ Your task:
                             )
                             .await;
                         continue;
+                    }
+                    if only_signed_out {
+                        used -= 1;
                     }
                     stopped = Some(if silent {
                         format!("{e:#}")
@@ -3143,6 +3178,9 @@ Your task:
         {
             let _ = wt.note(commit, &record).await;
         }
+        if let Some(failed) = &mut failed_sign_ins {
+            failed.only = stopped.is_some() && only_signed_out;
+        }
         Ok(Served {
             ok: stopped.is_none() && evidence.checks.iter().all(|r| !r.blocks(defer_to_ci)),
             output,
@@ -3153,6 +3191,7 @@ Your task:
             // shows it as it is.
             model: crate::models::shown_model(model, effort.as_deref(), window_used.as_ref()),
             fallback,
+            failed_sign_ins,
             usage,
             timing: timings.finish(),
         })

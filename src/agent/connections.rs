@@ -17,7 +17,7 @@ use super::{
     DISCONNECT_GRACE, Delivered, Departure, Event, HELLO_WAIT, HOLD_ALERTS_FOR, Inner, Outage,
     PauseSource, PeerHandle, PeerLoad, PullAsks, REPAIR_WAIT, RecentResult, SETTLE_WAIT, Served,
     ServedTask, TaskKey, TaskStop, is_plan_step, is_repair, lead, peer_control, peer_reviews,
-    peer_upgrade, stopped_on_purpose,
+    peer_upgrade, refusals, stopped_on_purpose,
 };
 use crate::check_slots::machine_id;
 use crate::evidence::sha256_hex;
@@ -680,6 +680,11 @@ impl Inner {
     pub(super) fn progress_from(&self, peer: EndpointId, task_id: u64, mut progress: Progress) {
         let mut holds_changed = false;
         let mut runs_changed = false;
+        // A pull request step's round's sign-in is taken in before its run hears of the wait,
+        // so what the run then does leaves its peer out (#4476).
+        if let Some((sign_in, first)) = self.new_round_sign_in(peer, task_id, &progress) {
+            self.round_sign_in(peer, &sign_in, first);
+        }
         if let Some(task) = self.pending.lock().unwrap().get_mut(&task_id)
             && task.peer == peer
             && let Some(tx) = &task.progress
@@ -1575,6 +1580,7 @@ impl Inner {
             let served = self.served.lock().unwrap();
             if let Some((pull, _, asks)) = served.pulls.get(&(*peer, task_id)) {
                 progress.asked_round = *asks.pending_round.lock().unwrap();
+                progress.sign_in = asks.sign_in.lock().unwrap().clone().map(Box::new);
                 if progress.pull.is_none() {
                     progress.pull = Some(pull.clone());
                 }
@@ -2249,7 +2255,13 @@ async fn run_connection(
                         inner.upgrades.try_work(Some(peer_upgrade::WorkKind::PeerTask))
                     };
                     let Some(work) = work else {
-                        // A machine stop: a plan step waits for this agent to come back (#1264).
+                        // A machine stop: a plan step waits for this agent to come back (#1264),
+                        // and goes on with the round it came with (#4476).
+                        let carried = task
+                            .pull_request
+                            .as_ref()
+                            .and_then(|ask| ask.carried_round())
+                            .cloned();
                         let _ = tx.send(Message::TaskResult {
                             task_id,
                             ok: false,
@@ -2260,8 +2272,9 @@ async fn run_connection(
                             stopped: Some(peer_upgrade::UPGRADING.into()),
                             model: None,
                             usage: None,
-                            round: None,
+                            round: carried.map(Box::new),
                             model_refused: None,
+                            failed_sign_ins: None,
                             quota: inner.answer_quota(&peer_id, None),
                             timing: None,
                         });
@@ -2371,6 +2384,7 @@ async fn run_connection(
                             usage: None,
                             round: None,
                             model_refused: None,
+                            failed_sign_ins: None,
                             quota: None,
                             timing: None,
                         };
@@ -2430,6 +2444,13 @@ async fn run_connection(
                         asks.wake.notify_one();
                     }
                 }
+                Message::PullSignedIn { task_id, at } => {
+                    if let Some((_, _, asks)) =
+                        inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                    {
+                        asks.sign_in_works(at);
+                    }
+                }
                 Message::PullRunCi { task_id, offer } => {
                     if let Some((_, signal, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
@@ -2472,6 +2493,7 @@ async fn run_connection(
                     usage,
                     round,
                     model_refused,
+                    failed_sign_ins,
                     quota,
                     timing,
                 } => {
@@ -2521,6 +2543,25 @@ async fn run_connection(
                     {
                         inner.model_ran(peer_id, model);
                     }
+                    // Its provider's sign-in failed there (#4476): like a refused model, for
+                    // all of the provider's, until a task of the provider's succeeds.
+                    let model_refused = model_refused.or_else(|| {
+                        let answer = refusals::Answer {
+                            ok,
+                            output: &output,
+                            stopped: stopped.as_deref(),
+                            evidence: evidence.is_some(),
+                            model: model.is_some(),
+                            fallback: evidence
+                                .as_ref()
+                                .filter(|_| verified)
+                                .and_then(|e| e.fallback.as_ref()),
+                            failed_sign_ins: failed_sign_ins.as_deref(),
+                        };
+                        (ok || !refused)
+                            .then(|| inner.sign_in_answered(peer_id, &name, task_id, &answer))
+                            .flatten()
+                    });
                     inner.complete_pending(
                         &peer_id,
                         task_id,
@@ -2932,6 +2973,7 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         usage: None,
         round: None,
         model_refused: None,
+        failed_sign_ins: None,
         quota: None,
         timing: None,
     }
@@ -2967,6 +3009,7 @@ impl Inner {
                 usage: served.usage,
                 round: None,
                 model_refused: None,
+                failed_sign_ins: served.failed_sign_ins.map(Box::new),
                 quota,
                 timing: (!served.timing.is_empty()).then_some(served.timing),
             },
@@ -2994,6 +3037,7 @@ impl Inner {
                     // (#1600).
                     round: moved.map(Box::new),
                     model_refused,
+                    failed_sign_ins: None,
                     quota,
                     timing: None,
                 }
@@ -4490,6 +4534,7 @@ pub(super) mod tests {
                     usage: None,
                     round: None,
                     model_refused: None,
+                    failed_sign_ins: None,
                     quota: None,
                     timing: None,
                 },
@@ -4601,6 +4646,7 @@ pub(super) mod tests {
                 usage: None,
                 round: None,
                 model_refused: None,
+                failed_sign_ins: None,
                 quota: None,
                 timing: None,
             }

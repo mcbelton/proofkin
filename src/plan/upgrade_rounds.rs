@@ -552,6 +552,7 @@ mod tests {
             squad: "devboxes".into(),
             peer: "w2".into(),
             drained_from: drained_from.map(Into::into),
+            sign_in: None,
         };
         assert_eq!(
             drain_left_out(&member(Some("w1")), step, &online, &squads, &waits),

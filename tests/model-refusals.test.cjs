@@ -2,7 +2,8 @@
 // UI: the Peers pane warns of it (the model, since when, the provider's own words and to check
 // the peer's sign-in and Copilot plan) until the boss no longer reports it, and a plan step's
 // card says why squad placement skipped such a peer, or why a step pinned to it waits, unless
-// its progress says so already. app.js's renderPeers and taskNode run on ui/index.html's peers
+// its progress says so already. A provider's failed sign-in (#4476) shows there too, with the
+// command that signs in again. app.js's renderPeers and taskNode run on ui/index.html's peers
 // card (tests/fake-page.cjs). tests/ui.rs runs this with node.
 "use strict";
 const assert = require("node:assert/strict");
@@ -85,6 +86,64 @@ delete state.peers[0].model_warnings;
 render();
 assert.equal(card("w1").querySelector(".peer-models"), null, "a boss that reports none");
 
+// ---------- a provider's failed sign-in (#4476) ----------
+const signIn = (provider, since_ms, command) => ({
+  provider, since_ms, command,
+  text: `${provider} sign-in failed on w1 at 22:02: sign in again there (\`${command}\`)`,
+});
+const copilotOut = signIn("copilot", 2000,
+  "proofkin auth login copilot --gh-user <login> --host <host> --profile <its profile>");
+const claudeOut = signIn("claude", 3000, "proofkin auth login claude --profile <its profile>");
+const signInLine = (name) => card(name).querySelector(".peer-sign-in-failed")?.textContent ?? null;
+const signInChips = (name) => card(name).querySelectorAll(".peer-details .peer-sign-ins .badge.warn").map((c) => c.textContent);
+const commands = (name) => card(name).querySelectorAll(".peer-details .peer-sign-ins code");
+
+// Its compact line says which and when; its details also say where, and the command that signs
+// in again there, whose <login> stays text.
+state.peers = [peer("w1", { model_warnings: [], sign_in_warnings: [copilotOut] }), peer("w2", { sign_in_warnings: [] })];
+render();
+assert.equal(signInLine("w1"), " · Copilot sign-in failed at T2000");
+assert.match(card("w1").querySelector(".peer-sign-in-failed").getAttribute("class"), /\bwarn-text\b/);
+assert.deepEqual(signInChips("w1"), ["Copilot sign-in failed on w1 at T2000: sign in again there"]);
+assert.deepEqual(commands("w1").map((c) => c.textContent), [copilotOut.command]);
+assert.equal(commands("w1")[0].children.length, 0, "the command is text, not markup");
+assert.equal(card("w1").querySelector(".peer-sign-ins .muted.small").textContent,
+  `On its machine, run ${copilotOut.command}. Then send w1 a Copilot task by name: squad and #any `
+  + "steps on Copilot skip it, and this warning stays, until one succeeds there.");
+assert.equal(card("w1").querySelector(".peer-models"), null, "no model was refused");
+assert.equal(signInLine("w2"), null);
+assert.equal(card("w2").querySelector(".peer-sign-ins"), null);
+
+// Its deployment does the provider's work on another model: steps still go there, and it says so.
+state.peers[0] = peer("w1", { model_warnings: [], sign_in_warnings: [{ ...copilotOut, falls_back: true }] });
+render();
+assert.deepEqual(signInChips("w1"), ["Copilot sign-in failed on w1 at T2000: sign in again there"]);
+assert.equal(card("w1").querySelector(".peer-sign-ins .muted.small").textContent,
+  `On its machine, run ${copilotOut.command}. Squad and #any steps on Copilot still go to w1, where `
+  + "another model does their work. This warning stays until Copilot does a task there: send it one by name.");
+
+// Beside a refused model, both show; two providers' sign-ins each give their own command.
+state.peers[0] = peer("w1", { model_warnings: [warning], sign_in_warnings: [copilotOut, claudeOut] });
+render();
+assert.equal(card("w1").querySelector(".peer-model-refused").textContent, " · Copilot refused claude-opus-5.5");
+assert.deepEqual(card("w1").querySelectorAll(".peer-models .badge.warn").map((c) => c.textContent), [`Since T1000: ${warning.text}`]);
+assert.equal(signInLine("w1"), " · Copilot sign-in failed at T2000, Claude sign-in failed at T3000");
+assert.deepEqual(signInChips("w1"), [
+  "Copilot sign-in failed on w1 at T2000: sign in again there",
+  "Claude sign-in failed on w1 at T3000: sign in again there",
+]);
+assert.deepEqual(commands("w1").map((c) => c.textContent), [copilotOut.command, claudeOut.command]);
+
+// Each goes once /api/state no longer has it, and leaves the other.
+state.peers[0] = peer("w1", { model_warnings: [warning], sign_in_warnings: [claudeOut] });
+render();
+assert.equal(signInLine("w1"), " · Claude sign-in failed at T3000");
+state.peers[0] = peer("w1", { model_warnings: [warning], sign_in_warnings: [] });
+render();
+assert.equal(signInLine("w1"), null);
+assert.equal(card("w1").querySelector(".peer-sign-ins"), null);
+assert.notEqual(card("w1").querySelector(".peer-models"), null, "the refused model still shows");
+
 // ---------- a plan step's card ----------
 state.peers = [peer("w1", { model_warnings: [warning] }), peer("w2"), peer("w3", { model_warnings: [{ ...warning }] })];
 state.squads = [{ name: "qa", members: [{ name: "w1" }, { name: "w2" }] }];
@@ -131,4 +190,4 @@ state.peers[0].model_warnings = [];
 assert.equal(skips(step({ status: "running", progress: { phase: "running", text: "the model is working" } })), null);
 assert.equal(skips(step({ status: "waiting", ...pinned })), null);
 
-console.log("ok: a peer's model refusal shows on its card until the boss no longer reports it, and on the step cards it explains");
+console.log("ok: a peer's model refusal and failed sign-in show on its card until the boss no longer reports them, and a refusal on the step cards it explains");

@@ -2319,6 +2319,12 @@ struct StepRoute {
     /// A step whose branch is made again from its kept work (#2176): it goes only to a member
     /// that can take its pull request step and commits kept work without its model.
     remake: bool,
+    /// The peers where the step's provider's sign-in failed when it ran there (#4476): pinned to
+    /// one, it isn't sent back while that stands (see [`placement::signed_out_wait`]).
+    signed_out: HashSet<String>,
+    /// `handoff` is only such a failure's, with the work done before it: the step may still be
+    /// handed on once for a machine stop.
+    signed_out_handoff: bool,
 }
 
 #[cfg(test)]

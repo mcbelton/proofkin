@@ -412,6 +412,10 @@ pub const WORK_ITEM_SINCE: &str = "0.56.12";
 /// ([`PullRequestAsk::supersedes`]).
 pub const SUPERSEDES_SINCE: &str = "0.56.19";
 
+/// The first release that takes over an owner's round with what a try of it changed
+/// ([`MovedRound::pending`] with [`MovedRound::patch`], #4476): older ones drop the changes.
+pub const KEPT_REQUEST_SINCE: &str = "0.56.44";
+
 /// The most superseded pull requests a description names.
 const MAX_SUPERSEDED: usize = 20;
 
@@ -528,7 +532,28 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+impl MovedRound {
+    /// Why `peer` can't go on with it: its release would take its owner's request over and drop
+    /// what the round changed (see [`KEPT_REQUEST_SINCE`]).
+    pub(crate) fn refusal(&self, peer: &crate::agent::PeerInfo) -> Option<String> {
+        let both = self.pending.is_some() && !self.unmatched && !self.patch.is_empty();
+        let known = peer.version.is_some() && !peer.older_than(KEPT_REQUEST_SINCE);
+        (both && !known).then(|| needs_kept_request(&peer.name))
+    }
+}
+
+/// Why member `peer`, on a release before [`KEPT_REQUEST_SINCE`], can't take over an owner's
+/// round that changed something.
+pub(crate) fn needs_kept_request(peer: &str) -> String {
+    format!("{peer} needs Proofkin v{KEPT_REQUEST_SINCE} or later to go on with its changes")
+}
+
 impl PullRequestAsk {
+    /// The round it goes on with from the peer it takes the pull request over from, if any.
+    pub(crate) fn carried_round(&self) -> Option<&MovedRound> {
+        self.takeover.as_ref()?.round.as_deref()
+    }
+
     /// The agents whose signed records on its pull request count: `worker`, which follows it
     /// now, then those the boss says followed it before.
     pub(crate) fn workers(&self, worker: iroh::EndpointId) -> Vec<iroh::EndpointId> {
@@ -609,7 +634,12 @@ impl PullTakeover {
         } else {
             request.refusal(to)?
         };
-        self.round = None;
+        // What a failed sign-in had its round leave (#4476) goes on without the request.
+        self.round = self.round.take().filter(|round| !round.patch.is_empty());
+        if let Some(round) = &mut self.round {
+            round.pending = None;
+            round.unmatched = false;
+        }
         Some(why)
     }
 

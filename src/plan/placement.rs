@@ -99,8 +99,9 @@ pub(crate) fn pause_wait(error: &anyhow::Error) -> Option<String> {
 
 /// A step waits at the boss for a peer that can run its model (#1963): its pinned peer's
 /// provider refused the model a short while ago, or no member of its squad can run it now
-/// (its provider refused it, or its model list lacks it or is empty). A pinned step with a
-/// fallback squad goes there at once instead.
+/// (its provider refused it, its sign-in failed there (#4476), or its model list lacks it or is
+/// empty). A pinned step with a fallback squad goes there at once instead. One pinned to a peer
+/// whose provider's sign-in failed still goes there, and waits so once it failed there itself.
 #[derive(Debug)]
 pub(crate) struct ModelWait {
     /// What its card says while it waits.
@@ -144,7 +145,8 @@ fn needed_model(step: &Step, peer: &PeerInfo) -> Option<String> {
 }
 
 /// The refusal of `step`'s model by `peer`'s provider that placement still goes by at `now`
-/// (#1963), for a step a model runs.
+/// (#1963), for a step a model runs. A sign-in that failed there isn't one (see
+/// [`signed_out`]).
 fn recent_refusal<'a>(
     step: &Step,
     peer: &'a PeerInfo,
@@ -154,19 +156,47 @@ fn recent_refusal<'a>(
         return None;
     }
     let model = needed_model(step, peer);
-    peer.refusals
-        .iter()
-        .find(|refusal| refusal.recent(now) && refusal.covers(step.provider, model.as_deref()))
+    peer.refusals.iter().find(|refusal| {
+        !refusal.sign_in && refusal.recent(now) && refusal.covers(step.provider, model.as_deref())
+    })
 }
 
-/// Why a squad's placement skips `peer` for `step` at `now` (#1963): its provider refused the
-/// model the step needs a short while ago ("Copilot refused claude-opus-5.5 at 09:05"), or its
-/// model list lacks it or is empty. A peer whose list the boss never read isn't skipped.
+/// The failed sign-in of `step`'s provider on `peer` (#4476), for a step a model runs, whatever
+/// the model.
+pub(super) fn signed_out<'a>(
+    step: &Step,
+    peer: &'a PeerInfo,
+) -> Option<&'a crate::model_refusals::Refusal> {
+    peer.refusals
+        .iter()
+        .find(|refusal| refusal.stops(step.provider))
+        .filter(|_| step.runs_model())
+}
+
+/// The wait of a step that failed on `peer`, which it is pinned to, because its provider's
+/// sign-in did (#4476): it goes there again once a task of the provider's succeeds there, so it
+/// asks for one. None once one did.
+pub(super) fn signed_out_wait(step: &Step, peer: &PeerInfo) -> Option<ModelWait> {
+    let failure = signed_out(step, peer)?;
+    Some(ModelWait {
+        text: format!(
+            "waiting: {}, then send it a {} task by name, or move it (Move to…)",
+            failure.warning(&peer.name),
+            crate::model_refusals::provider_name(step.provider)
+        ),
+        why: format!("{}: {}", peer.name, failure.summary()),
+    })
+}
+
+/// Why a squad's placement skips `peer` for `step` at `now` (#1963): its provider's sign-in
+/// failed there (#4476), its provider refused the model the step needs a short while ago
+/// ("Copilot refused claude-opus-5.5 at 09:05"), or its model list lacks it or is empty. A peer
+/// whose list the boss never read isn't skipped.
 pub(crate) fn model_refusal(step: &Step, peer: &PeerInfo, now: u64) -> Option<String> {
     if !step.runs_model() {
         return None;
     }
-    if let Some(refusal) = recent_refusal(step, peer, now) {
+    if let Some(refusal) = signed_out(step, peer).or_else(|| recent_refusal(step, peer, now)) {
         return Some(refusal.summary());
     }
     let list = peer.offers.get(&step.provider)?;
@@ -686,8 +716,10 @@ pub(super) fn choose_peer_with(
             // short while ago, or its model list lacks it. With none that can, it waits.
             let now = crate::runs::unix_now();
             let mut model_skipped: Vec<String> = Vec::new();
+            let mut all_signed_out = true;
             pool.retain(|p| match model_refusal(step, p, now) {
                 Some(why) => {
+                    all_signed_out &= signed_out(step, p).is_some();
                     model_skipped.push(format!("{} skipped: {why}", p.name));
                     false
                 }
@@ -959,8 +991,16 @@ pub(super) fn choose_peer_with(
             if best.is_none() && !model_skipped.is_empty() {
                 let model = step.model.as_deref().unwrap_or("its model");
                 let why = model_skipped.join("; ");
+                let provider = crate::model_refusals::provider_name(step.provider);
+                // Signing in alone doesn't end the wait: a task that succeeds there does.
+                let (needs, then) = if all_signed_out {
+                    let then = format!("; sign in on one, then send it a {provider} task by name");
+                    (format!("signed in to {provider}"), then)
+                } else {
+                    (format!("that can run {model}"), String::new())
+                };
                 return Err(ModelWait {
-                    text: format!("waiting for a member of #{name} that can run {model}: {why}"),
+                    text: format!("waiting for a member of #{name} {needs}: {why}{then}"),
                     why,
                 }
                 .into());
@@ -1861,6 +1901,83 @@ mod tests {
                 Some(format!("on w1: {empty_why}; {lacks_why}"))
             )
         );
+    }
+
+    /// #4476: a squad or `#any` step skips a member whose provider's sign-in failed, whatever
+    /// its model, and says why; steps on the member's other providers still go there. With no
+    /// member signed in it waits at the boss. A step sent to the peer by name still goes there.
+    #[test]
+    fn placement_skips_a_peer_for_the_provider_whose_sign_in_failed_and_only_for_it() {
+        use crate::model_refusals::Refusal;
+        let mut peers = checked_peers(&["w1", "w2"]);
+        for peer in &mut peers {
+            peer.capabilities = vec![Provider::Copilot, Provider::Claude];
+        }
+        let failure = Refusal::signed_out(Provider::Copilot, 1_760_000_000);
+        peers[0].refusals = vec![failure.clone()];
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let why = failure.summary();
+        for text in [
+            "work #any:app do it",
+            "work #any:app model=claude-opus-5.5 do it",
+            "work #any:app model=gpt-5.5 do it",
+        ] {
+            assert_eq!(
+                learned(&parse(text), &peers, &squads, &history, &[]),
+                ("w2".into(), Some(format!("on w2: w1 skipped: {why}"))),
+                "{text}"
+            );
+        }
+        let claude = parse("work #any:app using claude do it");
+        assert_eq!(
+            learned(&claude, &peers, &squads, &history, &[]).0,
+            "w1",
+            "its Claude sign-in works"
+        );
+        // A deployment that does Copilot's work on another model still gets it.
+        let mut covered = peers.clone();
+        covered[0].refusals[0].falls_back = true;
+        let copilot = parse("work #any:app do it");
+        assert_eq!(learned(&copilot, &covered, &squads, &history, &[]).0, "w1");
+
+        let plain = parse("work #any:app do it");
+        let error = choose_peer(
+            &plain,
+            &peers[..1],
+            &squads,
+            &HashMap::new(),
+            None,
+            &history,
+        )
+        .expect_err("no member is signed in");
+        assert_eq!(
+            pause_wait(&error).expect("a wait at the boss, not a failure"),
+            format!(
+                "waiting for a member of #any signed in to Copilot: w1 skipped: {why}; sign in on \
+                 one, then send it a Copilot task by name"
+            )
+        );
+
+        let pinned = parse("work @w1:app do it");
+        assert_eq!(learned(&pinned, &peers, &squads, &history, &[]).0, "w1");
+        assert_eq!(
+            model_wait(&pinned, &peers[0]),
+            None,
+            "a resume sends it too"
+        );
+        // Once the step failed there itself, it waits for the sign-in.
+        let wait = signed_out_wait(&pinned, &peers[0]).expect("a wait");
+        assert_eq!(
+            wait.text,
+            format!(
+                "waiting: {}, then send it a Copilot task by name, or move it (Move to…)",
+                failure.warning("w1")
+            )
+        );
+        assert!(signed_out_wait(&pinned, &peers[1]).is_none());
+        assert!(signed_out_wait(&claude, &peers[0]).is_none());
     }
 
     /// A squad or `#any` step goes to a member whose Rust in the step's folder can pass its

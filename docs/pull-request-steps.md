@@ -1508,6 +1508,41 @@ ship after ok pr @alice:shop
   waits so three times at most, after 10, 30 and 30 minutes; after that such a timeout counts
   as a machine stop again. The round waits on the same worker: a round that has begun doesn't
   move. A timeout on a worker that isn't loaded, and a check that fails, count as above.
+- <a id="round-sign-in-failed"></a>**A round whose model provider's sign-in failed on its
+  worker** (#4476) costs nothing: it uses none of the step's review rounds, CI fixes or tries,
+  and marks no thread as tried
+  ([which errors count](troubleshooting.md#a-peer-whose-provider-sign-in-fails)).
+  - A step on a squad moves to another member, as **Move to…** moves it, and the round runs
+    there. A review round or CI fix takes along what it had changed and not committed, and a
+    round you asked for needs no second request. The card says why (`Copilot sign-in failed
+    on w1 at 22:02`).
+  - It goes to no member with a warning about that provider's sign-in. If the next member
+    fails the same way, it goes on to one not yet warned about, never back.
+  - With no other member able to take it, and for a step pinned to its worker, the round waits
+    for that worker, with its work and without using a round. It asks no person, and the wait
+    doesn't count toward the step's `timeout=`. The card says why and how to sign in there:
+    `its round waits for w1: Copilot sign-in failed on w1 at 22:02: sign in again there
+    (proofkin auth login copilot …); no other member of #devboxes can start it now: …`, or for
+    a pinned step `…, or move it (Move to…)`.
+  - The round goes on there by itself, with its work, once the warning clears: when a task of
+    that provider's succeeds on the worker, so sign in and send it one by name. The worker also
+    tries the round again every 30 minutes. If a member that can take it appears first, it goes
+    there. The wait survives a restart of the boss, and doesn't hold back an upgrade of the
+    worker: the step goes on once the worker is back, with the round's work and your request.
+  - A round that moved on and only waits to start where it went, for a free slot say, still
+    has its work: if it moves again, that goes along.
+  - Changes too large to hand on stay on the worker, and so does the round. If the step moved
+    without the round's changes, its card says so and where they are (`w1 didn't hand on what
+    its round changed and hadn't committed (3 files): it stays on w1 while its agent runs`).
+    That worker keeps them for up to a day, also when an upgrade restarts it, for the step if it
+    comes back.
+  - If the worker can't read what the round changed, it keeps the round's worktree, and the round
+    stays there until it can. It tries again every 30 minutes, without using a try.
+  - A sign-in that fails while the round resolves a conflict with the base before its push stops
+    the round the same way. It keeps the work it had checked, and its next try goes on from it.
+  - A round you gave file permissions doesn't move: they are for that worker only. A round
+    you asked for moves with its changes only to a member on v0.56.44 or later. It waits while
+    only older members could take it.
 - A round whose model run hits its 60-minute limit keeps its work (#1677). With attempts
   left, its next attempt goes on in the same worktree, told what the last run changed, the
   checks it ran and its last notes, and the step's card says how far it got (`… going on

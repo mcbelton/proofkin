@@ -921,7 +921,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 Event::PeerKey { warn, text } => {
                     println!("{}{text}", if warn { "! " } else { "" })
                 }
-                Event::ShareSuspended { text } | Event::PeersCountedOwn { text } => {
+                Event::ShareSuspended { text }
+                | Event::PeersCountedOwn { text }
+                | Event::PeerSignIn { text } => {
                     println!("! {text}")
                 }
             }

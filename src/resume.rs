@@ -748,7 +748,15 @@ impl ContinuedPull {
             })
     }
 
+    /// Why `peer` would drop what the round it takes over had changed (#4476), if it would.
+    pub(crate) fn drops_changes(&self, peer: &PeerInfo) -> Option<String> {
+        self.request.round.as_ref()?.refusal(peer)
+    }
+
     pub(crate) fn accepts_peer(&self, step: &Step, peer: &PeerInfo) -> bool {
+        if self.drops_changes(peer).is_some() {
+            return false;
+        }
         if self.repo.is_none() {
             return self.signer_share(step, peer).is_some();
         }

@@ -2987,6 +2987,14 @@ impl MaintenanceRounds {
             .any(|retry| retry.kept.is_some() && retry.waiting().is_some())
     }
 
+    /// The sign-in `failed` says failed works again (#4476): the rounds that wait for it go on.
+    pub(crate) fn signed_in(&mut self, failed: &crate::protocol::RoundSignIn) {
+        self.ci_retries
+            .values_mut()
+            .chain(self.review_retries.values_mut())
+            .for_each(|retry| retry.signed_in(failed));
+    }
+
     pub(crate) fn tried(&self, thread: &ReviewThread) -> bool {
         // Before replies were marked, a reply followed the comment the round tried. Don't
         // mistake a second challenge on a marked thread for such a legacy reply. In a bot's
