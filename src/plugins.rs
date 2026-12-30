@@ -382,7 +382,7 @@ async fn fetch_with(
             if let (Some(creds), Some(host)) = (creds, host)
                 && creds.host.eq_ignore_ascii_case(host)
             {
-                cmd.envs(creds.git_env());
+                cmd.envs(creds.plugin_git_env());
             }
             let out = tokio::time::timeout(FETCH_TIMEOUT, cmd.output())
                 .await

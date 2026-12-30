@@ -84,28 +84,98 @@ pub enum TaskBase {
     Kept { why: String },
 }
 
+/// git configuration `entries`, as the environment variables git reads them from.
+fn config_env(entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut env = vec![("GIT_CONFIG_COUNT".to_owned(), entries.len().to_string())];
+    for (at, (key, value)) in entries.into_iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{at}"), key));
+        env.push((format!("GIT_CONFIG_VALUE_{at}"), value));
+    }
+    env
+}
+
+/// The host that `line` of git's words says wanted another sign-in: git asks for one, or gives
+/// up, only once the host answered 401.
+fn unauthorized_host(line: &str) -> Option<&str> {
+    let (_, rest) = [
+        "could not read Username for '",
+        "could not read Password for '",
+        "Authentication failed for '",
+    ]
+    .iter()
+    .find_map(|words| line.split_once(words))?;
+    let (url, _) = rest.split_once('\'')?;
+    let (_, address) = url.split_once("://")?;
+    let authority = address.split('/').next()?;
+    authority.rsplit('@').next()
+}
+
 impl GithubCredentials {
-    /// git configuration (through the environment) that authenticates to the host, and runs
-    /// none of the repository's hooks: a clone's `.git/hooks` or its `core.hooksPath` folder
-    /// (husky's, lefthook's) would otherwise run on a fast-forward or a push, with the token
-    /// in their environment (#2523).
-    pub(crate) fn git_env(&self) -> Vec<(String, String)> {
-        let basic =
-            data_encoding::BASE64.encode(format!("x-access-token:{}", self.token).as_bytes());
+    /// The token as git sends it to the host.
+    fn basic(&self) -> String {
+        data_encoding::BASE64.encode(format!("x-access-token:{}", self.token).as_bytes())
+    }
+
+    /// The git configuration that authenticates to the host, and runs none of the
+    /// repository's hooks: a clone's `.git/hooks` or its `core.hooksPath` folder (husky's,
+    /// lefthook's) would otherwise run on a fast-forward or a push, with the token in their
+    /// environment (#2523).
+    fn token_config(&self) -> Vec<(String, String)> {
         vec![
-            ("GIT_TERMINAL_PROMPT".into(), "0".into()),
-            ("GIT_CONFIG_COUNT".into(), "2".into()),
             (
-                "GIT_CONFIG_KEY_0".into(),
                 format!("http.https://{}/.extraheader", self.host),
+                format!("AUTHORIZATION: basic {}", self.basic()),
             ),
-            (
-                "GIT_CONFIG_VALUE_0".into(),
-                format!("AUTHORIZATION: basic {basic}"),
-            ),
-            ("GIT_CONFIG_KEY_1".into(), "core.hooksPath".into()),
-            ("GIT_CONFIG_VALUE_1".into(), no_hooks_path()),
+            ("core.hooksPath".into(), no_hooks_path()),
         ]
+    }
+
+    /// The environment of a plugin's clone, which leaves the machine's credential helpers on.
+    pub(crate) fn plugin_git_env(&self) -> Vec<(String, String)> {
+        let mut env = config_env(self.token_config());
+        env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+        env
+    }
+
+    /// The environment of the agent's own git calls: the token, no hooks, and no credential
+    /// helper or prompt. When the host refuses the token, a helper's credentials would go out
+    /// beside it as a second Authorization header, and the host's answer to that (400,
+    /// *Duplicate header*) would hide the refusal (#4604).
+    pub(crate) fn git_env(&self) -> Vec<(String, String)> {
+        let mut config = self.token_config();
+        // An empty value clears every helper set before it, those for one address
+        // (credential.<url>.helper) too. git reads this configuration last.
+        config.push(("credential.helper".into(), String::new()));
+        let mut env = config_env(config);
+        env.extend(
+            [
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_ASKPASS", ""),
+                ("GCM_INTERACTIVE", "never"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned())),
+        );
+        env
+    }
+
+    /// What a failed git said, without the token. git doesn't show a host's answer 401: it
+    /// says that it can't ask for a sign-in, so this says first that the host refused the token.
+    fn git_failure(&self, stderr: &str) -> String {
+        let mut said = stderr.trim().to_owned();
+        if !self.token.is_empty() {
+            for secret in [self.basic(), self.token.clone()] {
+                said = said.replace(&secret, "[REDACTED]");
+            }
+        }
+        let refused = said
+            .lines()
+            .filter_map(unauthorized_host)
+            .any(|host| host.eq_ignore_ascii_case(&self.host));
+        if refused {
+            format!("{} refused the token (401): {said}", self.host)
+        } else {
+            said
+        }
     }
 
     async fn git(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
@@ -124,22 +194,35 @@ impl GithubCredentials {
         args: &[&str],
         retry_delays: &[u64],
     ) -> Result<String> {
-        // Like PROOFKIN_GH, PROOFKIN_GIT can select a fake in integration tests.
-        let git = crate::profile::env_setting_os("GIT").unwrap_or_else(|| "git".into());
-        let env = self.git_env();
         retry_git(args, retry_delays, || {
-            let mut cmd = Command::new(&git);
-            if let Some(dir) = dir {
-                cmd.arg("-C").arg(dir);
-            }
-            cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
-            for var in INHERITED_CREDENTIAL_VARS {
-                cmd.env_remove(var);
-            }
-            cmd.envs(env.iter().cloned());
-            async move { cmd.output().await }
+            self.git_output(self.git_command(dir, args))
         })
         .await
+    }
+
+    fn git_command(&self, dir: Option<&Path>, args: &[&str]) -> Command {
+        // Like PROOFKIN_GH, PROOFKIN_GIT can select a fake in integration tests.
+        let git = crate::profile::env_setting_os("GIT").unwrap_or_else(|| "git".into());
+        let mut cmd = Command::new(git);
+        if let Some(dir) = dir {
+            cmd.arg("-C").arg(dir);
+        }
+        cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        for var in INHERITED_CREDENTIAL_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.envs(self.git_env());
+        cmd
+    }
+
+    /// Runs `cmd`; a failure's words are [`Self::git_failure`]'s.
+    async fn git_output(&self, mut cmd: Command) -> std::io::Result<Output> {
+        let mut out = cmd.output().await?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            out.stderr = self.git_failure(&said).into_bytes();
+        }
+        Ok(out)
     }
 
     /// The https URL of `slug` on this account's host.
@@ -1022,6 +1105,223 @@ mod tests {
         let hooks = format!("core.hooksPath={}", hook.parent().unwrap().display());
         git(&["-c", &hooks, "merge", "-q", "--ff-only", "next"]);
         assert!(mark.exists(), "plain git didn't run the post-merge hook");
+    }
+
+    /// A fake git host on this machine that refuses every request, and a machine whose git has
+    /// credential helpers in its system and global configuration (temporary files), for every
+    /// host and for this one's own address.
+    struct RefusingHost {
+        creds: GithubCredentials,
+        files: tempfile::TempDir,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl RefusingHost {
+        /// The host answers every request with `status` and the words `said`.
+        async fn start(status: &'static str, said: &'static str) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = std::sync::Arc::clone(&requests);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        match stream.read_u8().await {
+                            Ok(byte) => request.push(byte),
+                            Err(_) => break,
+                        }
+                    }
+                    if request.is_empty() {
+                        continue;
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    seen.lock().unwrap().push(request);
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic realm=\"GitHub\"\r\n\
+                         Content-Type: text/plain\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{said}",
+                        said.len()
+                    );
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+
+            let files = tempfile::tempdir().unwrap();
+            let shell_path =
+                |name: &str| files.path().join(name).to_string_lossy().replace('\\', "/");
+            // A helper like Git Credential Manager: git sends the `credential` it gives in an
+            // Authorization header of its own. An older git takes the user name and password.
+            let script = format!(
+                "echo \"$1\" >> '{}'\ncat > /dev/null\n[ \"$1\" = get ] || exit 0\n\
+                 echo 'capability[]=authtype'\necho authtype=Basic\necho credential=c3RvcmVk\n\
+                 echo username=stored\necho password=stored\n",
+                shell_path("helper-calls")
+            );
+            std::fs::write(files.path().join("helper.sh"), script).unwrap();
+            let helper = format!("helper = \"!sh '{}'\"\n", shell_path("helper.sh"));
+            let config = format!("[credential]\n{helper}[credential \"http://{host}\"]\n{helper}");
+            for name in ["system", "global"] {
+                std::fs::write(files.path().join(name), &config).unwrap();
+            }
+            let started = Self {
+                creds: GithubCredentials {
+                    user: "octo".into(),
+                    host,
+                    token: "refused-t0k3n".into(),
+                },
+                files,
+                requests,
+            };
+            for args in [
+                &["init", "-q"][..],
+                &["commit", "-q", "--allow-empty", "-m", "start"],
+            ] {
+                let mut cmd = Command::new("git");
+                cmd.arg("-C").arg(started.files.path());
+                cmd.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+                let out = started.on_machine(cmd.args(args)).output().await.unwrap();
+                assert!(out.status.success(), "git {args:?}: {out:?}");
+            }
+            started
+        }
+
+        /// Gives `cmd` the fake machine's git configuration instead of this one's, and the
+        /// token's setting for http, as the host has no certificate.
+        fn on_machine<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
+            let https = format!("https://{}/", self.creds.host);
+            let http = format!("http://{}/", self.creds.host);
+            let settings: Vec<_> = cmd
+                .as_std()
+                .get_envs()
+                .filter_map(|(name, value)| Some((name.to_owned(), value?.to_str()?)))
+                .filter(|(_, value)| value.contains(&https))
+                .map(|(name, value)| (name, value.replace(&https, &http)))
+                .collect();
+            cmd.envs(settings)
+                .env("GIT_CONFIG_SYSTEM", self.files.path().join("system"))
+                .env("GIT_CONFIG_GLOBAL", self.files.path().join("global"))
+                .env("NO_PROXY", "127.0.0.1")
+                .env("no_proxy", "127.0.0.1")
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/acme/app.git", self.creds.host)
+        }
+
+        fn helper_calls(&self) -> String {
+            std::fs::read_to_string(self.files.path().join("helper-calls")).unwrap_or_default()
+        }
+
+        /// Pushes and fetches as the agent does: what each failed with. Every request had one
+        /// Authorization header, the token's, and git asked no credential helper.
+        async fn refusals(&self) -> [String; 2] {
+            let (dir, url) = (self.files.path(), self.url());
+            let mut errors = Vec::new();
+            for args in [
+                ["push", "-q", &url, "HEAD:refs/heads/main"],
+                ["fetch", "-q", &url, "main"],
+            ] {
+                let failed = retry_git(&args, PUSH_RETRY_DELAYS, || {
+                    let mut cmd = self.creds.git_command(Some(dir), &args);
+                    self.on_machine(&mut cmd);
+                    self.creds.git_output(cmd)
+                })
+                .await;
+                errors.push(format!("{:#}", failed.unwrap_err()));
+            }
+            let requests = self.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 2, "one for each command: {requests:?}");
+            let token = format!("basic {}", self.creds.basic());
+            for request in &requests {
+                assert_eq!(authorizations(request), [token.as_str()], "{request}");
+            }
+            assert_eq!(self.helper_calls(), "", "git asked a credential helper");
+            for error in &errors {
+                assert!(!error.contains("Duplicate header"), "{error}");
+                assert!(!error.contains(&self.creds.token), "{error}");
+                assert!(!error.contains(&self.creds.basic()), "{error}");
+            }
+            errors.try_into().unwrap()
+        }
+    }
+
+    /// The value of each Authorization header of `request`.
+    fn authorizations(request: &str) -> Vec<&str> {
+        request
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    /// Issue #4604: the host answers 401 to the token, on a machine with credential helpers.
+    #[tokio::test]
+    async fn a_token_the_host_answers_401_fails_as_refused_and_asks_no_credential_helper() {
+        let host = RefusingHost::start("401 Unauthorized", "Invalid username or token.").await;
+        let refused = format!("{} refused the token (401): ", host.creds.host);
+        let [push, fetch] = host.refusals().await;
+        assert!(
+            push.starts_with(&format!("git push failed: {refused}")),
+            "{push}"
+        );
+        assert!(
+            fetch.starts_with(&format!("git fetch failed: {refused}")),
+            "{fetch}"
+        );
+
+        // With the helpers left on, as a plugin's clone leaves them, git does ask them here.
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(host.files.path());
+        cmd.args(["ls-remote", &host.url()]);
+        cmd.envs(host.creds.plugin_git_env());
+        let out = host.on_machine(&mut cmd).output().await.unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(host.helper_calls().contains("get"), "{out:?}");
+    }
+
+    /// Issue #4604: the host answers 403 to the token, and its own words stay in the error.
+    #[tokio::test]
+    async fn a_token_the_host_answers_403_fails_with_the_hosts_words_and_asks_no_credential_helper()
+    {
+        let said = "Write access to repository not granted.";
+        let host = RefusingHost::start("403 Forbidden", said).await;
+        for error in host.refusals().await {
+            assert!(error.contains(&format!("remote: {said}")), "{error}");
+            assert!(error.contains("error: 403"), "{error}");
+        }
+    }
+
+    /// Only the token's own host can have refused it, and git's words never show the token.
+    #[test]
+    fn a_git_failure_blames_the_token_only_for_its_own_host_and_never_shows_it() {
+        let creds = GithubCredentials {
+            user: "octo".into(),
+            host: "github.com".into(),
+            token: "t0k3n".into(),
+        };
+        for said in [
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            "fatal: could not read Password for 'https://octo@GitHub.com': terminal prompts disabled",
+            "remote: Invalid username or token.\n\
+             fatal: Authentication failed for 'https://github.com/acme/app.git/'",
+        ] {
+            assert_eq!(
+                creds.git_failure(said),
+                format!("github.com refused the token (401): {said}")
+            );
+        }
+        let other =
+            "fatal: could not read Username for 'https://example.com': terminal prompts disabled";
+        assert_eq!(creds.git_failure(other), other);
+        let traced = format!("Authorization: basic {}\nurl t0k3n", creds.basic());
+        assert_eq!(
+            creds.git_failure(&traced),
+            "Authorization: basic [REDACTED]\nurl [REDACTED]"
+        );
     }
 
     #[test]

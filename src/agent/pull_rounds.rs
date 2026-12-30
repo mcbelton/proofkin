@@ -25,8 +25,8 @@ use crate::pulls::ci::{
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
-    CiInstructions, KeptRound, LateMerge, MachineStop, RetryRound, Stop, ThreadChanges, WorkFailed,
-    failed_checks, why_failed,
+    CiInstructions, KeptRound, LateMerge, MachineStop, PushFailed, RetryRound, Stop, ThreadChanges,
+    Unpushed, WorkFailed, branch_moved, failed_checks, why_failed,
 };
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread, ReviewThreads, Since};
 use crate::pulls::round_model::{About, RoundPick};
@@ -37,7 +37,9 @@ use crate::pulls::{
 use crate::shares::{Share, effective_access};
 use crate::step_activity::EventKind;
 use crate::toolchain::Selection;
-use crate::worktree::{BaseMerge, PendingMerge, Worktree, conflicts_named, markers_named};
+use crate::worktree::{
+    BaseMerge, KeptCommit, PendingMerge, Worktree, conflicts_named, markers_named,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum PullTask<'a> {
@@ -1925,9 +1927,12 @@ impl Inner {
         let mut waiting_on_comment = false;
         let mut has_main = false;
         let leftovers = statuses.leftovers;
+        // Its last push failed (#4604): this try pushes the same commit, whatever main or the
+        // checks do by now.
+        let resends = retry.resends(&tip.commit);
         let result = async {
             self.pull_update_access(id, share)?;
-            let (repo, creds) = pulls.merge_repository(&share.name).await?;
+            let (repo, mut creds) = pulls.merge_repository(&share.name).await?;
             if repo.path.canonicalize()? != share.path.canonicalize()? {
                 bail!("the linked clone isn't the shared folder");
             }
@@ -1943,20 +1948,21 @@ impl Inner {
                 ))
             };
             // Poll a held head without taking a slot or downloading its logs again.
-            if default_base && retry.main.waited_for(queued) {
+            if default_base && !resends && retry.main.waited_for(queued) {
                 match retry.main.update_wait(&repo, &creds).await {
                     Ok(Some(note)) => return Ok(CiWork::Waiting(note)),
                     Err(error) => return Ok(unread(error)),
                     Ok(None) => {}
                 }
-            } else if retry.main.waiting() {
+            } else if retry.main.waiting() && !resends {
                 retry.end_main_wait(has_round);
                 if !has_round {
                     return Ok(CiWork::Waiting(CHANGED_WHILE_WAITING.to_owned()));
                 }
             }
             // A re-run of known flakes that waits for its run: this look reads that run alone.
-            if flakes.waits_for(queued)
+            if !resends
+                && flakes.waits_for(queued)
                 && let Some(work) = CiWork::of_flakes(flakes.rerun(&repo, &creds).await?)
             {
                 return Ok(work);
@@ -1990,14 +1996,16 @@ impl Inner {
                     Err(error) => CiWork::Waiting(format!("{why}; couldn't recheck CI: {error:#}")),
                 }
             };
-            let status = if retry.main.waiting() {
+            let status = if retry.main.waiting() && !resends {
                 report(
                     "main's fix is in: updating the branch. Re-running the jobs can't pick up \
                      main's fix.",
                 );
                 "Updating the branch with main's fix".to_owned()
             } else {
-                report(&format!("{round}: {}", fixing_words(&fixing)));
+                let lost = retry.lost_push.as_ref();
+                let lost = lost.map_or_else(String::new, |lost| format!(". {lost}"));
+                report(&format!("{round}: {}{lost}", fixing_words(&fixing)));
                 format!("Fixing CI: {}", fixing.join(", "))
             };
             statuses.set(&tip.commit, CommitStatus::Pending, &status).await;
@@ -2005,10 +2013,7 @@ impl Inner {
             // on with that fix, without reading the job's log or running the model again
             // (#1588).
             let queued_log = if retry.main.waiting()
-                || retry
-                    .kept
-                    .as_mut()
-                    .is_some_and(|kept| kept.fixes(&fixing.join(", "), &tip.commit))
+                || retry.goes_on(&fixing.join(", "), &tip.commit)
             {
                 None
             } else {
@@ -2109,7 +2114,7 @@ impl Inner {
             };
             let request = retry.requested.then_some(RoundRequest::RetryCi);
             let (_slot, failing) = loop {
-                let work = if retry.main.waiting() {
+                let work = if retry.main.waiting() && !resends {
                     "update with main's fix"
                 } else {
                     round
@@ -2141,25 +2146,22 @@ impl Inner {
                         .await;
                 }
                 fixing.clone_from(&names);
-                if retry.main.waiting() && !retry.main.waited_for(&failing) {
+                if retry.main.waiting() && !resends && !retry.main.waited_for(&failing) {
                     retry.end_main_wait(has_round);
                     if !has_round {
                         return Ok(CiWork::Waiting(CHANGED_WHILE_WAITING.to_owned()));
                     }
                 }
                 // Main can break again while the update waits for its slot.
-                if retry.main.waiting() {
+                if retry.main.waiting() && !resends {
                     match retry.main.update_wait(&repo, &creds).await {
                         Ok(Some(note)) => return Ok(CiWork::Waiting(note)),
                         Err(error) => return Ok(unread(error)),
                         Ok(None) => {}
                     }
                 }
-                let kept = retry
-                    .kept
-                    .as_mut()
-                    .is_some_and(|kept| kept.fixes(&names.join(", "), &tip.commit))
-                    || retry.main.waiting();
+                let kept =
+                    retry.goes_on(&names.join(", "), &tip.commit) || retry.main.waiting();
                 let unread = |failed: &FailedCheck| {
                     !kept
                         && !(queued_log.is_some() && failed.same_attempt(check))
@@ -2200,11 +2202,7 @@ impl Inner {
                     reran.push((name.clone(), rerun.tried(name)));
                 }
             }
-            if retry
-                .kept
-                .as_mut()
-                .is_some_and(|kept| !kept.fixes(&checks, &tip.commit))
-            {
+            if retry.kept.is_some() && !retry.goes_on(&checks, &tip.commit) {
                 retry.take_ci_work();
             }
             let (access, active) = self.pull_update_access(id, share)?;
@@ -2213,7 +2211,13 @@ impl Inner {
                 retry.comments = retry_transient(Repeat::Safe, || comments(None)).await?;
                 retry.updates.left = false;
             }
-            let failures = if retry.main.waiting() {
+            let failures = if resends {
+                report(&format!(
+                    "{round}: pushing its last try's checked commit again, without running the \
+                     model"
+                ));
+                None
+            } else if retry.main.waiting() {
                 let report = format!(
                     "Waited for main's fix: {}. Updated the branch for CI to try again.",
                     retry.main.reason()
@@ -2369,7 +2373,11 @@ impl Inner {
                     Some(failures)
                 }
             };
-            if creds.fetch_pr_branch(&repo, &tip.branch).await? != tip.commit {
+            let remote = creds
+                .fetch_pr_branch(&repo, &tip.branch)
+                .await
+                .map_err(|error| retry.before_push(error))?;
+            if remote != tip.commit {
                 return Ok(CiWork::Dropped(
                     format!("{round}: the remote head moved; checking CI on the new head"),
                     false,
@@ -2527,6 +2535,7 @@ impl Inner {
                             replies: Vec::new(),
                             fact: Some(fact),
                             late: None,
+                            unpushed: None,
                         }
                     } else {
                         let report = redact(&format!(
@@ -2539,7 +2548,7 @@ impl Inner {
                 }
                 let kept = retry.kept.as_mut().expect("the fix's checked work is kept");
                 let held = kept.commit.is_none() && retry.comments.holds();
-                if !kept.pushed {
+                if !kept.pushed && !resends {
                     // The base's latest commit goes in right before the push (#2804): a later try,
                     // after a push that failed, merges it again if it moved on. Without a fix,
                     // merge onto the original head, not the model's provisional merge: the latest
@@ -2625,7 +2634,8 @@ impl Inner {
                 if latest == retry.comments {
                     break;
                 }
-                let checked = matches!(retry.ci_instructions, CiInstructions::Checked { .. });
+                let checked =
+                    !resends && matches!(retry.ci_instructions, CiInstructions::Checked { .. });
                 if !retry.updates.take(1, checked) {
                     break;
                 }
@@ -2670,13 +2680,9 @@ impl Inner {
             }
             let pushed = late.unwrap_or(commit).to_owned();
             if !kept.pushed {
-                let merged = kept.merged.as_deref();
-                creds
-                    .push_pr_commit(&repo, &tip.branch, &tip.commit, merged, commit, late)
-                    .await
-                    .inspect_err(|error| self.log_failed_push(id, task_id, &tip.commit, error))?;
-                kept.pushed = true;
-                self.log_push(id, task_id, &pushed, &tip.branch);
+                let linked = (&repo, &mut creds);
+                self.push_kept(pulls, id, task_id, share, &tip.branch, linked, kept)
+                    .await?;
             }
             let mut summary = kept.report.clone();
             if let Some(note) = kept.late.as_ref().and_then(|late| late.note.as_deref()) {
@@ -2728,6 +2734,7 @@ impl Inner {
             Ok(CiWork::Fixed(commit, summary, fact)) => {
                 Ok((commit, summary, fact.map(|fact| *fact)))
             }
+            Err(error) if resends => Err(retry.before_push(error)),
             Err(error) => Err(error),
         };
         // A try the machine or GitHub's connection stopped waits for a later one, which goes on
@@ -2745,12 +2752,28 @@ impl Inner {
         let comment_stop = result
             .as_ref()
             .is_err_and(|error| error.is::<CommentStop>());
+        let push_failed = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<PushFailed>())
+            .map(PushFailed::refusal);
         let next_fix = !changed
+            && push_failed.is_none()
             && fixes_left > 1
             && retry.check_timeout
             && retry.stops_exhausted()
             && !retry.main.waiting();
-        let kept = retry.take_ci_work();
+        // A fix whose push failed stays with the round for a later try, with its logs (#4604).
+        let kept = if let Some(refusal) = &push_failed {
+            if let Some(kept) = &mut retry.kept
+                && let Some(unpushed) = &mut kept.unpushed
+            {
+                unpushed.why.clone_from(refusal);
+            }
+            None
+        } else {
+            retry.take_ci_work()
+        };
         // A fix whose last try GitHub's connection stopped says so on the step's card.
         let gave_up = result
             .as_ref()
@@ -2780,6 +2803,12 @@ impl Inner {
             }
             Err(error) => {
                 let mut summary = redact(&format!("{failure_note}. {}", why_failed(&error)));
+                if push_failed.is_some()
+                    && let Some(kept) = &retry.kept
+                {
+                    let lessons = self.lessons_repair(id, task_id).is_some();
+                    summary += &format!("\n\n{}", kept.kept_words(lessons));
+                }
                 if !reran.is_empty() {
                     summary += &format!("\n\n{}", redact(&reran_words(&reran)));
                 }
@@ -2793,7 +2822,7 @@ impl Inner {
                 if comment_stop {
                     failure_note = description.to_owned();
                     retry.ci_instructions = CiInstructions::Stopped(Some(failure_note.clone()));
-                } else if changed {
+                } else if changed && push_failed.is_none() {
                     summary += &format!("\n\n{CI_COMMENT} {CI_UNUSED}");
                     retry.ci_instructions = CiInstructions::Stopped(None);
                 }
@@ -2812,14 +2841,25 @@ impl Inner {
         } else {
             summary
         };
+        let summary = match retry.lost_push.take() {
+            Some(lost) => format!("{summary}\n\n{}", redact(&lost)),
+            None => summary,
+        };
         let summary = format!("{summary}{}\n\n{basis}", retry.comments.followed());
         let free_push =
             changed && head.is_some() && retry.ci_comments_free() && !retry.main.waiting();
         if free_push {
             marker = reviews::CI_FREE_PUSH.to_owned();
         }
+        let unpushed = retry.unpushed().and_then(|(kept, _)| kept.tip());
+        if let Some(commit) = unpushed {
+            marker = reviews::ci_unpushed_marker(&tip.commit, commit);
+        }
         let body = format!("{summary}\n\n{marker}");
-        let comment = if !free_push && (retry.ci_stopped(fixes_left) || retry.main.waiting()) {
+        let comment = if unpushed.is_none()
+            && !free_push
+            && (retry.ci_stopped(fixes_left) || retry.main.waiting())
+        {
             &summary
         } else {
             &body
@@ -2850,21 +2890,118 @@ impl Inner {
                 let mut note = failure_note;
                 if let Some(gave_up) = &gave_up {
                     note += &format!(": {gave_up}");
+                } else if let Some(refusal) = &push_failed {
+                    note += &format!(": the fix passed its checks, but {refusal}");
                 }
                 (note, Waiting::Person)
             }
         };
-        let round = if retry.main.waiting() {
+        let mut round = if retry.main.waiting() {
             crate::retro::PullRound::update(head.is_some())
         } else {
             crate::retro::PullRound::ci(fixing.clone(), head.is_some())
         };
+        round.push_failed = push_failed;
         self.pull_round_ended(id, task_id, opened, &note, waiting, &posted, round, fact);
         if next_fix {
             CiRound::NextFix
         } else {
             CiRound::Fixed(head, fixing)
         }
+    }
+
+    /// Pushes a review round's or CI fix's checked work `kept` to the pull request's `branch`,
+    /// and gives the commit that is now its head. A push the host refuses goes once more, the
+    /// same commit with a fresh token (#4604): the round read `linked`'s token when it began,
+    /// and it can expire or be revoked while the model and the checks run. If that fails too,
+    /// or GitHub's connection does, which a later try answers, the round keeps the work
+    /// ([`PushFailed`]). A branch that moved is the caller's to look at ([`branch_moved`]), with
+    /// the fresh token, which replaces `linked`'s.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn push_kept(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        branch: &str,
+        linked: (&Repo, &mut GithubCredentials),
+        kept: &mut KeptRound,
+    ) -> Result<String> {
+        let (repo, creds) = linked;
+        let (commit, late) = kept.ci_commits()?;
+        let tip = late.unwrap_or(commit).to_owned();
+        let (head, merged) = (kept.head.as_str(), kept.merged.as_deref());
+        let log_failure = |error: &anyhow::Error| self.log_failed_push(id, task_id, head, error);
+        let pushed = creds
+            .push_pr_commit(repo, branch, head, merged, commit, late)
+            .await
+            .inspect_err(log_failure);
+        let failed = match pushed {
+            Ok(()) => None,
+            Err(error) if branch_moved(&error) => return Err(error),
+            Err(error) if Stop::of(&error).is_some() => Some(PushFailed::new(&error, "")),
+            Err(error) => {
+                if self.pull_update_access(id, share)?.0 < kept.access {
+                    bail!("the requester's access changed before the round's push");
+                }
+                match Self::fresh_credentials(pulls, share, repo).await {
+                    Err(why) => {
+                        let tried = format!("(couldn't get a fresh token to try again: {why:#})");
+                        Some(PushFailed::new(&error, &tried))
+                    }
+                    Ok(fresh) => {
+                        *creds = fresh;
+                        let again = creds
+                            .push_pr_commit(repo, branch, head, merged, commit, late)
+                            .await
+                            .inspect_err(log_failure);
+                        match again {
+                            Ok(()) => None,
+                            Err(error) if branch_moved(&error) => return Err(error),
+                            Err(error) => {
+                                Some(PushFailed::new(&error, "(tried again with a fresh token)"))
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let Some(failed) = failed else {
+            kept.pushed = true;
+            kept.unpushed = None;
+            self.log_push(id, task_id, &tip, branch);
+            return Ok(tip);
+        };
+        let before = kept.unpushed.take();
+        let ended = before.as_ref().is_some_and(|unpushed| unpushed.ended);
+        let held = match before.and_then(|unpushed| unpushed.held) {
+            Some(held) if held.holds(&tip) => Some(held),
+            _ => KeptCommit::hold(&repo.path, &tip)
+                .await
+                .inspect_err(|error| eprintln!("could not hold kept commit {tip}: {error:#}"))
+                .ok(),
+        };
+        kept.unpushed = Some(Unpushed {
+            why: failed.refusal(),
+            seen: Vec::new(),
+            held,
+            ended,
+        });
+        Err(failed.into())
+    }
+
+    /// The account's token read again, for the same repository and clone.
+    async fn fresh_credentials(
+        pulls: &dyn PullRequests,
+        share: &Share,
+        repo: &Repo,
+    ) -> Result<GithubCredentials> {
+        let (now, creds) = pulls.merge_repository(&share.name).await?;
+        if (&now.host, &now.slug, &now.path) != (&repo.host, &repo.slug, &repo.path) {
+            bail!("the folder is linked to another repository now");
+        }
+        Ok(creds)
     }
 
     pub(super) async fn record_pull_update(

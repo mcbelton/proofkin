@@ -1743,6 +1743,9 @@ fn with_fake_github(test: &str, fake_git: bool, run: impl AsyncFnOnce(&Path)) {
     let script = gh.join("fake-gh.cjs");
     fs::write(&script, include_str!("fixtures/pull_review_gh.cjs")).unwrap();
     let fake = gh.join(if cfg!(windows) { "gh.cmd" } else { "gh" });
+    // The worker's token, once a test sets it ([`Fixture::refuse_tokens`]).
+    let token = gh.join("worker-token");
+    let token = token.display();
     let launcher = if cfg!(windows) {
         format!(
             r#"@echo off
@@ -1754,6 +1757,8 @@ if "%~1"=="auth" (
   ) else if "%~4"=="signed-out" (
     echo no oauth token found 1>&2
     exit /b 1
+  ) else if exist "{token}" (
+    type "{token}"
   ) else (
     echo fake-token
   )
@@ -1772,7 +1777,7 @@ if [ "$1" = auth ]; then
     boss) echo boss-token ;;
     boss-corp) echo corp-token ;;
     signed-out) echo no oauth token found >&2; exit 1 ;;
-    *) echo fake-token ;;
+    *) if [ -f '{token}' ]; then cat '{token}'; else echo fake-token; fi ;;
   esac
   exit 0
 fi
@@ -11067,6 +11072,67 @@ impl Fixture {
         self.save();
     }
 
+    /// Has GitHub refuse the worker's pushes of the branch with one of `tokens`. The worker's
+    /// token is `fake-token` until a push is refused, and `fresh-token` from then on (#4604).
+    /// Only the fake git of [`with_fake_github`] refuses them.
+    fn refuse_tokens(&mut self, tokens: &[&str]) {
+        replace_shared(&self.gh.join("worker-token"), "fake-token");
+        replace_shared(&self.gh.join("branch-pushes"), "");
+        self.state["refusedTokens"] = json!(tokens);
+        self.state["freshToken"] = json!("fresh-token");
+        self.save();
+    }
+
+    /// The token and the commit of each push of the branch since [`Self::refuse_tokens`].
+    fn branch_pushes(&self) -> Vec<(String, String)> {
+        read_shared(&self.gh.join("branch-pushes"))
+            .lines()
+            .map(|line| {
+                let push: Value = serde_json::from_str(line).unwrap();
+                let text = |name: &str| push[name].as_str().unwrap().to_owned();
+                (text("token"), text("commit"))
+            })
+            .collect()
+    }
+
+    /// The commits the worker's clone keeps for a later push.
+    fn kept_commits(&self) -> Vec<String> {
+        let kept = [
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/proofkin/kept/",
+        ];
+        let kept = git(&self.clone, &kept);
+        kept.lines().map(str::to_owned).collect()
+    }
+
+    /// Checks that both pushes of the round's work were refused, the second with a fresh token,
+    /// and that the worker's clone keeps their one commit, which makes the README `fixed`, also
+    /// from git's cleanup. Answers that commit.
+    fn assert_kept_after_two_refusals(&self, fixed: &str) -> String {
+        let pushes = self.branch_pushes();
+        let [(first, commit), (second, again)] = pushes.as_slice() else {
+            panic!("two pushes: {pushes:?}")
+        };
+        assert_eq!(
+            (first.as_str(), second.as_str()),
+            ("fake-token", "fresh-token")
+        );
+        assert_eq!(commit, again, "the same commit once more");
+        assert_eq!(self.head(), self.signed, "nothing was pushed");
+        assert_eq!(&self.kept_commits(), std::slice::from_ref(commit));
+        git(&self.clone, &["prune", "--expire=now"]);
+        assert_eq!(
+            git(&self.clone, &["rev-parse", &format!("{commit}^")]),
+            self.signed
+        );
+        assert_eq!(
+            git(&self.clone, &["show", &format!("{commit}:README.md")]),
+            fixed
+        );
+        commit.clone()
+    }
+
     /// Lets the round's model, at work, finish its first try's work while the worker's pushes
     /// of the branch fail, git saying `said` (#1588). Answers how many updates the step's card
     /// had got before.
@@ -11251,7 +11317,7 @@ fn a_round_that_github_fails_on_every_try_asks_a_person_saying_it_was_githubs_co
                     .says_after(ended_at, "review rounds 0 of 3, CI fixes 0 of 2")
                     .await;
                 assert_eq!(asks.waiting, Some(Waiting::Person), "{asks:?}");
-                assert_eq!(asks.retry, ci, "{asks:?}");
+                assert!(asks.retry, "{asks:?}");
                 assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
                 let seen = f.seen.lock().unwrap().clone();
                 let later = seen[before..].iter().filter(|p| p.text.contains(GOES_ON));
@@ -11352,6 +11418,515 @@ fn a_fix_whose_push_github_failed_is_kept_and_the_next_try_pushes_it_without_the
                     };
                     assert_eq!(fact.threads, [fixed]);
                 }
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// What the step says of a push GitHub refused with an expired token (#4604).
+const TOKEN_REFUSED: &str = "git push failed: github.com refused the token (401): ";
+
+/// What the step's card says **Try another round** does with a commit whose push failed (#4604).
+const PUSHES_AGAIN: &str = "Try another round pushes it again, without running the model";
+
+/// How often a round said that only its push failed, and with which refusal (#4604).
+fn failed_pushes(progress: &[Progress]) -> Vec<String> {
+    let rounds = progress.iter().filter_map(|p| p.pull_round.as_ref());
+    let mut failed: Vec<_> = rounds.filter_map(|r| r.push_failed.clone()).collect();
+    failed.dedup();
+    failed
+}
+
+/// Issue #4604: GitHub refuses the push of a review round's, or with `ci` of a CI fix's, checked
+/// work because the token the round began with expired. The round reads the token again and
+/// pushes the same commit once more, then ends as any round that pushed.
+#[test]
+fn a_round_whose_push_is_refused_pushes_the_same_commit_once_more_with_a_fresh_token() {
+    with_fake_github(
+        "a_round_whose_push_is_refused_pushes_the_same_commit_once_more_with_a_fresh_token",
+        true,
+        async |gh| {
+            for ci in [false, true] {
+                let (mut f, run) = round_about_to_start(gh, ci).await;
+                f.refuse_tokens(&["fake-token"]);
+                f.reviewer.release_run.notify_one();
+                if ci {
+                    wait_for("the CI fix's comment", || f.ci_comments().len() == 1).await;
+                    let comments = f.ci_comments();
+                    assert!(
+                        comments[0].starts_with(&format!("Fixed CI: `{JOB}`")),
+                        "{comments:?}"
+                    );
+                } else {
+                    wait_for("the review round's comment", || f.summaries().len() == 1).await;
+                    let summary = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+                    assert!(
+                        summary.starts_with("Addressed review comments: 1 fixed, 0 declined"),
+                        "{summary}"
+                    );
+                    assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+                    assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+                }
+                let head = f.head();
+                assert_ne!(head, f.signed);
+                assert_eq!(
+                    f.branch_pushes(),
+                    ["fake-token", "fresh-token"].map(|token| (token.to_owned(), head.clone()))
+                );
+                assert!(f.kept_commits().is_empty());
+                let progress = f.finish(run, true).await;
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+                assert_eq!(failed_pushes(&progress), [""; 0]);
+                assert!(
+                    progress.iter().all(|p| !says_needs_person(&p.text)),
+                    "{progress:?}"
+                );
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #4604: GitHub refuses the push of a review round's checked fix, and the one push more
+/// with a fresh token. The round pushes no third time by itself: it says that only its push
+/// failed, with the refusal, and keeps the commit, though git cleans up, and the reply to its
+/// thread. Once GitHub takes the token, **Address review comments** pushes that very commit and
+/// posts the reply without running the model again, and the clone lets the commit go.
+#[test]
+fn a_review_round_whose_pushes_are_both_refused_keeps_its_commit_and_replies_for_a_later_push() {
+    with_fake_github(
+        "a_review_round_whose_pushes_are_both_refused_keeps_its_commit_and_replies_for_a_later_push",
+        true,
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+            f.rebind_boss_keeping_steps().await;
+            f.state["permissions"]["boss"] = json!("admin");
+            f.refuse_tokens(&["fake-token", "fresh-token"]);
+            let profile = f.decline_profile(false);
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            let api = UiApi::start(&mut f, &profile).await;
+            f.reviewer.release_run.notify_one();
+
+            run.says(PUSHES_AGAIN).await;
+            f.wait_polls(3).await;
+            let commit = f.assert_kept_after_two_refusals("valid reviewed work");
+            let failed = failed_pushes(&run.updates.lock().unwrap());
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(failed[0].starts_with(TOKEN_REFUSED), "{failed:?}");
+            let comments = f.calls("PullRequestUpdateComment");
+            assert_eq!(comments.len(), 1, "{comments:?}");
+            let body = comments[0]["body"].as_str().unwrap();
+            let said = format!(
+                "review comments need a person: the work passed its checks, but {TOKEN_REFUSED}"
+            );
+            assert!(body.starts_with(&said), "{body}");
+            let kept = format!(
+                "Kept for a later push: commit `{}` and its reply.",
+                &commit[..7]
+            );
+            assert!(body.contains(&kept), "{body}");
+            assert!(f.calls("ReplyToReviewThread").is_empty());
+
+            f.state["refusedTokens"] = json!([]);
+            f.save();
+            let (status, answer) = api
+                .post("/api/pr/address-reviews", json!({"pr": "7"}))
+                .await;
+            assert_eq!(status, 200, "{answer}");
+            wait_for("the thread resolved", || {
+                !f.calls("ResolveReviewThread").is_empty()
+            })
+            .await;
+            assert_eq!(f.head(), commit, "the kept commit was pushed");
+            assert_eq!(f.branch_pushes().len(), 3);
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            let reply = replies[0]["body"].as_str().unwrap();
+            assert!(
+                reply.starts_with(&format!("Fixed in `{}`: ", &commit[..7])),
+                "{reply}"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+            wait_for("the clone to let the commit go", || {
+                f.kept_commits().is_empty()
+            })
+            .await;
+            f.state["state"] = json!("MERGED");
+            f.save();
+            run.finish().await;
+            drop(api);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4604: GitHub refuses the push of a CI fix whose checks passed, and the one push more
+/// with a fresh token. The step pushes no third time by itself and runs no other fix: it says
+/// that only the push failed, with the refusal, and its clone keeps the commit, though git
+/// cleans up, until the step ends.
+#[test]
+fn a_ci_fix_whose_pushes_are_both_refused_keeps_its_commit_until_the_step_ends() {
+    with_fake_github(
+        "a_ci_fix_whose_pushes_are_both_refused_keeps_its_commit_until_the_step_ends",
+        true,
+        async |gh| {
+            let (mut f, run) = round_about_to_start(gh, true).await;
+            f.refuse_tokens(&["fake-token", "fresh-token"]);
+            f.reviewer.release_run.notify_one();
+            f.says_after(0, PUSHES_AGAIN).await;
+            f.wait_polls(3).await;
+            let commit = f.assert_kept_after_two_refusals("valid CI fix 1");
+            let comments = f.calls("PullRequestUpdateComment");
+            assert_eq!(comments.len(), 1, "{comments:?}");
+            let body = comments[0]["body"].as_str().unwrap();
+            let said = format!(
+                "CI needs a person: `{JOB}`. the work passed its checks, but {TOKEN_REFUSED}"
+            );
+            assert!(body.starts_with(&said), "{body}");
+            let kept = format!("Kept for a later push: commit `{}`.", &commit[..7]);
+            assert!(body.contains(&kept), "{body}");
+            let progress = f.finish(run, true).await;
+            let failed = failed_pushes(&progress);
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(failed[0].starts_with(TOKEN_REFUSED), "{failed:?}");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+            wait_for("the clone to let the commit go", || {
+                f.kept_commits().is_empty()
+            })
+            .await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4604: a review round, or with `ci` a CI fix, whose only failure is its push spends no
+/// round and marks no thread tried, also when it is the last one the pull request has. The card
+/// and the comment say that the push failed, with the refusal, and offer **Try another round**,
+/// which pushes that very commit without running the model. While GitHub still refuses the token,
+/// each ask gives one more try and no round; once it takes it, the round counts once.
+#[test]
+fn a_failed_push_spends_no_round_and_try_another_round_pushes_the_same_commit() {
+    with_fake_github(
+        "a_failed_push_spends_no_round_and_try_another_round_pushes_the_same_commit",
+        true,
+        async |gh| {
+            for (ci, last) in [(false, false), (false, true), (true, false), (true, true)] {
+                let threads = if ci {
+                    Vec::new()
+                } else {
+                    vec![thread("fix", "writer", "User")]
+                };
+                let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+                f.refuse_tokens(&["fake-token", "fresh-token"]);
+                let used = match (last, ci) {
+                    (false, _) => 0,
+                    (true, true) => 1,
+                    (true, false) => 2,
+                };
+                if last && ci {
+                    f.state["conversation"] = json!([{
+                        "author": {"login": "Worker", "__typename": "User"},
+                        "body": format!(
+                            "Fixed CI: `{JOB}`.\n\n<!-- proofkin-ci-round: {} -->",
+                            f.reviewer.initial
+                        ),
+                    }]);
+                } else if last {
+                    let mut earlier = three_earlier_rounds();
+                    earlier.as_array_mut().unwrap().truncate(2);
+                    f.state["conversation"] = earlier;
+                }
+                let (mut f, run, api) = if ci {
+                    follow_failed_checks(f, false).await
+                } else {
+                    f.rebind_boss_keeping_steps().await;
+                    f.save();
+                    let profile = f.decline_profile(false);
+                    let run = f.decline_plan(&profile, "", "", RunContext::default());
+                    let api = UiApi::start(&mut f, &profile).await;
+                    (f, run, api)
+                };
+                let rounds = |used: usize| {
+                    if ci {
+                        format!("CI fixes {used} of 2")
+                    } else {
+                        format!("review rounds {used} of 3")
+                    }
+                };
+                let retry = || api.post("/api/pr/retry", json!({ "pr": "7" }));
+                f.reviewer.release_run.notify_one();
+                run.says(PUSHES_AGAIN).await;
+                f.wait_polls(3).await;
+                let fixed = if ci {
+                    "valid CI fix 1"
+                } else {
+                    "valid reviewed work"
+                };
+                let commit = f.assert_kept_after_two_refusals(fixed);
+
+                let card = run
+                    .updates
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .rfind(|p| p.text.contains(PUSHES_AGAIN))
+                    .cloned()
+                    .unwrap();
+                assert_eq!(card.waiting, Some(Waiting::Person), "{card:?}");
+                assert!(card.retry, "{card:?}");
+                assert!(card.text.contains(TOKEN_REFUSED), "{}", card.text);
+                assert!(card.text.contains(&rounds(used)), "{}", card.text);
+                let shown = serde_json::to_string(&card).unwrap();
+                assert!(!shown.contains("already tried"), "{shown}");
+                assert!(!shown.contains("tried by a round already"), "{shown}");
+                if !ci {
+                    let needs = serde_json::to_value(&card.needs).unwrap();
+                    let shown = needs.to_string();
+                    assert!(shown.contains("the push failed: "), "{shown}");
+                    let actions = needs["actions"].as_array().unwrap();
+                    assert!(actions.iter().any(|a| a["action"] == "retry"), "{needs}");
+                }
+                let comments = f.calls("PullRequestUpdateComment");
+                assert_eq!(comments.len(), 1, "{comments:?}");
+                let body = comments[0]["body"].as_str().unwrap();
+                assert!(body.contains(TOKEN_REFUSED), "{body}");
+                assert!(
+                    body.contains(
+                        "The failed push used none of the pull request's rounds: \
+                         **Try another round** pushes the same commit"
+                    ),
+                    "{body}"
+                );
+                assert!(f.ci_comments().is_empty(), "{body}");
+                if !ci {
+                    assert_eq!(review_marker(body)["unanswered"], true, "{body}");
+                }
+
+                let mut pushes = 2;
+                if !last {
+                    // The token stays refused: one more try, with a push of its own token and
+                    // one of the token read again, and still no round.
+                    let (status, answer) = retry().await;
+                    assert_eq!(status, 200, "{answer}");
+                    wait_for("the second try's comment", || {
+                        f.calls("PullRequestUpdateComment").len() == 2
+                    })
+                    .await;
+                    pushes = 4;
+                    f.wait_polls(3).await;
+                    assert_eq!(f.branch_pushes().len(), pushes);
+                    let updates = run.updates.lock().unwrap();
+                    let card = updates.iter().rfind(|p| p.text.contains(PUSHES_AGAIN));
+                    let card = card.unwrap();
+                    assert!(card.retry && card.text.contains(&rounds(used)), "{card:?}");
+                }
+
+                f.state["refusedTokens"] = json!([]);
+                f.save();
+                let (status, answer) = retry().await;
+                assert_eq!(status, 200, "{answer}");
+                if ci {
+                    wait_for("the CI fix's comment", || f.ci_comments().len() == 1).await;
+                    let comment = &f.ci_comments()[0];
+                    assert!(
+                        comment.starts_with(&format!("Fixed CI: `{JOB}`")),
+                        "{comment}"
+                    );
+                } else {
+                    wait_for("the review round's comment", || {
+                        f.summaries().len() == pushes / 2 + 1
+                    })
+                    .await;
+                    let summary = f.summaries().pop().unwrap();
+                    assert_eq!(tried_in(summary["body"].as_str().unwrap()), ["fix-initial"]);
+                    assert_eq!(f.calls("ReplyToReviewThread").len(), 1);
+                    assert_eq!(f.calls("ResolveReviewThread"), [json!({"id": "fix"})]);
+                }
+                assert_eq!(f.head(), commit, "the kept commit was pushed");
+                let pushed = f.branch_pushes();
+                assert_eq!(pushed.len(), pushes + 1, "{pushed:?}");
+                assert!(
+                    pushed.iter().all(|(_, pushed)| *pushed == commit),
+                    "{pushed:?}"
+                );
+                assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+                run.says(&rounds(used + 1)).await;
+                f.wait_polls(2).await;
+                let over = rounds(used + 2);
+                let updates = run.updates.lock().unwrap().clone();
+                assert!(
+                    updates.iter().all(|p| !p.text.contains(&over)),
+                    "{updates:?}"
+                );
+                f.state["state"] = json!("MERGED");
+                f.save();
+                run.finish().await;
+                drop(api);
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #4604: GitHub refuses a review round's push with an expired token, and the push with
+/// the fresh one finds that main was merged in meanwhile. The round reads that head with the
+/// fresh token too, and carries its checked work onto it with one model run and no person.
+#[test]
+fn a_push_with_a_fresh_token_that_finds_a_moved_head_reads_it_with_that_token() {
+    with_fake_github(
+        "a_push_with_a_fresh_token_that_finds_a_moved_head_reads_it_with_that_token",
+        true,
+        async |gh| {
+            let (mut f, run) = round_about_to_start(gh, false).await;
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let merged = f.merge_main_as_contributor();
+            let branch = format!("refs/heads/{BRANCH}");
+            bare_git(&f.reviewer.origin, &["update-ref", &branch, &f.signed]);
+            f.state["refusedFetches"] = json!(true);
+            f.state["pushRefusal"] = json!("stale info");
+            f.state["moveHeadOnRefusal"] = json!(merged);
+            f.refuse_tokens(&["fake-token"]);
+            f.reviewer.release_run.notify_one();
+            wait_for("the review summary", || !f.summaries().is_empty()).await;
+            let progress = f.finish(run, true).await;
+            assert!(
+                progress.iter().all(|p| !says_needs_person(&p.text)),
+                "{progress:?}"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1, "one model run");
+            let head = f.head();
+            assert_eq!(
+                f.parent_and_readme(&head),
+                (merged, "valid reviewed work".into())
+            );
+            let pushes = f.branch_pushes();
+            let tokens: Vec<_> = pushes.iter().map(|push| push.0.as_str()).collect();
+            assert_eq!(tokens, ["fake-token", "fresh-token", "fresh-token"]);
+            assert_eq!(pushes[2].1, head);
+            assert_eq!(f.summaries().len(), 1);
+            assert_eq!(f.calls("ResolveReviewThread").len(), 1);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4604: the worker's clone loses the commit of a review round, or with `ci` of a CI fix,
+/// whose push failed. The step doesn't try to push it again: an ordinary round runs the model on
+/// the same head, and its comment says why.
+#[test]
+fn a_kept_commit_the_clone_lost_gets_an_ordinary_round_that_says_why() {
+    with_fake_github(
+        "a_kept_commit_the_clone_lost_gets_an_ordinary_round_that_says_why",
+        true,
+        async |gh| {
+            for ci in [false, true] {
+                let (mut f, run) = round_about_to_start(gh, ci).await;
+                f.refuse_tokens(&["fake-token", "fresh-token"]);
+                f.reviewer.release_run.notify_one();
+                f.says_after(0, PUSHES_AGAIN).await;
+                let fixed = if ci {
+                    "valid CI fix 1"
+                } else {
+                    "valid reviewed work"
+                };
+                let lost = f.assert_kept_after_two_refusals(fixed);
+
+                f.state["refusedTokens"] = json!([]);
+                f.save();
+                let kept = format!("refs/proofkin/kept/{lost}");
+                git(&f.clone, &["update-ref", "-d", &kept]);
+                git(&f.clone, &["prune", "--expire=now"]);
+                wait_for("the ordinary round's model", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) == 2
+                })
+                .await;
+                f.reviewer.release_run.notify_one();
+                wait_for("the ordinary round's comment", || {
+                    f.calls("PullRequestUpdateComment").len() == 2
+                })
+                .await;
+                let comments = f.calls("PullRequestUpdateComment");
+                let body = comments[1]["body"].as_str().unwrap();
+                let why = format!(
+                    "commit `{}`, whose push failed, can't be pushed again: its agent restarted, \
+                     the step moved to another one, or the clone lost the commit",
+                    &lost[..7]
+                );
+                assert!(body.contains(&why), "{body}");
+                let head = f.head();
+                assert_eq!(f.parent_and_readme(&head).0, f.signed);
+                let pushes: Vec<_> = f.branch_pushes().into_iter().map(|push| push.1).collect();
+                assert_eq!(pushes, [lost.clone(), lost, head]);
+                if ci {
+                    assert_eq!(f.ci_comments().len(), 1);
+                } else {
+                    assert_eq!(tried_in(body), ["fix-initial"]);
+                }
+                f.finish(run, true).await;
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #4604: the branch moves after the push of a review round's, or with `ci` of a CI
+/// fix's, checked commit failed, so that commit can't fast-forward it. The step never pushes it
+/// again: an ordinary round runs the model on the new head, and its comment says why.
+#[test]
+fn a_moved_branch_gets_an_ordinary_round_that_says_why_the_kept_commit_isnt_pushed() {
+    with_fake_github(
+        "a_moved_branch_gets_an_ordinary_round_that_says_why_the_kept_commit_isnt_pushed",
+        true,
+        async |gh| {
+            for ci in [false, true] {
+                let (mut f, run) = round_about_to_start(gh, ci).await;
+                f.refuse_tokens(&["fake-token", "fresh-token"]);
+                f.reviewer.release_run.notify_one();
+                f.says_after(0, PUSHES_AGAIN).await;
+                let fixed = if ci {
+                    "valid CI fix 1"
+                } else {
+                    "valid reviewed work"
+                };
+                let lost = f.assert_kept_after_two_refusals(fixed);
+
+                f.state["refusedTokens"] = json!([]);
+                f.save();
+                let moved = f.merge_main_as_contributor();
+                if ci {
+                    f.fail_ci_here();
+                }
+                wait_for("the ordinary round's model", || {
+                    f.reviewer.calls.load(Ordering::SeqCst) == 2
+                })
+                .await;
+                f.reviewer.release_run.notify_one();
+                wait_for("the ordinary round's comment", || {
+                    f.calls("PullRequestUpdateComment").len() == 2
+                })
+                .await;
+                let comments = f.calls("PullRequestUpdateComment");
+                let body = comments[1]["body"].as_str().unwrap();
+                let why = format!(
+                    "commit `{}`, whose push failed, can't be pushed again: the branch moved since",
+                    &lost[..7]
+                );
+                assert!(body.contains(&why), "{body}");
+                let head = f.head();
+                assert_eq!(f.parent_and_readme(&head).0, moved);
+                let pushes: Vec<_> = f.branch_pushes().into_iter().map(|push| push.1).collect();
+                assert_eq!(pushes, [lost.clone(), lost, head]);
+                if ci {
+                    assert_eq!(f.ci_comments().len(), 1);
+                } else {
+                    assert_eq!(tried_in(body), ["fix-initial"]);
+                }
+                f.finish(run, true).await;
                 f.shutdown().await;
             }
         },

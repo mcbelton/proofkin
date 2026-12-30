@@ -491,9 +491,12 @@ fn step_events(plan: u64, step: &str, state: &StepState) -> Vec<StepEvent> {
             }
             if let Some(round) = &progress.pull_round {
                 let did = if round.pushed {
-                    "pushed a change"
+                    "pushed a change".to_owned()
+                } else if let Some(refusal) = &round.push_failed {
+                    let refusal = crate::runs::one_line(refusal);
+                    format!("couldn't push its checked work: {refusal}")
                 } else {
-                    "left the work for a person"
+                    "left the work for a person".to_owned()
                 };
                 let (kind, text) = match round.kind {
                     RoundKind::Ci => {

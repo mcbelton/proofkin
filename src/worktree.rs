@@ -226,6 +226,54 @@ pub(crate) fn git_blocking(dir: &Path, hooks: &Path, args: &[&str]) -> Result<St
     git_output(args, git_command(dir, hooks, args).output())
 }
 
+/// A commit held by a ref of its own, `refs/proofkin/kept/<commit>`, until this is dropped: a
+/// pull request round whose push failed keeps its commit so (#4604). No branch has it once the
+/// round's worktree is removed, and git's own cleanup would delete it.
+pub(crate) struct KeptCommit {
+    repo: PathBuf,
+    commit: String,
+}
+
+impl KeptCommit {
+    pub(crate) async fn hold(repo: &Path, commit: &str) -> Result<Self> {
+        let args = ["update-ref", &Self::reference(commit), commit];
+        git(repo, Path::new(".no-hooks"), &args).await?;
+        Ok(Self {
+            repo: repo.to_owned(),
+            commit: commit.to_owned(),
+        })
+    }
+
+    pub(crate) fn holds(&self, commit: &str) -> bool {
+        self.commit == commit
+    }
+
+    fn reference(commit: &str) -> String {
+        format!("refs/proofkin/kept/{commit}")
+    }
+}
+
+impl Drop for KeptCommit {
+    fn drop(&mut self) {
+        let reference = Self::reference(&self.commit);
+        let args = ["update-ref", "-d", &reference, &self.commit];
+        if let Err(error) = git_blocking(&self.repo, Path::new(".no-hooks"), &args) {
+            eprintln!("could not let go of kept commit {}: {error:#}", self.commit);
+        }
+    }
+}
+
+/// Whether the clone `repo` surely has no `commit` anymore, as after git's own cleanup. A git
+/// that fails for another reason doesn't show that.
+pub(crate) async fn commit_gone(repo: &Path, commit: &str) -> bool {
+    let args = ["cat-file", "-e", commit];
+    let mut cmd = Command::from(git_command(repo, Path::new(".no-hooks"), &args));
+    cmd.kill_on_drop(true);
+    cmd.output()
+        .await
+        .is_ok_and(|out| out.status.code() == Some(1))
+}
+
 /// Whether `name` may name a branch (as `git check-ref-format --branch` allows, and never
 /// an option).
 pub fn branch_name_ok(name: &str) -> bool {

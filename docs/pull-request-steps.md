@@ -156,6 +156,40 @@ ship after ok pr @alice:shop
   fetch the remote branch after getting a slot, even on a peer that already has a local
   copy. If an update's push is rejected as non-fast-forward or its lease is stale, the
   step fetches again, verifies the head, redoes the merge and tries the push once more.
+- <a id="a-failed-push"></a>**If GitHub refuses the push of a review round's or CI fix's checked work** (#4604), with an
+  expired token say, the round reads the account's token again and pushes the same commit once
+  more. If that fails too, the step asks a person at once and says that only the push failed
+  (`review comments need a person: the work passed its checks, but git push failed: …`), and
+  the round keeps the commit and its replies. The clone holds the commit as
+  `refs/proofkin/kept/<commit>`, so no cleanup removes it, until the round pushes it, the
+  branch moves to another commit, a review round's threads are closed or the step ends. An
+  agent that crashes can leave that ref in the clone; nothing uses it afterwards.
+
+  **A failed push spends no round**, and a review round's marks no thread as tried: the card
+  shows the same counts as before (`review rounds 2 of 3, CI fixes 1 of 2`), says
+  ``the push of commit `1a2b3c4` from the last review round failed, though its checks passed:
+  …`` with the refusal, and offers **Try another round** even while rounds are left. That pushes
+  the same commit, never forced, and posts the replies, without running the model again or
+  taking a newer base. The round counts once, when its push goes through. **Address review
+  comments** does the same for a review round. A new comment on the pull request's threads also
+  pushes the review round's commit again by itself, up to three failed rounds in a row; the next
+  round takes the new comment. Without one, no push starts by itself.
+
+  An ordinary round, with its model, runs instead if the branch moved so that the commit no
+  longer goes on top of it, or if the commit is gone: the agent keeps the work in memory, so it
+  goes when the agent restarts or the step moves to another peer, and the clone can lose the
+  commit if someone deletes its ref. The card and the round's
+  comment then say why (`The last review round's commit `1a2b3c4`, whose push failed, can't be
+  pushed again: the branch moved since, …`). A lessons repair's step ends with its round, so
+  its commit isn't kept for a later push.
+
+  Tests: `pull_reviews::a_failed_push_spends_no_round_and_try_another_round_pushes_the_same_commit`,
+  `pull_reviews::a_moved_branch_gets_an_ordinary_round_that_says_why_the_kept_commit_isnt_pushed`,
+  `pull_reviews::a_kept_commit_the_clone_lost_gets_an_ordinary_round_that_says_why`,
+  `pull_reviews::a_push_with_a_fresh_token_that_finds_a_moved_head_reads_it_with_that_token`,
+  `pull_reviews::a_round_whose_push_is_refused_pushes_the_same_commit_once_more_with_a_fresh_token`,
+  `pull_reviews::a_review_round_whose_pushes_are_both_refused_keeps_its_commit_and_replies_for_a_later_push`
+  and `pull_reviews::a_ci_fix_whose_pushes_are_both_refused_keeps_its_commit_until_the_step_ends`.
 - With `--approve` (**Ask me to approve each one**), the folder's owner approves each pull
   request before anything is pushed: the request waits under their **Waiting for your
   approval**, saying who asks, the title, the branch and commit (the GitHub card's task
@@ -615,7 +649,8 @@ ship after ok pr @alice:shop
   changed files outside the conflicts (which a conflict round may not change), they name
   those files and say to resolve the conflicts by hand. The step waits for the head or
   base to change, or for a person to resolve the conflicts. For review threads, the card
-  offers **Try another round** only once both budgets are spent. For a [CI fix that
+  offers **Try another round** only once both budgets are spent, or to push the commit of a
+  round whose [push failed](#a-failed-push). For a [CI fix that
   needs a person](#a-ci-fix-that-waits-for-a-person), it can offer the button sooner.
   Conflict resolution and [cancelled checks](cancelled-checks.md)
   are separate: the button can retry a failed resolution or re-run a cancelled job whose
@@ -1477,6 +1512,13 @@ ship after ok pr @alice:shop
   Proofkin can't read ask a person at once, as does a model that failed, even in words
   like those of a failing connection
   ([more](troubleshooting.md#when-github-fails-during-a-round)).
+- A review round or CI fix whose checks passed but whose push failed (#4604) pushes once
+  more with a fresh token. If that fails too, it keeps its commit, spends no round and
+  marks no review thread as tried. The card says the push failed, and **Try another round**
+  pushes the same commit without a model session. If the branch moved or the commit is
+  gone, an ordinary round runs. The agent's own git calls use no credential helper and no
+  prompt, so the error names a refused token (401) or gives GitHub's own words for a 403
+  ([more](troubleshooting.md#when-a-push-fails)).
 - **Each push has the latest main in it** (#2804). Right before the step opens its pull
   request on GitHub, and before each review round, CI fix or conflict or update round
   pushes, the agent fetches the pull request's base branch again. If it moved on, the
