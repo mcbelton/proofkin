@@ -793,7 +793,18 @@ function addressReviewsChoice(task, progress, action = null) {
     if (!action.file) return null;
     body.allow = [action.file];
   }
+  if (action?.action === "reply") body.reply = { thread: action.thread, note: action.note };
   return { kind: "reviews", url: "/api/pr/address-reviews", body };
+}
+
+/** Who opened `thread`, in words, when it is a bot whose threads wait for a writer's reply
+ * (#4455). Null for a person's, for Copilot's review, whose threads the rounds take anyway,
+ * and for data from an older agent. */
+function reviewThreadBot(thread) {
+  const kind = thread.opened_by_kind === "scanner" ? "a scanner" : thread.opened_by_kind === "bot" ? "a bot" : null;
+  const login = thread.opened_by;
+  if (!kind || !login || /^copilot-pull-request-reviewer(\[bot\])?$/i.test(login)) return null;
+  return `${login} (${kind})`;
 }
 
 function reviewThreadLocation(thread) {
@@ -853,10 +864,87 @@ function openMarkHandled(t, pr, threads, opener) {
   $("#mark-handled-cancel").focus();
 }
 
+/** The notes whose request failed after their dialog closed, each with its error, by its
+ * button's key: that thread's dialog opens with them again. */
+function replyAddressKept() {
+  return (replyAddressKept.notes ??= new Map());
+}
+
+/** Asks for the owner's note on a bot's `thread` (#4455), which the boss posts in it before it
+ * asks for a review round. */
+function openReplyAddress(t, thread, opener) {
+  const dialog = prepareDialog("#reply-address-dialog");
+  const form = $("#reply-address-form");
+  const note = $("#reply-address-note");
+  const button = $("#reply-address-submit");
+  const error = $("#reply-address-error");
+  const focusKey = opener.getAttribute("data-focus");
+  const kept = replyAddressKept().get(focusKey);
+  $("#reply-address-h").textContent = `Reply and address the thread at ${reviewThreadLocation(thread)}?`;
+  $("#reply-address-opener").textContent = `Opened by ${reviewThreadBot(thread)}.`;
+  drawFormProblems(form, []);
+  note.value = kept?.note ?? "";
+  error.textContent = kept?.error ?? "";
+  let closed = false;
+  const submit = async (event) => {
+    event.preventDefault();
+    if (buttonBusy(button)) return;
+    if (!formReady(form, () => [{
+      field: note, text: note.value.trim() ? "" : "say what the round should change.",
+    }])) return;
+    error.textContent = "";
+    const typed = note.value;
+    const action = { action: "reply", thread: thread.id, note: typed.trim() };
+    const { url, body: ask } = addressReviewsChoice(t, t.progress, action);
+    const body = JSON.stringify(ask);
+    try {
+      await busyButton(button, "Replying…", async () => {
+        const result = await api(url, {
+          method: "POST", headers: { "Idempotency-Key": requestKey(`reply:${body}`) }, body,
+        });
+        requestKey(`reply:${body}`, true);
+        replyAddressKept().delete(focusKey);
+        if (result?.message) toast(result.message);
+        if (!closed) dialog.close();
+      });
+    } catch (err) {
+      if (closed) {
+        replyAddressKept().set(focusKey, { note: typed, error: err.message });
+        toast(err.message, "error");
+      } else error.textContent = err.message;
+    }
+  };
+  form.addEventListener("submit", submit);
+  dialog.addEventListener("close", () => {
+    closed = true;
+    form.removeEventListener("submit", submit);
+    // The card may have been drawn again since.
+    const card = document.getElementById(`task-${t.id}`);
+    const again = [...(card?.querySelectorAll("[data-focus]") ?? [])]
+      .find((node) => node.getAttribute("data-focus") === focusKey);
+    (opener.isConnected ? opener : again ?? card)?.focus();
+  }, { once: true });
+  dialog.showModal();
+  note.focus();
+}
+
+/** Reply and address… on a bot's `thread` (#4455), where the owner can ask for it. */
+function reviewThreadReplyNode(t, thread, acts) {
+  const offered = acts && addressReviewsChoice(t, t.progress, { action: "reply", thread: thread.id, note: "" });
+  if (!offered) return null;
+  return el("div", { class: "task-actions" },
+    el("button", {
+      type: "button", class: "btn small", "data-focus": `reply:${t.id}:${thread.id}`,
+      "aria-label": `Reply and address…, ${reviewThreadLocation(thread)}`,
+      onclick: (e) => openReplyAddress(t, thread, e.currentTarget),
+    }, "Reply and address…"));
+}
+
 /** The step names the actions that apply. Never infer a grant from a thread's path. */
 function reviewNeedsNode(t, needs) {
   const threads = needs.threads ?? [];
   const pr = t.progress?.pull?.url ?? t.pull?.url;
+  const acts = t.plan != null && !t.for_peer && !t.finished_ms;
   const node = el("div", { class: "review-needs" },
     el("p", { class: "task-progress", text: needs.cause }));
   if (threads.length) {
@@ -864,10 +952,12 @@ function reviewNeedsNode(t, needs) {
       const location = reviewThreadLocation(thread);
       const link = /^https?:\/\//i.test(thread.url)
         ? externalLink(thread.url, location, `${location} on ${linkHost(thread.url)}`) : location;
-      return el("li", {}, link, `: ${thread.why}`);
+      const bot = reviewThreadBot(thread);
+      return el("li", {}, link, `${bot ? `, opened by ${bot}` : ""}: ${thread.why}`,
+        bot ? reviewThreadReplyNode(t, thread, acts) : null);
     })));
   }
-  if (t.plan == null || t.for_peer || t.finished_ms) return node;
+  if (!acts) return node;
   for (const action of needs.actions ?? []) {
     let row;
     if (action.action === "address_comments" || action.action === "grant_file") {

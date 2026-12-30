@@ -609,7 +609,8 @@ fn decline_prompt(
 ) -> Result<String> {
     let mut prompt = format!(
         "Review the worker's declined pull request comments for the plan owner. The last \
-         comment in each thread is the worker's reply. Evaluate each concern yourself \
+         comment in each thread is the worker's reply, unless bots commented after it. \
+         Evaluate each concern yourself \
          against the diff and the task. Uphold if the concern is wrong, already handled, \
          or outside this pull request. Redo only if the change is right and within the task. \
          Never request a redo for a thread with a policy field: answer uphold for it and \

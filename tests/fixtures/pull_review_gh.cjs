@@ -1042,6 +1042,10 @@ if (args[1] !== "graphql") {
   const match = args.at(-1).match(/^repos[/]acme[/]app[/]collaborators[/]([^/]+)[/]permission$/);
   assert.ok(match, args.join(" "));
   record({ permission: match[1] });
+  if ((state.unreadable ?? []).includes(match[1])) {
+    fs.writeSync(2, "gh: Resource not accessible by integration (HTTP 403)" + String.fromCharCode(10));
+    process.exit(1);
+  }
   console.log(JSON.stringify({ permission: state.permissions[match[1]] ?? "none" }));
   process.exit(0);
 }
@@ -1098,8 +1102,9 @@ const comments = (thread) => {
     && c.variables.id === thread.late.after)) {
     return [...thread.comments, thread.late.comment, ...replies];
   }
+  // `thread.followUp`, a comment or a list of them, comes after the first reply.
   return thread.followUp
-    ? [...thread.comments, ...replies.slice(0, 1), thread.followUp, ...replies.slice(1)]
+    ? [...thread.comments, ...replies.slice(0, 1), ...[].concat(thread.followUp), ...replies.slice(1)]
     : [...thread.comments, ...replies];
 };
 // A thread is resolved as the last resolve or unresolve of it left it, else as the test set it;
@@ -1366,6 +1371,9 @@ switch (op) {
     assert.ok(known(variables.id));
     if (boss && variables.body.startsWith("The boss disagrees: ")) {
       assert.ok(!variables.body.includes(replyMarker));
+    } else if (boss && state.ownerNotes?.includes(variables.body)) {
+      // The owner's own words in a bot's thread, as they are (#4455).
+      assert.ok(!variables.body.includes("<!--"));
     } else {
       if (boss && variables.body.startsWith("Handled by ")) {
         assert.ok(variables.body.endsWith(`<!-- proofkin-review-resolved -->\n\n${replyMarker}`));

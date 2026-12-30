@@ -3427,7 +3427,7 @@ async function dialogsCases() {
   S.initSettings(win);
   go("#settings/standin");
   for (const id of ["chat-memory-model-dialog", "chat-memory-chars-dialog", "mark-handled-dialog",
-    "backlog-dialog", "backlog-settings-dialog", "backlog-item-dialog", "kb-new-dialog", "kb-edit-dialog"]) {
+      "reply-address-dialog", "backlog-dialog", "backlog-settings-dialog", "backlog-item-dialog", "kb-new-dialog", "kb-edit-dialog"]) {
     assert.ok(DIALOGS.includes(id), `${id} is among the guarded dialogs`);
     assert.equal($(`#${id}`).firstElementChild.localName, "template", `${id} waits for first use`);
   }
