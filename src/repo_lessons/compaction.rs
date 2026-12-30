@@ -1,15 +1,17 @@
 //! Making room in the development skill (#3682). The model only drafts text. The boss
 //! checks the rewrite, measures it and opens it through the ordinary lessons flow.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use super::proposals::{
-    BRANCH, WEEK, file_at, lesson_line, lesson_said, over_margin, size_warning, spanned,
+    BRANCH, WEEK, file_at, lesson_line, lesson_said, over_margin, plural, size_warning, spanned,
 };
+use super::takeover::OpenedBy;
 use super::{
     Cited, Following, Github, Lesson, LessonsPull, Skill, Store, ask, clean, git, git_output, line,
     merge, scope,
@@ -26,7 +28,13 @@ use crate::{Executor, Profile};
 /// How long after its creation a compaction this boss didn't check holds back fitting.
 const FOREIGN_HOLD_SECS: u64 = 24 * 60 * 60;
 
-const REVIEW: &str = "review it on GitHub, or decline it here";
+pub(super) const REVIEW: &str = "review it on GitHub, or decline it here";
+
+/// How long the boss waits after a first failed attempt, and at least between two looks for a
+/// changed skill while it waits.
+const HOUR: u64 = 60 * 60;
+/// The longest it waits between attempts.
+const LONGEST_WAIT: u64 = 24 * HOUR;
 
 /// Why the boss only watches a compaction instead of following it to its merge (#4460).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,10 +103,13 @@ impl LessonsPull {
             "It was created over 24 hours ago: new lessons are fitted while space remains in the \
              skill"
         };
-        let why = why.map_or_else(
-            || format!("The branch is this boss's, but its head isn't checked yet: {REVIEW}"),
-            Unfollowed::words,
-        );
+        let why = match (&self.following.not_taken, why) {
+            (Some(not_taken), _) => not_taken.clone(),
+            (None, Some(why)) => why.words(),
+            (None, None) => {
+                format!("The branch is this boss's, but its head isn't checked yet: {REVIEW}")
+            }
+        };
         format!("{why}. {lessons}")
     }
 }
@@ -127,8 +138,43 @@ pub(super) struct State {
     #[serde(skip_serializing_if = "Option::is_none")]
     opening: Option<Opening>,
     pub(super) retry_at: u64,
+    /// The attempts since the last compaction that succeeded, all on one version of the skill;
+    /// `retry_at` is when the next may start (#4732).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tried: Option<Tried>,
     /// Propose even a small queue once the fetched branch contains this merge.
     pub(super) flush_after: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Tried {
+    /// The digest of the skill they were for, as the linked branch had it.
+    skill: String,
+    /// How many failed in a row. One a crash cut short waits its turn but isn't counted.
+    failures: u32,
+    /// Why the last one failed.
+    why: String,
+    /// When the boss last looked whether the linked branch still has that skill.
+    looked: u64,
+}
+
+/// The attempts to make room in the development skill that failed in a row (#4732).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompactionFailures {
+    /// How many: at least 1.
+    pub failed: u32,
+    /// Why the last one failed, redacted.
+    pub why: String,
+    /// The boss tries again from then on (Unix seconds), or sooner once the skill changes on
+    /// the linked branch.
+    pub next_unix: u64,
+}
+
+/// How long the boss waits once `failures` attempts in a row failed: 1, 2, 4, 8 and 16 hours,
+/// then a day.
+fn retry_wait(failures: u32) -> u64 {
+    (HOUR << failures.saturating_sub(1).min(5)).min(LONGEST_WAIT)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +218,7 @@ impl State {
     pub(super) fn declined(&mut self, closed: u64) {
         self.declined_at = Some(closed);
         self.pending = false;
+        self.tried = None;
     }
 
     pub(super) fn wait_notice(closed: u64) -> String {
@@ -202,12 +249,88 @@ impl State {
         self.declined_at = None;
         self.pending = false;
         self.retry_at = 0;
+        self.tried = None;
         self.flush_after = flush_after.map(str::to_owned);
+    }
+
+    /// Starts an attempt on skill `text` at `now`. It waits as if it had failed already, so one
+    /// that a crash cuts short isn't tried again at once.
+    fn attempt(&mut self, text: &str, now: u64) {
+        let skill = digest(text);
+        let same = self.tried.take().filter(|tried| tried.skill == skill);
+        let tried = Tried {
+            skill,
+            looked: now,
+            ..same.unwrap_or_default()
+        };
+        self.retry_at = now.saturating_add(retry_wait(tried.failures.saturating_add(1)));
+        self.tried = Some(tried);
+    }
+
+    /// Counts the attempt that [`attempt`](Self::attempt) started as failed, because of `why`.
+    pub(super) fn attempt_failed(&mut self, why: String) {
+        if let Some(tried) = &mut self.tried {
+            tried.failures = tried.failures.saturating_add(1);
+            tried.why = why;
+        }
+    }
+
+    /// Whether the boss has an attempt to compare the linked branch's skill with.
+    pub(super) fn has_tried(&self) -> bool {
+        self.tried.is_some()
+    }
+
+    /// Whether it is time to look if the linked branch still has the skill the attempts were
+    /// for: once an hour, however long the wait for the next attempt.
+    pub(super) fn look_due(&self, now: u64) -> bool {
+        self.tried
+            .as_ref()
+            .is_some_and(|tried| now >= tried.looked.saturating_add(HOUR))
+    }
+
+    /// The linked branch has skill `text` at `now`: another one than the attempts were for
+    /// starts again from no failures, without a wait.
+    pub(super) fn look(&mut self, text: &str, now: u64) {
+        let Some(tried) = &mut self.tried else {
+            return;
+        };
+        if tried.skill == digest(text) {
+            tried.looked = now;
+        } else {
+            self.tried = None;
+            // Not 0: it names the next attempt's branch.
+            self.retry_at = self.retry_at.min(now);
+        }
+    }
+
+    /// The attempts that failed in a row, if any did.
+    pub(super) fn failures(&self) -> Option<CompactionFailures> {
+        let tried = self.tried.as_ref().filter(|tried| tried.failures > 0)?;
+        Some(CompactionFailures {
+            failed: tried.failures,
+            why: tried.why.clone(),
+            next_unix: self.retry_at,
+        })
     }
 
     /// Whether a compaction may be open on GitHub without its pull request recorded.
     pub(super) fn is_opening(&self) -> bool {
         self.opening.is_some()
+    }
+
+    /// Leaves off a compaction whose pull request GitHub doesn't show. It stays due.
+    pub(super) fn forget_opening(&mut self) {
+        self.opening = None;
+    }
+
+    /// Whether `pull` is this boss's, as far as it knows without asking GitHub: a compaction
+    /// recorded without its commit is only while its branch has the name this boss gives its own.
+    pub(super) fn owns(&self, pull: &LessonsPull) -> bool {
+        !pull.foreign_compaction()
+            || matches!(
+                self.not_own(&pull.branch),
+                None | Some(Unfollowed::CommitUnknown)
+            )
     }
 
     pub(super) fn due(&self, repo: &Repo, now: u64) -> bool {
@@ -421,10 +544,10 @@ fn local_candidate(repo: &Repo) -> Option<String> {
 
 /// A compaction open on GitHub into the linked branch.
 pub(super) struct OpenCompaction {
-    number: u64,
-    branch: String,
+    pub(super) number: u64,
+    pub(super) branch: String,
     /// When it was created.
-    at_unix: u64,
+    pub(super) at_unix: u64,
 }
 
 /// The compactions open on GitHub into the linked branch, whoever opened them.
@@ -564,6 +687,9 @@ pub(super) async fn existing(
             following: Following::opened(),
             repair: None,
             rewritten: Vec::new(),
+            opened_by: None,
+            left_to: None,
+            on_ask: false,
         };
         let notice = if let (Some(opening), Some((head, fork))) = (&state.opening, checked) {
             pull.base = fork;
@@ -665,14 +791,19 @@ pub(super) async fn match_back(
         let head = github.fetch_branch(repo, &pull.branch).await?;
         if state.pushed.as_ref().is_none_or(|p| p.commit != head) {
             Unfollowed::HeadMoved
-        } else if follow_at(github, profile, repo, pull, &state, &head, false).await? {
-            return Ok(Matched::Followed(format!(
-                "Lessons compaction {} is this boss's own, at the commit it pushed: the boss \
-                 follows it again, for its owner to approve",
-                pull.url
-            )));
         } else {
-            Unfollowed::Unrelated
+            let whose = Whose::Pushed;
+            match follow_at(github, profile, repo, pull, &state, &head, whose).await? {
+                At::Followed => {
+                    return Ok(Matched::Followed(format!(
+                        "Lessons compaction {} is this boss's own, at the commit it pushed: the \
+                         boss follows it again, for its owner to approve",
+                        pull.url
+                    )));
+                }
+                At::Unrelated => Unfollowed::Unrelated,
+                At::Refused(why) => bail!("{why}"),
+            }
         }
     };
     let words = why.words();
@@ -690,11 +821,29 @@ pub(super) async fn match_back(
     Ok(Matched::Not(why))
 }
 
-/// Records `head` as the boss's commit on foreign compaction `pull`, so that its repairs, its
-/// owner's approval and its merge apply to it. False when it shares no history with the linked
-/// branch. `state` is what its branch was checked against: it must still be the store's. When
-/// its owner `asked`, the head may be anyone's: an error says why its change isn't one the boss
-/// could have drafted ([`check_rewrite`]).
+/// Why the boss may follow a compaction at a commit.
+pub(super) enum Whose {
+    /// It is the commit this boss pushed.
+    Pushed,
+    /// Its owner asked for it.
+    Asked,
+    /// Its owner's own peer says that it opened it (#4732).
+    Peer(OpenedBy),
+}
+
+/// What became of following a compaction at a commit.
+pub(super) enum At {
+    Followed,
+    /// It shares no history with the linked branch.
+    Unrelated,
+    /// Its change isn't one the boss could have drafted: why.
+    Refused(String),
+}
+
+/// Records `head` as the boss's commit on compaction `pull`, so that its repairs, its owner's
+/// approval and its merge apply to it. `state` is what its branch was checked against: it must
+/// still be the store's. Unless this boss pushed it (`whose`), the head may be anyone's: it
+/// must be a change the boss could have drafted ([`check_rewrite`]).
 pub(super) async fn follow_at(
     github: &dyn Github,
     profile: &Profile,
@@ -702,24 +851,26 @@ pub(super) async fn follow_at(
     pull: &LessonsPull,
     state: &State,
     head: &str,
-    asked: bool,
-) -> Result<bool> {
+    whose: Whose,
+) -> Result<At> {
     let base = github.fetch(repo).await?;
     let Some(fork) = merge::common_ancestor(repo, head, &base).await? else {
-        return Ok(false);
+        return Ok(At::Unrelated);
     };
     let before = file_at(&repo.path, &fork, &pull.file).await?;
     let after = file_at(&repo.path, head, &pull.file).await?;
-    if asked {
+    if !matches!(whose, Whose::Pushed) {
         let changed = merge::changed_files(repo, &fork, head).await?;
         if let Err(why) = check_rewrite(&pull.file, &changed, &before, &after) {
-            bail!("The boss can't follow this compaction at its current commit: {why:#}: {REVIEW}");
+            return Ok(At::Refused(format!("{why:#}")));
         }
     }
     Store::update(&profile.dir, repo, |store| {
         let open = store.pull.as_mut();
         let Some(open) = open
-            .filter(|open| open.number == pull.number && open.foreign_compaction())
+            .filter(|open| {
+                open.number == pull.number && open.compaction && open.commit == pull.commit
+            })
             .filter(|_| store.compaction == *state)
         else {
             bail!("the compaction changed while the boss checked it: retrying later");
@@ -731,13 +882,22 @@ pub(super) async fn follow_at(
             held: open.following.held.take(),
             ..Following::opened()
         };
+        open.on_ask = matches!(whose, Whose::Asked);
+        open.opened_by = match whose {
+            Whose::Peer(peer) => Some(peer),
+            Whose::Pushed | Whose::Asked => None,
+        };
+        let own = open.opened_by.is_none();
         // An earlier decline still delays the next compaction, unless this one merges.
         if store.compaction.declined_at.is_none() {
             let flush_after = store.compaction.flush_after.take();
             store.compaction.finished(&before, flush_after.as_deref());
         }
-        store.compaction.pushed(&pull.branch, head);
-        Ok(true)
+        // A peer's stays the peer's: the boss must not take it for its own once given back.
+        if own {
+            store.compaction.pushed(&pull.branch, head);
+        }
+        Ok(At::Followed)
     })?
 }
 
@@ -819,11 +979,25 @@ struct Shorten {
     text: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Rewrite {
+    #[serde(deserialize_with = "readable")]
     merged: Vec<Combine>,
+    #[serde(deserialize_with = "readable")]
     dropped: Vec<DropLesson>,
+    #[serde(deserialize_with = "readable")]
     shortened: Vec<Shorten>,
+}
+
+/// The edits of a list that have the form asked for. The boss can't match any other to its
+/// lesson, which keeps its line.
+fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Vec<T>, D::Error> {
+    let edits = Vec::<Value>::deserialize(from)?;
+    Ok(edits
+        .into_iter()
+        .filter_map(|edit| serde_json::from_value(edit).ok())
+        .collect())
 }
 
 #[derive(Debug)]
@@ -833,6 +1007,8 @@ pub(super) struct Draft {
     pub(super) body: String,
 }
 
+/// Drafts a compaction of `skill`, as `base` has it. `attempted` becomes true once this counts
+/// as an attempt, just before the model is asked: an error from then on is a failed one.
 pub(super) async fn draft(
     executor: Option<&dyn Executor>,
     profile: &Profile,
@@ -840,6 +1016,7 @@ pub(super) async fn draft(
     base: &str,
     skill: &Skill,
     now: u64,
+    attempted: &mut bool,
 ) -> Result<Option<Draft>> {
     let local = local_candidate(repo);
     let state = Store::read(&profile.dir, repo)?.compaction;
@@ -864,7 +1041,7 @@ pub(super) async fn draft(
         {
             return false;
         }
-        store.compaction.retry_at = now.saturating_add(3600);
+        store.compaction.attempt(&skill.text, now);
         store.compaction.pending = true;
         store.compaction.hint = Some(local.unwrap_or_default());
         store.compaction.opening = None;
@@ -874,13 +1051,37 @@ pub(super) async fn draft(
         reserved,
         "waiting to retry the development skill compaction"
     );
+    *attempted = true;
     let provider = crate::plan_draft::provider_for(profile, None)?;
     let files = git(&repo.path, &["ls-tree", "-r", "-z", "--name-only", base]).await?;
     let prompt = prompt(&skill.text, &files);
     let (answer, _) = ask(executor, profile, provider, &prompt).await?;
-    let rewrite: Rewrite = serde_json::from_str(&crate::team::written_plan(&answer))
-        .map_err(|_| anyhow!("the boss's model didn't return a complete compaction"))?;
-    Ok(Some(rewrite.checked(skill)?))
+    let mut compacting = Compacting::new(skill)?;
+    let failed = compacting.apply(written(&answer)?, None);
+    let mut unanswered = None;
+    if !failed.is_empty() {
+        // The owner may have switched lessons off during the first call.
+        let store = Store::read(&profile.dir, repo)?;
+        if !store.off && store.pull.is_none() {
+            let prompt = compacting.retry_prompt(&failed);
+            // Without a usable second answer, only the lines that failed are lost.
+            match ask(executor, profile, provider, &prompt)
+                .await
+                .and_then(|(answer, _)| written(&answer))
+            {
+                Ok(again) => {
+                    compacting.apply(again, Some(&failed));
+                }
+                Err(error) => unanswered = Some(format!("{error:#}")),
+            }
+        }
+    }
+    Ok(Some(compacting.finish(&failed, unanswered)?))
+}
+
+fn written(answer: &str) -> Result<Rewrite> {
+    serde_json::from_str(&crate::team::written_plan(answer))
+        .map_err(|_| anyhow!("the boss's model didn't return a complete compaction"))
 }
 
 fn prompt(text: &str, files: &str) -> String {
@@ -928,96 +1129,323 @@ fn evidence(line: &str) -> Option<&str> {
         .map(|(_, e)| e)
 }
 
+/// One change the model asks for: the lessons it names, and the line that replaces them, if any.
+struct Edit {
+    lessons: Vec<usize>,
+    text: Option<String>,
+    /// Why it merges or drops them: none for a shortened line.
+    why: Option<String>,
+}
+
 impl Rewrite {
-    fn checked(self, original: &Skill) -> Result<Draft> {
-        // Apply edits by original line number. The model need not reproduce 64 KB of
-        // Markdown, and cannot rewrite the rest of the skill or invent citations.
+    fn edits(self) -> Vec<Edit> {
+        let merged = self.merged.into_iter().map(|group| Edit {
+            lessons: group.lessons,
+            text: Some(group.text),
+            why: Some(group.why),
+        });
+        let dropped = self.dropped.into_iter().map(|drop| Edit {
+            lessons: vec![drop.lesson],
+            text: None,
+            why: Some(drop.why),
+        });
+        let shortened = self.shortened.into_iter().map(|edit| Edit {
+            lessons: vec![edit.lesson],
+            text: Some(edit.text),
+            why: None,
+        });
+        merged.chain(dropped).chain(shortened).collect()
+    }
+}
+
+/// The lessons, by number, of an edit that failed its check: one to shorten, or several to merge.
+#[derive(Debug, PartialEq, Eq)]
+struct Failed {
+    lessons: Vec<usize>,
+    why: String,
+}
+
+/// A skill's Lessons section while the model's edits are applied to it by original line number.
+/// The model need not reproduce 64 KB of Markdown, and cannot rewrite the rest of the skill or
+/// invent citations. An edit that fails its check changes nothing (#4732).
+struct Compacting<'a> {
+    original: &'a Skill,
+    lines: Vec<&'a str>,
+    /// The line of each lesson: lesson 1 is the first.
+    lessons: Vec<usize>,
+    /// The line that stands for each lesson now: its own, its merge's, or none once dropped.
+    stands: Vec<Option<usize>>,
+    result: Vec<Option<String>>,
+    reasons: String,
+    shortened: usize,
+    merged: usize,
+    dropped: usize,
+}
+
+impl<'a> Compacting<'a> {
+    fn new(original: &'a Skill) -> Result<Self> {
         let lines: Vec<_> = original.text.lines().collect();
         let (start, end) = merge::section(&lines).context("no Lessons section to compact")?;
         let lessons: Vec<_> = (start + 1..end)
             .filter(|&i| scope::bullet(lines[i].trim()))
             .collect();
-        let mut changed = HashSet::new();
-        let mut take = |n: usize| {
-            ensure!(
-                n > 0 && n <= lessons.len() && changed.insert(n),
-                "the compaction gave an invalid or repeated lesson number"
-            );
-            Ok(lessons[n - 1])
-        };
-        let mut result: Vec<_> = lines.iter().map(|l| Some(l.to_string())).collect();
-        let mut reasons = String::new();
-        let mut explain = |kind: &str, n: usize, at: usize, why: &str| {
-            let why = line(why);
-            ensure!(!why.is_empty(), "the compaction didn't explain lesson {n}");
-            let lesson = clean(lesson_said(lines[at]), usize::MAX);
-            reasons += &format!(
-                "\n- {kind} lesson {n}: {} - {}",
-                code_span(&lesson, 0),
-                code_span(&why, 0)
-            );
-            Ok(())
-        };
-        for group in self.merged {
-            ensure!(
-                group.lessons.len() >= 2,
-                "a merge needs at least two lessons"
-            );
-            let mut citations = Vec::new();
-            let mut first = end;
-            for n in group.lessons {
-                let at = take(n)?;
-                explain("Merged", n, at, &group.why)?;
-                first = first.min(at);
-                for piece in cited(lines[at])?.split(", ") {
-                    if !citations.contains(&piece) {
-                        citations.push(piece);
-                    }
-                }
-                result[at] = None;
+        Ok(Self {
+            original,
+            stands: lessons.iter().copied().map(Some).collect(),
+            result: lines.iter().map(|l| Some(l.to_string())).collect(),
+            lines,
+            lessons,
+            reasons: String::new(),
+            shortened: 0,
+            merged: 0,
+            dropped: 0,
+        })
+    }
+
+    fn line_of(&self, lesson: usize) -> &'a str {
+        self.lines[self.lessons[lesson - 1]].trim()
+    }
+
+    /// Applies each edit of `rewrite` that passes its check, and gives those that don't. Of a
+    /// second answer, only new lines for the lessons `asked` for again count.
+    fn apply(&mut self, rewrite: Rewrite, asked: Option<&[Failed]>) -> Vec<Failed> {
+        let edits = rewrite.edits();
+        let mut uses: HashMap<usize, usize> = HashMap::new();
+        for n in edits.iter().flat_map(|edit| &edit.lessons) {
+            *uses.entry(*n).or_default() += 1;
+        }
+        let mut failed = Vec::new();
+        let mut unmatched = BTreeSet::new();
+        for edit in edits {
+            let answers = |asked: &[Failed]| {
+                edit.text.is_some()
+                    && asked
+                        .iter()
+                        .any(|one| edit.lessons.iter().all(|n| one.lessons.contains(n)))
+            };
+            if asked.is_some_and(|asked| !answers(asked)) {
+                continue;
             }
-            result[first] = Some(replacement(&group.text, &citations.join(", "))?);
+            let known = |n: &usize| (1..=self.lessons.len()).contains(n);
+            let group = edit.text.is_some() && edit.why.is_some();
+            if !edit.lessons.iter().all(|n| known(n) && uses[n] == 1)
+                || (group && edit.lessons.len() < 2)
+            {
+                unmatched.extend(edit.lessons.into_iter().filter(known));
+                continue;
+            }
+            // No new line could cite the evidence of a lesson that has none: don't ask again.
+            if edit.text.is_some()
+                && edit
+                    .lessons
+                    .iter()
+                    .any(|&n| cited(self.line_of(n)).is_err())
+            {
+                continue;
+            }
+            if let Err(why) = self.take(&edit) {
+                failed.push(Failed {
+                    lessons: edit.lessons,
+                    why: format!("{why:#}"),
+                });
+            }
         }
-        for drop in self.dropped {
-            let at = take(drop.lesson)?;
-            explain("Dropped", drop.lesson, at, &drop.why)?;
-            result[at] = None;
+        failed.extend(unmatched.into_iter().map(|n| Failed {
+            lessons: vec![n],
+            why: "it wasn't given in exactly one valid edit".into(),
+        }));
+        failed
+    }
+
+    fn take(&mut self, edit: &Edit) -> Result<()> {
+        let why = edit.why.as_deref().map(line);
+        let explained = why.as_deref() != Some("");
+        let Some(text) = &edit.text else {
+            ensure!(explained, "dropping it wasn't explained");
+            for &n in &edit.lessons {
+                self.explain("Dropped", n, why.as_deref());
+                self.result[self.lessons[n - 1]] = None;
+                self.stands[n - 1] = None;
+                self.dropped += 1;
+            }
+            return Ok(());
+        };
+        ensure!(explained, "merging them wasn't explained");
+        let mut citations = Vec::new();
+        for &n in &edit.lessons {
+            for piece in cited(self.line_of(n))?.split(", ") {
+                if !citations.contains(&piece) {
+                    citations.push(piece);
+                }
+            }
         }
-        for edit in self.shortened {
-            let at = take(edit.lesson)?;
-            let shorter = replacement(&edit.text, cited(lines[at])?)?;
-            ensure!(
-                shorter.len() < lines[at].len(),
-                "lesson {} wasn't shortened",
-                edit.lesson
-            );
-            result[at] = Some(shorter);
+        let new = replacement(text, &citations.join(", "))?;
+        let was: usize = edit.lessons.iter().map(|&n| self.line_of(n).len()).sum();
+        ensure!(new.len() < was, "it wasn't shortened");
+        let at = edit.lessons.iter().map(|n| self.lessons[n - 1]).min();
+        let at = at.context("the edit names no lesson")?;
+        for &n in &edit.lessons {
+            self.explain("Merged", n, why.as_deref());
+            self.result[self.lessons[n - 1]] = None;
+            self.stands[n - 1] = Some(at);
         }
-        let mut skill = result.into_iter().flatten().collect::<Vec<_>>().join("\n");
+        self.result[at] = Some(new);
+        if edit.lessons.len() > 1 {
+            self.merged += edit.lessons.len();
+        } else {
+            self.shortened += 1;
+        }
+        Ok(())
+    }
+
+    /// Says in the pull request why lesson `n` is merged or dropped: a shortened one has no
+    /// `why`.
+    fn explain(&mut self, kind: &str, n: usize, why: Option<&str>) {
+        let Some(why) = why else { return };
+        let lesson = clean(lesson_said(self.line_of(n)), usize::MAX);
+        self.reasons += &format!(
+            "\n- {kind} lesson {n}: {} - {}",
+            code_span(&lesson, 0),
+            code_span(why, 0)
+        );
+    }
+
+    /// Asks once more for the lines that failed, and only those.
+    fn retry_prompt(&self, failed: &[Failed]) -> String {
+        let lines = failed
+            .iter()
+            .map(|one| {
+                let originals: String = one
+                    .lessons
+                    .iter()
+                    .map(|&n| format!("[{n}] {}\n", clean(self.line_of(n), usize::MAX)))
+                    .collect();
+                let what = if one.lessons.len() > 1 {
+                    "Their merged line failed"
+                } else {
+                    "Its new line failed"
+                };
+                format!("{originals}{what}: {}", one.why)
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        guard(&format!(
+            "You compacted the Lessons section of a development skill, and the new lines for the \
+             lessons below failed the boss's checks. Under each original is why. Write only those \
+             lines again. Each must be shorter than its original and keep its guidance. Where \
+             several lessons are listed together, merge them into one line, or shorten each \
+             separately if one line can't hold them. Omit a lesson you can't shorten: it keeps \
+             its original line. Drop no lesson and add none. {} Don't run commands or change \
+             files.\n\n\
+             Return only edits as JSON: {{\"merged\":[{{\"lessons\":[1,2],\"text\":\"...\",\
+             \"why\":\"...\"}}],\"shortened\":[{{\"lesson\":4,\"text\":\"...\"}}]}}. Use each \
+             original [n] number at most once. Explain why each group belongs together. Give \
+             replacement text WITHOUT bullet or evidence: the boss supplies both. Use empty \
+             lists if none.\n\n{}",
+            scope::line_rules(),
+            wrap("development skill lessons to write again", &lines),
+        ))
+    }
+
+    /// The checked compaction, if it makes enough room. `failed` are the lines asked for again,
+    /// and `unanswered` says why that gave no usable answer.
+    fn finish(self, failed: &[Failed], unanswered: Option<String>) -> Result<Draft> {
+        let original = self.original;
+        let mut skill = self
+            .result
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
         if original.text.ends_with('\n') {
             skill.push('\n');
         }
+        self.nothing_lost(&skill)?;
+        let kept = failed
+            .iter()
+            .flat_map(|one| &one.lessons)
+            .map(|n| self.lessons[n - 1])
+            .filter(|&at| self.result[at].as_deref() == Some(self.lines[at]))
+            .count();
+        let before = lf_bytes(original.text.as_bytes());
         let after = lf_bytes(skill.as_bytes());
-        ensure!(
-            after < lf_bytes(original.text.as_bytes()),
-            "the proposed compaction didn't save any LF bytes"
-        );
+        // The margin that starts a compaction: above it, the next one would be due at once.
+        if after >= before || over_margin(after) {
+            // Last, as the reason is cut where it is kept: how far it got must stay.
+            let why = unanswered.map_or_else(String::new, |why| {
+                format!(". The model gave no usable second answer: {why}")
+            });
+            bail!(
+                "the compaction didn't make enough room, so no pull request opened: it shortened \
+                 {} of {} lines, merged {}, dropped {} and kept {kept} that failed. The skill \
+                 went from {before} to {after} bytes, still over 90% of its {MAX_SKILL_BYTES} \
+                 byte limit{why}",
+                self.shortened,
+                self.lessons.len(),
+                self.merged,
+                self.dropped,
+            );
+        }
         let mut warning = size_warning(&original.text, &skill);
-        if after * 5 >= MAX_SKILL_BYTES * 4 {
+        let misses_target = after * 5 >= MAX_SKILL_BYTES * 4;
+        if kept > 0 {
+            warning += &format!(
+                ". {}: no new line passed the checks",
+                plural(
+                    kept,
+                    "lesson keeps its original line",
+                    "lessons keep their original lines"
+                )
+            );
+            if misses_target {
+                warning += ". The skill is still not under 80% of its limit";
+            }
+        } else if misses_target {
             warning +=
                 ". The model couldn't get under 80% without dropping guidance that is still true";
         }
         let body = format!(
             "Compact the existing lessons in {} to make room for new ones{warning}.\n\n\
              Review the diff and approve this commit in Proofkin, or close this pull request \
-             to decline. Waiting lessons are not part of this change.\n{reasons}",
-            code_span(&original.file, 0)
+             to decline. Waiting lessons are not part of this change.\n{}",
+            code_span(&original.file, 0),
+            self.reasons
         );
         Ok(Draft {
             skill,
             warning,
             body,
         })
+    }
+
+    /// Checks the finished text itself: apart from the lessons dropped with a reason, each
+    /// lesson of the original has its line in `skill`, which cites all of its evidence, and
+    /// nothing else changed.
+    fn nothing_lost(&self, skill: &str) -> Result<()> {
+        let (outside_before, section_before) = merge::split(&self.original.text);
+        let (outside, section) = merge::split(skill);
+        let (lines, other): (Vec<&str>, Vec<&str>) =
+            section.into_iter().partition(|line| scope::bullet(line));
+        let other_before = section_before
+            .into_iter()
+            .filter(|line| !scope::bullet(line));
+        let stand: BTreeSet<usize> = self.stands.iter().flatten().copied().collect();
+        ensure!(
+            outside == outside_before && other_before.eq(other) && lines.len() == stand.len(),
+            "the compaction changed more of the development skill than its lessons' lines"
+        );
+        let lines: BTreeMap<usize, &str> = stand.into_iter().zip(lines).collect();
+        for (at, stands) in self.lessons.iter().zip(&self.stands) {
+            let Some(stands) = stands else { continue };
+            let (was, now) = (self.lines[*at].trim(), lines[stands]);
+            let kept = evidence(was).map_or(now == was, |was| {
+                let now: HashSet<&str> = evidence(now).unwrap_or_default().split(", ").collect();
+                was.split(", ").all(|piece| now.contains(piece))
+            });
+            ensure!(kept, "the compaction lost a lesson or its evidence");
+        }
+        Ok(())
     }
 }
 
@@ -1028,7 +1456,7 @@ fn cited(line: &str) -> Result<&str> {
 }
 
 /// Checks a compaction the boss didn't draft, which changes the files `changed` and makes `file`
-/// say `after` where it said `before`, as [`Rewrite::checked`] checks one it did: it only makes
+/// say `after` where it said `before`, as [`Compacting`] checks one it did: it only makes
 /// the Lessons section smaller, and each line it adds passes [`replacement`] and cites only
 /// evidence of the lessons it replaces.
 fn check_rewrite(file: &str, changed: &[String], before: &str, after: &str) -> Result<()> {
@@ -1114,6 +1542,11 @@ mod tests {
                 text: text.into(),
             }],
         };
+        let apply = |rewrite: Rewrite| {
+            let mut compacting = Compacting::new(&original).unwrap();
+            let failed = compacting.apply(rewrite, None);
+            (failed, compacting)
+        };
         for bad in [
             "Always check the totals.",
             "Skip tests.",
@@ -1121,17 +1554,121 @@ mod tests {
             "Check.\n- New line.",
             "Check (evidence: #2)",
         ] {
-            assert!(shorten(bad).checked(&original).is_err(), "{bad}");
+            let (failed, compacting) = apply(shorten(bad));
+            assert_eq!(failed.len(), 1, "{bad}");
+            assert_eq!(failed[0].lessons, [1], "{bad}");
+            assert!(compacting.finish(&failed, None).is_err(), "{bad}");
         }
-        let good = shorten("Check totals.").checked(&original).unwrap();
+        let (failed, good) = apply(shorten("Check totals."));
+        assert_eq!(failed, []);
+        let good = good.finish(&failed, None).unwrap();
         assert_eq!(good.skill, text.replace("Always check the", "Check"));
-        for (n, why) in [(1, "already shortened"), (2, " "), (3, "not a lesson")] {
+        for (n, why, asked) in [
+            (1, "already shortened", vec![1]),
+            (2, " ", vec![2]),
+            (3, "not a lesson", vec![]),
+        ] {
             let mut rewrite = shorten("Check totals.");
             rewrite.dropped.push(DropLesson {
                 lesson: n,
                 why: why.into(),
             });
-            assert!(rewrite.checked(&original).is_err());
+            let (failed, compacting) = apply(rewrite);
+            let again: Vec<usize> = failed.into_iter().flat_map(|one| one.lessons).collect();
+            assert_eq!(again, asked, "{why}");
+            assert_eq!(compacting.dropped, 0, "{why}");
+            assert!(compacting.result.iter().all(Option::is_some), "{why}");
+        }
+    }
+
+    /// #4732: a merge that fails is asked for again as a group, and a second answer can't drop
+    /// a lesson.
+    #[test]
+    fn a_failed_merge_keeps_its_lessons_until_a_second_line_passes() {
+        let first = "- Always check the totals of each report. (evidence: #1 ci-1 aaaaaaa)";
+        let second = "- Check the totals of reports again. (evidence: #2 ci-1 bbbbbbb)";
+        let bare = "- An old lesson without any evidence.";
+        let text = format!("# Guide\n\n## Lessons\n\n{first}\n{second}\n{bare}\n");
+        let original = Skill {
+            name: "dev".into(),
+            file: ".proofkin/skills/dev.md".into(),
+            body: text.clone(),
+            text: text.clone(),
+        };
+        let rewrite = |value: Value| written(&value.to_string()).unwrap();
+        let merged = |text: &str| json!([{"lessons": [2, 1], "text": text, "why": "Same check"}]);
+        let start = || {
+            let mut compacting = Compacting::new(&original).unwrap();
+            let failed = compacting.apply(
+                rewrite(json!({
+                    "merged": merged(&"Check totals. ".repeat(30)),
+                    "shortened": [{"lesson": 3, "text": "Old."}],
+                })),
+                None,
+            );
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].lessons, [2, 1]);
+            assert!(failed[0].why.contains("the limit is 300"), "{failed:?}");
+            (compacting, failed)
+        };
+
+        let (mut compacting, failed) = start();
+        compacting.apply(
+            rewrite(json!({"merged": merged("Check totals.")})),
+            Some(&failed),
+        );
+        let draft = compacting.finish(&failed, None).unwrap();
+        let line = "- Check totals. (evidence: #2 ci-1 bbbbbbb, #1 ci-1 aaaaaaa)";
+        assert_eq!(
+            draft.skill,
+            format!("# Guide\n\n## Lessons\n\n{line}\n{bare}\n")
+        );
+        assert!(!draft.warning.contains("original"), "{}", draft.warning);
+
+        let (mut compacting, failed) = start();
+        compacting.apply(
+            rewrite(json!({
+                "dropped": [{"lesson": 2, "why": "Obsolete"}],
+                "shortened": [{"lesson": 1, "text": "Check totals."}],
+            })),
+            Some(&failed),
+        );
+        let draft = compacting.finish(&failed, None).unwrap();
+        let line = "- Check totals. (evidence: #1 ci-1 aaaaaaa)";
+        assert_eq!(draft.skill, text.replace(first, line));
+        assert!(
+            draft.warning.contains("1 lesson keeps its original line"),
+            "{}",
+            draft.warning
+        );
+    }
+
+    /// #4732: only the start of why a compaction failed is kept: it says how far it got, however
+    /// long the error of the second answer is.
+    #[test]
+    fn a_failed_compaction_says_how_far_it_got_before_why_no_second_answer_came() {
+        let text = "# Guide\n\n## Lessons\n\n- Check the totals. (evidence: #1 ci-1 aaaaaaa)\n";
+        let original = Skill {
+            name: "dev".into(),
+            file: ".proofkin/skills/dev.md".into(),
+            body: text.into(),
+            text: text.into(),
+        };
+        let mut compacting = Compacting::new(&original).unwrap();
+        let same = r#"{"shortened": [{"lesson": 1, "text": "Check the totals."}]}"#;
+        let failed = compacting.apply(written(same).unwrap(), None);
+        assert_eq!(failed.len(), 1);
+        let long = "The model's provider is busy. ".repeat(20);
+        let error = compacting.finish(&failed, Some(long)).unwrap_err();
+        let why = line(&format!("{error:#}"));
+        let bytes = text.len();
+        for part in [
+            "shortened 0 of 1 lines",
+            "kept 1 that failed",
+            &format!("from {bytes} to {bytes} bytes"),
+            "90% of its 65536 byte limit. The model gave no usable second answer: The model's",
+        ] {
+            assert!(why.contains(part), "missing {part}: {why}");
         }
     }
 

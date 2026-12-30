@@ -39,6 +39,7 @@ mod housekeeping;
 mod knowledge_shares;
 mod lead;
 mod lessons_repairs;
+mod lessons_tended;
 mod member_quotas;
 mod moved_rounds;
 mod offers;
@@ -966,6 +967,15 @@ struct PeerHandle {
     check_holds: Vec<String>,
     /// The repositories whose pull requests it reviews for this agent (#1127).
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
+    /// The repositories whose development lessons it says it tends (#4732).
+    lessons_tended: Vec<String>,
+    /// Those this agent last told it that it tends itself.
+    told_lessons_tended: Vec<String>,
+    /// What it last said of the lessons compactions it opened, and of this agent's that it took
+    /// over (#4732): none until it says so on this connection.
+    lessons_compactions: Option<lessons_repairs::Compactions>,
+    /// What this agent last told it of them.
+    told_lessons_compactions: Option<lessons_repairs::Compactions>,
     context_conn: Option<Connection>,
     /// This agent's tasks it held as it connected, as its hello says (#2260); none from older
     /// peers.
@@ -1494,6 +1504,9 @@ struct Inner {
     /// When a connection to a peer was last made: a GitHub check that failed for a moment is
     /// made again then, as the network may be back (see [`Inner::watch_github_policy`]).
     peer_connected: watch::Sender<Option<Instant>>,
+    /// Wakes [`Agent::watch_lessons_tended`] when a peer says something else of the lessons
+    /// compactions (#4732).
+    lessons_heard: Arc<Notify>,
     /// Wakes [`Inner::watch_toolchains`] when the shared folders change.
     shares_changed: Notify,
     owner: Option<String>,
@@ -1824,6 +1837,7 @@ impl Agent {
             repo_checks: Mutex::default(),
             github_recheck: config.github_recheck,
             peer_connected: watch::Sender::new(None),
+            lessons_heard: Arc::new(Notify::new()),
             shares_changed: Notify::new(),
             owner: config.owner,
             role: config.role,

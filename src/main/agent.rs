@@ -364,6 +364,8 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     }
     // What the factory publishes can change (the web UI, the command line): peers hear of it.
     agent.watch_catalog(Duration::from_secs(3));
+    // So does which repositories' development lessons it tends (#4732).
+    agent.watch_lessons_tended(&profile, Duration::from_secs(3));
     // Model settings changed while it runs (the CLI, the owner's) apply right away; so does
     // forbidding automatic approvals (the profile's or the enterprise's, #1209).
     agent.watch_models(

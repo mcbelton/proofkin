@@ -16,6 +16,22 @@ pub const PULL_EVENTS_FRESH: std::time::Duration = std::time::Duration::from_sec
 /// How often a sender of `pull_events` says again whether its forward listens.
 pub const PULL_EVENTS_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// An open lessons compaction, as [`Message::LessonsCompactions`] names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LessonsCompaction {
+    pub host: String,
+    /// `owner/name`.
+    pub repository: String,
+    pub number: u64,
+    /// The commit its sender last pushed or checked on its branch.
+    #[serde(default)]
+    pub head: String,
+    /// The takeover it is about: the boss numbers each, and the agent that opened the pull
+    /// request says the number back once it leaves it to the boss. 0: none.
+    #[serde(default)]
+    pub taken: u64,
+}
+
 /// Wire messages, framed as one JSON object per line on a QUIC stream. The
 /// sender's identity is not in the messages: it is the connection's
 /// cryptographically verified endpoint id.
@@ -462,6 +478,26 @@ pub enum Message {
     DisplayName {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         display_name: Option<String>,
+    },
+    /// The repositories, `host/owner/name`, whose development lessons the sender tends now
+    /// (#4732, sent to its owner's own peers when they change; empty: none any more). The
+    /// receiver leaves their compaction to it while it is its boss. Older peers ignore it, and
+    /// never send it.
+    LessonsTended {
+        #[serde(default)]
+        repos: Vec<String>,
+    },
+    /// The open lessons compactions the sender and the receiver both know (#4732), sent only
+    /// to its owner's own peers, once as they connect and then when they change. Anyone can
+    /// write on a pull request who opened it, so the boss takes one over only on this word.
+    /// Older peers ignore it, and never send it: each then follows only its own.
+    LessonsCompactions {
+        /// Those the sender opened, for the receiver, its boss, to take over.
+        #[serde(default)]
+        opened: Vec<LessonsCompaction>,
+        /// Those the sender took over from the receiver, which leaves them alone meanwhile.
+        #[serde(default)]
+        followed: Vec<LessonsCompaction>,
     },
     /// Asks for the bundle of a release the receiver publishes to the sender; answered with
     /// `bundle`.

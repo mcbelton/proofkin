@@ -28,19 +28,51 @@
 //! change was refused marks its threads as tried in its comment, though it answered none: its
 //! comment says why it was refused, so those threads count as not tried, and each round's model
 //! is told that refusal when the boss sent none.
+//!
+//! A compaction this agent opened itself may be the boss's to repair, ask for and merge (#4732):
+//! the two tell each other, only over their connection, which open compactions they opened and
+//! which they took over ([`Message::LessonsCompactions`]), and this agent leaves one alone while
+//! its boss follows it ([`crate::repo_lessons::stand_back`]).
 
 use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 
-use super::Inner;
 use super::pull_rounds::pull_request_progress;
+use super::{Agent, Inner};
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::llm::LlmTask;
-use crate::protocol::Progress;
+use crate::profile::Profile;
+use crate::protocol::{LessonsCompaction, Message, Progress};
 use crate::pulls::{LESSONS_BLOCKED, LessonsRepair, Opened, PullRequestAsk, PullRequests};
-use crate::repo_lessons::RepairRefusalKind;
+use crate::repo_lessons::{self, Followed, Known, RepairRefusalKind};
 use crate::shares::Share;
 use crate::worktree::Worktree;
+
+/// The most compactions of each kind a peer's word names, and the longest name.
+const MAX_COMPACTIONS: usize = 500;
+const MAX_NAME: usize = 300;
+
+/// What one agent tells another of the open lessons compactions (#4732).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Compactions {
+    /// Those it opened.
+    opened: Vec<LessonsCompaction>,
+    /// Those the other opened and it took over.
+    followed: Vec<LessonsCompaction>,
+}
+
+/// What a peer said of `compactions`, without what no agent says.
+fn said(compactions: Vec<LessonsCompaction>) -> Vec<LessonsCompaction> {
+    let named = |name: &str| {
+        !name.is_empty() && name.len() <= MAX_NAME && !name.chars().any(char::is_control)
+    };
+    compactions
+        .into_iter()
+        .filter(|one| named(&one.host) && named(&one.repository) && one.number > 0)
+        .filter(|one| repo_lessons::full_commit(&one.head))
+        .take(MAX_COMPACTIONS)
+        .collect()
+}
 
 /// What a repair round's model is told, besides its checks' guidance and the line rules.
 const RULES: &str = "This pull request is the boss's development lessons pull request. Change \
@@ -77,7 +109,131 @@ fn blocked(why: &str) -> anyhow::Error {
     anyhow::anyhow!("{LESSONS_BLOCKED}{why}")
 }
 
+impl Agent {
+    /// What each connected peer says of the lessons compactions it opened, and whether it is its
+    /// owner's own: only then may its word count.
+    pub(crate) fn lessons_opened(&self) -> Vec<repo_lessons::Opened> {
+        let inner = &self.inner;
+        if *inner.shutdown.borrow() {
+            return Vec::new();
+        }
+        let saying: Vec<_> = (inner.peers.lock().unwrap().iter())
+            .filter_map(|(id, peer)| {
+                let said = peer.lessons_compactions.as_ref()?;
+                Some((*id, peer.name.clone(), said.opened.clone()))
+            })
+            .collect();
+        if saying.is_empty() {
+            return Vec::new();
+        }
+        let own = inner.own();
+        let trust = inner.trust_now(&inner.trust.lock().unwrap());
+        saying
+            .into_iter()
+            .map(|(id, name, compactions)| repo_lessons::Opened {
+                name,
+                id: id.to_string(),
+                own: trust.owns(&own, &id),
+                compactions,
+            })
+            .collect()
+    }
+}
+
 impl Inner {
+    /// Tells each connected peer of its owner's own which of the compactions `known` this agent
+    /// opened, if that peer is its boss, and which it took over from that peer: once on its
+    /// connection, even if none, and when it changes. Another person's peer is told of none.
+    pub(super) fn tell_lessons_compactions(&self, known: &[Known]) {
+        let nothing = Compactions::default();
+        let peers: Vec<EndpointId> = (self.peers.lock().unwrap().iter())
+            .filter(|(_, peer)| {
+                !known.is_empty() || peer.told_lessons_compactions.as_ref() != Some(&nothing)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        let bosses = if known.iter().any(Known::opened_here) {
+            self.bosses(|_| true)
+        } else {
+            Vec::new()
+        };
+        let own = self.own();
+        let trust = self.trust_now(&self.trust.lock().unwrap());
+        for id in peers {
+            let owns = trust.owns(&own, &id);
+            let mut now = Compactions::default();
+            if owns {
+                let to = id.to_string();
+                if bosses.contains(&id) {
+                    now.opened = known.iter().filter_map(|one| one.opened_for(&to)).collect();
+                }
+                now.followed = known
+                    .iter()
+                    .filter_map(|one| one.followed_from(&to))
+                    .collect();
+            }
+            if let Some(peer) = self.peers.lock().unwrap().get_mut(&id)
+                && peer.told_lessons_compactions.as_ref() != Some(&now)
+                && (owns || peer.told_lessons_compactions.is_some())
+            {
+                peer.told_lessons_compactions = Some(now.clone());
+                let _ = peer.tx.send(Message::LessonsCompactions {
+                    opened: now.opened,
+                    followed: now.followed,
+                });
+            }
+        }
+    }
+
+    /// Keeps what `peer` says on connection `conn_id` of the compactions it opened, and of those
+    /// of this agent's that it took over.
+    pub(super) fn hear_lessons_compactions(
+        &self,
+        peer: EndpointId,
+        conn_id: u64,
+        opened: Vec<LessonsCompaction>,
+        followed: Vec<LessonsCompaction>,
+    ) {
+        let now = Compactions {
+            opened: said(opened),
+            followed: said(followed),
+        };
+        if let Some(handle) = self.peers.lock().unwrap().get_mut(&peer)
+            && handle.conn_id == conn_id
+            && handle.lessons_compactions.as_ref() != Some(&now)
+        {
+            handle.lessons_compactions = Some(now);
+            self.lessons_heard.notify_one();
+        }
+    }
+
+    /// Leaves each compaction of `profile`'s that this agent opened, some of `known`, to its boss
+    /// while that follows it: whether anything changed.
+    pub(super) fn leave_lessons(&self, profile: &Profile, known: &[Known]) -> bool {
+        if *self.shutdown.borrow() || !known.iter().any(Known::opened_here) {
+            return false;
+        }
+        let bosses = self.bosses(|peer| peer.lessons_compactions.is_some());
+        let own = self.own();
+        let trust = self.trust_now(&self.trust.lock().unwrap());
+        let heard: Vec<Followed> = (self.peers.lock().unwrap().iter())
+            .filter(|(id, _)| trust.owns(&own, id))
+            .filter_map(|(id, peer)| {
+                Some(Followed {
+                    name: peer.name.clone(),
+                    id: id.to_string(),
+                    boss: bosses.contains(id),
+                    compactions: peer.lessons_compactions.as_ref()?.followed.clone(),
+                })
+            })
+            .collect();
+        let owns = |id: &str| id.parse().is_ok_and(|id| trust.owns(&own, &id));
+        repo_lessons::stand_back(profile, &heard, &owns)
+    }
+
     /// Checks lessons repair `lessons` of pull request step `ask` from `id`, before the step
     /// touches GitHub: the work it follows, unsigned, as the step's rounds read it.
     pub(super) fn check_lessons_ask(

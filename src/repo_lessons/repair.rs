@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use super::merge::Followed;
 use super::proposals::{LessonsPull, plural};
-use super::{By, Store};
+use super::{By, Opened, Store};
 use crate::Profile;
 use crate::github::Repo;
 
@@ -651,6 +651,11 @@ pub trait Workers: Send + Sync {
     /// for it to keep running (#2848), now that no round waits for it: its worker, if
     /// connected, stops it.
     fn release(&self, _task: u64) {}
+    /// What each connected peer says of the compactions it opened (#4732), its owner's own or
+    /// not: none for one that has said nothing on its connection.
+    fn opened(&self) -> Vec<Opened> {
+        Vec::new()
+    }
 }
 
 /// What following a pull request that needs repairs does next.
@@ -1061,7 +1066,9 @@ pub(super) fn needed(
     let next = Store::update(&profile.dir, repo, |store| {
         // The setting as it is now: one its owner changed while the boss looked starts nothing.
         let mode = store.repairs;
-        let open = store.pull.as_mut().filter(|open| open.number == number)?;
+        // Nor does it start one if another agent may act on the pull request by now (#4732).
+        let open =
+            (store.pull.as_mut()).filter(|open| open.number == number && !open.is_anothers())?;
         let before = open.repair.clone();
         // A round sent before a restart that its worker may still keep running (#2848).
         let waited = |repair: &Option<Repair>| {
@@ -1180,7 +1187,9 @@ pub(super) fn needed(
                 open.commit = needs.head.clone();
                 open.size_warning = checked.size_warning;
             }
-            store.compaction.pushed(&open.branch, &needs.head);
+            if open.opened_by.is_none() {
+                store.compaction.pushed(&open.branch, &needs.head);
+            }
             if starts {
                 open.rewritten = checked.rewritten;
             }
@@ -1604,6 +1613,8 @@ pub(super) mod tests {
         released: Mutex<Vec<u64>>,
         /// The request each assignment sent, as its worker gets it ([`request`]).
         pub(in crate::repo_lessons) requests: Mutex<Vec<(crate::pulls::PullRequestAsk, String)>>,
+        /// What the connected peers say they opened.
+        pub(in crate::repo_lessons) opened: Mutex<Vec<Opened>>,
     }
 
     impl FakeWorkers {
@@ -1687,6 +1698,10 @@ pub(super) mod tests {
 
         fn release(&self, task: u64) {
             self.released.lock().unwrap().push(task);
+        }
+
+        fn opened(&self) -> Vec<Opened> {
+            self.opened.lock().unwrap().clone()
         }
     }
 
