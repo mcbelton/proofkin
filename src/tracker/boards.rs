@@ -692,6 +692,16 @@ impl Boards {
     /// What Azure Boards' work item tracking REST API answers a GET of `resource` at `route`
     /// (the project is added), through `az devops invoke`.
     async fn read(&self, resource: &str, route: &[(&str, &str)]) -> Result<Value> {
+        self.read_with(resource, route, &[]).await
+    }
+
+    /// [`Self::read`], with the query parameters `query`.
+    async fn read_with(
+        &self,
+        resource: &str,
+        route: &[(&str, &str)],
+        query: &[(&str, &str)],
+    ) -> Result<Value> {
         let mut args: Vec<String> = [
             "devops",
             "invoke",
@@ -712,6 +722,10 @@ impl Boards {
         args.push("--route-parameters".to_owned());
         args.push(format!("project={}", self.project.project));
         args.extend(route.iter().map(|(name, value)| format!("{name}={value}")));
+        if !query.is_empty() {
+            args.push("--query-parameters".to_owned());
+            args.extend(query.iter().map(|(name, value)| format!("{name}={value}")));
+        }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         self.az(&args)
             .await

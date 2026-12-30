@@ -109,7 +109,9 @@ impl Run {
                 .chain(self.steps.values())
                 .filter_map(|i| Some((i.id.clone(), i.last_reopen.clone()?)))
                 .collect(),
-            made: self.made.clone(),
+            made: self.made.issues.clone(),
+            made_ids: self.made.ids.clone(),
+            done_tasks: Vec::new(),
             // Decided once the run ended (see [`closed_work`]).
             closed_work: None,
         }
@@ -271,7 +273,7 @@ impl Run {
             .await?;
         let mut problems = Vec::new();
         // The issues GitHub makes for this run (see [`TrackedRun::made`]).
-        let mut created: Vec<IssueRef> = Vec::new();
+        let mut created = Made::default();
         // The kind's label and issue types, looked up once the run makes an issue.
         let mut marks = None;
         // The run's issue, then the issues that continue it while each has GitHub's
@@ -299,7 +301,7 @@ impl Run {
                 };
                 let (mut made, refused) = tracker.create(&[issue]).await;
                 let issue = made.remove(0).context("creating the run's issue")?;
-                created.push(StepIssue::from(&issue).reference());
+                created.note(&issue);
                 // The steps' issues go without them too when GitHub refused them.
                 marks = Some(match refused {
                     Some(why) => {
@@ -424,7 +426,7 @@ impl Run {
                 match result {
                     Ok(issue) => {
                         claim.take(&issue);
-                        created.push(StepIssue::from(&issue).reference());
+                        created.note(&issue);
                         // GitHub made it without its parent: it is linked later.
                         if placed.held_made.contains(&i) {
                             late.links.push((step.clone(), issue.clone()));
@@ -496,8 +498,6 @@ impl Run {
                 if earlier {
                     taken.extend(take_over(&sub.id, &step, &issue, &run_name, agent));
                     (sub.title, sub.body) = (issue.title, issue.body);
-                } else {
-                    created.push(StepIssue::from(&sub).reference());
                 }
                 steps.insert(step, sub);
             }
@@ -1456,8 +1456,6 @@ impl Run {
             };
             if earlier {
                 taken.extend(take_over(&sub.id, &step, &issue, &run, &self.agent));
-            } else {
-                self.made.push(StepIssue::from(sub).reference());
             }
             self.steps.insert(step.clone(), StepIssue::from(sub));
             fresh.push(step);
@@ -1506,7 +1504,7 @@ impl Run {
                 match result {
                     Ok(made) => {
                         self.claim.take(&made);
-                        self.made.push(StepIssue::from(&made).reference());
+                        self.made.note(&made);
                         // GitHub made it without its parent: it is linked later.
                         if placed.held_made.contains(&i) {
                             self.late.links.push((step.clone(), made.clone()));
@@ -1556,8 +1554,6 @@ impl Run {
                 };
                 if earlier {
                     taken.extend(take_over(&sub.id, &step, &issue, &run, &self.agent));
-                } else {
-                    self.made.push(StepIssue::from(sub).reference());
                 }
                 self.steps.insert(step.clone(), StepIssue::from(sub));
                 fresh.push(step);
@@ -3401,6 +3397,10 @@ mod tests {
             .collect();
         let want = [("api", 11), ("docs", 14), ("notes", 12), ("ui", 13)];
         assert_eq!(numbers, want);
+        // The notes step's was only recognized by its text: GitHub never said it made it (#4674).
+        let mut confirmed: Vec<u64> = tracked.made.iter().map(|issue| issue.number).collect();
+        confirmed.sort_unstable();
+        assert_eq!(confirmed, [11, 13, 14]);
         let made = "GitHub's limit for creating issues was reached; 3 step issues were created \
                     when it allowed";
         assert_eq!(tracked.problems, [made]);

@@ -1420,7 +1420,9 @@ When a run is tracked:
     what it left won't be done. The issues it made for that are closed as not planned: #11,
     #12.*).
   - A run that is being resumed, or waits to be, by itself or as you queued it, is left alone,
-    and so is an issue another plan running in the agent works on.
+    and so is an issue another plan running in the agent works on, or an ended one that didn't
+    finish named as its work. A step issue a later run took over waits for that run's issues to
+    close too.
   - Only issues the run itself created close. An issue a person opened, the `track: #N` issue
     and one a step works on with `issue=#N` never do. A run with no issue of its own, one whose
     plan named no issue and one saved before the release with #4674 keep their issues open.

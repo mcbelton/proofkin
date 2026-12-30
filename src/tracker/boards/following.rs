@@ -47,6 +47,8 @@ struct BoardsRun {
     tasks: BTreeMap<String, WorkItem>,
     /// The work items this run, or one it resumes, made (see [`TrackedRun::made`]).
     made: Vec<IssueRef>,
+    /// The Tasks it closed as done, by URL (see [`TrackedRun::done_tasks`]).
+    done_tasks: Vec<String>,
     problems: Vec<String>,
     /// The steps whose Task was told who works on them, with who.
     announced: HashSet<(String, String)>,
@@ -121,6 +123,7 @@ impl BoardsRun {
             item,
             tasks: BTreeMap::new(),
             made: Vec::new(),
+            done_tasks: Vec::new(),
             problems: Vec::new(),
             announced: HashSet::new(),
         };
@@ -211,6 +214,7 @@ impl BoardsRun {
             },
             tasks,
             made: tracked.made.clone(),
+            done_tasks: tracked.done_tasks.clone(),
             problems,
             announced: HashSet::new(),
         })
@@ -232,6 +236,7 @@ impl BoardsRun {
                 .map(|(step, task)| (step.clone(), task.reference()))
                 .collect(),
             made: self.made.clone(),
+            done_tasks: self.done_tasks.clone(),
             problems: self.problems.clone(),
             ..TrackedRun::default()
         }
@@ -269,6 +274,10 @@ impl BoardsRun {
                 };
                 if let (Some(changed), Some(state)) = (changed, moves) {
                     changed.state = Some(state.to_owned());
+                    self.done_tasks.retain(|url| *url != item.url);
+                    if step.is_some() && state == self.task_states.completed {
+                        self.done_tasks.push(item.url.clone());
+                    }
                 }
             }
             Err(e) => {

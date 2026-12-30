@@ -1454,6 +1454,110 @@ async fn a_repeated_look_and_a_retry_post_no_second_comment_on_the_work_item() {
     assert_eq!(boss.state_of(2), "Active");
 }
 
+/// #4674: Azure Boards removes a Task, but its answer is lost, and a person reopens the Task
+/// before the next look: that leaves it open. A change that was refused, with the Task's state as
+/// it was, is tried again.
+#[tokio::test]
+async fn a_task_reopened_after_its_closing_lost_its_answer_stays_open() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    boss.cancel("r1", ON_ONE).await;
+    boss.set_state(1, "Closed");
+    let task = |boards: &mut Value, state: &str, changed: &str| {
+        let items = boards["items"].as_array_mut().unwrap();
+        let item = items.iter_mut().find(|item| item["id"] == 2).unwrap();
+        item["state"] = json!(state);
+        item["stateChanged"] = json!(changed);
+    };
+    boss.change(|boards| {
+        task(boards, "New", "2026-12-01T09:00:00Z");
+        boards["access"] = json!("read");
+    });
+    assert_eq!(boss.look(None).await, 0, "refused");
+
+    boss.change(|boards| {
+        boards["access"] = json!("write");
+        boards["losesAnswer"] = json!(true);
+    });
+    assert_eq!(boss.look(None).await, 0, "its answer is lost");
+    assert_eq!(boss.state_of(2), "Removed");
+    let kept = boss.closed_work("r1").unwrap();
+    assert!(!kept.done && kept.close.len() == 1, "{kept:?}");
+
+    boss.change(|boards| task(boards, "Active", "2026-12-01T11:00:00Z"));
+    assert_eq!(boss.look(None).await, 0);
+    assert_eq!(boss.state_of(2), "Active");
+    assert!(boss.closed_work("r1").unwrap().done);
+    assert_eq!(boss.said(1).len(), 1);
+}
+
+/// #4674: the run closed a step's Task as done, and a person reopened it before the work item was
+/// closed: the look removes the Task of the step that didn't finish, and leaves theirs open.
+#[tokio::test]
+async fn a_task_the_run_closed_as_done_and_a_person_reopened_stays_open() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    let text = "track: ado:acme/app#1\n\
+                look @worker:app Find what broke\n\
+                fix after look @worker:app Fix it";
+    let tracking = boss.start("r1", text).await;
+    let states = [
+        ("look", done("worker", Some(evidence(None)))),
+        ("fix", cancelled()),
+    ];
+    let tracked = boss.end("r1", text, tracking, &states, None).await;
+    assert_eq!(tracked.done_tasks, [tracked.steps["look"].url.clone()]);
+    assert_eq!(boss.state_of(2), "Closed");
+
+    boss.set_state(2, "Active");
+    boss.set_state(1, "Closed");
+    assert_eq!(boss.look(None).await, 1);
+    assert_eq!([2, 3].map(|id| boss.state_of(id)), ["Active", "Removed"]);
+}
+
+/// #4674: a boss that stopped right after it commented finds its comment behind newer ones, on a
+/// later page of the work item's discussion. While there are more pages than it reads, it changes
+/// nothing, says so and tries again.
+#[tokio::test]
+async fn a_restarted_boss_finds_its_comment_on_a_later_page_or_changes_nothing() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    boss.cancel("r1", ON_ONE).await;
+    boss.set_state(1, "Closed");
+    assert_eq!(boss.look(None).await, 1);
+
+    // As a boss that stopped between its comment and the closing left it.
+    boss.set_state(2, "New");
+    boss.change_run("r1", |tracked| {
+        tracked.closed_work = Some(ClosedWork {
+            close: tracked.made.clone(),
+            since: crate::runs::unix_now(),
+            ..ClosedWork::default()
+        });
+    });
+    let page = |size: u64| {
+        boss.change(|boards| {
+            let items = boards["items"].as_array_mut().unwrap();
+            let item = items.iter_mut().find(|item| item["id"] == 1).unwrap();
+            item["commentsPage"] = json!(size);
+        });
+    };
+    boss.change(|boards| {
+        let items = boards["items"].as_array_mut().unwrap();
+        let item = items.iter_mut().find(|item| item["id"] == 1).unwrap();
+        let comments = item["comments"].as_array_mut().unwrap();
+        comments.extend((0..12).map(|n| json!(format!("<p>Newer {n}</p>"))));
+    });
+    page(1);
+    assert_eq!(boss.look(None).await, 0);
+    assert_eq!(boss.state_of(2), "New");
+    assert_eq!(boss.said(1).len(), 1);
+    let told = boss.told.lock().unwrap().join("\n");
+    assert!(told.contains("could not read all the comments"), "{told}");
+
+    page(5);
+    assert_eq!(boss.look(None).await, 1);
+    assert_eq!(boss.state_of(2), "Removed");
+    assert_eq!(boss.said(1).len(), 1);
+}
+
 /// #4674: a look asks Azure DevOps as much for four ended runs, each on another work item, as
 /// for one: one query for all their states, and one for what the states mean.
 #[tokio::test]

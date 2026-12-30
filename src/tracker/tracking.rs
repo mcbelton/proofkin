@@ -710,7 +710,10 @@ async fn taken_up(
             .iter()
             .map(|(id, i)| (id.clone(), StepIssue::from(i)))
             .collect(),
-        made: tracked.made.clone(),
+        made: Made {
+            issues: tracked.made.clone(),
+            ids: tracked.made_ids.clone(),
+        },
         tracker,
         run_id: run_id.to_owned(),
         agent: agent.to_owned(),

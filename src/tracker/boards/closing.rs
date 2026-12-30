@@ -8,6 +8,8 @@ use crate::tracker::closed_work::State;
 
 /// The most work items one query asks the states of.
 const STATES: usize = 200;
+/// The field that says when a work item's state last changed.
+const STATE_CHANGED: &str = "Microsoft.VSTS.Common.StateChangeDate";
 
 /// A work item as [`Look::states`] read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +18,8 @@ pub(in crate::tracker) struct Read {
     pub(in crate::tracker) name: String,
     /// Closed in a Completed or Removed state, open in another.
     pub(in crate::tracker) state: State,
+    /// When its state last changed, as Azure DevOps says it.
+    pub(in crate::tracker) changed: Option<String>,
 }
 
 /// The state a Task of work that won't be done goes to.
@@ -85,7 +89,13 @@ impl Look {
                 };
                 let state = self.state(kind, name).await;
                 let name = name.to_owned();
-                found.insert(id, Read { name, state });
+                let changed = fields[STATE_CHANGED].as_str().map(str::to_owned);
+                let read = Read {
+                    name,
+                    state,
+                    changed,
+                };
+                found.insert(id, read);
             }
         }
         Ok(found)
@@ -152,15 +162,52 @@ impl Look {
     }
 
     /// Whether work item `id` already says why `run` (as [`run_name_first`] says it) left its
-    /// Tasks, among its latest comments. A mark no one sees may not outlive Azure Boards'
-    /// cleaning of a comment's HTML, so the comment's own first words are looked for.
+    /// Tasks, among its comments. A mark no one sees may not outlive Azure Boards' cleaning of a
+    /// comment's HTML, so the comment's own first words are looked for. An error if it isn't
+    /// among those read and there are more.
     pub(in crate::tracker) async fn has_said(&self, id: u64, run: &str) -> Result<bool> {
-        let (comments, _) = self.boards.comments(id).await?;
         let said = text::plain(&text::words(&text::left_lead(run)), false);
-        Ok(comments
-            .iter()
-            .filter_map(|comment| comment["text"].as_str())
-            .any(|html| text::plain(html, false).contains(&said)))
+        let item = id.to_string();
+        let mut token: Option<String> = None;
+        let mut seen = 0;
+        for _ in 0..MAX_COMMENT_PAGES {
+            let query: Vec<(&str, &str)> = token
+                .iter()
+                .map(|token| ("continuationToken", token.as_str()))
+                .collect();
+            let page = self
+                .boards
+                .read_with("comments", &[("workItemId", &item)], &query)
+                .await?;
+            let comments = page["comments"]
+                .as_array()
+                .with_context(|| format!("Azure DevOps didn't list the comments on #{id}"))?;
+            let found = comments
+                .iter()
+                .filter_map(|comment| comment["text"].as_str())
+                .any(|html| text::plain(html, false).contains(&said));
+            if found {
+                return Ok(true);
+            }
+            seen += comments.len() as u64;
+            token = page["continuationToken"]
+                .as_str()
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned);
+            if token.is_none() {
+                if page["totalCount"]
+                    .as_u64()
+                    .is_none_or(|total| seen >= total)
+                {
+                    return Ok(false);
+                }
+                break;
+            }
+        }
+        bail!(
+            "could not read all the comments on work item #{id}, so whether one says why already \
+             isn't known"
+        )
     }
 
     /// Says on work item `id`, in state `closed`, why the Tasks `tasks` of `run` go to `left`.
@@ -183,12 +230,13 @@ impl Look {
     }
 }
 
-/// The WIQL query of the types and states of the work items `ids` of `project`.
+/// The WIQL query of the types and states of the work items `ids` of `project`, and when the
+/// states last changed.
 fn wiql(project: &str, ids: &[u64]) -> String {
     let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
     format!(
-        "SELECT [System.Id], [System.WorkItemType], [System.State] FROM WorkItems WHERE \
-         [System.TeamProject] = {} AND [System.Id] IN ({})",
+        "SELECT [System.Id], [System.WorkItemType], [System.State], [{STATE_CHANGED}] FROM \
+         WorkItems WHERE [System.TeamProject] = {} AND [System.Id] IN ({})",
         quoted(project),
         ids.join(", ")
     )

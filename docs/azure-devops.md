@@ -917,9 +917,9 @@ change, nothing closes.
 What it changes:
 
 - **Only the Tasks the run made**, and only those still open: in no Completed or Removed state.
-  A Task a person put under N, a Task of another run, a Task of the run that is closed already
-  (a step that finished) and every Task of a run saved before this release, which kept no list
-  of what it made, stay as they are.
+  A Task a person put under N, a Task of another run, a Task the run closed when its step
+  finished (also if a person reopened it) and every Task of a run saved before this release,
+  which kept no list of what it made, stay as they are.
 - **The state a Task of work that won't be done has**: the Removed state of the Task type where
   its process has one (Agile and Scrum have). Where it has none (Basic, CMMI), the Task goes to
   the state a Task closes to when it is done (*Done*, *Closed*), and the comment says that the
@@ -946,7 +946,8 @@ The web UI's feed says what happened (*run … ended without finishing and what 
 closed, so Task #413, Task #414 closed as work that won't be done*). If Azure DevOps refuses a
 change (the account lacks Work Items (Read & write), say), the feed says why once, and the
 next checks try again for up to 7 days, without a second comment. After that, the run's problems
-name the Tasks it left open: close them by hand. A Task that is gone or the account can't read
+name the Tasks it left open: close them by hand. A Task whose state changed since the first try,
+as when a person reopened it, is left as it is. A Task that is gone or the account can't read
 is left as it is, and the run's problems say so; if N itself is gone or unreadable, its Tasks
 stay.
 
@@ -969,7 +970,8 @@ How this differs from a run tracked on GitHub:
   separate board status for a work item to update.
 - **The comment has no hidden marker.** GitHub looks for one, by the account or a person who
   can push. Azure Boards cleans a comment's HTML, so Proofkin looks for the comment's first
-  words on the first page of N's comments, and doesn't check who wrote it.
+  words in N's comments, and doesn't check who wrote it. If it can't read them all, it changes
+  nothing and tries again.
 - **The reads.** One query per project reads the states of up to 200 work items of all ended
   runs, and one read per work item type says what their states mean, so a look asks Azure
   DevOps no more for more runs. GitHub asks for all issues in one request per account.

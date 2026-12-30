@@ -25,15 +25,17 @@ use std::collections::BTreeSet;
 
 use super::cleanup::Busy;
 use super::settling::Notify;
-use super::superseding::{Place, place, places_of};
+use super::superseding::{Place, Work, place, places_of};
 use super::*;
+use crate::resume::ResumeHold;
 use crate::runs::index::{IndexedRun, RunIndex};
 use crate::runs::unix_now;
 
 /// How long failed calls are tried again before what is left is up to a person.
 const RETRY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// How long after a run ended its automatic resume may take to be written down.
-const TICKET_WAIT: Duration = Duration::from_secs(120);
+/// How long after a run ended its automatic resume may take to be written down: the boss first
+/// has its retrospective and its lessons written, each by a model that may take minutes.
+const TICKET_WAIT: Duration = Duration::from_secs(60 * 60);
 /// The most issues one request asks the states of.
 const STATES: usize = 200;
 /// The start of the marker in the comment that says why a run's issues were closed.
@@ -55,6 +57,11 @@ pub struct ClosedWork {
     /// Why the last try failed, so the feed says it once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// When each of `close` in Azure Boards last changed state before the first try to close it,
+    /// by its URL. A later change is a person's, or the boss's own that a person undid: it isn't
+    /// closed again.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub changed: BTreeMap<String, String>,
 }
 
 /// What the decision needs of a run that isn't going.
@@ -121,9 +128,21 @@ struct Candidate {
     record: IssueRef,
     work: Vec<IssueRef>,
     close: Vec<IssueRef>,
+    /// Itself and the runs it resumes, one after the other.
+    mine: Vec<String>,
+    /// The other saved runs tracked on some of `close`, as one that took a step's issue over:
+    /// they ended without finishing too.
+    others: BTreeSet<String>,
+    /// The issues `others` worked on: `close` stays open while one of them is.
+    after: Vec<IssueRef>,
 }
 
 impl Candidate {
+    /// The issues that must all be closed before what it made closes.
+    fn waits_for(&self) -> impl Iterator<Item = &IssueRef> {
+        self.work.iter().chain(&self.after)
+    }
+
     /// The host and repository of its issue.
     fn repo(&self) -> (String, String) {
         let (host, repo) = self.record.location().unwrap_or_default();
@@ -151,8 +170,9 @@ impl Candidate {
 
 /// The saved runs of `profile` (only `only`, if given) whose issues close once those they worked
 /// on are: they ended without finishing, nothing resumed them or is about to, and they made
-/// issues that no other run works on or finished. Reads files only.
-fn candidates(profile: &Profile, only: Option<&str>) -> Result<Vec<Candidate>> {
+/// issues that no other run works on or finished. Reads files only. With `kept_out`, the caller
+/// keeps resumes of `only` out itself (see [`ResumeHold::keep_out`]).
+fn candidates(profile: &Profile, only: Option<&str>, kept_out: bool) -> Result<Vec<Candidate>> {
     // Read before the saved runs: one that ends meanwhile is saved before it stops going.
     let going = profile.runs_in_progress_dir();
     let busy = Busy::read(&going);
@@ -178,7 +198,9 @@ fn candidates(profile: &Profile, only: Option<&str>) -> Result<Vec<Candidate>> {
     for (id, run) in &runs {
         if let Some(tracked) = run.superseding.succeeded() {
             finished.extend(all_places(tracked));
-        } else if !resumed.contains(id.as_str()) && waits_to_resume(profile, id, run) {
+        } else if !resumed.contains(id.as_str())
+            && waits_to_resume(profile, id, run, kept_out && only == Some(id.as_str()))
+        {
             waiting_runs.insert(id.as_str());
             let tracked = run.superseding.unfinished().map(|(tracked, _)| tracked);
             waiting.extend(tracked.into_iter().flat_map(all_places));
@@ -199,7 +221,83 @@ fn candidates(profile: &Profile, only: Option<&str>) -> Result<Vec<Candidate>> {
             && !waiting_runs.contains(run.id.as_str())
             && !run.close.iter().any(in_use)
     });
+    let unfinished = Unfinished::of(&runs);
+    found.retain_mut(|run| unfinished.share(run));
     Ok(found)
+}
+
+/// The saved runs that ended without finishing, by the issues they share with others.
+struct Unfinished<'a> {
+    /// The run each run resumes, by ID.
+    resumes: HashMap<&'a str, &'a str>,
+    work: HashMap<&'a str, &'a Work>,
+    /// Those that work on each issue.
+    works_on: HashMap<Place, Vec<&'a str>>,
+    /// Those tracked on each issue, as their own or a step's.
+    tracked_on: HashMap<Place, Vec<&'a str>>,
+}
+
+impl<'a> Unfinished<'a> {
+    fn of(runs: &'a [(String, Arc<IndexedRun>)]) -> Self {
+        let mut all = Self {
+            resumes: HashMap::new(),
+            work: HashMap::new(),
+            works_on: HashMap::new(),
+            tracked_on: HashMap::new(),
+        };
+        for (id, run) in runs {
+            if let Some(resumes) = run.summary.resumes.as_deref() {
+                all.resumes.insert(id, resumes);
+            }
+            let Some((tracked, work)) = run.superseding.unfinished() else {
+                continue;
+            };
+            all.work.insert(id, work);
+            for at in work.all.iter().filter_map(at) {
+                all.works_on.entry(at).or_default().push(id);
+            }
+            for at in all_places(tracked) {
+                all.tracked_on.entry(at).or_default().push(id);
+            }
+        }
+        all
+    }
+
+    /// Leaves out of what `run` closes the issues another run worked on, and notes the runs that
+    /// share the rest and what those worked on. False when nothing is left to close, or what one
+    /// of them worked on isn't known.
+    fn share(&self, run: &mut Candidate) -> bool {
+        let mut mine = vec![run.id.clone()];
+        while let Some(before) = mine.last().and_then(|id| self.resumes.get(id.as_str())) {
+            if mine.iter().any(|id| id == before) {
+                break;
+            }
+            mine.push((*before).to_owned());
+        }
+        let others = |on: &HashMap<Place, Vec<&'a str>>, issue: &IssueRef| -> Vec<&'a str> {
+            let ids = at(issue).and_then(|at| on.get(&at)).into_iter().flatten();
+            ids.copied()
+                .filter(|id| !mine.iter().any(|own| own == id))
+                .collect()
+        };
+        run.close
+            .retain(|issue| others(&self.works_on, issue).is_empty());
+        let sharing: BTreeSet<&str> = run
+            .close
+            .iter()
+            .flat_map(|issue| others(&self.tracked_on, issue))
+            .collect();
+        for id in &sharing {
+            let work = self.work[id];
+            if !work.named {
+                return false;
+            }
+            run.after.extend(work.all.iter().cloned());
+        }
+        run.others = sharing.into_iter().map(str::to_owned).collect();
+        run.mine = mine;
+        !run.close.is_empty()
+    }
 }
 
 /// Run `id` as a [`Candidate`], if its record alone says it may be one.
@@ -225,6 +323,8 @@ fn candidate(id: &str, run: &IndexedRun, resumed: bool) -> Option<Candidate> {
     };
     let mut close = to_close(&ended, |_| State::Closed);
     close.retain(|issue| home_of(issue).as_ref() == Some(&home));
+    // The run closed it as done: if it is open, a person reopened it.
+    close.retain(|issue| !tracked.done_tasks.contains(&issue.url));
     (!close.is_empty()).then(|| Candidate {
         id: id.to_owned(),
         plan: run.summary.plan,
@@ -233,21 +333,25 @@ fn candidate(id: &str, run: &IndexedRun, resumed: bool) -> Option<Candidate> {
         record,
         work: work.all.clone(),
         close,
+        mine: Vec::new(),
+        others: BTreeSet::new(),
+        after: Vec::new(),
     })
 }
 
 /// Whether the boss resumes the ended run `id`, or is about to: by itself, or as its owner asked.
-fn waits_to_resume(profile: &Profile, id: &str, run: &IndexedRun) -> bool {
+/// With `kept_out`, the caller holds the lock a resume would.
+fn waits_to_resume(profile: &Profile, id: &str, run: &IndexedRun, kept_out: bool) -> bool {
     use crate::resume::{automatic, queued};
     let automatic = !profile.config.auto_resume_off && {
-        // The boss writes its ticket just after it saves the run.
+        // The boss writes its ticket some time after it saves the run (see [`TICKET_WAIT`]).
         let ended = run.superseding.finished_unix();
         let just_ended = unix_now().saturating_sub(ended) < TICKET_WAIT.as_secs();
         automatic::pending(profile, id) || (just_ended && run.auto_resume.is_some())
     };
     automatic
         || !matches!(queued::queued(profile, id), Ok(None))
-        || crate::resume::is_held(&profile.runs_dir(), id)
+        || !kept_out && crate::resume::is_held(&profile.runs_dir(), id)
 }
 
 /// What a tracker is reached with.
@@ -317,7 +421,7 @@ pub(super) async fn pass(
     only: Option<&str>,
     notify: &Notify<'_>,
 ) -> Result<usize> {
-    let runs = find(profile, only).await?;
+    let runs = find(profile, only, false).await?;
     if runs.is_empty() {
         return Ok(0);
     }
@@ -333,10 +437,11 @@ pub(super) async fn pass(
     let states = pass.states(&runs).await;
     let mut closed = 0;
     for (run, states) in runs.iter().zip(states) {
+        let work: Vec<IssueRef> = run.waits_for().cloned().collect();
         let ended = Ended {
             finished: false,
             resumed: false,
-            work: &run.work,
+            work: &work,
             made: &run.close,
         };
         let state = |issue: &IssueRef| {
@@ -355,9 +460,9 @@ pub(super) async fn pass(
 }
 
 /// [`candidates`], off the async threads.
-async fn find(profile: &Profile, only: Option<&str>) -> Result<Vec<Candidate>> {
+async fn find(profile: &Profile, only: Option<&str>, kept_out: bool) -> Result<Vec<Candidate>> {
     let (profile, only) = (profile.clone(), only.map(str::to_owned));
-    tokio::task::spawn_blocking(move || candidates(&profile, only.as_deref())).await?
+    tokio::task::spawn_blocking(move || candidates(&profile, only.as_deref(), kept_out)).await?
 }
 
 /// The issues one account reads the states of: its API, and where they are.
@@ -403,7 +508,7 @@ impl Pass<'_> {
         api
     }
 
-    /// The states of the issues each of `runs` worked on, by where they are: one request for all
+    /// The states of the issues each of `runs` waits for, by where they are: one request for all
     /// the runs of an account. Those it couldn't read are missing, and so are Azure Boards'.
     async fn states(&mut self, runs: &[Candidate]) -> Vec<HashMap<Place, State>> {
         let mut asked: Vec<Asked> = Vec::new();
@@ -419,7 +524,7 @@ impl Pass<'_> {
             let (host, home) = run.repo();
             match self.api(run).await {
                 Ok(own) => {
-                    let work = run.work.iter().filter_map(place);
+                    let work = run.waits_for().filter_map(place);
                     for at in work.filter(|at| at.0 == host) {
                         let api = if at.1.eq_ignore_ascii_case(&home) {
                             Some(own.clone())
@@ -488,7 +593,7 @@ impl Pass<'_> {
             let project = asked
                 .entry(project.name().to_lowercase())
                 .or_insert_with(|| (project, BTreeSet::new()));
-            project.1.extend(run.work.iter().filter_map(boards::place));
+            project.1.extend(run.waits_for().filter_map(boards::place));
         }
         let mut states = HashMap::new();
         for (project, places) in asked.into_values() {
@@ -526,6 +631,11 @@ impl Pass<'_> {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(0),
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
+        // Until the last change is made and saved: a resume that started between them would
+        // reopen issues that a later one closes.
+        let Some(_kept_out) = ResumeHold::keep_out(&dir, &run.id)? else {
+            return Ok(0);
+        };
         let saved = RunRecord::load(&dir, &run.id)?.tracked;
         let saved = saved.context("no tracking record")?.closed_work;
         if saved.as_ref().is_some_and(|saved| saved.done) {
@@ -621,16 +731,31 @@ impl Pass<'_> {
         let (found, missing) = tracker
             .find_issues_in(&tracker.config.repo, &numbers)
             .await?;
+        // Whether `read` has the number of an issue it made, but is another one.
+        let another = |issue: &IssueRef, read: &Issue| {
+            let made = run.tracked.made_ids.get(&issue.url);
+            made.is_some_and(|id| *id != read.id)
+        };
         let mut open = Vec::new();
+        let mut taken_over = Vec::new();
         for issue in &kept.close {
             match found.get(&issue.number) {
                 Some(read) => {
+                    if another(issue, read) {
+                        continue;
+                    }
                     let accepted = run.tracked.accepted_reopens.get(&read.id);
                     if !read.open || read.reopened_since(accepted) {
                         continue;
                     }
                     if tracker.in_use(read) {
                         return Ok(None);
+                    }
+                    let by = run_of_step_issue(&read.body).filter(|_| *issue != run.record);
+                    let known =
+                        |by: &str| run.others.contains(by) || run.mine.iter().any(|id| id == by);
+                    if let Some(by) = by.filter(|by| !known(by)) {
+                        taken_over.push(format!("run `{by}` took {} over", reference(issue, None)));
                     }
                 }
                 None => {
@@ -648,10 +773,23 @@ impl Pass<'_> {
             kept.done = true;
             return Ok(None);
         }
+        if !taken_over.is_empty() {
+            // What that run worked on isn't known here, as when it is another machine's.
+            if unix_now().saturating_sub(kept.since) < RETRY.as_secs() {
+                return Ok(None);
+            }
+            kept.done = true;
+            return Ok(Some(format!(
+                "Left {} open: {}, and has no record here; close by hand what isn't planned any \
+                 more",
+                run.names(&kept.close),
+                taken_over.join(", ")
+            )));
+        }
         if !kept.said {
-            let Some(record) = found.get(&run.record.number) else {
-                let why = &missing[&run.record.number];
-                if !why.gone {
+            let record = found.get(&run.record.number);
+            let Some(record) = record.filter(|read| !another(&run.record, read)) else {
+                if let Some(why) = missing.get(&run.record.number).filter(|why| !why.gone) {
                     bail!("could not read {}: {why}", reference(&run.record, None));
                 }
                 kept.done = true;
@@ -750,6 +888,13 @@ impl Pass<'_> {
         let closed_already =
             |task: &IssueRef| read.get(&task.number).map(|read| read.state) == Some(State::Closed);
         kept.close.retain(|task| !closed_already(task));
+        // Its state changed since the first try, as when that closed it but its answer was lost,
+        // and a person reopened it.
+        let reopened = |task: &IssueRef| {
+            let now = read.get(&task.number).and_then(|r| r.changed.as_ref());
+            matches!((kept.changed.get(&task.url), now), (Some(then), Some(now)) if then != now)
+        };
+        kept.close.retain(|task| !reopened(task));
         let (mut open, mut missing) = (Vec::new(), Vec::new());
         for task in &kept.close {
             match read.get(&task.number) {
@@ -774,6 +919,16 @@ impl Pass<'_> {
             return Ok(gone);
         }
         let left = look.left().await?;
+        let noted = kept.changed.len();
+        for task in &open {
+            if let Some(changed) = &read[&task.number].changed {
+                let known = kept.changed.entry(task.url.clone());
+                known.or_insert_with(|| changed.clone());
+            }
+        }
+        if kept.changed.len() > noted {
+            self.save(run, kept, None).await?;
+        }
         if !kept.said {
             let name = run_name_first(run.plan, &run.id);
             let on = run.record.number;
@@ -830,9 +985,11 @@ impl Pass<'_> {
     /// Whether `run`'s issues still are to close, as far as this machine knows: nobody resumed it
     /// meanwhile, or took one of them up.
     async fn still(&self, run: &Candidate, kept: &ClosedWork) -> Result<bool> {
-        let now = find(self.profile, Some(&run.id)).await?;
-        let all = |now: &Candidate| kept.close.iter().all(|issue| now.close.contains(issue));
-        Ok(now.first().is_some_and(all))
+        let now = find(self.profile, Some(&run.id), true).await?;
+        let same = |now: &Candidate| {
+            now.others == run.others && kept.close.iter().all(|issue| now.close.contains(issue))
+        };
+        Ok(now.first().is_some_and(same))
     }
 
     /// Keeps `kept` in `run`'s record, and `note` with its closing problems.
@@ -904,7 +1061,8 @@ impl Asked {
 
 impl Tracker {
     /// Whether a comment with `marker` is on issue `n` of the tracker's repository, by the
-    /// account or someone who can push there.
+    /// account or someone who can push there. An error if it isn't among the latest
+    /// [`MAX_COMMENT_PAGES`] pages and there are older ones.
     async fn has_comment(&self, n: u64, marker: &str) -> Result<bool> {
         let (owner, name) = self.config.repo.split_once('/').unwrap_or_default();
         let mut before = Value::Null;
@@ -926,12 +1084,17 @@ impl Tracker {
             if found {
                 return Ok(true);
             }
+            if comments["pageInfo"]["hasPreviousPage"] != true {
+                return Ok(false);
+            }
             before = comments["pageInfo"]["startCursor"].clone();
-            if comments["pageInfo"]["hasPreviousPage"] != true || before.is_null() {
+            if before.is_null() {
                 break;
             }
         }
-        Ok(false)
+        bail!(
+            "could not read all the comments on #{n}, so whether one says why already isn't known"
+        )
     }
 }
 
@@ -975,7 +1138,7 @@ fn comment(run: &Candidate, close: &[IssueRef]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
     use crate::tracker::testing::{
@@ -987,13 +1150,31 @@ mod tests {
     struct GitHub {
         fake: Arc<Fake>,
         requests: AtomicUsize,
+        /// An issue's comments never end: each page has older ones, and none is the boss's.
+        endless_comments: AtomicBool,
+        /// Where a resume of run r1 tries to start at each change, and what each came to.
+        resumes_in: std::sync::Mutex<Option<std::path::PathBuf>>,
+        resumes: std::sync::Mutex<Vec<Result<(), String>>>,
     }
 
     #[async_trait]
     impl Api for GitHub {
         async fn graphql(&self, query: &str, variables: Value) -> Result<Reply> {
             self.requests.fetch_add(1, Ordering::Relaxed);
-            self.fake.graphql(query, variables).await
+            let runs = self.resumes_in.lock().unwrap().clone();
+            if let Some(runs) = runs.filter(|_| query.starts_with("mutation")) {
+                let resume = ResumeHold::of(&runs, "r1");
+                let resume = resume.map(drop).map_err(|e| format!("{e:#}"));
+                self.resumes.lock().unwrap().push(resume);
+            }
+            let mut reply = self.fake.graphql(query, variables).await?;
+            if query == CONTINUATION_QUERY && self.endless_comments.load(Ordering::Relaxed) {
+                reply.data["repository"]["issue"]["comments"] = json!({
+                    "pageInfo": { "hasPreviousPage": true, "startCursor": "older" },
+                    "nodes": [],
+                });
+            }
+            Ok(reply)
         }
 
         fn working(&self) -> &WorkingIssues {
@@ -1042,6 +1223,9 @@ mod tests {
                 github: Arc::new(GitHub {
                     fake: Fake::with(&open.iter().map(filed).collect::<Vec<_>>()),
                     requests: AtomicUsize::new(0),
+                    endless_comments: AtomicBool::new(false),
+                    resumes_in: std::sync::Mutex::default(),
+                    resumes: std::sync::Mutex::default(),
                 }),
                 claims,
                 told: std::sync::Mutex::default(),
@@ -1332,6 +1516,94 @@ mod tests {
         assert_eq!(boss.look(None).await, 2);
     }
 
+    /// #4674: another run that failed worked on a step issue of the run (`issue=#12`): that one
+    /// stays open, and the run's others close.
+    #[tokio::test]
+    async fn an_issue_another_ended_run_worked_on_stays_open() {
+        let boss = Boss::new("acme/named-by-another", &[10]);
+        boss.run("r1", STEP, &cancelled()).await;
+        let text = "fix @worker:app issue=#12 Find it first";
+        boss.run("r2", text, &failed(None)).await;
+        boss.set_open(10, false);
+        assert_eq!(boss.look(None).await, 1);
+        assert_eq!(boss.not_planned(), [11]);
+        assert!(boss.fake().open(12));
+        assert_eq!(boss.look(None).await, 0);
+    }
+
+    /// #4674: a later run took the step issue over and failed too: the issue stays open until
+    /// all that run worked on is closed as well.
+    #[tokio::test]
+    async fn a_step_issue_a_later_run_took_over_waits_for_that_runs_work_too() {
+        let boss = Boss::new("acme/taken-over", &[10, 20]);
+        let r1 = boss.run("r1", TRACK, &cancelled()).await;
+        let text = format!("{TRACK}\nbill after check @worker:app issue=#20 Fix the invoices");
+        let r2 = boss.run("r2", &text, &failed(None)).await;
+        assert_eq!(r1.made, [at(21)]);
+        assert_eq!(r2.steps["check"], at(21));
+        assert!(r2.made.is_empty());
+
+        boss.set_open(10, false);
+        assert_eq!(boss.look(None).await, 0);
+        assert!(boss.fake().open(21));
+        boss.set_open(20, false);
+        assert_eq!(boss.look(None).await, 1);
+        assert_eq!(boss.not_planned(), [21]);
+    }
+
+    /// #4674: the run that took the step issue over has no record here, as another machine's:
+    /// the issue stays open, and after 7 days the feed says why, once. With that run's record,
+    /// it closes.
+    #[tokio::test]
+    async fn a_step_issue_an_unknown_run_took_over_stays_open() {
+        let boss = Boss::new("acme/taken-over-elsewhere", &[10]);
+        boss.run("r1", TRACK, &cancelled()).await;
+        boss.run("r2", TRACK, &cancelled()).await;
+        let here = boss.profile.runs_dir().join("r2");
+        let elsewhere = boss.profile.runs_dir().with_file_name("r2-elsewhere");
+        std::fs::rename(&here, &elsewhere).unwrap();
+        boss.set_open(10, false);
+        assert_eq!(boss.look(None).await, 0);
+        assert!(boss.fake().open(11) && boss.said().is_empty());
+        assert!(!boss.saved("r1").closed_work.unwrap().done);
+        assert!(boss.told.lock().unwrap().is_empty());
+
+        boss.change("r1", |tracked| {
+            tracked.closed_work.as_mut().unwrap().since -= RETRY.as_secs();
+        });
+        assert_eq!(boss.look(None).await, 0);
+        assert_eq!(boss.look(None).await, 0);
+        assert!(boss.fake().open(11) && boss.said().is_empty());
+        let told = boss.told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(
+            told[0].contains("run `r2` took acme/app#11 over"),
+            "{told:?}"
+        );
+
+        std::fs::rename(&elsewhere, &here).unwrap();
+        boss.change("r1", |tracked| tracked.closed_work = None);
+        assert_eq!(boss.look(None).await, 1);
+        assert_eq!(boss.not_planned(), [11]);
+    }
+
+    /// #4674: an issue that has the number of one the run made but another ID, as in a repository
+    /// made again under the same name, stays open.
+    #[tokio::test]
+    async fn another_issue_with_the_number_of_one_the_run_made_stays_open() {
+        let boss = Boss::new("acme/made-again", &[10]);
+        let tracked = boss.run("r1", STEP, &cancelled()).await;
+        let ids = [(at(11).url, "I11".to_owned()), (at(12).url, "I12".into())];
+        assert_eq!(tracked.made_ids, BTreeMap::from(ids));
+        boss.change("r1", |tracked| {
+            tracked.made_ids.insert(at(12).url, "I12-before".into());
+        });
+        boss.set_open(10, false);
+        assert_eq!(boss.look(None).await, 1);
+        assert_eq!(boss.not_planned(), [11]);
+        assert!(boss.fake().open(12));
+    }
+
     /// #4674: a run the boss is about to resume is left alone: by itself, before and after its
     /// ticket is written, or as its owner queued; and so is one a terminal resumes.
     #[tokio::test]
@@ -1341,12 +1613,18 @@ mod tests {
             .await;
         boss.set_open(10, false);
         assert_eq!(boss.look(Some("r1")).await, 0, "its ticket comes next");
+        let ended_earlier = |secs: u64| {
+            RunRecord::update_saved(&boss.profile.runs_dir(), "r1", |record| {
+                record.finished_unix -= secs;
+                Ok(true)
+            })
+            .unwrap();
+        };
+        // The models that write its retrospective and its lessons have 5 minutes each.
+        ended_earlier(11 * 60);
+        assert_eq!(boss.look(None).await, 0, "its ticket still comes");
 
-        RunRecord::update_saved(&boss.profile.runs_dir(), "r1", |record| {
-            record.finished_unix -= 2 * TICKET_WAIT.as_secs();
-            Ok(true)
-        })
-        .unwrap();
+        ended_earlier(2 * TICKET_WAIT.as_secs());
         let queued = json!({ "run": "r1", "ask": {}, "queued_unix": 1 });
         for (file, text) in [
             ("auto-resume.pending", String::new()),
@@ -1403,6 +1681,55 @@ mod tests {
         assert_eq!(boss.look(None).await, 2);
         assert_eq!(boss.said().len(), 1);
         assert!(boss.saved("r1").closed_work.unwrap().done);
+    }
+
+    /// #4674: a resume that would start while a look comments on and closes a run's issues is
+    /// refused at each of its changes, so none closes what the resume reopened. Once the look is
+    /// done, the run can be resumed.
+    #[tokio::test]
+    async fn a_resume_doesnt_start_while_a_look_closes_the_runs_issues() {
+        let boss = Boss::new("acme/resumed-meanwhile", &[10]);
+        boss.run("r1", STEP, &cancelled()).await;
+        boss.set_open(10, false);
+        let runs = boss.profile.runs_dir();
+        *boss.github.resumes_in.lock().unwrap() = Some(runs.clone());
+        assert_eq!(boss.look(None).await, 2);
+        let resumes = boss.github.resumes.lock().unwrap().clone();
+        assert!(resumes.len() >= 2, "the comment and the closing");
+        for resume in &resumes {
+            let why = resume.as_ref().unwrap_err();
+            assert!(why.contains("are being closed now"), "{why}");
+        }
+        assert!(ResumeHold::of(&runs, "r1").is_ok());
+    }
+
+    /// #4674: a boss that stopped right after it commented can't read all the comments on the
+    /// run's issue: it neither comments again nor closes anything, says so, and tries again.
+    #[tokio::test]
+    async fn an_unfinished_search_for_the_comment_posts_no_second_one() {
+        let boss = Boss::new("acme/many-comments", &[10]);
+        boss.run("r1", STEP, &cancelled()).await;
+        boss.set_open(10, false);
+        assert_eq!(boss.look(None).await, 2);
+        boss.set_open(11, true);
+        boss.set_open(12, true);
+        boss.change("r1", |tracked| {
+            tracked.closed_work = Some(ClosedWork {
+                close: vec![at(11), at(12)],
+                since: unix_now(),
+                ..ClosedWork::default()
+            });
+        });
+        boss.github.endless_comments.store(true, Ordering::Relaxed);
+        assert_eq!(boss.look(None).await, 0);
+        assert!(boss.fake().open(11) && boss.fake().open(12));
+        assert_eq!(boss.said().len(), 1);
+        let told = boss.told.lock().unwrap().join("\n");
+        assert!(told.contains("could not read all the comments"), "{told}");
+
+        boss.github.endless_comments.store(false, Ordering::Relaxed);
+        assert_eq!(boss.look(None).await, 2);
+        assert_eq!(boss.said().len(), 1);
     }
 
     /// #4674: a look asks GitHub as much for eight ended runs, each waiting for another issue,
