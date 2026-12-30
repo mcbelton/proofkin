@@ -251,19 +251,24 @@ A change to core files can select most of the suite, more than a worker runs in 
 time limit (issue #2790). Where the step's work goes to a pull request whose CI runs the
 folder's tests (its plan conventions say `checks: ci`, the plan left checks to that CI, or
 the folder's CI checks, `proofkin share checks --ci`, include its whole suite), the check
-leaves a selection too large for the worker to that CI: one the worker's recorded time for
-the folder's suite (its `test` check), scaled by the share of the suite's tests selected,
-estimates at over 10 minutes, or, with no recorded time, more than a third of the suite's
-tests. It runs none of them then and passes, saying "left to CI: changed selects N of M
-tests" and why; the step passes on its other checks, and the pull request's CI runs the
-tests. The step's record lists `changed` as left to the pull request's CI (⏭️), not as a
+leaves a selection too long for the worker to that CI: one estimated at over 10 minutes from
+how long the selected tests took on this worker, not how many they are (what the estimate is
+made of, what happens with no recorded time, and the cheaper `changed` after a merge of the
+base are in [check-time.md](check-time.md#when-changed-would-take-too-long)). It runs none
+of them then and passes, saying "left to CI: changed selects N of M tests", and which test
+binary made it too long; the step passes on its other checks, and the pull request's CI runs
+the tests. The step's record lists `changed` as left to the pull request's CI (⏭️), not as a
 pass, so the pull request step signs its merged head's CI, which decides the step's claims.
 Smaller selections, and folders whose pull request CI doesn't run the tests, run as
 above. The model's `run_check` tool runs check `changed` the same way: it selects the same
-tests and leaves the same selections to CI, reading this worker's recorded suite time when it
+tests and leaves the same selections to CI, reading this worker's recorded test times when it
 runs. When it can't find a selected test by name in its target, or a file's tests have no
 Cargo target it knows, its answer says it "ran a subset" and names every test and file it
 didn't run, so a pass there covers only the tests it ran.
+
+When `changed` passed in a pull request round and the round then merges its base before the
+push, the runtime's check runs only what that merge changed
+([what it runs after a merge](check-time.md#what-changed-runs-after-a-merge)).
 
 A selection the worker runs can still go past the checks' 30-minute limit. On such a step,
 a `changed` that times out after the model finished doesn't fail the step either: the step

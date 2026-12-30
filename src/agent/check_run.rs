@@ -60,7 +60,7 @@ impl StepChecks<'_> {
     pub(super) async fn changed(
         &self,
         start: Option<crate::changed_tests::Start<'_>>,
-        ci: Option<crate::changed_tests::PullRequestCi>,
+        ci: bool,
         report: impl FnMut(CheckProgress),
     ) -> CheckResult {
         if let (Some(runs), Some(base)) = (self.runs, &start)

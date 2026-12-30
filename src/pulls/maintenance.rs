@@ -241,6 +241,10 @@ pub(crate) fn why_failed(error: &anyhow::Error) -> String {
 
 #[derive(Default)]
 pub(crate) struct RetryRound {
+    /// The trees check changed really passed on in this round
+    /// ([`crate::changed_tests::really_passed`]): after a merge of the base into one, it
+    /// selects from what the merge changed.
+    pub(crate) passed_trees: Vec<String>,
     /// The pinned PR diff's `.proofkin/` paths, refreshed before the model starts.
     pub(crate) pull_changes: Vec<String>,
     pub(crate) failures: Vec<String>,

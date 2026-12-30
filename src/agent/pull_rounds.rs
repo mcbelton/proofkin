@@ -337,6 +337,9 @@ pub(super) struct VerifiedPullTask {
 pub(super) struct CheckBaseline<'a> {
     pub(super) share: &'a Share,
     pub(super) start: Option<(&'a str, &'a Path)>,
+    /// The commit check changed passed on before `start`'s was merged in
+    /// ([`crate::changed_tests::Start::passed`]).
+    pub(super) passed: Option<&'a str>,
     pub(super) defer_to_ci: bool,
     /// The step's work goes to a pull request whose CI runs the folder's tests
     /// ([`ci_runs_tests`]): check changed leaves a selection too large for this worker to that
@@ -1068,13 +1071,6 @@ pub(super) fn ci_runs_tests(share: &Share, dir: &Path, left_to_ci: &[String]) ->
                 .get(name)
                 .is_some_and(|command| whole_suite(name, command))
         })
-}
-
-/// This worker's recorded time for the folder's whole test suite ([`worker_check_millis`]):
-/// its check `test`, else the first that runs `cargo test` with options only.
-pub(super) fn suite_millis(share: &Share) -> Option<u64> {
-    let name = crate::checks_mcp::suite_check(&share.checks)?;
-    worker_check_millis(name, &share.checks[name])
 }
 
 /// The checks a CI fix of the claims runs (#2246), of those its round would run (`names`) and
@@ -2580,6 +2576,7 @@ impl Inner {
                         kept.commit.as_deref().unwrap_or(&tip.commit),
                         kept.late.take().filter(|_| kept.commit.is_some()),
                         Some(&retry.comments),
+                        &mut retry.passed_trees,
                         pulls.maintenance_check_timeout(),
                     ))
                     .await;
@@ -3339,6 +3336,7 @@ impl Inner {
                             &wt,
                             signed,
                             &fetched,
+                            None,
                             retry,
                             pulls.maintenance_check_timeout(),
                             MergeTimeout::Stop,
@@ -3539,6 +3537,7 @@ impl Inner {
                 &commit,
                 None,
                 None,
+                &mut retry.passed_trees,
                 pulls.maintenance_check_timeout(),
             ))
             .await?;
@@ -3774,6 +3773,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// a fix commit, as a resolution whose checks failed does, and what the round says of its
     /// checks. With `LeaveToCi`, opening and review pushes leave a check changed that
     /// times out to the pull request's CI, as a review round's own checks do (#3365, #3833).
+    /// `passed` is the commit `base` was merged into: when check changed passed on its tree in
+    /// this round (`retry`), it selects only from what the merge changed since.
     #[allow(clippy::too_many_arguments)]
     async fn check_clean_merge(
         &self,
@@ -3784,6 +3785,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         wt: &Worktree,
         signed: &Evidence,
         base: &str,
+        passed: Option<&str>,
         retry: &mut RetryRound,
         timeout: Duration,
         on_timeout: MergeTimeout,
@@ -3810,6 +3812,17 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             });
         }
         let ctx = TaskContext::new(access, &wt.path);
+        let passed = match passed {
+            Some(commit) => {
+                let tree = format!("{commit}^{{tree}}");
+                crate::changed_tests::git(&wt.path, &["rev-parse", "--verify", &tree])
+                    .await
+                    .ok()
+                    .filter(|tree| retry.passed_trees.iter().any(|t| t == tree.trim()))
+                    .and(Some(commit))
+            }
+            None => None,
+        };
         let watch_load = !matches!(on_timeout, MergeTimeout::Stop);
         let loaded = watch_load.then(|| self.machine_busy()).flatten();
         let (results, notes) = self
@@ -3824,6 +3837,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 Some(CheckBaseline {
                     share,
                     start: Some((base, Path::new(""))),
+                    passed,
                     defer_to_ci: true,
                     pull_request_ci,
                     tests_in_ci: pull_request_ci,
@@ -3855,6 +3869,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .collect();
         // The merge is in the index: a check that formats files changes the workspace only.
         let changed = wt.unstaged_changes().await?;
+        if changed.is_empty() && results.iter().any(crate::changed_tests::really_passed) {
+            retry.passed_trees.push(wt.resolution_tree().await?);
+        }
         let worker: Vec<String> = results
             .iter()
             .filter(|result| result.fails_anyway())
@@ -3938,6 +3955,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         head: &str,
         kept: &KeptRound,
         loaded: &mut Option<String>,
+        passed_trees: &mut Vec<String>,
         timeout: Duration,
     ) -> Result<Option<(String, Vec<CheckResult>)>> {
         let Some(commit) = kept.tip() else {
@@ -3950,6 +3968,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             return Ok(None);
         };
         let mut scratch = RetryRound::default();
+        scratch.passed_trees.append(passed_trees);
         let checked = Box::pin(self.check_clean_merge(
             id,
             task_id,
@@ -3958,12 +3977,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             wt,
             signed,
             head,
+            Some(commit),
             &mut scratch,
             timeout,
             MergeTimeout::LeaveToCi,
         ))
         .await;
         *loaded = scratch.loaded;
+        *passed_trees = scratch.passed_trees;
         let checked = checked?;
         Ok((checked.unverified.is_none() && checked.changed.is_empty())
             .then_some((merged, checked.timed_out)))
@@ -3985,7 +4006,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// head goes on waiting. The merge an earlier try made
     /// on `on` (`earlier`) goes on while the base is still at the commit it merged. A machine
     /// stop of a clean merge's checks stops the try. On opening and on review pushes, a check
-    /// changed that times out is left to test CI instead (#3365, #3833).
+    /// changed that times out is left to test CI instead (#3365, #3833). A merge into a tree of
+    /// `passed_trees` ([`RetryRound::passed_trees`]) has it select from what the merge changed.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn merge_base_before_push(
         &self,
@@ -4001,6 +4023,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         on: &str,
         earlier: Option<LateMerge>,
         comments: Option<&CiComments>,
+        passed_trees: &mut Vec<String>,
         timeout: Duration,
     ) -> Result<LateMerge> {
         let Some(base) = base else {
@@ -4162,6 +4185,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         }
         // Comparisons and failures belong only to this merge, which can change on retry.
         let mut scratch = RetryRound::default();
+        scratch.passed_trees.append(passed_trees);
         let checked = Box::pin(self.check_clean_merge(
             id,
             task_id,
@@ -4170,12 +4194,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             wt,
             signed,
             &fetched,
+            Some(on),
             &mut scratch,
             timeout,
             on_timeout,
         ))
         .await;
         drop(slot);
+        *passed_trees = scratch.passed_trees;
         if let Some(load) = loaded {
             *load = scratch.loaded;
         }
@@ -4304,7 +4330,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 let retry = &mut scratch;
                 let checked = on_heap(move || {
                     self.check_clean_merge(
-                        id, task_id, access, share, held, signed, fetched, retry, timeout,
+                        id, task_id, access, share, held, signed, fetched, None, retry, timeout,
                         on_timeout,
                     )
                 })
@@ -5702,6 +5728,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 let baseline = compares.then(|| CheckBaseline {
                     share,
                     start,
+                    passed: None,
                     defer_to_ci,
                     pull_request_ci,
                     tests_in_ci,
@@ -5742,6 +5769,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     let baseline = compares.then(|| CheckBaseline {
                         share,
                         start,
+                        passed: None,
                         defer_to_ci,
                         pull_request_ci,
                         tests_in_ci,
@@ -5902,6 +5930,9 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     PullTask::Ci(..) | PullTask::Fix(..) => FailedCheck::fix_reason(&ran.output),
                     _ => None,
                 };
+                if results.iter().any(crate::changed_tests::really_passed) {
+                    retry.passed_trees.push(tree.clone());
+                }
                 return Ok(VerifiedPullTask {
                     tree,
                     details: with_task_notes(details, &notes),
@@ -6537,6 +6568,7 @@ mod tests {
         let mut baseline = CheckBaseline {
             share: &share,
             start: Some(("0123abc", Path::new(""))),
+            passed: None,
             defer_to_ci: false,
             pull_request_ci: false,
             tests_in_ci: false,
@@ -8304,6 +8336,7 @@ mod tests {
             Some(CheckBaseline {
                 share: &share,
                 start: Some((&base, &prefix)),
+                passed: None,
                 defer_to_ci: true,
                 pull_request_ci: true,
                 tests_in_ci: ci_runs_tests(&share, dir, &[]),
@@ -8379,6 +8412,7 @@ mod tests {
         let baseline = CheckBaseline {
             share: &share,
             start: None,
+            passed: None,
             defer_to_ci: true,
             pull_request_ci: false,
             tests_in_ci: false,
@@ -8604,6 +8638,7 @@ mod tests {
                 &wt,
                 &signed,
                 &head,
+                None,
                 &mut retry,
                 short,
                 MergeTimeout::LeaveToCi,
@@ -8626,6 +8661,7 @@ mod tests {
                 &wt,
                 &signed,
                 &head,
+                None,
                 &mut retry,
                 short,
                 MergeTimeout::WaitForLoad,
@@ -8642,6 +8678,98 @@ mod tests {
             why.starts_with("check changed timed out after "),
             "{stopped:#}"
         );
+        drop(wt);
+        agent.shutdown().await;
+    }
+
+    /// Issue #4668: a merge before a round's push has check changed select from what the merge
+    /// changed only when it passed in this round on the tree the base was merged into, and its
+    /// own pass then counts for the next merge.
+    #[tokio::test]
+    async fn a_merge_into_a_tree_changed_passed_on_checks_only_what_the_merge_changed() {
+        let repo = crate::worktree::tests::repo().await;
+        let dir = repo.path();
+        let hooks = dir.join("hooks");
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {error}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let manifest = "[package]\nname = \"merge_after_pass\"\nversion = \"0.1.0\"\n\
+                        edition = \"2021\"\n\n[workspace]\n";
+        std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(dir.join(".gitignore"), "/target\nCargo.lock\n").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let lib = "pub fn one() -> u32 {\n    1\n}\n";
+        std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
+        crate::worktree::tests::commit_all(dir, &hooks, "crate").await;
+        let start = git(dir, &["rev-parse", "HEAD"]);
+        std::fs::write(dir.join("src/lib.rs"), format!("//! Theirs.\n\n{lib}")).unwrap();
+        crate::worktree::tests::commit_all(dir, &hooks, "base").await;
+        let base = git(dir, &["rev-parse", "HEAD"]);
+
+        let worktrees = tempfile::tempdir().unwrap();
+        let root = worktrees.path().join("app");
+        let mut wt = Worktree::for_pull_request(dir, &root, "p2p/boss/1", &start)
+            .await
+            .unwrap();
+        // The change has a test in a file the merge doesn't touch, which fails if it runs.
+        let unit = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn added() {}\n}\n";
+        std::fs::write(wt.path.join("src/lib.rs"), format!("{lib}{unit}")).unwrap();
+        let fails = "#[test]\nfn fails() {\n    panic!();\n}\n";
+        std::fs::create_dir_all(wt.path.join("tests")).unwrap();
+        std::fs::write(wt.path.join("tests/apart.rs"), fails).unwrap();
+        git(&wt.path, &["add", "-A"]);
+        git(&wt.path, &["commit", "-q", "--no-verify", "-m", "change"]);
+        let on = git(&wt.path, &["rev-parse", "HEAD"]);
+        let tree = git(&wt.path, &["rev-parse", "HEAD^{tree}"]);
+        let merge = wt.merge_base_into(&on, &base, "Merge main").await.unwrap();
+        assert!(matches!(merge, BaseMerge::Merged(_)));
+
+        let mut share = ci_share(&["test"]);
+        share.path = dir.to_owned();
+        let (agent, _events) = crate::agent::Agent::bind(crate::agent::tests::local_peer("w1"))
+            .await
+            .unwrap();
+        let signer = SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", signer, signer, 1);
+        signed.checks = vec![passed_check(crate::spec::CHANGED, "built-in changed")];
+        let id = SecretKey::generate().public();
+        for passed in [false, true] {
+            let mut retry = RetryRound::default();
+            retry.passed_trees.extend(passed.then(|| tree.clone()));
+            let checked = agent
+                .inner
+                .check_clean_merge(
+                    &id,
+                    7,
+                    Access::Full,
+                    &share,
+                    &wt,
+                    &signed,
+                    &base,
+                    Some(&on),
+                    &mut retry,
+                    crate::evidence::CHECK_TIMEOUT,
+                    MergeTimeout::LeaveToCi,
+                )
+                .await
+                .unwrap();
+            assert_eq!(checked.unverified.is_none(), passed, "{:?}", retry.failures);
+            let trees = if passed {
+                vec![tree.clone(), git(&wt.path, &["rev-parse", "HEAD^{tree}"])]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(retry.passed_trees, trees);
+        }
         drop(wt);
         agent.shutdown().await;
     }
