@@ -832,7 +832,7 @@ async fn until(at: Option<tokio::time::Instant>) {
 /// some (`mcp=workiq`), it proposes Microsoft 365 changes a later step makes (`@workiq
 /// apply=`), it is marked with some (a `context=` topic from Microsoft 365), its peer's
 /// signed evidence names labels, or a step it waits for held some (`held`, as those ended).
-pub(super) fn holds_m365(
+pub(crate) fn holds_m365(
     plan: &Plan,
     step: &Step,
     state: &StepState,

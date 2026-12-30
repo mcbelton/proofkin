@@ -36,6 +36,12 @@
 // `comment`, oldest first) are listed newest first with long messages cut, and a commit's whole
 // message is read from Git's commits API by its ID.
 //
+// A pull request's `description` is changed whole, through the REST API (#4643): each change adds
+// a line to descriptions.jsonl, and one over 4000 characters is refused. `az repos pr show` can
+// give the pull request with its description's length (`--query`); with `dropsNonAscii`, it
+// prints it without the characters outside ASCII, as if its output couldn't have them. A list of
+// pull requests has only the first 400 characters of each description, as Azure DevOps gives it.
+//
 // The boss's fallbacks (#1894) go through `az devops invoke` too. Git's merges API (a preview)
 // merges two commits of the local repository into a merge commit of no branch with git's own
 // merge, as the account, and reports it queued, then completed, or failed for a conflict; each
@@ -268,6 +274,11 @@ function pullRequest(id) {
   const pr = state.prs.find((p) => String(p.pullRequestId) === String(id));
   if (!pr) fail("TF401180: The requested pull request was not found.");
   return follow(pr);
+}
+
+// Pull request `pr` as a list has it.
+function asListed(pr) {
+  return { ...pr, description: pr.description?.slice(0, 400) };
 }
 
 // A new Azure Pipelines build of pull request `pr`'s head, which `az pipelines build show` shows
@@ -1052,6 +1063,14 @@ function invoke() {
     return reviewer;
   }
   if (resource === "pullRequests" && method === "PATCH") {
+    if (Object.keys(body).join() === "description") {
+      // A new description, whole (#4643): Azure DevOps refuses one over its limit.
+      if (body.description.length > 4000) fail("TF400898: The description is too long.");
+      pr.description = body.description;
+      save();
+      record("descriptions.jsonl", pr.description);
+      return pr;
+    }
     if (body.status !== "completed") fail("unexpected pull request update");
     if (pr.status !== "active") fail("TF401171: The pull request isn't active.");
     if (body.lastMergeSourceCommit?.commitId !== pr.lastMergeSourceCommit.commitId) {
@@ -1142,7 +1161,8 @@ if (command.startsWith("account show")) {
     // `reviewers`, as they are.
     if (flag("reviewer") !== "me" || flag("status") !== "active") fail("unexpected pull request list", 2);
     const reviewing = (pr) => (pr.reviewers || []).some((r) => r.uniqueName === state.user);
-    console.log(JSON.stringify(state.prs.filter((pr) => pr.status === "active" && reviewing(pr))));
+    const listed = state.prs.filter((pr) => pr.status === "active" && reviewing(pr));
+    console.log(JSON.stringify(listed.map(asListed)));
   } else if (flag("source-branch") === undefined) {
     // The assigned-work handler's follow-throughs (#2193): the repository's pull requests of the
     // status asked for (`all`, or `active` by default), newest first, `--top` of them at most.
@@ -1151,10 +1171,11 @@ if (command.startsWith("account show")) {
       .filter((pr) => status === "all" || pr.status === status)
       .sort((a, b) => b.pullRequestId - a.pullRequestId)
       .slice(0, Number(flag("top") || 100));
-    console.log(JSON.stringify(listed));
+    console.log(JSON.stringify(listed.map(asListed)));
   } else {
     const source = `refs/heads/${flag("source-branch")}`;
-    console.log(JSON.stringify(state.prs.filter((pr) => pr.sourceRefName === source).map(follow)));
+    const listed = state.prs.filter((pr) => pr.sourceRefName === source).map(follow);
+    console.log(JSON.stringify(listed.map(asListed)));
   }
 } else if (command === "repos ref list") {
   // The branches whose names start with the filter, as Azure DevOps lists them.
@@ -1204,7 +1225,16 @@ if (command.startsWith("account show")) {
     pr.closedBy = { uniqueName: state.user };
     save();
   }
-  console.log(JSON.stringify(pr));
+  const description = pr.description || "";
+  const printed = state.dropsNonAscii ? { ...pr, description: description.replace(/[^\x00-\x7f]/g, "") } : pr;
+  const query = flag("query");
+  if (query === undefined) {
+    console.log(JSON.stringify(printed));
+  } else if (query === "{pr: @, length: length(not_null(description, ''))}") {
+    console.log(JSON.stringify({ pr: printed, length: [...description].length }));
+  } else {
+    fail(`unexpected query ${query}`, 2);
+  }
 } else if (command === "repos pr policy list") {
   inOrganization();
   const pr = pullRequest(flag("id"));

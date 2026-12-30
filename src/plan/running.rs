@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
 use super::checking::{
-    copilot_version_note, labels_warning, preflight, same_peer_note, supersedes_version_note,
-    work_item_version_note,
+    copilot_version_note, description_version_note, labels_warning, preflight, same_peer_note,
+    supersedes_version_note, work_item_version_note,
 };
 use super::controls::{
     MoveAsk, Moves, RunCancellation, StepMoved, StepStopped, Stop, ended_to_start_again,
@@ -39,8 +39,8 @@ use super::priority::RunLine;
 use super::prompts::{Earlier, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
     PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci, plan_checks,
-    pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_sources, reviewers_for, round_provider,
-    round_signed_out, signed_out_members, signoff_steps, sources_rely_on_ci,
+    pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_description, pr_sources, reviewers_for,
+    round_provider, round_signed_out, signed_out_members, signoff_steps, sources_rely_on_ci,
 };
 use super::releases;
 use super::remakes;
@@ -3570,6 +3570,16 @@ pub(crate) async fn run_plan_reporting(
                                 skipped.extend(supersedes_version_note(&peer).filter(|_| {
                                     ask.takeover.is_none() && !ask.supersedes.is_empty()
                                 }));
+                                // The description its plan wrote (#4643): an older peer
+                                // ignores it, and what may hold Microsoft 365 content stays
+                                // off the pull request.
+                                if ask.takeover.is_none() {
+                                    skipped.extend(
+                                        description_version_note(&peer)
+                                            .filter(|_| ask.description.is_some()),
+                                    );
+                                    skipped.extend(pr_description(plan, original, &states).err());
+                                }
                                 if !skipped.is_empty() {
                                     let said: Vec<String> =
                                         note.take().into_iter().chain(skipped.clone()).collect();

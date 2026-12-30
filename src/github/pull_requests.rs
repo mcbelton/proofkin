@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::pulls::body::{Current, HeadChecks, Host, Update};
 use crate::pulls::merge_rules::{self, MergeRules};
 use crate::pulls::{PullBase, approvals};
 
@@ -128,7 +129,7 @@ impl GithubCredentials {
             .graphql(
                 "query PullRequestState($owner: String!, $name: String!, $number: Int!) {
                     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-                        id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository
+                        id state mergeable mergeStateStatus isDraft baseRefName baseRefOid headRefName headRefOid isCrossRepository body
                         baseRef { target { oid } }
                         baseRefChanges: timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) { totalCount }
                         author { login }
@@ -227,6 +228,57 @@ impl GithubCredentials {
             .context("the pull request's checks aren't listed")?;
         *contexts = serde_json::json!({ "pageInfo": { "hasNextPage": false }, "nodes": nodes });
         Ok(())
+    }
+
+    /// Fills in `head` in Proofkin's part of the description of pull request `number` (#4643),
+    /// read just before: GitHub takes only a whole description. A write isn't tried again, as
+    /// a person may have edited the description meanwhile.
+    pub(crate) async fn update_description(
+        &self,
+        slug: &str,
+        number: u64,
+        head: &HeadChecks,
+    ) -> Result<Update> {
+        let (owner, name) = slug
+            .split_once('/')
+            .context("expected a GitHub owner/repo")?;
+        let api = GhApi::new(self.clone());
+        let data = reviews::confirmed(
+            api.graphql(
+                "query PullRequestDescription($owner: String!, $name: String!, $number: Int!) {
+                    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                        id state body
+                    } }
+                }",
+                serde_json::json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await?,
+        )?;
+        let pr = &data["repository"]["pullRequest"];
+        if pr["state"].as_str() != Some("OPEN") {
+            return Ok(Update::Same);
+        }
+        let (Some(id), Some(text)) = (pr["id"].as_str(), pr["body"].as_str()) else {
+            bail!("GitHub didn't give the pull request's description");
+        };
+        let current = Current {
+            host: Host::Github,
+            text: text.to_owned(),
+        };
+        let update = current.update(head);
+        if let Update::To(body) = &update {
+            let data = reviews::confirmed(
+                api.graphql(
+                    "mutation UpdatePullRequestDescription($id: ID!, $body: String!) { updatePullRequest(input: {pullRequestId: $id, body: $body}) { pullRequest { id } } }",
+                    serde_json::json!({ "id": id, "body": body }),
+                )
+                .await?,
+            )?;
+            if !data["updatePullRequest"]["pullRequest"].is_object() {
+                bail!("GitHub didn't confirm that it updated the description");
+            }
+        }
+        Ok(update)
     }
 
     pub(crate) async fn comment_on_pull_request(&self, id: &str, body: &str) -> Result<()> {

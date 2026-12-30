@@ -331,6 +331,7 @@ pub fn run_pull_request(
         work_item: None,
         supersedes: Vec::new(),
         lessons: None,
+        description: None,
     };
     Ok((work, ask))
 }

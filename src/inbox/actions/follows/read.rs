@@ -292,13 +292,8 @@ fn checks_of(suites: &Value) -> &'static str {
     if passed { "passed" } else { "failed" }
 }
 
-/// The facts of pull request `number` of `repository` on Azure Repos: its state, its head and
-/// base, whether it is a draft, its reviewers' votes (approved, changes requested, and how many
-/// others voted), and whether it conflicts.
-async fn azure_pull(
-    repository: &Repository,
-    number: u64,
-) -> Result<BTreeMap<String, String>, String> {
+/// Pull request `number` of `repository` on Azure Repos, whole.
+async fn shown_azure_pull(repository: &Repository, number: u64) -> Result<Value, String> {
     let azure = repository.azure()?;
     let (id, organization) = (
         format!("--id={number}"),
@@ -320,6 +315,18 @@ async fn azure_pull(
             repository.repo()
         ));
     }
+    Ok(pull)
+}
+
+/// The facts of pull request `number` of `repository` on Azure Repos: its state, its head and
+/// base, whether it is a draft, its reviewers' votes (approved, changes requested, and how many
+/// others voted), and whether it conflicts.
+async fn azure_pull(
+    repository: &Repository,
+    number: u64,
+) -> Result<BTreeMap<String, String>, String> {
+    let azure = repository.azure()?;
+    let pull = shown_azure_pull(repository, number).await?;
     let mut facts = BTreeMap::new();
     let state = match pull["status"].as_str() {
         Some("active") => Some("open"),
@@ -456,6 +463,10 @@ async fn issue(repository: &Repository, number: u64) -> Result<BTreeMap<String, 
 /// The most pull requests of a repository a follow-through reads to find its plan's: the
 /// newest, a page of its host's list.
 const MAX_PULLS_LISTED: usize = 100;
+/// The most of a pull request's description Azure DevOps gives in a list, in UTF-16 units.
+const AZURE_LISTED_CHARS: usize = 400;
+/// How far this machine's clock, which a run's ID is from, may be ahead of Azure DevOps'.
+const CLOCKS_APART_MS: u64 = 60 * 60 * 1000;
 
 /// Reads what the follow-through `through` follows with `reading` (#2193): `thing`, the issue or
 /// work item its plan started for, then that plan's pull request in the repository it works in,
@@ -508,7 +519,9 @@ pub(super) async fn through(
 /// The pull request of `repository` that the plan that started as run `run` opened, if it is
 /// open yet: of its newest [`MAX_PULLS_LISTED`], the oldest whose description names that run,
 /// or a saved run that resumes it (see [`plan_runs`]), as a pull request step's description
-/// does ("… their plan 12 (run `<run>`)").
+/// does ("… their plan 12 (run `<run>`)"). Azure DevOps cuts the descriptions it lists, and what
+/// a description starts with (#4643) can take all it gives: there, one that was cut is read
+/// whole when it may be the plan's (see [`cut_in_list`]).
 async fn find_pull(
     profile: &Profile,
     repository: &Repository,
@@ -543,13 +556,43 @@ async fn find_pull(
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         (repository.az(&args).await?, "description", "pullRequestId")
     };
-    Ok(listed
+    let mut pulls: Vec<(u64, &Value)> = listed
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|pull| pull[body].as_str().is_some_and(names_run))
-        .filter_map(|pull| pull[number].as_u64())
-        .min())
+        .filter_map(|pull| Some((pull[number].as_u64()?, pull)))
+        .collect();
+    pulls.sort_by_key(|(number, _)| *number);
+    let started = crate::factory::work::started_ms(run);
+    for (number, pull) in pulls {
+        if pull[body].as_str().is_some_and(names_run) {
+            return Ok(Some(number));
+        }
+        if !repository.on_github() && cut_in_list(pull, started) {
+            let whole = shown_azure_pull(repository, number).await?;
+            if whole[body].as_str().is_some_and(names_run) {
+                return Ok(Some(number));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `pull`, as Azure DevOps listed it, may be the one a run that started at `started`
+/// opened though its description there doesn't say so: it was cut, the pull request is from a
+/// task's branch, and it isn't from before the run.
+fn cut_in_list(pull: &Value, started: Option<u64>) -> bool {
+    let description = pull["description"].as_str().unwrap_or_default();
+    let created = sources::millis(pull.get("creationDate")).and_then(|at| u64::try_from(at).ok());
+    let before = matches!(
+        (created, started),
+        (Some(created), Some(started)) if created + CLOCKS_APART_MS < started
+    );
+    description.encode_utf16().count() >= AZURE_LISTED_CHARS
+        && pull["sourceRefName"]
+            .as_str()
+            .is_some_and(|source| source.starts_with("refs/heads/p2p/"))
+        && !before
 }
 
 /// The runs of the plan that started as run `run`, as `profile` saved them: it, then each saved
@@ -833,5 +876,35 @@ impl Read {
         let mut facts = before.map(|seen| seen.facts.clone()).unwrap_or_default();
         facts.extend(self.facts.clone());
         Seen { at, facts }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Issue #4643: of the pull requests Azure DevOps lists with a cut description, only those
+    /// from a task's branch that may be from the run or later are read whole.
+    #[test]
+    fn a_cut_description_is_read_whole_only_when_it_may_be_the_runs() {
+        let started = crate::factory::work::started_ms("20261123-064022-169d7");
+        assert!(started.is_some());
+        let pull = |length: usize, branch: &str, created: &str| {
+            json!({
+                "description": "x".repeat(length), "sourceRefName": format!("refs/heads/{branch}"),
+                "creationDate": created,
+            })
+        };
+        let (task, later) = ("p2p/alice/7-1", "2026-11-23T07:10:00.5+00:00");
+        assert!(cut_in_list(&pull(400, task, later), started));
+        assert!(!cut_in_list(&pull(399, task, later), started), "whole");
+        assert!(!cut_in_list(&pull(400, "ada/fix", later), started));
+        let clocks_apart = "2026-11-23T06:00:00+00:00";
+        assert!(cut_in_list(&pull(400, task, clocks_apart), started));
+        let before = pull(400, task, "2026-11-22T06:40:00+00:00");
+        assert!(!cut_in_list(&before, started));
+        assert!(cut_in_list(&before, None), "its run's start isn't known");
     }
 }

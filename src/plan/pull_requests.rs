@@ -658,7 +658,53 @@ pub(crate) fn pr_ask(
         // Named in its description; the boss closes those still open once it merges (#2529).
         supersedes: plan.supersedes.iter().map(ToString::to_string).collect(),
         lessons: None,
+        description: pr_description(plan, step, states).ok().flatten(),
     })
+}
+
+/// The description of pull request step `step`'s pull request that the last step a model ran
+/// before it wrote (see [`crate::pulls::body::section`]), if it wrote one; of several last ones,
+/// side by side, the last in the plan that did. An error says why it stays off the pull request:
+/// it may hold Microsoft 365 content.
+pub(super) fn pr_description(
+    plan: &Plan,
+    step: &Step,
+    states: &BTreeMap<String, StepState>,
+) -> Result<Option<String>, String> {
+    let before = ancestors(plan, &step.id);
+    let ran: Vec<&Step> = plan
+        .steps
+        .iter()
+        .filter(|s| before.contains(&s.id) && (s.runs_model() || s.team.is_some()))
+        .filter(|s| matches!(states.get(&s.id), Some(StepState::Done { .. })))
+        .collect();
+    let earlier: HashSet<String> = ran.iter().flat_map(|s| ancestors(plan, &s.id)).collect();
+    let wrote = ran
+        .iter()
+        .rev()
+        .filter(|s| !earlier.contains(&s.id))
+        .find_map(|s| match states.get(&s.id) {
+            Some(state @ StepState::Done { output, .. }) => {
+                Some((*s, state, crate::pulls::body::section(output)?))
+            }
+            _ => None,
+        });
+    let Some((writer, state, text)) = wrote else {
+        return Ok(None);
+    };
+    let held: HashSet<String> = states
+        .iter()
+        .filter(|(_, state)| super::m365::result_labels(state).is_some())
+        .map(|(id, _)| id.clone())
+        .collect();
+    if crate::tracker::holds_m365(plan, writer, state, &held) {
+        return Err(format!(
+            "its pull request won't have the description step {} wrote: it may hold Microsoft \
+             365 content",
+            writer.id
+        ));
+    }
+    Ok(Some(text))
 }
 
 /// The reviewers a pull request asks (see [`Step::reviewers`]): GitHub accounts and Azure
@@ -1040,6 +1086,57 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("no step before it committed work to 'app' on bob"),
+        );
+    }
+
+    /// Issue #4643: a pull request's description is the one the last step a model ran before it
+    /// wrote, past the sign-offs, and never an earlier step's; what may hold Microsoft 365
+    /// content stays off it, and the reason says so.
+    #[test]
+    fn a_pull_requests_description_is_the_last_model_steps_unless_it_may_hold_microsoft_365() {
+        let done = |output: &str| StepState::Done {
+            peer: "bob".into(),
+            output: output.into(),
+            evidence: None,
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let wrote = |text: &str| done(&format!("Did it.\n\n## Pull request description\n\n{text}"));
+        let described = |plan: &str, states: &[(&str, StepState)]| {
+            let plan = Plan::parse(plan).unwrap();
+            let states: BTreeMap<String, StepState> = (states.iter())
+                .map(|(id, state)| ((*id).to_owned(), state.clone()))
+                .collect();
+            pr_description(&plan, plan.steps.last().unwrap(), &states)
+        };
+        let plan = "a @bob:app do\nb after a @bob:app apply=a check\nok after b approve @carol \
+                    Fine?\np after ok pr @bob:app Go";
+        let ok = || ("ok", wrote("A sign-off's"));
+        assert_eq!(
+            described(plan, &[("a", wrote("First")), ("b", wrote("Last")), ok()]),
+            Ok(Some("Last".to_owned()))
+        );
+        // The last step wrote none: an earlier one's may no longer be true.
+        assert_eq!(
+            described(
+                plan,
+                &[("a", wrote("First")), ("b", done("Checked.")), ok()]
+            ),
+            Ok(None)
+        );
+        let m365 = plan.replace("a @bob:app do", "a @bob:app mcp=workiq do");
+        let refused = described(&m365, &[("a", done("x")), ("b", wrote("Last")), ok()]);
+        assert_eq!(
+            refused,
+            Err(
+                "its pull request won't have the description step b wrote: it may hold Microsoft \
+                 365 content"
+                    .to_owned()
+            )
         );
     }
 

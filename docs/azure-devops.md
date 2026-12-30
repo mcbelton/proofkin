@@ -806,8 +806,8 @@ comment of the repository's account, through `az devops invoke`, with your stand
 It then follows the plan through until its pull request merges
 ([Following it through](inbox.md#following-it-through)): each look reads the work item's state
 and, until it finds the plan's pull request, the repository's newest 100 (`az repos pr list
---status=all --top=100`), and its progress reports and its note go on the work item as comments,
-the same way.
+--status=all --top=100`; `az repos pr show` for one from a task's branch whose description the
+list cut), and its progress reports and its note go on the work item as comments, the same way.
 
 ### How a Task's state follows its step
 

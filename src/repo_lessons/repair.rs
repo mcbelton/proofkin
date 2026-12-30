@@ -1367,6 +1367,7 @@ pub(crate) fn request(
             last_refusal,
             asked,
         })),
+        description: None,
     };
     (ask, prompt)
 }

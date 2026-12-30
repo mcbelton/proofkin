@@ -1468,6 +1468,7 @@ impl Fixture {
             work_item: None,
             supersedes: Vec::new(),
             lessons: None,
+            description: None,
         }));
         task
     }
@@ -24364,6 +24365,7 @@ fn lessons_repair_task(head: &str) -> LlmTask {
             last_refusal: None,
             asked: false,
         })),
+        description: None,
     }));
     task
 }
@@ -27085,6 +27087,7 @@ impl PullRequests for CorpPulls {
             state: "OPEN".into(),
             existed: false,
             proof: true,
+            description_note: None,
         })
     }
 

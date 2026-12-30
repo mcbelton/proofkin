@@ -1,0 +1,59 @@
+{
+  "claims": [
+    {
+      "id": "PR-DESCRIPTION-WRITTEN-4643",
+      "area": "pull-requests",
+      "claim": "A plan's pull request, on GitHub and on Azure Repos, starts with the description the last step a model ran before it wrote under a \"Pull request description\" heading of any level, with its own headings and without the rest of the result, whether or not the repository has a template. Sign-offs are looked past and an earlier step's description is never used. Proofkin's own part (Closes, who did it, the proof) follows between marks that don't show on the page, and is found again by them (issue #4643).",
+      "tests": [
+        "pull_updates::a_plans_pull_request_starts_with_the_written_description_else_the_template",
+        "azure_repos::on_azure_repos_a_plans_pull_request_starts_with_the_written_description",
+        "lib::plan::pull_requests::a_pull_requests_description_is_the_last_model_steps_unless_it_may_hold_microsoft_365",
+        "lib::pulls::body::a_steps_description_is_the_section_under_its_heading_with_its_own_headings",
+        "lib::pulls::body::a_steps_description_leaves_out_what_its_worker_put_after_the_models_words",
+        "lib::pulls::body::proofkins_part_follows_between_its_marks_and_is_found_again"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-TEMPLATE-4643",
+      "area": "pull-requests",
+      "claim": "Without a written description, a plan's pull request starts with the repository's template: on GitHub the one in .github, the root or docs, whatever the case of its name; on Azure Repos the one for the branch it goes into, else the default one. Of several templates with no default one, none is used and the step's record says so. With neither a written description nor a template, the description is what it was before (issue #4643).",
+      "tests": [
+        "pull_updates::a_plans_pull_request_starts_with_the_written_description_else_the_template",
+        "pull_updates::of_several_github_templates_without_a_default_none_is_used_and_the_record_says_so",
+        "azure_repos::on_azure_repos_a_plans_pull_request_starts_with_its_target_branchs_template",
+        "lib::pulls::body::github_reads_a_single_template_in_its_folders_whatever_its_case",
+        "lib::pulls::body::azure_repos_reads_its_target_branchs_template_before_the_default_one"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-SAFE-4643",
+      "area": "pull-requests",
+      "claim": "A written description is redacted and filtered before it is posted, on GitHub and on Azure Repos, and one whose step may hold Microsoft 365 content stays off the pull request, with the reason. Proofkin's marks are removed from a step's text and from a template, so neither can pass for Proofkin's part, and what they leave open is closed before it (issue #4643).",
+      "tests": [
+        "pull_updates::a_written_description_on_github_is_redacted_and_has_no_marks_of_proofkins",
+        "azure_repos::on_azure_repos_a_long_description_is_cut_before_proofkins_part_and_is_redacted",
+        "lib::plan::pull_requests::a_pull_requests_description_is_the_last_model_steps_unless_it_may_hold_microsoft_365",
+        "lib::pulls::body::a_steps_text_is_redacted_and_filtered_and_a_template_keeps_its_comments",
+        "lib::pulls::body::neither_a_steps_text_nor_a_template_can_pass_for_proofkins_part",
+        "lib::pulls::body::what_a_text_leaves_open_doesnt_swallow_proofkins_part"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-LIMIT-4643",
+      "area": "pull-requests",
+      "claim": "A pull request's description too long for its host is cut before Proofkin's part, which stays whole, with a note where it was cut that says so and room left for what Proofkin's part gets later (issue #4643).",
+      "tests": [
+        "azure_repos::on_azure_repos_a_long_description_is_cut_before_proofkins_part_and_is_redacted",
+        "lib::pulls::body::a_description_over_the_hosts_limit_is_cut_before_proofkins_part_with_a_note"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-VERSION-4643",
+      "area": "pull-requests",
+      "claim": "A pull request step's card says when the peer that opens the pull request runs a Proofkin before written descriptions, so its pull request goes without the plan's (issue #4643).",
+      "tests": [
+        "lib::plan::checking::a_pull_request_steps_card_names_a_peer_before_written_descriptions"
+      ]
+    }
+  ]
+}

@@ -502,8 +502,10 @@ fn azure_pull_request(number: u64, plan: u64, run: &str) -> Value {
 
 /// A plan the handler started for an Azure Boards work item assigned to Alice is followed
 /// through with az and the repository's account: the work item's state and its category, and
-/// the Azure Repos pull request whose description names the plan's run, which it reports on the
-/// work item as a comment once open. Its pull request doesn't merge within its time bound: at
+/// the Azure Repos pull request whose description names the plan's run, though a template before
+/// it takes all Azure DevOps lists of a description (#4643), which it reports on the work item as
+/// a comment once open. Of the descriptions the list cut, it reads whole only those from tasks'
+/// branches. Its pull request doesn't merge within its time bound: at
 /// its first look past it, it gives up without reading anything, with a note on the work item,
 /// in Proofkin's own words with the AI label, that Alice takes it from here, by the handler's
 /// comment policy there; and it hands the request over to her.
@@ -558,9 +560,17 @@ async fn a_plan_for_a_work_item_gives_up_at_its_time_bound_with_a_note_on_it() {
 
     // The plan's pull request opens on Azure Repos, after another plan's: reported.
     let mut state = acts.az_state();
+    let under_template = |number: u64, run: &str, branch: &str| {
+        let mut pull = azure_pull_request(number, number, run);
+        let own = crate::pulls::body::marked(&opened_by(number, run));
+        pull["description"] = json!(format!("{}\n{own}", "- [ ] Tested\n".repeat(40)));
+        pull["sourceRefName"] = json!(format!("refs/heads/{branch}"));
+        pull
+    };
     state["prs"] = json!([
-        azure_pull_request(6, 6, "run-6"),
-        azure_pull_request(7, 7, "run-7"),
+        under_template(5, "run-5", "ada/fix"),
+        under_template(6, "run-6", "p2p/alice/6-1"),
+        under_template(7, "run-7", "p2p/alice/7-1"),
     ]);
     alice.azure(state);
     alice.at(NOW + 32 * MINUTE);
@@ -595,6 +605,17 @@ async fn a_plan_for_a_work_item_gives_up_at_its_time_bound_with_a_note_on_it() {
         listed,
         [list.clone(), list],
         "it lists them until it finds it"
+    );
+    let shown: Vec<Value> = acts
+        .az_lines("calls.jsonl")
+        .into_iter()
+        .filter(|call| call["args"][0] == "repos" && call["args"][2] == "show")
+        .map(|call| call["args"][3].clone())
+        .collect();
+    assert_eq!(
+        shown,
+        ["--id=6", "--id=7", "--id=7"],
+        "each that was cut from a task's branch, then its own for its facts"
     );
 
     // Its time bound passes before the pull request merges: it gives up, with a note on the

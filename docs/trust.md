@@ -789,6 +789,11 @@ follow-up's turns, but only if the label policy allows it
   drafted, so what the owner sees and signs off is what is posted. The Inbox's replies in Teams
   and to mail are plain text and aren't filtered
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+- **A plan's pull request description** ([#4643](https://github.com/mcbelton/proofkin/issues/4643)).
+  The description a step wrote for a plan's pull request goes through the same redaction as
+  other text posted on a pull request, and Proofkin never overwrites or cuts what a person
+  wrote there: it updates only its own marked part
+  ([the description](pull-request-steps.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
 - **Reply and address posts only your note**
   ([#4455](https://github.com/mcbelton/proofkin/issues/4455)). On a bot's review thread, the
   card's **Reply and address…** posts the note the owner wrote in the thread and asks for a
