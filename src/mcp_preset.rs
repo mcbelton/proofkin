@@ -23,9 +23,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::llm::Access;
 use crate::mcp::{ArgRule, McpServer};
 
 pub mod devbox;
+
+/// The least access a peer's task needs to use a built-in server, unless its owner gives
+/// another: none of their tools touches the folder's files.
+pub const PRESET_ACCESS: Access = Access::ReadOnly;
 
 /// The `@azure/mcp` version the preset was tested with, and runs unless told otherwise.
 pub const ADX_VERSION: &str = "4.0.0-beta.11";
@@ -453,7 +458,7 @@ impl McpPreset {
     }
 
     /// The server, offering `tools` (none: all of [`McpPreset::tools`]) with the rules
-    /// they need.
+    /// they need, to tasks with at least [`PRESET_ACCESS`].
     pub fn server(&self, tools: &[String]) -> Result<McpServer> {
         let all = self.tools();
         if let Some(bad) = tools.iter().find(|t| !all.contains(&t.as_str())) {
@@ -468,6 +473,7 @@ impl McpPreset {
         let mut server = McpServer::local(command, args);
         server.arg_rules = self.rules(&tools);
         server.tools = tools;
+        server.access = PRESET_ACCESS;
         server.preset = Some(self.clone());
         Ok(server)
     }
@@ -772,11 +778,7 @@ mod tests {
             preset.to_string(),
             "Azure Data Explorer (--azure-data-explorer), @azure/mcp 4.0.0-beta.11, any cluster"
         );
-        assert_eq!(
-            server.access,
-            crate::Access::Full,
-            "like other local servers"
-        );
+        assert_eq!(server.access, Access::ReadOnly);
         let saved = serde_json::to_value(&server).unwrap();
         assert_eq!(
             saved["preset"],
@@ -1183,11 +1185,7 @@ mod tests {
                 "devbox_action",
             ]
         );
-        assert_eq!(
-            server.access,
-            crate::Access::Full,
-            "like other local servers"
-        );
+        assert_eq!(server.access, Access::ReadOnly);
         assert_eq!(
             preset.to_string(),
             "Microsoft Dev Box (--devbox), @microsoft/devbox-mcp 0.0.3-alpha.4, reads and start, \
