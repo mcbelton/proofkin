@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TESTS-FAKE-GH-WRITTEN-ONCE-4670",
+      "area": "evidence",
+      "claim": "The tests' fake gh whose sign-ins expire (tests/common/expiring_gh.rs) writes its gh and git programs once, when it is made. Telling an agent where they are leaves both files as they were, so agents that start at once never run a program that is being written, which Linux refuses (Text file busy, issue #4670).",
+      "tests": [
+        "gh_token::telling_an_agent_where_the_fake_gh_is_leaves_its_programs_as_they_were_written"
+      ]
+    }
+  ]
+}
