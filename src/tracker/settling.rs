@@ -4,7 +4,8 @@
 use super::*;
 
 mod retries;
-use retries::{Notify, Parents, Retries};
+pub(super) use retries::Notify;
+use retries::{Parents, Retries};
 
 impl Tracker {
     /// Closes the run issues left open whose sub-issues are all closed now (see
@@ -82,7 +83,7 @@ impl Tracker {
         Ok(closed)
     }
 
-    fn in_use(&self, issue: &Issue) -> bool {
+    pub(super) fn in_use(&self, issue: &Issue) -> bool {
         let working = self.api.working();
         working.runs(&self.config.host, &issue.repo, issue.number) > 0
             || working.step_in_use(&self.config.host, &issue.repo, issue.number)
@@ -394,6 +395,12 @@ pub(crate) async fn sync_with(profile: &Profile, notify: &Notify<'_>) -> Result<
         sync_slot(profile, Slot::Tasks, &retries),
         other_runs(profile, Some(&retries), true),
     );
+    if let Err(e) = super::close_ended_runs(profile, notify).await {
+        notify(
+            "warn",
+            format!("Tracker: closing what ended runs left: {e:#}"),
+        );
+    }
     Ok(SyncResult {
         main: main.context("syncing the tracker")?.unwrap_or_default(),
         tasks: tasks.context("syncing the tasks tracker")?,

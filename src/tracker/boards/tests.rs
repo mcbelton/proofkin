@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 
 use super::following::{resume_with, start_with};
 use super::*;
+use crate::runs::index::RunIndex;
+use crate::tracker::closed_work::{Accounts, ClosedWork, pass};
 use crate::tracker::testing::{done, evidence, running};
 
 /// The account the fake az has signed in.
@@ -1141,4 +1143,537 @@ async fn a_work_items_title_description_acceptance_criteria_and_discussion_reach
     );
     assert!(fake.lines("workitems.jsonl").is_empty());
     assert!(fake.changed().is_empty());
+}
+
+struct Reached<'a>(&'a FakeAz);
+
+#[async_trait]
+impl Accounts for Reached<'_> {
+    async fn api(&self, config: &TrackerConfig) -> Result<Arc<dyn Api>> {
+        bail!("no GitHub {} here", config.repo)
+    }
+
+    async fn boards(&self, project: &BoardsProject) -> Result<Look> {
+        assert_eq!(project.name(), "acme/app");
+        Ok(Look::new(self.0.boards()))
+    }
+}
+
+/// A boss whose runs are tracked in the fake's Azure Boards, with its saved runs.
+struct Boss {
+    _dir: tempfile::TempDir,
+    profile: Profile,
+    fake: FakeAz,
+    told: std::sync::Mutex<Vec<String>>,
+}
+
+impl Boss {
+    /// With people's work items `items`, in process `process`.
+    fn new(process: &str, items: Vec<Value>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self {
+            profile: Profile::open_in(dir.path(), "boss").unwrap(),
+            _dir: dir,
+            fake: FakeAz::new(json!({ "process": process, "items": items })),
+            told: std::sync::Mutex::default(),
+        }
+    }
+
+    async fn start(&self, id: &str, text: &str) -> Tracking {
+        let plan = Plan::parse(text).unwrap();
+        start_with(self.fake.boards(), &link(), &plan, id, "boss", &info())
+            .await
+            .unwrap()
+    }
+
+    /// Ends run `id` of plan 12 (`text`), its steps in `states`, and saves its record.
+    async fn end(
+        &self,
+        id: &str,
+        text: &str,
+        tracking: Tracking,
+        states: &[(&str, StepState)],
+        resumes: Option<&str>,
+    ) -> TrackedRun {
+        let plan = Plan::parse(text).unwrap();
+        for (step, state) in states {
+            tracking.update(step, state);
+        }
+        let states = states.iter().cloned();
+        let states = states.map(|(step, state)| (step.to_owned(), state));
+        let mut record = ended(text, &plan, &states.collect());
+        record.id = id.into();
+        record.resumes = resumes.map(str::to_owned);
+        let tracked = tracking.finish(&record).await;
+        record.tracked = Some(tracked.clone());
+        record.save(&self.profile.runs_dir()).unwrap();
+        tracked
+    }
+
+    /// Runs plan 12 (`text`), of one step `check`, as run `id`, which is cancelled.
+    async fn cancel(&self, id: &str, text: &str) -> TrackedRun {
+        let tracking = self.start(id, text).await;
+        self.end(id, text, tracking, &[("check", cancelled())], None)
+            .await
+    }
+
+    /// A look at every ended run, or at `only` as when it ends: how many Tasks it closed.
+    async fn look(&self, only: Option<&str>) -> usize {
+        let notify = |_: &str, message: String| self.told.lock().unwrap().push(message);
+        pass(&self.profile, &Reached(&self.fake), only, &notify)
+            .await
+            .unwrap()
+    }
+
+    /// Changes the project's Azure Boards, as people do.
+    fn change(&self, change: impl FnOnce(&mut Value)) {
+        let mut state = self.fake.state();
+        change(&mut state["boards"]);
+        std::fs::write(self.fake.dir.path().join("state.json"), state.to_string()).unwrap();
+    }
+
+    fn set_state(&self, id: u64, state: &str) {
+        self.change(|boards| {
+            let items = boards["items"].as_array_mut().unwrap();
+            let item = items.iter_mut().find(|item| item["id"] == id).unwrap();
+            item["state"] = json!(state);
+        });
+    }
+
+    fn state_of(&self, id: u64) -> String {
+        self.fake.item(id)["state"].as_str().unwrap().to_owned()
+    }
+
+    /// The comments on work item `id` that say why a run's Tasks closed.
+    fn said(&self, id: u64) -> Vec<String> {
+        let mut comments = self.fake.comments(id);
+        comments.retain(|comment| comment.contains("ended without finishing"));
+        comments
+    }
+
+    fn calls(&self) -> usize {
+        self.fake.lines("calls.jsonl").len()
+    }
+
+    fn change_run(&self, id: &str, change: impl FnOnce(&mut TrackedRun)) {
+        RunRecord::update_saved(&self.profile.runs_dir(), id, |record| {
+            change(record.tracked.as_mut().unwrap());
+            Ok(true)
+        })
+        .unwrap();
+    }
+
+    fn closed_work(&self, id: &str) -> Option<ClosedWork> {
+        let run = RunRecord::load(&self.profile.runs_dir(), id).unwrap();
+        run.tracked.unwrap().closed_work
+    }
+}
+
+fn cancelled() -> StepState {
+    StepState::Cancelled {
+        peer: Some("worker".into()),
+        by: "boss".into(),
+        why: None,
+    }
+}
+
+/// Task `id` of acme/app, as a comment links it.
+fn task_link(id: u64) -> String {
+    format!("<a href=\"https://dev.azure.com/acme/app/_workitems/edit/{id}\">Task #{id}</a>")
+}
+
+/// A plan on work item 1, with a Task for its step (2 when it is the only work item).
+const ON_ONE: &str = "track: ado:acme/app#1\ncheck @worker:app Find what broke";
+
+/// #4674: the work item a plan names was closed while the run went on, and the run is then
+/// cancelled: the look when it ends moves the Tasks it made that are still open to Removed, and
+/// not the one that is done. The work item keeps its state and gets one comment that says why.
+#[tokio::test]
+async fn a_run_cancelled_after_its_work_item_closed_removes_the_tasks_it_left() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    let text = "track: ado:acme/app#1\n\
+                look @worker:app Find what broke\n\
+                fix after look @worker:app Fix it\n\
+                tell after fix @worker:app Tell them";
+    let tracking = boss.start("r1", text).await;
+    boss.set_state(1, "Closed");
+    let states = [
+        ("look", done("worker", Some(evidence(None)))),
+        ("fix", cancelled()),
+        ("tell", cancelled()),
+    ];
+    let tracked = boss.end("r1", text, tracking, &states, None).await;
+    let made: Vec<u64> = tracked.made.iter().map(|item| item.number).collect();
+    assert_eq!(made, [2, 3, 4]);
+    assert_eq!([3, 4].map(|id| boss.state_of(id)), ["New", "New"]);
+
+    assert_eq!(boss.look(Some("r1")).await, 2);
+    let states = [1, 2, 3, 4].map(|id| boss.state_of(id));
+    assert_eq!(states, ["Closed", "Closed", "Removed", "Removed"]);
+    assert_eq!(
+        boss.said(1),
+        [format!(
+            "<p>⏹️ Plan 12 (run <code>r1</code>) ended without finishing, and this work item is \
+             Closed, so what it left won&#39;t be done. The Tasks it made that were still open \
+             are set to Removed. {}, {}.</p>",
+            task_link(3),
+            task_link(4)
+        )]
+    );
+    // The run and this only commented on it.
+    assert!(boss.fake.moves(1).iter().all(Option::is_none));
+    let told = boss.told.lock().unwrap().join("\n");
+    assert!(
+        told.ends_with("so Task #3, Task #4 closed as work that won't be done"),
+        "{told}"
+    );
+}
+
+/// #4674: a run on a work item is cancelled while that is open: its Task stays open, back to do,
+/// also while the work item is only Resolved, or can't be read. Once people remove the work
+/// item, a later look removes the Task.
+#[tokio::test]
+async fn a_task_stays_while_the_named_work_item_is_open_and_is_removed_once_that_is_closed() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    boss.cancel("r1", ON_ONE).await;
+    assert_eq!(boss.look(Some("r1")).await, 0);
+    for state in ["Active", "Resolved"] {
+        boss.set_state(1, state);
+        assert_eq!(boss.look(None).await, 0, "{state}");
+    }
+    let mut kept = Value::Null;
+    boss.change(|boards| kept = boards["items"].as_array_mut().unwrap().remove(0));
+    assert_eq!(boss.look(None).await, 0, "it can't be read");
+    assert_eq!(boss.state_of(2), "New");
+    boss.change(|boards| boards["items"].as_array_mut().unwrap().insert(0, kept));
+    assert!(boss.said(1).is_empty() && boss.closed_work("r1").is_none());
+
+    boss.set_state(1, "Removed");
+    assert_eq!(boss.look(None).await, 1);
+    assert_eq!(
+        [1, 2].map(|id| boss.state_of(id)),
+        ["Removed", "Removed"],
+        "the Task, and the work item as people left it"
+    );
+    let said = boss.said(1);
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("this work item is Removed"), "{}", said[0]);
+}
+
+/// #4674: only the Tasks a run noted as it made them close: one a person put under the same work
+/// item stays open, with a Task of the run's title and description too, and so does that of a
+/// run saved before runs noted what they made. A run that made its own work item has none of
+/// its plan's, so closing that one closes no Task.
+#[tokio::test]
+async fn a_work_item_the_run_didnt_make_and_a_run_on_its_own_work_item_stay_as_they_are() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    boss.cancel("r1", ON_ONE).await;
+    boss.cancel("older", ON_ONE).await;
+    boss.change_run("older", |tracked| tracked.made.clear());
+    let own = boss
+        .cancel("own", "check @worker:app Find what broke")
+        .await;
+    let own_items: Vec<u64> = own.made.iter().map(|item| item.number).collect();
+    assert_eq!(own_items, [4, 5]);
+    boss.change(|boards| {
+        let items = boards["items"].as_array_mut().unwrap();
+        let mut theirs = items.iter().find(|item| item["id"] == 2).unwrap().clone();
+        theirs["id"] = json!(6);
+        items.push(theirs);
+    });
+
+    boss.set_state(1, "Closed");
+    boss.set_state(4, "Closed");
+    assert_eq!(boss.look(None).await, 1);
+    assert_eq!(boss.state_of(2), "Removed");
+    assert_eq!([3, 5, 6].map(|id| boss.state_of(id)), ["New"; 3]);
+    assert!(boss.said(4).is_empty());
+}
+
+/// #4674: a process whose Tasks have no Removed state, as Basic: they go to the state a Task
+/// that is done closes to, and the comment says the work wasn't done.
+#[tokio::test]
+async fn a_process_without_a_removed_state_closes_the_task_and_says_the_work_wasnt_done() {
+    let mut issue = their_story(1);
+    issue["type"] = json!("Issue");
+    issue["state"] = json!("Done");
+    let boss = Boss::new("Basic", vec![issue]);
+    boss.cancel("r1", ON_ONE).await;
+    assert_eq!(boss.look(Some("r1")).await, 1);
+    assert_eq!(boss.state_of(2), "Done");
+    let said = boss.said(1);
+    assert_eq!(said.len(), 1);
+    let why = "The Task it made that was still open is set to Done, though its work wasn&#39;t \
+               done: a Task has no state for that here.";
+    assert!(said[0].contains(why), "{}", said[0]);
+}
+
+/// #4674: while the account may not write, nothing changes and the feed says why once; the next
+/// look then comments and closes, and the one after asks Azure DevOps nothing. A boss that
+/// stopped right after it commented finds its comment again, and still closes the Task. A Task
+/// a person reopens after that stays open.
+#[tokio::test]
+async fn a_repeated_look_and_a_retry_post_no_second_comment_on_the_work_item() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    boss.cancel("r1", ON_ONE).await;
+    boss.set_state(1, "Closed");
+    boss.change(|boards| boards["access"] = json!("read"));
+    assert_eq!(boss.look(None).await, 0);
+    assert_eq!(boss.look(None).await, 0);
+    let told = boss.told.lock().unwrap().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("closing Task #2") && told[0].contains("Work Items (Read & write)"),
+        "{told:?}"
+    );
+    assert!(boss.said(1).is_empty());
+
+    boss.change(|boards| {
+        boards.as_object_mut().unwrap().remove("access");
+    });
+    assert_eq!(boss.look(None).await, 1);
+    let calls = boss.calls();
+    assert_eq!(boss.look(None).await, 0);
+    assert_eq!(boss.calls(), calls);
+
+    // As a boss that stopped between its comment and the closing left it.
+    boss.set_state(2, "New");
+    boss.change_run("r1", |tracked| {
+        let kept = tracked.closed_work.as_mut().unwrap();
+        *kept = ClosedWork {
+            close: tracked.made.clone(),
+            since: kept.since,
+            ..ClosedWork::default()
+        };
+    });
+    assert_eq!(boss.look(None).await, 1);
+    assert_eq!(boss.state_of(2), "Removed");
+    assert_eq!(boss.said(1).len(), 1);
+
+    boss.set_state(2, "Active");
+    assert_eq!(boss.look(None).await, 0);
+    assert_eq!(boss.state_of(2), "Active");
+}
+
+/// #4674: Azure Boards removes a Task, but its answer is lost, and a person reopens the Task
+/// before the next look: that leaves it open. A change that was refused, with the Task's state as
+/// it was, is tried again.
+#[tokio::test]
+async fn a_task_reopened_after_its_closing_lost_its_answer_stays_open() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    boss.cancel("r1", ON_ONE).await;
+    boss.set_state(1, "Closed");
+    let task = |boards: &mut Value, state: &str, changed: &str| {
+        let items = boards["items"].as_array_mut().unwrap();
+        let item = items.iter_mut().find(|item| item["id"] == 2).unwrap();
+        item["state"] = json!(state);
+        item["stateChanged"] = json!(changed);
+    };
+    boss.change(|boards| {
+        task(boards, "New", "2026-12-01T09:00:00Z");
+        boards["access"] = json!("read");
+    });
+    assert_eq!(boss.look(None).await, 0, "refused");
+
+    boss.change(|boards| {
+        boards["access"] = json!("write");
+        boards["losesAnswer"] = json!(true);
+    });
+    assert_eq!(boss.look(None).await, 0, "its answer is lost");
+    assert_eq!(boss.state_of(2), "Removed");
+    let kept = boss.closed_work("r1").unwrap();
+    assert!(!kept.done && kept.close.len() == 1, "{kept:?}");
+
+    boss.change(|boards| task(boards, "Active", "2026-12-01T11:00:00Z"));
+    assert_eq!(boss.look(None).await, 0);
+    assert_eq!(boss.state_of(2), "Active");
+    assert!(boss.closed_work("r1").unwrap().done);
+    assert_eq!(boss.said(1).len(), 1);
+}
+
+/// #4674: the run closed a step's Task as done, and a person reopened it before the work item was
+/// closed: the look removes the Task of the step that didn't finish, and leaves theirs open.
+#[tokio::test]
+async fn a_task_the_run_closed_as_done_and_a_person_reopened_stays_open() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    let text = "track: ado:acme/app#1\n\
+                look @worker:app Find what broke\n\
+                fix after look @worker:app Fix it";
+    let tracking = boss.start("r1", text).await;
+    let states = [
+        ("look", done("worker", Some(evidence(None)))),
+        ("fix", cancelled()),
+    ];
+    let tracked = boss.end("r1", text, tracking, &states, None).await;
+    assert_eq!(tracked.done_tasks, [tracked.steps["look"].url.clone()]);
+    assert_eq!(boss.state_of(2), "Closed");
+
+    boss.set_state(2, "Active");
+    boss.set_state(1, "Closed");
+    assert_eq!(boss.look(None).await, 1);
+    assert_eq!([2, 3].map(|id| boss.state_of(id)), ["Active", "Removed"]);
+}
+
+/// #4674: a boss that stopped right after it commented finds its comment behind newer ones, on a
+/// later page of the work item's discussion. While there are more pages than it reads, it changes
+/// nothing, says so and tries again.
+#[tokio::test]
+async fn a_restarted_boss_finds_its_comment_on_a_later_page_or_changes_nothing() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    boss.cancel("r1", ON_ONE).await;
+    boss.set_state(1, "Closed");
+    assert_eq!(boss.look(None).await, 1);
+
+    // As a boss that stopped between its comment and the closing left it.
+    boss.set_state(2, "New");
+    boss.change_run("r1", |tracked| {
+        tracked.closed_work = Some(ClosedWork {
+            close: tracked.made.clone(),
+            since: crate::runs::unix_now(),
+            ..ClosedWork::default()
+        });
+    });
+    let page = |size: u64| {
+        boss.change(|boards| {
+            let items = boards["items"].as_array_mut().unwrap();
+            let item = items.iter_mut().find(|item| item["id"] == 1).unwrap();
+            item["commentsPage"] = json!(size);
+        });
+    };
+    boss.change(|boards| {
+        let items = boards["items"].as_array_mut().unwrap();
+        let item = items.iter_mut().find(|item| item["id"] == 1).unwrap();
+        let comments = item["comments"].as_array_mut().unwrap();
+        comments.extend((0..12).map(|n| json!(format!("<p>Newer {n}</p>"))));
+    });
+    page(1);
+    assert_eq!(boss.look(None).await, 0);
+    assert_eq!(boss.state_of(2), "New");
+    assert_eq!(boss.said(1).len(), 1);
+    let told = boss.told.lock().unwrap().join("\n");
+    assert!(told.contains("could not read all the comments"), "{told}");
+
+    page(5);
+    assert_eq!(boss.look(None).await, 1);
+    assert_eq!(boss.state_of(2), "Removed");
+    assert_eq!(boss.said(1).len(), 1);
+}
+
+/// #4674: a look asks Azure DevOps as much for four ended runs, each on another work item, as
+/// for one: one query for all their states, and one for what the states mean.
+#[tokio::test]
+async fn a_look_asks_azure_boards_no_more_for_more_ended_runs() {
+    let boss = Boss::new("Agile", (1..=4).map(their_story).collect());
+    let mut asked = Vec::new();
+    for n in 1..=4 {
+        let text = format!("track: ado:acme/app#{n}\ncheck @worker:app Find what broke");
+        boss.cancel(&format!("r{n}"), &text).await;
+        let before = boss.calls();
+        assert_eq!(boss.look(None).await, 0);
+        asked.push(boss.calls() - before);
+    }
+    assert_eq!(asked, [2; 4]);
+    let calls = boss.fake.lines("calls.jsonl");
+    let query = calls[calls.len() - 2]["args"].to_string();
+    assert!(query.contains("[System.Id] IN (1, 2, 3, 4)"), "{query}");
+}
+
+/// #4674: a look reads each saved run's record once, however many Tasks it closes and so checks
+/// again whether to, also where nothing else keeps the index of the runs open.
+#[tokio::test]
+async fn a_look_that_closes_many_tasks_reads_each_saved_run_once() {
+    let boss = Boss::new("Agile", vec![their_story(1), their_story(2)]);
+    let text = "track: ado:acme/app#1\n\
+                look @worker:app Find what broke\n\
+                fix after look @worker:app Fix it\n\
+                tell after fix @worker:app Tell them";
+    let tracking = boss.start("r1", text).await;
+    let states = ["look", "fix", "tell"].map(|step| (step, cancelled()));
+    boss.end("r1", text, tracking, &states, None).await;
+    let other = "track: ado:acme/app#2\ncheck @worker:app Find what broke";
+    boss.cancel("r2", other).await;
+    boss.set_state(1, "Closed");
+
+    // Asked while the look goes on: an index it didn't keep open is a new one, with no reads.
+    let reads = std::sync::Mutex::new(Vec::new());
+    let notify = |_: &str, _: String| {
+        let index = RunIndex::open(&boss.profile.runs_dir());
+        reads.lock().unwrap().push(index.records_read());
+    };
+    let closed = pass(&boss.profile, &Reached(&boss.fake), None, &notify).await;
+    assert_eq!(closed.unwrap(), 3);
+    assert_eq!(*reads.lock().unwrap(), [2]);
+}
+
+/// #4674: a run queued to be resumed is left alone. Resuming it once its Task was removed takes
+/// the Task up again as its step runs, and it stays so while the resumed run goes; when that
+/// ends the same way, its end removes the Task again, with a comment of its own. A resume that
+/// can't change the Task says why.
+#[tokio::test]
+async fn resuming_the_run_afterwards_takes_its_removed_task_up_again_or_says_why_not() {
+    let boss = Boss::new("Agile", vec![their_story(1)]);
+    let tracked = boss.cancel("r1", ON_ONE).await;
+    boss.set_state(1, "Closed");
+    let queued = boss
+        .profile
+        .runs_dir()
+        .join("r1")
+        .join("queued-resume.json");
+    let ask = json!({ "run": "r1", "ask": {}, "queued_unix": 1 });
+    std::fs::write(&queued, ask.to_string()).unwrap();
+    assert_eq!(boss.look(None).await, 0, "its resume is queued");
+    assert_eq!(boss.state_of(2), "New");
+    std::fs::remove_file(queued).unwrap();
+    assert_eq!(boss.look(None).await, 1);
+
+    let info = PlanInfo {
+        resumes: Some(Resumed {
+            run: "r1".into(),
+            plan: Some(12),
+            ..Resumed::default()
+        }),
+        ..info()
+    };
+    let plan = Plan::parse(ON_ONE).unwrap();
+    let resume = async |id: &str| {
+        let boards = boss.fake.boards();
+        resume_with(boards, &link(), &plan, id, "boss", &tracked, &info, true)
+            .await
+            .unwrap()
+    };
+    boss.change(|boards| boards["access"] = json!("read"));
+    let refused = resume("refused").await;
+    refused.update("check", &running("worker"));
+    let run = ended(ON_ONE, &plan, &BTreeMap::new());
+    let problems = refused.finish(&run).await.problems.join("\n");
+    assert!(
+        problems.contains("updating step check's Task 2") && problems.contains("it lacks the"),
+        "{problems}"
+    );
+    boss.change(|boards| {
+        boards.as_object_mut().unwrap().remove("access");
+    });
+
+    let resumed = resume("r2").await;
+    let going = boss.profile.runs_in_progress_dir();
+    std::fs::create_dir_all(&going).unwrap();
+    let progress = json!({
+        "run_id": "r2",
+        "resumes": { "run": "r1" },
+        "tracked": resumed.tracked,
+    });
+    std::fs::write(going.join("2.json"), progress.to_string()).unwrap();
+    let states = [("check", running("worker")), ("check", cancelled())];
+    let ended = boss.end("r2", ON_ONE, resumed, &states, Some("r1")).await;
+    assert_eq!(ended.made, tracked.made);
+    assert_eq!(boss.look(None).await, 0, "it still goes");
+    let moves: Vec<String> = boss.fake.moves(2).into_iter().flatten().collect();
+    assert_eq!(moves, ["Removed", "Active", "New"]);
+
+    std::fs::remove_file(going.join("2.json")).unwrap();
+    assert_eq!(boss.look(None).await, 1);
+    assert_eq!(boss.state_of(2), "Removed");
+    let said = boss.said(1);
+    assert_eq!(said.len(), 2);
+    assert!(said[1].contains("(run <code>r2</code>)"), "{}", said[1]);
 }

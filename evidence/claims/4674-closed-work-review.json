@@ -1,0 +1,72 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-CLOSED-WORK-RESUME-RACE",
+      "area": "tracker",
+      "claim": "While the boss closes what an ended run made (#4674), a resume of that run is refused and says why, in any process, from before the first change to the tracker until the last is saved, so no issue the resume reopens is closed again. Once that is done the run can be resumed, and a resume that is ready keeps the boss from starting to close its issues.",
+      "tests": [
+        "lib::tracker::closed_work::a_resume_doesnt_start_while_a_look_closes_the_runs_issues",
+        "lib::resume::a_run_whose_issues_are_being_closed_isnt_resumed_until_that_is_done"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-BOARDS-REOPENED",
+      "area": "tracker",
+      "claim": "When Azure Boards moves an ended run's Task to its closed state but the answer is lost (#4674), and a person reopens the Task before the next look, the boss leaves it open. A change that was refused, with the Task's state as it was, is tried again.",
+      "tests": [
+        "lib::tracker::boards::a_task_reopened_after_its_closing_lost_its_answer_stays_open"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-COMMENT-SEARCH",
+      "area": "tracker",
+      "claim": "A boss that restarted after commenting why it closes what an ended run made (#4674) looks for its comment through the pages of the discussion, on GitHub and in Azure Boards. When it can't read them all, it posts no second comment and closes nothing, says so in the feed, and tries again.",
+      "tests": [
+        "lib::tracker::closed_work::an_unfinished_search_for_the_comment_posts_no_second_one",
+        "lib::tracker::boards::a_restarted_boss_finds_its_comment_on_a_later_page_or_changes_nothing"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-SHARED",
+      "area": "tracker",
+      "claim": "When the boss closes what an ended run made (#4674), an issue that another saved run which didn't finish named as its work stays open. A step issue a later run took over closes only once every issue that run worked on is closed too. If that run has no record here, the issue stays open, and after 7 days the feed says so.",
+      "tests": [
+        "lib::tracker::closed_work::an_issue_another_ended_run_worked_on_stays_open",
+        "lib::tracker::closed_work::a_step_issue_a_later_run_took_over_waits_for_that_runs_work_too",
+        "lib::tracker::closed_work::a_step_issue_an_unknown_run_took_over_stays_open"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-RESUME-TICKET",
+      "area": "tracker",
+      "claim": "A run that stopped for a reason the boss resumes it for by itself is left alone (#4674) while its resume may still be written down, also when its retrospective and lessons take their full time first.",
+      "tests": [
+        "lib::tracker::closed_work::a_run_waiting_to_be_resumed_is_left_alone"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-SAME-ISSUE",
+      "area": "tracker",
+      "claim": "A run keeps the GitHub ID of each issue it made, and the boss doesn't close another issue that has the number of one of them now (#4674), as in a repository made again under the same name.",
+      "tests": [
+        "lib::tracker::closed_work::another_issue_with_the_number_of_one_the_run_made_stays_open"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-BOARDS-DONE",
+      "area": "tracker",
+      "claim": "A Task in Azure Boards that a run closed as done and a person reopened stays open when the boss removes the Tasks that run left (#4674).",
+      "tests": [
+        "lib::tracker::boards::a_task_the_run_closed_as_done_and_a_person_reopened_stays_open"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-CONFIRMED",
+      "area": "tracker",
+      "claim": "A step issue the run found again by its text, after GitHub didn't answer whether it made it, follows its step but isn't recorded as made by the run (#4674), so the boss doesn't close it with what the run left.",
+      "tests": [
+        "lib::tracker::run::step_issues_github_refused_for_its_rate_limit_are_made_once_later_as_steps_run"
+      ]
+    }
+  ]
+}
