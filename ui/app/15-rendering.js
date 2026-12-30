@@ -1169,8 +1169,7 @@ function trustRow(t, machine = null) {
         el("span", { class: "trust-state", title: now.title, text: now.text }), " · ",
         el("span", { class: "trust-may", title: may.title, text: may.text }),
         machine ? [" · ", el("span", { class: "trust-on", text: machine })] : null),
-      trustUpgradeWait(t),
-      trustModified(t)),
+      trustUpgradeWait(t)),
     el("div", { class: "trust-actions" },
       trustDetailsToggle(t, open),
       el("button", {
@@ -1178,6 +1177,7 @@ function trustRow(t, machine = null) {
         onclick: (e) => openGrantDialog(t, e.currentTarget),
       }, "Change…"),
       trustMoreMenu(t)),
+    trustModified(t),
     open ? trustDetailsNode(t, peer) : null);
 }
 
