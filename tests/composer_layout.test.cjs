@@ -136,7 +136,7 @@ module.exports = function composerCases(test, expect) {
   async function checkControls(page, kind) {
     const composer = page.locator("#composer");
     await expect(composer.locator(".segmented [role=radio]")).toHaveCount(4);
-    await expect(composer.locator(".composer-footer .md-switch-option:visible")).toHaveText(["Write", "Preview"]);
+    await expect(composer.locator(".composer-footer .md-switch-option:visible")).toHaveText(["Edit", "Preview"]);
     for (const control of await composer.locator("button:visible, select:visible, textarea:visible, input:visible").all()) {
       await expect(control).toHaveAccessibleName(/\S/);
     }

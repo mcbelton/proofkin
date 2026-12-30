@@ -17,7 +17,7 @@ const peers = list();
 const trust = list();
 const elements = { "#peer-list": peers, "#peer-count": list(), "#trust-list": trust };
 const state = { peers: [], trusted: [], tasks: [] };
-const { renderPeers, peerPausePending } = vm.runInContext(`${menu};${cards};({ renderPeers, peerPausePending })`, Object.assign(loadApp({}), {
+const { renderPeers, peerPausePending, trustMoreItems } = vm.runInContext(`${menu};${cards};({ renderPeers, peerPausePending, trustMoreItems })`, Object.assign(loadApp({}), {
   state,
   reconcileList: plainReconcile,
   $: (sel) => elements[sel],
@@ -63,7 +63,8 @@ assert.deepEqual([saving.attrs["aria-disabled"], Boolean(saving.attrs.disabled),
 peerPausePending.delete("boss1");
 
 // The allowlist: a peer that may run tasks here says so, with its access, limit and folders;
-// the others only chat, which the card says once (no "Chat only" on each row).
+// another says it only chats. Each row's More… pauses or resumes it, online or not.
+const rows = (node) => (!node?.tag ? [] : node.attrs.class === "peer" ? [node] : node.children.flatMap(rows));
 const text = (node) => typeof node === "string" ? node : (node.attrs.text ?? "") + node.children.map(text).join("");
 state.peers = [];
 state.trusted = [
@@ -71,8 +72,11 @@ state.trusted = [
   { id: "t2", name: "devbox", connected: false, can_delegate: false },
 ];
 renderPeers();
-const [teammate, devbox] = trust.rows.map(text);
-assert.match(teammate, /^teammateConnectedRuns tasks here: Edit files · 6\/h in app/);
-assert.doesNotMatch(devbox, /tasks|Chat only/);
-assert.deepEqual(pauseButtons(trust.rows[1]), ["Pause devbox for this agent"]);
+const [teammate, devbox] = trust.rows.flatMap(rows).map(text);
+assert.match(teammate, /^teammateyour peerConnected · Runs tasks: Edit files · 6\/h · app/);
+assert.match(devbox, /^devboxyour peerOffline · Chat only/);
+assert.doesNotMatch(devbox, /tasks/);
+const pauses = (t) => [...trustMoreItems(t, "more")].filter((i) => /^(Pause|Resume)$/.test(i.text)).map((i) => i.name);
+assert.deepEqual(pauses(state.trusted[1]), ["Pause devbox for this agent"]);
+assert.deepEqual(pauses({ ...state.trusted[0], paused: true }), ["Resume teammate for this agent"]);
 console.log("ok: peer cards limit local Pause to peers that accept work, and keep Resume; the allowlist says who runs tasks here");

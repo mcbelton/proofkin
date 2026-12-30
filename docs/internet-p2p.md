@@ -90,7 +90,7 @@ profile 'alice': what peers' tasks used of its model accounts
     caps          20 tasks a day, 5,000,000 tokens a month
 ```
 
-In the web UI, each peer under **Settings > Peers and allowlist > Allowlist** says what its
+In the web UI, each peer's details under **Settings > Peers and allowlist** say what its
 tasks used today and this month, and its caps. Every 7 days the feed sums up who used how
 much of your accounts in the week before, for example **In the last 7 days, peers' tasks
 used your accounts: bob: 12 tasks · 160,000 tokens in (118,000 cached), 8,100 tokens out, 12
@@ -108,8 +108,8 @@ proofkin peers caps bob --off --profile alice   # remove them
 
 The options are `--tasks-per-day`, `--tasks-per-month`, `--tokens-per-day`,
 `--tokens-per-month`, `--requests-per-day` and `--requests-per-month`. The caps you give
-replace the peer's caps, and a cap of 0 refuses all its tasks. In the web UI, **Usage caps…**
-on a peer in the allowlist sets the same caps, each empty field no cap. A running agent
+replace the peer's caps, and a cap of 0 refuses all its tasks. In the web UI, **Caps…** in
+**More…** on a peer in the allowlist sets the same caps, each empty field no cap. A running agent
 applies them to the peer's next task. Tasks still running count toward the task caps;
 tokens and premium requests count once a task finishes, so tasks already running when a
 peer reaches a cap on them may still go past it. At a cap, your agent refuses the peer's new
@@ -935,8 +935,9 @@ its kind of peer (this table's, with `data` as its folder; `read-only` access fo
 may not delegate) or set for that peer and modified, with the default (`fallback`) its Reset
 gives it: `POST /api/trust/{id}/reset` with `{"setting": "tasks_per_hour"}` (or `access`,
 `shares`, `can_upgrade`, `can_control`) gives that one grant its default and leaves the others
-(#2622). The web UI's Allowlist lists each grant on the peer's entry with where it comes from
-(**Default:** or **Set for this peer**, then **Modified** with its own **Reset**); a Reset that
+(#2622). The web UI's Allowlist lists each grant in the peer's **Details** with where it comes
+from (**Default:** or **Set for this peer**, then **Modified** with its own **Reset**), and
+shows the modified ones on its row too, each with its **Reset**; a Reset that
 gives the peer more than you set, such as more tasks an hour, asks first.
 `full` access lets a peer's tasks run shell commands
 on your machine (in [the shell sandbox](security-model.md#the-shell-sandbox-full), with no network), so for
@@ -965,7 +966,8 @@ such peer, tick **Share this machine's readings with it** when you add or change
 Allowlist (it applies at once). Or run
 `proofkin peers machine-readings carol on --profile P`, which a running agent uses after it
 restarts; `off` stops. `peers list` says *gets this machine's readings* on such a peer, and
-the Allowlist shows **gets machine readings**. Allowing the peer again, or a key rotation,
+its **Details** on the Allowlist say **Gets this machine's readings**. Allowing the peer
+again, or a key rotation,
 keeps the choice; removing the peer forgets it. Your machine limits go with the readings:
 another person's boss that may change them (`peers control`) shows them, and the ranges you
 allow, in **Machine limits…** only once you share the readings with it.

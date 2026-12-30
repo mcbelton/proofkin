@@ -78,6 +78,7 @@ use offers::OfferListings;
 pub(crate) use offers::{OfferListStatus, OfferListing};
 pub use pause::{PauseSource, PeerPaused};
 pub use peer_control::describe_status as describe_control_status;
+pub(crate) use peer_control::{LimitsRefused, LimitsUnanswered};
 pub(crate) use peer_upgrade::waited_text;
 pub use peer_upgrade::{
     HeldBy, RESTARTING, RestartWait, Restarting, RunSection, UpgradeActivity, UpgradeDrain,
@@ -2151,11 +2152,40 @@ impl Agent {
     }
 
     pub fn peers(&self) -> Vec<PeerInfo> {
+        let mut peers = self.reported_peers();
+        // Where each one's hourly quota for this agent stands now (#2205).
+        for peer in &mut peers {
+            if let Some(load) = &mut peer.load {
+                load.quota = self.inner.quota_stand(&peer.id);
+            }
+        }
+        // One machine's reports, its homes' and its WSL guests' (#2268), as one machine, with the
+        // least task budget its agents enforce and each peer's own limits (#2408).
+        let own = self.inner.slots.lock().unwrap().machine.clone();
+        crate::machine_link::merge(&mut peers, own.as_ref());
+        peers.sort_by(|a, b| a.name.cmp(&b.name));
+        peers
+    }
+
+    /// Keeps the machine each connected peer is on now, for when it is offline (#4448), and
+    /// has the page show each whose machine changed.
+    fn keep_machines(&self) {
+        let moved = self.inner.presence.note_machines(|kept| {
+            let peers = self.reported_peers();
+            let own = self.inner.slots.lock().unwrap().machine.clone();
+            crate::machine_link::machines_to_keep(peers, own.as_ref(), kept)
+        });
+        for id in moved {
+            let _ = self.inner.events.send(Event::PeerBusy { id });
+        }
+    }
+
+    /// The connected peers, each with its machine as it reported it itself.
+    fn reported_peers(&self) -> Vec<PeerInfo> {
         let trust = self.inner.trust.lock().unwrap();
         let refusals = self.inner.model_refusals.lock().unwrap();
         let wait = *self.inner.model_refusal_wait.lock().unwrap();
-        let mut peers: Vec<_> = self
-            .inner
+        self.inner
             .peers
             .lock()
             .unwrap()
@@ -2188,21 +2218,7 @@ impl Agent {
                     })
                     .collect(),
             })
-            .collect();
-        drop(refusals);
-        drop(trust);
-        // Where each one's hourly quota for this agent stands now (#2205).
-        for peer in &mut peers {
-            if let Some(load) = &mut peer.load {
-                load.quota = self.inner.quota_stand(&peer.id);
-            }
-        }
-        // One machine's reports, its homes' and its WSL guests' (#2268), as one machine, with the
-        // least task budget its agents enforce and each peer's own limits (#2408).
-        let own = self.inner.slots.lock().unwrap().machine.clone();
-        crate::machine_link::merge(&mut peers, own.as_ref());
-        peers.sort_by(|a, b| a.name.cmp(&b.name));
-        peers
+            .collect()
     }
 
     /// The last hour of each connected peer's machine, by machine ID, oldest first: a machine
@@ -2225,6 +2241,12 @@ impl Agent {
     /// before it last started, if the peer hasn't connected since.
     pub(crate) fn away_since(&self, id: &EndpointId) -> Option<u64> {
         self.inner.presence.away_since(&id.to_string())
+    }
+
+    /// The machine peer `id` last reported and when it was last connected (#4448), also from
+    /// before this agent last started: neither for a peer it never saw connect.
+    pub(crate) fn last_seen(&self, id: &EndpointId) -> crate::presence::LastSeen {
+        self.inner.presence.last_seen(&id.to_string())
     }
 
     /// The connected peers with their machines and the last hour of each, for
@@ -3277,7 +3299,12 @@ impl Inner {
         let beat = Duration::from_secs(crate::presence::BEAT);
         loop {
             tokio::select! {
-                () = tokio::time::sleep(beat) => self.presence.beat(),
+                () = tokio::time::sleep(beat) => {
+                    // This agent's own report may confirm a guest only after it connected.
+                    let inner = self.clone();
+                    Agent { inner }.keep_machines();
+                    self.presence.beat();
+                }
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
             }
         }

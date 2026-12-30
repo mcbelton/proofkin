@@ -1,8 +1,8 @@
 // When each peer is usually away, as the boss learned it from when the peer connected and went
-// away (#1943), in the Peers pane and on its allowlist entry (ui/app.js renderPeers), from each
-// allowlisted peer's `usual_absences` (GET /api/state's `trusted`). A connected peer's card says
-// it after its version, with on how many days and when the next one is in its tooltip; its
-// allowlist entry says it with on how many of the days watched, online or not. A peer with none
+// away (#1943), in the Peers pane and in its allowlist entry's Details (ui/app.js renderPeers),
+// from each allowlisted peer's `usual_absences` (GET /api/state's `trusted`). A connected peer's
+// card says it after its version, with on how many days and when the next one is in its tooltip;
+// its allowlist entry says it with on how many of the days watched, online or not. A peer with none
 // learned says nothing of it. tests/ui.rs runs this with node.
 "use strict";
 const assert = require("node:assert/strict");
@@ -24,7 +24,7 @@ const peers = list();
 const trust = list();
 const elements = { "#peer-list": peers, "#peer-count": list(), "#trust-list": trust };
 const state = { peers: [], trusted: [], tasks: [] };
-const renderPeers = vm.runInContext(`${menu};${cards};renderPeers`, Object.assign(loadApp({}), {
+const { renderPeers, trustDetailsOpen } = vm.runInContext(`${menu};${cards};({ renderPeers, trustDetailsOpen })`, Object.assign(loadApp({}), {
   state,
   reconcileList: plainReconcile,
   $: (sel) => elements[sel],
@@ -65,6 +65,7 @@ state.trusted = [
   { id: "o1", name: "belton-devbox-office", connected: true, usual_absences: [] },
   { id: "s1", name: "sleeper", connected: false, usual_absences: [nightly, lunch] },
 ];
+for (const t of state.trusted) trustDetailsOpen().add(t.id);
 renderPeers();
 
 // The Peers pane: a connected peer's card says when it is usually away after its version; its
@@ -80,8 +81,9 @@ assert.equal(away.attrs.title, [
 assert.equal(find(card("belton-devbox-office"), "peer-absences"), null);
 assert.doesNotMatch(text(card("belton-devbox-office")), /away/);
 
-// The allowlist: each entry, online or not, with on how many of the days watched.
-const entry = (name) => trust.rows.find((row) => text(row).startsWith(name));
+// The allowlist: each entry's details, online or not, with on how many of the days watched.
+const rows = (node) => (!node?.tag ? [] : node.attrs.class === "peer" ? [node] : node.children.flatMap(rows));
+const entry = (name) => trust.rows.flatMap(rows).find((row) => text(find(row, "name")) === name);
 assert.equal(text(find(entry("belton-devbox"), "trust-absences")), "Usually away 00:20–06:00 daily (6 of the last 7 days)");
 const sleeper = find(entry("sleeper"), "trust-absences");
 assert.equal(text(sleeper), "Usually away 00:20–06:00 daily, away 12:00–13:00 daily (6 of the last 7 days, 4 of the last 5 days)");

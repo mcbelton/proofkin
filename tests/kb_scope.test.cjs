@@ -32,6 +32,8 @@ for (const button of ["#run-close", "#confirm-cancel"]) {
 }
 
 const toasts = [];
+/// What the page sent to change a scope, in order.
+const puts = [];
 const sandbox = Object.assign(loadApp({}), {
   document,
   Node,
@@ -42,13 +44,16 @@ const sandbox = Object.assign(loadApp({}), {
   SESSION_ENDED: "The session ended",
   UNREACHABLE: "The agent can't be reached",
   showAuthError: () => assert.fail("the agent refused the page's token"),
-  fetch: (p, options) => fetch(base + p, options),
+  fetch: (p, options) => {
+    if (options?.method === "PUT") puts.push([p, JSON.parse(options.body)]);
+    return fetch(base + p, options);
+  },
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
   state: {
     trusted: [{ name: "alice" }, { name: "bob" }],
     squads: [{ name: "any", built_in: true, members: [] }, { name: "devboxes", members: [{ name: "alice", online: true }] }],
   },
-  // How the page shows a topic's or skill's text is Write / Preview's concern (md_preview.test.cjs).
+  // How the page shows a topic's or skill's text is Edit / Preview's concern (md_preview.test.cjs).
   markdownShown: {
     topic: (text) => sandbox.el("div", { class: "md", text }),
     skill: (text) => sandbox.el("div", { class: "md", text }),
@@ -74,6 +79,18 @@ const error = () => $("#run-sharing-error");
 const radios = () => $("#run-sharing-body").querySelectorAll('input[type="radio"]');
 const checkedScope = () => radios().filter((r) => r.checked).map((r) => r.value);
 const chips = (id) => $(id).querySelectorAll("label").map((l) => l.textContent);
+/// What shows under the row: the chosen scope's hint, or the problem in its place.
+const said = () => box.querySelector(".sharing-said").children.filter((p) => !p.hidden && p.textContent).map((p) => p.textContent);
+const notice = () => $("#run-sharing-personal-notice");
+/// The picks that show under Named peers, through the filter.
+const shownPicks = () => box.querySelectorAll(".sharing-picks label").filter((l) => !l.hidden).map((l) => l.textContent);
+const HINTS = {
+  private: "No plan step's prompt gets it: only you have it.",
+  own: "Your own peers: your machines and your digital workers.",
+  peers: "Your own peers, and the peers and squads you pick.",
+  any: "Any peer a plan step goes to.",
+};
+const PICK_ONE = "Pick at least one peer or squad, or choose another scope.";
 const lineOf = (list, name) => $(list).querySelectorAll("button").find((b) => b.querySelector(".task-title")?.textContent === name);
 const badgeOf = (list, name) => lineOf(list, name).querySelector(".sharing-badge");
 /// What the line of `name` in `list` says beyond what it shows: its button is named by what it
@@ -113,6 +130,14 @@ async function pick(name) {
   const input = label.querySelector("input");
   input.checked = true;
   await fire(input, "change");
+}
+
+/// Types `words` in the filter of Named peers, and leaves it, as the browser fires both.
+async function filterBy(words) {
+  const filter = $("#run-sharing-filter");
+  filter.value = words;
+  await fire(filter, "input");
+  await fire(filter, "change");
 }
 
 /// Saves the Sharing box from its button: while it saves, the button is disabled and says so.
@@ -164,6 +189,16 @@ async function run() {
   assert.equal($("#run-sharing-personal").checked, false);
   assert.ok($("#run-sharing-body").querySelector(".sharing-named").hidden, "Named peers' picks show only for that scope");
 
+  // The scopes and Personal share one row, and only the chosen scope's line shows under it.
+  const row = box.querySelector(".sharing-row");
+  assert.ok(radios().every((r) => row.contains(r)) && row.contains($("#run-sharing-personal")), "one row has them all");
+  assert.deepEqual(said(), [HINTS.own]);
+  for (const scope of ["private", "any", "peers"]) {
+    await choose(scope);
+    assert.deepEqual(said(), [HINTS[scope]]);
+    assert.equal($(`#${radios().find((r) => r.value === scope).getAttribute("aria-describedby")}`).textContent, HINTS[scope]);
+  }
+
   // Named peers: the peers on the allowlist and the squads (not #any) to pick. None picked is
   // refused inline, sending nothing.
   await choose("peers");
@@ -176,11 +211,85 @@ async function run() {
   assert.equal(error().getAttribute("role"), "alert");
   assert.equal(sandbox.document.activeElement, $("#run-sharing-peers").querySelector("input"), "focus goes to the first pick");
   assert.equal((await raw("GET", "/api/scopes/topics/notes")).body.sharing.scope, "own", "nothing was sent");
+  assert.deepEqual(puts, []);
+
+  // The problem takes the hint's place, and the picks are marked with it, until another scope
+  // is chosen or one is picked.
+  const alice = $("#run-sharing-peers").querySelector("input");
+  assert.deepEqual(said(), [PICK_ONE]);
+  assert.equal(alice.getAttribute("aria-invalid"), "true");
+  assert.equal(alice.getAttribute("aria-describedby"), "run-sharing-error");
+  // It describes the chosen scope too, which gets the focus when there is none to pick; the
+  // others keep saying what they do.
+  const describes = () => Object.fromEntries(radios().map((r) => [r.value, $(`#${r.getAttribute("aria-describedby")}`).textContent]));
+  assert.deepEqual(describes(), { ...HINTS, peers: PICK_ONE });
+  await choose("own");
+  assert.deepEqual(said(), [HINTS.own]);
+  assert.deepEqual(describes(), HINTS);
+  assert.equal(alice.getAttribute("aria-invalid"), null);
+  await choose("peers");
+  assert.deepEqual(said(), [HINTS.peers], "not said again before it is checked again");
+  await fire(form(), "submit");
+  assert.deepEqual(said(), [PICK_ONE]);
+
+  // The filter narrows the list to the names its words are in, says when there are none, and
+  // is no edit: nothing hears of it, and Enter in it doesn't send the form.
+  const filter = $("#run-sharing-filter");
+  assert.equal(form().querySelector(`label[for="${filter.id}"]`).textContent, "Filter peers and squads");
+  let heard = 0;
+  for (const type of ["input", "change"]) runDialog.addEventListener(type, () => { heard += 1; });
+  await filterBy(" DEV ");
+  assert.deepEqual(shownPicks(), ["#devboxes"]);
+  assert.ok($("#run-sharing-peers").closest("fieldset").hidden, "a group with nothing to show goes too");
+  assert.deepEqual(said(), [PICK_ONE], "filtering doesn't answer the problem");
+  await fire(form(), "submit");
+  assert.equal(sandbox.document.activeElement, $("#run-sharing-squads").querySelector("input"), "focus goes to the first pick that shows");
+  await filterBy("nobody");
+  assert.deepEqual(shownPicks(), []);
+  assert.equal($("#run-sharing-filter-status").textContent, "No peer or squad matches.");
+  assert.equal($("#run-sharing-filter-status").getAttribute("role"), "status");
+  await fire(form(), "submit");
+  assert.equal(sandbox.document.activeElement, filter, "with none to pick, the filter gets the focus");
+  assert.equal(filter.getAttribute("aria-describedby"), "run-sharing-error", "and says what is missing");
+  assert.ok((await fire(filter, "keydown", { key: "Enter" })).defaultPrevented);
+  assert.equal(heard, 0);
+  await filterBy("");
+  assert.deepEqual(shownPicks(), ["@alice", "@bob", "#devboxes"]);
+  assert.equal($("#run-sharing-filter-status").textContent, "");
+
+  // Picked, a peer stays in the list whatever the filter says, and the picks are named.
+  await pick("@alice");
+  assert.deepEqual(said(), [HINTS.peers], "picked, the hint is back");
+  assert.equal(filter.getAttribute("aria-describedby"), null);
+  assert.equal(heard, 1, "a pick is an edit");
+  await filterBy("devb");
+  assert.deepEqual(shownPicks(), ["@alice", "#devboxes"]);
+  // Unpicked, it goes at once if the filter leaves it out, and the filter gets its focus; a
+  // row that matches stays, with its focus.
+  alice.focus();
+  alice.checked = false;
+  await fire(alice, "change");
+  assert.deepEqual(shownPicks(), ["#devboxes"]);
+  assert.equal(sandbox.document.activeElement, filter);
+  await filterBy("ali");
+  await pick("@alice");
+  alice.focus();
+  alice.checked = false;
+  await fire(alice, "change");
+  assert.deepEqual(shownPicks(), ["@alice"]);
+  assert.equal(sandbox.document.activeElement, alice);
+  await pick("@alice");
+  await filterBy("devb");
 
   // Picked, Save sharing gives it the scope: the box, the toast and the list say so.
-  await pick("@alice");
   await pick("#devboxes");
+  assert.equal($("#run-sharing-picked").textContent, "Picked: @alice, #devboxes");
+  await filterBy("nobody");
+  assert.deepEqual(shownPicks(), ["@alice", "#devboxes"]);
   await saving();
+  assert.deepEqual(puts, [["/api/scopes/topics/notes", { scope: "peers", peers: ["alice"], squads: ["devboxes"] }]]);
+  assert.equal(filter.value, "", "saved, the list is whole again");
+  assert.deepEqual(shownPicks(), ["@alice", "@bob", "#devboxes"]);
   assert.equal(error().textContent, "");
   assert.deepEqual((await raw("GET", "/api/scopes/topics/notes")).body.sharing,
     { scope: "peers", peers: ["alice"], squads: ["devboxes"], why: "chosen" });
@@ -194,9 +303,22 @@ async function run() {
   // Marking it personal picks Private, and saving makes it private until it gets another scope.
   const personal = $("#run-sharing-personal");
   assert.equal(personal.getAttribute("aria-describedby"), "run-sharing-personal-hint");
+  assert.equal(notice().getAttribute("role"), "status");
+  assert.equal(notice().textContent, "");
   personal.checked = true;
   await fire(personal, "change");
   assert.deepEqual(checkedScope(), ["private"], "marked personal, it is private");
+  assert.equal(notice().textContent, "Scope changed from Named peers to Private.");
+  assert.deepEqual(said(), [HINTS.private]);
+  assert.ok(box.querySelector(".sharing-named").hidden);
+  // Unmarked, it stays Private, with nothing to announce; so does marking it while Private.
+  personal.checked = false;
+  await fire(personal, "change");
+  assert.deepEqual(checkedScope(), ["private"]);
+  assert.equal(notice().textContent, "");
+  personal.checked = true;
+  await fire(personal, "change");
+  assert.equal(notice().textContent, "", "the scope didn't change");
   await saving();
   assert.deepEqual((await raw("GET", "/api/scopes/topics/notes")).body.sharing, { scope: "private", why: "personal", personal: true });
   assert.equal($("#run-sharing-now").textContent, "Private to you: no plan step gets it. You marked it personal: it stays private until you give it another scope.");
@@ -236,7 +358,9 @@ async function run() {
   await saving();
   personal.checked = true;
   await fire(personal, "change");
+  assert.equal(notice().textContent, "Scope changed from Any peer to Private.");
   await choose("any");
+  assert.equal(notice().textContent, "", "another scope chosen, it no longer holds");
   await saving();
   assert.deepEqual((await raw("GET", "/api/scopes/topics/notes")).body.sharing, { scope: "any", why: "chosen", personal: true });
 
@@ -247,6 +371,8 @@ async function run() {
   const missing = await raw("GET", "/api/scopes/topics/notes");
   assert.equal(missing.status, 404);
   assert.equal(error().textContent, missing.body.error);
+  assert.deepEqual(said(), [missing.body.error], "in the hint's place");
+  assert.deepEqual(describes(), { ...HINTS, own: missing.body.error });
   assert.deepEqual(checkedScope(), ["own"], "the choice is kept");
   assert.ok(!save().disabled, "it can be sent again");
   await fire($("#run-close"), "click");
@@ -274,6 +400,16 @@ async function run() {
   assert.equal($("#run-sharing-body").querySelector("form"), null);
   assert.equal($("#run-sharing-body").textContent, "Built-in and plugin skills go with every plan step that names them: only your own skills have a sharing scope.");
   await fire($("#run-close"), "click");
+
+  // Every change sent only what changed, in the words PUT /api/scopes/… takes.
+  assert.deepEqual(puts.slice(1), [
+    ["/api/scopes/topics/notes", { scope: "private", personal: true }],
+    ["/api/scopes/topics/notes", { scope: "any" }],
+    ["/api/scopes/topics/notes", { personal: false }],
+    ["/api/scopes/topics/notes", { scope: "any", personal: true }],
+    ["/api/scopes/topics/notes", { scope: "own" }],
+    ["/api/scopes/skills/house-style", { scope: "own" }],
+  ]);
 
   assert.equal(toasts.filter((t) => t.startsWith("error")).length, 0, `${toasts}`);
   console.log("ok: the Knowledge page shows each topic's and skill's scope and changes it, and only the owner can");

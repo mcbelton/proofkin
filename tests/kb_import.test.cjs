@@ -1,9 +1,10 @@
 // Cases for the Import from Microsoft 365 dialog's sizes and the knowledge list's "cut", run
 // by tests/ui.rs against a web UI whose Work IQ finds two General files: a long one first
-// (3,000 characters) and a short one. The Knowledge section and the import dialog of
-// ui/index.html on a small fake page (tests/fake-page.cjs), with the page's own code from
-// ui/app.js (openKbImport, submitKbImport, loadOps, api...) and the wiring it does when the
-// page starts, calling the real endpoints.
+// (3,000 characters) and a short one. The Knowledge section, the import dialog and the run
+// dialog of ui/index.html on a small fake page (tests/fake-page.cjs), with the page's own code
+// from ui/app.js (openKbImport, submitKbImport, loadOps, openTopic, the Sharing box, api...) and
+// the wiring it does when the page starts, calling the real endpoints. An import takes no
+// sharing: an imported topic's is changed in its Sharing box, with the picker New topic has.
 //
 //   node tests/kb_import.test.cjs http://127.0.0.1:PORT TOKEN
 const assert = require("node:assert/strict");
@@ -18,10 +19,12 @@ assert.ok(base && token, "usage: kb_import.test.cjs BASE_URL TOKEN");
 
 const ui = path.join(__dirname, "..", "ui");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
-const code = [statement("let kbImported"), statement("const KB_IMPORT_FIELDS =")];
+const code = [statement("let kbImported"), statement("const KB_IMPORT_FIELDS ="), statement("const andList ="), statement("let shownTopic")];
 code.push(slice('$("#kb-import-btn").addEventListener', 'onDialogReady("#pr-dialog"'));
 
 const toasts = [];
+/// What the page sent to change anything, in order: [method, path, body].
+const sent = [];
 const sandbox = Object.assign(loadApp({}), {
   document,
   Node,
@@ -32,10 +35,14 @@ const sandbox = Object.assign(loadApp({}), {
   SESSION_ENDED: "The session ended",
   UNREACHABLE: "The agent can't be reached",
   showAuthError: () => assert.fail("the agent refused the page's token"),
-  fetch: (p, options) => fetch(base + p, options),
+  fetch: (p, options) => {
+    if (options?.body) sent.push([options.method, p, JSON.parse(options.body)]);
+    return fetch(base + p, options);
+  },
   toast: (message, kind) => toasts.push(kind ? `${kind}: ${message}` : message),
-  state: {},
-  openTopic: () => assert.fail("no topic is opened here"),
+  state: { trusted: [{ name: "alice" }, { name: "bob" }], squads: [{ name: "devboxes", members: [] }] },
+  // How the page shows a topic's text is Edit / Preview's concern (md_preview.test.cjs).
+  markdownShown: { topic: (text) => sandbox.el("div", { class: "md", text }) },
   stamp: (ms) => new Date(ms).toISOString(),
   console,
   Intl,
@@ -43,6 +50,7 @@ const sandbox = Object.assign(loadApp({}), {
 mount(index, "section", 'class="runs-panel" aria-labelledby="health-h"');
 mount(index, "section", 'class="runs-panel" aria-labelledby="kb-h"');
 mount(index, "dialog", 'id="kb-import-dialog"');
+mount(index, "dialog", 'id="run-dialog"');
 // The fake page has no form reset: the browser's sets each field back to its value in the page.
 $("#kb-import-form").reset = function reset() {
   for (const field of this.querySelectorAll("input, textarea")) {
@@ -110,6 +118,36 @@ async function refused(input, says) {
   assert.equal(input.getAttribute("aria-invalid"), null);
 }
 
+/// Gives the imported topic `name` a Named peers scope in its Sharing box: the compact row, the
+/// filter, and what is sent.
+async function shareImported(name) {
+  await fire(line(name), "click");
+  const box = $("#run-sharing");
+  assert.ok($("#run-dialog").open && !box.hidden, `${name} opens with its sharing`);
+  const row = box.querySelector(".sharing-row");
+  const radios = row.querySelectorAll('input[name="run-sharing-scope"]');
+  assert.deepEqual(radios.map((r) => r.value), ["private", "own", "peers", "any"]);
+  assert.ok(row.contains($("#run-sharing-personal")), "Personal sits with the scopes");
+  assert.deepEqual(radios.filter((r) => r.checked).map((r) => r.value), [(await raw("GET", `/api/scopes/topics/${name}`)).body.sharing.scope]);
+  const change = async (input) => {
+    input.checked = true;
+    await fire(input, "change");
+  };
+  for (const r of radios) r.checked = false;
+  await change(radios.find((r) => r.value === "peers"));
+  const picks = () => box.querySelectorAll(".sharing-picks label").filter((l) => !l.hidden);
+  await change(picks().find((l) => l.textContent === "@bob").querySelector("input"));
+  $("#run-sharing-filter").value = "ali";
+  await fire($("#run-sharing-filter"), "input");
+  assert.deepEqual(picks().map((l) => l.textContent), ["@alice", "@bob"], "the match, and what is picked");
+  sent.length = 0;
+  await fire(box.querySelector("form"), "submit");
+  assert.equal($("#run-sharing-error").textContent, "");
+  assert.deepEqual(sent, [["PUT", `/api/scopes/topics/${name}`, { scope: "peers", peers: ["bob"], squads: [] }]]);
+  assert.equal(line(name).querySelector(".sharing-badge").textContent, "Named peers");
+  $("#run-dialog").close();
+}
+
 async function run() {
   await page.loadOps({ refresh: true });
   assert.equal(lines().length, 0);
@@ -136,6 +174,9 @@ async function run() {
   // says where and about how much wasn't kept, and the list shows "cut" next to the size.
   await importing();
   assert.equal(error.textContent, "");
+  assert.deepEqual(sent, [["POST", "/api/kb/import/workiq",
+    { topic: "cut-one", query: "the launch", from: "all", replace: false, max_chars: 1000, max_results: null }]],
+  "only the import is sent: it chooses no sharing");
   const said = result.textContent;
   assert.ok(said.startsWith("Imported cut-one: 1 result kept"), said);
   const cut = "Cut at 1,000 characters: the first result stops at \"[… cut here]\", and 1 more result was left out. "
@@ -173,6 +214,7 @@ async function run() {
   assert.ok(!about(line("whole")).includes("cut"));
   assert.ok(line("cut-one").querySelector(".badge.cut"), "the cut one still is");
   await fire($("#kb-import-cancel"), "click");
+  await shareImported("whole");
 
   // Asking for 1 result keeps the most relevant one, and says the rest were left out.
   await fill("first", null, "1");

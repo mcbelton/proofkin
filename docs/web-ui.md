@@ -228,7 +228,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   only its counts, as in "4/4 busy · 2 queued".
   If an older peer reports no work but still has a task of yours, it says "waiting".
   A paused peer shows "paused · finishing 2" (for example), then "paused" when it has
-  no work left. Hover to see who paused it; **Squads** shows the same state on each member.
+  no work left. Hover to see who paused it; **Squads** shows the same state under a squad's **Members**.
   Without control permission, a peer card's **Pause**/**Resume** affects only work this
   agent sends to that peer, and **Pause** is shown only if it can take work from this agent.
   With permission its **Availability** menu offers **Online**, **Paused**, **Offline when
@@ -252,17 +252,62 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   report no machine come last, under **Machine not reported**. The headings are real
   headings for screen readers, the chips are text (never colour alone) and their colours
   meet WCAG AA in both themes.
+
+  When the boss proposes other limits for a machine ([capacity](accounts-and-profiles.md#capacity)),
+  the proposal shows once, with its machine, never on each of its peers: under the machine's
+  heading here, and in the allowlist while that is sorted by **Machine**. It says what the boss
+  saw, then what changes and what that costs (*The machine then runs at most 5 tasks at once
+  (now up to 6)*).
+  - **Apply…** opens a dialog that names the machine and each agent it changes, with its limit
+    now and after, and the agents it leaves out, with why. Nothing changes until you choose
+    **Apply to 2 agents** there, and an agent that connects after the dialog opened isn't
+    asked. The card then says **Applied by you to office and office2**
+    once no agent is left to ask; otherwise it says which took it and which didn't,
+    with the reason, and **Apply…** asks only those left. Once the proposal is out of date for
+    them, the card says why, without **Apply…**.
+  - For an agent that doesn't let this one change its limits, the card gives the command to
+    run on its machine instead. With no agent to ask, there is no **Apply…**.
+  - **Dismiss** takes the proposal off.
 - **Allowlist**: add a peer by pasting their ticket (optionally letting them delegate, with an
   hourly limit and an access level: read only, edit files, or full, and with their GitHub
   account, which [pull request steps](pull-request-steps.md)
   ask to review), change what one may do or its GitHub account (**Change…**: it stays
   connected), or remove one; changes are saved to the profile's `peers.json` and take
-  effect at once (removed peers are disconnected). Peers on the allowlist may connect and
-  chat; one that may also run tasks on this agent's accounts says **Runs tasks here**, with
-  its access, hourly limit and folders. One that may run tasks, or ran some, also says what
-  its tasks used of this agent's accounts today and this month, and its caps; **Usage
-  caps…** on one that may run tasks sets them (see [What peers' tasks use of your
-  accounts](internet-p2p.md#peer-usage)).
+  effect at once (removed peers are disconnected). A new peer's defaults are said once, above
+  the list; **Choose others in Add peer…** opens the form that sets them for one peer.
+
+  The list has a compact row per peer, grouped by machine (#4448). Each group names its
+  machine once (**This machine · 01234567** first, **Machine not known** last), with how many
+  peers it has and how many are online; an offline peer stays with the machine it last
+  reported. In a group, digital workers come first, then your peers, then other people's. A
+  row says:
+  - whose the peer is, and whether it is held or paused;
+  - its state: *Connected · idle* or what it runs, *Offline since …*, or *Never seen*;
+  - what it may do: **Chat only**, or **Runs tasks:** with its access, hourly limit and
+    folders, and **M365** when it may receive Microsoft 365 content;
+  - only for a grant that differs from its default, **Modified:** with the value and its
+    **Reset**.
+
+  Over more than five peers, a toolbar finds one:
+  - **Filter by name**, and the chips **All**, **Connected**, **Offline**, **Runs tasks
+    here**, **Paused** (held ones too) and **Modified** (a grant differs from its default).
+    Each chip says how many peers it would show with what else is on. Connected and Offline
+    together show both; any others must all match.
+  - The total: *11 peers · 9 online*, or *3 of 11 peers · 1 online* while it filters.
+  - **Sort** by **Machine** (the groups), **Name** or **Last seen** (connected ones first).
+    The last two show one list, whose rows name their machine.
+  - **Clear** resets them all. When no peer matches, the list offers it too.
+
+  This browser remembers the filter, the chips and the sort, and live updates keep them. A
+  link to a peer that they hide clears them.
+
+  **Details** opens the rest under the row: each grant with where it comes from, its GitHub
+  account, its Microsoft 365 labels, what its tasks used of this agent's accounts today and
+  this month with its caps, when it is usually away, its typical check times, its machine's
+  readings and its entry's last change. **Change…** is on the row; **More…** holds
+  **Rename…**, **Caps…** (see [What peers' tasks use of your
+  accounts](internet-p2p.md#peer-usage)), **Pause** or **Resume**, **Machine limits…**,
+  **History…** and **Remove…**, which asks first. One that doesn't apply is off and says why.
 
   The feed reports a refused connection from an unknown peer once when it first tries
   after each agent start, then at most once an hour with a count of the retries. Choose
@@ -280,11 +325,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `unknown` (content without label information is never granted) and `off` (clearing the
   first box is how a peer gets none), saying why in the dialog's words rather than the
   CLI's, and the peer keeps the grant it had. **Change…** shows the peer's grant, and clearing
-  the first box removes it; adding a peer again without ticking it keeps the one it had. The
-  list shows a granted peer's grant ("M365: General, Public · Work IQ tools"); see the
-  [Security model](security-model.md).
-- **Rename…** on a connected peer's card or its allowlist entry sets the name this agent
-  shows for that peer, its *shown-as name* (#1890): *Office 2* for `belton-devbox`, say.
+  the first box removes it; adding a peer again without ticking it keeps the one it had. A
+  granted peer's row says **M365**, and its **Details** the grant ("M365: General, Public ·
+  Work IQ tools"); see the [Security model](security-model.md).
+- **Rename…** on a connected peer's card, or in **More…** on its allowlist row, sets the name
+  this agent shows for that peer, its *shown-as name* (#1890): *Office 2* for
+  `belton-devbox`, say.
   Only the owner can set it (like the rest of the web UI's API, `PUT
   /api/peers/{id}/shown-as` with `{"name"}` answers only your own session). It is kept in
   the profile under the peer's real name, each change is audited under that real name and
@@ -553,7 +599,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 
   The box is one bordered card. Its text box is 1 row when empty, grows with its text up to
   about 40% of the main pane, then scrolls inside itself, and shrinks back after you send.
-  In Chat, the footer holds **Write | Preview**, **?** and **Send** at the right, even at
+  In Chat, the footer holds **Edit | Preview**, **?** and **Send** at the right, even at
   390 px. **Ask an agent** adds **+** (attach) and, for model responders, **Look up context**.
   Images and documents you paste, drop or attach show as chips inside the
   card. Enter sends and Shift+Enter adds a line, as before. The hints that used to sit in rows of
@@ -1154,9 +1200,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   skills from before scopes keep **Any peer** (a new topic starts as **Own peers**) and that
   Microsoft 365 labels still apply on top. Open a topic or skill to change its scope under
   **Sharing** (`PUT /api/scopes/topics/{topic}` or `/api/scopes/skills/{name}`, only with
-  the page's access token): **Named peers** picks from the peers on your allowlist and your
-  squads, and **Personal** marks a topic personal, which makes it private until you give it
-  another scope. On an agent that runs other people's tasks, the knowledge their agents sent
+  the page's access token): the choices are in
+  [Seeing and changing a scope](knowledge-sharing.md#2-seeing-and-changing-a-scope). On an
+  agent that runs other people's tasks, the knowledge their agents sent
   waits under **Shared with this agent**, each topic and skill by its name, size and hash:
   **Keep selected** keeps the topics you check, under the names you give (asking first
   before it replaces one of yours), and the lesson this agent's memory held back from the
@@ -1164,24 +1210,44 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   [Sharing your knowledge with peers](knowledge-sharing.md) has the details.
   - **New topic**, beside **Import from Microsoft 365**, does what `proofkin kb add` does, and
     more. **Name** is checked as `kb add` checks it; a name that exists asks before it
-    replaces that topic, as an import's **Replace** does. The text comes from **Write**
-    (Markdown, with a preview),
-    **A file** (Markdown, text, PDF or Word, at most 10 MB, read as a
-    [stand-in](stand-in.md#a-topics-sources) file source is) or **A link** (a web page or a
-    GitHub file, fetched once under the stand-in's link rules: `http` or `https` only, never
-    a private, loopback or link-local address, at most 5 redirects, 2 MB and 30 seconds,
-    text only). Of a longer file or page it keeps the first 64,000 characters, and the topic
+    replaces that topic, as an import's **Replace** does. One row, **Write it**, **A file**
+    and **A link**, says where the text comes from, and the dialog keeps its height
+    whichever you choose:
+    - **Write it** is Markdown in a box that starts at about 8 lines and grows with its
+      text. **Edit** and **Preview** switch between the text and how it will look
+      (**Ctrl+Shift+P** too): headings show as headings, code has no ligatures, and a note
+      says that diagrams (Mermaid) show as code, not drawn as in Documents. One line under
+      the box has the Markdown hint on the left and the size on the right.
+    - **A file** (Markdown, text, PDF or Word, at most 10 MB, read as a
+      [stand-in](stand-in.md#a-topics-sources) file source is) is chosen in a drop area:
+      drop it there or press **Choose a file**. The area then shows the file's name and
+      size, with **Remove**.
+    - **A link** is a web page or a GitHub file, fetched once under the stand-in's link
+      rules: `http` or `https` only, never a private, loopback or link-local address, at
+      most 5 redirects, 2 MB and 30 seconds, text only.
+
+    Of a longer file or page it keeps the first 64,000 characters, and the topic
     ends with a line saying so. A file's or page's own front matter stays part of its text: it
     never becomes the topic's, so it can't mark the topic as a troubleshooting guide or as
     Microsoft 365 content; and neither replaces a topic from Microsoft 365, whose origin and
     labels it would remove. **Sharing** is **Own peers** unless you pick another scope or
-    **Personal**; a topic that is replaced keeps the sharing it has.
-    The dialog shows the size the topic will keep as you write it (a file's or a link's once
-    it is saved), and says when the topic, with the heading and the envelope a step's prompt
-    puts around it, is over the 24,000 characters a step's `context=` takes, so
-    `context=` leaves it out. Secrets are redacted
+    **Personal** (see [Seeing and changing a scope](knowledge-sharing.md#2-seeing-and-changing-a-scope));
+    a topic that is replaced keeps the sharing it has.
+    The text box, here and in **Edit**, starts at 8 lines and grows with the text to 60% of
+    the window's height, then scrolls. Beside its hint it shows the size the topic will keep
+    as you write it (a file's or a link's once it is saved), and it says when the topic, with
+    the heading and the envelope a step's prompt puts around it, is over the 24,000
+    characters a step's `context=` takes, so `context=` leaves it out. Secrets are redacted
     as `kb add` redacts them, and the topic keeps where its text came from: *added in the
     web UI*, the file's name or the link.
+
+    A field's problem replaces its hint while it stands, and is checked when you leave the
+    field and on **Save**; a field left empty waits for **Save**, as does **Named peers** with
+    none picked, checked again as you leave the sharing's fields; and nothing is checked on the
+    way to **Cancel**. When more than one field has a problem, the footer says how many
+    and links each (*2 problems: Name, Who gets it*); a link scrolls to its field. After
+    **Save**, the dialog stays with **Open topic**, **New topic** (an empty form for
+    another) and **Close**.
   - Topics another feature writes say so, and point to their own way to change them:
     `plan-lessons` and `owner-decisions` have their editors (above); a stand-in source's
     topic (`<topic>-source-N`) is replaced by its next refresh, so change it under the
@@ -1257,18 +1323,23 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   A2A client) hand work to your peers: turn it on or off, copy the addresses and ready-made
   client setups, show or replace the token ([Connect other agents](connect-other-agents.md)).
   Their tasks show up under **Tasks**, marked *asked by another agent*.
-- **Squads**: create, view (members, who is online, running tasks, what each runs), change
-  (**Change…**: who is in it) and remove squads. The squad dialog says what each peer would
-  take as a member (its providers with their default model and reasoning, and the folders
-  it shares with you, marked when they have a team plan), or why no step can go to it: an
-  agent that only delegates (no providers, no team plan) takes none, and the card marks it
-  **takes no steps**. A squad whose members all take none isn't saved.
-  The built-in **#any** comes first: every peer on your allowlist, with who is online. It
-  has no **Change…** or **Remove**, and **New squad** refuses the name `any`. A squad named
+- **Squads** (in **Settings › Peers and allowlist**, below the allowlist): one row for each
+  squad, with `#name`, its members' avatars with their online dots and how many there are (*4
+  members · 3 online*), and **Members**, **Edit…** and **Remove**. **Members** lists them under
+  the row, each once, with whether it is online and what it runs. **Edit…** changes who is in
+  it, and **New squad** creates one. The squad dialog says what each peer would take as a member
+  (its providers with their default model and reasoning, and the folders it shares with you,
+  marked when they have a team plan), or why no step can go to it: an agent that only delegates
+  (no providers, no team plan) takes none, and the row marks it **takes no steps**. A squad
+  whose members all take none isn't saved.
+  The built-in **#any** comes first and says *every peer on your allowlist*, with how many
+  there are and how many are online, and doesn't list them again. It
+  has no **Edit…** or **Remove**, and **New squad** refuses the name `any`. A squad named
   `any` saved before `#any` was built in says that it hides it, and offers only **Remove**.
-  Under each member, once an evidence run says, a short line says how long its checks
-  typically take by folder, and which last timed out (see
-  [Squads and plans](plans.md#squads-and-plans)).
+  A peer's **Typical check times**, a short line of how long its checks typically take by
+  folder and which last timed out, are in the peer's details in the allowlist (see
+  [Squads and plans](plans.md#squads-and-plans)), once for the peer however many squads it
+  is in, and in a tooltip on the member.
   Digital workers show their owner and role in the peer list.
 - **Waiting for your approval**: approval requests from plans (yours or teammates'), with
   what you're approving and Approve / Reject (a rejection needs a reason), and **Ask for
@@ -1440,7 +1511,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   without their brackets, lists, paragraphs; markup in the text stays text). A long prompt
   is cut at about four lines
   with a fade until **Show all**.
-- **Write / Preview**: in Chat and Lead, **Write | Preview** sits in the card's footer
+- **Edit / Preview**: in Chat and Lead, **Edit | Preview** sits in the card's footer
   with **Send** at the right. In a sign-off's note, **Add a skill** and the plan editor's
   **Describe** tab (both its goal and its **What should change?** note), it sits at the
   top left. It's one radio group, so screen readers announce which option is checked;
@@ -1448,7 +1519,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **Preview** shows
   the text in the box's place as it will look
   (a message in its bubble, a note as the audit log shows it, a skill without its front
-  matter, a task's text as its card shows it). **Ctrl+Shift+P** switches while the box,
+  matter, a task's text as its card shows it). `#` to `####` headings each have their own
+  size, and code keeps its characters (`-->` never turns into an arrow). A Mermaid diagram
+  shows as its code, and a note above the preview says so. **Ctrl+Shift+P** switches while the box,
   its preview or the switch has the focus; switching back keeps the text, the cursor and
   where the box was scrolled. The preview is in the tab order, so it can be scrolled and
   read by keyboard and screen reader. A short hint (under **?** in the composer) says what it
@@ -2675,6 +2748,20 @@ when it can't be undone, and that Escape and Cancel each close without doing any
 merge held. Rule 9 opens each form dialog: unchanged, Escape and its Cancel close it at once;
 changed, each asks "Discard …?" with **Keep editing** focused, Keep editing goes back to the
 field with the edit kept, and **Discard** closes it.
+The `kb-new-dialog-light` and `kb-new-dialog-dark` projects
+(`e2e/tests/kb-new-dialog.spec.mjs`, #4594) check Knowledge's **New topic** at 961 × 920: the
+empty form shows whole with nothing to scroll and its buttons covering none of it; its source
+is one row, moved through with the arrow keys, and no control is called just "Write"; the
+dialog's height stays within 16 px whichever source is chosen; and a file chosen with the
+keyboard or dropped on the area shows its name and size until **Remove**, while one dropped
+beside the area is neither chosen nor opened. They also check that a bad name says so in its
+hint's place as the field is left, and never holds up **Cancel**; that two problems on **Save**
+are counted in the footer, each link showing and focusing its field; that **Personal** says the
+scope became **Private**; the preview's heading sizes and its code without ligatures; and
+**New topic**, **Open topic** and **Close** once a topic is saved. The empty form's screenshots
+are attached to the test results as `new-topic-empty-961x920-light` and
+`new-topic-empty-961x920-dark`: in CI, they are in the HTML report of the `ux` workflow's
+`ux-report` artifact.
 The `recoverable-light` and `recoverable-dark` projects (`e2e/tests/recoverable.spec.mjs`)
 check an Undo and busy buttons (#2672, #2670) in Settings › Inbox, on agents of their own.
 **Remove** on a handler removes it at once, with no confirm; an **Undo** shows on the Inbox
@@ -2780,6 +2867,7 @@ npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
 npx playwright test --project page-scroll    # the page never scrolls past its panes, or behind a dialog
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
+npx playwright test --project kb-new-dialog-light --project kb-new-dialog-dark    # New topic's fit, file, messages and what follows Save
 npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
 npx playwright test --project inbox-settings-light --project inbox-settings-dark    # Inbox settings and Assigned work

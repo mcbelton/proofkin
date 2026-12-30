@@ -950,7 +950,7 @@ function buildSkillsPanel() {
   const cancel = el("button", { type: "button", class: "btn", hidden: true, onclick: () => endSkillEdit(true) }, "Cancel");
   const heading = el("h3", { id: "skill-form-h", text: "Add a skill" });
   const editing = el("p", { class: "small", id: "skill-editing", role: "status", hidden: true });
-  // The label names the text box, so the field comes first; then Write / Preview wraps the box.
+  // The label names the text box, so the field comes first; then Edit / Preview wraps the box.
   const instructions = field("Instructions (Markdown)", text);
   const preview = mdPreview.attach(text, { name: "the skill", shown: "skill" });
   tools.skillForm = { name, text, file, error, save, cancel, heading, editing, preview };

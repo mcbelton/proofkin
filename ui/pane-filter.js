@@ -39,6 +39,14 @@
 // Inbox's done-elsewhere requests show but count in none (#2892). A spec's `renamed`
 // ({ is: { ended: ["done", "failed"] } }) says which chips a value it no longer has stands for,
 // so an older link, or what the browser kept, doesn't hide what it showed (#4602).
+// A section with no find bar over it (Settings' allowlist, #4448) can ask for more:
+//   find: { label: "Filter by name", controls: "trust-list", text: (item) => … }
+// is a search field before the chips: only the items whose text has what is typed, in any case,
+// show. It is kept in the storage with the chips, not in the address, and Clear empties it. A
+// chip with `all: true` is on while no other is, and turns the others off. `counts: true` says
+// on each chip how many items it would show with what else is on, and `countText(shown, items)`
+// words the count, by the toolbar and in the status line, which then says each change of it,
+// also while nothing filters.
 "use strict";
 
 /** How long the list must settle before the status line says how much it shows. */
@@ -71,15 +79,16 @@ function paneFilterOpen(spec, param) {
   return typeof paneFilterGroup(spec, param)?.values === "function";
 }
 
-/** No chip on, and the first sort. */
+/** No chip on, the first sort and, for a spec with a `find`, nothing typed. */
 function paneFilterDefaults(spec) {
-  return { on: {}, sort: spec.sorts?.[0]?.value ?? "" };
+  return { on: {}, sort: spec.sorts?.[0]?.value ?? "", ...(spec.find ? { text: "" } : {}) };
 }
 
 /** `raw` as a state of `spec`'s toolbar: { on: { param: [values] }, sort }, with only the chips
  * the spec has (in its order, each once, a parameter without any left out; a value it renamed as
  * the chips it stands for), any value of an open parameter (each once, as given, up to
- * PANE_FILTER_OPEN_MAX), and a sort it has (else the default). */
+ * PANE_FILTER_OPEN_MAX), and a sort it has (else the default). A spec with a `find` has its
+ * `text` too. An `all` chip is never among those on. */
 function paneFilterClean(spec, raw) {
   const on = {};
   for (const param of paneFilterParams(spec)) {
@@ -89,16 +98,17 @@ function paneFilterClean(spec, raw) {
     const wanted = new Set(list);
     const values = paneFilterOpen(spec, param)
       ? [...new Set(list.filter((v) => v !== "" && v.length <= PANE_FILTER_OPEN_LEN))].slice(0, PANE_FILTER_OPEN_MAX)
-      : (spec.chips ?? []).filter((c) => (c.param ?? "is") === param && wanted.has(c.value)).map((c) => c.value);
+      : (spec.chips ?? []).filter((c) => !c.all && (c.param ?? "is") === param && wanted.has(c.value)).map((c) => c.value);
     if (values.length) on[param] = values;
   }
   const sort = (spec.sorts ?? []).some((s) => s.value === raw?.sort) ? raw.sort : paneFilterDefaults(spec).sort;
-  return { on, sort };
+  if (!spec.find) return { on, sort };
+  return { on, sort, text: typeof raw?.text === "string" ? raw.text.slice(0, PANE_FILTER_OPEN_LEN) : "" };
 }
 
-/** Whether a chip is on, so the section shows only some of its items. */
+/** Whether a chip is on or a text typed, so the section shows only some of its items. */
 function paneFilterActive(state) {
-  return Object.keys(state.on).length > 0;
+  return Object.keys(state.on).length > 0 || Boolean(state.text?.trim());
 }
 
 /** Whether `state` is `spec`'s defaults: nothing for Clear to reset. */
@@ -223,8 +233,8 @@ function paneFilterSave(storage, key, spec, state) {
 }
 
 /** The `items` `state` shows, in its sort's order: those that, for each parameter with a chip
- * on, match one of its chips that are on (have one of an open parameter's values). `items`
- * stays as it was. */
+ * on, match one of its chips that are on (have one of an open parameter's values), and whose
+ * text has what is typed. `items` stays as it was. */
 function paneFilterApply(spec, state, items) {
   const tests = Object.entries(state.on).map(([param, values]) => {
     if (paneFilterOpen(spec, param)) {
@@ -234,9 +244,22 @@ function paneFilterApply(spec, state, items) {
     const chips = (spec.chips ?? []).filter((c) => (c.param ?? "is") === param && values.includes(c.value));
     return (item) => chips.some((c) => c.test(item));
   });
+  const text = state.text?.trim().toLowerCase();
+  if (text && spec.find) tests.push((item) => spec.find.text(item).toLowerCase().includes(text));
   const shown = items.filter((item) => tests.every((test) => test(item)));
   const sort = (spec.sorts ?? []).find((s) => s.value === state.sort);
   return sort?.compare ? shown.sort(sort.compare) : shown;
+}
+
+/** How many of `items` each of `spec`'s chips would show, in their order, with what is typed and
+ * the chips of the other parameters that are on; an `all` chip, with what is typed alone. */
+function paneFilterChipCounts(spec, state, items) {
+  return (spec.chips ?? []).map((chip) => {
+    const on = chip.all ? {} : { ...state.on };
+    delete on[chip.param ?? "is"];
+    const left = paneFilterApply(spec, { on, text: state.text }, items);
+    return chip.all ? left.length : left.filter((item) => chip.test(item)).length;
+  });
 }
 
 /** The count by the toolbar: "3 of 41" while a chip filters, else "41". */
@@ -245,12 +268,14 @@ function paneFilterCount(shown, total, active) {
 }
 
 /** What the status line says of the list: "3 of 41 shown", "All 41 shown", "Nothing to show",
- * with the order when it isn't the default ("3 of 41 shown, oldest first"). */
-function paneFilterStatus(shown, total, active, sortLabel = null) {
+ * with the order when it isn't the default ("3 of 41 shown, oldest first"). `counted`, the
+ * section's own words for the count, replaces them while it shows any. */
+function paneFilterStatus(shown, total, active, sortLabel = null, counted = null) {
   const words = !total ? "Nothing to show"
-    : !active ? `All ${total} shown`
-      : !shown ? `None of ${total} shown. Clear shows them all.`
-        : `${shown} of ${total} shown`;
+    : counted && shown ? counted
+      : !active ? `All ${total} shown`
+        : !shown ? `None of ${total} shown. Clear shows them all.`
+          : `${shown} of ${total} shown`;
   return sortLabel && total ? `${words}, ${sortLabel.toLowerCase()}` : words;
 }
 
@@ -295,10 +320,17 @@ function paneFilterBar(spec, options = {}) {
     onclick: () => toggle(param, value),
   });
   const chips = (spec.chips ?? []).map((chip) => chipButton(chip.param ?? "is", chip.value, chip.label, chip.title));
+  const allChip = (spec.chips ?? []).findIndex((chip) => chip.all);
+  const find = spec.find
+    ? el("input", {
+      type: "search", id: `${id}-find`, maxlength: String(PANE_FILTER_OPEN_LEN), autocomplete: "off", spellcheck: "false",
+      "aria-controls": spec.find.controls, oninput: () => change({ ...state, text: find.value }),
+    })
+    : null;
   /** The open groups' chips, by parameter: { group, holder, buttons: Map(value → button) }. */
   const open = new Map();
   const sort = spec.sorts?.length
-    ? el("select", { id: `${id}-sort`, onchange: () => change({ on: state.on, sort: sort.value }) },
+    ? el("select", { id: `${id}-sort`, onchange: () => change({ ...state, sort: sort.value }) },
       spec.sorts.map((s) => el("option", { value: s.value, text: s.label })))
     : null;
   const count = el("span", { class: "count", id: `${id}-count` });
@@ -331,16 +363,19 @@ function paneFilterBar(spec, options = {}) {
     }
   } else if (chips.length) {
     chipNodes = [el("span", { class: "pane-filter-chips", role: "group", "aria-labelledby": `${id}-show` },
-      el("span", { class: "muted small", id: `${id}-show`, text: "Show only" }), chips)];
+      el("span", { class: "muted small", id: `${id}-show`, text: allChip < 0 ? "Show only" : "Show" }), chips)];
   }
-  const filters = Boolean(spec.chips?.length || spec.groups?.length);
+  const filters = Boolean(spec.chips?.length || spec.groups?.length || find);
   const node = el("div", { class: "pane-filter", id, role: "group", "aria-label": `${filters ? "Filter and sort" : "Sort"} ${spec.label}` },
+    find ? el("span", { class: "pane-filter-find" },
+      el("label", { class: "small", for: `${id}-find`, text: spec.find.label }), find) : null,
     chipNodes,
     sort ? el("span", { class: "pane-filter-sort" },
       el("label", { class: "small", for: `${id}-sort`, text: "Sort" }), sort) : null,
     count, clear, status);
 
-  /** What apply last saw: { shown, total }. */
+  /** What apply last saw: { shown, total }, with the spec's `words` for them and its chips'
+   * `counts` when it has them. */
   let last = null;
   /** What the status line last said, and whether a person's change must be said even so. */
   let said = "";
@@ -371,9 +406,16 @@ function paneFilterBar(spec, options = {}) {
   // Changes the controls' attributes and text only, never the nodes, so focus stays put.
   function draw() {
     for (const b of [...chips, ...[...open.values()].flatMap((o) => [...o.buttons.values()])]) {
-      const on = Boolean(state.on[b.getAttribute("data-param")]?.includes(b.getAttribute("data-chip")));
+      const on = b === chips[allChip] ? !Object.keys(state.on).length
+        : Boolean(state.on[b.getAttribute("data-param")]?.includes(b.getAttribute("data-chip")));
       if (b.getAttribute("aria-pressed") !== String(on)) b.setAttribute("aria-pressed", String(on));
     }
+    last?.counts?.forEach((n, i) => {
+      const text = `${spec.chips[i].label} (${n})`;
+      if (chips[i].textContent !== text) chips[i].textContent = text;
+    });
+    // Only when it differs: setting it moves the caret of who is typing.
+    if (find && find.value !== state.text) find.value = state.text;
     if (moreSummary) {
       const n = (spec.groups ?? []).filter((g) => g.more).reduce((sum, g) => sum + (state.on[g.param]?.length ?? 0), 0);
       const text = n ? `More filters (${n} on)` : "More filters";
@@ -383,8 +425,8 @@ function paneFilterBar(spec, options = {}) {
     // aria-disabled, not disabled: Clear keeps the focus it had once it has nothing to reset.
     clear.setAttribute("aria-disabled", String(paneFilterIsDefault(spec, state)));
     if (last) {
-      const text = last.server ? paneFilterServerCount(last.shown, last.total)
-        : paneFilterCount(last.shown, last.total, paneFilterActive(state));
+      const text = last.words ?? (last.server ? paneFilterServerCount(last.shown, last.total)
+        : paneFilterCount(last.shown, last.total, paneFilterActive(state)));
       if (count.textContent !== text) count.textContent = text;
     }
   }
@@ -396,9 +438,14 @@ function paneFilterBar(spec, options = {}) {
     const order = state.sort === paneFilterDefaults(spec).sort ? null
       : spec.sorts.find((s) => s.value === state.sort)?.label;
     const text = last.server ? paneFilterServerStatus(last.shown, last.total, active)
-      : paneFilterStatus(last.shown, last.total, active, order);
-    // A live update is said only while it filters, and only once what it shows changed.
-    if (!force && (!active || text === said)) return;
+      : paneFilterStatus(last.shown, last.total, active, order, last.words);
+    // A live update is said only once what it shows changed, and only while it filters, unless
+    // the section words its count: then what it first shows is noted, not said.
+    if (!force && (text === said || (!active && !last.words))) return;
+    if (!force && !active && !said) {
+      said = text;
+      return;
+    }
     force = false;
     said = text;
     status.textContent = text;
@@ -428,12 +475,17 @@ function paneFilterBar(spec, options = {}) {
   }
 
   function toggle(param, value) {
+    const all = spec.chips?.[allChip];
+    if (all && (all.param ?? "is") === param && all.value === value) {
+      change({ ...state, on: {} });
+      return;
+    }
     const values = state.on[param] ?? [];
     // A group's "any" chip replaces specific choices, and vice versa.
     const any = paneFilterGroup(spec, param)?.any;
     const next = values.includes(value) ? values.filter((v) => v !== value)
       : value === any ? [value] : [...values.filter((v) => v !== any), value];
-    change({ on: { ...state.on, [param]: next }, sort: state.sort });
+    change({ ...state, on: { ...state.on, [param]: next } });
   }
 
   // A link opened in this tab, or the address edited, sets the section's filters when it names
@@ -468,12 +520,14 @@ function paneFilterBar(spec, options = {}) {
       const counted = spec.counted ?? (() => true);
       last = server ? { shown: shown.length, total: options.total ?? null, server }
         : { shown: shown.filter(counted).length, total: items.filter(counted).length, server };
+      if (spec.countText) last.words = spec.countText(shown, items);
+      if (spec.counts) last.counts = paneFilterChipCounts(spec, state, items);
       openChips(options.server && options.offered ? [...options.offered, ...items] : items);
       draw();
       schedule();
       return shown;
     },
-    /** Clear: every chip off and the first sort, in storage and the address too. */
+    /** Clear: every chip off, nothing typed and the first sort, in storage and the address too. */
     clear() {
       if (paneFilterIsDefault(spec, state)) return;
       change(paneFilterDefaults(spec));

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TOPIC-EDITOR-PREVIEW",
+      "area": "web ui",
+      "claim": "A knowledge topic's text box (New topic and Edit topic, issue #4594) starts at 8 lines and grows with its text up to its preview's maximum height: with the stylesheet's field-sizing, or by its rows in a browser without it. Under it one line holds the Markdown hint and the size the topic will keep, both tied to the box with aria-describedby. In the preview, # to #### are headings, each level with a smaller font size than the one above it and none smaller than the text. Code in Markdown and the text boxes with the Edit / Preview switch turn ligatures off, so --> shows as three characters. When the text has a Mermaid block, a note at the top of the preview says that Mermaid diagrams show as code; a text without one, or that only shows how to write one, gets no note.",
+      "tests": [
+        "ui::a_topics_editor_grows_and_its_preview_shows_headings_code_and_a_diagram_note"
+      ]
+    }
+  ]
+}

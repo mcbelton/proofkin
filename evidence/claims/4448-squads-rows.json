@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SQUADS-ROWS-4448",
+      "area": "web UI",
+      "claim": "The Squads card in Settings › Peers and allowlist shows a compact row per squad (issue #4448): its name, its members' avatars with who is online, how many members it has and how many are online, and Members, Edit… and Remove, each with the squad in its accessible name. Members opens its members under the row, each once with its state and what it runs, and they are built only then. The built-in #any says it is every peer on the allowlist, with how many there are and how many are online, and doesn't list them again. A member's typical check times are in a tooltip on its name, which shows under the pointer and on keyboard focus and which Escape hides, and otherwise only in the peer's details on the allowlist, once per peer. When a live update draws the squads again, open ones stay open and the focus stays on its control. With no open invites, their heading, what it says and Invite a machine… share one line where they fit.",
+      "tests": [
+        "ui::a_squad_is_one_row_that_opens_to_its_members_and_check_times_show_once_per_peer"
+      ]
+    }
+  ]
+}
