@@ -775,7 +775,7 @@ function setUpKbNew() {
     $("#kb-new-dialog").close();
     return openTopic(name);
   });
-  $("#kb-new-dialog").addEventListener("close", () => $("#kb-new-btn").focus());
+  $("#kb-new-dialog").addEventListener("close", () => $("#kb-new-btn").focus({ preventScroll: true }));
 }
 
 /** Shows the whole New topic form (`stage` "form"), only its Sharing, for a topic saved without
@@ -1266,7 +1266,7 @@ async function showTopicAgain(topic) {
   if (!shows()) return;
   const back = document.activeElement === $("#run-edit-topic") || focusLost();
   showTopic(topic, res);
-  if (back) $("#run-edit-topic").focus();
+  if (back) $("#run-edit-topic").focus({ preventScroll: true });
 }
 
 /** Makes the Edit topic dialog's text box, once, and wires the dialog up. */
@@ -1282,7 +1282,7 @@ function setUpKbEdit() {
   form.hasUnsavedChanges = kbEditChanged;
   $("#kb-edit-reload").addEventListener("click", reloadKbEdit);
   $("#kb-edit-cancel").addEventListener("click", () => $("#kb-edit-dialog").close());
-  $("#kb-edit-dialog").addEventListener("close", () => $("#run-edit-topic")?.focus());
+  $("#kb-edit-dialog").addEventListener("close", () => $("#run-edit-topic")?.focus({ preventScroll: true }));
 }
 
 /** The Knowledge list's filter: the `words` typed, the `names` of the topics that have them all

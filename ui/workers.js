@@ -111,17 +111,22 @@ function renderWorkers() {
     return;
   }
   const focused = list.contains(document.activeElement) ? document.activeElement.id : "";
-  const takenFrom = focused.startsWith("worker-take-off-")
+  const takenFrom = /^worker-(?:take-off|share)-/.test(focused)
     ? document.activeElement.closest("li.worker").getAttribute("data-worker") : null;
   list.replaceChildren(...(workerState.list.length ? workerState.list.map(workerNode)
     : [el("li", { class: "empty" }, "Agents of yours that run on your sign-ins and take your tasks. ",
       el("strong", { text: "New worker" }), " creates one.")]));
   if (!focused) return;
+  // The same button drawn again: the page stays where it is, though the button is partly out of view.
+  const again = document.getElementById(focused);
+  if (again) {
+    again.focus({ preventScroll: true });
+    return;
+  }
   // A folder taken off takes its button with it: the focus goes on to the row's next one, or its
   // Edit…. The row of a deleted worker takes its focused button with it.
   const edit = takenFrom === null ? null : document.getElementById(`worker-edit-${takenFrom}`);
-  (document.getElementById(focused) ?? edit?.closest("li").querySelector(".worker-unshared button")
-    ?? edit ?? $("#add-worker-btn")).focus();
+  (edit?.closest("li").querySelector(".worker-unshared button") ?? edit ?? $("#add-worker-btn")).focus();
 }
 
 /// What worker `w`'s memory does, in words; "" for one without.
@@ -202,20 +207,68 @@ function takeOffKey(name, folder) {
   return `${name}/${folder}`;
 }
 
-/// The warning that worker `w` shares `folder` and its owner doesn't, with its Take it off, in
-/// the worker's row (`at`: "row") or its Edit… ("edit").
+/// Worker `w`'s MCP servers in `folder`, which its owner doesn't share, in words: each with its
+/// tools and what of it isn't offered now or, when its tasks go without all of it, that it isn't
+/// offered and `why`; "" for none.
+function workerFolderServersText(w, folder, why) {
+  return (w.mcp ?? []).filter((s) => s.folder === folder).map(({ server, tools, changes }) => {
+    const gone = w.mcp_gone?.find((g) => g.folder === folder && g.server === server);
+    if (gone?.all) return `${server}: not offered (${why})`;
+    const has = tools?.length ? tools.filter((tool) => !gone?.tools.includes(tool)).join(", ") : "every tool it has";
+    const may = changes && !gone?.changes ? ", and it may make changes" : "";
+    return `${server} (${has}${may}${gone ? `; ${workerServerGone(w, folder, server)}` : ""})`;
+  }).join("; ");
+}
+
+/// That only worker `w` shares `folder`, and what that means, with Take it off and Share it as
+/// yours…, in the worker's row (`at`: "row") or its Edit… ("edit"). It has no checkbox: Save
+/// keeps the folder and its MCP servers, which its Edit… lists.
 function workerUnsharedNode(w, folder, at) {
   const { busy = false, error = "" } = workerState.takeOffs.get(takeOffKey(w.name, folder.name)) ?? {};
   const text = busy ? "Taking it off…" : "Take it off";
+  const id = (action) => `worker-${action}-${at}-${w.name}/${encodeURIComponent(folder.name)}`;
+  const short = shortPath(folder.path);
+  const cut = short !== folder.path;
+  const other = workerState.folders.some((f) => f.name === folder.name);
+  const servers = workerFolderServersText(w, folder.name, `you don't share ${other ? "this folder" : folder.name}`);
   return el("div", { class: "note worker-unshared" },
-    el("span", {}, el("strong", { text: "Warning: " }),
-      `you don't share ${folder.name}: it shares it on its own (${folder.path})`),
-    el("button", {
-      type: "button", class: "btn small", id: `worker-take-off-${at}-${w.name}/${encodeURIComponent(folder.name)}`,
-      "aria-label": `${text}: ${folder.name}, from ${w.name}`, title: `${w.name} stops sharing it. Its files stay where they are`,
-      ...drawnBusy(busy), onclick: () => takeFolderOff(w.name, folder.name),
-    }, text),
+    el("p", { class: "worker-unshared-what" }, el("strong", { text: `Only ${w.name} shares ${folder.name}` }), " ",
+      el("span", { class: "mono", text: short, title: folder.path, "aria-hidden": cut ? "true" : null }),
+      cut ? el("span", { class: "visually-hidden", text: folder.path }) : null),
+    el("p", { class: "worker-unshared-why" }, `${other ? `Your ${folder.name} is another folder` : "It isn't one of your shared folders"}: ${w.name} can still use the files here, with its own access, and changes to your folders don't reach it.`),
+    at === "edit" && !w.release ? el("p", { class: "worker-unshared-servers" },
+      `${servers ? `MCP servers here: ${servers}` : "No MCP servers here"}. Save keeps the folder and its servers as they are.`) : null,
+    el("div", { class: "worker-unshared-actions" },
+      el("button", {
+        type: "button", class: "btn small", id: id("take-off"),
+        "aria-label": `${text}: ${folder.name}, from ${w.name}`, title: `${w.name} stops sharing it. Its files stay where they are`,
+        ...drawnBusy(busy), onclick: () => takeFolderOff(w.name, folder.name),
+      }, text),
+      el("button", {
+        type: "button", class: "btn small", id: id("share"), "aria-label": `Share it as yours…: ${folder.name}, from ${w.name}`,
+        title: "Opens the form that shares a folder, filled in. Nothing is shared until you confirm there",
+        disabled: busy || undefined, onclick: () => shareWorkerFolder(w.name, folder, at),
+      }, "Share it as yours…")),
     error ? el("p", { class: "form-error", role: "alert", text: error }) : null);
+}
+
+/// Opens the form that shares a folder (Get started's), filled in with `folder`, which only worker
+/// `name` shares. Its Edit… closes first, as its Cancel does: with changes not saved it asks, and
+/// kept open, it stays and no form opens.
+function shareWorkerFolder(name, folder, at) {
+  const share = () => startShareFolder(folder, name);
+  if (at === "row") {
+    share();
+    return;
+  }
+  const dialog = $("#worker-dialog");
+  dialog.addEventListener("close", share, { once: true });
+  $("#worker-cancel").click();
+  if (!dialog.open) return;
+  const asked = $("#confirm-dialog");
+  asked.addEventListener("close", () => {
+    if (asked.returnValue !== "ok") dialog.removeEventListener("close", share);
+  }, { once: true });
 }
 
 /// Runs `change`, which changes worker `name` and shows the answer, once the changes of it asked
@@ -644,9 +697,21 @@ function workerPicks(selector) {
   return [...document.querySelectorAll(`${selector} input:checked`)].map((i) => i.value);
 }
 
-/// The folders ticked, without the servers and tools ticked under them.
+/// The folders only the edited worker shares: they have no checkbox, and are kept.
+function workerKeptFolders() {
+  return [...document.querySelectorAll("#worker-folders [data-worker-kept]")].map((n) => n.getAttribute("data-worker-kept"));
+}
+
+/// The folders ticked, without the servers and tools ticked under them, and those kept.
 function workerFolderPicks() {
-  return [...document.querySelectorAll("#worker-folders input[data-worker-folder]:checked")].map((i) => i.value);
+  const ticked = [...document.querySelectorAll("#worker-folders input[data-worker-folder]:checked")].map((i) => i.value);
+  return [...ticked, ...workerKeptFolders()];
+}
+
+/// The MCP servers of the folders kept, as the worker has them.
+function workerKeptServers() {
+  const kept = workerKeptFolders();
+  return kept.length ? workerEdit.given.filter(({ folder }) => kept.includes(folder)) : [];
 }
 
 function renderWorkerProviders(picked = workerPicks("#worker-providers")) {
@@ -669,7 +734,7 @@ function renderWorkerProviders(picked = workerPicks("#worker-providers")) {
   const more = WORKER_PROVIDERS.filter((p) => p !== "copilot" && !signedIn.has(p));
   const terminal = more.length
     ? el("span", { class: "muted small" }, `To use ${more.map(providerLabel).join(" or ")}, sign ${workerState.profile} in from a terminal: `,
-      el("span", { class: "mono", text: `proofkin auth login ${more[0]} --profile ${workerState.profile}` }))
+      el("span", { class: "mono" }, ...wholeWords(`proofkin auth login ${more[0]} --profile ${workerState.profile}`)))
     : null;
   if (signedIn.has("copilot")) {
     if (terminal) box.append(terminal);
@@ -728,12 +793,14 @@ function shortPath(path, max = 36) {
 /// One line for each folder. A shortened path's whole one is its tooltip, the checkbox's
 /// description, and shown under the line while the keyboard is on the checkbox. `has`: the
 /// folders the edited worker has, whether `picked` or not. Under a ticked folder come the MCP
-/// servers it offers, with those of `given` (see workerGiven) ticked.
+/// servers it offers, with those of `given` (see workerGiven) ticked. A folder only the worker
+/// shares has no checkbox (see workerUnsharedNode), nor has the owner's own of its name: the worker
+/// can't have both.
 function renderWorkerFolders(picked = [], given = [], has = picked) {
   const shared = new Set(workerState.folders.map((f) => f.name));
   // A release's worker has its warnings in renderWorkerRelease: these checkboxes are hidden.
-  const warned = workerEdit && !workerEdit.start.release ? workerUnshared(workerEdit.start) : [];
-  const unshared = new Map(warned.map((f) => [f.name, f]));
+  const unshared = workerEdit && !workerEdit.start.release ? workerUnshared(workerEdit.start) : [];
+  const kept = (name) => unshared.some((f) => f.name === name);
   let count = 0;
   const choice = (name, about, whole = null) => {
     const servers = el("fieldset", { class: "worker-mcp", id: `worker-mcp-${count++}`, "data-worker-mcp": name, tabindex: "-1" });
@@ -747,21 +814,22 @@ function renderWorkerFolders(picked = [], given = [], has = picked) {
             onchange: (e) => renderWorkerServers(servers, e.currentTarget.checked, []),
           }),
           el("span", {}, el("strong", { text: name }), ...about)),
-        whole ? el("span", { class: "mono worker-folder-whole", id: whole.id, text: whole.path }) : null,
-        unshared.has(name) ? workerUnsharedNode(workerEdit.start, unshared.get(name), "edit") : null),
+        whole ? el("span", { class: "mono worker-folder-whole", id: whole.id, text: whole.path }) : null),
       servers,
     ];
   };
   const choices = [
-    ...workerState.folders.map((f, i) => {
+    ...workerState.folders.filter((f) => !kept(f.name)).map((f, i) => {
       const short = shortPath(f.path);
       const cut = short !== f.path;
       return choice(f.name, [` · at most ${(ACCESS_SHORT[f.max_access] ?? f.max_access).toLowerCase()} `,
         el("span", { class: "mono", text: short, title: cut ? f.path : null, "aria-hidden": cut ? "true" : null })],
       cut ? { id: `worker-folder-path-${i}`, path: f.path } : null);
     }),
-    ...has.filter((name) => !shared.has(name)).map((name) => choice(name,
-      unshared.has(name) ? [] : [el("span", { class: "muted small", text: " · you no longer share it" })])),
+    ...has.filter((name) => !shared.has(name) && !kept(name)).map((name) => choice(name,
+      [el("span", { class: "muted small", text: " · you no longer share it" })])),
+    ...unshared.map((f) => [el("div", { class: "worker-folder", "data-worker-kept": f.name },
+      workerUnsharedNode(workerEdit.start, f, "edit"))]),
   ];
   $("#worker-folders").replaceChildren(...(choices.length
     ? choices.flat()
@@ -833,9 +901,10 @@ function renderWorkerServers(box, picked, given) {
   const offers = workerOffers(folder);
   const servers = [...offers,
     ...has.filter((g) => !offers.some((o) => o.server === g.server)).map(({ server }) => ({ server, gone: true }))];
-  box.replaceChildren(el("legend", { text: `MCP servers in ${folder}` }), ...(servers.length
-    ? servers.map((offer) => workerServerNode(offer, has.find((g) => g.server === offer.server)))
-    : [el("span", { class: "muted small", text: "This folder offers no MCP servers." })]));
+  box.replaceChildren(...(servers.length
+    ? [el("legend", { text: `MCP servers in ${folder}` }),
+      ...servers.map((offer) => workerServerNode(offer, has.find((g) => g.server === offer.server)))]
+    : [el("legend", { class: "muted small", text: `${folder} offers no MCP servers` })]));
 }
 
 /// The choice of the server `offer`, with its tools and, where its folder offers them, Work IQ's
@@ -911,7 +980,7 @@ function workerServerNode(offer, has) {
     if (!server.checked) said.textContent = "";
     else if (!signIn.checked) {
       signIn.checked = true;
-      said.textContent = "“Uses your Work IQ sign-in”, below, is ticked too: this server needs it.";
+      said.textContent = "“Uses your Work IQ sign-in”, above, is ticked too: this server needs it.";
     }
   }
   return el("div", { class: "worker-server", "data-worker-server": offer.server },
@@ -924,9 +993,9 @@ function workerServerNode(offer, has) {
     changeChips);
 }
 
-/// The MCP servers ticked in the dialog, as the API takes them.
+/// The MCP servers ticked in the dialog, and those of the folders kept, as the API takes them.
 function workerServerPicks() {
-  return [...document.querySelectorAll("#worker-folders [data-worker-server]")]
+  const ticked = [...document.querySelectorAll("#worker-folders [data-worker-server]")]
     .filter((node) => node.querySelector("input[data-mcp-server]").checked)
     .map((node) => {
       const tools = [...node.querySelectorAll("input[data-mcp-tool]:checked")].map((i) => i.value);
@@ -938,6 +1007,7 @@ function workerServerPicks() {
         changes: Boolean(node.querySelector("input[data-mcp-changes]")?.checked),
       };
     });
+  return [...ticked, ...workerKeptServers()];
 }
 
 /// Says that saving other servers takes off those of worker `w`'s data folder, which the dialog
@@ -966,7 +1036,42 @@ function renderWorkerWorkiq(w) {
   ]));
 }
 
-/// The owner's skills (null when they couldn't be read), with those of worker `w` ticked. One it
+/// The role as one line of text, as it is kept: each line break typed or pasted is a space.
+function workerRoleText(text) {
+  return (text ?? "").replace(/\r\n|\r|\n/g, " ");
+}
+
+/// Says how long the role is, and gives it the lines its text takes.
+function drawWorkerRole() {
+  const role = $("#worker-role");
+  $("#worker-role-count").textContent = `${role.value.length} of 200 characters`;
+  sizeChatQuestion(role);
+}
+
+/// Shows the skills the filter's words are in, by name or description. The others are only hidden:
+/// what is ticked there stays ticked, and is saved.
+function filterWorkerSkills() {
+  const typed = $("#worker-skills-filter").value.trim();
+  const terms = typed.toLowerCase().split(/\s+/).filter(Boolean);
+  for (const row of $("#worker-skills").querySelectorAll("label")) {
+    const text = row.textContent.toLowerCase();
+    row.hidden = !terms.every((term) => text.includes(term));
+  }
+  countWorkerSkills();
+}
+
+/// Says how many skills are ticked and, while the filter hides some, how many show.
+function countWorkerSkills() {
+  const rows = [...$("#worker-skills").querySelectorAll("label")];
+  const ticked = rows.filter((row) => row.querySelector("input").checked).length;
+  const shown = rows.filter((row) => !row.hidden).length;
+  const typed = $("#worker-skills-filter").value.trim();
+  $("#worker-skill-count").textContent = `${ticked} of ${rows.length} ticked${!typed ? ""
+    : shown ? ` · ${shown} shown` : ` · No skill matches “${typed}”`}`;
+}
+
+/// The owner's skills (null when they couldn't be read), with those of worker `w` ticked and first.
+/// They keep their places while they are ticked and unticked, so the focus does too. One it
 /// has that isn't there any more shows too, so that it can be taken off, and one made private since
 /// says so, as it isn't followed.
 function renderWorkerSkills(w, skills) {
@@ -978,19 +1083,24 @@ function renderWorkerSkills(w, skills) {
     ...(skills ?? []).map((s) => ({ name: s.name, label: gone(s.name) ? `${s.name} (private)` : s.name, about: s.description })),
     ...picked.filter((name) => !known.has(name)).map((name) => ({ name, label: `${name}${missing(name)}` })),
   ];
+  choices.sort((a, b) => Number(picked.includes(b.name)) - Number(picked.includes(a.name)));
   const note = (text) => el("span", { class: "muted small", text });
   $("#worker-skills").replaceChildren(
-    ...choices.map(({ name, label, about }) => el("label", { class: "mcp-chip", title: about || null },
-      el("input", { type: "checkbox", value: name, checked: picked.includes(name) || undefined }), el("span", { text: label }))),
+    ...choices.map(({ name, label, about }) => el("label", { class: "check" },
+      el("input", { type: "checkbox", value: name, checked: picked.includes(name) || undefined }),
+      el("span", {}, el("strong", { text: label }), about ? " " : null, about ? note(about) : null))),
     ...(!skills ? [note("Your skills couldn't be read. Open this dialog again to pick from them.")]
       : choices.length ? [] : [note("None here yet.")]));
+  $("#worker-skills-find").hidden = !choices.length;
+  $("#worker-skills-filter").value = "";
+  filterWorkerSkills();
 }
 
 /// The factory's agents (null when they couldn't be read): one with an active release goes to its
-/// Deploy, which opens over this dialog, and any other says where it stands. The agent that the
-/// edited worker `w` runs is left out: what its release sets opens it.
-function renderWorkerAgents(w, agents) {
-  $("#worker-agents-hint").textContent = `Deploy makes a new worker named after the agent, with what its release sets.${w ? ` ${w.name} stays as it is.` : ""}`;
+/// Deploy, which opens over this dialog, and any other says where it stands. Only New worker has
+/// them, as a Deploy makes a worker of its own.
+function renderWorkerAgents(agents) {
+  $("#worker-agents-hint").textContent = "Deploy makes a new worker named after the agent, with what its release sets.";
   const about = (a) => {
     if (!a.active_version) return factoryStatus(a).text;
     const same = workerState.list.find((x) => x.name === a.name);
@@ -999,11 +1109,11 @@ function renderWorkerAgents(w, agents) {
         : ` · You have another worker named ${a.name}: Deploy is refused until you delete it`;
     return `Release ${a.active_version}${then}`;
   };
-  const shown = (agents ?? []).filter((a) => a.state !== "retired" && a.name !== w?.release?.agent);
+  const shown = (agents ?? []).filter((a) => a.state !== "retired");
   const note = (text) => el("li", { class: "muted small", text });
   $("#worker-agents").replaceChildren(...(!agents ? [note("Your factory agents couldn't be read. Open this dialog again to see them.")]
     : !agents.length ? [note("You have no factory agents yet: make one in Agent factory.")]
-      : !shown.length ? [note("You have no other factory agents to deploy.")]
+      : !shown.length ? [note("You have no factory agents to deploy.")]
         : shown.map((a) => el("li", { "data-agent": a.name },
           el("span", {}, el("strong", { text: a.name }), " ", el("span", { class: "muted small worker-agent-about", text: about(a) })),
           a.active_version ? el("button", {
@@ -1092,7 +1202,7 @@ async function openWorkerDialog(e, name = null) {
   const knowledge = name !== null && !state.knowledge ? loadOps().catch(() => {}) : null;
   // Null when they can't be read, which the dialog says too.
   const skills = readSkills().then((res) => res.skills ?? null).catch(() => null);
-  const agents = api("/api/factory/agents").then((res) => res.agents ?? null).catch(() => null);
+  const agents = name === null ? api("/api/factory/agents").then((res) => res.agents ?? null).catch(() => null) : null;
   try {
     await loadWorkers(true);
   } catch (err) {
@@ -1113,6 +1223,9 @@ async function openWorkerDialog(e, name = null) {
   prepareDialog("#worker-dialog");
   fillWorkerDialog(w, choices);
   $("#worker-dialog").showModal();
+  // Sized only once it shows; and where its last opening was scrolled to isn't kept.
+  drawWorkerRole();
+  for (const part of ["#worker-body", "#worker-skills"]) $(part).scrollTop = 0;
   const first = !w ? "#worker-name" : !w.release ? "#worker-role" : $("#worker-workiq-choice").hidden ? "#worker-start" : "#worker-workiq";
   $(first).focus();
 }
@@ -1135,14 +1248,17 @@ function fillWorkerDialog(w, { skills, agents }) {
   renderWorkerRelease(w);
   const deployed = Boolean(w?.release);
   for (const id of ["worker-role-field", "worker-providers-field", "worker-folders-field", "worker-skills-field"]) $(`#${id}`).hidden = deployed;
-  $("#worker-memory-field").hidden = !w || deployed;
-  $("#worker-role").value = w?.role ?? "";
+  const remembers = Boolean(w) && (workerMemoryText(w) !== "" || (w.memory?.retention_days ?? WORKER_RETENTION) !== WORKER_RETENTION);
+  $("#worker-memory-field").hidden = deployed || !remembers;
+  $("#worker-memory-none").hidden = !w || deployed || remembers;
+  $("#worker-agents-field").hidden = Boolean(w);
+  $("#worker-role").value = workerRoleText(w?.role);
   renderWorkerProviders(w?.providers ?? []);
   renderWorkerFolders(w?.folders ?? [], workerGiven(w));
   renderWorkerDataServers(w);
   renderWorkerWorkiq(w);
   renderWorkerSkills(w, skills);
-  renderWorkerAgents(w, agents);
+  if (!w) renderWorkerAgents(agents);
   $("#worker-lessons").value = w?.memory?.lessons ?? "";
   renderWorkerContext(w?.memory?.context ?? [], w?.memory?.lessons ?? "");
   $("#worker-retention").value = String(w?.memory?.retention_days ?? WORKER_RETENTION);
@@ -1161,8 +1277,8 @@ function workerChanges() {
   const same = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
   const changes = {};
   if (!start.release) {
-    const role = $("#worker-role").value.trim();
-    if (role !== (start.role ?? "").trim()) changes.role = role;
+    const role = workerRoleText($("#worker-role").value).trim();
+    if (role !== workerRoleText(start.role).trim()) changes.role = role;
     const providers = workerPicks("#worker-providers");
     if (!same(providers, start.providers)) changes.providers = providers;
     const folders = workerFolderPicks();
@@ -1223,6 +1339,14 @@ function workerProblems() {
   // An edit of something else isn't held up by what the worker has already.
   const signIn = !workerEdit || mcp || (workiq !== undefined && !workerEdit.start.release) ? workerSignInProblem() : null;
   if (signIn) problems.push(signIn);
+  // The agent takes only servers the owner's folders offer, in place of all the worker has.
+  const own = mcp ? workerKeptServers()[0]?.folder : undefined;
+  if (own !== undefined) {
+    problems.push({
+      field: "worker-folders-field",
+      text: `Changes to the MCP servers can't be saved while ${own}, which only ${workerEdit.start.name} shares, has servers: they would be lost. Take ${own} off first, or put the other servers back.`,
+    });
+  }
   if (providers && !providers.length) problems.push({ field: "worker-providers-field", text: "Pick what it runs." });
   if (memory.lessons && !WORKER_NAME.test(memory.lessons)) {
     problems.push({ field: "worker-lessons", text: "use only letters, digits, '-', '_' and '.' (not first)" });
@@ -1373,7 +1497,7 @@ async function submitWorker(e) {
   const skills = workerPicks("#worker-skills");
   // What is left out, the worker doesn't have.
   const body = JSON.stringify({
-    name, role: $("#worker-role").value, providers, folders, start_with_owner: $("#worker-start").checked,
+    name, role: workerRoleText($("#worker-role").value), providers, folders, start_with_owner: $("#worker-start").checked,
     ...($("#worker-workiq").checked ? { workiq: true } : {}),
     ...(mcp.length ? { mcp } : {}),
     ...(skills.length ? { skills } : {}),
@@ -1410,7 +1534,7 @@ onDialogReady("#worker-view-dialog", () => {
   dialog.addEventListener("close", () => {
     const more = document.getElementById(`worker-more-${workerView?.name}`);
     workerView = null;
-    (more ?? $("#add-worker-btn"))?.focus();
+    (more ?? $("#add-worker-btn"))?.focus({ preventScroll: Boolean(more) });
   });
 });
 onDialogReady("#worker-dialog", () => {
@@ -1423,7 +1547,33 @@ onDialogReady("#worker-dialog", () => {
     // The list may have been drawn again since: a worker's Edit… is found by its id.
     const edited = workerEdit && document.getElementById(`worker-edit-${workerEdit.start.name}`);
     workerEdit = null;
-    (workerOpener?.isConnected ? workerOpener : edited || $("#add-worker-btn"))?.focus();
+    // The page stays where it was behind the dialog, though its opener is partly out of view (#4551).
+    (workerOpener?.isConnected ? workerOpener : edited || $("#add-worker-btn"))?.focus({ preventScroll: true });
+  });
+  $("#worker-role").addEventListener("input", () => {
+    const role = $("#worker-role");
+    const text = workerRoleText(role.value);
+    if (text !== role.value) {
+      const at = role.selectionStart;
+      role.value = text;
+      role.setSelectionRange?.(at, at);
+    }
+    drawWorkerRole();
+  });
+  const filter = $("#worker-skills-filter");
+  // Filtering changes nothing of the worker: it isn't an edit to discard, nor is Enter in it a Save.
+  filter.addEventListener("input", (e) => {
+    e.stopPropagation();
+    filterWorkerSkills();
+  });
+  filter.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") e.preventDefault();
+  });
+  $("#worker-skills").addEventListener("change", countWorkerSkills);
+  $("#worker-memory-open").addEventListener("click", () => {
+    $("#worker-memory-none").hidden = true;
+    $("#worker-memory-field").hidden = false;
+    ($("#worker-context input") ?? $("#worker-lessons")).focus();
   });
   $("#worker-lessons").addEventListener("input", () => offerWorkerLessons());
   $("#worker-form").addEventListener("submit", submitWorker);

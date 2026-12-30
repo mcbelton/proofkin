@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "RESOLVED-BOT-THREADS-4455",
+      "area": "pull-requests",
+      "claim": "After a round resolved a review thread that a bot other than Copilot's review opened, only a newer reply by someone who can write to the repository makes the boss open it again and hold the merge (#4455), as it does for the rounds. Comments by bots and by people who can't write leave it resolved, and the boss merges. While GitHub doesn't say whether someone who commented can write, the boss doesn't merge.",
+      "tests": [
+        "pull_reviews::the_boss_merges_past_bots_and_readers_comments_on_a_resolved_scanners_thread"
+      ]
+    }
+  ]
+}

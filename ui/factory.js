@@ -2465,9 +2465,9 @@ async function refreshOpenFactoryAgent() {
   whenSettingsReady(() => {
     $("#factory-new-btn").addEventListener("click", () => openFactoryNew());
     $("#factory-find-btn").addEventListener("click", openFactoryFind);
-    $("#factory-new-dialog").addEventListener("close", () => $("#factory-new-btn").focus());
+    $("#factory-new-dialog").addEventListener("close", () => $("#factory-new-btn").focus({ preventScroll: true }));
     $("#factory-find-dialog").addEventListener("close", () => {
-      if (!$("#factory-agent-dialog").open && !$("#factory-new-dialog").open) $("#factory-find-btn").focus();
+      if (!$("#factory-agent-dialog").open && !$("#factory-new-dialog").open) $("#factory-find-btn").focus({ preventScroll: true });
     });
   });
   onDialogReady("#factory-new-dialog", () => {
@@ -2490,9 +2490,12 @@ async function refreshOpenFactoryAgent() {
       factoryState.open = null;
       const opener = factoryState.opener;
       // Back to its item's button; if that's gone, to the card's main action.
-      if (opener?.isConnected) opener.focus();
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
       else if (settingsTemplate()) $("#develop-factory-suggest")?.focus();
-      else (factoryAgentButton(factoryState.agent?.name ?? "") ?? $("#factory-new-btn")).focus();
+      else {
+        const back = factoryAgentButton(factoryState.agent?.name ?? "");
+        (back ?? $("#factory-new-btn")).focus({ preventScroll: Boolean(back) });
+      }
     });
     const tablist = $("#factory-agent-dialog [role=tablist]");
     tablist.addEventListener("click", (e) => {

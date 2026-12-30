@@ -328,6 +328,6 @@ function initBranchReview() {
     const back = opener?.isConnected ? opener
       : label ? [...document.querySelectorAll("#github button[aria-label]")].find((x) => x.getAttribute("aria-label") === label) : null;
     // Deleted: its line is gone, so focus goes to the card.
-    if (!$("#pr-dialog").open) (back ?? $("#github button"))?.focus();
+    if (!$("#pr-dialog").open) (back ?? $("#github button"))?.focus({ preventScroll: Boolean(back) });
   });
 }

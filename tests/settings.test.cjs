@@ -3427,7 +3427,7 @@ async function dialogsCases() {
   S.initSettings(win);
   go("#settings/standin");
   for (const id of ["chat-memory-model-dialog", "chat-memory-chars-dialog", "mark-handled-dialog",
-    "backlog-dialog", "backlog-settings-dialog", "backlog-item-dialog", "kb-new-dialog", "kb-edit-dialog"]) {
+      "reply-address-dialog", "backlog-dialog", "backlog-settings-dialog", "backlog-item-dialog", "kb-new-dialog", "kb-edit-dialog"]) {
     assert.ok(DIALOGS.includes(id), `${id} is among the guarded dialogs`);
     assert.equal($(`#${id}`).firstElementChild.localName, "template", `${id} waits for first use`);
   }
@@ -4432,9 +4432,11 @@ async function historyCases() {
   assert.equal(words(card().querySelector(".settings-history-when")), "Restored by you at 10:30 · web UI");
 
   // Close closes it, the focus back on History…, its card drawn again meanwhile.
+  document.scrolledTo = null;
   await fire($("#settings-history-close"), "click");
   assert.ok(!dialog.open);
   assert.equal(document.activeElement, card().querySelector("[data-history-open]"));
+  assert.equal(document.scrolledTo, null, "the page behind it stays where it was (#4551)");
 
   // The stand-in's History… lists each of its settings' changes, newest first, by name.
   const standinOpener = $("#standin-history [data-history-open]");

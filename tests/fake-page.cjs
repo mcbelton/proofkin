@@ -303,8 +303,11 @@ class Element extends Node {
   click() {
     return this.dispatchEvent(newEvent("click"));
   }
-  focus() {
+  // A plain focus() may scroll the page to its element, noted as `document.scrolledTo`; one with
+  // `preventScroll` never does.
+  focus(options) {
     document.activeElement = this;
+    if (!options?.preventScroll) document.scrolledTo = this;
   }
   showModal() {
     this.setAttribute("open", "");

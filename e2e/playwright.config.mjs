@@ -37,6 +37,10 @@ export default defineConfig({
     // How far the page itself scrolls (#3694): never past its panes.
     { name: "page-scroll", testMatch: /page-scroll\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "composer", testMatch: /composer-layout\.spec\.mjs/, use: { colorScheme: "light" } },
+    // New worker and Edit… of a digital worker (#4550), on a worker its own routes answer.
+    { name: "worker-dialog", testMatch: /worker-dialog-layout\.spec\.mjs/, use: { colorScheme: "light" } },
+    // A folder only a digital worker shares, in its row and its Edit… (#4549).
+    { name: "worker-row", testMatch: /worker-row-layout\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "light", testMatch: /screens\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "dark", testMatch: /(?:screens|composer-layout)\.spec\.mjs/, use: { colorScheme: "dark" } },
     // The confirm dialog's contract and closing a changed form (#2565, rules 8 and 9), with

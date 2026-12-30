@@ -114,10 +114,12 @@ async function ask(choose) {
   assert.match(words(dialog()), /The pull request then merges through the merge queue like any other\./);
   assert.equal(words($("#owner-merge-ok")), "Merge #7 as owner");
   assert.equal(document.activeElement, $("#owner-merge-cancel"), "it starts on Cancel: it leads to a merge");
+  document.scrolledTo = null;
   await fire($("#owner-merge-cancel"), "click");
   await clicked;
   assert.ok(!dialog().open);
   assert.equal(document.activeElement, merge, "Cancel returns focus to the approval button");
+  assert.equal(document.scrolledTo, null, "the page behind it stays where it was (#4551)");
   await ask(() => fire(dialog(), "keydown", { key: "Escape" }));
   assert.ok(!dialog().open, "Escape closes it");
   assert.deepEqual(requests, [], "a cancelled confirmation sends nothing");

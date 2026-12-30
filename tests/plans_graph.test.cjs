@@ -1634,8 +1634,10 @@ async function startCases() {
   assert.equal($("#confirm-body").textContent, "Plan 668 (Plan graph) waits for #1402 to merge and #1397 to merge. Start now drops those waits: its steps that haven't started run as soon as they can. Its steps already done or running stay as they are.");
   assert.equal($("#confirm-ok").textContent, "Start plan 668 now");
   assert.deepEqual(requests, [], "nothing is sent while it asks");
-  // Declined, it sends nothing, the focus back on Start now.
+  // Declined, it sends nothing, the focus back on Start now, which the view isn't scrolled to.
+  document.scrolledTo = null;
   await fire($("#confirm-cancel"), "click");
+  assert.equal(document.scrolledTo, null);
   await settle();
   assert.ok(!confirm.open && $("#plans-dialog").open);
   assert.deepEqual(requests, []);

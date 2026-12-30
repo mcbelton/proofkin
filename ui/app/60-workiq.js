@@ -145,7 +145,8 @@ function workiqCommand(command) {
 /** Focus goes to the card's `action` button, else its first, else its heading. */
 function focusWorkiq(action) {
   const box = $("#workiq");
-  (box.querySelector(`button[data-action="${action}"]`) ?? box.querySelector("button") ?? $("#workiq-h")).focus();
+  const back = box.querySelector(`button[data-action="${action}"]`);
+  (back ?? box.querySelector("button") ?? $("#workiq-h")).focus({ preventScroll: Boolean(back) });
 }
 
 /** Whether focus went nowhere (the control that had it was disabled or removed). */

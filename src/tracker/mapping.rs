@@ -397,7 +397,7 @@ fn names_tracker(plan: &Plan) -> bool {
 
 /// Who a GitHub tracker acts as.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum TrackerAccount {
+pub(crate) enum TrackerAccount {
     /// The account its repository was connected to on its host (`repo-accounts.json`).
     Kept(crate::repo_account::Connected),
     /// The profile's GitHub account, for a tracker on its host whose repository was connected
@@ -408,17 +408,26 @@ pub(super) enum TrackerAccount {
 /// The account a tracker in `repo` on `host` acts with: the one mapped to that repository on
 /// that host, else the profile's GitHub account when it is on that host.
 pub(super) fn tracker_account(profile: &Profile, host: &str, repo: &str) -> Result<TrackerAccount> {
-    if let Some(kept) = crate::repo_account::kept_github(profile, host, repo)? {
-        return Ok(TrackerAccount::Kept(kept));
-    }
-    match github_host(profile) {
-        Ok(own) if own.eq_ignore_ascii_case(host) => Ok(TrackerAccount::Profile),
-        _ => bail!(
+    account_on(profile, host, repo)?.with_context(|| {
+        format!(
             "{host}/{repo} has no account on {host}: connect it (proofkin repo connect), or map \
              it with an account: proofkin tracker link {host}/{repo} --repo <repository> \
              --account <login>"
-        ),
+        )
+    })
+}
+
+/// [`tracker_account`], or none when `repo` has no account on `host`. Asks no host.
+pub(crate) fn account_on(
+    profile: &Profile,
+    host: &str,
+    repo: &str,
+) -> Result<Option<TrackerAccount>> {
+    if let Some(kept) = crate::repo_account::kept_github(profile, host, repo)? {
+        return Ok(Some(TrackerAccount::Kept(kept)));
     }
+    let own = github_host(profile).is_ok_and(|own| own.eq_ignore_ascii_case(host));
+    Ok(own.then_some(TrackerAccount::Profile))
 }
 
 impl TrackerConfig {
@@ -619,7 +628,7 @@ fn project_hosts(
 /// `profile` recorded, else those its accounts and tracker mappings name it on, else the one
 /// host of all the repositories `known` that the run works in, which also settles several
 /// accounts and mappings.
-pub(super) fn first_hosts(
+pub(crate) fn first_hosts(
     profile: &Profile,
     slug: &str,
     peers: &[PeerInfo],

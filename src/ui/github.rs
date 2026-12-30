@@ -306,7 +306,11 @@ pub(super) async fn github_sign_in_new(
                 })
                 .await;
                 match used {
-                    Ok(Ok(_)) => report_flow(&shared, &flow),
+                    Ok(Ok(_)) => {
+                        report_flow(&shared, &flow);
+                        // Which projects' documents can be read.
+                        shared.broadcast_peers();
+                    }
                     Ok(Err(e)) => shared.system(
                         "warn",
                         format!(

@@ -279,13 +279,23 @@ Escape clears) and a table of contents per document. The documents come from one
   **Documents (n)** when it has some.
 - **A folder this agent shares**, read only. Each shared folder has a **Documents** button.
 - **A linked repository** at a branch or a pull request. In **Branch or pull request**, type a
-  branch's name or `#12`; empty means the branch it tracks. They are read through GitHub with
-  the profile's account. Each linked repository has a **Documents** button.
+  branch's name or `#12`; empty means the branch it tracks. They are read on the repository's
+  own GitHub host, with the account it uses there, as a project's are (below). Each linked
+  repository has a **Documents** button.
 - **A project's repositories** ([projects](plans.md#projects-an-app-of-several-repositories)): each
-  repository's documents under its `owner/repo/`, read through GitHub at the branch its link
-  tracks (else its default branch). Each project in Settings has a **Documents** button. A
-  repository it can't read, such as one on another host than the profile's GitHub host, is
-  named in the view's source line; the others still show.
+  repository's documents under its `owner/repo/`, read through GitHub on the repository's own
+  host, such as `corp.ghe.com`, with the account connected to that repository there
+  ([repository accounts](repository-accounts.md)), at the branch its link tracks (else its
+  default branch). Only a repository on the profile's GitHub host that is connected to no
+  account is read with the profile's. One the project names without a host is read on the
+  profile's host, unless it is known to be only on another. When a project names the same
+  `owner/repo` on two hosts, the documents of the one on another host than the profile's are
+  under `owner/repo@host/`. Each project in Settings has a **Documents** button. A repository
+  on another host with no account connected there is named in the view's source line with what
+  to do: connect one in Settings › GitHub and the tracker. One on Azure Repos is named too:
+  documents are read only from GitHub. The others still show. When none of a project's
+  repositories can be read, its row in Settings › GitHub and the tracker › Projects says why,
+  beside **Documents**.
 
 The view lists documents regardless of their total size, up to limits that only generated
 documentation should reach. It lists the first **5,000 documents** in reading order, and
@@ -371,14 +381,16 @@ answer nor the sandbox page includes the documents' full text. To show
 [review findings](#review-documents-with-a-model) right away, the agent reads
 `review/ai-review.md` when listing the documents if it is within the limit. When it can't be
 read, the documents are still listed and `findings_error` says why. `revisions` has the commit
-each GitHub repository (`owner/repo`) was read at.
+each GitHub repository (`host/owner/repo`) was read at, and `folders` the folder each of a
+project's repositories is listed under.
 
 The agent's page makes both calls with the UI token. The sandbox never gets the token.
 When the reader asks for a document, the page sends `POST /api/documents/open` with the
-same source, a listed `path` and the listing's `revisions`. The agent checks access again and
-returns the document's text, or its size and `too_large: true` without text. Documents from
-GitHub open at the listed commit, even after new commits; **Show documents** reads the latest
-again. Only the sandbox renders the text, which
+same source, a listed `path` and the listing's `revisions` and `folders`. The agent checks
+access again and returns the document's text, or its size and `too_large: true` without text.
+Documents from GitHub open at the listed commit, even after new commits, and a project's only
+from the repository they were listed from, even after its repositories or the profile's host
+changed; **Show documents** reads the latest again. Only the sandbox renders the text, which
 arrives as inert data that [ui/docs-reader.js](../ui/docs-reader.js) draws with
 [ui/markdown.js](../ui/markdown.js), so raw HTML stays text apart from the empty anchors
 above. Links to available documents are buttons, and links outside the list show their address
