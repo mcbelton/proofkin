@@ -61,6 +61,8 @@ pub(crate) struct PushFailed {
     why: String,
     /// Whether a later try pushes again by itself, as for any other call to GitHub.
     stop: Option<Stop>,
+    /// Whether the host refused the token or the account's access, whatever the commit.
+    access: bool,
 }
 
 impl PushFailed {
@@ -72,7 +74,17 @@ impl PushFailed {
             Some(_) => format!("{error:#}"),
             None => crate::runs::one_line(&format!("{error:#} {tried}")),
         };
-        Self { why, stop }
+        Self {
+            why,
+            stop,
+            access: access_refused(&format!("{error:#}")),
+        }
+    }
+
+    /// Whether GitHub refused the commit for what is in it, or for a reason that can't be told:
+    /// it could refuse the same commit each time, so only other work is sure to go through.
+    pub(crate) fn refuses_commit(&self) -> bool {
+        self.stop.is_none() && !self.access
     }
 
     /// The refusal on one line, without secrets.
@@ -88,6 +100,27 @@ impl fmt::Display for PushFailed {
 }
 
 impl std::error::Error for PushFailed {}
+
+/// Whether a push that failed with `said` was refused for its credentials or the account's
+/// access. A host that refuses those never looks at the commit: once it rejects the ref
+/// (secret scanning, a file over the size limit, a workflow file without the `workflow` scope),
+/// the reason is the commit's.
+fn access_refused(said: &str) -> bool {
+    const REFUSALS: [&str; 9] = [
+        "refused the token (401)",
+        "returned error: 401",
+        "returned error: 403",
+        "authentication failed",
+        "could not read username",
+        "could not read password",
+        "permission denied (publickey",
+        "write access to repository not granted",
+        "repository not found",
+    ];
+    let said = said.to_ascii_lowercase();
+    let denied = said.contains("permission to ") && said.contains(" denied to ");
+    !said.contains("[remote rejected]") && (denied || REFUSALS.iter().any(|why| said.contains(why)))
+}
 
 /// Whether a push failed because the branch moved since the round read its head: the round
 /// then looks at the new head, and no other token helps.
@@ -214,6 +247,9 @@ pub(crate) struct RetryRound {
     /// Why this CI fix runs its model though an earlier one only failed to push its checked
     /// commit (#4604): what became of that commit.
     pub(crate) lost_push: Option<String>,
+    /// What GitHub said when it refused an earlier round's commit itself (#4604): its model is
+    /// told.
+    pub(crate) refusal: Option<String>,
 }
 
 /// How many times a review round goes on for free after its base was merged in while it ran
@@ -407,6 +443,11 @@ pub(crate) struct Unpushed {
     /// Its round ended with the failed push, so a later try pushes exactly this commit: it
     /// takes no newer base and runs no model.
     pub(crate) ended: bool,
+    /// The branch the pull request was to merge into: the commit is for no other one.
+    pub(crate) base: Option<String>,
+    /// GitHub refused the commit itself ([`PushFailed::refuses_commit`]): no try pushes it
+    /// again, and the next one asked for runs the model, told why.
+    pub(crate) refused: bool,
 }
 
 /// What merging the latest commit of a pull request's base into the commit a round, or the
@@ -500,6 +541,13 @@ impl KeptRound {
         if lessons {
             return format!("Commit `{short}` wasn't pushed. {UNUSED}.");
         }
+        if self.refused() {
+            return format!(
+                "Commit `{short}` won't be pushed again: GitHub may refuse it for what is in it. \
+                 {UNUSED}: **{}** runs the model again, told what GitHub said.",
+                super::TRY_ANOTHER_ROUND
+            );
+        }
         let (replies, posts) = match self.replies.len() {
             0 => (String::new(), ""),
             1 => (" and its reply".to_owned(), " and posts the reply"),
@@ -516,7 +564,7 @@ impl KeptRound {
     }
 
     /// What the step waits for while its checked work, from `what`, isn't pushed because the
-    /// push failed. With `button`, the card's Try another round pushes it.
+    /// push failed. With `button`, it says what the card's Try another round does about it.
     pub(crate) fn push_wait(&self, what: &str, button: bool) -> String {
         let why = self.unpushed.as_ref().map_or("", |unpushed| &unpushed.why);
         let mut wait = format!(
@@ -524,12 +572,27 @@ impl KeptRound {
             self.short_tip()
         );
         if button {
-            wait += &format!(
-                "; {} pushes it again, without running the model",
-                super::TRY_ANOTHER_ROUND
-            );
+            let does = if self.refused() {
+                "runs the model again, told what GitHub said"
+            } else {
+                "pushes it again, without running the model"
+            };
+            wait += &format!("; {} {does}", super::TRY_ANOTHER_ROUND);
         }
         wait
+    }
+
+    /// Whether GitHub refused its commit itself, so that no later try pushes it.
+    pub(crate) fn refused(&self) -> bool {
+        let unpushed = self.unpushed.as_ref();
+        unpushed.is_some_and(|unpushed| unpushed.refused)
+    }
+
+    /// The branch its unpushed commit was made for, if the pull request now merges into another
+    /// one, `base`: a push would bring the first one's commits along.
+    pub(crate) fn retargeted(&self, base: Option<&str>) -> Option<&str> {
+        let made_for = self.unpushed.as_ref()?.base.as_deref()?;
+        (!self.pushed && base.is_some_and(|base| base != made_for)).then_some(made_for)
     }
 
     /// Whether a try only pushes this work again: its round ended because its push failed
@@ -782,6 +845,13 @@ impl RetryRound {
         let kept = self.kept.as_ref()?;
         let waits = !kept.posted() && kept.unpushed.is_some();
         kept.tip().filter(|_| waits).cloned()
+    }
+
+    /// What GitHub said of the round's commit when it refused the commit itself (#4604), not the
+    /// token or the account's access.
+    pub(crate) fn refused_commit(&self) -> Option<&str> {
+        let (_, unpushed) = self.unpushed()?;
+        unpushed.refused.then_some(unpushed.why.as_str())
     }
 
     /// `error`, which stopped a try before its push: the failure of that push too, if the try
@@ -1377,7 +1447,43 @@ mod tests {
             seen: Vec::new(),
             held: None,
             ended: false,
+            base: None,
+            refused: false,
         });
         assert!(retry.before_push(fetch()).is::<PushFailed>());
+    }
+
+    /// Issue #4604: a refusal of the token or of the account's access says nothing of the
+    /// commit, which a later try can push. One of the commit itself, or one that can't be told,
+    /// could come back each time. GitHub's connection says nothing of it either.
+    #[test]
+    fn only_a_refusal_of_the_commit_or_an_unclear_one_gives_the_commit_up() {
+        let gives_up = |said: &str| {
+            let error = anyhow::anyhow!("git push failed: {said}");
+            let failed = PushFailed::new(&error, "(couldn't get a fresh token: HTTP 401)");
+            failed.refuses_commit()
+        };
+        for access in [
+            "github.com refused the token (401): fatal: could not read Username",
+            "remote: Permission to acme/app.git denied to worker.",
+            "fatal: unable to access the repository: The requested URL returned error: 403",
+            "remote: Write access to repository not granted.",
+            "remote: Repository not found.",
+            "net/http: TLS handshake timeout",
+        ] {
+            assert!(!gives_up(access), "{access}");
+        }
+        for commit in [
+            "remote: error: GH013: Repository rule violations found for refs/heads/b.\n\
+             remote: - Push cannot contain secrets\n ! [remote rejected] b -> b (push declined \
+             due to repository rule violations)",
+            "remote: error: File big.bin is 120.00 MB; this exceeds GitHub's file size limit of \
+             100.00 MB\n ! [remote rejected] b -> b (pre-receive hook declined)",
+            " ! [remote rejected] b -> b (refusing to allow an OAuth App to create or update \
+             workflow `.github/workflows/ci.yml` without `workflow` scope)",
+            "something new",
+        ] {
+            assert!(gives_up(commit), "{commit}");
+        }
     }
 }

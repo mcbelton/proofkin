@@ -2124,8 +2124,9 @@ impl Inner {
                     .await;
                 // CI may have changed while the round waited for its slot (#2086).
                 let failing = match current_checks().await? {
-                    // A re-run can start between the poll and this recheck.
-                    AtSlot::Dropped(_, true) if retry.main.waiting() => queued.to_vec(),
+                    // A re-run can start between the poll and this recheck, or pass before a
+                    // checked commit is pushed again.
+                    AtSlot::Dropped(_, true) if retry.main.waiting() || resends => queued.to_vec(),
                     AtSlot::Failing(failing) => failing,
                     AtSlot::Dropped(note, same_head) => {
                         return Ok(CiWork::Dropped(note, same_head));
@@ -2620,10 +2621,24 @@ impl Inner {
                 if current.head.as_ref() != Some(tip) {
                     bail!("the pull request closed or its head changed while fixing CI");
                 }
+                // The next look at the pull request drops the commit, made for another base.
+                if kept.retargeted(current.base.as_deref()).is_some() {
+                    let why = "CI fix didn't push its kept commit: the pull request's base changed";
+                    statuses
+                        .set(&tip.commit, CommitStatus::Success, why)
+                        .await;
+                    return Ok(CiWork::Dropped(why.to_owned(), false));
+                }
                 if kept.commit.is_none() && current.base.as_deref() != base {
                     bail!("the pull request's base changed while fixing CI");
                 }
                 if kept.pushed {
+                    break;
+                }
+                // Comments since the failed push are the next round's: they change nothing in
+                // the commit this try pushes again, nor make its push a free one.
+                if resends {
+                    retry.updates.left = false;
                     break;
                 }
                 // This read can wait for GitHub too, and the push leases only the head: a merge
@@ -2634,8 +2649,7 @@ impl Inner {
                 if latest == retry.comments {
                     break;
                 }
-                let checked =
-                    !resends && matches!(retry.ci_instructions, CiInstructions::Checked { .. });
+                let checked = matches!(retry.ci_instructions, CiInstructions::Checked { .. });
                 if !retry.updates.take(1, checked) {
                     break;
                 }
@@ -2681,7 +2695,8 @@ impl Inner {
             let pushed = late.unwrap_or(commit).to_owned();
             if !kept.pushed {
                 let linked = (&repo, &mut creds);
-                self.push_kept(pulls, id, task_id, share, &tip.branch, linked, kept)
+                let branches = (tip.branch.as_str(), base);
+                self.push_kept(pulls, id, task_id, share, branches, linked, kept)
                     .await?;
             }
             let mut summary = kept.report.clone();
@@ -2910,12 +2925,13 @@ impl Inner {
         }
     }
 
-    /// Pushes a review round's or CI fix's checked work `kept` to the pull request's `branch`,
-    /// and gives the commit that is now its head. A push the host refuses goes once more, the
-    /// same commit with a fresh token (#4604): the round read `linked`'s token when it began,
-    /// and it can expire or be revoked while the model and the checks run. If that fails too,
-    /// or GitHub's connection does, which a later try answers, the round keeps the work
-    /// ([`PushFailed`]). A branch that moved is the caller's to look at ([`branch_moved`]), with
+    /// Pushes a review round's or CI fix's checked work `kept` to the pull request's branch,
+    /// which merges into the second of `branches`, and gives the commit that is now its head. A
+    /// push the host refuses goes once more, the same commit with a fresh token (#4604): the
+    /// round read `linked`'s token when it began, and it can expire or be revoked while the
+    /// model and the checks run. If that fails too, or GitHub's connection does, which a later
+    /// try answers, the round keeps the work ([`PushFailed`]), noting whether GitHub refused the
+    /// commit itself. A branch that moved is the caller's to look at ([`branch_moved`]), with
     /// the fresh token, which replaces `linked`'s.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn push_kept(
@@ -2924,10 +2940,11 @@ impl Inner {
         id: &EndpointId,
         task_id: u64,
         share: &Share,
-        branch: &str,
+        branches: (&str, Option<&str>),
         linked: (&Repo, &mut GithubCredentials),
         kept: &mut KeptRound,
     ) -> Result<String> {
+        let (branch, base) = branches;
         let (repo, creds) = linked;
         let (commit, late) = kept.ci_commits()?;
         let tip = late.unwrap_or(commit).to_owned();
@@ -2987,6 +3004,8 @@ impl Inner {
             seen: Vec::new(),
             held,
             ended,
+            base: base.map(str::to_owned),
+            refused: failed.refuses_commit(),
         });
         Err(failed.into())
     }
@@ -4969,7 +4988,18 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         // Said before the external content of the round's prompt, which nothing of ours follows.
         let docs_only = crate::evidence::DOCS_ONLY_GUIDANCE;
-        let guidance = format!("{guidance}\n{docs_only}");
+        let mut guidance = format!("{guidance}\n{docs_only}");
+        let refusal = retry
+            .refusal
+            .as_ref()
+            .filter(|_| matches!(work, PullTask::Ci(..) | PullTask::Reviews(..)));
+        if refusal.is_some() {
+            guidance += "\nAn earlier round's commit passed its checks, but GitHub refused its \
+                         push, maybe for what is in it, such as a secret, a file that is too \
+                         large or a workflow file. That commit isn't in this worktree. Do the \
+                         work again without what GitHub refused: the end of this prompt has what \
+                         it said.";
+        }
         let failed_check;
         let (asked, action, label) = match work {
             PullTask::Conflicts(merge) => {
@@ -5083,6 +5113,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     "review changes",
                 )
             }
+        };
+        let asked = match refusal {
+            Some(why) => {
+                let said = crate::boundary::wrap("GitHub refusal of the earlier push", why);
+                format!("{}\n\n{said}", asked.trim_end())
+            }
+            None => asked,
         };
         let attempts = 2;
         let mut asked_checks: Vec<String> =

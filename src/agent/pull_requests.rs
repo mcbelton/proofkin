@@ -314,6 +314,9 @@ enum ReviewEnd {
     HeadMoved(String),
     /// The pull request changed its base.
     Unanswered,
+    /// The pull request merges into another branch than the one the commit it was to push again
+    /// was made for (#4604): the next look at the pull request drops that commit.
+    Retargeted,
 }
 
 fn thread_updates(changed: usize, new: usize) -> String {
@@ -2163,6 +2166,7 @@ impl Inner {
                     share,
                     opened,
                     tip,
+                    now.base.as_deref(),
                     &ask.commit,
                     signed,
                     &mut rounds,
@@ -2249,19 +2253,35 @@ impl Inner {
                 );
                 last_wait.clear();
             }
-            rounds.drop_unpushed_ci(&head);
+            rounds.drop_unpushed_ci(&head, now.base.as_deref());
             rounds.drop_gone_ci(&share.path, &head).await;
             let ci_stalled = rounds.ci_needs_person(&head);
             let reserved = ci_retry.asked.is_some();
             let same_head = ci_retry.take(&head);
+            // A CI fix's push would move the head from under a review round's commit whose push
+            // failed (#4604): that commit goes first, unless no try pushes it again.
+            let review_unpushed = !ask.comments_off
+                && rounds
+                    .unpushed_review()
+                    .is_some_and(|kept| kept.head == head && !kept.refused());
             // A lessons repair has its own Address now action and round limit.
             let ci_asked = ci_stalled
+                && !review_unpushed
                 && ((same_head && rounds.can_ask_ci(&head))
                     || (retry_requested && ask.lessons.is_some()));
+            let ci_resends = rounds.resends_ci(&head, ci_asked);
             if reserved {
                 if !same_head || pushed.is_some() {
                     notice("Retry didn't start a CI fix: the pull request's head changed");
-                } else if !ci_asked || conflicting.is_some() || !now.checks_pending_or_failed {
+                } else if review_unpushed {
+                    notice(
+                        "Retry didn't start a CI fix: the last review round's commit has to be \
+                         pushed first",
+                    );
+                } else if !ci_asked
+                    || conflicting.is_some()
+                    || !(now.checks_pending_or_failed || ci_resends)
+                {
                     let actions = rounds.actions(&head, &now, ask.ci_off, false);
                     notice(&actions.reason(Ask::Retry));
                 }
@@ -2294,8 +2314,8 @@ impl Inner {
             if pushed.is_none()
                 && !ask.ci_off
                 && conflicting.is_none()
-                && (now.checks_pending_or_failed || main_wait.is_some())
-                && (rounds.can_fix_ci(&head) || ci_stalled)
+                && (now.checks_pending_or_failed || main_wait.is_some() || ci_resends)
+                && (ci_stalled || (rounds.can_fix_ci(&head) && !review_unpushed))
             {
                 // A job the step re-ran runs again until GitHub reports its
                 // re-run: the wait for checks names it, and a round fixes the other failed
@@ -2316,7 +2336,11 @@ impl Inner {
                         }
                         continue;
                     }
-                    Ok(Some(failed)) if main_wait.is_none() && failed.iter().all(rerun_pending) => {
+                    Ok(Some(failed))
+                        if main_wait.is_none()
+                            && !ci_resends
+                            && failed.iter().all(rerun_pending) =>
+                    {
                         if ci_asked {
                             notice("Retry didn't start a CI fix: no failed check needs a fix now");
                         }
@@ -2495,6 +2519,13 @@ impl Inner {
                         {
                             queued.extend_from_slice(retry.main.waiting_checks());
                         }
+                        // Nor does pushing a checked fix again wait for them to fail: it names
+                        // the checks its round fixed.
+                        if queued.is_empty()
+                            && let Some(retry) = rounds.ci_retries.get(&head)
+                        {
+                            queued.extend_from_slice(&retry.compared);
+                        }
                         let names: Vec<String> =
                             queued.iter().map(|check| check.name.clone()).collect();
                         if ci_stalled {
@@ -2507,6 +2538,7 @@ impl Inner {
                         let reruns = rounds.ci_reruns_on(&head);
                         let free_push_used = rounds.ci_free_push_used;
                         let lost_push = rounds.lost_ci_push(&head);
+                        let refusal = rounds.refused_ci().cloned();
                         let rounds = &mut *rounds;
                         let flakes = rounds.flakes.entry(head.clone()).or_default();
                         if ci_stalled {
@@ -2522,6 +2554,7 @@ impl Inner {
                         }
                         retry.ci_free_push_used = free_push_used;
                         retry.lost_push = lost_push;
+                        retry.refusal = refusal;
                         has_round |= retry.requested || retry.ci_repeat > 0;
                         if !has_round {
                             // Only its wait for main's fix brought it here.
@@ -2659,6 +2692,9 @@ impl Inner {
                             let unpushed =
                                 retry.unpushed().and_then(|(kept, _)| kept.tip().cloned());
                             rounds.note_ci_push(&head, unpushed);
+                            if pushed.is_some() {
+                                rounds.ci_pushed();
+                            }
                             if changed || !updates_main {
                                 rounds.end_ci(&head, stopped);
                             }
@@ -4022,6 +4058,7 @@ impl Inner {
         share: &Share,
         opened: &Opened,
         tip: &PullHead,
+        base: Option<&str>,
         original: &str,
         signed: &Evidence,
         rounds: &mut MaintenanceRounds,
@@ -4050,8 +4087,10 @@ impl Inner {
         };
         // A person's ask to push a commit that turns out unusable gets an ordinary round.
         let had_unpushed = rounds.unpushed_review().is_some();
-        rounds.drop_unpushed(&tip.commit, reviews);
+        rounds.drop_unpushed(&tip.commit, base, reviews);
         rounds.drop_gone(&share.path).await;
+        let asked = address.is_some() || (*retry_requested && had_unpushed);
+        rounds.give_up_refused(&tip.commit, reviews, asked);
         let exhausted = rounds.reviews_exhausted();
         let no_model = self
             .executor
@@ -4187,6 +4226,7 @@ impl Inner {
         let lost_push = (!goes_on)
             .then(|| rounds.lost_review_push(&tip.commit))
             .flatten();
+        let refusal = rounds.refused_review().cloned();
         let skipped = reviews
             .candidates
             .iter()
@@ -4289,6 +4329,7 @@ impl Inner {
             None => &[],
         };
         retry.review.granted |= !allow.is_empty();
+        retry.refusal = refusal;
         let watch = ReviewWatch {
             pulls,
             number: opened.number,
@@ -4338,6 +4379,7 @@ impl Inner {
                 rounds.move_review_retry(&pending, &tried);
                 return Ok(ReviewPoll::Restart);
             }
+            Ok(ReviewEnd::Retargeted) => return Ok(ReviewPoll::RefreshHead),
             Ok(
                 ended @ (ReviewEnd::BaseMerged | ReviewEnd::HeadMoved(_) | ReviewEnd::Unanswered),
             ) => {
@@ -4366,6 +4408,7 @@ impl Inner {
             Ok(ReviewEnd::Done(done)) => {
                 let done = *done;
                 *retry = RetryRound::default();
+                rounds.review_done();
                 tried.retain(|thread| !done.changes.left.skips(&thread.id));
                 change_note =
                     review_change_note(&done.changes, done.pushed.is_some(), !tried.is_empty());
@@ -4425,6 +4468,16 @@ impl Inner {
                     }
                     kept => kept.take(),
                 };
+                // A grant that waits for the kept work would ask for its push at each poll.
+                if push_failed.is_some()
+                    && let Some(files) = address.take().filter(|files| !files.is_empty())
+                {
+                    summary += &format!(
+                        "\n\nThe permission to change {} wasn't used, as this try only pushed the \
+                         kept commit: give it again once that commit is pushed or dropped.",
+                        conflicts_named(&files)
+                    );
+                }
                 if !allow.is_empty() {
                     summary += &format!(
                         "\n\nThe owner requested permission for this round to change {}.",
@@ -4922,6 +4975,9 @@ impl Inner {
             // The model's checked work is kept if a call to GitHub fails for a moment now: each is
             // made again a few times first, and a later try goes on with the work (#1588). The
             // merge's checks took their time too.
+            if kept.retargeted(status.base.as_deref()).is_some() {
+                return Ok(ReviewEnd::Retargeted);
+            }
             let retargeted = retry.review.head_moved && status.base.as_deref() != base;
             let checked = review_head(&mut wt, &repo, &creds, &verified, base, status, read)
                 .await
@@ -5045,7 +5101,7 @@ impl Inner {
                     id,
                     task_id,
                     share,
-                    &tip.branch,
+                    (&tip.branch, base),
                     (&repo, &mut creds),
                     kept,
                 );

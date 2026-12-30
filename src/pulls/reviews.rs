@@ -80,8 +80,9 @@ pub struct ReviewThreads {
     ci_asked: Vec<String>,
     /// The heads whose last CI fix stopped on a check deadline with another fix to follow.
     ci_next: HashMap<String, CiNext>,
-    /// The head and commit of the latest CI fix, if it ended because its push failed (#4604).
-    ci_unpushed: Option<(String, String)>,
+    /// The head and commit of each CI fix that ended because its push failed (#4604), since the
+    /// last one that counted or was pushed.
+    ci_unpushed: Vec<(String, String)>,
     ready: Vec<String>,
     /// The re-runs of cancelled checks' jobs the step saved in its comments, oldest first
     /// (#1717).
@@ -281,10 +282,11 @@ impl ReviewThreads {
                     }
                     policy = crate::signoff::policy_reason(refusal);
                     policy.as_str()
-                } else if let Some(refusal) = rounds.unpushed_on(thread) {
-                    push_failed.get_or_insert(refusal);
+                } else if let Some(failed) = rounds.unpushed_on(thread) {
+                    push_failed.get_or_insert(failed);
                     unpushed = format!(
-                        "A round's work on it passed its checks, but the push failed: {refusal}"
+                        "A round's work on it passed its checks, but the push failed: {}",
+                        failed.why
                     );
                     unpushed.as_str()
                 } else if let Some(new) = &reopened {
@@ -391,15 +393,13 @@ impl ReviewThreads {
                 },
             );
         }
-        if push_failed.is_some() {
-            actions.insert(
-                1,
-                PullAction::Retry {
-                    what: "Push the kept commit again and post its replies, without running the \
-                           model."
-                        .into(),
-                },
-            );
+        if let Some(failed) = push_failed {
+            let what = if failed.refused {
+                "Run the model again, told why GitHub refused the last round's commit."
+            } else {
+                "Push the kept commit again and post its replies, without running the model."
+            };
+            actions.insert(1, PullAction::Retry { what: what.into() });
         } else if others.retry {
             actions.push(PullAction::Retry {
                 what: "Ask for one more try at what else it waits for, besides the review threads."
@@ -1785,9 +1785,9 @@ impl ReviewThreads {
         self.ci_free_push_used |= free_push;
         let head = commit_marker(body, CI_MARKER);
         if let Some(unpushed) = unpushed_ci(body) {
-            self.ci_unpushed = Some(unpushed);
+            self.ci_unpushed.push(unpushed);
         } else if free_push || head.is_some() {
-            self.ci_unpushed = None;
+            self.ci_unpushed.clear();
         }
         if let Some(head) = head {
             self.ci_heads.push(head.to_owned());
@@ -2050,8 +2050,19 @@ pub(crate) struct MaintenanceRounds {
     unpushed_review: Option<String>,
     /// Why no later try can push such a commit, for the next round to say.
     lost_review: Option<String>,
+    /// What GitHub said when it refused the latest review round's commit itself, for the model of
+    /// the rounds after it until one is done.
+    refused_review: Option<String>,
     /// The head and commit of the latest CI fix, if its push failed.
     ci_unpushed: Option<(String, String)>,
+    /// The commits of CI fixes whose push failed, and how many came in a row since the last fix
+    /// that counted or was pushed. They spend no CI fix, so they have a limit of their own.
+    ci_unpushed_seen: HashSet<String>,
+    ci_unpushed_in_a_row: usize,
+    /// A CI fix's commit that no later try pushes, and why, for the next fix to say.
+    lost_ci: Option<(String, Lost)>,
+    /// As `refused_review`, for CI fixes, until one is pushed.
+    refused_ci: Option<String>,
     review_heads: HashSet<String>,
     tried: HashSet<String>,
     /// Latest comments already seen on open threads. A person can resolve one by hand.
@@ -2186,12 +2197,15 @@ impl MaintenanceRounds {
         self.ci_heads.extend(snapshot.ci_heads.iter().cloned());
         self.ci_repeats = self.ci_repeats.max(snapshot.ci_repeats);
         self.ci_free_push_used |= snapshot.ci_free_push_used;
-        if snapshot.ci_unpushed.is_some() {
-            self.ci_unpushed.clone_from(&snapshot.ci_unpushed);
+        for (head, commit) in &snapshot.ci_unpushed {
+            self.note_unpushed_ci(head, commit.clone());
         }
         self.ci_asked.extend(snapshot.ci_asked.iter().cloned());
         for (head, next) in &snapshot.ci_next {
-            if self.ci_retries.contains_key(head) || self.ci_fixes_left(head) == 0 {
+            if self.ci_retries.contains_key(head)
+                || self.ci_fixes_left(head) == 0
+                || self.ci_pushes_stalled()
+            {
                 continue;
             }
             let mut retry = RetryRound::default();
@@ -2333,6 +2347,16 @@ impl MaintenanceRounds {
 
     /// Whether the rounds leave a CI fix that runs its model on `head`, unasked.
     pub(crate) fn has_ci_round(&self, head: &str) -> bool {
+        self.has_ci_budget(head) && !self.ci_pushes_stalled()
+    }
+
+    /// Whether so many CI fixes in a row ran their model and couldn't be pushed (#4604) that the
+    /// next one waits for a person to ask for it.
+    fn ci_pushes_stalled(&self) -> bool {
+        self.ci_unpushed_in_a_row >= MAX_CI_ROUNDS
+    }
+
+    fn has_ci_budget(&self, head: &str) -> bool {
         self.loaded
             && !self.ci_heads.contains(head)
             && (self.review_heads.contains(head) || self.counts().fixes < MAX_CI_ROUNDS)
@@ -2409,8 +2433,10 @@ impl MaintenanceRounds {
 
     /// A person's Retry of the CI fix on `head`, which waits for a person: its record, asked
     /// for. Once the rounds are used up, it is that head's one (#1680). A fix whose push failed
-    /// keeps its checked work, for the next try to push (#4604).
+    /// keeps its checked work, for the next try to push (#4604), unless GitHub refused the
+    /// commit itself: then the next try runs the model, told why.
     pub(crate) fn ask_ci(&mut self, head: &str) -> &mut RetryRound {
+        self.give_up_refused_ci(head);
         let mut next = RetryRound::requested();
         if let Some(previous) = self.ci_retries.get(head) {
             next.failing_splits = previous.failing_splits;
@@ -2438,18 +2464,93 @@ impl MaintenanceRounds {
         Some(kept)
     }
 
-    /// Notes what the latest CI fix on `head` left: `commit`, if it couldn't push it.
-    pub(crate) fn note_ci_push(&mut self, head: &str, commit: Option<String>) {
-        self.ci_unpushed = commit.map(|commit| (head.to_owned(), commit));
+    /// Whether the next try on `head` only pushes a CI fix again whose push failed (#4604),
+    /// whatever the checks do by now: a person's Retry `asked` for it, or that Retry's own try
+    /// was put off.
+    pub(crate) fn resends_ci(&self, head: &str, asked: bool) -> bool {
+        self.ci_retries.get(head).is_some_and(|retry| {
+            if retry.done {
+                asked && retry.unpushed().is_some_and(|(kept, _)| !kept.refused())
+            } else {
+                retry.resends(head)
+            }
+        })
     }
 
-    /// Drops the checked CI fixes made on other heads than `head`: no push of them can
-    /// fast-forward it.
-    pub(crate) fn drop_unpushed_ci(&mut self, head: &str) {
+    /// Notes what the latest CI fix on `head` left: `commit`, if it couldn't push it.
+    pub(crate) fn note_ci_push(&mut self, head: &str, commit: Option<String>) {
+        match commit {
+            Some(commit) => self.note_unpushed_ci(head, commit),
+            None => self.ci_unpushed = None,
+        }
+    }
+
+    fn note_unpushed_ci(&mut self, head: &str, commit: String) {
+        if self.ci_unpushed_seen.insert(commit.clone()) {
+            self.ci_unpushed_in_a_row += 1;
+        }
+        self.ci_unpushed = Some((head.to_owned(), commit));
+    }
+
+    /// A CI fix was pushed, whether it counts or not: GitHub takes them again.
+    pub(crate) fn ci_pushed(&mut self) {
+        self.ci_unpushed_in_a_row = 0;
+        self.refused_ci = None;
+    }
+
+    /// What GitHub said of an earlier CI fix's commit when it refused the commit itself, for the
+    /// next one's model.
+    pub(crate) fn refused_ci(&self) -> Option<&String> {
+        self.refused_ci.as_ref()
+    }
+
+    /// Lets go of the CI fix on `head` if GitHub refused its commit itself (#4604).
+    fn give_up_refused_ci(&mut self, head: &str) {
+        let Some(retry) = self.ci_retries.get_mut(head) else {
+            return;
+        };
+        let Some(why) = retry.refused_commit().map(str::to_owned) else {
+            return;
+        };
+        if let Some(tip) = retry.unpushed_tip() {
+            self.lost_ci = Some((tip, Lost::Refused(why.clone())));
+        }
+        retry.kept = None;
+        self.refused_ci = Some(why);
+    }
+
+    /// Drops the checked CI fixes whose push failed (#4604) and that no later try can push: those
+    /// made on other heads than `head`, which they can't fast-forward, and those made to merge
+    /// into another branch than `base`, whose commits they may have.
+    pub(crate) fn drop_unpushed_ci(&mut self, head: &str, base: Option<&str>) {
         for (at, retry) in &mut self.ci_retries {
             if at != head && (retry.unpushed().is_some() || retry.resends(at)) {
+                if let Some(why) = retry.refused_commit() {
+                    self.refused_ci = Some(why.to_owned());
+                }
                 retry.kept = None;
             }
+        }
+        let Some(retry) = self.ci_retries.get(head) else {
+            return;
+        };
+        let from = retry.kept.as_ref().and_then(|kept| kept.retargeted(base));
+        let (Some(tip), Some(from), Some(to)) = (retry.unpushed_tip(), from, base) else {
+            return;
+        };
+        let (from, to) = (from.to_owned(), to.to_owned());
+        self.lost_ci = Some((tip, Lost::Retargeted { from, to }));
+        if let Some(why) = retry.refused_commit() {
+            self.refused_ci = Some(why.to_owned());
+        }
+        if retry.requested && !retry.done {
+            // The Retry that was to push it asks for the fix that replaces it.
+            let mut next = RetryRound::requested();
+            next.ci_repeat = retry.ci_repeat;
+            self.ci_retries.insert(head.to_owned(), next);
+        } else {
+            self.ci_retries.remove(head);
+            self.ci_asked.remove(head);
         }
     }
 
@@ -2478,7 +2579,12 @@ impl MaintenanceRounds {
         if commit == head || (at == head && self.ci_retries.get(head).is_some_and(holds)) {
             return None;
         }
-        Some(lost_push(commit, "CI fix", at != head))
+        let why = match &self.lost_ci {
+            Some((lost, why)) if lost == commit => why,
+            _ if at == head => &Lost::Gone,
+            _ => &Lost::Moved,
+        };
+        Some(lost_push(commit, "CI fix", why))
     }
 
     /// A check deadline stopped even the last try. Take the next budgeted fix on
@@ -2497,7 +2603,13 @@ impl MaintenanceRounds {
     pub(crate) fn ci_fix_wait(&self, head: &str, checks: &[String]) -> String {
         let short: String = head.chars().take(7).collect();
         let named = crate::worktree::conflicts_named(checks);
-        let budgets = self.budgets();
+        let mut budgets = self.budgets();
+        if self.ci_pushes_stalled() {
+            budgets += &format!(
+                "; {} CI fixes in a row couldn't be pushed",
+                self.ci_unpushed_in_a_row
+            );
+        }
         format!("a person to fix CI on `{short}`: {named} ({budgets})")
     }
 
@@ -2571,6 +2683,7 @@ impl MaintenanceRounds {
                 self.ci_repeats = self.ci_repeats.max(retry.ci_repeat);
             }
             self.record_ci(head);
+            self.ci_unpushed_in_a_row = 0;
         }
     }
 
@@ -2603,7 +2716,7 @@ impl MaintenanceRounds {
 
     pub(crate) fn ci_round(&self, head: &str) -> String {
         let mut counts = self.counts();
-        if self.has_ci_round(head) {
+        if self.has_ci_budget(head) {
             if self.review_heads.contains(head) {
                 counts.extra += 1;
             } else {
@@ -2665,28 +2778,47 @@ impl MaintenanceRounds {
     }
 
     /// Drops the work of review rounds whose push failed (#4604) once no later try can use it:
-    /// the head is neither the one it was made on nor its own commit, or none of its threads is
-    /// open in `current`. The next round says why it doesn't push that commit.
-    pub(crate) fn drop_unpushed(&mut self, head: &str, current: &ReviewThreads) {
+    /// the head is neither the one it was made on nor its own commit, the pull request merges
+    /// into another branch by now, `base`, or none of its threads is open in `current`. The next
+    /// round says why it doesn't push that commit.
+    pub(crate) fn drop_unpushed(
+        &mut self,
+        head: &str,
+        base: Option<&str>,
+        current: &ReviewThreads,
+    ) {
         let mut dropped = false;
         let mut lost = None;
+        let mut refused = None;
         self.review_retries.retain(|_, retry| {
             let Some(kept) = retry.kept.as_ref().filter(|kept| {
-                !kept.posted() && kept.unpushed.is_some() && (retry.done || kept.resends())
+                let ended = retry.done || kept.resends() || kept.retargeted(base).is_some();
+                !kept.posted() && kept.unpushed.is_some() && ended
             }) else {
                 return true;
             };
-            let on_head = kept.head == head || kept.tip().is_some_and(|tip| tip == head);
+            let landed = kept.tip().is_some_and(|tip| tip == head);
+            let on_head = kept.head == head || landed;
+            let retargeted = kept.retargeted(base).filter(|_| !landed);
             let open = |id: &str| {
                 let mut now = current.candidates.iter().chain(&current.replied);
                 now.any(|now| now.id == id)
             };
             let open = kept.replies.iter().any(|reply| open(&reply.thread.id));
-            dropped |= !(on_head && open);
-            if !on_head && open {
-                lost = kept.tip().map(|tip| lost_push(tip, "review round", true));
+            let stays = on_head && open && retargeted.is_none();
+            dropped |= !stays;
+            if !stays && open {
+                let why = match (retargeted, base) {
+                    (Some(from), Some(to)) if on_head => Lost::Retargeted {
+                        from: from.to_owned(),
+                        to: to.to_owned(),
+                    },
+                    _ => Lost::Moved,
+                };
+                lost = kept.tip().map(|tip| lost_push(tip, "review round", &why));
+                refused = retry.refused_commit().map(str::to_owned);
             }
-            on_head && open
+            stays
         });
         if dropped {
             self.unpushed_review = None;
@@ -2694,6 +2826,41 @@ impl MaintenanceRounds {
         if lost.is_some() {
             self.lost_review = lost;
         }
+        if refused.is_some() {
+            self.refused_review = refused;
+        }
+    }
+
+    /// Lets go of a review round's commit that GitHub refused for the commit itself (#4604), once
+    /// a person `asked` for a round, or a comment came that the round didn't see: the next one
+    /// runs the model, told why. After three rounds in a row that pushed nothing, only a person
+    /// starts it.
+    pub(crate) fn give_up_refused(&mut self, head: &str, current: &ReviewThreads, asked: bool) {
+        let unsettled = self.reviews_unsettled();
+        let found = self.review_retries.iter().find_map(|(key, retry)| {
+            let (kept, unpushed) = retry.unpushed()?;
+            let new = |thread: &ReviewThread| !unpushed.seen.iter().any(|id| id == thread.latest());
+            let again = asked || (!unsettled && current.candidates.iter().any(new));
+            let tip = kept.tip().filter(|tip| *tip != head)?;
+            (unpushed.refused && again).then(|| (key.clone(), tip.clone(), unpushed.why.clone()))
+        });
+        if let Some((key, tip, why)) = found {
+            self.review_retries.remove(&key);
+            self.unpushed_review = None;
+            self.refused_review = Some(why.clone());
+            self.lost_review = Some(lost_push(&tip, "review round", &Lost::Refused(why)));
+        }
+    }
+
+    /// What GitHub said of an earlier review round's commit when it refused the commit itself,
+    /// for the next one's model.
+    pub(crate) fn refused_review(&self) -> Option<&String> {
+        self.refused_review.as_ref()
+    }
+
+    /// A review round pushed its work, if any, and answered its threads.
+    pub(crate) fn review_done(&mut self) {
+        self.refused_review = None;
     }
 
     /// Drops the work of review rounds whose push failed (#4604) if the clone `repo` no longer
@@ -2707,7 +2874,7 @@ impl MaintenanceRounds {
             if crate::worktree::commit_gone(repo, &tip).await {
                 self.review_retries.remove(&key);
                 self.unpushed_review = None;
-                self.lost_review = Some(lost_push(&tip, "review round", false));
+                self.lost_review = Some(lost_push(&tip, "review round", &Lost::Gone));
             }
         }
     }
@@ -2721,8 +2888,8 @@ impl MaintenanceRounds {
         ended.next().map(|(kept, _)| kept)
     }
 
-    /// Why the push of the kept work that answers `thread` failed, if only that did.
-    fn unpushed_on(&self, thread: &ReviewThread) -> Option<&str> {
+    /// The failed push of the kept work that answers `thread`, if only that failed.
+    fn unpushed_on(&self, thread: &ReviewThread) -> Option<&super::maintenance::Unpushed> {
         self.review_retries
             .values()
             .filter_map(RetryRound::unpushed)
@@ -2730,7 +2897,7 @@ impl MaintenanceRounds {
                 let mut replies = kept.replies.iter();
                 replies.any(|reply| reply.thread.id == thread.id)
             })
-            .map(|(_, unpushed)| unpushed.why.as_str())
+            .map(|(_, unpushed)| unpushed)
     }
 
     /// Why a review round on `head` runs its model though an earlier one failed only to push
@@ -2740,7 +2907,7 @@ impl MaintenanceRounds {
             let commit = self.unpushed_review.as_ref().filter(|c| *c != head)?;
             let mut kept = self.review_retries.values().filter_map(|r| r.kept.as_ref());
             let held = kept.any(|kept| kept.tip() == Some(commit));
-            (!held).then(|| lost_push(commit, "review round", false))
+            (!held).then(|| lost_push(commit, "review round", &Lost::Gone))
         })
     }
 
@@ -2877,15 +3044,33 @@ impl MaintenanceRounds {
     }
 }
 
-/// Why the next `what` (a review round or a CI fix) can't push `commit`, whose checks passed
-/// but whose push failed (#4604): the branch moved on (`moved`), or this process or its clone
-/// doesn't have it.
-fn lost_push(commit: &str, what: &str, moved: bool) -> String {
+/// Why no later round pushes a commit whose checks passed but whose push failed (#4604).
+enum Lost {
+    /// The branch moved on.
+    Moved,
+    /// This process or its clone doesn't have it.
+    Gone,
+    /// The pull request merges into another branch than the one the commit was made for.
+    Retargeted { from: String, to: String },
+    /// GitHub refused the commit itself, saying this.
+    Refused(String),
+}
+
+/// Why the next `what` (a review round or a CI fix) can't push `commit`: it is `lost`.
+fn lost_push(commit: &str, what: &str, lost: &Lost) -> String {
     let short: String = commit.chars().take(7).collect();
-    let why = if moved {
-        "the branch moved since, so it can't go on top of it"
-    } else {
-        "its agent restarted, the step moved to another one, or the clone lost the commit"
+    let why = match lost {
+        Lost::Moved => "the branch moved since, so it can't go on top of it".to_owned(),
+        Lost::Gone => {
+            "its agent restarted, the step moved to another one, or the clone lost the commit"
+                .to_owned()
+        }
+        Lost::Retargeted { from, to } => {
+            let named = |name| crate::worktree::conflicts_named(std::slice::from_ref(name));
+            let (from, to) = (named(from), named(to));
+            format!("it was made to merge into {from}, and the pull request now merges into {to}")
+        }
+        Lost::Refused(why) => format!("GitHub may refuse it for what is in it ({why})"),
     };
     format!(
         "The last {what}'s commit `{short}`, whose push failed, can't be pushed again: {why}. \
@@ -4037,8 +4222,8 @@ mod tests {
     }
 
     /// Issue #4604: a review round whose push failed keeps its work though the round ended,
-    /// while the head is the one it was made on or its own commit and one of its threads is
-    /// open. Then it goes.
+    /// while the head is the one it was made on or its own commit, the pull request merges into
+    /// the same branch and one of its threads is open. Then it goes.
     #[test]
     fn a_review_rounds_unpushed_work_stays_while_a_later_push_can_use_it() {
         use crate::llm::Access;
@@ -4076,6 +4261,8 @@ mod tests {
                     seen: Vec::new(),
                     held: None,
                     ended: false,
+                    base: Some("main".to_owned()),
+                    refused: false,
                 }),
             });
             rounds.start(&[&fix], None, false);
@@ -4086,16 +4273,18 @@ mod tests {
             ..ReviewThreads::default()
         };
         let closed = ReviewThreads::default();
-        for (now, threads, stays) in [
-            (&head, &open, true),
-            (&commit, &open, true),
-            (&other, &open, false),
-            (&head, &closed, false),
+        for (now, base, threads, stays) in [
+            (&head, Some("main"), &open, true),
+            (&head, None, &open, true),
+            (&head, Some("release"), &open, false),
+            (&commit, Some("release"), &open, true),
+            (&other, Some("main"), &open, false),
+            (&head, Some("main"), &closed, false),
         ] {
             let mut rounds = ended();
-            rounds.drop_unpushed(now, threads);
+            rounds.drop_unpushed(now, base, threads);
             let kept = rounds.review_retry(&[&fix]).unpushed().is_some();
-            assert_eq!(kept, stays, "on {now}");
+            assert_eq!(kept, stays, "on {now}, into {base:?}");
         }
     }
 
@@ -4191,6 +4380,54 @@ mod tests {
         let mut rounds = MaintenanceRounds::default();
         rounds.sync(&read);
         assert_eq!(rounds.lost_ci_push(&moved), None, "a later fix ended");
+    }
+
+    /// Issue #4604: two CI fixes in a row whose push failed stop the automatic ones, on any head
+    /// and also after a restart, and the wait says so. Another failed push of the same commit
+    /// adds nothing, and neither does reading the comments again. A person can still ask for a
+    /// fix, and one that is pushed or counts starts the count over.
+    #[test]
+    fn two_unpushed_ci_fixes_in_a_row_stop_the_automatic_ones() {
+        let (head, next, later) = ("a".repeat(40), "d".repeat(40), "e".repeat(40));
+        let (first, second) = ("b".repeat(40), "c".repeat(40));
+        let failed = |head: &str, commit: &str| {
+            let marker = super::ci_unpushed_marker(head, commit);
+            format!("CI needs a person.\n\n{marker}")
+        };
+        let mut read = ReviewThreads::default();
+        read.read_ci_round(&failed(&head, &first));
+        read.read_ci_round(&failed(&head, &first));
+        let mut live = MaintenanceRounds::default();
+        live.sync(&read);
+        live.sync(&read);
+        assert!(live.has_ci_round(&next));
+
+        live.note_ci_push(&next, Some(second.clone()));
+        read.read_ci_round(&failed(&next, &second));
+        let mut restored = MaintenanceRounds::default();
+        restored.sync(&read);
+        for rounds in [&mut live, &mut restored] {
+            rounds.sync(&read);
+            assert!(!rounds.has_ci_round(&next) && !rounds.can_fix_ci(&next));
+            assert_eq!(rounds.budgets(), "review rounds 0 of 3, CI fixes 0 of 2");
+            let wait = rounds.ci_person_wait(&next, &["test".to_owned()]);
+            assert!(
+                wait.contains("2 CI fixes in a row couldn't be pushed"),
+                "{wait}"
+            );
+            assert!(rounds.can_ask_ci(&next));
+            rounds.ask_ci(&next);
+            assert!(rounds.can_fix_ci(&next) && !rounds.can_fix_ci(&later));
+
+            rounds.ci_pushed();
+            rounds.sync(&read);
+            assert!(rounds.can_fix_ci(&later));
+        }
+
+        read.read_ci_round(&ci_marker(&next, 0, false));
+        let mut rounds = MaintenanceRounds::default();
+        rounds.sync(&read);
+        assert!(rounds.can_fix_ci(&later), "one counted since");
     }
 
     /// A stopped try that handed on only edits is found by the threads those were for, though

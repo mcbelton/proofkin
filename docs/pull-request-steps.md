@@ -175,8 +175,30 @@ ship after ok pr @alice:shop
   pushes the review round's commit again by itself, up to three failed rounds in a row; the next
   round takes the new comment. Without one, no push starts by itself.
 
+  While a review round's commit waits for its push, no CI fix starts on that head: its push
+  would move the branch from under the commit. Once asked for, the push of a CI fix's commit
+  goes ahead even if the failed check passes on a re-run meanwhile. It takes no comments made
+  since the failed push, which are left to the next round, and still counts as one CI fix.
+
+  **Only a commit refused for the sign-in or the account's access is pushed again**, a 401 or
+  403 say. If GitHub refuses the commit for what is in it (a secret that push protection finds,
+  GH013, a file over the size limit, or a workflow file with a token that lacks the `workflow`
+  scope), or the reason can't be told, it could refuse that commit each time. The card then says
+  that **Try another round** runs the model again. That round, **Address review comments** or a
+  new review comment lets the commit go and starts the model with GitHub's refusal in its prompt.
+
+  **A grant isn't kept for later.** If **Address review comments** allows files while a commit
+  waits for its push, and that push fails too, the round's comment says that the permission
+  wasn't used: give it again once the commit is pushed or dropped.
+
+  **CI fixes that can't be pushed have a limit.** After two in a row, on any of the pull
+  request's heads and also after a restart, the next one waits for a person (`2 CI fixes in a row
+  couldn't be pushed`). **Try another round** still starts one, and a fix that is pushed starts
+  the count over.
+
   An ordinary round, with its model, runs instead if the branch moved so that the commit no
-  longer goes on top of it, or if the commit is gone: the agent keeps the work in memory, so it
+  longer goes on top of it, if the pull request got another base branch, whose commits the old
+  one's would join, or if the commit is gone: the agent keeps the work in memory, so it
   goes when the agent restarts or the step moves to another peer, and the clone can lose the
   commit if someone deletes its ref. The card and the round's
   comment then say why (`The last review round's commit `1a2b3c4`, whose push failed, can't be
@@ -184,6 +206,13 @@ ship after ok pr @alice:shop
   its commit isn't kept for a later push.
 
   Tests: `pull_reviews::a_failed_push_spends_no_round_and_try_another_round_pushes_the_same_commit`,
+  `pull_reviews::a_review_rounds_unpushed_commit_goes_before_a_ci_fix_on_the_same_head`,
+  `pull_reviews::a_kept_ci_fix_is_pushed_again_though_its_check_passed_meanwhile`,
+  `pull_reviews::a_kept_ci_fix_pushed_after_a_new_comment_still_counts_once`,
+  `pull_reviews::a_commit_refused_for_what_is_in_it_is_replaced_and_one_refused_for_access_is_kept`,
+  `pull_reviews::a_grant_given_while_a_commit_waits_for_its_push_asks_for_one_try_only`,
+  `pull_reviews::new_heads_start_no_third_ci_fix_after_two_that_couldnt_be_pushed`,
+  `pull_reviews::a_kept_commit_isnt_pushed_after_the_pull_request_got_another_base`,
   `pull_reviews::a_moved_branch_gets_an_ordinary_round_that_says_why_the_kept_commit_isnt_pushed`,
   `pull_reviews::a_kept_commit_the_clone_lost_gets_an_ordinary_round_that_says_why`,
   `pull_reviews::a_push_with_a_fresh_token_that_finds_a_moved_head_reads_it_with_that_token`,
@@ -1515,7 +1544,8 @@ ship after ok pr @alice:shop
 - A review round or CI fix whose checks passed but whose push failed (#4604) pushes once
   more with a fresh token. If that fails too, it keeps its commit, spends no round and
   marks no review thread as tried. The card says the push failed, and **Try another round**
-  pushes the same commit without a model session. If the branch moved or the commit is
+  pushes the same commit without a model session, unless GitHub refused the commit for what is
+  in it. If the branch or the pull request's base changed or the commit is
   gone, an ordinary round runs. The agent's own git calls use no credential helper and no
   prompt, so the error names a refused token (401) or gives GitHub's own words for a 403
   ([more](troubleshooting.md#when-a-push-fails)).
