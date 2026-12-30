@@ -1068,8 +1068,11 @@ settings** ([docs/inbox.md](inbox.md#a-repositorys-inbox-settings)) pins its tit
 footer the same way, so **Save changes** stays in view at 1366 × 768 and on a phone while only
 its fields scroll. The Inbox's handler dialog ([docs/inbox.md](inbox.md#handlers)) keeps its
 title, one-line intro and buttons in view the same way, and says what is wrong under each field.
+So does the digital worker dialog, **New worker** and **Edit…**
+([docs/accounts-and-profiles.md](accounts-and-profiles.md#digital-workers)), with its title and
+its buttons.
 Not yet on it: Settings'
-sections, Plugins & tools, Digital workers and the peers' Machine limits dialog. A follow-up
+sections, Plugins & tools, the Digital workers list and the peers' Machine limits dialog. A follow-up
 moves them onto it.
 
 ## Microcopy

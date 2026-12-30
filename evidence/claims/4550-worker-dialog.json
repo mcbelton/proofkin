@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-DIALOG-LAYOUT-4550",
+      "area": "digital workers",
+      "claim": "At 961x920, Edit… of a digital worker with 4 folders its owner shares, one that only it shares, 38 skills and no memory shows Save without scrolling, and its form is at most 1300 px tall (issue #4550). In New worker and Edit… the title, Cancel and Save stay where they are while the form between them scrolls. Edit… has no Run a factory agent part; New worker has it. Edit… can be used with the keyboard alone, and neither has a failure of the UX check at 390 and 961 px wide, in the light and dark themes.",
+      "tests": [
+        "ui::a_digital_workers_dialog_offers_work_iq_mcp_servers_skills_and_factory_agents"
+      ],
+      "live": [
+        { "check": "e2e/tests/worker-dialog-layout.spec.mjs Edit… shows Save*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-dialog-layout.spec.mjs Edit… keeps its title*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-dialog-layout.spec.mjs New worker keeps its title*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-dialog-layout.spec.mjs Run a factory agent*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-dialog-layout.spec.mjs Edit… works with the keyboard*", "needs": "PROOFKIN_UX_CHECK" },
+        { "check": "e2e/tests/worker-dialog-layout.spec.mjs the dialog has no UX failures*", "needs": "PROOFKIN_UX_CHECK" }
+      ]
+    },
+    {
+      "id": "WORKER-DIALOG-ROLE-MEMORY-4550",
+      "area": "digital workers",
+      "claim": "In the digital worker dialog, Role is a text area that grows with its text, shows a whole 200-character role with no scrolling in it, and says how many of the 200 characters are used (issue #4550). A line break in it becomes a space, so the saved role stays one line of text. In Edit…, a worker without memory shows Memory: none, and Set up memory opens its fields, focuses the first and changes nothing by itself; a worker with memory shows them at once.",
+      "tests": [
+        "ui::a_digital_workers_edit_sends_only_changes_and_shows_refusals_beside_their_field"
+      ],
+      "live": [
+        { "check": "e2e/tests/worker-dialog-layout.spec.mjs Role shows*", "needs": "PROOFKIN_UX_CHECK" }
+      ]
+    },
+    {
+      "id": "WORKER-DIALOG-SKILLS-4550",
+      "area": "digital workers",
+      "claim": "The digital worker dialog lists each skill with a checkbox, its name and its description as visible text, those the worker has first, in a list that scrolls (issue #4550). The filter narrows it as the owner types, by the words in a skill's name or description, and is no change to save or discard. The dialog says how many of the skills are ticked. A ticked skill the filter hides stays ticked and is sent with the rest in PATCH /api/workers/{name}, and ticking one keeps its place and the keyboard focus.",
+      "tests": [
+        "ui::a_digital_workers_dialog_offers_work_iq_mcp_servers_skills_and_factory_agents"
+      ],
+      "live": [
+        { "check": "e2e/tests/worker-dialog-layout.spec.mjs the skills filter*", "needs": "PROOFKIN_UX_CHECK" }
+      ]
+    }
+  ]
+}

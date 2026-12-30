@@ -3381,46 +3381,73 @@
   </template>
   </dialog>
 
-  <dialog id="worker-dialog" aria-labelledby="worker-h">
+  <dialog id="worker-dialog" class="wide" aria-labelledby="worker-h">
   <template>
     <form method="dialog" id="worker-form" novalidate>
-      <h2 id="worker-h">New digital worker</h2>
-      <p class="muted small" id="worker-intro">A digital worker is an agent of yours with its own key, allowlist and folders, running on your sign-ins. It shows up as a peer you can give tasks, put in a squad or name in a plan. It has only the MCP servers and skills you tick. To run an agent of the Agent factory instead, use its Deploy, below.</p>
-      <label class="field">
-        <span>Name</span>
-        <input id="worker-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. tester…" aria-describedby="worker-name-hint">
-        <span class="muted small" id="worker-name-hint">Its peer name: letters, digits, '-', '_' and '.'</span>
-      </label>
-      <div id="worker-release" class="worker-release" hidden></div>
-      <div class="field" id="worker-role-field">
-        <label for="worker-role">Role <span class="muted">(optional)</span></label>
-        <input id="worker-role" type="text" maxlength="200" autocomplete="off" placeholder="e.g. test engineer for the parser…" aria-describedby="worker-role-hint">
-        <span class="muted small" id="worker-role-hint">Peers see it, and the model gets it with every task.</span>
+      <div class="worker-dialog-head">
+        <h2 id="worker-h">New digital worker</h2>
       </div>
-      <fieldset class="field" id="worker-providers-field" tabindex="-1">
-        <legend>Runs on your sign-ins</legend>
-        <div id="worker-providers" class="share-checks"></div>
-        <div id="worker-signin"></div>
-      </fieldset>
+      <div class="worker-dialog-body" id="worker-body">
+      <p class="muted small" id="worker-intro">A digital worker is an agent of yours with its own key, allowlist and folders, running on your <span class="whole-word">sign-ins.</span> It shows up as a peer you can give tasks, put in a squad or name in a plan. It has only the MCP servers and skills you tick. To run an agent of the Agent factory instead, use its Deploy, below.</p>
+      <div class="form-grid">
+        <label class="field">
+          <span>Name</span>
+          <input id="worker-name" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="e.g. tester…" aria-describedby="worker-name-hint">
+          <span class="muted small" id="worker-name-hint">Its peer name: letters, digits, '-', '_' and '.'</span>
+        </label>
+        <div class="field" id="worker-role-field">
+          <label for="worker-role">Role <span class="muted">(optional)</span></label>
+          <textarea id="worker-role" rows="2" maxlength="200" autocomplete="off" placeholder="e.g. test engineer for the parser…" aria-describedby="worker-role-hint worker-role-count"></textarea>
+          <div class="worker-role-about">
+            <span class="muted small" id="worker-role-hint">Peers see it, and the model gets it with every task.</span>
+            <span class="muted small" id="worker-role-count"></span>
+          </div>
+        </div>
+        <div id="worker-release" class="worker-release form-grid-full" hidden></div>
+        <fieldset class="field" id="worker-providers-field" tabindex="-1">
+          <legend>Runs on your sign-ins</legend>
+          <div id="worker-providers" class="share-checks"></div>
+          <div id="worker-signin"></div>
+        </fieldset>
+        <fieldset class="worker-dialog-cell">
+          <legend>Work IQ and starting</legend>
+          <div class="field" id="worker-workiq-field">
+            <label class="check" id="worker-workiq-choice">
+              <input id="worker-workiq" type="checkbox" aria-describedby="worker-workiq-hint">
+              <span>Uses your Work IQ sign-in <span class="muted small">(reads Microsoft 365)</span></span>
+            </label>
+            <span class="muted small" id="worker-workiq-hint">It can read Microsoft 365 to answer your questions in Chat, without changing anything there. A folder's Work IQ server needs this too.</span>
+            <p class="muted small" id="worker-workiq-signin" hidden></p>
+          </div>
+          <label class="check">
+            <input id="worker-start" type="checkbox" checked>
+            <span id="worker-start-new">Start it now, and whenever this agent starts <span class="muted small">(it stops when this agent stops)</span></span>
+            <span id="worker-start-edit" hidden>Starts with this agent <span class="muted small">(and stops when this agent stops)</span></span>
+          </label>
+        </fieldset>
+      </div>
       <fieldset class="field" id="worker-folders-field" tabindex="-1">
         <legend>Folders it works in</legend>
         <div id="worker-folders" class="share-checks"></div>
         <p class="muted small" id="worker-data-servers" hidden></p>
         <span class="muted small">It shares them as you do, so your plans can run steps on it there. It always has its own data folder.</span>
       </fieldset>
-      <div class="field" id="worker-workiq-field">
-        <label class="check" id="worker-workiq-choice">
-          <input id="worker-workiq" type="checkbox" aria-describedby="worker-workiq-hint">
-          <span>Uses your Work IQ sign-in <span class="muted small">(reads Microsoft 365)</span></span>
-        </label>
-        <span class="muted small" id="worker-workiq-hint">It can read Microsoft 365 to answer your questions in Chat, without changing anything there. A folder's Work IQ server needs this too.</span>
-        <p class="muted small" id="worker-workiq-signin" hidden></p>
-      </div>
       <fieldset class="field" id="worker-skills-field" tabindex="-1" aria-describedby="worker-skills-hint">
         <legend>Skills it follows</legend>
-        <div id="worker-skills" class="mcp-options"></div>
+        <div class="worker-skills-find" id="worker-skills-find">
+          <div class="field">
+            <label for="worker-skills-filter">Filter skills</label>
+            <input type="search" id="worker-skills-filter" autocomplete="off" spellcheck="false" placeholder="A name, or what it does…" aria-controls="worker-skills">
+          </div>
+          <span class="muted small" id="worker-skill-count" role="status"></span>
+        </div>
+        <div id="worker-skills" class="worker-skills"></div>
         <span class="muted small" id="worker-skills-hint">Their instructions go with each of its tasks. It follows only the ones you tick.</span>
       </fieldset>
+      <div class="worker-memory-none" id="worker-memory-none" hidden>
+        <span>Memory: none</span>
+        <button type="button" class="btn small" id="worker-memory-open">Set up memory</button>
+      </div>
       <fieldset class="field worker-memory" id="worker-memory-field" hidden>
         <legend>Memory</legend>
         <fieldset class="field" id="worker-context-field" tabindex="-1" aria-describedby="worker-context-hint">
@@ -3439,20 +3466,18 @@
           <span class="muted small" id="worker-retention-hint">1 to 3650. Older lessons are removed.</span>
         </div>
       </fieldset>
-      <label class="check">
-        <input id="worker-start" type="checkbox" checked>
-        <span id="worker-start-new">Start it now, and whenever this agent starts <span class="muted small">(it stops when this agent stops)</span></span>
-        <span id="worker-start-edit" hidden>Starts with this agent <span class="muted small">(and stops when this agent stops)</span></span>
-      </label>
       <section class="field" id="worker-agents-field" aria-labelledby="worker-agents-h">
         <h3 id="worker-agents-h">Run a factory agent</h3>
         <span class="muted small" id="worker-agents-hint"></span>
         <ul id="worker-agents" class="worker-agents"></ul>
       </section>
-      <p class="form-error" id="worker-error" role="alert"></p>
-      <div class="dialog-actions">
-        <button type="button" class="btn" id="worker-cancel">Cancel</button>
-        <button type="submit" class="btn primary" id="worker-submit" data-icon="add">Create worker</button>
+      </div>
+      <div class="dialog-footer worker-dialog-foot">
+        <p class="form-error" id="worker-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="worker-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="worker-submit" data-icon="add">Create worker</button>
+        </div>
       </div>
     </form>
   </template>

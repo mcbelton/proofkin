@@ -26,6 +26,8 @@ const startPage = {
   allowlist: null, win: null, quiet: false,
   kind: "github", searchSeq: 0, searchTimer: null, linkSeq: 0, firstLoaded: false, firstTimer: null,
   firstWaiting: false,
+  // The folder step 3's form was opened to share (startShareFolder), null without one.
+  share: null,
 };
 
 /** Whether the address opens the page. */
@@ -183,7 +185,9 @@ function startRender() {
   $("#start-open").hidden = !(data.show || begun || startPage.open);
   if (!startPage.open) return;
   startMoreRender();
-  const key = JSON.stringify([steps, data.facts, data.accounts.map((a) => [a.login, a.host, a.active])]);
+  const { share } = startPage;
+  const key = JSON.stringify([steps, data.facts, data.accounts.map((a) => [a.login, a.host, a.active]),
+    share && [share.name, share.path]]);
   if (key === startPage.key) return;
   startPage.key = key;
   const list = $("#start-steps");
@@ -196,11 +200,16 @@ function startRender() {
     if (!field || !list.contains(field)) continue;
     if (field.tagName !== "SELECT" || [...field.options].some((o) => o.value === value)) field.value = value;
   }
+  startReplacesRender();
   if (focused) document.getElementById(focused)?.focus();
   const left = steps.filter((s) => !s.done).length;
   $("#start-summary").textContent = left
     ? `${steps.length - left} of ${steps.length} steps done.`
     : "All steps done: the lead drafts your plans on the Lead tab.";
+  if (share && !share.shown) {
+    share.shown = true;
+    $("#start-path")?.focus();
+  }
 }
 
 /** The steps as the page shows them: the agent's, with where the folders' checks run (step 3)
@@ -295,6 +304,7 @@ function startAction(step, data) {
   if (step.id === "provider") return step.done ? null : startProviderAction(data);
   if (step.id === "github") return step.done ? null : startGithubAction(data);
   if (step.id === "repository") {
+    if (startPage.share) return startRepoAction(data);
     if (step.done) return null;
     return data.facts.folders.length ? startChecksAction() : startRepoAction(data);
   }
@@ -402,7 +412,42 @@ async function startGrant(scopes, button, error) {
 
 // ---------- 3. a repository ----------
 
+/** Opens step 3's form, filled in, to share `folder` ({ name, path }), which only the digital
+ * worker `worker` shares (#4549). It shares nothing: the owner reviews it and chooses Share
+ * folder, or Cancel, and either goes back to where the owner was. */
+function startShareFolder({ name, path }, worker) {
+  startPage.share = { name, path, worker, from: startGuideHere(), kind: startPage.kind, shown: false };
+  startPage.kind = "folder";
+  // What was typed there before is about another folder.
+  $("#start-steps").replaceChildren();
+  startPage.win.location.hash = "#start";
+}
+
+/** Goes back from the form of startShareFolder, with focus on its worker's Edit…. */
+async function startShareLeave(share) {
+  startPage.quiet = true;
+  await startGuideGo(share.from);
+  document.getElementById(`worker-edit-${share.worker}`)?.focus();
+}
+
+/** That sharing `path` as `name` replaces another folder the owner shares by that name, in words;
+ * "" when it doesn't. */
+function startShareReplaces(name, path) {
+  const other = typeof workerState === "undefined" ? null
+    : workerState.folders.find((f) => f.name === name.trim() && f.path !== path.trim());
+  return other ? `You already share another folder as ${other.name} (${other.path}). Sharing this one replaces it: ${other.name} becomes this folder, with the checks below, for you and the digital workers that have it.` : "";
+}
+
+/** Shows that warning for the name and path in the form now, or hides it. */
+function startReplacesRender() {
+  const replaces = $("#start-replaces");
+  if (!replaces) return;
+  replaces.textContent = startShareReplaces($("#start-name").value, $("#start-path").value);
+  replaces.hidden = !replaces.textContent;
+}
+
 function startRepoAction(data) {
+  const { share } = startPage;
   const signedIn = Boolean(data.facts.github);
   const kind = startPage.kind;
   const error = el("p", { class: "form-error", id: "start-repo-error", role: "alert" });
@@ -427,12 +472,23 @@ function startRepoAction(data) {
     signedIn ? el("p", { class: "muted small", id: "start-search-status", role: "status" }) : null,
     signedIn ? el("ul", { class: "start-results", id: "start-results", "aria-label": "Your repositories" }) : null);
   const local = el("div", { class: "start-fields", id: "start-folder-fields", hidden: kind !== "folder" },
+    share ? el("p", {
+      class: "small", id: "start-share-note",
+      text: `Only ${share.worker} shares ${share.name}. Share it with this name and path to make it one of your folders too. Nothing is shared until you choose Share folder.`,
+    }) : null,
     el("label", { for: "start-path", text: "Folder on this machine" }),
-    el("input", { type: "text", id: "start-path", spellcheck: "false", autocomplete: "off", "aria-describedby": "start-path-hint" }),
+    el("input", {
+      type: "text", id: "start-path", value: share?.path, spellcheck: "false", autocomplete: "off",
+      "aria-describedby": "start-path-hint", oninput: startReplacesRender,
+    }),
     el("p", { class: "muted small", id: "start-path-hint", text: "Its full path. Tasks may edit its files; peers get it only if you grant it to them." }),
     el("label", { for: "start-name", text: "Name peers use" }),
-    el("input", { type: "text", id: "start-name", spellcheck: "false", autocomplete: "off", "aria-describedby": "start-name-hint" }),
-    el("p", { class: "muted small", id: "start-name-hint", text: "Letters, digits, - and _, such as web-app." }));
+    el("input", {
+      type: "text", id: "start-name", value: share?.name, spellcheck: "false", autocomplete: "off",
+      "aria-describedby": "start-name-hint start-replaces", oninput: startReplacesRender,
+    }),
+    el("p", { class: "muted small", id: "start-name-hint", text: "Letters, digits, - and _, such as web-app." }),
+    el("p", { class: "note", id: "start-replaces", role: "status", hidden: true }));
   // New repository (#1155) asks for the rest in its own dialog; its starter brings the checks.
   const fresh = el("div", { class: "start-fields", id: "start-new-fields", hidden: kind !== "new" },
     el("p", {
@@ -469,7 +525,7 @@ function startRepoAction(data) {
     }),
     el("span", { text }));
   return el("div", { class: "start-action" },
-    el("fieldset", { class: "start-kind" },
+    el("fieldset", { class: "start-kind", hidden: Boolean(share) },
       el("legend", { text: "What to work on" }),
       choice("github", "One of your GitHub repositories"),
       choice("folder", "A folder on this machine"),
@@ -479,7 +535,9 @@ function startRepoAction(data) {
     fresh,
     ...checks,
     error,
-    el("div", { class: "start-buttons" }, button));
+    el("div", { class: "start-buttons" },
+      share ? el("button", { type: "button", class: "btn", id: "start-share-cancel", onclick: () => startShareLeave(share) }, "Cancel") : null,
+      button));
 }
 
 /** Opens New repository (#1155) and shows the steps again once it closes, unless the owner
@@ -534,6 +592,7 @@ async function startSearch() {
 
 /** Links the repository, or shares the folder, with its checks. */
 async function startLink(button, error) {
+  const { share } = startPage;
   const folder = startPage.kind === "folder";
   const repo = $("#start-repo").value.trim();
   const checks = $("#start-checks").value.split("\n");
@@ -553,6 +612,12 @@ async function startLink(button, error) {
       });
     toast(folder ? `Shared as folder ${res.name}` : `Linked as folder ${res.name} (${res.branch})`);
     loadGithub().catch(() => {});
+    if (share) {
+      // With the accounts, the agent answers from its folders as they are now, not as last read.
+      await loadWorkers(true).catch((err) => toast(err.message, "error"));
+      if (startPage.share === share) await startShareLeave(share);
+      return;
+    }
     await startSettle();
     startFocusNext();
   } catch (err) {
@@ -1107,16 +1172,22 @@ function startApply(hash, focus = true) {
   else opener.removeAttribute("aria-current");
   // Only the page, shown, reads the steps (startLoad below, then its poll and live events).
   if (!open) startStop();
+  if (!open && startPage.share) {
+    startPage.kind = startPage.share.kind;
+    startPage.share = null;
+    $("#start-steps").replaceChildren();
+  }
   if (open) {
     // Back from a capability's guided steps: they close, and focus goes back to its button.
     const back = startGuide.id;
     startGuideClose(false);
-    localStorage.setItem(START_KEY, "begun");
+    // Opened to share a folder, its steps weren't begun.
+    if (!startPage.share) localStorage.setItem(START_KEY, "begun");
     startPage.key = "";
     startGuide.moreKey = "";
     startRender();
     if (!was) startLoad();
-    if (focus) ((back && document.getElementById(`start-more-${back}-open`)) || $("#start-title")).focus();
+    if (focus && !startPage.share?.shown) ((back && document.getElementById(`start-more-${back}-open`)) || $("#start-title")).focus();
   } else {
     startGuideRender();
   }
