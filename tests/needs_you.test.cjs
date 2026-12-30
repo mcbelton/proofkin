@@ -88,7 +88,7 @@ const tasks = [
     progress: { merge_left: true }, waiting_since_ms: 500 },
   // Its merge is held.
   { id: 3, status: "running", state: "needs_you", plan: 8, step: "land", target: "bob:web", started_ms: 10,
-    progress: { waiting: "merge" }, paused: { merge: { by: "you", at_ms: 300 } } },
+    pull: { number: 12 }, progress: { waiting: "merge" }, paused: { merge: { by: "you", at_ms: 300 } } },
   // A maintenance round didn't succeed.
   { id: 4, status: "running", state: "needs_you", target: "bob:web", started_ms: 700, progress: { retry: true } },
   // A sign-off: its approval is listed (state.approvals), not the step again.
@@ -103,6 +103,9 @@ const tasks = [
   { id: 10, status: "done", state: "done", target: "ada", started_ms: 10, progress: { merge_left: true } },
   // Merged by the boss as soon as it may: nothing waits on you.
   { id: 11, status: "running", state: "waiting", target: "ada", started_ms: 10, progress: { waiting: "merge" } },
+  // Its merge is held, but not due: a sign-off holds it too (#4575).
+  { id: 12, status: "running", state: "waiting", plan: 8, step: "dock", target: "ada", started_ms: 10,
+    progress: { waiting: "merge" }, paused: { merge: { by: "you", at_ms: 200 } } },
 ];
 const approvals = [
   { id: 40, from: "ada", title: "Sign off plan 9", text: "", plan_signoff: true, asked_ms: 200 },
@@ -154,7 +157,7 @@ const sections = {
       key: "task:1", rank: 1, what: "Step review of plan 7", where: "On ada:app",
       why: "Waits for a person: 2 unresolved conversations", since_ms: 900, go: { kind: "task", id: 1 },
     });
-    assert.equal(by["task:3"].why, "Its merge is held by you: release the hold to merge it");
+    assert.equal(by["task:3"].why, "Merge held: pull request #12 is ready to merge. Held by you: release the hold to merge it");
     assert.equal(by["task:3"].since_ms, 300, "a merge hold waits since it was held");
     assert.equal(by["task:2"].why, "The boss left its merge to you");
     assert.equal(by["task:4"].what, "Task 4");

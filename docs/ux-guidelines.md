@@ -473,7 +473,8 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
   says so in a placeholder, not an empty list.
 - **Groups in a list** (`taskGroupsDraw()` in `ui/task-groups.js`): a list grouped by status,
   as Tasks is, gives each group a heading whose button (`aria-expanded`, `aria-controls`)
-  collapses it and shows its count, "N of M" while filters or the find hide some. What is
+  collapses it and shows its count, "N of M" while filters or the find hide some. A group that
+  mixes outcomes, as Ended before today does, counts each ("2 done, 1 failed"). What is
   collapsed is kept per profile in the browser's storage, and the toggle keeps its focus
   while the list is drawn again. Actions over the list (Select failed, Clear finished) act
   on the cards shown and say how many more are hidden.
@@ -1062,8 +1063,11 @@ settings** ([docs/inbox.md](inbox.md#a-repositorys-inbox-settings)) pins its tit
 footer the same way, so **Save changes** stays in view at 1366 × 768 and on a phone while only
 its fields scroll. The Inbox's handler dialog ([docs/inbox.md](inbox.md#handlers)) keeps its
 title, one-line intro and buttons in view the same way, and says what is wrong under each field.
+So does the digital worker dialog, **New worker** and **Edit…**
+([docs/accounts-and-profiles.md](accounts-and-profiles.md#digital-workers)), with its title and
+its buttons.
 Not yet on it: Settings'
-sections, Plugins & tools, Digital workers and the peers' Machine limits dialog. A follow-up
+sections, Plugins & tools, the Digital workers list and the peers' Machine limits dialog. A follow-up
 moves them onto it.
 
 ## Microcopy

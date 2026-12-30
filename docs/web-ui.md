@@ -134,9 +134,10 @@ The page adds a dialog's controls the first time you open it. Closing and reopen
 reuses the same form, so fields that kept your input before still do.
 
 **Tasks draws a page of each group, and only the cards that change.** Each group of Tasks
-(Needs you, Running, Waiting, Ended) shows its first 4 cards, with **Show more** for the
-next 4, so the page stays small however many tasks the agent keeps. A collapsed group draws its
-cards when you expand it, and a plan's **Steps** list when you open it; while the find bar
+(Needs you, Running, Waiting, Not started, Done, Failed, Cancelled, Ended before today) shows
+its first 4 cards, with **Show more** for the next 4, so the page stays small however many
+tasks the agent keeps. A collapsed group draws its cards when you expand it, and a plan's
+**Steps** list when you open it; while the find bar
 searches, every card is drawn, so it finds what the others hold. A running task's progress draws
 its own card again, and only it: the other cards stay as they are, and so do the focus and
 where the list is scrolled.
@@ -307,8 +308,16 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   change their role, providers, folders, MCP servers, Work IQ use, skills and memory with **Edit…**,
   set their **Models…** (your settings, or their own), read why one stopped on its own
   and when it starts again.
+  - **The dialog** (**New worker** and **Edit…**) is one of the app's wide dialogs. Its title
+    stays at the top and its error line, **Cancel** and **Save** stay at the bottom, always
+    in view, while the form scrolls between them. A refusal shows in that error line, in the
+    server's words, and keeps what you typed. Where the width allows, the short parts (name,
+    role, sign-ins, Work IQ, starts with this agent) sit in two columns. **Edit…** of a worker
+    with many folders and skills shows **Save** without scrolling.
   - **New worker** asks for a name, **Role** (what it's for, as in the Agent factory), the
-    providers and the folders. Each folder is one line: its name, its most access and its
+    providers and the folders. **Role** is a text box of 2 or 3 lines that grows with its
+    text, with a count; it holds at most 200 characters, all of them visible without
+    scrolling sideways. Each folder is one line: its name, its most access and its
     path shortened (`~\…` under your home), with the full path in a tooltip. It also gives a
     worker, none by default:
     - **Uses your Work IQ sign-in (reads Microsoft 365)**, shown when you're signed in to
@@ -320,15 +329,23 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
       make changes in Microsoft 365** is a separate choice, shown where the folder offers it,
       that says each change still needs your sign-off.
     - **Skills it follows:** pick from your skills, as the factory's Configure tab does. The
-      worker follows your skill by name, so it gets your changes to it.
-    - **Run a factory agent:** lists your agents with an active release and goes to that
-      agent's Deploy (folders, canary, start), which makes a new worker
-      ([what each gives](accounts-and-profiles.md#digital-workers)); an agent with no
+      worker follows your skill by name, so it gets your changes to it. Each line has the
+      skill's name and what it does, ticked ones first; **Filter skills** narrows them as you
+      type, and the line beside it says how many are ticked, such as *2 of 38*. The list shows
+      about 6 lines and scrolls inside.
+    - **Memory** (the knowledge topics in every task, the lessons topic and the days lessons
+      are kept) reads *Memory: none*, collapsed, when the worker has none, with **Set up
+      memory**, which opens those fields.
+    - **Run a factory agent:** only in **New worker**. It lists your agents with an active
+      release and goes to that agent's Deploy (folders, canary, start), which makes a new
+      worker ([what each gives](accounts-and-profiles.md#digital-workers)); an agent with no
       release says why.
   - **Edit…** opens the same dialog as "Edit NAME" with **Save**, filled in with what the
-    worker has: role, providers, folders, Work IQ, MCP servers, skills, memory (the knowledge
-    topics in every task, the lessons topic and the days lessons are kept) and **Starts with
-    this agent**. **Edit…** keeps what you leave unchanged and clears what you untick.
+    worker has: role, providers, folders, Work IQ, MCP servers, skills, memory and **Starts
+    with this agent**. **Edit…** has no **Run a factory agent**: deploying another worker
+    isn't part of it. **Edit…** keeps what you leave unchanged and clears what you untick.
+    In both dialogs the title, **Cancel** and **Save** or **Create worker** stay in view while
+    the form scrolls.
     The lessons topic is also one of the topics to tick: the worker gets its lessons with its
     tasks only when it is ticked.
     The name can't change. The worker keeps its key, squads and allowlist entries. Taking a
@@ -358,10 +375,26 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     names the workers changed. A running worker applies it within seconds, and one that isn't
     running has it when it next starts. As a worker starts, a copy that still has more access
     than your share drops to yours, and the feed says so.
-  - **A folder you don't share** shows "you don't share desk: it shares it on its own
-    (path)" on the worker's row and in **Edit…**, with **Take it off**, which removes the
-    share and leaves the files. (A worker made before this, or given a folder from a
-    terminal with `--profile`, can have one.)
+  - **A folder only the worker shares** (one you don't share) is one block, on the worker's
+    row and in **Edit…**. It is a status, not a checkbox: "Only tester shares desk", with its
+    path shortened as your folders' are and the whole path in its tooltip. A sentence says
+    what it means: "It isn't one of your shared folders: tester can still use the files here,
+    with its own access, and changes to your folders don't reach it." If you share another
+    folder by that name, it says so instead. **Edit…** also lists its MCP servers there as text,
+    not as checkboxes, such as "files (read, list)", or "workiq: not offered (you don't share
+    desk)" for one your folder gave it, which its tasks go without. If only some of its tools,
+    or its changes, aren't offered, it names those: "workiq (ask; fetch not offered now)".
+    **Save** keeps the folder and its servers as they are.
+    Two actions:
+    - **Take it off** removes the share and leaves the files. It takes effect at once,
+      without **Save**, from the row and from **Edit…**.
+    - **Share it as yours…** opens the form that shares a folder, on **Get started**, with
+      the name and path filled in; nothing is shared until you choose **Share folder** there.
+      Once you share it, the worker follows your share, as with any of your folders, and the
+      warning goes away.
+
+    (A worker made before this, or given a folder from a terminal with `--profile`, can have
+    one.)
   - **More…** has **Chat with it**, **Give it a task** (**Run task**, set to run on it),
     **Open its log**, **Show its data folder's path** (with **Copy path**), **Open its audit
     log** and **Delete…** (once you type its name; it leaves your allowlist and squads).
@@ -811,8 +844,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   (`base=RUN:STEP`), **Clear finished** keeps that family. When the list grows past 500 tasks (200 kept across restarts),
   the oldest done and cancelled plans and tasks go first; failed ones go, oldest first, only
   when that isn't enough.
-  Each plan's card is titled with its plan ID (*Plan 7 · started 10:42*), the number its
-  evidence run keeps (`plan` in `run.json`, shown by `proofkin runs list` and `runs show`).
+  Each plan's card is titled with its plan ID (*Plan 7 · started 10:42*, or *added 10:42*
+  while none of its steps has started), the number its evidence run keeps (`plan` in
+  `run.json`, shown by `proofkin runs list` and `runs show`).
   A plan ID is never given to another plan or task, even after **Clear finished** and a
   restart. Starting a resume names both plans: *Resuming run 1716… (plan 7) in plan 9*.
   The pane's find bar, above its sections, shows only the cards that match words, numbers
@@ -847,25 +881,53 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   the find bar ask `GET /api/runs` and `GET /api/audit`, each holds the newest page with a
   count of how many match (*20 of 57*), and **Load older** pages back to the first (see
   [Searching evidence runs and the audit log](runs-and-audit-search.md#in-the-web-ui)).
-  **Tasks** lists its plans and tasks by status: **Needs you** (a failed or paused step, a
-  held merge, a sign-off or question for you, a plan whose start waits on an overlap with work
-  that is stuck; not a failed step that waits for an automatic or queued resume),
-  **Running**, **Waiting** and **Ended**, whose work that ended before today starts
-  collapsed. Each group collapses and shows its count, and what you collapse is kept. Its
+  **Tasks** lists its plans and tasks in eight groups, in this order, each saying what its
+  work is doing (#4602):
+  1. **Needs you**: what waits for your action now: a failed run that waits for your
+     decision, a paused step, a sign-off or question for you, a plan whose start waits on an
+     overlap with work that is stuck, and a held merge once it is due (#4575). A failed run
+     whose automatic resume is queued is not here: it is in **Failed**. Nor is a held merge
+     that isn't due yet.
+  2. **Running**: a step runs now.
+  3. **Waiting**: work that has started and waits on something outside it: GitHub's checks,
+     a review, its peer, a folder, a retry or a slot for its next step. Its card says what
+     for.
+  4. **Not started**: no step has started. The plan is queued for a slot, or waits for other
+     plans or pull requests first (`wait:`), or for its start time. Its card names what it
+     waits for, such as *after plan 4737 (#4476) and pull request #4600*.
+  5. **Done**: ended today with every step done.
+  6. **Failed**: ended today with a failed step that needs nothing from you now: its
+     automatic resume is queued (the card says when), or a later plan superseded it. A
+     failed run that waits for your decision stays in **Needs you**.
+  7. **Cancelled**: ended today, cancelled.
+  8. **Ended before today**: work that ended on an earlier day. Its header counts by
+     outcome, such as *12 done, 2 failed, 1 cancelled*.
+
+  A held merge puts its plan in **Needs you** only once the merge is due: its pull request is
+  open and the boss would merge it now but for the hold (checks done, no unresolved
+  threads, approvals and sign-offs given). Until then the plan stays in the group its work
+  gives it, such as **Running** or **Waiting**, and its card says *Merge held: waits for you
+  once its pull request is ready*; once due, its row says *Merge held: pull request #N is
+  ready to merge*. The **Merge held** filter lists every held plan, due or not.
+
+  Each group is also a **Status** filter chip, and a group with no cards is hidden. Each
+  group collapses and shows its count, and what you collapse is kept per profile; every
+  group starts expanded except **Ended before today**, which starts collapsed. Its
   toolbar filters by status, kind (plans, single tasks, chat questions, or started by a
   lead, the Inbox or a schedule), the peers and squads the work runs on, repository,
   priority, a pull request and a held merge, and sorts within each group; the find bar
   applies on top, and **Select failed** and **Clear finished** act on the cards shown: see
   [Tasks by status](tasks-groups.md).
-  An overlap alone puts a plan under **Waiting**, not **Needs you** (#4176). If Proofkin
-  knows the step doing the work, the wait links to it and shows its progress. For example:
+  An overlap alone leaves a plan under **Not started** (**Waiting**, if it resumes a run that
+  had started), not **Needs you** (#4176). If Proofkin knows the step doing the work, the wait
+  links to it and shows its progress. For example:
   *Waiting for #4170 (Update the parser) to merge: both change src/parser.rs. Plan 4269's
   ship step (it resumed plan 4102) runs on belton-devbox2: running check clippy (2 of 3)*.
   The pull request number also shows on the step and on the original plan's card when a
   resumed step follows it. If the work needs a person, ended (failed, cancelled or skipped)
   with no resume pending or going, is paused, waits for a paused peer, or waits for an owner
-  to merge, release a hold (**Hold all merges** too) or give a sign-off they were asked for,
-  the waiting plan moves to **Needs you**.
+  to merge, release a hold that is due (**Hold all merges** too) or give a sign-off they were
+  asked for, the waiting plan moves to **Needs you**.
   Its strip entry goes to the waiting plan, not the pull request step. **Not a real overlap**
   and **Start without waiting** stay on that plan's card in either group (#1094).
   This doesn't change when a wait ends (#4172): a wait for a pull request clears when it
@@ -2581,8 +2643,9 @@ new pane that scrolls in itself needs `position: relative` in its stylesheet (`u
 It also checks that the page stays where it is behind a modal dialog (#4551), at 961 × 600 with
 the page scrolled down: behind a digital worker's **Edit…** and an inbox handler's **Change…**,
 the wheel and a swipe over the backdrop and Page Down, Page Up, End and Home don't scroll it,
-while the wheel over the dialog's content scrolls that content. With the lock turned off, the
-same wheel and swipe do scroll the page behind the worker's dialog; behind the handler's they
+while the wheel over the dialog's content scrolls that content. With the lock turned off and the
+worker's dialog made to scroll in itself, as a dialog does by default, the same wheel and swipe
+do scroll the page behind it; behind a dialog whose body scrolls instead, as both are, they
 don't even then, so for both it also checks the lock itself: the page's `overflow` is `hidden`
 while the dialog is open, and not before or after. Closing "Discard …?" over a dialog keeps the page still,
 closing both lets it scroll, and an open menu never holds it. A worker's **Edit…** partly above
@@ -2721,6 +2784,8 @@ npx playwright test --project recoverable-light --project recoverable-dark    # 
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
 npx playwright test --project inbox-settings-light --project inbox-settings-dark    # Inbox settings and Assigned work
 npx playwright test --project standin-messages-light --project standin-messages-dark    # the stand-in's Messages
+npx playwright test --project worker-dialog    # New worker and Edit… of a digital worker
+npx playwright test --project worker-row    # a folder only a digital worker shares, in its row and Edit…
 npx playwright test --project light -g "Plan table"
 npx playwright show-report ux-report/html
 node agent/start.mjs                # the test agent alone, with its link, until Ctrl+C

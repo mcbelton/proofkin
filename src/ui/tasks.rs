@@ -707,6 +707,7 @@ pub(super) fn standalone_task(
         output: None,
         started_ms,
         finished_ms: None,
+        stopped_ms: None,
         plan: None,
         step: None,
         after: Vec::new(),
@@ -828,7 +829,7 @@ pub(super) async fn deliver_with(
         .finish(|p| {
             progress.update_task(id, |t| {
                 if t.status == "running" {
-                    t.progress = Some(p);
+                    plan_view::task_reported(t, p);
                 }
             })
         })

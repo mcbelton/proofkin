@@ -1,4 +1,9 @@
 use super::*;
+use crate::docs::At;
+use crate::github::{Repo, RepoStore};
+use crate::project::Project;
+use crate::repo_account::{Cli, RepoHost, RepoRef};
+use crate::tracker::{GhApi, TrackerAccount};
 
 pub(super) fn is_capability(cap: &str) -> bool {
     cap.len() == 32 && cap.bytes().all(|b| b.is_ascii_hexdigit())
@@ -155,13 +160,20 @@ pub(super) struct OpenDocumentBody {
     path: String,
     /// The listing's `revisions`: its GitHub documents are read at those commits.
     revisions: Option<crate::docs::Revisions>,
+    /// The listing's `folders`: a project's documents keep the paths they were listed under.
+    #[serde(default)]
+    folders: Folders,
 }
+
+/// The folder each repository (`host/owner/repo`) of a project's listing has its documents under.
+type Folders = std::collections::BTreeMap<String, String>;
 
 pub(super) async fn open_document(
     State(s): State<AppState>,
     Json(body): Json<OpenDocumentBody>,
 ) -> Result<Json<Value>, ApiError> {
-    documents(&s, body.source, Some(&body.path), body.revisions.as_ref()).await
+    let pinned = body.revisions.as_ref().map(|r| (r, &body.folders));
+    documents(&s, body.source, Some(&body.path), pinned).await
 }
 
 pub(super) async fn open_documents(
@@ -171,20 +183,173 @@ pub(super) async fn open_documents(
     documents(&s, body, None, None).await
 }
 
+/// A repository whose documents can be read: where it is, and the account it is read with.
+struct Readable {
+    repo: RepoRef,
+    /// `owner/repo` on the profile's host, else `host/owner/repo`.
+    name: String,
+    account: TrackerAccount,
+}
+
+impl Readable {
+    /// `slug` on `host`, with the account its issues are reached with there, or why it can't be
+    /// read. Only a repository on `own`, the profile's host, is read with the profile's account.
+    /// Asks no host.
+    fn new(
+        profile: &Profile,
+        own: &str,
+        name: String,
+        host: &str,
+        slug: &str,
+    ) -> Result<Self, String> {
+        let repo = RepoRef {
+            host: host.to_ascii_lowercase(),
+            slug: slug.to_owned(),
+        };
+        if repo.host_kind() == RepoHost::AzureRepos {
+            return Err(format!(
+                "{name}: it is on Azure Repos, and documents are read only from GitHub"
+            ));
+        }
+        let host = &repo.host;
+        let why = match tracker::account_on(profile, host, slug) {
+            Ok(Some(account)) => {
+                return Ok(Self {
+                    repo,
+                    name,
+                    account,
+                });
+            }
+            Ok(None) if host.eq_ignore_ascii_case(own) => match profile.github() {
+                Err(e) => format!("{e:#}"),
+                Ok(_) => format!("no account is connected to it on {host}"),
+            },
+            Ok(None) => format!(
+                "no account is connected to it on {host}: connect one in Settings › GitHub and \
+                 the tracker"
+            ),
+            Err(e) => format!("{e:#}"),
+        };
+        Err(format!("{name}: {why}"))
+    }
+
+    /// `repo`, one of `project`'s repositories, on the host it names. One named without a host
+    /// is on the profile's, `own`, unless it is known to be only on another; `linked` are the
+    /// profile's linked repositories.
+    fn of_project(
+        profile: &Profile,
+        own: &str,
+        project: &Project,
+        repo: &str,
+        linked: &[Repo],
+        peers: &[PeerInfo],
+    ) -> Result<Self, String> {
+        let (slug, named) = crate::project::slug_and_hosts(repo, &[]);
+        if let [host] = &named[..] {
+            let name = match RepoHost::of_host(host) {
+                RepoHost::AzureRepos => repo.to_owned(),
+                RepoHost::Github => tracker::repo_on(own, host, &slug),
+            };
+            return Self::new(profile, own, name, host, &slug);
+        }
+        let hosts = tracker::first_hosts(profile, &slug, peers, &[]);
+        let ours = hosts.iter().any(|host| host.eq_ignore_ascii_case(own))
+            || clone_of(linked, own, &slug).is_some();
+        let host = match &hosts[..] {
+            _ if ours => own,
+            [] => own,
+            [host] => host,
+            several => return Err(format!("{repo}: {}", project.asks_host(&slug, several))),
+        };
+        let name = tracker::repo_on(own, host, &slug);
+        Self::new(profile, own, name, host, &slug)
+    }
+}
+
+/// The linked repository `slug` on `host`.
+fn clone_of<'a>(linked: &'a [Repo], host: &str, slug: &str) -> Option<&'a Repo> {
+    linked
+        .iter()
+        .find(|r| r.host.eq_ignore_ascii_case(host) && r.slug.eq_ignore_ascii_case(slug))
+}
+
+/// Why none of `project`'s repositories' documents can be read, a reason for each; none when one
+/// can. Worked out from the links and accounts the profile keeps: it asks no host.
+pub(super) fn documents_problem(
+    profile: &Profile,
+    project: &Project,
+    peers: &[PeerInfo],
+) -> Option<String> {
+    let own = tracker::own_host(profile);
+    let linked = RepoStore::load(&profile.repos_path()).unwrap_or_default();
+    let mut reasons = Vec::new();
+    for repo in &project.repos {
+        match Readable::of_project(profile, &own, project, repo, &linked.repos, peers) {
+            Ok(_) => return None,
+            Err(why) => reasons.push(why),
+        }
+    }
+    (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
+/// GitHub's API for each repository, with the profile's token read once.
+struct Apis<'a> {
+    profile: &'a Profile,
+    own: Option<Result<Arc<GhApi>, String>>,
+}
+
+impl<'a> Apis<'a> {
+    fn new(profile: &'a Profile) -> Self {
+        Self { profile, own: None }
+    }
+
+    async fn of(&mut self, readable: &Readable) -> Result<Arc<GhApi>, String> {
+        let shown = |e: anyhow::Error| format!("{e:#}");
+        match &readable.account {
+            TrackerAccount::Kept(_) => {
+                tracker::issues_api(self.profile, &readable.repo, &Cli::gh())
+                    .await
+                    .map(Arc::new)
+                    .map_err(shown)
+            }
+            TrackerAccount::Profile => {
+                let profile = self.profile;
+                self.own
+                    .get_or_insert_with(|| {
+                        let creds = profile.github().map_err(shown)?;
+                        Ok(Arc::new(GhApi::new(creds)))
+                    })
+                    .clone()
+            }
+        }
+    }
+}
+
+/// A repository of a project to read: with what, at what, and the folder its documents are under.
+struct Source {
+    readable: Readable,
+    api: Arc<GhApi>,
+    at: At,
+    folder: String,
+}
+
 /// Rebuild the same authorized index for both routes. A requested path selects an
 /// entry in that index; it is never used to build a filesystem path or a GitHub ref.
-/// `pinned` has the commits of the listing the path is from: they only choose the revision
-/// of repositories whose access is checked again here.
+/// `pinned` has the commits and folders of the listing the path is from: they only choose the
+/// revision, and in a project the folder, of repositories whose access is checked again here.
 async fn documents(
     s: &Shared,
     body: DocumentsBody,
     open: Option<&str>,
-    pinned: Option<&crate::docs::Revisions>,
+    pinned: Option<(&crate::docs::Revisions, &Folders)>,
 ) -> Result<Json<Value>, ApiError> {
     const LIST_AGAIN: &str = "the listed repositories changed: show the documents again";
+    let (pinned, listed_folders) = pinned.unzip();
     let mut revisions = crate::docs::Revisions::new();
+    let mut folders = Folders::new();
     let patches;
     let api;
+    let mut sources: Vec<Result<Source, String>> = Vec::new();
     let mut left_out = Vec::new();
     let (docs, title, source) = if let Some(run) = &body.run {
         validate_name(run).map_err(|_| bad_request("invalid run"))?;
@@ -232,28 +397,42 @@ async fn documents(
         left_out.extend(walk.left_out(&source));
         (docs, name.clone(), source)
     } else if let Some(name) = &body.repo {
-        let (repo, creds) = linked(s, name)?;
+        let profile = s.info.profile.reload().map_err(internal)?;
+        let repo = RepoStore::load(&profile.repos_path())
+            .map_err(internal)?
+            .get(name)
+            .map_err(|e| bad_request(format!("{e:#}")))?
+            .clone();
+        let own = tracker::own_host(&profile);
+        let shown = tracker::repo_on(&own, &repo.host, &repo.slug);
+        let readable =
+            Readable::new(&profile, &own, shown, &repo.host, &repo.slug).map_err(bad_request)?;
         let branch = body
             .branch
             .as_deref()
             .map(str::trim)
             .filter(|b| !b.is_empty());
         let at = match (body.pull, branch) {
-            (Some(number), _) => crate::docs::At::Pull(number),
-            (None, Some(branch)) => crate::docs::At::Branch(branch.to_owned()),
-            (None, None) => crate::docs::At::Branch(repo.branch.clone()),
+            (Some(number), _) => At::Pull(number),
+            (None, Some(branch)) => At::Branch(branch.to_owned()),
+            (None, None) => At::Branch(repo.branch.clone()),
         };
+        let key = readable.repo.to_string();
         let at = at
-            .pinned(&repo.slug, pinned)
+            .pinned(&key, pinned)
             .ok_or_else(|| bad_request(LIST_AGAIN))?;
-        api = crate::tracker::GhApi::new(creds);
+        api = Apis::new(&profile)
+            .of(&readable)
+            .await
+            .map_err(bad_request)?;
         let mut walk = crate::docs::Walk::default();
-        let (docs, label, commit) = crate::docs::from_github(&api, &repo.slug, &at, &mut walk)
+        let (docs, label, commit) = crate::docs::from_github(&*api, &repo.slug, &at, &mut walk)
             .await
             .map_err(|e| bad_request(format!("{e:#}")))?;
-        revisions.extend(commit.map(|commit| (repo.slug.clone(), commit)));
-        left_out.extend(walk.left_out(&repo.slug));
-        (docs, repo.slug.clone(), label)
+        revisions.extend(commit.map(|commit| (key, commit)));
+        left_out.extend(walk.left_out(&readable.name));
+        let label = label.replacen(&repo.slug, &readable.name, 1);
+        (docs, readable.name, label)
     } else if let Some(name) = &body.project {
         let profile = s.info.profile.reload().map_err(internal)?;
         let project = crate::project::ProjectStore::load(&profile.projects_path())
@@ -261,39 +440,78 @@ async fn documents(
             .find(name)
             .map_err(bad_request)?
             .clone();
-        let linked = crate::github::RepoStore::load(&profile.repos_path()).map_err(internal)?;
-        let creds = profile
-            .github()
-            .map_err(|e| bad_request(format!("{e:#}")))?;
-        let host = creds.host.clone();
-        api = crate::tracker::GhApi::new(creds);
-        let (mut repos, mut labels, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+        let linked = RepoStore::load(&profile.repos_path())
+            .map_err(internal)?
+            .repos;
+        let own = tracker::own_host(&profile);
+        let peers = s.agent.peers();
+        let slugs: Vec<String> = project
+            .repos
+            .iter()
+            .map(|repo| crate::project::slug_and_hosts(repo, &[]).0)
+            .collect();
+        let mut apis = Apis::new(&profile);
         for repo in &project.repos {
-            let slug = &match crate::project::slug_on(repo, &host) {
-                Ok(slug) => slug,
-                Err(e) => {
-                    unread.push(format!("{repo}: {e:#}"));
+            let found = Readable::of_project(&profile, &own, &project, repo, &linked, &peers);
+            let readable = match found {
+                Ok(readable) => readable,
+                Err(why) => {
+                    sources.push(Err(why));
                     continue;
                 }
             };
-            let branch = linked
-                .repos
-                .iter()
-                .find(|r| r.slug.eq_ignore_ascii_case(slug))
-                .map_or("HEAD", |r| r.branch.as_str());
-            let at = crate::docs::At::Branch(branch.to_owned());
-            let Some(at) = at.pinned(slug, pinned) else {
+            let RepoRef { host, slug } = &readable.repo;
+            let branch = clone_of(&linked, host, slug).map_or("HEAD", |r| r.branch.as_str());
+            let at = At::Branch(branch.to_owned());
+            let key = readable.repo.to_string();
+            let Some(at) = at.pinned(&key, pinned) else {
                 continue;
             };
-            let mut walk = crate::docs::Walk::default();
-            match crate::docs::from_github(&api, slug, &at, &mut walk).await {
-                Ok((docs, label, commit)) => {
-                    left_out.extend(walk.left_out(slug));
-                    revisions.extend(commit.map(|commit| (slug.clone(), commit)));
-                    repos.push((slug.clone(), docs));
-                    labels.push(label);
+            let folder = if let Some(listed) = listed_folders {
+                // Worked out again, it could be the one another repository was listed under.
+                let Some(folder) = listed.get(&key) else {
+                    continue;
+                };
+                folder.clone()
+            } else {
+                // The reader takes a path's first two parts as its repository.
+                let same = slugs.iter().filter(|s| s.eq_ignore_ascii_case(slug));
+                match same.count() > 1 && !host.eq_ignore_ascii_case(&own) {
+                    true => format!("{slug}@{host}"),
+                    false => slug.clone(),
                 }
-                Err(e) => unread.push(format!("{slug}: {e:#}")),
+            };
+            sources.push(match apis.of(&readable).await {
+                Ok(api) => Ok(Source {
+                    readable,
+                    api,
+                    at,
+                    folder,
+                }),
+                Err(e) => Err(format!("{}: {e}", readable.name)),
+            });
+        }
+        let (mut repos, mut labels, mut unread) = (Vec::new(), Vec::new(), Vec::new());
+        for source in &sources {
+            let source = match source {
+                Ok(source) => source,
+                Err(why) => {
+                    unread.push(why.clone());
+                    continue;
+                }
+            };
+            let (slug, shown) = (&source.readable.repo.slug, &source.readable.name);
+            let mut walk = crate::docs::Walk::default();
+            match crate::docs::from_github(&*source.api, slug, &source.at, &mut walk).await {
+                Ok((docs, label, commit)) => {
+                    left_out.extend(walk.left_out(shown));
+                    let key = source.readable.repo.to_string();
+                    folders.insert(key.clone(), source.folder.clone());
+                    revisions.extend(commit.map(|commit| (key, commit)));
+                    repos.push((source.folder.clone(), docs));
+                    labels.push(label.replacen(slug, shown, 1));
+                }
+                Err(e) => unread.push(format!("{shown}: {e:#}")),
             }
         }
         if repos.is_empty() {
@@ -389,5 +607,103 @@ async fn documents(
     answer["url"] = json!(format!("/preview/{cap}/"));
     answer["review"] = json!(has_review);
     answer["revisions"] = json!(revisions);
+    answer["folders"] = json!(folders);
     Ok(Json(answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::GithubAuth;
+    use crate::repo_account::{Connected, RepoAccount, RepoAccounts};
+
+    const NOT_CONNECTED: &str = "corp.ghe.com/acme/app: no account is connected to it on \
+        corp.ghe.com: connect one in Settings › GitHub and the tracker";
+
+    /// Profile boss in `dir`, signed in to github.com unless `signed_out`, with an account
+    /// connected to each of `repos` (host, owner/repo).
+    fn boss(dir: &std::path::Path, signed_out: bool, repos: &[(&str, &str)]) -> Profile {
+        let mut profile = Profile::open_in(dir, "boss").unwrap();
+        profile.config.github = (!signed_out).then(|| GithubAuth::Gh {
+            user: "alice".into(),
+            host: "github.com".into(),
+        });
+        profile.save().unwrap();
+        let accounts = repos
+            .iter()
+            .map(|(host, slug)| Connected {
+                repo: RepoRef {
+                    host: (*host).into(),
+                    slug: (*slug).into(),
+                },
+                account: RepoAccount::GhAuth {
+                    user: "alice_corp".into(),
+                },
+            })
+            .collect();
+        let accounts = serde_json::to_vec(&RepoAccounts { accounts }).unwrap();
+        std::fs::write(RepoAccounts::path(&profile.dir), accounts).unwrap();
+        profile
+    }
+
+    fn project(repos: &[&str]) -> Project {
+        let repos: Vec<String> = repos.iter().map(|repo| (*repo).to_owned()).collect();
+        Project::new("shop", &repos, &[], None).unwrap()
+    }
+
+    /// Where `repo`'s documents are read, and whether that is with the profile's account.
+    fn placed(profile: &Profile, repo: &str, linked: &[Repo]) -> Result<(String, bool), String> {
+        let own = tracker::own_host(profile);
+        Readable::of_project(profile, &own, &project(&[repo]), repo, linked, &[])
+            .map(|r| (r.repo.to_string(), r.account == TrackerAccount::Profile))
+    }
+
+    #[test]
+    fn a_projects_repository_is_read_on_its_own_host_never_with_the_profiles_account_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let connected = [
+            ("corp.ghe.com", "acme/tools"),
+            ("corp.ghe.com", "acme/many"),
+            ("octo.ghe.com", "acme/many"),
+        ];
+        let profile = boss(dir.path(), false, &connected);
+        let on = |repo: &str, profiles: bool| Ok((repo.to_owned(), profiles));
+        let at = |repo: &str| placed(&profile, repo, &[]);
+        assert_eq!(at("acme/web"), on("github.com/acme/web", true));
+        assert_eq!(at("github.com/acme/web"), on("github.com/acme/web", true));
+        let tools = on("corp.ghe.com/acme/tools", false);
+        assert_eq!(at("corp.ghe.com/acme/tools"), tools);
+        assert_eq!(at("acme/tools"), tools, "known only there");
+        assert_eq!(at("corp.ghe.com/acme/app"), Err(NOT_CONNECTED.into()));
+        let azure = "https://dev.azure.com/acme/Shop/_git/api";
+        let other = "it is on Azure Repos, and documents are read only from GitHub";
+        assert_eq!(at(azure), Err(format!("{azure}: {other}")));
+        let asked = at("acme/many").unwrap_err();
+        assert!(
+            asked.contains("acme/many is on corp.ghe.com and octo.ghe.com: name the host"),
+            "{asked}"
+        );
+        let clone = Repo {
+            name: "many".into(),
+            slug: "acme/many".into(),
+            host: "github.com".into(),
+            path: dir.path().join("many"),
+            branch: "main".into(),
+        };
+        let ours = placed(&profile, "acme/many", &[clone]);
+        assert_eq!(ours, on("github.com/acme/many", true), "as linked here");
+    }
+
+    #[test]
+    fn a_projects_documents_problem_gives_every_reason_unless_one_repository_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = boss(dir.path(), true, &[("corp.ghe.com", "acme/tools")]);
+        let problem = |repos: &[&str]| documents_problem(&profile, &project(repos), &[]);
+        let signed_out = format!("acme/web: {:#}", profile.github().unwrap_err());
+        assert_eq!(
+            problem(&["corp.ghe.com/acme/app", "acme/web"]),
+            Some(format!("{NOT_CONNECTED}; {signed_out}"))
+        );
+        assert_eq!(problem(&["acme/web", "corp.ghe.com/acme/tools"]), None);
+    }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -78,8 +78,9 @@ pub(super) struct Merges {
     /// A ready pull request waits only because every merge is held: the plan then looks
     /// at the profile every [`merge_queue::POLL`], to go on once they're released.
     frozen_waiting: bool,
-    /// A ready pull request is held while its repository's main is failing (#1879): the plan
-    /// then looks every [`merge_queue::POLL`], to go on once the issue closes.
+    /// A ready pull request is held while its repository's main is failing (#1879), or its
+    /// merge is held and main may start or stop failing meanwhile (#4575): the plan then looks
+    /// every [`merge_queue::POLL`], to go on, or say so, once the issue closes or opens.
     main_waiting: bool,
     /// Whether every merge was held (#1125) as the plan last looked: the clock of a step whose
     /// pull request is ready then leaves that time out of its timeout (#2607).
@@ -925,8 +926,8 @@ impl Merges {
 
     /// Whether the plan looks at the merge queues and the profile's merge freeze every
     /// [`merge_queue::POLL`]: a ready pull request waits in a queue, or for every merge to
-    /// be released, or for its repository's main to pass, or a step ended while a batch merged
-    /// its pull request.
+    /// be released, or for its repository's main to pass, or its merge is held, or a step ended
+    /// while a batch merged its pull request.
     pub(super) fn polls(&self) -> bool {
         self.frozen_waiting
             || self.main_waiting
@@ -1239,6 +1240,25 @@ impl Merges {
                     changed.push(step.id.clone());
                 }
                 if pull.landing.take().is_some() {
+                    changed.push(step.id.clone());
+                }
+                // Whether main's failure holds it too: the hold isn't due until main passes
+                // (#4575).
+                let mergeable = ready(progress).filter(|ready| {
+                    !step.merge_owner
+                        && pull.signoffs.is_empty()
+                        && !pull.sent.merge_attempts.contains_key(&ready.head)
+                });
+                let failing = mergeable.and_then(|ready| {
+                    let current = profile.reload().ok()?;
+                    if current.config.plan_merge == PlanMerge::Owner {
+                        return None;
+                    }
+                    self.main_waiting = true;
+                    main_failing(&current, ctx, plan, &step.id, &pull.sent, ready)
+                });
+                if pull.main_failing != failing {
+                    pull.main_failing = failing;
                     changed.push(step.id.clone());
                 }
                 continue;
@@ -2623,8 +2643,25 @@ fn signoffs_words(ids: &[String]) -> String {
 /// What a ready pull request's step says while a merge hold by `by` holds it (#2424): when the
 /// boss merges it (`boss_merges`), not that it merges it once it's green, but once the hold is
 /// released and CI is green; when its owner does, that it's ready for them, held until released.
-fn merge_held_words(by: &str, boss_merges: bool) -> String {
-    if boss_merges {
+/// `failing` is the issue of its repository's failing main, if that holds it too.
+fn merge_held_words(
+    by: &str,
+    boss_merges: bool,
+    signoffs: &[String],
+    failing: Option<u64>,
+) -> String {
+    if boss_merges && !signoffs.is_empty() {
+        // Released now, it still wouldn't merge (#4575).
+        format!(
+            "{}; merge held by {by} until released",
+            signoffs_words(signoffs)
+        )
+    } else if let Some(issue) = failing.filter(|_| boss_merges) {
+        format!(
+            "ready to merge; {}; merge held by {by} until released",
+            crate::fix_main::hold::held_words(issue)
+        )
+    } else if boss_merges {
         format!(
             "ready to merge; merge held by {by}: the boss merges it once the hold is released \
              and CI is green"
@@ -2649,7 +2686,12 @@ fn show_ready_note(pull: &mut Pull, progress: &mut Progress) {
         note = before;
     }
     let words = if let Some(by) = &pull.held_by {
-        Some(merge_held_words(by, boss_merges(&pull.sent)))
+        Some(merge_held_words(
+            by,
+            boss_merges(&pull.sent),
+            &pull.signoffs,
+            pull.main_failing,
+        ))
     } else if boss_merges(&pull.sent) && !pull.signoffs.is_empty() {
         Some(signoffs_words(&pull.signoffs))
     } else {
@@ -4803,6 +4845,8 @@ pub(super) async fn watch_without_peer(
         // issue of a failing main that holds it, or its place in the merge queue. A merge left
         // to its owner (`left`) names the head they may ask the boss to merge (#2623).
         let ci = head_seen.ci;
+        // Its merge is held while a sign-off still holds it too (#4575).
+        let held_unsigned = AtomicBool::new(false);
         let mut waiting = |text: String,
                            kind: Waiting,
                            left: Option<&ReadyPullRequest>,
@@ -4826,7 +4870,8 @@ pub(super) async fn watch_without_peer(
                 progress.merge_left = left.is_some();
                 progress.ready_pull_request = left.cloned();
                 progress.merge_owner = owner;
-                progress.merge_signoff = kind == Waiting::Signoff;
+                progress.merge_signoff =
+                    kind == Waiting::Signoff || held_unsigned.load(Ordering::Relaxed);
                 progress.ci = ci;
                 progress.main_failing = held.map(Box::new);
                 progress.merge_queue = queue_words.clone();
@@ -4897,12 +4942,14 @@ pub(super) async fn watch_without_peer(
                     );
                 } else if let Some(hold) = ctx.pauses.merge_hold(&step.id).or(freeze) {
                     let boss = !step.merge_owner && mode != PlanMerge::Owner;
+                    held_unsigned.store(boss && !holding.is_empty(), Ordering::Relaxed);
+                    let failing = failing.filter(|_| boss && holding.is_empty());
                     waiting(
-                        merge_held_words(&hold.by, boss),
+                        merge_held_words(&hold.by, boss, &holding, failing),
                         Waiting::Merge,
                         None,
                         !boss,
-                        None,
+                        failing,
                         None,
                     );
                 } else if step.merge_owner || mode == PlanMerge::Owner {
@@ -5643,12 +5690,27 @@ mod tests {
     /// them, held until released.
     #[test]
     fn a_held_pull_request_its_owner_merges_promises_no_merge_by_the_boss() {
-        let owner = merge_held_words("the release freeze", false);
+        let owner = merge_held_words("the release freeze", false, &[], None);
         assert_eq!(
             owner,
             "ready for you to merge; merge held by the release freeze until released"
         );
-        assert!(merge_held_words("you", true).contains("the boss merges it"));
+        assert!(merge_held_words("you", true, &[], None).contains("the boss merges it"));
+    }
+
+    /// Issue #4575: a held pull request that a sign-off holds too says so, and doesn't say that
+    /// releasing the hold merges it. One its owner merges isn't held by a sign-off.
+    #[test]
+    fn a_held_pull_request_names_the_signoffs_that_hold_its_merge_too() {
+        let along = ["along".to_owned()];
+        assert_eq!(
+            merge_held_words("you", true, &along, None),
+            "ready to merge once sign-off `along` is approved; merge held by you until released"
+        );
+        assert_eq!(
+            merge_held_words("you", false, &along, None),
+            merge_held_words("you", false, &[], None)
+        );
     }
 
     /// Issue #1517: a pull request the boss watches without its peer is told which sign-offs

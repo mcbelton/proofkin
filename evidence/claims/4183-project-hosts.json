@@ -40,9 +40,9 @@
     {
       "id": "PROJECT-DOCUMENTS-HOST-4183",
       "area": "plans",
-      "claim": "A project's Documents are read on the profile's GitHub host only: a repository named with that host, or with none, is read there by its owner/repo, and one on another host, or on Azure Repos, is said not to be read instead of being asked for there (issue #4183).",
+      "claim": "A project's Documents are read on the host each repository names, and one named with none on the profile's GitHub host, unless it is known to be only on another; PROJECT-DOCUMENTS-ACCOUNTS-4576 has the accounts. One on Azure Repos is said not to be read instead of being asked for on GitHub (issues #4183 and #4576).",
       "tests": [
-        "lib::project::a_projects_documents_are_read_only_from_the_host_asked_for"
+        "lib::ui::documents::a_projects_repository_is_read_on_its_own_host_never_with_the_profiles_account_elsewhere"
       ]
     },
     {

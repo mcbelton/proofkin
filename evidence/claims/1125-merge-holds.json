@@ -33,7 +33,7 @@
     {
       "id": "UI-MERGE-HOLD-CARD-1125",
       "area": "ui",
-      "claim": "A running pull request step's card offers Hold merge (Holding… while it asks) next to Pause step and, once held, says \"Ready, held by you since …\" or that it isn't ready yet, with Release hold… in that notice rather than in Hold merge's place: it asks first, and Cancel releases nothing (#1198). With every merge held, each open pull request step's card says \"All merges held\" by whom and since when.",
+      "claim": "A running pull request step's card offers Hold merge (Holding… while it asks) next to Pause step and, once held, says \"Merge held: pull request #N is ready to merge\" or, until it is due, \"Merge held: waits for you once its pull request is ready\" (#4575), and by whom and since when, with Release hold… in that notice rather than in Hold merge's place: it asks first, and Cancel releases nothing (#1198). With every merge held, each open pull request step's card says \"All merges held\" by whom and since when.",
       "tests": [
         "ui::a_step_card_holds_its_merge_and_releases_it_from_the_hold_notice_after_asking"
       ]

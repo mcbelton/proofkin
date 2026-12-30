@@ -160,6 +160,16 @@ impl ReadyRun {
     pub async fn run(
         self,
         agent: &Agent,
+        on_update: impl FnMut(&str, &StepState),
+    ) -> crate::runs::RunRecord {
+        on_heap(|| self.run_whole(agent, on_update)).await
+    }
+
+    /// [`Self::run`]'s work, which that keeps on the heap: what a run holds from start to end
+    /// is large (#4474).
+    async fn run_whole(
+        self,
+        agent: &Agent,
         mut on_update: impl FnMut(&str, &StepState),
     ) -> crate::runs::RunRecord {
         let _work = agent
@@ -178,22 +188,25 @@ impl ReadyRun {
             ..crate::tracker::PlanInfo::default()
         };
         let cancellation = RunCancellation::default();
-        let tracking =
-            match crate::tracker::start(&self.profile, &self.plan, &run_id, agent.name(), &info)
-                .await
-            {
-                Ok(tracking) => tracking,
-                // The privacy guard refused it: none of its steps runs.
-                Err(e) if crate::tracker::refused(&e).is_some() => {
-                    eprintln!("the run was refused: {e:#}");
-                    cancellation.request(crate::tracker::REFUSED_BY);
-                    None
-                }
-                Err(e) => {
-                    eprintln!("the run isn't tracked: {e:#}");
-                    None
-                }
-            };
+        // Made on the heap, as what it awaits below, to keep it out of this function's stack
+        // frame (see [`on_heap`]).
+        let tracking = match on_heap(|| {
+            crate::tracker::start(&self.profile, &self.plan, &run_id, agent.name(), &info)
+        })
+        .await
+        {
+            Ok(tracking) => tracking,
+            // The privacy guard refused it: none of its steps runs.
+            Err(e) if crate::tracker::refused(&e).is_some() => {
+                eprintln!("the run was refused: {e:#}");
+                cancellation.request(crate::tracker::REFUSED_BY);
+                None
+            }
+            Err(e) => {
+                eprintln!("the run isn't tracked: {e:#}");
+                None
+            }
+        };
         if let Some(t) = &tracking {
             for line in t.tracked.describe() {
                 eprintln!("{line}");
@@ -258,7 +271,7 @@ impl ReadyRun {
         run.holds = Some(super::RunHolds::of(&ctx.pauses.now()));
         if let Some(t) = tracking {
             let known = t.tracked.problems.len();
-            let tracked = t.finish(&run).await;
+            let tracked = on_heap(|| t.finish(&run)).await;
             for problem in tracked.warnings(known) {
                 eprintln!("tracker: {problem}");
             }
@@ -274,23 +287,27 @@ impl ReadyRun {
             &states,
             &run.id,
         );
-        crate::retro::finish(
-            agent.local_executor(),
-            &self.profile,
-            &self.ready,
-            &ctx.retro,
-            &mut run,
-            |line| eprintln!("{line}"),
-        )
+        on_heap(|| {
+            crate::retro::finish(
+                agent.local_executor(),
+                &self.profile,
+                &self.ready,
+                &ctx.retro,
+                &mut run,
+                |line| eprintln!("{line}"),
+            )
+        })
         .await;
-        crate::repo_lessons::finish(
-            agent.local_executor(),
-            &self.profile,
-            &self.ready,
-            &ctx.lessons,
-            &run,
-            |line| eprintln!("{line}"),
-        )
+        on_heap(|| {
+            crate::repo_lessons::finish(
+                agent.local_executor(),
+                &self.profile,
+                &self.ready,
+                &ctx.lessons,
+                &run,
+                |line| eprintln!("{line}"),
+            )
+        })
         .await;
         run
     }
@@ -303,7 +320,8 @@ pub async fn execute(
     text: &str,
     on_update: impl FnMut(&str, &StepState),
 ) -> Result<crate::runs::RunRecord> {
-    Ok(start(agent, profile, text)?.run(agent, on_update).await)
+    let ready = start(agent, profile, text)?;
+    Ok(on_heap(|| ready.run(agent, on_update)).await)
 }
 
 /// Runs `plan` with `agent`, reporting every state change to `on_update`, and
@@ -314,7 +332,12 @@ pub async fn run_plan(
     plan: &Plan,
     on_update: impl FnMut(&str, &StepState),
 ) -> BTreeMap<String, StepState> {
-    run_plan_with(agent, squads, plan, &RunContext::default(), on_update).await
+    // The run's context is large: it goes on the heap with the run that borrows it (#4474).
+    on_heap(|| async move {
+        let ctx = RunContext::default();
+        run_plan_with(agent, squads, plan, &ctx, on_update).await
+    })
+    .await
 }
 
 /// How often a step its peer refused while installing an upgrade is sent again while the
@@ -6349,6 +6372,96 @@ mod tests {
             size <= PLAN_RUN_FUTURE_LIMIT,
             "run_plan_with's future takes {size} bytes, over its limit of \
              {PLAN_RUN_FUTURE_LIMIT}: keep what the run holds across an await on the heap"
+        );
+    }
+
+    // The other public ways a test drives a whole run on its own thread (#4474) have a size
+    // test each: `run_plan`, `ReadyRun::run` (also for a schedule's run, which only prepares it
+    // differently) and `execute` below, and `ReadyResume::run` and `run_cancellable` in
+    // `src/resume.rs`. Two ways have none:
+    // - `TeamRunner::run`: no test drives it itself. An agent that leads a team awaits it in the
+    //   task it spawns for the step, and a spawned task's future is on the heap.
+    // - The factory's `Runner::run`: it evaluates an agent and runs no plan. It sends each case
+    //   to a worker as a task, so it holds none of what makes a plan's run large (it takes 8,824
+    //   bytes in a debug build on Windows).
+
+    /// The most bytes [`run_plan`]'s future may take (#4474). It took 5,360 while it held the
+    /// run's context and the run itself, and 64 now that both are on the heap, in a debug build
+    /// on Windows.
+    const RUN_PLAN_FUTURE_LIMIT: usize = 256;
+
+    /// The most bytes [`ReadyRun::run`]'s future may take (#4474). It took 27,664 while it held
+    /// the run's state and the tracker's, retrospective's and lessons' futures, and 3,056 now
+    /// that they are on the heap, in a debug build on Windows. What is left is the [`ReadyRun`]
+    /// it takes by value (3,032).
+    const READY_RUN_FUTURE_LIMIT: usize = 3584;
+
+    /// The most bytes [`execute`]'s future may take (#4474). It took 27,704 while it held
+    /// [`ReadyRun::run`]'s, and 48 now that that is on the heap, in a debug build on Windows.
+    const EXECUTE_FUTURE_LIMIT: usize = 256;
+
+    /// A boss whose runs are built and never polled, with its profile in `home`.
+    async fn boss_that_runs_nothing(home: &std::path::Path) -> (Agent, crate::profile::Profile) {
+        use crate::agent::{AgentConfig, Network};
+        let profile = crate::profile::Profile::open_in(home, "boss").unwrap();
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, _events) = Agent::bind(config).await.unwrap();
+        (agent, profile)
+    }
+
+    /// Issue #4474: [`run_plan`]'s future stays small too: it holds neither the context it makes
+    /// nor the run, so polling it doesn't overflow a test thread's stack in a debug build.
+    #[tokio::test]
+    async fn run_plans_future_stays_under_its_size_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let (agent, _) = boss_that_runs_nothing(home.path()).await;
+        let plan = Plan::parse("build @w1:app Build it").unwrap();
+        let squads = SquadStore::default();
+        let run = run_plan(&agent, &squads, &plan, |_, _| {});
+        let size = std::mem::size_of_val(&run);
+        drop(run);
+        agent.shutdown().await;
+        assert!(
+            size <= RUN_PLAN_FUTURE_LIMIT,
+            "run_plan's future takes {size} bytes, over its limit of {RUN_PLAN_FUTURE_LIMIT}: \
+             keep what the run holds across an await on the heap"
+        );
+    }
+
+    /// Issue #4474: the future of a run [`start`] made ready stays near the size of what it
+    /// takes by value, with what it holds and awaits on the heap.
+    #[tokio::test]
+    async fn a_ready_runs_future_stays_under_its_size_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let (agent, profile) = boss_that_runs_nothing(home.path()).await;
+        let ready = start(&agent, &profile, "track: off\nnight offline @away").unwrap();
+        let run = ready.run(&agent, |_, _| {});
+        let size = std::mem::size_of_val(&run);
+        drop(run);
+        agent.shutdown().await;
+        assert!(
+            size <= READY_RUN_FUTURE_LIMIT,
+            "ReadyRun::run's future takes {size} bytes, over its limit of \
+             {READY_RUN_FUTURE_LIMIT}: keep what the run holds across an await on the heap"
+        );
+    }
+
+    /// Issue #4474: [`execute`]'s future holds neither the run it makes ready nor its future.
+    #[tokio::test]
+    async fn an_executed_plans_future_stays_under_its_size_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let (agent, profile) = boss_that_runs_nothing(home.path()).await;
+        let text = "track: off\nnight offline @away";
+        let run = execute(&agent, &profile, text, |_, _| {});
+        let size = std::mem::size_of_val(&run);
+        drop(run);
+        agent.shutdown().await;
+        assert!(
+            size <= EXECUTE_FUTURE_LIMIT,
+            "execute's future takes {size} bytes, over its limit of {EXECUTE_FUTURE_LIMIT}: \
+             keep what the run holds across an await on the heap"
         );
     }
 

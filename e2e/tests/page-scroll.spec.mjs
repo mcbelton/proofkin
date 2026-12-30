@@ -150,9 +150,11 @@ test.describe("behind a modal dialog", () => {
   }
 
   /** Each dialog: `ready` shows its opener and returns it; `title`, `content` (in what scrolls),
-   * `field` and `cancel` are parts of it. `needsLock`: whether the wheel or a swipe over its
-   * backdrop scrolls the page without the lock. Measured in Edge, the handler's doesn't, probably
-   * as the dialog itself is `overflow: hidden`: there, only expectLocked shows the lock is on. */
+   * `field` and `cancel` are parts of it. `needsLock`: whether to check that the wheel or a swipe
+   * over its backdrop scrolls the page without the lock (expectScrollsUnlocked). Both dialogs are
+   * `overflow: hidden` with a body that scrolls, and as they are, neither lets it: the worker's is
+   * made to scroll in itself for that check, and for the handler's only expectLocked shows the
+   * lock is on. */
   const WORKER_DIALOG = {
     name: "Edit… of a digital worker", id: "worker-dialog", title: "#worker-h", content: 'label[for="worker-role"]',
     field: "#worker-role", cancel: "#worker-cancel", needsLock: true,
@@ -271,14 +273,22 @@ test.describe("behind a modal dialog", () => {
     expect(overflow === "hidden", `the page is locked (its overflow is ${overflow})`).toBe(locked);
   }
 
-  /** Turns the lock off, and checks that `move` then scrolls the page from `at`: it is the lock
-   * that kept it still. Then puts both back. */
-  async function expectScrollsUnlocked(page, at, move) {
-    await page.evaluate(() => document.documentElement.style.setProperty("overflow", "visible", "important"));
+  /** Turns the lock off and has dialog `id` scroll in itself, as a dialog does by default in
+   * ui/app.css, and checks that `move` then scrolls the page from `at`: such a dialog needs the
+   * lock to keep the page still. Then puts all of it back. */
+  async function expectScrollsUnlocked(page, id, at, move) {
+    const box = page.locator(`#${id}`);
+    await box.evaluate((el) => {
+      el.style.setProperty("display", "block", "important");
+      el.style.setProperty("overflow", "auto", "important");
+      document.documentElement.style.setProperty("overflow", "visible", "important");
+    });
     await move();
     await expect.poll(() => page.evaluate(() => window.scrollY), "the page scrolls without the lock").toBeGreaterThan(at);
     await settled(page);
-    await page.evaluate((y) => {
+    await box.evaluate((el, y) => {
+      el.style.removeProperty("display");
+      el.style.removeProperty("overflow");
       document.documentElement.style.removeProperty("overflow");
       window.scrollTo(0, y);
     }, at);
@@ -326,7 +336,7 @@ test.describe("behind a modal dialog", () => {
         }
       }
 
-      if (dialog.needsLock) await expectScrollsUnlocked(page, at, () => wheelOverBackdrop(page, dialog.id));
+      if (dialog.needsLock) await expectScrollsUnlocked(page, dialog.id, at, () => wheelOverBackdrop(page, dialog.id));
 
       await box.locator(dialog.cancel).click();
       await expect(box).toBeHidden();
@@ -352,7 +362,7 @@ test.describe("behind a modal dialog", () => {
         };
         await swipe();
         expect((await settled(page)).page, "after a swipe over the backdrop").toBe(at);
-        if (dialog.needsLock) await expectScrollsUnlocked(page, at, swipe);
+        if (dialog.needsLock) await expectScrollsUnlocked(page, dialog.id, at, swipe);
 
         await page.locator(dialog.cancel).click();
         await expect(page.locator(`#${dialog.id}`)).toBeHidden();

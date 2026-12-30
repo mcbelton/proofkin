@@ -97,8 +97,7 @@ fn needs_you(tasks: &[TaskView]) -> usize {
             plans.insert(plan);
         }
         if let Some(progress) = &task.progress
-            && ((task.paused.merge.is_some()
-                && progress.waiting == Some(crate::protocol::Waiting::Merge))
+            && (task.held_merge_due()
                 || (task.status == "running"
                     && Status::of_progress(progress, true) == Some(Status::NeedsYou)))
         {
@@ -1018,6 +1017,35 @@ mod tests {
         server.stopped().await.unwrap();
     }
 
+    /// Issue #4575: a held merge needs its owner, on its card and in the count, only once the
+    /// hold is all that keeps it from merging.
+    #[test]
+    fn a_held_merge_needs_you_only_once_the_hold_alone_keeps_it_from_merging() {
+        use crate::protocol::{Phase, Progress, Waiting};
+
+        let mut ship = super::super::tests::task(1, "running", Some(1));
+        ship.paused.merge = Some(PauseView {
+            by: "you".into(),
+            at_ms: 1,
+            from: None,
+        });
+        for (waiting, signoff, failing, due) in [
+            (None, false, None, false),
+            (Some(Waiting::Github), false, None, false),
+            (Some(Waiting::Merge), true, None, false),
+            (Some(Waiting::Merge), false, Some(3), false),
+            (Some(Waiting::Merge), false, None, true),
+        ] {
+            let mut progress = Progress::new(Phase::PullRequest, "pull request #7");
+            progress.waiting = waiting;
+            progress.merge_signoff = signoff;
+            progress.main_failing = failing.map(Box::new);
+            ship.progress = Some(progress);
+            assert_eq!(ship.state() == Status::NeedsYou, due, "{waiting:?}");
+            assert_eq!(needs_you(std::slice::from_ref(&ship)), usize::from(due));
+        }
+    }
+
     #[test]
     fn an_overlap_wait_counts_once_when_ship_needs_help_or_fails_without_a_resume() {
         use crate::protocol::{Phase, Progress, PullNeeds, Waiting};
@@ -1076,7 +1104,16 @@ mod tests {
             ] {
                 sign.status = status;
                 sign.approval_wait = asked.map(|owner| ApprovalWait::Answer { owner });
+                // Holding the merge too, its own hold or Hold all merges, isn't due before it (#4575).
+                let mut held = ship.clone();
+                held.paused.merge = Some(PauseView {
+                    by: "you".into(),
+                    at_ms: 1,
+                    from: None,
+                });
                 check_with(&[ship.clone(), sign.clone()], false, why);
+                check_with(&[ship.clone(), sign.clone()], true, why);
+                check_with(&[held, sign.clone()], false, why);
             }
         }
         p.merge_signoff = false;
@@ -1085,6 +1122,11 @@ mod tests {
         check(&ship, None);
         // Hold all merges stops it only once it is ready.
         check_with(std::slice::from_ref(&ship), true, Some("The merge is held"));
+        // Nor while its repository's failing main holds it too (#4575).
+        p.main_failing = Some(Box::new(3));
+        ship.progress = Some(p.clone());
+        check_with(std::slice::from_ref(&ship), true, None);
+        p.main_failing = None;
         p.waiting = Some(Waiting::Github);
         ship.progress = Some(p);
         check_with(std::slice::from_ref(&ship), true, None);

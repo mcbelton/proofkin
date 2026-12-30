@@ -1839,10 +1839,12 @@ while, for example during a release (#1125):
   `proofkin pr hold <number|url> --profile boss` (this needs the boss's web UI running). Add
   `merge=hold` to the step in the plan text (the builder's **Start with its merge held**) to
   start it held. While held, the step keeps the pull request up to date and ready: conflicts,
-  CI fixes and review rounds go on; the boss doesn't merge it. The card says **Ready, held by
-  you since 20:58. The boss merges it once the hold is released and CI is green.**, or that it
-  isn't ready yet and its progress says why. **Release hold…**
-  in that notice, **Release…** in Settings › Merging › Held pull requests, or
+  CI fixes and review rounds go on; the boss doesn't merge it. The card says **Merge held: pull
+  request #1190 is ready to merge. Held by you since 20:58. The boss merges it once the hold is
+  released and CI is green.**, or, until then or while a sign-off holds it too, **Merge held:
+  waits for you once its pull request is ready.** For a merge left to you, it says the pull
+  request is ready for you to merge, and that releasing the hold leaves the merge to you.
+  **Release hold…** in that notice, **Release…** in Settings › Merging › Held pull requests, or
   `proofkin pr release <number|url> --profile boss` lets the boss merge it once ready,
   through the merge queue. In the web UI a release asks first (**Release the hold on #1190?
   The boss merges it as soon as it's ready: CI passed and sign-offs approved.**), and it
@@ -3456,8 +3458,9 @@ proofkin project remove shop --profile boss
   When accounts and mappings name it on several and the run's repositories don't settle it, the
   plan check asks for its host. `create`, `list`, the card, the lead and the drafter name the
   tracker that repository maps to, or no tracker when it is mapped to `off`.
-- **Not followed yet:** the **Documents** view reads only repositories on the profile's GitHub
-  host, named with it or as `owner/repo`, and names the others as not read.
+- The **Documents** view reads each repository on its own GitHub host, with the account it uses
+  there, and names those it can't read, such as one on Azure Repos (see
+  [the Documents view](specs-and-design.md#the-documents-view)).
 - `create` with a project's name again replaces it. A removed project's plans no longer
   check out.
 - **In the web UI:** Settings › GitHub and the tracker › **Projects** lists each project's
@@ -3482,7 +3485,9 @@ proofkin project remove shop --profile boss
   repository it was given when it names no tracker and another lands before it (else null) and
   its `repos` in the order they land:
   `{repo, slug, host, folders}`, where `slug` is `repo` without its host. `host` is null while
-  it isn't known; when the linked folders report several, `hosts` lists them.
+  it isn't known; when the linked folders report several, `hosts` lists them. A project none of
+  whose repositories' documents can be read also has `documents_problem`, the reason for each,
+  worked out from the profile's links and accounts without asking GitHub.
 
 **A plan in a project** says so with `project: shop`:
 

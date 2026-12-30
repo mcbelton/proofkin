@@ -1908,6 +1908,10 @@ pub struct Progress {
     pub run: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<SubStep>,
+    /// For a team step: the lead's model writes the team plan now, in one of the lead's task
+    /// slots, not only waits for one. Older agents don't say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drafting: bool,
     /// The open pull request this step is following.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull: Option<crate::pulls::retry::PullRef>,

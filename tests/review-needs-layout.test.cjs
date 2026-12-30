@@ -43,7 +43,7 @@ module.exports = function reviewNeeds(test, expect) {
       } });
     }, { task, stuck, check, cause });
     await draw(false);
-    const moving = page.locator("#task-group-waiting #plan-397601 .plan-waits");
+    const moving = page.locator("#task-group-not-started #plan-397601 .plan-waits");
     await expect(moving).toContainText("Waiting for #7 to merge");
     await expect(moving).toContainText(check);
     await expect(page.locator('[data-needs-you="plan:397601"]')).toHaveCount(0);

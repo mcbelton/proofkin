@@ -93,6 +93,16 @@ function helperCases() {
   ]);
   assert.equal(resumed.started_ms, 2000, "the plan's start, not its carried step's");
 
+  // Clear finished takes no work that has steps still to end (one queued or waiting to start, a
+  // plan between its steps), nor a failed one, which waits for its owner or its resume (#4602).
+  const kept = [
+    task(90, "running", { progress: { phase: "queued" } }), step(91, 91, "a", "waiting", { paused: { waits: [{}] } }),
+    step(92, 92, "a", "done"), step(93, 92, "b", "running", { progress: { waiting: "github" } }),
+    step(94, 94, "a", "cancelled"), step(95, 94, "b", "waiting", { paused: { step: true } }),
+    step(96, 96, "a", "done"), step(97, 96, "b", "failed", { run: "r96" }),
+  ];
+  assert.deepEqual(Array.from(C.taskClearFinished([...kept, task(98, "cancelled")]), (i) => i.key), ["task:98"]);
+
   const picked = new Set(["task:3"]);
   assert.equal(C.taskClearSelect(picked, tasks(), "failed"), 2);
   assert.deepEqual([...picked].sort(), ["plan:10", "task:2", "task:3"], "Select failed keeps what was picked");

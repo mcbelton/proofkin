@@ -184,7 +184,7 @@ async function unneededCases() {
   assert.equal(lines(80)[0], line, "it leads the card");
   assert.equal(line.textContent, "No longer needed: #2698 fixed by plan 90 (#2707)");
   assert.deepEqual(line.querySelectorAll("a").map((a) => a.getAttribute("href")), [ISSUE, "#plan-90", FIX]);
-  assert.equal(sandbox.taskGroupOf(failed), "ended", "it leaves Needs you");
+  assert.equal(sandbox.taskGroupOf(failed), "failed", "it leaves Needs you for Failed (#4602)");
 
   // Resume… asks first, naming the plan that did the work; Cancel resumes nothing.
   const resume = card(80).querySelectorAll("button").find((b) => b.textContent === "Resume…");
