@@ -340,20 +340,23 @@ impl GithubCredentials {
     }
 
     async fn git(&self, dir: Option<&Path>, args: &[&str]) -> Result<String> {
-        self.run_git(dir, args, &[]).await
+        self.run_git(dir, args, &[], git_token_refused).await
     }
 
     async fn push_refs(&self, dir: &Path, args: &[&str]) -> Result<()> {
-        self.run_git(Some(dir), args, PUSH_RETRY_DELAYS)
+        self.run_git(Some(dir), args, PUSH_RETRY_DELAYS, git_token_refused)
             .await
             .map(drop)
     }
 
+    /// Runs git with `args`, and once more with the token read again if what it said is
+    /// `refused`.
     async fn run_git(
         &self,
         dir: Option<&Path>,
         args: &[&str],
         retry_delays: &[u64],
+        refused: fn(&Output) -> bool,
     ) -> Result<String> {
         // The token is read for each try: it can expire while an earlier one ran or waited.
         retry_git(args, retry_delays, || async move {
@@ -362,7 +365,7 @@ impl GithubCredentials {
             }
             let mut ran = false;
             let done = self
-                .call(git_token_refused, |token| {
+                .call(refused, |token| {
                     ran = true;
                     let cmd = git_command(dir, args, self.git_env_with(&token));
                     async move { self.git_output(cmd, &token).await }
@@ -714,6 +717,43 @@ impl GithubCredentials {
         commit: &str,
         late: Option<&str>,
     ) -> Result<()> {
+        let push = self
+            .pr_commit_push(repo, branch, head, merge, commit, late)
+            .await?;
+        self.push_refs(&repo.path, &push.each_ref().map(String::as_str))
+            .await
+    }
+
+    /// [`Self::push_pr_commit`] for a caller that itself pushes again with a fresh token
+    /// (#4604): a refused token fails this push at once.
+    pub(crate) async fn push_pr_commit_once(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        head: &str,
+        merge: Option<&str>,
+        commit: &str,
+        late: Option<&str>,
+    ) -> Result<()> {
+        let push = self
+            .pr_commit_push(repo, branch, head, merge, commit, late)
+            .await?;
+        let args = push.each_ref().map(String::as_str);
+        self.run_git(Some(&repo.path), &args, PUSH_RETRY_DELAYS, |_| false)
+            .await
+            .map(drop)
+    }
+
+    /// The arguments of [`Self::push_pr_commit`]'s git, once its commits are checked.
+    async fn pr_commit_push(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        head: &str,
+        merge: Option<&str>,
+        commit: &str,
+        late: Option<&str>,
+    ) -> Result<[String; 6]> {
         if !crate::pulls::task_branch_ok(branch) && !crate::repo_lessons::lessons_branch(branch) {
             bail!("only branches agents' tasks made (p2p/...) are pushed from here");
         }
@@ -742,11 +782,7 @@ impl GithubCredentials {
         let target = format!("refs/heads/{branch}");
         let lease = format!("--force-with-lease={target}:{head}");
         let refspec = format!("{tip}:{target}");
-        self.push_refs(
-            &repo.path,
-            &["push", "-q", "--no-verify", &lease, "origin", &refspec],
-        )
-        .await
+        Ok(["push", "-q", "--no-verify", &lease, "origin", &refspec].map(str::to_owned))
     }
 
     /// Pushes `commit` to the repository as task branch `branch` (`p2p/...`) for the pull
