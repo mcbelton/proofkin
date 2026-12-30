@@ -20,6 +20,14 @@ Element.prototype.reset = function reset() {
   }
 };
 
+// Each focus, with whether it leaves the page's scroll as it is.
+const focuses = [];
+const plainFocus = Element.prototype.focus;
+Element.prototype.focus = function focus(options) {
+  focuses.push([this.id, Boolean(options?.preventScroll)]);
+  plainFocus.call(this);
+};
+
 const toasts = [];
 const requests = [];
 const confirms = [];
@@ -100,6 +108,7 @@ async function edit(worker) {
   await page.loadWorkers();
   const opener = $(`#worker-edit-${worker.name}`);
   opener.focus();
+  focuses.length = 0;
   await fire(opener, "click");
   assert.ok($("#worker-dialog").open);
   toasts.length = 0;
@@ -147,6 +156,8 @@ async function filledIn() {
   assert.deepEqual(await save(), []);
   assert.ok(!$("#worker-dialog").open);
   assert.equal(document.activeElement, $("#worker-edit-tester"), "the focus goes back to its Edit…");
+  assert.deepEqual(focuses.filter(([id]) => id === "worker-edit-tester"), [["worker-edit-tester", true], ["worker-edit-tester", true]],
+    "drawn again as the dialog opens, then as it closes, its Edit… has the focus without scrolling the page");
 }
 
 async function onlyChanges() {

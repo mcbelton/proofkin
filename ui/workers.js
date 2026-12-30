@@ -117,11 +117,16 @@ function renderWorkers() {
     : [el("li", { class: "empty" }, "Agents of yours that run on your sign-ins and take your tasks. ",
       el("strong", { text: "New worker" }), " creates one.")]));
   if (!focused) return;
+  // The same button drawn again: the page stays where it is, though the button is partly out of view.
+  const again = document.getElementById(focused);
+  if (again) {
+    again.focus({ preventScroll: true });
+    return;
+  }
   // A folder taken off takes its button with it: the focus goes on to the row's next one, or its
   // Edit…. The row of a deleted worker takes its focused button with it.
   const edit = takenFrom === null ? null : document.getElementById(`worker-edit-${takenFrom}`);
-  (document.getElementById(focused) ?? edit?.closest("li").querySelector(".worker-unshared button")
-    ?? edit ?? $("#add-worker-btn")).focus();
+  (edit?.closest("li").querySelector(".worker-unshared button") ?? edit ?? $("#add-worker-btn")).focus();
 }
 
 /// What worker `w`'s memory does, in words; "" for one without.
@@ -1410,7 +1415,7 @@ onDialogReady("#worker-view-dialog", () => {
   dialog.addEventListener("close", () => {
     const more = document.getElementById(`worker-more-${workerView?.name}`);
     workerView = null;
-    (more ?? $("#add-worker-btn"))?.focus();
+    (more ?? $("#add-worker-btn"))?.focus({ preventScroll: Boolean(more) });
   });
 });
 onDialogReady("#worker-dialog", () => {
@@ -1423,7 +1428,8 @@ onDialogReady("#worker-dialog", () => {
     // The list may have been drawn again since: a worker's Edit… is found by its id.
     const edited = workerEdit && document.getElementById(`worker-edit-${workerEdit.start.name}`);
     workerEdit = null;
-    (workerOpener?.isConnected ? workerOpener : edited || $("#add-worker-btn"))?.focus();
+    // The page stays where it was behind the dialog, though its opener is partly out of view (#4551).
+    (workerOpener?.isConnected ? workerOpener : edited || $("#add-worker-btn"))?.focus({ preventScroll: true });
   });
   $("#worker-lessons").addEventListener("input", () => offerWorkerLessons());
   $("#worker-form").addEventListener("submit", submitWorker);

@@ -338,6 +338,31 @@ const text = [
   "```",
 ].join("\n");
 
+// Open large shows a diagram in a dialog; closed, the button has the focus again, and the reader
+// isn't scrolled to it (#4551).
+async function largeView() {
+  const root = new Element("div");
+  document.body.append(root);
+  const renderer = {
+    render: async () => Object.assign(new Element("svg"), { cloneNode: () => new Element("svg") }),
+  };
+  docsReader.start(root, {
+    documents: [{ path: "design.md", text, bytes: text.length, too_large: false }], total: 1, limit_bytes: 2 ** 21,
+  }, { renderer });
+  await settle();
+  const button = (label) => root.querySelectorAll("button").find((b) => b.textContent === label);
+  const dialog = root.querySelector(".diagram-dialog");
+  await fire(button("Open large"), "click");
+  assert.ok(dialog.open);
+  assert.strictEqual(document.activeElement, dialog.querySelector(".diagram-stage"));
+  document.scrolledTo = null;
+  await fire(button("Close"), "click");
+  assert.ok(!dialog.open);
+  assert.strictEqual(document.activeElement, button("Open large"));
+  assert.strictEqual(document.scrolledTo, null, "the reader stays where it was");
+  root.remove();
+}
+
 (async () => {
   await emptyAnchors();
   otherMarkupStaysText();
@@ -402,6 +427,8 @@ const text = [
   await plain.drawn;
   assert.ok(plain.diagrams.every((d) => d.figure.className.includes("diagram-unavailable") && d.details.open));
   assert.strictEqual(plain.diagrams[0].canvas.textContent, docsReader.NO_MERMAID);
+
+  await largeView();
 
   // Mermaid runs with securityLevel strict, without HTML labels; its errors reach the figure.
   assert.strictEqual(docsReader.mermaidRenderer(undefined), null);

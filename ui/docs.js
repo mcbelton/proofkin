@@ -447,7 +447,7 @@ const docsView = (() => {
       });
       dialog().addEventListener("close", () => {
         clearFrame();
-        if (opener?.isConnected) opener.focus();
+        if (opener?.isConnected) opener.focus({ preventScroll: true });
         opener = null;
       });
       new MutationObserver(followTheme)
