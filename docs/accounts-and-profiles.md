@@ -625,10 +625,16 @@ until you tick it:
   sign-in**. Where the folder offers changes, **It may also make changes in Microsoft 365** is
   a separate choice, and each change still needs your sign-off.
 - **Skills it follows**: your skills, whose instructions go with each of its tasks that a peer
-  they are shared with asked for.
-- **Run a factory agent**: each agent with an active release has **Deploy…**, which opens that
-  agent's Deploy. It makes a new worker named after the agent, so a worker you are editing stays
-  as it is. An agent with no active release says why.
+  they are shared with asked for. Each shows its name and what it does, those the worker has
+  first. **Filter skills** narrows the list to those with your words in either, and the line
+  beside it says how many are ticked ("2 of 38 ticked"). A ticked skill the filter hides stays
+  ticked and is saved.
+- **Run a factory agent**, only in **New worker**: each agent with an active release has
+  **Deploy…**, which opens that agent's Deploy. It makes a new worker named after the agent. An
+  agent with no active release says why.
+
+The dialog's title stays at the top, and its error, **Cancel** and **Save** (**Create worker**
+for a new one) at the bottom, while the form between them scrolls.
 
 Saving a change to a worker's MCP servers takes off any set for its data folder, which the
 dialog can't set; it says so when the worker has one.
@@ -636,13 +642,15 @@ dialog can't set; it says so when the worker has one.
 **Edit…** opens the New digital worker dialog, titled "Edit NAME", filled in with what the
 worker has now. **Save** changes any of:
 
-- its **Role** (what it's for, which the Agent factory calls its role too);
+- its **Role** (what it's for, which the Agent factory calls its role too), at most 200
+  characters, with a count. It is kept as one line of text: a line break becomes a space;
 - the **providers** it runs on (only your signed-in ones, as when you make a worker);
 - the **folders** it works in, each shared as you share it. Taking a folder off stops the
   worker sharing it;
 - **Work IQ** on your sign-in, its folders' **MCP servers** and its **skills**, as above;
 - its **memory**: the knowledge topics put in every task, the lessons topic and the days
-  lessons are kept (as `proofkin worker memory` sets them, below);
+  lessons are kept (as `proofkin worker memory` sets them, below). A worker without any shows
+  "Memory: none"; **Set up memory** opens its fields;
 - **Starts with this agent**.
 
 The name can't change, because it is the worker's peer name. Editing doesn't make a new
@@ -825,10 +833,18 @@ What a digital worker is, and what it does:
   `shared_by_owner`: whether one of the owner's shared folders has the same name and path. It is
   true too for the folder a factory agent's evaluation has the worker work in, which goes when
   the evaluation ends.
-  - In the web UI, the worker's row and its **Edit…** warn "you don't share desk: it shares it on
-    its own (path)", with **Take it off**, which takes effect at once, without **Save**. What
-    else you changed in **Edit…** stays. If it can't be taken off, the reason shows beside the
-    folder.
+  - In the web UI, the worker's row and its **Edit…** say "Only tester shares desk", with its path
+    and what that means ([#4549](https://github.com/mcbelton/proofkin/issues/4549)). **Take it
+    off** takes effect at once, without **Save**. What else you changed in **Edit…** stays. If it
+    can't be taken off, the reason shows beside the folder.
+  - **Share it as yours…** opens the form that shares a folder, on **Get started**, with the
+    folder's name and path filled in. Nothing is shared until you choose **Share folder**;
+    **Cancel** goes back to the worker. If you share another folder by that name, the form warns
+    that this one replaces it. From **Edit…** with unsaved changes, it asks before discarding them.
+  - **Edit…** has no checkbox for such a folder. It lists the folder's MCP servers, saying which
+    the worker's tasks go without because you don't share the folder, and **Save**
+    keeps both. While the folder has servers of its own, changes to the worker's other MCP servers
+    can't be saved: take the folder off first.
   - `DELETE /api/workers/{name}/folders/{folder}` takes such a folder off that worker only. Its
     files stay where they are, and the worker's allowlist no longer lets its owner give it tasks
     there. A running worker applies it within seconds. The answer, the feed and the audit log

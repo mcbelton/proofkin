@@ -28558,7 +28558,8 @@ fn the_page_builds_each_dialog_once_on_first_use() {
 /// Issue #4325: a digital worker's Edit… opens the New digital worker dialog filled in with what
 /// it has, sends only what changed, says a refusal beside the field it names, offers a restart
 /// for what applies when the worker next starts, never sends what a factory agent's release
-/// sets, and leaves nothing behind for New worker.
+/// sets, and leaves nothing behind for New worker. Its role stays one line of text, and a worker
+/// without memory says so until its owner sets some up (#4550).
 #[test]
 fn a_digital_workers_edit_sends_only_changes_and_shows_refusals_beside_their_field() {
     let cases =
@@ -28576,7 +28577,8 @@ fn a_digital_workers_edit_sends_only_changes_and_shows_refusals_beside_their_fie
 /// Issue #4326: the New digital worker dialog and Edit… offer Work IQ (or how to sign in), each
 /// ticked folder's MCP servers with their tools, and skills, none ticked for a new worker; Work
 /// IQ's server brings the sign-in and keeps changes a choice of its own; a refusal shows beside
-/// the field it names; a factory agent with an active release opens its Deploy; and a worker's row
+/// the field it names; a factory agent with an active release opens its Deploy, from New worker
+/// only; the skills' filter hides none of what is ticked from Save (#4550); and a worker's row
 /// says what it has, a skill its owner deleted too.
 #[test]
 fn a_digital_workers_dialog_offers_work_iq_mcp_servers_skills_and_factory_agents() {
@@ -28610,9 +28612,12 @@ fn a_digital_workers_row_says_what_it_has_and_its_more_menu_acts_on_it() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
-/// Issue #4327: a digital worker's row and its Edit… warn of each folder its owner doesn't share,
-/// as text, and of no other. Take it off is busy while it runs, says beside the folder why it
-/// failed, and then both show the folders the worker has now, with the dialog's other edits kept.
+/// Issues #4327 and #4549: a digital worker's row and its Edit… say of each folder its owner
+/// doesn't share, as text, that only the worker shares it, and of no other. Take it off is busy
+/// while it runs, says beside the folder why it failed, and then both show the folders the worker
+/// has now, with the dialog's other edits kept. Edit… has no checkbox for such a folder or its MCP
+/// servers, and Save keeps them. Share it as yours… opens the form that shares a folder, filled
+/// in, and shares nothing until its owner confirms there.
 #[test]
 fn a_folder_only_the_worker_shares_is_warned_of_and_taken_off_from_its_row_and_edit() {
     let cases =

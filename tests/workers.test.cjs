@@ -16,7 +16,7 @@ const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 
 // The browser's form.reset(): its fields go back to what the page's HTML gives them.
 Element.prototype.reset = function reset() {
-  for (const field of this.querySelectorAll("input")) {
+  for (const field of this.querySelectorAll("input, textarea")) {
     delete field._value;
     delete field._checked;
   }
@@ -167,7 +167,7 @@ async function newWorker() {
   assert.equal(all("input:checked").map((i) => i.value).join(), "copilot,on", "only the one provider and Start it now are ticked");
   assert.deepEqual(FOLDERS.map((f) => servers(f.name)), [null, null, null], "a folder that isn't ticked shows no servers");
   assert.deepEqual(skills(), ["code-review", "release"]);
-  assert.equal(all("#worker-skills label")[0].getAttribute("title"), "Reviews a change");
+  assert.equal(words(all("#worker-skills label")[0]), "code-review Reviews a change", "what a skill does is there to read");
   assert.doesNotMatch(words($("#worker-intro")), /doesn't set/);
   // As it is, it asks for none of them.
   assert.deepEqual(await send(), [["POST", "/api/workers",
@@ -326,7 +326,7 @@ async function editing() {
   assert.equal(chip("app", "playwright", "dropped"), "dropped (not offered now)");
   assert.equal(chip("app", "playwright", "browser_snapshot"), "browser_snapshot");
   assert.match(words($("#worker-folders-field")), /data folder has notes too.*takes it off/, "what saving servers does to those isn't a surprise");
-  assert.deepEqual(skills(), ["code-review", "release", "triage-notes"].map((s) => (s === "release" ? s : `*${s}`)));
+  assert.deepEqual(skills(), ["*code-review", "*triage-notes", "release"], "those it has come first");
   assert.match(words($("#worker-skills")), /triage-notes \(deleted\)/);
   await press(serverBox("app", "gone"), false);
   await press(toolBox("app", "playwright", "dropped"), false);
@@ -390,7 +390,7 @@ async function editing() {
 
   // One made private is still its owner's, but isn't followed: it says that, not that it was deleted.
   await openEdit({ ...bare, skills_gone: ["release"] });
-  assert.deepEqual(skills(), ["code-review", "*release"]);
+  assert.deepEqual(skills(), ["*release", "code-review"]);
   assert.match(words($("#worker-skills")), /release \(private\)/);
 
   // A release sets them for its worker: they are read-only and never sent.
@@ -402,6 +402,43 @@ async function editing() {
   await press($("#worker-start"), true);
   answers["PATCH /api/workers/triage"] = saved(deployed);
   assert.deepEqual(await send(), [["PATCH", "/api/workers/triage", { start_with_owner: true }]]);
+}
+
+/// The filter only hides skills: those ticked there still count and are saved, and a tick moves
+/// neither its row nor the focus.
+async function filteringSkills() {
+  const shown = () => all("#worker-skills label").filter((row) => !row.hidden).map((row) => row.querySelector("input").value);
+  const count = () => words($("#worker-skill-count"));
+  const filter = async (text) => {
+    $("#worker-skills-filter").value = text;
+    await fire($("#worker-skills-filter"), "input");
+  };
+  const worker = { ...full, skills: ["release"] };
+  await openEdit(worker);
+  assert.deepEqual(shown(), ["release", "code-review"], "ticked first");
+  assert.equal(count(), "1 of 2 ticked");
+  await filter("a change REVIEW");
+  assert.deepEqual(shown(), ["code-review"], "each word, in its name or what it does");
+  assert.equal(count(), "1 of 2 ticked · 1 shown");
+  const box = all("#worker-skills input").find((i) => i.value === "code-review");
+  box.focus();
+  await press(box, true);
+  assert.equal(document.activeElement, box);
+  assert.deepEqual(skills(), ["*release", "*code-review"]);
+  assert.equal(count(), "2 of 2 ticked · 1 shown");
+  await filter("nothing like it");
+  assert.deepEqual(shown(), []);
+  assert.equal(count(), "2 of 2 ticked · No skill matches “nothing like it”");
+  answers[PATCH] = saved(worker);
+  assert.deepEqual(await send(), [["PATCH", "/api/workers/full", { skills: ["release", "code-review"] }]]);
+
+  // Typing in it alone is nothing to save or discard, and it is empty when the dialog opens again.
+  await openNew();
+  assert.equal($("#worker-skills-filter").value, "");
+  assert.deepEqual(shown(), ["code-review", "release"]);
+  await filter("cuts");
+  await fire($("#worker-cancel"), "click");
+  assert.ok(!$("#worker-dialog").open, "Cancel doesn't ask to discard a filter");
 }
 
 /// A refusal shows beside the field it names, in both dialogs, and what was chosen stays.
@@ -467,19 +504,22 @@ async function factoryAgents() {
   assert.ok($("#worker-dialog").open);
   assert.equal($("#worker-role").value, "typed", "what was typed waits under it");
 
-  await openEdit(bare);
-  assert.match(words($("#worker-agents-hint")), /makes a new worker named after the agent.*bare stays as it is/);
-  // The agent a worker runs is opened above; one that another worker runs is updated there.
+  // Edit… has no such part, and doesn't ask for the agents: a Deploy makes a worker of its own.
+  let asks = 0;
+  await openEdit(bare, { "GET /api/factory/agents": () => { asks += 1; return { agents: AGENTS }; } });
+  assert.ok($("#worker-agents-field").hidden);
+  assert.equal(asks, 0);
+  // One that a worker runs is updated from its Deploy.
   const deployed = { ...bare, name: "triage", release: { agent: "triage", version: "1.1.0", state: "running" } };
-  await openEdit(deployed);
-  assert.ok(!rows().some(([name]) => name === "triage"));
   await openNew({ workers: [deployed] });
+  assert.ok(!$("#worker-agents-field").hidden);
   assert.match(rows()[0][1], /^Release 1\.2\.0 · Your worker triage runs this agent: Deploy updates it$/);
 
   // None yet, and unreadable, are said apart. So for skills.
   await openNew({ "GET /api/factory/agents": { agents: [] }, "GET /api/skills": { skills: [] } });
   assert.match(words($("#worker-agents")), /no factory agents yet/);
   assert.match(words($("#worker-skills")), /None here yet/);
+  assert.ok($("#worker-skills-find").hidden, "there is nothing to filter or count");
   const down = () => { throw new Error("busy"); };
   await openNew({ "GET /api/factory/agents": down, "GET /api/skills": down });
   assert.match(words($("#worker-agents")), /couldn't be read/);
@@ -524,7 +564,7 @@ async function rows() {
 }
 
 (async () => {
-  for (const cases of [newWorker, workiqServer, signedOut, editing, refusals, factoryAgents, rows]) await cases();
+  for (const cases of [newWorker, workiqServer, signedOut, editing, filteringSkills, refusals, factoryAgents, rows]) await cases();
   console.log("ok: a worker gets just the Work IQ, MCP servers and skills its owner ticks, and its row says what it has");
 })().catch((error) => {
   console.error(error);
