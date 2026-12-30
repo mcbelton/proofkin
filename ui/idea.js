@@ -1249,7 +1249,7 @@ function initIdeas() {
     // Escape and the backdrop ask first while something typed would go out of sight (guardDialog).
     $("#idea-new-dialog").askToClose = ideaAskClose;
     $("#idea-new-cancel").addEventListener("click", () => $("#idea-new-dialog").close());
-    $("#idea-new-dialog").addEventListener("close", () => $("#idea-new-btn").focus());
+    $("#idea-new-dialog").addEventListener("close", () => $("#idea-new-btn").focus({ preventScroll: true }));
     $("#idea-new-form").addEventListener("submit", submitIdeaNew);
     $("#idea-new-back").addEventListener("click", () => {
       ideaSay("");
@@ -1300,7 +1300,7 @@ function initIdeas() {
       ideaState.open = null;
       const back = ideaState.opener;
       ideaState.opener = null;
-      (back?.isConnected ? back : $("#idea-new-btn")).focus();
+      (back?.isConnected ? back : $("#idea-new-btn")).focus({ preventScroll: Boolean(back?.isConnected) });
     });
   });
 }

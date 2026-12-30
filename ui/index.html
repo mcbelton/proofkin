@@ -2304,6 +2304,28 @@
   </template>
   </dialog>
 
+  <dialog id="reply-address-dialog" data-discard="your note" aria-labelledby="reply-address-h" aria-describedby="reply-address-opener reply-address-impact">
+  <template>
+    <form method="dialog" id="reply-address-form" novalidate>
+      <h2 id="reply-address-h">Reply and address this review thread?</h2>
+      <p class="muted small" id="reply-address-opener"></p>
+      <p id="reply-address-impact">Proofkin posts your note in this thread on GitHub, in your name, then asks the step for a review round that acts on it.</p>
+      <div class="field">
+        <label for="reply-address-note">Note</label>
+        <textarea id="reply-address-note" rows="4" required aria-describedby="reply-address-note-hint"></textarea>
+        <span class="muted small" id="reply-address-note-hint">Say what to change. Anyone who can read the pull request can read it.</span>
+      </div>
+      <div class="dialog-footer">
+        <p class="form-error" id="reply-address-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="reply-address-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="reply-address-submit">Reply and address</button>
+        </div>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
   <dialog id="owner-merge-dialog" role="alertdialog" aria-labelledby="owner-merge-h" aria-describedby="owner-merge-body owner-merge-files owner-merge-then">
   <template>
     <div class="dialog-body">

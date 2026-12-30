@@ -351,7 +351,7 @@ function developFactoryDraft(suggestion, opener) {
   $("#develop-factory-dialog-error").textContent = "";
   dialog.addEventListener("close", () => {
     if (developFactoryState.drafting === suggestion) developFactoryState.drafting = null;
-    if (opener.isConnected) opener.focus();
+    if (opener.isConnected) opener.focus({ preventScroll: true });
   }, { once: true });
   dialog.showModal();
   name.focus();

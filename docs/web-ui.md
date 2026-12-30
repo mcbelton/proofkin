@@ -2490,7 +2490,9 @@ still read the source files in `ui/`, never the bundle, as does a development bu
 
 It opens each at 390 (a phone, 390 × 844), 1024, 1440 and 1920 px wide, in the light and the
 dark theme; a screen can name sizes of its own (`sizes`), as New from an idea does: 1280×720
-and 390×844, and the plan editor: 1366×768 and 390×844. A test fails when:
+and 390×844, and the plan editor: 1366×768 and 390×844. The test browser hides its scrollbars,
+so the page keeps no space for one there (`e2e/ux/fixtures.mjs`), as on a phone; the
+`page-scroll` project shows them, and tests that space. A test fails when:
 
 - an element spills past its container or the window, or its text is cut off (content a
   scrolling container lets you scroll to is fine);
@@ -2625,6 +2627,20 @@ wide the page ends with the pane it shows: a long conversation with a question s
 then the Tasks pane. Text only a screen reader hears (`.visually-hidden`) is positioned, so a
 new pane that scrolls in itself needs `position: relative` in its stylesheet (`ui/app.css`, or
 `ui/docs-reader.css` for the Documents reader), or that text stretches the page.
+It also checks that the page stays where it is behind a modal dialog (#4551), at 961 × 600 with
+the page scrolled down: behind a digital worker's **Edit…** and an inbox handler's **Change…**,
+the wheel and a swipe over the backdrop and Page Down, Page Up, End and Home don't scroll it,
+while the wheel over the dialog's content scrolls that content. With the lock turned off, the
+same wheel and swipe do scroll the page behind the worker's dialog; behind the handler's they
+don't even then, so for both it also checks the lock itself: the page's `overflow` is `hidden`
+while the dialog is open, and not before or after. Closing "Discard …?" over a dialog keeps the page still,
+closing both lets it scroll, and an open menu never holds it. A worker's **Edit…** partly above
+the window, clicked where it shows, has the focus again once its dialog closes, as does a
+handler's **Change…** drawn again as **Save** closes its dialog, and the page
+never moves; nor do the update banner, stuck to the window's top, and a toast. In a 600 px wide
+window, the wheel doesn't scroll the Documents reader behind a diagram's **Open large**, and
+does with the lock turned off. With scrollbars that take space, opening a dialog moves nothing
+on a page that scrolls, one shorter than its window and a wide window.
 The `live-data` project (`e2e/tests/live-data.spec.mjs`) checks rules 5 and 11 on the test
 agent at 1440 px: it presses **Pause live updates**, brings the page a peer's message, a step
 that finished and new evidence runs on its event stream, and resumes; then it drops the
@@ -2748,7 +2764,7 @@ npx playwright install chromium     # once; on Linux add --with-deps
 npx playwright test                 # all: the self-test and every screen in both themes
 npx playwright test --project self-test
 npx playwright test --project streams    # the page's connections: five tabs, hidden tabs, held requests
-npx playwright test --project page-scroll    # the page never scrolls past its panes
+npx playwright test --project page-scroll    # the page never scrolls past its panes, or behind a dialog
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
 npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here

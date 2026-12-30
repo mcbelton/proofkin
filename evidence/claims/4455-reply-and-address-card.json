@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UI-REPLY-AND-ADDRESS-4455",
+      "area": "ui",
+      "claim": "On a pull request step's card, a review thread that a scanner or another bot opened says who opened it, as text, then only what the step says it waits for: a writer's reply, or why it is still open after one (#4455). Beside Mark handled, the step's owner gets Reply and address on each such thread: its dialog says the note is posted in the thread on GitHub, refuses an empty one and sends the Address review comments request with the thread and the note. While it sends, another press sends nothing; a failure keeps the note and shows the error, also when the dialog was closed meanwhile, and trying again uses the same idempotency key. Threads opened by Copilot's review or a person, and those that don't say who opened them, keep their words and actions.",
+      "tests": [
+        "ui::a_review_wait_shows_its_threads_and_actions_until_the_step_reports_them_handled",
+        "ui::the_pull_request_card_offers_address_review_comments_while_its_review_handling_stopped",
+        "ui::confirmations_focus_cancel_only_when_irreversible_and_changed_dialogs_ask_before_discarding"
+      ]
+    }
+  ]
+}

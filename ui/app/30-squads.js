@@ -156,7 +156,7 @@ let taskLimitFolder = null;
 
 function focusShareTasks(name) {
   [...$("#facts-shares").querySelectorAll("button[aria-label]")]
-    .find((b) => b.getAttribute("aria-label") === `Editing task limit for ${name}`)?.focus();
+    .find((b) => b.getAttribute("aria-label") === `Editing task limit for ${name}`)?.focus({ preventScroll: true });
 }
 
 function openShareTasks(share) {
@@ -300,7 +300,7 @@ function focusChecksDetect(folder) {
   const back = opener?.isConnected ? opener
     : [...document.querySelectorAll("#facts-shares button[aria-label]")]
       .find((b) => b.getAttribute("aria-label") === `Checks of ${folder}`);
-  back?.focus();
+  back?.focus({ preventScroll: true });
 }
 
 /** Each tried check's result on its row: Passed, or Failed with how it ended and the end of
@@ -408,7 +408,7 @@ function openTeamDialog(share, opener) {
   $("#team-error").textContent = "";
   $("#team-remove").hidden = !share.team && !byModel;
   $("#team-dialog").addEventListener("close", () => {
-    if (opener.isConnected) opener.focus();
+    if (opener.isConnected) opener.focus({ preventScroll: true });
   }, { once: true });
   $("#team-dialog").showModal();
   (share.team ? plan : $(byModel ? "#team-by-model" : "#team-by-owner")).focus();
@@ -516,7 +516,7 @@ async function sendTeamPlan(button, busy, request, done) {
     await loadState();
     // The card was rebuilt: focus the new button of the same folder.
     [...document.querySelectorAll("button[aria-label]")]
-      .find((b) => b.getAttribute("aria-label") === `Team plan for ${folder}`)?.focus();
+      .find((b) => b.getAttribute("aria-label") === `Team plan for ${folder}`)?.focus({ preventScroll: true });
   } catch (err) {
     $("#team-error").textContent = err.message;
   } finally {
@@ -891,7 +891,7 @@ function openCancelPlan(task, opener) {
   dialog.addEventListener("close", () => {
     closed = true;
     form.removeEventListener("submit", submit);
-    if (opener.isConnected) opener.focus();
+    if (opener.isConnected) opener.focus({ preventScroll: true });
     else document.getElementById(`plan-${task.plan}`)?.focus();
   }, { once: true });
   dialog.showModal();
@@ -988,7 +988,7 @@ function openApprovalPatch(step, opener) {
   guardDialog(dialog);
   dialog.addEventListener("close", () => {
     dialog.remove();
-    if (opener.isConnected) opener.focus();
+    if (opener.isConnected) opener.focus({ preventScroll: true });
   });
   document.body.append(dialog);
   dialog.showModal();
@@ -1680,7 +1680,7 @@ function wireRunStats() {
       runStatsBusy(false);
       const back = runStats.opener;
       runStats.opener = null;
-      if (back?.isConnected && !back.hidden) back.focus();
+      if (back?.isConnected && !back.hidden) back.focus({ preventScroll: true });
     });
   });
 }

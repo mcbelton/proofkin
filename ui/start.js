@@ -380,7 +380,7 @@ async function startOpenGithub(button) {
   await loadGithub().catch(() => {});
   $("#github-dialog").addEventListener("close", async () => {
     await startSettle();
-    if (button.isConnected) button.focus();
+    if (button.isConnected) button.focus({ preventScroll: true });
     else startFocusNext();
   }, { once: true });
   openGithubLogin();
@@ -489,7 +489,7 @@ function startNewRepo(button) {
     if (!startRoute(startPage.win.location.hash)) return;
     await startSettle();
     if (!startRoute(startPage.win.location.hash)) return;
-    if (button.isConnected) button.focus();
+    if (button.isConnected) button.focus({ preventScroll: true });
     else startFocusNext();
   }, { once: true });
   openRepoNewDialog({ currentTarget: button });
@@ -618,7 +618,7 @@ async function startChooseHere(here, button, error) {
 function startInvite(button) {
   $("#invite-dialog").addEventListener("close", async () => {
     await startSettle();
-    (button.isConnected ? button : $("#start-invite"))?.focus();
+    (button.isConnected ? button : $("#start-invite"))?.focus({ preventScroll: true });
   }, { once: true });
   openInviteDialog();
 }

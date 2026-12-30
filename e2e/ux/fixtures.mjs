@@ -34,6 +34,19 @@ async function signIn(page, agent) {
   return page;
 }
 
+const HIDE_SCROLLBARS = "--hide-scrollbars";
+
+/** Runs in each page and frame before its scripts. Playwright hides a headless browser's
+ * scrollbars, but Chromium still keeps the space `scrollbar-gutter: stable` asks for: a page
+ * 15 px narrower than its window with no scrollbar to show for it, which no one's browser draws
+ * (a phone's scrollbars lie over the page and keep no space). A constructed style sheet, as the
+ * page's CSP refuses an inline one. */
+function dropPageGutter() {
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync("html { scrollbar-gutter: auto !important; }");
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+}
+
 export const test = base.extend({
   // Automatic, so a test with a context of its own has it too; it reports after the test's
   // pages and contexts have closed, as `context` below depends on it.
@@ -46,7 +59,12 @@ export const test = base.extend({
     },
     { auto: true },
   ],
-  context: async ({ context, pageErrors }, use) => use(pageErrors.watch(context)),
+  // A test that shows the scrollbars (page-scroll.spec.mjs) has the space kept for them too.
+  context: async ({ context, pageErrors, launchOptions }, use) => {
+    const shown = launchOptions.ignoreDefaultArgs;
+    if (!(Array.isArray(shown) && shown.includes(HIDE_SCROLLBARS))) await context.addInitScript(dropPageGutter);
+    await use(pageErrors.watch(context));
+  },
   agent: workerAgent(),
   squadsAgent: workerAgent({
     squads: [{ name: LONG_SQUAD.name, members: LONG_SQUAD.members.map((m) => m.name) }],

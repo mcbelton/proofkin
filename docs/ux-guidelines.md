@@ -895,6 +895,17 @@ risk is a queue that hides what matters or looks emptier than it is.
   Cancel; its first focus is inside it and returns to its opener when it closes. At most
   `100vw - 32px` wide and `100vh - 64px` tall, with the body scrolling and the actions in
   view (see [Layout](#layout)).
+- **The page behind a modal dialog stays where it is.** While a dialog opened with
+  `showModal()` is open, neither the wheel, a finger nor a key scrolls the page, until the last
+  one closes; then it is where it was. One rule in `ui/app.css`, `html:has(dialog:modal)`, does
+  it for every dialog, so no dialog's script locks the page itself. The Documents reader is a
+  page of its own, with the same rule in `ui/docs-reader.css`. Nothing moves sideways: where the
+  page scrolls (1180 px wide or less, 640 px in the reader), its scrollbar's space is always
+  kept (`scrollbar-gutter: stable`), even on a short page. Menus, popovers and dialogs that
+  aren't modal leave the page free to scroll. A script that gives the focus back to a dialog's
+  opener, or to the same button drawn again, does it with `focus({ preventScroll: true })`: a
+  plain `focus()` scrolls the page to an opener partly out of view. Where the opener is gone and
+  the focus goes elsewhere, such as to a heading, a plain `focus()` brings that into view.
 - **A form dialog never discards edits silently.** Escape, Close or Cancel on a dialog whose form
   has **changed** asks "Discard …?" ("Discard this schedule?") with **Keep editing**
   focused, and **Discard** beside it. A dialog with **no changes** closes at once, with no

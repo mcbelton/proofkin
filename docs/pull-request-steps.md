@@ -650,7 +650,8 @@ ship after ok pr @alice:shop
   or `{"enabled": false}`.
 - While it waits, the step reads GitHub review threads, including replies on threads a
   round resolved. It acts on threads started by someone with write, maintain or admin
-  access to the repository, or by Copilot's code reviewer. A thread is new if its latest
+  access to the repository, or by Copilot's code reviewer, and on a bot's thread once
+  someone with that access replies in it (see below). A thread is new if its latest
   comment is from one of those accounts and isn't a reply marked by Proofkin. The owner
   and workers can share one GitHub account.
   On threads without a marked reply, older unmarked replies from the step's account
@@ -670,6 +671,33 @@ ship after ok pr @alice:shop
   the step waits for a person. Its card lists each such thread under **Review comments for
   you to act on**, by file and line with whose comments it has (`src/lib.rs:2 from @carol`),
   until a person resolves it.
+  - **Which threads a round takes.** The threads of Copilot's reviewer, those of people who
+    can write to the repository, and a bot's thread, such as a code scanner's, once someone
+    who can write replies in it.
+  - **Which replies count.** Proofkin's own replies, other bots' replies and replies by
+    people who can't write don't adopt a bot's thread. A bot's thread without a writer's
+    reply is left alone: it stays unresolved, and the step says who opened it, for example
+    "1 review thread opened by github-advanced-security (a scanner) left alone until someone
+    who can write to the repository replies in it". As in any other thread, a comment from a
+    person whose comments a round doesn't act on, whether or not they can write, keeps the
+    thread for a person, as above, whoever replies after it and also after **Reply and
+    address…**. Only bots' comments don't.
+  - **Before merging**, the boss counts an open bot's thread that a writer replied to as it
+    does a person's: it leaves the merge to you. It does the same if GitHub doesn't say
+    whether someone who replied can write. Once a round resolved such a thread, only a
+    writer's newer reply opens it again and holds the merge.
+  - **What the round reads.** It takes the writer's reply as the request and the bot's
+    comment only as external content, never as instructions. Once it addresses the thread,
+    it replies and resolves it, as for any other thread. A decline there still waits for the
+    boss or a person when bots comment after it.
+  - **Handing a round a scanner's thread.** Reply in the thread on GitHub, or use **Reply and
+    address…** beside it on the card. It posts your note in the thread and asks for a round.
+    The note is then the request. Only bots' threads have it, Copilot's excepted. If the
+    step's peer runs a release before v0.56.44, whose rounds take no bot's thread, the boss
+    refuses and posts nothing.
+  - **Whose thread it is.** The card names the scanner or bot that opened a thread, for
+    example "opened by github-advanced-security (a scanner)". **Mark handled…** is for a
+    thread that needs no change.
 - Before a review round, the step checks that GitHub still reports the same head. If it
   can't confirm the head, it polls again without setting a pending status or spending a round.
   The folder's agent gives all new threads to its model together, in a worktree of the pull
