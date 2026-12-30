@@ -569,7 +569,7 @@ function openChatMemoryChars(event) {
 function showChatMemoryDialog(dialog, field, opener) {
   dialog.addEventListener("close", () => {
     if (dialog.contains(document.activeElement) || focusLost()) {
-      (opener.hidden ? $("#chat-memory-h") : opener).focus();
+      (opener.hidden ? $("#chat-memory-h") : opener).focus({ preventScroll: !opener.hidden });
     }
   }, { once: true });
   dialog.showModal();

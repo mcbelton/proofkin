@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "DECLINES-PAST-BOTS-4455",
+      "area": "pull-requests",
+      "claim": "A round's decline on a review thread that a bot other than Copilot's review opened and a writer's reply adopted still stands when bots comment after it (#4455): the step keeps reporting it, with any policy refusal the round signed, and the boss reviews it. A person's later comment ends it.",
+      "tests": [
+        "pull_reviews::the_boss_reviews_declines_on_scanners_threads_bots_commented_on_since",
+        "lib::pulls::reviews::a_decline_on_a_bots_thread_stands_through_later_bots_comments"
+      ]
+    }
+  ]
+}

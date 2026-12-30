@@ -40,6 +40,15 @@ async function cases() {
   assert.equal(choice({ ...live, plan: null }, waiting), null);
   assert.equal(choice({ ...live, status: "failed", run: "old" }, waiting), null);
   assert.equal(choice({ ...live, pull: undefined }, { ...waiting, pull: undefined }), null);
+  // Reply and address (#4455) is the same request with the owner's note for one thread. It
+  // doesn't need address_reviews: a bot's thread alone is none a round can take yet.
+  const reply = { action: "reply", thread: "T1", note: "Fix it." };
+  assert.deepEqual(choice(live, { ...waiting, address_reviews: false }, reply), {
+    kind: "reviews", url: "/api/pr/address-reviews",
+    body: { pr: pull.url, reply: { thread: "T1", note: "Fix it." } },
+  });
+  assert.equal(choice({ ...live, status: "failed" }, waiting, reply), null);
+  assert.equal(choice({ ...live, plan: null }, waiting, reply), null);
   // The card's other action stays: Try another round is offered beside it.
   assert.equal(stepRetryChoice(live, waiting, []).kind, "round");
 

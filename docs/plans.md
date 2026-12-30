@@ -3451,8 +3451,9 @@ proofkin project remove shop --profile boss
   When accounts and mappings name it on several and the run's repositories don't settle it, the
   plan check asks for its host. `create`, `list`, the card, the lead and the drafter name the
   tracker that repository maps to, or no tracker when it is mapped to `off`.
-- **Not followed yet:** the **Documents** view reads only repositories on the profile's GitHub
-  host, named with it or as `owner/repo`, and names the others as not read.
+- The **Documents** view reads each repository on its own GitHub host, with the account it uses
+  there, and names those it can't read, such as one on Azure Repos (see
+  [the Documents view](specs-and-design.md#the-documents-view)).
 - `create` with a project's name again replaces it. A removed project's plans no longer
   check out.
 - **In the web UI:** Settings › GitHub and the tracker › **Projects** lists each project's
@@ -3477,7 +3478,9 @@ proofkin project remove shop --profile boss
   repository it was given when it names no tracker and another lands before it (else null) and
   its `repos` in the order they land:
   `{repo, slug, host, folders}`, where `slug` is `repo` without its host. `host` is null while
-  it isn't known; when the linked folders report several, `hosts` lists them.
+  it isn't known; when the linked folders report several, `hosts` lists them. A project none of
+  whose repositories' documents can be read also has `documents_problem`, the reason for each,
+  worked out from the profile's links and accounts without asking GitHub.
 
 **A plan in a project** says so with `project: shop`:
 

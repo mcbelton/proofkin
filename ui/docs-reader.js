@@ -559,7 +559,8 @@ const docsReader = (() => {
     dialog.addEventListener("close", () => {
       stage.replaceChildren();
       large = null;
-      if (returnTo?.isConnected) returnTo.focus();
+      // The page stays where it was behind the dialog, though its opener is partly out of view (#4551).
+      if (returnTo?.isConnected) returnTo.focus({ preventScroll: true });
     });
     const ui = {
       announce,

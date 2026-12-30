@@ -1419,7 +1419,7 @@ function standinImportKnowledge() {
 async function standinImported(button) {
   if (!$("#standin-dialog").open) return;
   if (!kbImported) {
-    if (!$("#standin-knowledge-none").hidden) button.focus();
+    if (!$("#standin-knowledge-none").hidden) button.focus({ preventScroll: true });
     return;
   }
   const imported = $("#kb-import-topic").value.trim();
@@ -3312,7 +3312,7 @@ function standinGoTo(view, missing, button) {
     const query = $("#kb-import-query");
     if (!query.value) query.value = missing.subject;
     $("#kb-import-dialog").addEventListener("close", () => {
-      if (button.isConnected && $("#standin-dialog").open) button.focus();
+      if (button.isConnected && $("#standin-dialog").open) button.focus({ preventScroll: true });
     }, { once: true });
   }
 }
@@ -7603,7 +7603,7 @@ async function standinToggle() {
     dialog.addEventListener("close", () => {
       clearTimeout(standinState.learnTimer);
       standinState.learnTimer = null;
-      document.getElementById(standinState.opener)?.focus();
+      document.getElementById(standinState.opener)?.focus({ preventScroll: true });
     });
     const tablist = $("#standin-tabs");
     tablist.addEventListener("click", (e) => {
@@ -7662,7 +7662,8 @@ async function standinToggle() {
     $("#standin-gap-cancel").addEventListener("click", () => gapAnswering.close());
     submit("#standin-gap-form", standinGapAnswer);
     gapAnswering.addEventListener("close", () => {
-      standinGapAfter()?.focus();
+      const back = standinGapAfter();
+      back?.focus({ preventScroll: back !== $("#standin-messages") });
       standinGapAnswering.gap = null;
       standinGapAnswering.opener = null;
     });
@@ -7678,7 +7679,7 @@ async function standinToggle() {
     grading.addEventListener("close", () => {
       const { entry, opener, after } = standinGrading;
       const back = opener?.isConnected ? opener : entry ? standinQueueButton(entry.id, ".standin-grade") : null;
-      (after ?? back ?? $("#standin-reader"))?.focus();
+      (after ?? back ?? $("#standin-reader"))?.focus({ preventScroll: !after && Boolean(back) });
       standinGrading.entry = null;
       standinGrading.opener = null;
       standinGrading.after = null;

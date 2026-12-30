@@ -1003,6 +1003,6 @@ function initResumeDialog() {
     const shown = (b) => b?.isConnected && !b.closest("dialog:not([open])");
     const back = shown(opener) ? opener
       : label ? [...document.querySelectorAll("#task-list button[aria-label]")].find((b) => b.getAttribute("aria-label") === label) : null;
-    (back ?? $("#tasks-h")).focus();
+    (back ?? $("#tasks-h")).focus({ preventScroll: Boolean(back) });
   });
 }

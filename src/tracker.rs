@@ -190,7 +190,9 @@ pub use mapping::{
     TrackerList, TrackerRef, WorkRepos, link_repo, list, parse_repository, project_tracked_in,
     work_repositories,
 };
-pub(crate) use mapping::{own_host, parse_named_repository, wait_credentials};
+pub(crate) use mapping::{
+    TrackerAccount, account_on, first_hosts, own_host, parse_named_repository, wait_credentials,
+};
 use new_issues::add_new_to;
 pub use new_issues::{NewIssueFilter, NewIssues, NewIssuesAdded, add_new_issues, set_new_issues};
 pub use pace::Pacer;

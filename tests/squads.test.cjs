@@ -184,4 +184,29 @@ assert.deepStrictEqual(repoRows(shop), [
   "acme/web · @dev:web, @ops:web · on several hosts, acme.ghe.com and github.com: name one in Change…, as host/acme/web",
 ]);
 
-console.log("ok: squads and the built-in #any, and the projects' Lead buttons, repositories and hosts");
+// #4576: a project none of whose repositories' documents can be read says why, as text, and its
+// Documents button, still there, names that reason as its description. One that sends no
+// documents_problem says nothing.
+const why = "corp.ghe.com/acme/app: no account is connected to it on corp.ghe.com: connect one in "
+  + "Settings › GitHub and the tracker; corp.ghe.com/acme/<b>api</b>: no account is connected to it";
+const onCorp = (name, more) => ({
+  name, tracker: "acme/app", repos: [{ repo: "corp.ghe.com/acme/app", slug: "acme/app", host: "corp.ghe.com", folders: ["app"] }], ...more,
+});
+state.projects = [onCorp("two words", { documents_problem: why }), onCorp("readable"), onCorp("other", { documents_problem: "no" })];
+page.renderProjects();
+const documentsOf = (row) => find(actions(row), (n) => n.attrs["aria-label"]?.startsWith("Documents of project"))[0];
+const reasons = (row) => find(row, (n) => n.attrs.class?.includes("project-docs-problem"));
+const described = (row) => documentsOf(row).attrs["aria-describedby"] ?? null;
+const [unread, readable, other] = projectList.rows;
+assert.deepStrictEqual(reasons(unread).map((n) => n.attrs.text), [`Its documents can't be read: ${why}`]);
+for (const row of [unread, other]) {
+  assert.strictEqual(described(row), reasons(row)[0].attrs.id);
+  assert.match(described(row), /^\S+$/, "one id, whatever the project's name");
+  assert.ok(!documentsOf(row).attrs.disabled, "Documents stays usable");
+}
+assert.notStrictEqual(described(unread), described(other));
+assert.deepStrictEqual(reasons(readable), []);
+assert.strictEqual(described(readable), null);
+assert.doesNotMatch(text(readable), /can't be read/);
+
+console.log("ok: squads and the built-in #any, and the projects' Lead buttons, repositories, hosts and unreadable documents");
