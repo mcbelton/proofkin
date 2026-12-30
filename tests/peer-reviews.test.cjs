@@ -253,7 +253,7 @@ async function reviewForm() {
     statement("const ACCESS_SHORT ="),
     statement("let peerReviews ="), statement("let savingPeerReviews"), statement("const PEER_REVIEW_HOW"),
     statement("const peerPausePending"));
-  for (const file of ["models.js", "settings.js"]) {
+  for (const file of ["models.js", "menu.js", "settings.js"]) {
     vm.runInContext(fs.readFileSync(path.join(ui, file), "utf8"), page, { filename: file });
   }
   const appApi = page.api;

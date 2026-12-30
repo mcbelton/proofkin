@@ -56,9 +56,10 @@ reports it: a name puts no agent on a machine. The marks show:
   words screen readers read too;
 - after each connected peer's name in **Peers**, which groups the peers by machine: a machine's
   heading has its mark too, and says **Same machine as boss (this agent)** when this agent is on
-  it;
-- after a connected peer's name in **Settings › Peers and allowlist**, with **Connected · same
-  machine as boss (this agent), worker1** under it.
+  it.
+
+**Settings › Peers and allowlist** draws no marks: it groups its rows under a heading that names
+each machine (**This machine · e55d7401**, **Machine df8c87b9**).
 
 ## Themes, forced colors, small avatars and the tab's icon
 

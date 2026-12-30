@@ -1724,6 +1724,7 @@ impl Shared {
                 let hold = allowlist
                     .hold_of(&t.id)
                     .map(|hold| json!({ "reason": hold.reason, "since_ms": hold.since_ms }));
+                let seen = self.agent.last_seen(&t.id);
                 json!({
                     "id": t.id.to_string(),
                     "short": t.id.fmt_short().to_string(),
@@ -1760,6 +1761,11 @@ impl Shared {
                         .unwrap_or_default(),
                     "connected": peers.iter().any(|p| p.id == t.id),
                     "away_since_ms": self.agent.away_since(&t.id).map(|s| s.saturating_mul(1000)),
+                    // The machine it last reported (as a connected peer's `machine.id`) and when
+                    // it was last connected (#4448), kept while it is offline and over a restart:
+                    // while it is connected, when it connected. Both null for one never seen.
+                    "machine_id": seen.machine,
+                    "last_connected_ms": seen.connected.map(|s| s.saturating_mul(1000)),
                     // Another person's machine, which gets least privilege by default.
                     "other_person": allowlist.is_other_person(&t.id),
                     // Where each of its grants comes from: its default for its kind of peer,
@@ -1805,7 +1811,7 @@ impl Shared {
             };
             entry["check_costs"] = json!(history.costs(&peer.name));
             entry["telemetry_note"] = json!(note);
-            entry["capacity_proposal"] = self.capacity.shown(&peer.name);
+            entry["capacity_proposal"] = self.capacity.shown(&peer.name, &peers);
             // What its hello last told of its machine (#2311, #886): whether it is
             // company-managed (`management`: managed or personal) and the Microsoft Dev Box it
             // is (`dev_center`, `project`, `name`), each with how it knows (`source`: found on
@@ -2959,6 +2965,8 @@ async fn start_inner(
             "/api/capacity/proposals/{id}/dismiss",
             post(capacity::dismiss),
         )
+        // Sets its limits on each of the machine's agents (#4450).
+        .route("/api/capacity/proposals/{id}/apply", post(capacity::apply))
         .route("/api/pause", put(change_pause))
         .route("/api/plans", post(create_plan_route).layer(message_limit()))
         .route(

@@ -106,6 +106,8 @@ const fakeWindow = () => ({
   setTimeout: () => 0, clearTimeout() {},
 });
 vm.runInContext("taskGroupsInit", sandbox)({ win: fakeWindow(), storage: fakeStorage(), profile: "work", now: () => NOW });
+// The allowlist's toolbar, made as the list is first drawn, reads the page's own window.
+sandbox.window = { ...fakeWindow(), localStorage: fakeStorage() };
 
 const task = (id, status, more = {}) => ({
   id, status, provider: "copilot", target: "local", prompt: `task ${id}`, started_ms: NOW - 10 * MIN + id * MIN, ...more,
@@ -215,13 +217,13 @@ function peersCases() {
   layOut();
   assert.deepEqual($("#peer-list").querySelectorAll("li.peer").map((li) => li.querySelector(".name").textContent), ["w1", "w2"]);
 
-  // Settings opened, its lists are drawn with the latest: the allowlist, the squads (#any's
-  // members, two online), the projects, the worker and the held pull request.
+  // Settings opened, its lists are drawn with the latest: the allowlist, the squads (#any with
+  // two online), the projects, the worker and the held pull request.
   $("#settings").hidden = false;
   layOut();
   const online = () => $("#squad-list").querySelector(".squad .sub").textContent;
   assert.deepEqual($("#trust-list").querySelectorAll("li.peer").map((li) => li.querySelector(".name").textContent), ["w1", "w2", "w3"]);
-  assert.equal(online(), "every peer on your allowlist · 2/3 online");
+  assert.equal(online(), "every peer on your allowlist · 3 peers · 2 online");
   assert.equal($("#project-list").querySelectorAll("li.empty").length, 1);
   assert.deepEqual($("#worker-list").querySelectorAll("li.worker").map((li) => li.getAttribute("data-worker")), ["helper"]);
   assert.deepEqual($("#plan-merge-holds").querySelectorAll("li.merge-hold").map((li) => li.querySelector("p").textContent),
@@ -229,10 +231,10 @@ function peersCases() {
   // Closed again, they wait again; opened, they show the latest.
   $("#settings").hidden = true;
   peersSent(peersOf([peer(1, 2)]));
-  assert.equal(online(), "every peer on your allowlist · 2/3 online", "not drawn while Settings is closed");
+  assert.equal(online(), "every peer on your allowlist · 3 peers · 2 online", "not drawn while Settings is closed");
   $("#settings").hidden = false;
   layOut();
-  assert.equal(online(), "every peer on your allowlist · 1/3 online");
+  assert.equal(online(), "every peer on your allowlist · 3 peers · 1 online");
   $("#settings").hidden = true;
 }
 

@@ -821,8 +821,9 @@ pub struct MachineInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<WorkMove>,
     /// In a boss's list of its peers, a guest it counts with its host (#2268): the machine ID
-    /// the guest reported, its own Proofkin home's, while `id` is its host's. Never sent.
-    #[serde(skip)]
+    /// the guest reported, its own Proofkin home's, while `id` is its host's. Agents don't send
+    /// it, and a boss ignores one sent; its web UI gets it.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub joined_from: Option<String>,
     /// In a boss's list of its peers (#2408): which of the machine's agents enforce a task
     /// budget, each with its own, and which run without one, as the boss merged their reports
@@ -836,8 +837,8 @@ pub struct MachineInfo {
 /// one, by a boss's names for them (#2408). Each agent enforces its own budget
 /// (`PROOFKIN_MACHINE_TASKS` or `proofkin agent limits --machine-tasks`) against all the tasks
 /// of its Proofkin home, so a budget holds the machine only where each of its agents enforces
-/// it. A WSL guest's agents are in neither: a guest's own budget caps only its own home's tasks
-/// (#2268).
+/// it. A WSL guest's agents are apart, in `guests`: a guest's own budget caps only its own
+/// home's tasks (#2268).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MachineBudgets {
     /// The agents that enforce a task budget, with each one's.
@@ -846,11 +847,14 @@ pub struct MachineBudgets {
     /// The agents that run without one, sorted.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<String>,
+    /// The agents of its WSL guests' homes, each with its own budget, or none.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub guests: std::collections::BTreeMap<String, Option<u32>>,
 }
 
 impl MachineBudgets {
     pub fn is_empty(&self) -> bool {
-        self.enforced.is_empty() && self.without.is_empty()
+        self.enforced.is_empty() && self.without.is_empty() && self.guests.is_empty()
     }
 }
 
@@ -1416,6 +1420,9 @@ impl MachineInfo {
     pub(crate) fn budget_of(&self, name: &str) -> Option<u32> {
         if let Some(budget) = self.budgets.enforced.get(name) {
             return Some(*budget);
+        }
+        if let Some(budget) = self.budgets.guests.get(name) {
+            return *budget;
         }
         if self.budgets.without.iter().any(|agent| agent == name) {
             return None;

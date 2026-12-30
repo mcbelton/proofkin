@@ -385,6 +385,101 @@ async fn peers_api_shows_which_peers_share_a_machine_and_its_load() {
     );
 }
 
+/// Issue #4448: the state the page reads gives an offline peer's machine and when it was last
+/// connected, the same after the boss restarts on its profile, though the peer didn't connect
+/// since. A peer never seen has neither: both are null.
+#[tokio::test]
+async fn the_state_keeps_an_offline_peers_machine_and_last_connected_time_over_a_restart() {
+    async fn boss_page(profile: &Profile, alice: iroh::EndpointId) -> ChatPage {
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.key_profile = Some(profile.clone());
+        config.trust.allow(signoff_peer("alice", alice));
+        let never = SecretKey::from_bytes(&[7; 32]).public();
+        config.trust.allow(signoff_peer("never", never));
+        config.trust.save(&profile.trust_path()).unwrap();
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let info = UiInfo {
+            workspace: profile.dir.clone(),
+            profile: profile.clone(),
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let server = ui::start(agent.clone(), events, info, None, bind)
+            .await
+            .unwrap();
+        let (address, token) = server.url.split_once("/#t=").unwrap();
+        let port = address.rsplit_once(':').unwrap().1;
+        ChatPage {
+            agent,
+            port: port.parse().unwrap(),
+            host: format!("127.0.0.1:{port}"),
+            token: token.into(),
+        }
+    }
+    let listed = async |page: &ChatPage, name: &str| {
+        let state = fresh_state(page.port, &page.token, "/api/state").await;
+        let mut trusted = state["trusted"].as_array().unwrap().iter();
+        let entry = trusted.find(|entry| entry["name"] == name).unwrap();
+        json!({
+            "connected": entry["connected"],
+            "machine_id": entry.get("machine_id").expect("always given"),
+            "last_connected_ms": entry.get("last_connected_ms").expect("always given"),
+        })
+    };
+    let never = json!({ "connected": false, "machine_id": null, "last_connected_ms": null });
+
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let key = SecretKey::generate();
+    let boss = boss_page(&profile, key.public()).await;
+    let mut config = AgentConfig::new("alice", key.clone());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.machine_home = Some(elsewhere.path().to_path_buf());
+    config.trust.allow(signoff_peer("boss", boss.agent.id()));
+    let (alice, _events) = Agent::bind(config).await.unwrap();
+    let before = Utc::now().timestamp() * 1000;
+    boss.agent.connect(alice.addr()).await.unwrap();
+    let saved = || -> Value {
+        let text = std::fs::read(profile.peer_presence_path()).unwrap_or_default();
+        let log: Value = serde_json::from_slice(&text).unwrap_or_default();
+        log["peers"][key.public().to_string()].clone()
+    };
+    wait_until("alice's machine is saved", || {
+        saved()["machine"].is_string()
+    })
+    .await;
+    let machine = boss.agent.peers()[0].machine.clone().unwrap().id;
+    let online = listed(&boss, "alice").await;
+    assert_eq!(online["connected"], true);
+    assert_eq!(online["machine_id"], machine);
+    assert!(online["last_connected_ms"].as_i64().unwrap() >= before);
+
+    alice.shutdown().await;
+    wait_until("the boss saved that alice went away", || {
+        saved()["away_since"].is_u64()
+    })
+    .await;
+    let offline = listed(&boss, "alice").await;
+    assert_eq!(offline["connected"], false);
+    assert_eq!(offline["machine_id"], machine);
+    assert!(offline["last_connected_ms"].as_i64() >= online["last_connected_ms"].as_i64());
+    assert_eq!(listed(&boss, "never").await, never);
+
+    boss.agent.shutdown().await;
+    let boss = boss_page(&profile, key.public()).await;
+    assert_eq!(listed(&boss, "alice").await, offline);
+    assert_eq!(listed(&boss, "never").await, never);
+}
+
 const OLD_RELEASE: &str = "0.34.0";
 const OLD_CI_WARNING: &str =
     "belton-devbox runs v0.34.0: its pull request step won't fix CI (v0.35.0 does)";
@@ -28149,7 +28244,10 @@ fn machine_groups_show_the_hours_charts_check_costs_and_upgrade_notes() {
 /// owner or not sent, as text only; which agents enforce the machine's task budget and which
 /// run without one; and Dismiss, which says Dismissing… while the boss answers, takes the
 /// proposal off every card, leaves focus on the machine's next proposal or its heading, and
-/// shows a refusal under itself (tests/capacity-proposal.test.cjs, run in node).
+/// shows a refusal under itself. Apply… (#4450) names each agent it changes, with its budget now
+/// and after, in a dialog that sends nothing until it is confirmed; the card then says which took
+/// it, which didn't and why, and gives the command for an agent the boss may not control
+/// (tests/capacity-proposal.test.cjs, run in node).
 #[test]
 fn the_machine_card_shows_the_bosss_capacity_proposal_with_its_evidence() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -29299,6 +29397,75 @@ fn a_maximized_peers_pane_has_no_width_cap_and_its_charts_follow_their_column() 
     peers_full_view_cases("width");
 }
 
+/// Settings › Peers and allowlist with 11 peers on 3 machines (#4448): its height on a page
+/// 958 px wide, by the stylesheet's rules, and how many elements its allowlist and squads
+/// hold, printed (`--nocapture` shows them). The section stays under 1,600 px and the two
+/// lists together at 440 elements or fewer.
+#[test]
+fn the_size_of_settings_peers_and_allowlist_is_measured_with_11_peers() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peers_section_size.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the peers section size test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+    println!("{stdout}");
+}
+
+/// Settings' allowlist as compact rows (#4448, tests/peers_rows.test.cjs, run in node on the
+/// whole page): each machine named once over its peers, what differs from a peer's defaults with
+/// its Reset, Details built only once opened, and each action of More… by its full name.
+#[test]
+fn the_allowlist_shows_a_row_per_peer_by_machine_with_details_and_more_actions() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peers_rows.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the allowlist rows test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// The toolbar over Settings' allowlist (#4448, tests/peers_toolbar.test.cjs, run in node on the
+/// whole page): each chip and its count, the filter by name, both together, the total, each sort,
+/// no match, and a live redraw, which keeps them all and the focus.
+#[test]
+fn the_allowlist_toolbar_filters_counts_and_sorts_the_peers_and_a_redraw_keeps_it() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peers_toolbar.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the allowlist toolbar test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Settings' squads as compact rows (#4448, tests/squads_rows.test.cjs, run in node on the whole
+/// page): one row each with its members' avatars and counts, its members built only once opened,
+/// `#any` counted and not listed, typical check times in a member's tooltip (by pointer and
+/// keyboard) and once per peer in its details, and one line for no open invites.
+#[test]
+fn a_squad_is_one_row_that_opens_to_its_members_and_check_times_show_once_per_peer() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/squads_rows.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the squads rows test");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
 /// The page at a host that needs a GitHub sign-in: why it asks, the code with the link to
 /// github.com/login/device, what happens next, Cancel, the agent's refusals in its words, and
 /// focus where the next step is (tests/github_sign_in.test.cjs, run in node).
@@ -29552,12 +29719,13 @@ fn early_events_case(case: &str) {
 }
 
 /// The web UI lists the built-in `#any` where it lists squads: first in the Squads card, as
-/// every peer on your allowlist with who is online and no Change… or Remove (a squad of your
-/// own named any, saved before `#any` was built in, says it hides it and offers only Remove);
-/// in Run task's Run on; and in the plan builder's peer choices, in its data folder and in
-/// each other folder a worker shares. Under each member, the card says how long its checks
-/// typically take, once an evidence run says. The cases (tests/squads.test.cjs) run in node,
-/// which loads ui/models.js and the Squads card's code from ui/app.js as the page does.
+/// every peer on your allowlist with how many are online, not listed again, and no Edit… or
+/// Remove (a squad of your own named any, saved before `#any` was built in, says it hides it and
+/// can't be edited, only removed); in Run task's Run on; and in the plan builder's peer choices,
+/// in its data folder and in each other folder a worker shares. An open squad's members each say
+/// how long their checks typically take, once an evidence run says. The cases
+/// (tests/squads.test.cjs) run in node, which loads ui/models.js and the Squads card's code from
+/// ui/app.js as the page does.
 #[test]
 fn the_squads_card_and_peer_choices_list_the_built_in_any() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/squads.test.cjs");
@@ -34985,7 +35153,7 @@ async fn after_the_upgrade_existing_mcp_offers_stop_for_other_peoples_peers_with
 }
 
 /// The allowlist shows what a peer's tasks used of this agent's accounts, with the caps set
-/// on it, and **Usage caps…** sets them (`PUT /api/trust/{id}/caps`): they replace its caps
+/// on it, and **Caps…** in its More… sets them (`PUT /api/trust/{id}/caps`): they replace its caps
 /// in the usage file, where the agent reads them for its next task, and the activity says
 /// so. No caps removes them, and a peer that isn't on the allowlist is refused (#1212).
 #[tokio::test]
@@ -35027,7 +35195,7 @@ async fn the_allowlist_shows_a_peers_usage_and_sets_its_caps() {
     assert_eq!(usage["week"], used, "{usage}");
     assert_eq!(usage["caps_text"], "none", "{usage}");
 
-    // Usage caps… sets them: the usage file keeps them, the card shows them and the
+    // Caps… sets them: the usage file keeps them, the peer's Details show them and the
     // activity says so.
     let caps = format!("/api/trust/{bob}/caps");
     let set = json!({ "tasks_per_day": 20, "requests_per_month": 300 });

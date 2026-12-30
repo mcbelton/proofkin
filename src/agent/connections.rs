@@ -22,6 +22,7 @@ use super::{
 use crate::check_slots::machine_id;
 use crate::evidence::sha256_hex;
 use crate::llm::{LlmTask, Usage};
+use crate::machine_link::link;
 use crate::protocol::{ALPN, Message, Origin, Phase, Progress, write_message};
 use crate::pulls::reviews::Ask;
 
@@ -2623,6 +2624,7 @@ async fn run_connection(
                     check_holds,
                     quota,
                 } => {
+                    let mut moved = false;
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
                     {
@@ -2667,6 +2669,7 @@ async fn run_connection(
                             }
                             Some(report)
                         });
+                        moved = handle.machine.as_ref().map(link) != machine.as_ref().map(link);
                         if handle.load != load || handle.machine != machine {
                             let was = inner.owner_pause(peer_id, handle);
                             if !paused {
@@ -2679,6 +2682,11 @@ async fn run_connection(
                         } else if reported {
                             let _ = inner.events.send(Event::PeerBusy { id: peer_id });
                         }
+                    }
+                    // Its machine is kept for when it is offline (#4448), not on every report.
+                    if moved {
+                        let inner = inner.clone();
+                        super::Agent { inner }.keep_machines();
                     }
                     inner.upgrade_steps_changed(peer_id);
                 }

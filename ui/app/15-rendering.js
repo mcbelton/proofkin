@@ -596,11 +596,11 @@ function upgradeWaitTick(span, nowMs) {
 
 const peerPausePending = new Set();
 
-function peerPauseButton(peer, connected) {
+function peerPauseButton(peer) {
   const action = peer.paused ? "Resume" : "Pause";
   const pending = peerPausePending.has(peer.id);
   return el("button", {
-    id: `${connected ? "peer" : "trusted"}-pause-${peer.id}`,
+    id: `peer-pause-${peer.id}`,
     type: "button", class: "btn small", ...drawnBusy(pending),
     // While it saves, it is named as it says (Saving…).
     "aria-label": pending ? null : `${action} ${peerShown(peer.name)} for this agent`,
@@ -696,7 +696,7 @@ function peerAvailabilityMenu(peer) {
   if (!peer.can_control || peer.control_scope?.availability === false) {
     // Sharing chat context isn't the same as offering a chat responder.
     const offersWork = peer.capabilities.length || peer.shares?.length || peer.chat_workiq;
-    return peer.paused || offersWork ? peerPauseButton(peer, true) : null;
+    return peer.paused || offersWork ? peerPauseButton(peer) : null;
   }
   return availabilityMenu({
     name: peer.name, key: `peer-control-${peer.id}`, route: `/api/peers/${encodeURIComponent(peer.id)}/control`,
@@ -841,7 +841,7 @@ function peerCard(p, boss) {
     .filter(Boolean).join(" · ");
   const actions = [
     peerAvailabilityMenu(p),
-    p.can_control && p.paused ? peerPauseButton(p, true) : null,
+    p.can_control && p.paused ? peerPauseButton(p) : null,
     p.can_control && p.control_scope?.limits !== false ? peerLimitsButton(p) : null,
     p.check_runs && checkRunShares(p).length ? checksRunButton(p) : null,
     // Its plan steps move elsewhere at once, when its machine must go away (#1309).
@@ -943,14 +943,16 @@ function peerCard(p, boss) {
         text: peerUpgradeErrors.get(p.id) }) : null));
 }
 
-/** Settings' allowlist: each peer that may connect, connected or offline, with what it may do
- * here: drawn while it shows, else once it shows again (#2332). */
+/** Settings' allowlist: every peer that may connect, connected or offline, by machine: drawn
+ * while it shows, else once it shows again (#2332), and once an open More… menu closes. Its
+ * toolbar says which peers show and in what order: by machine, or as one list. The focus stays
+ * on the control it was on, or goes to its row once that is gone. */
 function drawTrustList() {
   if (deferUntilSettings(drawTrustList)) return;
   const trust = $("#trust-list");
   if (deferWhileHidden(trust, drawTrustList)) return;
-  const focused = globalThis.document?.activeElement;
-  const focusedRow = focused?.parentElement === trust ? focused.id : null;
+  if (deferWhileMenuOpen([trust], drawTrustList)) return;
+  const refocus = trustFocus(globalThis.document?.activeElement);
   trust.replaceChildren();
   // An entry changed since it was drawn: its history is read again (#2622).
   if (typeof settingsHistoryWatch === "function") {
@@ -958,95 +960,417 @@ function drawTrustList() {
       t.m365, t.paused, t.own, t.other_person, t.machine_readings, t.github, t.can_upgrade, t.can_control, t.control_scope,
       t.follow_ups]));
   }
+  const shown = trustShown(state.trusted);
   if (!state.trusted.length) {
     trust.append(el("li", { class: "empty", text: "Only allowlisted peers can connect to this agent." }));
+  } else if (!shown.length) trust.append(trustNoneShown());
+  else if (trustByMachine()) trust.append(...trustGroupNodes(shown));
+  else trust.append(...shown.map((t) => trustRow(t, trustMachineWords(trustMachine(t)))));
+  refocus?.().focus({ preventScroll: true });
+}
+
+/** The allowlist's toolbar (ui/pane-filter.js, #4448): a filter by name, chips that say how many
+ * peers each shows, and the order. By machine, the first, keeps the groups. */
+function trustFilterSpec() {
+  const byName = (a, b) => peerShown(a.name).localeCompare(peerShown(b.name));
+  // One that is connected is seen now; one never seen comes last.
+  const seen = (t) => (t.connected ? Infinity : t.last_connected_ms ?? 0);
+  return {
+    id: "trust", pane: "settings/peers", label: "the allowlist", counts: true,
+    find: {
+      label: "Filter by name", controls: "trust-list",
+      // The name shown and its real one, on a line each: what is typed can't match across them.
+      text: (t) => `${peerShown(t.name)}\n${t.name}`,
+    },
+    chips: [
+      { value: "all", label: "All", all: true },
+      { value: "connected", label: "Connected", test: (t) => Boolean(t.connected) },
+      { value: "offline", label: "Offline", test: (t) => !t.connected },
+      { param: "runs", value: "tasks", label: "Runs tasks here", test: (t) => Boolean(t.can_delegate) },
+      {
+        param: "paused", value: "yes", label: "Paused", test: (t) => Boolean(t.paused || t.hold),
+        title: "Paused by you, or held until it proves its GitHub account again",
+      },
+      {
+        param: "grants", value: "modified", label: "Modified", test: (t) => trustModifiedGrants(t).length > 0,
+        title: "Has a grant that differs from its defaults",
+      },
+    ],
+    sorts: [
+      { value: "machine", label: "Machine" },
+      { value: "name", label: "Name", compare: byName },
+      {
+        value: "seen", label: "Last seen",
+        compare: (a, b) => (seen(a) === seen(b) ? byName(a, b) : seen(b) - seen(a)),
+      },
+    ],
+    countText: (shown, peers) => {
+      const all = `${peers.length} peer${peers.length === 1 ? "" : "s"}`;
+      const online = shown.filter((t) => t.connected).length;
+      return `${shown.length < peers.length ? `${shown.length} of ${all}` : all} · ${online} online`;
+    },
+  };
+}
+
+/** The allowlist's toolbar, made once in #trust-filter-host, so drawing the list again leaves it
+ * and its focus alone. Null on a page without the host. */
+function trustToolbar() {
+  const host = globalThis.document?.getElementById?.("trust-filter-host");
+  if (!host || typeof paneFilterBar !== "function") return null;
+  trustToolbar.bar ??= paneFilterBar(trustFilterSpec(), { onChange: () => drawTrustList() });
+  if (trustToolbar.bar.node.parentElement !== host) host.replaceChildren(trustToolbar.bar.node);
+  return trustToolbar.bar;
+}
+
+/** The peers of `trusted` that the toolbar shows, in its order. The toolbar shows as other
+ * sections' do, over more than a few peers or while it filters or sorts, and while it has the
+ * focus. */
+function trustShown(trusted) {
+  const bar = trustToolbar();
+  if (!bar) return trusted;
+  const shown = bar.apply(trusted);
+  const host = bar.node.parentElement;
+  host.hidden = !paneFilterWanted(trustFilterSpec(), bar.state, trusted.length) && !host.contains(document.activeElement);
+  return shown;
+}
+
+/** Whether the allowlist shows its peers by machine, not as one list in another order. */
+function trustByMachine() {
+  return (trustToolbar()?.state.sort ?? "machine") === "machine";
+}
+
+/** What the allowlist says when its filters match no peer, with a button that clears them. */
+function trustNoneShown() {
+  return el("li", { class: "empty" }, "No peer matches these filters. ",
+    el("button", {
+      type: "button", class: "btn link small", id: "trust-filter-none",
+      onclick: () => {
+        // First the focus: the toolbar over a few peers shows only while it has it.
+        document.getElementById("trust-filter-find").focus();
+        trustToolbar().clear();
+      },
+    }, "Clear filters"));
+}
+
+/** Shows allowlisted peer `id`'s row, for a link to it: clears the filters that hide it. */
+function trustReveal(id) {
+  if (document.getElementById(`trust-peer-${id}`) || !state.trusted.some((t) => t.id === id)) return;
+  trustToolbar()?.clear();
+}
+
+/** Where the focus goes once allowlisted peer `id`'s row is gone: to the toolbar's filter when
+ * its filters hide the peer, else to Add peer. */
+function trustRowGone(id) {
+  const find = state.trusted.some((t) => t.id === id) ? document.getElementById("trust-filter-find") : null;
+  return find ?? $("#add-peer-btn");
+}
+
+/** What finds where the focus goes once the allowlist is drawn again, when `focused` is in it: on the
+ * same control (by its id, else its name in the same row or details), else on its grant's line,
+ * its row, or where trustRowGone says once that is gone. On a machine's capacity proposal or heading,
+ * the same control, else the proposal, else the heading, else its first peer as for a row. On
+ * Clear filters, on it again, else the filter. Null when the focus is elsewhere. */
+function trustFocus(focused) {
+  const byId = (id) => (id ? document.getElementById(id) : null);
+  const row = focused?.closest?.("#trust-list li.peer")?.id;
+  const gone = (id) => trustRowGone(id.slice("trust-peer-".length));
+  if (focused?.id === "trust-filter-none") {
+    return () => byId(focused.id) ?? byId("trust-filter-find");
   }
-  for (const t of state.trusted) {
-    // The machine a connected peer reports, and who else is on it (#1816).
-    const machine = t.connected ? state.peers.find((p) => p.id === t.id)?.machine?.id : null;
-    const same = sameMachineAs(machine, t.id);
-    trust.append(el("li", { class: "peer", id: `trust-peer-${t.id}`, tabindex: "-1" },
-      avatar({ id: t.id }, t.connected),
-      el("div", { class: "who" },
-        el("span", { class: "peer-head" },
-          peerNameNode(t.name, { class: "name", title: t.name }),
-          machineMark(machine, same),
-          t.other_person ? el("span", { class: "badge neutral", title: "Another person's machine: it gets least privilege by default", text: "another person's" }) : null,
-          t.other_person && t.machine_readings ? el("span", { class: "badge neutral", title: "You chose to share this machine's readings and their last hour with it", text: "gets machine readings" }) : null,
-          t.paused || t.hold
-            ? el("span", {
-              class: "badge paused",
-              title: t.hold
-                ? "Paused until it proves its GitHub account again: it gets no tasks, folders or grants"
-                : "Paused by you: this agent sends it no new work",
-              text: "paused",
-            })
-            : null),
-        el("span", { class: "peer-meta" }, ...wholeWords([t.connected ? "Connected" : "Offline", same].filter(Boolean).join(" · "))),
-        // What it may ask of this agent, when it may run tasks here (the note above the list
-        // says the rest only chat).
-        t.can_delegate
-          ? el("span", { class: "trust-tasks" },
-            el("span", { class: "badge ok", title: "The access its tasks get here, and how many it may run an hour", text: `Runs tasks here: ${ACCESS_SHORT[t.access] ?? "Read only"} · ${t.tasks_per_hour}/h` }),
-            // The folders as text: in the pill they wrap into a blob in a narrow column.
-            el("span", { class: "trust-shares", text: ` in ${(t.shares ?? []).join(", ") || "no folder"}` }))
-          : null,
-        t.m365
-          ? el("span", {
-            class: "trust-m365",
-            title: `It may receive Microsoft 365 content with these sensitivity labels${t.m365.tools ? ", and its tasks may use this agent's Work IQ (read only)" : ""}`,
-            text: `M365: ${(t.m365.labels ?? []).join(", ")}${t.m365.tools ? " · Work IQ tools" : ""}`,
-          })
-          : null,
-        // The GitHub account it proved to this agent, which pull request steps ask; the login
-        // typed for it is only shown, and flagged when it isn't that one.
-        t.proven
-          ? el("span", {
-            class: "trust-github",
-            title: "The GitHub account it proved to this agent: pull request steps ask it to review",
-            text: `GitHub ${t.proven.host}/${t.proven.login} · proven ${stamp(t.proven.proven_ms)}${t.owners_own ? " · yours" : ""}`,
-          })
-          : null,
-        t.github && (t.github_flagged || !t.proven)
-          ? el("span", {
-            class: `trust-github${t.github_flagged ? " trust-flagged" : ""}`,
-            title: t.github_flagged
-              ? "The login typed for it isn't the account it proved, so it isn't used"
-              : "The login typed for it: pull request steps ask only an account it proves",
-            text: t.github_flagged
-              ? `Typed GitHub ${t.github} isn't the proven account: not used`
-              : `Typed GitHub ${t.github} · not proven`,
-          })
-          : null,
-        t.hold
-          ? el("span", {
-            class: "trust-hold",
-            text: `Paused since ${stamp(t.hold.since_ms)} until it proves its GitHub account again: ${t.hold.reason}`,
-          })
-          : null,
-        t.own
-          ? el("span", { class: "trust-own", title: "You marked this peer as your own, so its tasks may use account-backed offers without being named for each server", text: "Your peer" })
-          : null,
-        trustUpgradeWait(t),
-        trustAbsences(t),
-        trustUsage(t),
-        trustOrigins(t),
-        // Its entry's last change, with History… (#2622).
-        typeof settingsHistoryHolder === "function" ? settingsHistoryHolder(`peer.${t.id}`, `${peerShown(t.name)}'s allowlist entry`) : null,
-        el("div", { class: "peer-actions" },
-          el("button", {
-            type: "button", class: "btn small", "aria-label": `Change what ${peerShown(t.name)} may do`,
-            onclick: (e) => openGrantDialog(t, e.currentTarget),
-          }, "Change…"),
-          t.can_delegate ? peerCapsButton(t) : null,
-          t.connected ? null : peerPauseButton(t, false),
-          peerRenameButton(t),
-          el("button", {
-            type: "button", class: "icon-btn", title: `Remove ${peerShown(t.name)}`, "aria-label": `Remove ${peerShown(t.name)} from the allowlist`,
-            onclick: () => removePeer(t),
-          }, icon(ICONS.trash))))));
+  if (!row) {
+    const group = focused?.closest?.("#trust-list .trust-group");
+    if (!group) return null;
+    const heading = group.querySelector("h4").id;
+    const first = group.querySelector("li.peer").id;
+    const card = focused.closest(".machine-proposal")?.id;
+    return () => byId(focused.id) ?? byId(card) ?? byId(heading) ?? byId(first) ?? gone(first);
   }
-  if (focusedRow) (document.getElementById(focusedRow) ?? $("#add-peer-btn")).focus({ preventScroll: true });
+  const within = focused.closest(".trust-details")?.id ?? row;
+  const label = focused.getAttribute("aria-label");
+  const line = focused.closest("[data-grant]")?.id;
+  return () => {
+    const named = label ? [...(byId(within)?.querySelectorAll("button") ?? [])]
+      .find((b) => b.getAttribute("aria-label") === label) : null;
+    return byId(focused.id) ?? named ?? byId(line) ?? byId(row) ?? gone(row);
+  };
+}
+
+/** Whose peer allowlisted peer `t` is (#4448), as its row says and its group sorts it: a
+ * digital worker of this agent ("worker"), another person's ("other") or one of yours ("own").
+ * Like agentMark, only from what this agent knows. */
+function trustKind(t) {
+  if (t.other_person || t.own_peer === false) return "other";
+  const workers = typeof workerState === "undefined" ? null : workerState;
+  const worker = (state.peers ?? []).find((p) => p.id === t.id)?.owner || workers?.list?.some((w) => w.id === t.id);
+  return worker ? "worker" : "own";
+}
+
+/** The id of the machine allowlisted peer `t` runs on, or last reported; null when not known. */
+function trustMachine(t) {
+  return t.machine_id ?? (state.peers ?? []).find((p) => p.id === t.id)?.machine?.id ?? null;
+}
+
+/** Machine `id` in a few words: a row's own, in a list without machines' headings. */
+function trustMachineWords(id) {
+  if (id === null) return "Machine not known";
+  return id === state.me?.machine ? "This machine" : `Machine ${id.slice(0, 8)}`;
+}
+
+/** Allowlisted `peers`, in the order given, by the machine each runs on (#4448), an offline one
+ * by the machine it last reported: this agent's machine first, those of no known machine last.
+ * In each: digital workers, then your peers, then other people's. */
+function trustGroups(peers) {
+  const here = state.me?.machine ?? null;
+  const groups = new Map();
+  for (const t of peers) {
+    const id = trustMachine(t);
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(t);
+  }
+  const kinds = ["worker", "own", "other"];
+  const place = ({ id, mine }) => (mine ? 0 : id === null ? 2 : 1);
+  return [...groups].map(([id, members]) => {
+    const mine = id !== null && id === here;
+    return {
+      id, mine, title: mine ? `${trustMachineWords(id)} · ${id.slice(0, 8)}` : trustMachineWords(id),
+      online: members.filter((t) => t.connected).length,
+      peers: [...members].sort((a, b) => kinds.indexOf(trustKind(a)) - kinds.indexOf(trustKind(b))),
+    };
+  }).sort((a, b) => place(a) - place(b));
+}
+
+/** The allowlist of the `peers` it is given (all, or those a filter or a sort left): a group
+ * for each machine, its header naming it once, with its capacity proposals (#4450) and a row for
+ * each peer (#4448). The header takes focus once its last proposal is dismissed. */
+function trustGroupNodes(peers) {
+  return trustGroups(peers).map((group) => {
+    const heading = `trust-machine-${group.id ?? "unknown"}`;
+    const n = group.peers.length;
+    const on = group.id === null ? [] : (state.peers ?? []).filter((p) => p.machine?.id === group.id);
+    return el("li", { class: "trust-group" },
+      el("div", { class: "trust-group-head" },
+        el("h4", { id: heading, text: group.title, tabindex: "-1" }),
+        el("span", { class: "muted small", text: `${n} peer${n === 1 ? "" : "s"} · ${group.online} online` })),
+      // Without a proposal it is empty, and takes no space.
+      el("div", { class: "trust-group-proposal", "data-machine": group.id ?? "" },
+        machineProposals(on, group.id).map((proposal) => machineProposal(proposal, "allowlist"))),
+      el("ul", { class: "list", "aria-labelledby": heading }, group.peers.map((t) => trustRow(t))));
+  });
+}
+
+/** Allowlisted peer `t`'s row (#4448): who it is, its state, what it may do here, the grants
+ * that differ from its defaults, and its actions. Details builds the rest under it, only while
+ * it is open. `machine` names its machine, in a list without machines' headings. */
+function trustRow(t, machine = null) {
+  const peer = t.connected ? (state.peers ?? []).find((p) => p.id === t.id) : null;
+  const now = trustStateWords(t, peer);
+  const may = trustMayWords(t);
+  const open = trustDetailsOpen().has(t.id);
+  return el("li", { class: "peer", id: `trust-peer-${t.id}`, tabindex: "-1" },
+    avatar({ id: t.id }, t.connected),
+    el("div", { class: "who" },
+      el("span", { class: "peer-head" },
+        peerNameNode(t.name, { class: "name", title: t.name }),
+        trustBadges(t)),
+      el("span", { class: "trust-line" },
+        el("span", { class: "trust-state", title: now.title, text: now.text }), " · ",
+        el("span", { class: "trust-may", title: may.title, text: may.text }),
+        machine ? [" · ", el("span", { class: "trust-on", text: machine })] : null),
+      trustUpgradeWait(t)),
+    el("div", { class: "trust-actions" },
+      trustDetailsToggle(t, open),
+      el("button", {
+        type: "button", id: `trust-change-${t.id}`, class: "btn small", "aria-label": `Change what ${peerShown(t.name)} may do`,
+        onclick: (e) => openGrantDialog(t, e.currentTarget),
+      }, "Change…"),
+      trustMoreMenu(t)),
+    trustModified(t),
+    open ? trustDetailsNode(t, peer) : null);
+}
+
+/** The badges after an allowlisted peer's name: whose it is, and held or paused. */
+function trustBadges(t) {
+  const kind = {
+    worker: { text: "digital worker" },
+    own: { text: "your peer" },
+    other: { text: "another person's", title: "Another person's machine: it gets least privilege by default" },
+  }[trustKind(t)];
+  return [
+    el("span", { class: "badge neutral", ...kind }),
+    t.hold ? el("span", {
+      class: "badge paused", text: "held",
+      title: "Paused until it proves its GitHub account again: it gets no tasks, folders or grants",
+    }) : t.paused ? el("span", {
+      class: "badge paused", text: "paused", title: "Paused by you: this agent sends it no new work",
+    }) : null,
+  ];
+}
+
+/** An allowlisted peer's state in words: "Connected · idle", or what it runs; "Offline since
+ * …", or "Never seen" for one this agent never saw connect. `peer` is its connected peer. */
+function trustStateWords(t, peer) {
+  if (!t.connected) {
+    if (t.last_connected_ms) return { text: `Offline since ${stamp(t.last_connected_ms)}` };
+    return { text: t.last_connected_ms === null ? "Never seen" : "Offline" };
+  }
+  if (!peer) return { text: "Connected" };
+  const { squad, title } = peerState(peer, state.tasks ?? []);
+  // Paused by you, its badge says so.
+  const does = t.paused ? squad.replace(/^paused(?: · )?/, "") : squad;
+  return { text: ["Connected", does].filter(Boolean).join(" · "), title: title || null };
+}
+
+/** What an allowlisted peer may do here, in a few words: "Chat only", or "Runs tasks: Read only
+ * · 20/h · data"; then M365 when it may receive Microsoft 365 content. */
+function trustMayWords(t) {
+  const m365 = t.m365 ? "M365" : null;
+  if (!t.can_delegate) return { text: ["Chat only", m365].filter(Boolean).join(" · ") };
+  const shares = t.shares ?? [];
+  const folders = shares.length > 2 ? `${shares.length} folders` : shares.join(", ") || "no folder";
+  return {
+    text: [`Runs tasks: ${ACCESS_SHORT[t.access] ?? "Read only"}`, `${t.tasks_per_hour}/h`, folders, m365].filter(Boolean).join(" · "),
+    title: `The access its tasks get here, how many it may run an hour, and the folders they may work in: ${shares.join(", ") || "none"}`,
+  };
+}
+
+/** The grants (trustGrants) of allowlisted peer `t` that differ from its defaults. */
+function trustModifiedGrants(t) {
+  return trustGrants().filter((g) => t.origins?.[g.key]?.modified);
+}
+
+/** The grants of allowlisted peer `t` that differ from its defaults (#4448), each a chip with
+ * its Reset; none when all are its defaults. */
+function trustModified(t) {
+  const modified = trustModifiedGrants(t);
+  if (!modified.length) return null;
+  return el("span", { class: "trust-modified" }, modified.map((g) => {
+    const origin = t.origins[g.key];
+    return el("span", { class: "trust-chip", "data-modified": g.key },
+      el("span", { class: "badge warn", text: `Modified: ${g.chip(origin.value)}` }),
+      el("button", {
+        type: "button", id: `trust-reset-${t.id}-${g.key}`, class: "btn link small",
+        "aria-label": `Reset ${g.label.toLowerCase()} for ${peerShown(t.name)}`,
+        title: `Gives it its default again: ${g.say(origin.fallback)}`,
+        onclick: (e) => resetTrustGrant(t, g, e.currentTarget),
+      }, "Reset"));
+  }));
+}
+
+/** The allowlisted peers whose rows show their details, by id: apart from the connected peers'
+ * cards (peerDetailsOpen), which show others. */
+function trustDetailsOpen() {
+  trustDetailsOpen.ids ??= new Set();
+  return trustDetailsOpen.ids;
+}
+
+/** Details on an allowlisted peer's row: opens them under it, or closes them; the focus stays
+ * on it as the list is drawn again. */
+function trustDetailsToggle(t, open) {
+  const id = `trust-details-toggle-${t.id}`;
+  return el("button", {
+    type: "button", id, class: "btn link small peer-toggle", "aria-expanded": String(open),
+    "aria-controls": open ? `trust-details-${t.id}` : null, "aria-label": `Details of ${peerShown(t.name)} on the allowlist`,
+    title: open ? "Hide where its grants come from, its accounts, usage and history"
+      : "Show where its grants come from, its accounts, usage and history",
+    onclick: () => {
+      if (open) trustDetailsOpen().delete(t.id);
+      else trustDetailsOpen().add(t.id);
+      drawTrustList();
+      document.getElementById(id)?.focus();
+    },
+  }, "Details");
+}
+
+/** An allowlisted peer's details: its grants with where each comes from, its accounts and
+ * labels, what it used, when it is usually away, its checks' typical times, its machine's
+ * readings and its entry's history. `peer` is its connected peer. */
+function trustDetailsNode(t, peer) {
+  const checks = (state.squads ?? []).flatMap((s) => s.members ?? []).find((m) => m.name === t.name && m.checks)?.checks;
+  const resources = peer?.machine ? machineResources(peer.machine.resources) : null;
+  return el("div", { class: "trust-details", id: `trust-details-${t.id}`, role: "group", "aria-label": `Details of ${peerShown(t.name)}` },
+    t.hold ? el("span", {
+      class: "trust-hold",
+      text: `Paused since ${stamp(t.hold.since_ms)} until it proves its GitHub account again: ${t.hold.reason}`,
+    }) : null,
+    trustOrigins(t),
+    t.own ? el("span", {
+      class: "trust-own",
+      text: "Marked as your own: its tasks may use account-backed offers without being named for each server",
+    }) : null,
+    trustGithub(t),
+    t.m365 ? el("span", {
+      class: "trust-m365",
+      title: `It may receive Microsoft 365 content with these sensitivity labels${t.m365.tools ? ", and its tasks may use this agent's Work IQ (read only)" : ""}`,
+      text: `M365: ${(t.m365.labels ?? []).join(", ")}${t.m365.tools ? " · Work IQ tools" : ""}`,
+    }) : null,
+    trustUsage(t),
+    trustAbsences(t),
+    checks ? el("span", { class: "trust-checks", text: `Typical check times: ${checks}` }) : null,
+    resources?.full ? el("span", { class: "trust-machine", text: `Its machine: ${resources.full}` }) : null,
+    t.other_person && t.machine_readings ? el("span", {
+      class: "trust-readings", text: "Gets this machine's readings and their last hour: you chose to share them",
+    }) : null,
+    // Its entry's last change, with History… (#2622).
+    typeof settingsHistoryHolder === "function" ? settingsHistoryHolder(`peer.${t.id}`, `${peerShown(t.name)}'s allowlist entry`) : null);
+}
+
+/** The GitHub account an allowlisted peer proved to this agent, which pull request steps ask;
+ * the login typed for it is only shown, and flagged when it isn't that one. */
+function trustGithub(t) {
+  return [
+    t.proven ? el("span", {
+      class: "trust-github",
+      title: "The GitHub account it proved to this agent: pull request steps ask it to review",
+      text: `GitHub ${t.proven.host}/${t.proven.login} · proven ${stamp(t.proven.proven_ms)}${t.owners_own ? " · yours" : ""}`,
+    }) : null,
+    t.github && (t.github_flagged || !t.proven) ? el("span", {
+      class: `trust-github${t.github_flagged ? " trust-flagged" : ""}`,
+      title: t.github_flagged
+        ? "The login typed for it isn't the account it proved, so it isn't used"
+        : "The login typed for it: pull request steps ask only an account it proves",
+      text: t.github_flagged
+        ? `Typed GitHub ${t.github} isn't the proven account: not used`
+        : `Typed GitHub ${t.github} · not proven`,
+    }) : null,
+  ];
+}
+
+/** Allowlisted peer `t`'s More… menu, its items built as it opens. Its button is found by id,
+ * as the row can be drawn again meanwhile. */
+function trustMoreMenu(t) {
+  const id = `trust-more-${t.id}`;
+  const label = peerPausePending.has(t.id) ? "Saving…" : "More…";
+  return menuButton({ id, label, ariaLabel: `${label} ${peerShown(t.name)}`, items: () => trustMoreItems(t, id) });
+}
+
+/** What More… (its button `id`) offers for allowlisted peer `t`: one that doesn't apply is off
+ * and says why. Each goes back to the button first, so that a dialog closing finds it. */
+function trustMoreItems(t, id) {
+  const who = peerShown(t.name);
+  const peer = t.connected ? (state.peers ?? []).find((p) => p.id === t.id) : null;
+  const item = (text, name, act, rest = {}) => ({
+    text, name, ...rest,
+    onclick: () => {
+      const button = document.getElementById(id);
+      button?.focus();
+      return act(button);
+    },
+  });
+  const noLimits = !peer ? "It's offline"
+    : !peer.can_control || peer.control_scope?.limits === false ? "It doesn't let this agent set its limits" : null;
+  const saving = peerPausePending.has(t.id);
+  return [
+    item("Rename…", `Rename ${who}`, (button) => openPeerNameDialog(t, button)),
+    item("Caps…", `Usage caps for ${who}`, () => openPeerCaps(t, id),
+      { disabled: !t.can_delegate, hint: t.can_delegate ? null : "It runs no tasks here: Change… lets it" }),
+    item(t.paused ? "Resume" : "Pause", `${t.paused ? "Resume" : "Pause"} ${who} for this agent`, () => changePeerPause(t, id),
+      { disabled: saving, hint: saving ? "Saving…" : t.paused ? "Sends it new work again" : "Sends it no new work. The peer isn't told" }),
+    item("Machine limits…", `Machine limits for ${who}`, () => openPeerLimits(peer, id),
+      { disabled: Boolean(noLimits), hint: noLimits }),
+    item("History…", `History… of ${who}'s allowlist entry`,
+      (button) => openSettingsHistory(`peer.${t.id}`, `${who}'s allowlist entry`, button)),
+    item("Remove…", `Remove ${who} from the allowlist`, () => removePeer(t), { danger: true }),
+  ];
 }
 
 /** Why a connected peer's card has no Availability or Machine limits… (#1216): the peer doesn't
@@ -1102,17 +1426,14 @@ function peerRenameButton(peer) {
 }
 
 /** The Rename dialog's state (#1890): the peer it renames ({ id, name }), the button that opened
- * it and the list it is in, and whether its name saves. */
-const peerNameEdit = { peer: null, opener: null, list: null, busy: false };
+ * it, and whether its name saves. */
+const peerNameEdit = { peer: null, opener: null, busy: false };
 
 /** Opens the Rename dialog for peer `peer` (#1890): the name it is shown by in the field, empty
  * while it is shown by its real name. */
 function openPeerNameDialog(peer, opener) {
   prepareDialog("#peer-name-dialog");
-  Object.assign(peerNameEdit, {
-    peer: { id: peer.id, name: peer.name }, opener, busy: false,
-    list: opener?.closest?.("#trust-list") ? "#trust-list" : "#peer-list",
-  });
+  Object.assign(peerNameEdit, { peer: { id: peer.id, name: peer.name }, opener, busy: false });
   const shown = peerShown(peer.name);
   $("#peer-name-h").textContent = `Rename ${shown}`;
   $("#peer-name-real").textContent = peer.name;
@@ -1160,11 +1481,13 @@ async function submitPeerName(e) {
   }
 }
 
-/** Back to the Rename… that opened the dialog, or the same one drawn again since. */
+/** Back to what opened the dialog, a card's Rename… or an allowlist row's More…, or the same one
+ * drawn again since. */
 function closedPeerNameDialog() {
-  const { opener, list, peer } = peerNameEdit;
+  const { opener, peer } = peerNameEdit;
   const back = opener?.isConnected ? opener
-    : peer ? document.querySelector(`${list} [data-rename="${peer.id}"]`) : null;
+    : opener?.id ? document.getElementById(opener.id)
+      : peer ? document.querySelector(`#peer-list [data-rename="${peer.id}"]`) : null;
   back?.focus({ preventScroll: true });
 }
 
@@ -1270,7 +1593,7 @@ function machineGroup(id, peers, samples = [], nowMs = 0) {
   return {
     id, title: `Machine ${id.slice(0, 8)}`, stats, budget: machineBudgetWords(reports, peers), warnings,
     charts: machineCharts(samples, nowMs), costs: machineCosts(peers), notes: machineNotes(peers),
-    proposals: machineProposals(peers), peers,
+    proposals: machineProposals(peers, id), peers,
   };
 }
 
@@ -1314,68 +1637,295 @@ function machineBudgetWords(reports, peers) {
 /** The capacity proposals being dismissed (#2408), by id, and why each that failed did. */
 const capacityDismissing = new Set();
 const capacityDismissErrors = new Map();
+/** The capacity proposals being applied (#4450), by id. */
+const capacityApplying = new Set();
+/** The proposal the Apply… dialog is open for, and what makes its button ready again. */
+let capacityApply = null;
 
-/** The boss's latest capacity proposals for `peers` (#1114), as its review left them: one for
- * each change (its id, the same on each agent's card, #2408), the agents it goes to, what it
- * suggests, its evidence, the limits it changes and what became of it at each agent. */
-function machineProposals(peers) {
+/** Whether Apply… asks an agent of `target`'s status: one that hasn't been asked, that refused
+ * or that didn't answer. */
+function capacityAsks(target) {
+  return ["ready", "refused", "no_answer"].includes(target.status);
+}
+
+/** Peer `p`'s own machine task budget, null without one, as the boss merged its machine's. An
+ * agent in WSL is among the machine's `guests`: its budget is its own, not its host's. */
+function peerTaskBudget(p) {
+  const { enforced = {}, without = [], guests = {} } = p.machine?.budgets ?? {};
+  if (Object.hasOwn(guests, p.name)) return guests[p.name];
+  return enforced[p.name] ?? (without.includes(p.name) ? null : p.machine?.task_budget ?? null);
+}
+
+/** What `limits` change at each of `agents` (real names) of `peers`, for the Apply… dialog:
+ * `{ agent, what, now, after }`, `what` naming the limit; `now` is null without a budget. */
+function capacityChanges(limits, agents, peers) {
+  return agents.map((agent) => {
+    const p = peers.find((peer) => peer.name === agent);
+    return typeof limits.machine_tasks === "number"
+      ? { agent, what: "task budget", now: p ? peerTaskBudget(p) : null, after: limits.machine_tasks }
+      : { agent, what: "tasks at once", now: p?.load?.slots ?? 2, after: limits.tasks };
+  });
+}
+
+/** The most tasks `peers` of one machine run at once, with `limits` set at `agents`: each with
+ * a task budget stops once the machine's tasks reach its own, so those with the lowest start
+ * first; those without one stop at their slots, on top. The agents in a WSL count apart from
+ * their host's. */
+function machineMostTasks(peers, limits = {}, agents = []) {
+  const homes = new Map();
+  for (const p of peers) {
+    const set = agents.includes(p.name);
+    const slots = (set ? limits.tasks : null) ?? p.load?.slots ?? 2;
+    const budget = (set ? limits.machine_tasks : null) ?? peerTaskBudget(p);
+    const key = p.machine?.joined_from ?? "";
+    if (!homes.has(key)) homes.set(key, { held: [], free: 0 });
+    const home = homes.get(key);
+    if (budget === null) home.free += slots;
+    else home.held.push({ slots, budget });
+  }
+  const most = (held) => held.sort((a, b) => a.budget - b.budget)
+    .reduce((running, { slots, budget }) => Math.min(running + slots, budget), 0);
+  return [...homes.values()].reduce((sum, h) => sum + most(h.held) + h.free, 0);
+}
+
+/** What a proposal's `limits` cost machine `id` of `peers` once set at `agents` (#4450): "The
+ * machine then runs at most 5 tasks at once (now up to 6)". This agent's own tasks aren't in it. */
+function capacityCost(limits, agents, peers, id) {
+  const now = machineMostTasks(peers);
+  const then = machineMostTasks(peers, limits, agents);
+  const mine = typeof state === "object" && state?.me?.machine === id;
+  const who = mine ? "The machine's agents besides this one then" : "The machine then";
+  const run = mine ? "run" : "runs";
+  const tasks = (n) => `${n} task${n === 1 ? "" : "s"} at once`;
+  return then === now ? `${who} still ${run} up to ${tasks(now)}` : `${who} ${run} at most ${tasks(then)} (now up to ${now})`;
+}
+
+/** How a proposal stands at one of its agents (`target`, #4450), in words, with the command
+ * that sets it there when the boss can't; null for one Apply… hasn't asked yet. */
+function capacityStanding(target) {
+  const agent = peerShown(target.agent);
+  const why = String(target.why ?? "").replace(/\.$/, "");
+  const said = {
+    applied: `${agent} took it`,
+    in_effect: `${agent} has it already`,
+    refused: `${agent} refused it: ${why}`,
+    no_answer: `Not known whether ${agent} took it: ${why}`,
+    ready: null,
+  }[target.status];
+  return said === null ? null : { agent: target.agent, status: target.status, said: said ?? why, command: target.command ?? null };
+}
+
+/** What Apply… does or did with `proposal` on machine `id` of `peers` (#4450): the agents it
+ * asks with what changes there, its cost, how it stands at the others, the agents it was
+ * applied to once none is left to ask, and why those left aren't asked once it is out of date
+ * (`late`). An older boss doesn't say: no Apply…. */
+function capacityApplyState(proposal, peers, id) {
+  const targets = Array.isArray(proposal.targets) ? proposal.targets : [];
+  const limits = proposal.limits ?? {};
+  const known = typeof limits.machine_tasks === "number" || typeof limits.tasks === "number";
+  const left = targets.filter(capacityAsks).map((t) => t.agent);
+  const late = (left.length && proposal.out_of_date) || null;
+  // One that didn't answer and went away since can't be asked again before it is back.
+  const asked = known && !late ? left.filter((agent) => peers.some((p) => p.name === agent)) : [];
+  const took = targets.filter((t) => t.status === "applied").map((t) => t.agent);
+  const applied = took.length > 0 && !left.length;
+  const priced = asked.length ? asked : targets.filter((t) => t.status === "not_allowed").map((t) => t.agent);
+  return {
+    machine: id ? `Machine ${id.slice(0, 8)}` : null,
+    machine_id: id,
+    changes: capacityChanges(limits, asked, peers),
+    late: late && `Out of date for ${namesInWords(left.map(peerShown))}: ${late}`,
+    cost: known && id && !applied && !late && priced.length ? capacityCost(limits, priced, peers, id) : null,
+    applied: applied ? { agents: took.map(peerShown), at_ms: proposal.applied_at_ms } : null,
+    standings: targets.filter((t) => !(applied && t.status === "applied")).map(capacityStanding).filter(Boolean),
+  };
+}
+
+/** The boss's latest capacity proposals for `peers` (#1114) of machine `id`, as its review left
+ * them: one for each change (its id, the same on each agent's card, #2408), the agents it goes
+ * to, what it suggests, its evidence, the limits it changes, what became of it at each agent
+ * and what Apply… does (#4450). One for the machine an agent left shows only there, also where
+ * the agent took it before it left. */
+function machineProposals(peers, id = null) {
   const shown = new Map();
-  for (const p of peers.filter((peer) => peer.capacity_proposal)) {
+  const left = ({ name, capacity_proposal: { machine_id: machine, targets } }) => (machine && machine !== id)
+    || (targets ?? []).some((t) => t.agent === name && t.status === "elsewhere");
+  for (const p of peers.filter((peer) => peer.capacity_proposal && !left(peer))) {
     const proposal = p.capacity_proposal;
+    // Where the owner applied it, what the review did before no longer says how it stands.
+    const standing = (proposal.targets ?? []).find((t) => t.agent === p.name)?.status;
+    const over = standing === "applied" || (standing === "in_effect" && proposal.status !== "applied");
     const owner = peerOwnerWords(p);
     const said = {
       applied: `Applied within ${owner}'s ranges`,
       offered: `Sent to ${owner} to apply on its own page: ${proposal.why}`,
       kept: `Not sent: ${proposal.why}`,
     }[proposal.status] ?? proposal.why ?? "";
-    const id = typeof proposal.id === "string" && proposal.id ? proposal.id : null;
-    const key = id ?? `peer:${p.name}`;
-    const known = shown.get(key);
+    const key = (typeof proposal.id === "string" && proposal.id) || null;
+    const known = shown.get(key ?? `peer:${p.name}`);
     if (known) {
-      if (!known.outcomes.some((o) => o.said === said)) known.outcomes.push({ status: proposal.status, said });
+      if (!over && !known.outcomes.some((o) => o.said === said)) known.outcomes.push({ status: proposal.status, said });
       continue;
     }
     const agents = Array.isArray(proposal.agents) && proposal.agents.length ? proposal.agents : [p.name];
-    shown.set(key, {
-      id, peer: peerShown(p.name), agents: agents.map(peerShown), text: proposal.text,
+    shown.set(key ?? `peer:${p.name}`, {
+      id: key, peer: peerShown(p.name), agents: agents.map(peerShown), text: proposal.text,
       evidence: proposal.evidence ?? [], changed: proposal.changed ?? [], at_ms: proposal.at_ms,
-      outcomes: [{ status: proposal.status, said }],
-      dismissing: !!id && capacityDismissing.has(id), error: (id && capacityDismissErrors.get(id)) || null,
+      outcomes: over ? [] : [{ status: proposal.status, said }],
+      ...capacityApplyState(proposal, peers, id), applying: !!key && capacityApplying.has(key),
+      dismissing: !!key && capacityDismissing.has(key), error: (key && capacityDismissErrors.get(key)) || null,
     });
   }
   return [...shown.values()];
 }
 
-/** A capacity proposal on its machine's card: what the boss proposes for which agents, the
- * evidence it saw, the limits it changes, when, what became of it, and Dismiss (#2408). */
-function machineProposal(proposal) {
+/** How a proposal stands at an agent (capacityStanding), as a list's item. */
+function capacityStandingItem({ said, command }) {
+  return el("li", {}, said, command ? [". On its machine, run ", el("code", { text: command })] : null);
+}
+
+/** A capacity proposal with its machine, in the list `place` ("peers", the connected peers, or
+ * "allowlist"): what the boss proposes for which agents, the evidence it saw, the limits it
+ * changes, when, what that costs, what became of it, Apply… (#4450) and Dismiss (#2408). */
+function machineProposal(proposal, place = "peers") {
   const agents = namesInWords(proposal.agents);
-  return el("div", { class: "machine-proposal", role: "group", "aria-label": `Capacity proposal for ${agents}` },
+  const named = (what) => (proposal.id ? `capacity-${what}-${place}-${proposal.id}` : null);
+  const { applied } = proposal;
+  return el("div", {
+    class: "machine-proposal", id: named("proposal"), tabindex: proposal.id ? "-1" : null,
+    role: "group", "aria-label": `Capacity proposal for ${agents}`,
+  },
     el("span", { class: "small", text: `Capacity proposal for ${agents}: ${proposal.text}` }),
     el("ul", { class: "small limit-evidence", "aria-label": "Evidence" }, proposal.evidence.map((text) => el("li", { text }))),
     el("span", { class: "muted small", text: `Changes ${proposal.changed.join(", ")} · ${stamp(proposal.at_ms)}` }),
+    proposal.cost ? el("span", { class: "small", text: proposal.cost }) : null,
     proposal.outcomes.map((o) => el("span", { class: o.status === "applied" ? "badge ok" : "badge warn", text: o.said })),
-    proposal.id ? el("button", {
-      type: "button", class: "btn small", "data-dismiss-proposal": proposal.id, ...drawnBusy(proposal.dismissing),
-      title: "Take it off the card. The boss doesn't propose this change for this machine again for a day, unless new evidence comes",
-      onclick: () => dismissCapacityProposal(proposal.id),
-    }, proposal.dismissing ? "Dismissing…" : "Dismiss") : null,
+    applied ? el("span", {
+      class: "badge ok",
+      text: `Applied by you to ${namesInWords(applied.agents)}${applied.at_ms ? ` · ${stamp(applied.at_ms)}` : ""}`,
+    }) : null,
+    proposal.standings.length ? el("ul", { class: "small limit-evidence machine-proposal-agents", "aria-label": "At its agents" },
+      proposal.standings.map(capacityStandingItem)) : null,
+    proposal.late ? el("span", { class: "muted small", text: proposal.late }) : null,
+    proposal.id ? el("div", { class: "machine-proposal-actions" },
+      proposal.changes.length ? el("button", {
+        type: "button", class: "btn small", id: named("apply"), ...drawnBusy(proposal.applying),
+        title: "See what it changes at each agent, then confirm",
+        onclick: () => openCapacityApply(proposal, place),
+      }, proposal.applying ? "Applying…" : "Apply…") : null,
+      el("button", {
+        type: "button", class: "btn small", id: named("dismiss"), "data-dismiss-proposal": proposal.id, ...drawnBusy(proposal.dismissing),
+        title: "Take it off the card. The boss doesn't propose this change for this machine again for a day, unless new evidence comes",
+        onclick: () => dismissCapacityProposal(proposal.id, place),
+      }, proposal.dismissing ? "Dismissing…" : "Dismiss")) : null,
     proposal.error ? el("span", { class: "form-error", role: "alert", text: proposal.error }) : null);
 }
 
-/** The Dismiss button of capacity proposal `id` as the page shows it now, if it does. */
-function capacityDismissButton(id) {
-  return [...document.querySelectorAll("[data-dismiss-proposal]")]
-    .find((button) => button.getAttribute("data-dismiss-proposal") === id) ?? null;
+/** Opens the dialog that applies `proposal`, from the list `place` (#4450): its machine, its
+ * evidence, each agent it changes with its limit now and after, and those it leaves out, with
+ * why. Nothing is sent before it is confirmed. */
+function openCapacityApply(proposal, place) {
+  prepareDialog("#capacity-apply-dialog");
+  // Closed while it applied another proposal, its button still says so.
+  capacityApply?.restore?.();
+  capacityApply = {
+    id: proposal.id, place, machine: proposal.machine_id ?? "", agents: proposal.changes.map((c) => c.agent), restore: null,
+  };
+  const agents = namesInWords(proposal.agents);
+  const limit = (n) => (n === null ? "none" : n);
+  $("#capacity-apply-h").textContent = `Apply the capacity proposal for ${proposal.machine ?? agents}?`;
+  $("#capacity-apply-text").textContent = `Capacity proposal for ${agents}: ${proposal.text}`;
+  $("#capacity-apply-evidence").replaceChildren(...proposal.evidence.map((text) => el("li", { text })));
+  $("#capacity-apply-agents").replaceChildren(...proposal.changes.map(({ agent, what, now, after }) =>
+    el("li", { text: `${peerShown(agent)}: ${what} ${limit(now)} now, ${after} after` })));
+  $("#capacity-apply-cost").textContent = proposal.cost ?? "";
+  // One that refused or didn't answer before is asked again: it is in the list above.
+  const others = proposal.standings.filter((s) => !proposal.changes.some((c) => c.agent === s.agent));
+  $("#capacity-apply-others").hidden = !others.length;
+  $("#capacity-apply-others-list").replaceChildren(...others.map(capacityStandingItem));
+  $("#capacity-apply-error").textContent = "";
+  const count = proposal.changes.length;
+  $("#capacity-apply-submit").textContent = `Apply to ${count === 1 ? peerShown(proposal.changes[0].agent) : `${count} agents`}`;
+  $("#capacity-apply-dialog").showModal();
+  $("#capacity-apply-submit").focus();
 }
 
-/** Dismisses capacity proposal `id` (#2408): the boss takes it off each of its agents' cards
- * and keeps the dismissal. Focus goes to the next proposal's Dismiss on the same machine, else
- * the one before, else the machine's heading; a refusal shows in the boss's words under the
- * button, which keeps focus. */
-async function dismissCapacityProposal(id) {
+/** Has the boss apply the dialog's proposal to the agents it named (#4450), not to one that
+ * connected since. The card then says which took it and which didn't, with why; a refusal of
+ * the whole shows in the dialog. */
+async function submitCapacityApply(e) {
+  e.preventDefault();
+  const asked = capacityApply;
+  const button = $("#capacity-apply-submit");
+  if (!asked || buttonBusy(button) || capacityApplying.has(asked.id)) return;
+  const dialog = $("#capacity-apply-dialog");
+  const shown = () => dialog.open && capacityApply === asked;
+  $("#capacity-apply-error").textContent = "";
+  asked.restore = markBusy(button, "Applying…");
+  capacityApplying.add(asked.id);
+  renderPeers();
+  try {
+    const answer = await api(`/api/capacity/proposals/${encodeURIComponent(asked.id)}/apply`,
+      { method: "POST", body: JSON.stringify({ agents: asked.agents }) });
+    for (const p of state.peers) {
+      if (p.capacity_proposal?.id !== asked.id) continue;
+      Object.assign(p.capacity_proposal, { targets: answer.targets, applied_at_ms: answer.applied_at_ms });
+    }
+    capacityApplying.delete(asked.id);
+    const here = shown();
+    if (here) dialog.close();
+    renderPeers();
+    if (here || focusLost()) focusCapacityProposal(asked);
+    const took = answer.targets.filter((t) => t.status === "applied").map((t) => peerShown(t.agent));
+    const rest = answer.targets.filter((t) => t.status !== "applied").map(capacityStanding).filter(Boolean);
+    toast([took.length ? `${namesInWords(took)} took it` : null, ...rest.map((s) => s.said)].filter(Boolean).join(". "),
+      rest.some((s) => s.status === "refused") ? "error" : "");
+  } catch (err) {
+    capacityApplying.delete(asked.id);
+    renderPeers();
+    if (shown()) $("#capacity-apply-error").textContent = err.message;
+    else toast(err.message, "error");
+  } finally {
+    asked.restore();
+    if (shown() && focusLost()) button.focus();
+  }
+}
+
+/** Focuses the Apply… button of proposal `id` in the list `place`, else its card, else, the
+ * proposal gone, the heading of its `machine`, else, that gone too, what stays by the list. */
+function focusCapacityProposal({ id, place, machine }) {
+  (document.getElementById(`capacity-apply-${place}-${id}`)
+    ?? document.getElementById(`capacity-proposal-${place}-${id}`)
+    ?? capacityHeading(machine, place)
+    ?? $(place === "allowlist" ? "#add-peer-btn" : "#peers-settings-link")).focus();
+}
+
+/** What holds a machine's capacity proposals in the list `place`. */
+function capacityBox(place) {
+  return place === "allowlist" ? ".trust-group-proposal" : ".machine-group";
+}
+
+/** The heading of machine `machine` (its ID, "" for none reported) in the list `place`, null once
+ * the list doesn't show it. */
+function capacityHeading(machine, place) {
+  const box = [...document.querySelectorAll(`${capacityBox(place)}[data-machine]`)]
+    .find((group) => group.getAttribute("data-machine") === machine);
+  return (place === "allowlist" ? box?.closest(".trust-group").querySelector("h4") : box?.querySelector(".machine-name")) ?? null;
+}
+
+/** The Dismiss button of capacity proposal `id` as the list `place` shows it now, if it does. */
+function capacityDismissButton(id, place) {
+  return [...document.querySelectorAll("[data-dismiss-proposal]")]
+    .find((button) => button.getAttribute("data-dismiss-proposal") === id && button.closest(capacityBox(place))) ?? null;
+}
+
+/** Dismisses capacity proposal `id` (#2408) from the list `place`: the boss takes it off each of
+ * its agents' cards and keeps the dismissal. Focus goes to the next proposal's Dismiss on the
+ * same machine, else the one before, else the machine's heading; a refusal shows in the boss's
+ * words under the button, which keeps focus. */
+async function dismissCapacityProposal(id, place = "peers") {
   if (capacityDismissing.has(id)) return;
-  const card = capacityDismissButton(id)?.closest(".machine-group") ?? null;
+  const card = capacityDismissButton(id, place)?.closest(capacityBox(place)) ?? null;
   const ids = card ? [...card.querySelectorAll("[data-dismiss-proposal]")]
     .map((button) => button.getAttribute("data-dismiss-proposal")) : [];
   const at = ids.indexOf(id);
@@ -1396,14 +1946,11 @@ async function dismissCapacityProposal(id) {
     renderPeers();
   }
   if (!dismissed) {
-    capacityDismissButton(id)?.focus();
+    capacityDismissButton(id, place)?.focus();
     return;
   }
-  const heading = machine === null ? null : [...document.querySelectorAll(".machine-group[data-machine]")]
-    .find((group) => group.getAttribute("data-machine") === machine)?.querySelector(".machine-name");
-  const next = neighbour ? capacityDismissButton(neighbour) : null;
-  if (next) next.focus();
-  else heading?.focus();
+  const next = neighbour ? capacityDismissButton(neighbour, place) : null;
+  (next ?? capacityHeading(machine, place))?.focus();
 }
 
 /** A machine's last hour before `nowMs` as small charts of processor use, memory in use and
@@ -1539,7 +2086,7 @@ function machineGroupRow(group, same) {
       el("ul", { class: "machine-cost-list" }, costs.map((text) => el("li", { text })))) : null,
     notes.length ? el("div", { class: "machine-notes" },
       notes.map((text) => el("span", { class: "muted small", text }))) : null,
-    (group.proposals ?? []).map(machineProposal));
+    (group.proposals ?? []).map((proposal) => machineProposal(proposal)));
 }
 
 /** One of a machine's charts: its name, a bar for each two minutes of the last hour (a gap
@@ -1974,20 +2521,28 @@ function trustUsage(t) {
 }
 
 /** An allowlisted peer's grants that have a default for its kind of peer (#2622), each with its
- * name, how its value is said and whether a value gives more than another (`more(a, b)`: a
- * raises power over b). */
+ * name, how its value is said after that name (`say`) or alone (`chip`), and whether a value
+ * gives more than another (`more(a, b)`: a raises power over b). */
 function trustGrants() {
   const yes = (v) => (v ? "yes" : "no");
+  const may = (what) => (v) => `may${v ? "" : " not"} ${what} this agent`;
   const raises = (a, b) => Boolean(a) && !b;
+  const access = (v) => ACCESS_SHORT[v] ?? originValueWords(v);
   return [
-    { key: "tasks_per_hour", label: "Tasks an hour", say: originValueWords, more: (a, b) => Number(a) > Number(b) },
     {
-      key: "access", label: "Access", say: (v) => ACCESS_SHORT[v] ?? originValueWords(v),
+      key: "tasks_per_hour", label: "Tasks an hour", say: originValueWords, chip: (v) => `${v}/h`,
+      more: (a, b) => Number(a) > Number(b),
+    },
+    {
+      key: "access", label: "Access", say: access, chip: access,
       more: (a, b) => trustAccessRank(a) > trustAccessRank(b),
     },
-    { key: "shares", label: "Folders", say: originValueWords, more: (a, b) => (a ?? []).some((f) => !(b ?? []).includes(f)) },
-    { key: "can_upgrade", label: "May upgrade this agent", say: yes, more: raises },
-    { key: "can_control", label: "May control this agent", say: yes, more: raises },
+    {
+      key: "shares", label: "Folders", say: originValueWords, chip: (v) => `folders ${originValueWords(v)}`,
+      more: (a, b) => (a ?? []).some((f) => !(b ?? []).includes(f)),
+    },
+    { key: "can_upgrade", label: "May upgrade this agent", say: yes, chip: may("upgrade"), more: raises },
+    { key: "can_control", label: "May control this agent", say: yes, chip: may("control"), more: raises },
   ];
 }
 
@@ -2014,7 +2569,8 @@ function trustOrigins(t) {
 
 /** Reset (#2622): gives allowlisted peer `t` grant `g`'s default for its kind of peer. One that
  * lowers what it may do applies at once; one that raises it (its default gives more than you
- * set) asks first, naming what it may then do. Focus stays on the grant's line. */
+ * set) asks first, naming what it may then do. Focus stays on the grant's line in Details,
+ * else on the peer's row, or where trustRowGone says once the filters hide it. */
 async function resetTrustGrant(t, g, button) {
   const origin = t.origins?.[g.key];
   if (!origin || buttonBusy(button)) return;
@@ -2025,6 +2581,8 @@ async function resetTrustGrant(t, g, button) {
       body: `${who} then gets its default: ${g.label.toLowerCase()} ${g.say(origin.fallback)}, more than the ${g.say(origin.value)} you set.`,
       confirm: `Reset to ${g.say(origin.fallback)}`,
       irreversible: true,
+      // A live update may draw the list again while it asks.
+      focusFallback: trustFocus(button),
     });
     if (!ok) return;
   }
@@ -2044,7 +2602,9 @@ async function resetTrustGrant(t, g, button) {
   } catch (err) {
     toast(err.message, "error");
   } finally {
-    if (focusLost()) document.getElementById(line)?.focus();
+    if (focusLost()) {
+      (document.getElementById(line) ?? document.getElementById(`trust-peer-${t.id}`) ?? trustRowGone(t.id))?.focus();
+    }
   }
 }
 
@@ -2058,17 +2618,8 @@ const PEER_CAPS = [
   ["requests_per_month", "#peer-caps-requests-month", "Premium requests a month"],
 ];
 
-/** The peer whose caps the dialog edits, and the button that opened it. */
+/** The peer whose caps the dialog edits, and the id of the button that opened it. */
 let peerCapsPeer = null;
-
-function peerCapsButton(t) {
-  const id = `peer-caps-${t.id}`;
-  return el("button", {
-    id, type: "button", class: "btn small", "aria-label": `Usage caps for ${peerShown(t.name)}`,
-    title: "Cap the tasks, tokens and premium requests its tasks may use of your accounts each day and month",
-    onclick: () => openPeerCaps(t, id),
-  }, "Usage caps…");
-}
 
 /** Opens the caps on what an allowlisted peer's tasks may use of your accounts, as set. */
 function openPeerCaps(t, opener) {

@@ -275,7 +275,15 @@ pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
         let Some(mut machine) = base.cloned() else {
             continue;
         };
-        for guest in guests.values() {
+        for (home, guest) in guests {
+            if let Some(MachineInfo { budgets: own, .. }) = homes.get(home) {
+                let enforced = own
+                    .enforced
+                    .iter()
+                    .map(|(name, n)| (name.clone(), Some(*n)));
+                let without = own.without.iter().map(|name| (name.clone(), None));
+                machine.budgets.guests.extend(enforced.chain(without));
+            }
             machine.tasks_running = machine.tasks_running.saturating_add(guest.tasks_running);
             machine.checks_running = machine.checks_running.saturating_add(guest.checks_running);
             machine.checks_waiting = machine.checks_waiting.saturating_add(guest.checks_waiting);
@@ -324,6 +332,49 @@ pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
             ..machine.clone()
         };
     }
+}
+
+/// What a report says of which machine its agent is on: its home's, its host's and the guests
+/// it confirms.
+pub(crate) fn link(report: &MachineInfo) -> (&str, Option<&str>, &[String]) {
+    (&report.id, report.host.as_deref(), &report.guests)
+}
+
+/// The machine each of `peers` that reports one is on, for a boss to keep for when the peer is
+/// offline (#4448): the ID [`merge`] gives it, with the boss's own report `own`. A guest in WSL
+/// that joined its host's machine, as `kept` says by endpoint ID, stays there while no agent on
+/// that host reports, as none can confirm it then, and an agent of its home still names it.
+pub(crate) fn machines_to_keep(
+    mut peers: Vec<PeerInfo>,
+    own: Option<&MachineInfo>,
+    kept: &BTreeMap<String, String>,
+) -> Vec<(EndpointId, String)> {
+    let homes: Vec<Option<String>> = peers
+        .iter()
+        .map(|peer| Some(peer.machine.as_ref()?.id.clone()))
+        .collect();
+    let named: HashSet<(String, String)> = peers
+        .iter()
+        .filter_map(|peer| {
+            let report = peer.machine.as_ref()?;
+            Some((report.id.clone(), report.host.clone()?))
+        })
+        .collect();
+    merge(&mut peers, own);
+    let reports = |host: &String| {
+        own.is_some_and(|own| own.id == *host) || homes.iter().flatten().any(|home| home == host)
+    };
+    peers
+        .iter()
+        .zip(&homes)
+        .filter_map(|(peer, home)| {
+            let (now, home) = (&peer.machine.as_ref()?.id, home.as_ref()?);
+            let host = kept.get(&peer.id.to_string()).filter(|host| {
+                now == home && !reports(host) && named.contains(&(home.clone(), (*host).clone()))
+            });
+            Some((peer.id, host.unwrap_or(now).clone()))
+        })
+        .collect()
 }
 
 /// Keeps `report` in `slot` unless the report there is at least as busy.
@@ -618,13 +669,17 @@ mod tests {
         ];
         merge(&mut peers, None);
 
-        // The host's own agent enforces its budget; the guest's home's agents are in neither
-        // list, as their budget caps only their own home's tasks.
+        // The host's own agent enforces its budget; the guest's home's agents are apart, each
+        // with its own, as it caps only their own home's tasks.
+        let guests = ["copy", "worker", "wsl"].map(|name| (name.to_owned(), Some(1)));
         let joined = MachineInfo {
             tasks_running: 3,
             checks_running: 2,
             check_slots: Some(4),
-            budgets: agents(&[("win", 4)], &[]),
+            budgets: MachineBudgets {
+                guests: guests.into(),
+                ..agents(&[("win", 4)], &[])
+            },
             ..host.clone()
         };
         assert_eq!(*machine(&peers, "win"), joined);
@@ -636,6 +691,10 @@ mod tests {
                 ..joined.clone()
             }
         );
+        assert_eq!(machine(&peers, "wsl").budget_of("wsl"), Some(1), "its own");
+        let page = serde_json::to_value(machine(&peers, "wsl")).unwrap();
+        assert_eq!(page["joined_from"], GUEST, "the page tells its home apart");
+        assert_eq!(page["budgets"]["guests"]["wsl"], 1);
         assert_eq!(
             *machine(&peers, "stray"),
             MachineInfo {
@@ -690,6 +749,51 @@ mod tests {
         );
     }
 
+    /// #4448: a boss keeps a WSL agent on its Windows host's machine, also while the host's
+    /// agents are offline and can't confirm it, until the host reports without naming it. One
+    /// that moves to another machine is there at once.
+    #[test]
+    fn a_wsl_agent_is_kept_on_its_hosts_machine_while_the_host_is_offline() {
+        let [win, wsl] = std::array::from_fn(|_| endpoint());
+        let mut host = report(HOST, 0, None);
+        host.guests = vec![wsl.to_string()];
+        let mut guest = report(GUEST, 0, None);
+        guest.host = Some(HOST.to_owned());
+        let on_host = BTreeMap::from([(wsl.to_string(), HOST.to_owned())]);
+        let unknown = BTreeMap::new();
+        let alone = |report: &MachineInfo| vec![peer("wsl", wsl, report.clone())];
+        let both = |host: &MachineInfo| {
+            vec![
+                peer("win", win, host.clone()),
+                peer("wsl", wsl, guest.clone()),
+            ]
+        };
+        let is = |id: EndpointId, machine: &str| (id, machine.to_owned());
+
+        assert_eq!(
+            machines_to_keep(both(&host), None, &unknown),
+            [is(win, HOST), is(wsl, HOST)]
+        );
+        assert_eq!(
+            machines_to_keep(alone(&guest), None, &on_host),
+            [is(wsl, HOST)]
+        );
+        assert_eq!(
+            machines_to_keep(alone(&guest), None, &unknown),
+            [is(wsl, GUEST)],
+            "no host confirmed it yet"
+        );
+        host.guests.clear();
+        assert_eq!(
+            machines_to_keep(both(&host), None, &on_host),
+            [is(win, HOST), is(wsl, GUEST)]
+        );
+        assert_eq!(
+            machines_to_keep(alone(&report(OTHER, 0, None)), None, &on_host),
+            [is(wsl, OTHER)]
+        );
+    }
+
     /// The agents of a machine that enforce a task budget, `enforced`, and those `without`
     /// one, as [`MachineInfo::budgets`] names them.
     fn agents(enforced: &[(&str, u32)], without: &[&str]) -> MachineBudgets {
@@ -699,6 +803,7 @@ mod tests {
                 .map(|&(name, budget)| (name.to_owned(), budget))
                 .collect(),
             without: without.iter().map(|&name| name.to_owned()).collect(),
+            guests: BTreeMap::new(),
         }
     }
 
