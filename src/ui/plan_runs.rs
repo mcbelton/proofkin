@@ -2349,6 +2349,8 @@ fn resume_plan(shared: &AppState, progress: PlanProgress) -> Result<Resumed, Str
             .plan
     });
     let kept = |t: &mut TaskView| {
+        // Its run goes on: the restart didn't end it.
+        t.stopped_ms = None;
         t.plan_run.started_ms.get_or_insert(started);
         if t.plan_run.title.is_empty() {
             t.plan_run.title.clone_from(&title);
@@ -3500,6 +3502,12 @@ mod tests {
         .await
         .unwrap();
         let s = server.shared.clone();
+        let going = s.tasks.lock().unwrap().iter().find(|t| t.id == 5).cloned();
+        assert_eq!(
+            going.unwrap().stopped_ms,
+            None,
+            "the restart didn't end a step whose run goes on"
+        );
         let scheduler = s.scheduler.get().unwrap().clone();
         let path = profile.schedules_path();
         let saved = |name: &str| {
