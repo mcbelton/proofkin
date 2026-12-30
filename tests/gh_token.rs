@@ -3,8 +3,11 @@
 //! agent's calls and pushes with an account it took before the token expired.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use proofkin::Profile;
@@ -62,21 +65,98 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// The programs an agent is told to run as gh and git.
+fn programs(gh: &ExpiringGh) -> [PathBuf; 2] {
+    let (name, program) = gh.env().swap_remove(0);
+    assert_eq!(name, "PROOFKIN_GH");
+    [program, gh.git()]
+}
+
 /// Issue #4670: agents that start at once run the fake gh while others are told where it is, so
 /// that must not write it again.
 #[test]
 fn telling_an_agent_where_the_fake_gh_is_leaves_its_programs_as_they_were_written() {
     let dir = tempfile::tempdir().unwrap();
     let gh = ExpiringGh::new(dir.path());
-    let programs = || [gh.env()[0].1.clone(), gh.git()];
-    for program in programs() {
+    let written = programs(&gh);
+    for program in &written {
         assert!(program.is_file(), "{}", program.display());
         fs::write(program, "as it was").unwrap();
     }
-    for program in programs() {
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| assert_eq!(programs(&gh), written));
+        }
+    });
+    for program in &written {
         assert_eq!(fs::read_to_string(program).unwrap(), "as it was");
     }
 }
+
+/// Ends the threads that run until it is set, also when the test fails.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Issue #4670: Linux refuses to run a program that is being written, and to write one that
+/// runs. Both fakes run from before the first round until after the last, and each run starts
+/// and answers.
+#[test]
+fn sixteen_threads_ask_for_the_fake_gh_and_git_while_both_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let gh = ExpiringGh::new(dir.path());
+    let written = programs(&gh);
+    let [fake_gh, fake_git] = &written;
+    let run = |program: &Path, args: &[&str], code: i32, answer: &str| {
+        let out = Command::new(program)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("{} didn't start: {e}", program.display()));
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert_eq!((out.status.code(), said.trim()), (Some(code), answer));
+    };
+    let run_gh = || {
+        let args = ["config", "get", "expiring_credentials"];
+        run(fake_gh, &args, 0, "enabled");
+    };
+    let run_git = || {
+        let unknown = "the fake git doesn't know `version`";
+        run(fake_git, &["version"], 2, unknown);
+    };
+    let runs: [&(dyn Fn() + Sync); 2] = [&run_gh, &run_git];
+
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let _ends_the_runs = SetOnDrop(&done);
+        let (ran, first_runs) = mpsc::channel();
+        for run in runs {
+            let (ran, done) = (ran.clone(), &done);
+            scope.spawn(move || {
+                run();
+                ran.send(()).unwrap();
+                drop(ran);
+                while !done.load(Ordering::Relaxed) {
+                    run();
+                }
+            });
+        }
+        drop(ran);
+        assert_eq!(first_runs.iter().count(), 2, "a fake didn't run");
+        for _ in 0..500 {
+            thread::scope(|round| {
+                for _ in 0..16 {
+                    round.spawn(|| assert_eq!(programs(&gh), written));
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn agents_that_read_one_account_at_once_renew_its_sign_in_once() {
     if read_as_told() {

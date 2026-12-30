@@ -3,9 +3,10 @@
     {
       "id": "TESTS-FAKE-GH-WRITTEN-ONCE-4670",
       "area": "evidence",
-      "claim": "The tests' fake gh whose sign-ins expire (tests/common/expiring_gh.rs) writes its gh and git programs once, when it is made. Telling an agent where they are leaves both files as they were, so agents that start at once never run a program that is being written, which Linux refuses (Text file busy, issue #4670).",
+      "claim": "The tests' fake gh whose sign-ins expire (tests/common/expiring_gh.rs) writes its gh and git programs once, when it is made. Telling an agent where they are leaves both files as they were, so agents that start at once never run a program that is being written, which Linux refuses (Text file busy, issue #4670). When 16 threads ask for both 500 times while both run, every run starts and answers.",
       "tests": [
-        "gh_token::telling_an_agent_where_the_fake_gh_is_leaves_its_programs_as_they_were_written"
+        "gh_token::telling_an_agent_where_the_fake_gh_is_leaves_its_programs_as_they_were_written",
+        "gh_token::sixteen_threads_ask_for_the_fake_gh_and_git_while_both_run"
       ]
     }
   ]

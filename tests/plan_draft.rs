@@ -1129,9 +1129,11 @@ fn corp_app() -> RepoRef {
 }
 
 /// Profile planner, signed in to github.com as alice, whose tracker is the public acme/app
-/// there, and with corp.ghe.com's private acme/app connected as alice_corp.
+/// there, and with corp.ghe.com's private acme/app connected as alice_corp. Its gh is
+/// [`two_hosts_gh`].
 fn two_hosts_profile(home: &Path) -> Profile {
     planner_profile(home);
+    write_two_hosts_gh(home);
     let mut profile = Profile::open_in(&home.join("profiles"), "planner").unwrap();
     profile.config.github = Some(GithubAuth::Gh {
         user: "alice".into(),
@@ -1165,25 +1167,29 @@ fn save_project(profile: &Profile, name: &str, repos: &[&str]) {
     .unwrap();
 }
 
-/// A program in `home` that runs tests/fixtures/issue_hosts_gh.cjs as gh.
+/// The program in `home` that runs tests/fixtures/issue_hosts_gh.cjs as gh.
 fn two_hosts_gh(home: &Path) -> PathBuf {
+    home.join(if cfg!(windows) { "gh.cmd" } else { "gh" })
+}
+
+/// Writes [`two_hosts_gh`]: once for a home, since a gh that a draft asked for a token can
+/// outlive it, and Linux refuses to write a program that runs (#4670).
+fn write_two_hosts_gh(home: &Path) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/issue_hosts_gh.cjs");
     let (script, log) = (script.display(), home.join("gh.log"));
     let log = log.display();
-    if cfg!(windows) {
-        let launcher = home.join("gh.cmd");
-        std::fs::write(&launcher, format!("@node \"{script}\" \"{log}\" %*\r\n")).unwrap();
-        return launcher;
-    }
-    let launcher = home.join("gh");
-    let body = format!("#!/bin/sh\nexec node \"{script}\" \"{log}\" \"$@\"\n");
+    let body = if cfg!(windows) {
+        format!("@node \"{script}\" \"{log}\" %*\r\n")
+    } else {
+        format!("#!/bin/sh\nexec node \"{script}\" \"{log}\" \"$@\"\n")
+    };
+    let launcher = two_hosts_gh(home);
     std::fs::write(&launcher, body).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    launcher
 }
 
 /// Drafts with `args` in `home` of [`two_hosts_profile`], where the model writes `plan`. Gives
