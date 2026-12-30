@@ -477,6 +477,20 @@ async function kept() {
     "MCP servers here: workiq: not offered (you don't share this folder). Save keeps the folder and its servers as they are.",
   ]);
   assert.equal($("#worker-dialog").hasUnsavedChanges(), false);
+
+  // While its owner's other folder by that name offers some of it, only the rest isn't offered.
+  const part = (tools, changes, lost) => worker([docs], {
+    mcp: [{ ...mail("docs"), tools, changes: true }], mcp_gone: [{ folder: "docs", server: "workiq", all: false, tools: lost, changes }],
+  });
+  for (const [w, said] of [
+    [part(["ask", "fetch"], false, ["fetch"]), "workiq (ask, and it may make changes; fetch not offered now)"],
+    [part(["ask", "create_entity"], true, ["create_entity"]), "workiq (ask; changes not offered now)"],
+    [part(null, false, ["fetch"]), "workiq (every tool it has, and it may make changes; fetch not offered now)"],
+  ]) {
+    await edit(w);
+    assert.equal(words($("#worker-folders").querySelector(".worker-unshared-servers")),
+      `MCP servers here: ${said}. Save keeps the folder and its servers as they are.`);
+  }
 }
 
 const field = (name) => $(`#start-${name}`);
@@ -557,6 +571,28 @@ async function sharedOverAnother() {
   await fire(field("share-cancel"), "click");
   await settle();
   assert.deepEqual(requests, []);
+
+  // The steps drawn again keep what was typed, and the warning is about that.
+  const redraw = async (limits) => {
+    const before = field("name");
+    answers["GET /api/start"] = { ...STARTED, facts: { ...STARTED.facts, limits } };
+    await page.startLoad();
+    assert.notEqual(field("name"), before, "the form was drawn again");
+  };
+  await show(worker([DESK]));
+  await fire(shareIt("row"), "click");
+  await settle();
+  assert.ok(field("replaces").hidden);
+  await type("#start-name", "site");
+  await redraw("tasks at once: 3");
+  assert.equal(field("name").value, "site");
+  assert.ok(!field("replaces").hidden);
+  assert.match(words(field("replaces")), /^You already share another folder as site \(\/src\/site\)/);
+  await type("#start-name", "desk");
+  await redraw("tasks at once: 4");
+  assert.ok(field("replaces").hidden);
+  await fire(field("share-cancel"), "click");
+  await settle();
 }
 
 async function sharedWithUnsavedEdits() {

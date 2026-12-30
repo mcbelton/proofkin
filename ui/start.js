@@ -200,6 +200,7 @@ function startRender() {
     if (!field || !list.contains(field)) continue;
     if (field.tagName !== "SELECT" || [...field.options].some((o) => o.value === value)) field.value = value;
   }
+  startReplacesRender();
   if (focused) document.getElementById(focused)?.focus();
   const left = steps.filter((s) => !s.done).length;
   $("#start-summary").textContent = left
@@ -437,6 +438,14 @@ function startShareReplaces(name, path) {
   return other ? `You already share another folder as ${other.name} (${other.path}). Sharing this one replaces it: ${other.name} becomes this folder, with the checks below, for you and the digital workers that have it.` : "";
 }
 
+/** Shows that warning for the name and path in the form now, or hides it. */
+function startReplacesRender() {
+  const replaces = $("#start-replaces");
+  if (!replaces) return;
+  replaces.textContent = startShareReplaces($("#start-name").value, $("#start-path").value);
+  replaces.hidden = !replaces.textContent;
+}
+
 function startRepoAction(data) {
   const { share } = startPage;
   const signedIn = Boolean(data.facts.github);
@@ -462,13 +471,6 @@ function startRepoAction(data) {
     }) : null,
     signedIn ? el("p", { class: "muted small", id: "start-search-status", role: "status" }) : null,
     signedIn ? el("ul", { class: "start-results", id: "start-results", "aria-label": "Your repositories" }) : null);
-  const replaces = el("p", { class: "note", id: "start-replaces", role: "status" });
-  const warn = (name, path) => {
-    replaces.textContent = startShareReplaces(name, path);
-    replaces.hidden = !replaces.textContent;
-  };
-  const typed = () => warn($("#start-name").value, $("#start-path").value);
-  warn(share?.name ?? "", share?.path ?? "");
   const local = el("div", { class: "start-fields", id: "start-folder-fields", hidden: kind !== "folder" },
     share ? el("p", {
       class: "small", id: "start-share-note",
@@ -477,16 +479,16 @@ function startRepoAction(data) {
     el("label", { for: "start-path", text: "Folder on this machine" }),
     el("input", {
       type: "text", id: "start-path", value: share?.path, spellcheck: "false", autocomplete: "off",
-      "aria-describedby": "start-path-hint", oninput: typed,
+      "aria-describedby": "start-path-hint", oninput: startReplacesRender,
     }),
     el("p", { class: "muted small", id: "start-path-hint", text: "Its full path. Tasks may edit its files; peers get it only if you grant it to them." }),
     el("label", { for: "start-name", text: "Name peers use" }),
     el("input", {
       type: "text", id: "start-name", value: share?.name, spellcheck: "false", autocomplete: "off",
-      "aria-describedby": "start-name-hint start-replaces", oninput: typed,
+      "aria-describedby": "start-name-hint start-replaces", oninput: startReplacesRender,
     }),
     el("p", { class: "muted small", id: "start-name-hint", text: "Letters, digits, - and _, such as web-app." }),
-    replaces);
+    el("p", { class: "note", id: "start-replaces", role: "status", hidden: true }));
   // New repository (#1155) asks for the rest in its own dialog; its starter brings the checks.
   const fresh = el("div", { class: "start-fields", id: "start-new-fields", hidden: kind !== "new" },
     el("p", {

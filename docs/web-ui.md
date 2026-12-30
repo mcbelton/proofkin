@@ -381,8 +381,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
     with its own access, and changes to your folders don't reach it." If you share another
     folder by that name, it says so instead. **Edit…** also lists its MCP servers there as text,
     not as checkboxes, such as "files (read, list)", or "workiq: not offered (you don't share
-    desk)" for one your folder gave it, which its tasks go without. **Save** keeps the folder
-    and its servers as they are.
+    desk)" for one your folder gave it, which its tasks go without. If only some of its tools,
+    or its changes, aren't offered, it names those: "workiq (ask; fetch not offered now)".
+    **Save** keeps the folder and its servers as they are.
     Two actions:
     - **Take it off** removes the share and leaves the files. It takes effect at once,
       without **Save**, from the row and from **Edit…**.

@@ -203,11 +203,16 @@ function takeOffKey(name, folder) {
 }
 
 /// Worker `w`'s MCP servers in `folder`, which its owner doesn't share, in words: each with its
-/// tools or, when its tasks go without it now, that it isn't offered and `why`; "" for none.
+/// tools and what of it isn't offered now or, when its tasks go without all of it, that it isn't
+/// offered and `why`; "" for none.
 function workerFolderServersText(w, folder, why) {
-  return (w.mcp ?? []).filter((s) => s.folder === folder).map(({ server, tools, changes }) =>
-    (workerServerGone(w, folder, server) ? `${server}: not offered (${why})`
-      : `${server} (${tools?.length ? tools.join(", ") : "every tool it has"}${changes ? ", and it may make changes" : ""})`)).join("; ");
+  return (w.mcp ?? []).filter((s) => s.folder === folder).map(({ server, tools, changes }) => {
+    const gone = w.mcp_gone?.find((g) => g.folder === folder && g.server === server);
+    if (gone?.all) return `${server}: not offered (${why})`;
+    const has = tools?.length ? tools.filter((tool) => !gone?.tools.includes(tool)).join(", ") : "every tool it has";
+    const may = changes && !gone?.changes ? ", and it may make changes" : "";
+    return `${server} (${has}${may}${gone ? `; ${workerServerGone(w, folder, server)}` : ""})`;
+  }).join("; ");
 }
 
 /// That only worker `w` shares `folder`, and what that means, with Take it off and Share it as
