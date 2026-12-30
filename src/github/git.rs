@@ -51,7 +51,7 @@ tokio::task_local! {
 /// What git's `core.hooksPath` is set to so it runs no hook: a folder in Proofkin's home that
 /// nothing writes to (git finds no hook in a folder that isn't there), else a path no folder
 /// can be at.
-fn no_hooks_path() -> String {
+pub(crate) fn no_hooks_path() -> String {
     match crate::profile::data_root() {
         Ok(root) => root.join(".no-hooks").to_string_lossy().into_owned(),
         Err(_) if cfg!(windows) => "NUL".to_owned(),

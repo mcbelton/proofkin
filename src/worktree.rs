@@ -237,7 +237,7 @@ pub(crate) struct KeptCommit {
 impl KeptCommit {
     pub(crate) async fn hold(repo: &Path, commit: &str) -> Result<Self> {
         let args = ["update-ref", &Self::reference(commit), commit];
-        git(repo, Path::new(".no-hooks"), &args).await?;
+        git(repo, &Self::no_hooks(), &args).await?;
         Ok(Self {
             repo: repo.to_owned(),
             commit: commit.to_owned(),
@@ -251,13 +251,19 @@ impl KeptCommit {
     fn reference(commit: &str) -> String {
         format!("refs/proofkin/kept/{commit}")
     }
+
+    /// Git takes a relative hooks folder from the repository's own files, and changing a ref
+    /// runs its `reference-transaction` hook.
+    fn no_hooks() -> PathBuf {
+        crate::github::no_hooks_path().into()
+    }
 }
 
 impl Drop for KeptCommit {
     fn drop(&mut self) {
         let reference = Self::reference(&self.commit);
         let args = ["update-ref", "-d", &reference, &self.commit];
-        if let Err(error) = git_blocking(&self.repo, Path::new(".no-hooks"), &args) {
+        if let Err(error) = git_blocking(&self.repo, &Self::no_hooks(), &args) {
             eprintln!("could not let go of kept commit {}: {error:#}", self.commit);
         }
     }
@@ -3722,6 +3728,34 @@ pub(crate) mod tests {
             .unwrap();
         assert!(!person.status.success());
         assert!(marks.path().join("husky-pre-commit").exists());
+    }
+
+    /// Issue #4604: holding a commit whose push failed, and letting it go, run no hook that the
+    /// repository has in a `.no-hooks` folder of its own.
+    #[tokio::test]
+    async fn a_kept_commits_ref_runs_no_hook_of_the_repositorys_own_no_hooks_folder() {
+        let repo = repo().await;
+        let dir = repo.path();
+        let marks = tempfile::tempdir().unwrap();
+        let mark = marks.path().join("ran");
+        let at = mark.to_string_lossy().replace('\\', "/");
+        let hook = ".no-hooks/reference-transaction";
+        write_file(dir, hook, &format!("#!/bin/sh\necho ran >> '{at}'\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.join(hook), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (_, commit) = Worktree::head_of(dir).await.unwrap();
+        let hooks = marks.path().join("none");
+        let held = || git_blocking(dir, &hooks, &["for-each-ref", "refs/proofkin/kept/"]).unwrap();
+
+        let kept = KeptCommit::hold(dir, &commit).await.unwrap();
+        assert!(held().contains(&commit));
+        assert!(!mark.exists(), "holding the commit ran the hook");
+        drop(kept);
+        assert_eq!(held(), "");
+        assert!(!mark.exists(), "letting the commit go ran the hook");
     }
 
     #[tokio::test]

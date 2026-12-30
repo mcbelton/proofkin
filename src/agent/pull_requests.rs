@@ -2730,6 +2730,22 @@ impl Inner {
                     }
                 }
             }
+            // Checks that pass meanwhile don't publish a CI fix whose push failed (#4604): the head
+            // still waits for a person to ask for that push. No try pushes a refused commit.
+            if ci_fix_wait.is_none()
+                && pushed.is_none()
+                && conflicting.is_none()
+                && !ask.ci_off
+                && let Some(retry) = rounds.ci_retries.get(&head)
+                && retry.unpushed().is_some_and(|(kept, _)| !kept.refused())
+            {
+                let names: Vec<String> = retry
+                    .compared
+                    .iter()
+                    .map(|check| check.name.clone())
+                    .collect();
+                ci_fix_wait = Some((fix_wait(&rounds, &names, None), Waiting::Person));
+            }
             // After a failed update with main's fix, a green re-run of the old merge leaves no
             // failed check to ask a person about, but the head still isn't ready.
             if ci_fix_wait.is_none()

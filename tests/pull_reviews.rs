@@ -11991,6 +11991,54 @@ fn a_kept_ci_fix_is_pushed_again_though_its_check_passed_meanwhile() {
     );
 }
 
+/// Issue #4604: the failed check passes before anyone asks for **Try another round**. The step
+/// still waits for the push of the CI fix's kept commit and offers it, rather than being ready to
+/// merge without it. A commit that GitHub refused for what is in it is never pushed again, so it
+/// holds nothing up.
+#[test]
+fn a_kept_ci_fix_still_waits_for_its_push_once_its_check_passes() {
+    with_fake_github(
+        "a_kept_ci_fix_still_waits_for_its_push_once_its_check_passes",
+        true,
+        async |gh| {
+            let pass = |f: &mut Fixture| {
+                f.state["checks"] = json!([actions_check(JOB, 42, 714, true, Some("SUCCESS"))]);
+                f.state["ciRollup"] = json!("SUCCESS");
+                f.state["mergeStateStatus"] = json!("CLEAN");
+                f.save();
+            };
+            let (mut f, run, api, commit) = ci_fix_with_a_refused_push(gh).await;
+            pass(&mut f);
+            f.wait_polls(4).await;
+            let card = run.updates.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(card.waiting, Some(Waiting::Person), "{card:?}");
+            assert!(card.retry && card.text.contains(PUSHES_AGAIN), "{card:?}");
+            assert!(f.ready_comments().is_empty());
+            assert_eq!(f.branch_pushes().len(), 2, "no push without a person");
+
+            f.state["refusedTokens"] = json!([]);
+            f.save();
+            let (status, answer) = api.post("/api/pr/retry", json!({ "pr": "7" })).await;
+            assert_eq!(status, 200, "{answer}");
+            assert_kept_ci_fix_pushed(f, run, api, &commit).await;
+
+            let (mut f, run, api) = round_with_refused_pushes(gh, true, |f| {
+                f.refuse_tokens(&[]);
+                f.push_fails(Some(SECRET_REFUSED));
+            })
+            .await;
+            run.says("Try another round runs the model again, told what GitHub said")
+                .await;
+            pass(&mut f);
+            wait_for("the pull request to be ready", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            merged(f, run, api).await;
+        },
+    );
+}
+
 /// Issue #4604: someone comments between a CI fix's refused push and **Try another round**. The
 /// kept commit doesn't take the comment, so its push isn't the pull request's free one: the
 /// round counts once.

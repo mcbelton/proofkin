@@ -176,8 +176,10 @@ ship after ok pr @alice:shop
   round takes the new comment. Without one, no push starts by itself.
 
   While a review round's commit waits for its push, no CI fix starts on that head: its push
-  would move the branch from under the commit. Once asked for, the push of a CI fix's commit
-  goes ahead even if the failed check passes on a re-run meanwhile. It takes no comments made
+  would move the branch from under the commit. If the failed check passes on a re-run, a CI
+  fix's commit still waits for its push: the step isn't ready to merge and keeps offering
+  **Try another round**. Once asked for, that push goes ahead whatever the checks do
+  meanwhile. It takes no comments made
   since the failed push, which are left to the next round, and still counts as one CI fix.
 
   **Only a commit refused for the sign-in or the account's access is pushed again**, a 401 or
@@ -208,6 +210,7 @@ ship after ok pr @alice:shop
   Tests: `pull_reviews::a_failed_push_spends_no_round_and_try_another_round_pushes_the_same_commit`,
   `pull_reviews::a_review_rounds_unpushed_commit_goes_before_a_ci_fix_on_the_same_head`,
   `pull_reviews::a_kept_ci_fix_is_pushed_again_though_its_check_passed_meanwhile`,
+  `pull_reviews::a_kept_ci_fix_still_waits_for_its_push_once_its_check_passes`,
   `pull_reviews::a_kept_ci_fix_pushed_after_a_new_comment_still_counts_once`,
   `pull_reviews::a_commit_refused_for_what_is_in_it_is_replaced_and_one_refused_for_access_is_kept`,
   `pull_reviews::a_grant_given_while_a_commit_waits_for_its_push_asks_for_one_try_only`,
