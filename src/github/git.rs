@@ -2,6 +2,8 @@
 //! sync with GitHub, and pushing task branches and their records, trying again when GitHub
 //! refuses a push for a moment.
 
+use std::io::ErrorKind;
+
 use tokio::io::AsyncWriteExt;
 
 use super::transient::{Said, http_status, retry_wait};
@@ -99,9 +101,31 @@ fn local_git_env() -> Vec<(String, String)> {
     ]
 }
 
+/// The `.gitattributes` files in the clone `dir` that git could read for `files`, paths in it that
+/// each end in a NUL. None when that can't be told.
+fn attribute_files(dir: &Path, files: &[u8]) -> Option<Vec<String>> {
+    let files = std::str::from_utf8(files).ok()?;
+    let folders: std::collections::BTreeSet<&str> = files
+        .split_terminator('\0')
+        .flat_map(|file| file.match_indices('/').map(|(end, _)| &file[..=end]))
+        .chain([""])
+        .collect();
+    let mut found = Vec::new();
+    for folder in folders {
+        let name = format!("{folder}.gitattributes");
+        match std::fs::symlink_metadata(dir.join(&name)) {
+            Ok(_) => found.push(name),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(found)
+}
+
 /// Whether a fast-forward of the clone `dir` to `to` checks out no file that its attributes, as
 /// they are there, give a filter. False too when that can't be told, such as with a git before
-/// 2.40.
+/// 2.40, or when the clone has a `.gitattributes` that `to` hasn't: git's checkout reads that one,
+/// and `check-attr --source` doesn't.
 async fn runs_no_filter(git: &Path, dir: &Path, to: &str) -> bool {
     let command = |args: &[&str]| {
         let mut cmd = Command::new(git);
@@ -122,6 +146,24 @@ async fn runs_no_filter(git: &Path, dir: &Path, to: &str) -> bool {
     };
     if changed.stdout.is_empty() {
         return true;
+    }
+    let Some(attributes) = attribute_files(dir, &changed.stdout) else {
+        return false;
+    };
+    if !attributes.is_empty() {
+        let mut args = vec!["ls-tree", "-z", "--name-only", "--full-tree", to, "--"];
+        args.extend(attributes.iter().map(String::as_str));
+        let known = command(&args).stdin(Stdio::null()).output().await;
+        let Some(known) = known.ok().filter(|out| out.status.success()) else {
+            return false;
+        };
+        let known: Vec<_> = known.stdout.split(|byte| *byte == 0).collect();
+        if !attributes
+            .iter()
+            .all(|name| known.contains(&name.as_bytes()))
+        {
+            return false;
+        }
     }
     let filters = command(&["check-attr", "-z", "--stdin", "--source", to, "filter"])
         .stdin(Stdio::piped())
@@ -1235,12 +1277,22 @@ mod tests {
         let filtered = [(".gitattributes", "*.bin filter=fetches"), ("a.bin", "id")];
         commit(&filtered, "filtered").await;
         commit(&[("a.txt", "c")], "text-again").await;
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        commit(&[("sub/b.txt", "id")], "nested").await;
         plain(&["checkout", "-q", "-B", "work", "start"]);
 
         let merge = async |to: &str| {
             let merge = ["merge", "-q", "--ff-only", to];
             creds.git(Some(&dir), &merge).await
         };
+        // Git's checkout also reads a `.gitattributes` that isn't committed.
+        let untracked = dir.join(".gitattributes");
+        std::fs::write(&untracked, "a.txt filter=fetches").unwrap();
+        let error = format!("{:#}", merge("text").await.unwrap_err());
+        assert!(error.contains("running the GitHub CLI"), "{error}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a");
+        std::fs::remove_file(&untracked).unwrap();
+
         merge("text").await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "b");
         let error = format!("{:#}", merge("filtered").await.unwrap_err());
@@ -1254,6 +1306,16 @@ mod tests {
         assert_eq!(checked_out.trim(), "fetched");
         merge("text-again").await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "c");
+
+        // One that isn't committed counts in a folder below too, where plain git runs its filter.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/.gitattributes"), "*.txt filter=fetches").unwrap();
+        let error = format!("{:#}", merge("nested").await.unwrap_err());
+        assert!(error.contains("running the GitHub CLI"), "{error}");
+        assert!(!dir.join("sub/b.txt").exists(), "it was checked out");
+        plain(&["merge", "-q", "--ff-only", "nested"]);
+        let checked_out = std::fs::read_to_string(dir.join("sub/b.txt")).unwrap();
+        assert_eq!(checked_out.trim(), "fetched");
     }
 
     #[test]
