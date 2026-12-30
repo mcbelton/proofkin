@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PROJECT-DOCUMENTS-ROW-4576",
+      "area": "docs",
+      "claim": "When the agent says that none of a project's repositories can have their documents read, the project's row in Settings shows the reason under its buttons, as text, before the Documents dialog is opened. The Documents button stays usable and names the reason as its description for screen readers. A project sent without a reason shows none (issue #4576).",
+      "tests": [
+        "ui::the_squads_card_and_peer_choices_list_the_built_in_any"
+      ]
+    }
+  ]
+}

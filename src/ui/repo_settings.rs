@@ -142,6 +142,8 @@ pub(super) async fn change_account(
         format!("{repo} now uses {}", body.account.describe(&repo)),
     );
     s.repo_accounts.changed();
+    // Which projects' documents can be read.
+    s.broadcast_peers();
     Ok(Json(json!({ "repo": repo, "reach": reach })))
 }
 

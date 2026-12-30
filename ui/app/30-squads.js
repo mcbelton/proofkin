@@ -669,14 +669,16 @@ function projectFirst(p) {
 }
 
 /** The Projects card: each project's repositories in the order their changes land, with their
- * hosts and the folders linked to each, its tracker, and what to do with it. Drawn while it
- * shows, else once it shows again (#2332). */
+ * hosts and the folders linked to each, its tracker, what to do with it, and why its documents
+ * can't be read when none of its repositories can be (#4576). Drawn while it shows, else once it
+ * shows again (#2332). */
 function renderProjects() {
   if (deferUntilSettings(renderProjects)) return;
   const list = $("#project-list");
   if (!list || deferWhileHidden(list, renderProjects)) return;
   const projects = state.projects ?? [];
-  list.replaceChildren(...projects.map((p) => el("li", { class: "project" },
+  const unreadId = (p, i) => (p.documents_problem ? `project-docs-problem-${i}` : null);
+  list.replaceChildren(...projects.map((p, i) => el("li", { class: "project" },
     el("div", { class: "who" },
       el("span", { class: "name", text: p.name }),
       el("span", {
@@ -692,6 +694,7 @@ function renderProjects() {
       el("button", {
         "data-icon": "documents",
         type: "button", class: "btn small", "aria-label": `Documents of project ${p.name}`,
+        "aria-describedby": unreadId(p, i),
         onclick: (e) => docsView.open({ project: p.name }, e.currentTarget),
       }, "Documents"),
       el("button", {
@@ -701,7 +704,13 @@ function renderProjects() {
       el("button", {
         type: "button", class: "icon-btn", title: `Remove project ${p.name}`, "aria-label": `Remove project ${p.name}`,
         onclick: () => removeProject(p.name),
-      }, icon(ICONS.trash))))));
+      }, icon(ICONS.trash))),
+    p.documents_problem
+      ? el("p", {
+        class: "project-docs-problem warn-text small", id: unreadId(p, i),
+        text: `Its documents can't be read: ${p.documents_problem}`,
+      })
+      : null)));
   if (!projects.length) {
     list.append(el("li", { class: "empty" }, "Link an app's repositories, one or more, in a project: a lead plans them together, and their pull requests merge in order."));
   }

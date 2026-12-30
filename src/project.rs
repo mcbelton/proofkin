@@ -535,16 +535,6 @@ pub fn slug_and_hosts(repo: &str, peers: &[PeerInfo]) -> (String, Vec<String>) {
     (named.slug, hosts)
 }
 
-/// The `owner/repo` of `repo`, one of a project's repositories, on GitHub's `host`: it names that
-/// host, or none. An error when it is on another.
-pub(crate) fn slug_on(repo: &str, host: &str) -> Result<String> {
-    let named = Named::saved(repo);
-    if !named.is(Some(host), &named.slug) {
-        bail!("it isn't on {host}, the only host documents are read from");
-    }
-    Ok(named.slug)
-}
-
 /// The hosts that folders of connected `peers` linked to `repo` report, in order, once each.
 fn linked_hosts(repo: &Named, peers: &[PeerInfo]) -> Vec<String> {
     let hosts: BTreeSet<String> = linked_to(repo, peers)
@@ -1408,17 +1398,6 @@ b-pr after b pr @ent:web
         // Both would be the one on acme.ghe.com.
         let both = refusal(&["acme/web", "acme.ghe.com/acme/web"], None);
         assert!(both.contains("name the host of each"), "{both}");
-    }
-
-    #[test]
-    fn a_projects_documents_are_read_only_from_the_host_asked_for() {
-        for ours in ["acme/web", "corp.ghe.com/acme/web"] {
-            assert_eq!(slug_on(ours, "Corp.GHE.com").unwrap(), "acme/web");
-        }
-        for other in ["github.com/acme/web", AZURE_API] {
-            let error = slug_on(other, "corp.ghe.com").unwrap_err().to_string();
-            assert!(error.starts_with("it isn't on corp.ghe.com"), "{error}");
-        }
     }
 
     #[test]

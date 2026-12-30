@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "WHOLE-RUN-FUTURE-SIZES-4474",
+      "area": "plans",
+      "claim": "Besides run_plan_with (issue #1532), the public functions that tests drive a whole run with on their own thread have futures that stay under stated sizes, in a debug build too: 256 bytes for run_plan and execute, 3,584 for ReadyRun::run, and 8,192 for ReadyResume::run and ReadyResume::run_cancellable, which take the ready run by value. What the run holds and awaits is on the heap, not in the future its caller holds on a test thread's 2 MiB stack (issue #4474).",
+      "tests": [
+        "lib::plan::running::run_plans_future_stays_under_its_size_limit",
+        "lib::plan::running::a_ready_runs_future_stays_under_its_size_limit",
+        "lib::plan::running::an_executed_plans_future_stays_under_its_size_limit",
+        "lib::resume::a_resumed_runs_future_stays_under_its_size_limit",
+        "lib::resume::a_cancellable_resumed_runs_future_stays_under_its_size_limit"
+      ]
+    }
+  ]
+}

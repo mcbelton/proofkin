@@ -21,6 +21,8 @@ pub(super) async fn github_sign_in(
     s.tracker_state.changed();
     s.repo_accounts.changed();
     s.start_changed();
+    // Which projects' documents can be read.
+    s.broadcast_peers();
     Ok(Json(json!({ "login": login.0 })))
 }
 
@@ -368,13 +370,14 @@ pub(super) async fn unlink_repo(
             .map_err(|e| bad_request(format!("{e:#}")))?;
     s.agent.publish_shares(&s.info.profile);
     s.system("info", format!("Unlinked {name} (the clone stays on disk)"));
+    s.broadcast_peers();
     s.repo_accounts.changed();
     s.start_changed();
     let answer = json!({ "unlinked": name });
     Ok(super::tools::say_followed(&s, &followed, answer))
 }
 
-pub(super) fn linked(
+fn linked(
     s: &Shared,
     name: &str,
 ) -> Result<(crate::github::Repo, crate::github::GithubCredentials), ApiError> {
