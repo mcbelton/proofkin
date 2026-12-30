@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use super::following::{resume_with, start_with};
 use super::*;
+use crate::runs::index::RunIndex;
 use crate::tracker::closed_work::{Accounts, ClosedWork, pass};
 use crate::tracker::testing::{done, evidence, running};
 
@@ -1575,6 +1576,33 @@ async fn a_look_asks_azure_boards_no_more_for_more_ended_runs() {
     let calls = boss.fake.lines("calls.jsonl");
     let query = calls[calls.len() - 2]["args"].to_string();
     assert!(query.contains("[System.Id] IN (1, 2, 3, 4)"), "{query}");
+}
+
+/// #4674: a look reads each saved run's record once, however many Tasks it closes and so checks
+/// again whether to, also where nothing else keeps the index of the runs open.
+#[tokio::test]
+async fn a_look_that_closes_many_tasks_reads_each_saved_run_once() {
+    let boss = Boss::new("Agile", vec![their_story(1), their_story(2)]);
+    let text = "track: ado:acme/app#1\n\
+                look @worker:app Find what broke\n\
+                fix after look @worker:app Fix it\n\
+                tell after fix @worker:app Tell them";
+    let tracking = boss.start("r1", text).await;
+    let states = ["look", "fix", "tell"].map(|step| (step, cancelled()));
+    boss.end("r1", text, tracking, &states, None).await;
+    let other = "track: ado:acme/app#2\ncheck @worker:app Find what broke";
+    boss.cancel("r2", other).await;
+    boss.set_state(1, "Closed");
+
+    // Asked while the look goes on: an index it didn't keep open is a new one, with no reads.
+    let reads = std::sync::Mutex::new(Vec::new());
+    let notify = |_: &str, _: String| {
+        let index = RunIndex::open(&boss.profile.runs_dir());
+        reads.lock().unwrap().push(index.records_read());
+    };
+    let closed = pass(&boss.profile, &Reached(&boss.fake), None, &notify).await;
+    assert_eq!(closed.unwrap(), 3);
+    assert_eq!(*reads.lock().unwrap(), [2]);
 }
 
 /// #4674: a run queued to be resumed is left alone. Resuming it once its Task was removed takes

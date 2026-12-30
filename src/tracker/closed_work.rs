@@ -180,13 +180,14 @@ impl Candidate {
 /// the runs `kept_out` out itself (see [`ResumeHold::keep_out`]).
 fn candidates(
     profile: &Profile,
+    index: &Arc<RunIndex>,
     only: Option<&str>,
     kept_out: &[String],
 ) -> Result<Vec<Candidate>> {
     // Read before the saved runs: one that ends meanwhile is saved before it stops going.
     let going = profile.runs_in_progress_dir();
     let busy = Busy::read(&going);
-    let runs = RunIndex::open(&profile.runs_dir()).kept().1;
+    let runs = index.kept().1;
     let resumed: HashSet<&str> = runs
         .iter()
         .filter_map(|(_, run)| run.summary.resumes.as_deref())
@@ -431,12 +432,14 @@ pub(super) async fn pass(
     only: Option<&str>,
     notify: &Notify<'_>,
 ) -> Result<usize> {
-    let runs = find(profile, only, Vec::new()).await?;
+    let index = RunIndex::open(&profile.runs_dir());
+    let runs = find(profile, &index, only, Vec::new()).await?;
     if runs.is_empty() {
         return Ok(0);
     }
     let mut pass = Pass {
         profile,
+        index,
         accounts,
         notify,
         apis: BTreeMap::new(),
@@ -472,11 +475,13 @@ pub(super) async fn pass(
 /// [`candidates`], off the async threads.
 async fn find(
     profile: &Profile,
+    index: &Arc<RunIndex>,
     only: Option<&str>,
     kept_out: Vec<String>,
 ) -> Result<Vec<Candidate>> {
-    let (profile, only) = (profile.clone(), only.map(str::to_owned));
-    tokio::task::spawn_blocking(move || candidates(&profile, only.as_deref(), &kept_out)).await?
+    let (profile, index, only) = (profile.clone(), index.clone(), only.map(str::to_owned));
+    tokio::task::spawn_blocking(move || candidates(&profile, &index, only.as_deref(), &kept_out))
+        .await?
 }
 
 /// The issues one account reads the states of: its API, and where they are.
@@ -491,6 +496,9 @@ type TrackerKey = (String, String, Option<(String, u64)>);
 /// One look at the ended runs, with what it connected to.
 struct Pass<'a> {
     profile: &'a Profile,
+    /// Held for the whole pass: without the web UI nothing else keeps it open, and each
+    /// [`Pass::still`] would read every saved run again.
+    index: Arc<RunIndex>,
     accounts: &'a dyn Accounts,
     notify: &'a Notify<'a>,
     /// By host and repository, in lower case: none if it can't be reached.
@@ -1009,7 +1017,7 @@ impl Pass<'_> {
     /// meanwhile, or took one of them up.
     async fn still(&self, run: &Candidate, kept: &ClosedWork) -> Result<bool> {
         let kept_out = run.sharing().cloned().collect();
-        let now = find(self.profile, Some(&run.id), kept_out).await?;
+        let now = find(self.profile, &self.index, Some(&run.id), kept_out).await?;
         let same = |now: &Candidate| {
             now.others == run.others && kept.close.iter().all(|issue| now.close.contains(issue))
         };
