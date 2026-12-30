@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-4450",
+      "area": "machines",
+      "claim": "The owner can have the boss apply a machine's capacity proposal to each of its agents in one request (issue #4450, POST /api/capacity/proposals/{id}/apply), through the request that changes one peer's machine limits: both agents of a machine with two get the proposed task budget, keep their other limits and record the change in their own audit logs, and an agent of another machine is sent nothing. The answer has each agent's result: one that refuses is named with its reason and one that is offline is named as such, while the others are set. Applying again asks only the agents that haven't taken it.",
+      "tests": [
+        "lib::ui::capacity::applying_a_proposal_sets_its_budget_on_each_agent_of_its_machine_only",
+        "lib::ui::capacity::applying_a_proposal_names_the_agents_that_fail_and_sets_the_others"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-ALLOWED-4450",
+      "area": "machines",
+      "claim": "Applying a capacity proposal (issue #4450) sends nothing to an agent that doesn't let the boss change its limits. The proposal gives, for that agent, the command that sets the budget on its own machine, both before it is applied and in the answer.",
+      "tests": [
+        "lib::ui::capacity::an_agent_the_boss_may_not_control_is_sent_nothing_and_has_its_command_given"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-CURRENT-4450",
+      "area": "machines",
+      "claim": "The boss refuses to apply a capacity proposal that was dismissed or that no card shows (404), and one that is out of date (409, with the reason): its change is in effect already, it no longer applies, or a newer proposal for its machine replaced it at one of its agents (issue #4450).",
+      "tests": [
+        "lib::ui::capacity::an_outdated_or_dismissed_proposal_is_refused"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-APPLIED-SHOWN-4450",
+      "area": "machines",
+      "claim": "A capacity proposal the owner applied (issue #4450) stays on its machine's card for a day from then, though its change is in effect, with when it was applied and how that ended at each agent, so a reloaded page still shows it as applied. The boss keeps this in memory, so it doesn't outlast a restart of the boss.",
+      "tests": [
+        "lib::ui::capacity::an_applied_proposal_stays_on_the_card_for_a_day",
+        "lib::ui::capacity::applying_a_proposal_sets_its_budget_on_each_agent_of_its_machine_only"
+      ]
+    }
+  ]
+}

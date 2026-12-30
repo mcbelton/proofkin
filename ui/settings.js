@@ -114,7 +114,7 @@ const SETTINGS = [
   },
   {
     id: "allowlist", section: "peers", name: "Allowlist",
-    what: "The peers that may connect and chat, what each may do on this agent's accounts, and invites for your machines.",
+    what: "Peers that may connect to this agent, and what each may do here. Change… lets one run tasks on your accounts.",
     words: "add peer trust ticket invite machine grant access",
     value: ({ trusted }) => trusted && settingsCount(trusted.length, "peer", "No peers yet"),
     modified: ({ trusted }) => trusted && trusted.reduce((n, t) => n + originsModified(Object.values(t.origins ?? {})), 0),
@@ -767,6 +767,7 @@ function settingsApply(hash, focus = true) {
   }
   settingsShow();
   settingsRefresh();
+  if (route.peer && typeof trustReveal === "function") trustReveal(route.peer);
   const entry = route.peer && document.getElementById(`trust-peer-${route.peer}`);
   settingsPage.arriving = route.setting ?? null;
   if (entry) entry.focus();

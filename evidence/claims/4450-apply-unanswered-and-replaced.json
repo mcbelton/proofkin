@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-UNANSWERED-4450",
+      "area": "machines",
+      "claim": "An agent that was sent a capacity proposal's limits and disconnected before it answered is named as one that didn't answer (no_answer), not as offline, which says it wasn't asked: it may have taken them (issue #4450). The card keeps that while the agent is away and until it names its machine.",
+      "tests": [
+        "lib::ui::capacity::an_agent_that_disconnects_once_asked_is_named_as_not_answering"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-REPLACED-4450",
+      "area": "machines",
+      "claim": "The boss refuses (409) to apply a capacity proposal that a newer one of the same limits for its machine replaced at one of its agents, also once the newer one is in effect and off the card, so that applying the older one doesn't undo it (issue #4450).",
+      "tests": [
+        "lib::ui::capacity::a_replaced_proposal_is_refused_once_the_newer_one_is_in_effect"
+      ]
+    },
+    {
+      "id": "CAPACITY-PROPOSAL-APPLY-MOVED-4450",
+      "area": "web-ui",
+      "claim": "A capacity proposal shows only with the machine it is for, also once an agent that took it runs on another machine or hasn't named its machine since (issue #4450). When it goes while its Apply… dialog is open, closing the dialog puts the focus on its machine's heading in the list it was opened from, or on a control by that list when the machine is gone too.",
+      "tests": [
+        "lib::ui::capacity::an_applied_proposal_stays_on_the_card_for_a_day",
+        "ui::the_machine_card_shows_the_bosss_capacity_proposal_with_its_evidence"
+      ]
+    }
+  ]
+}

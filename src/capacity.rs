@@ -961,6 +961,44 @@ fn thousandths(n: u64) -> String {
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 
+/// Whether `peer` lets this agent change its limits: its control grant covers them.
+pub fn may_set_limits(peer: &PeerInfo) -> bool {
+    peer.can_control && peer.control_scope.limits
+}
+
+/// Why this agent can't set the limits of `name`, which doesn't let it (see
+/// [`may_set_limits`]).
+pub fn not_allowed(name: &str) -> String {
+    format!("{name} doesn't let this agent change its limits")
+}
+
+/// The command that sets `limits` on an agent, for its owner to run on its machine: "proofkin
+/// agent limits --machine-tasks 2 --profile <its profile>", as only its owner knows its profile.
+pub fn limits_command(limits: &ResourceLimits) -> String {
+    let ResourceLimits {
+        memory_floor,
+        disk_floor,
+        cpu_ceiling,
+        machine_tasks,
+        tasks,
+        queue,
+    } = *limits;
+    let mut command = "proofkin agent limits".to_owned();
+    for (flag, value) in [
+        ("memory-floor", memory_floor),
+        ("disk-floor", disk_floor),
+        ("cpu-ceiling", cpu_ceiling.map(u64::from)),
+        ("machine-tasks", machine_tasks.map(u64::from)),
+        ("tasks", tasks.map(u64::from)),
+        ("queue", queue.map(u64::from)),
+    ] {
+        if let Some(value) = value {
+            command += &format!(" --{flag} {value}");
+        }
+    }
+    command + " --profile <its profile>"
+}
+
 /// Whether the boss may apply `proposal` to `peer` itself: automatic limits are on (`auto`),
 /// the peer lets it change its limits, and the change is within its owner's ranges. If not,
 /// why.
@@ -970,8 +1008,8 @@ pub fn decide(proposal: &LimitProposal, peer: Option<&PeerInfo>, auto: bool) -> 
     }
     let name = &proposal.peer;
     let peer = peer.ok_or_else(|| format!("{name} is not connected"))?;
-    if !peer.can_control || !peer.control_scope.limits {
-        return Err(format!("{name} doesn't let this agent change its limits"));
+    if !may_set_limits(peer) {
+        return Err(not_allowed(name));
     }
     let bounds = peer
         .machine

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PEERS-TOOLBAR-4448",
+      "area": "web UI",
+      "claim": "A toolbar over the allowlist in Settings › Peers and allowlist finds a peer among many (issue #4448). It has a filter by name and the chips All, Connected, Offline, Runs tasks here, Paused (held peers too) and Modified. Each chip says how many peers it would show with the name typed and the other kinds of chips that are on, and the toolbar says the total, 11 peers · 9 online, or 3 of 11 peers · 1 online while it filters. Sort is by machine, which keeps the groups, or by name or last seen, which show one list whose rows name their machine; last seen has connected peers first and one never seen last. A live redraw keeps the filter, the chips, the sort and the focus, and a polite status line says the new count. When no peer matches, the list says so with a button that clears the filters. When the filters come to hide the row that had the focus, it goes to the filter; a link to a peer they hide clears them. The toolbar shows over more than five peers, or while it filters, sorts or has the focus.",
+      "tests": [
+        "ui::the_allowlist_toolbar_filters_counts_and_sorts_the_peers_and_a_redraw_keeps_it"
+      ]
+    }
+  ]
+}

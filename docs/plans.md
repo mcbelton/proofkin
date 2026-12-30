@@ -194,7 +194,7 @@ report after api,tests @helper Write a one-paragraph status report
   no other member can, it starts there as before. Only daily absences are
   learned, and a step pinned to a peer isn't moved before its peer's absence. The **Peers**
   pane says when each peer is usually away (*usually away 00:20–06:00 daily*, its tooltip
-  how often and when next), and so does its allowlist entry in Settings. Once a step's
+  how often and when next), and so do its **Details** on the allowlist in Settings. Once a step's
   member reports its own progress, its card in Tasks and on the plan graph still says why
   the boss sent it there: moved off a member that dropped or stayed away, a member skipped
   before its usual absence, or run again with more time. See
@@ -382,8 +382,8 @@ report after api,tests @helper Write a one-paragraph status report
   (then only the records that changed; one that doesn't parse is skipped); its own steps
   count as they end. Once a saved run says something, `proofkin squad list` ends with each
   member's typical check times by folder, as in `w1  in app: lint 3.1 s, test 4 min (last
-  run timed out)`, and the web UI's **Squads** card shows the same under each member
-  (*Typical check times in app: …*).
+  run timed out)`, and the web UI's **Settings › Peers and allowlist** shows the same in each
+  peer's details, once for the peer (*Typical check times in app: …*).
 - **Steps go where they should finish soonest.** When every member a squad step (`#any`
   included) could go to, after the rules above that leave members out (a timed-out check,
   a machine under a floor or at its task budget, a Rust toolchain or another tool that will

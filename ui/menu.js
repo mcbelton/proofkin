@@ -56,12 +56,18 @@ function menuKeys(event, pop) {
   }
 }
 
-/** A button (id `id`) that opens a menu of `items`: { text, hint?, onclick, checked?,
+/** A button (id `id`) that opens a menu of `items`: { text, name?, hint?, onclick, checked?,
  * disabled?, danger? }, nulls skipped. With `checked` on any item, the items are choices
- * (menuitemradio) and the checked one shows a mark. `label` is the button's content. */
+ * (menuitemradio) and the checked one shows a mark. `label` is the button's content. `items` can
+ * also be a function that gives them, called as the menu opens: a long list with a menu on each
+ * row then builds only the one that shows. */
 function menuButton({ id, label, ariaLabel, title, items, className = "btn small", disabled = false }) {
-  const list = items.filter(Boolean);
-  const choices = list.some((item) => item.checked !== undefined);
+  const itemNodes = (all) => {
+    const list = all.filter(Boolean);
+    const choices = list.some((item) => item.checked !== undefined);
+    return list.map((item) => menuItemButton(item, choices, () => pop));
+  };
+  const onOpen = typeof items === "function";
   const popId = `${id}-menu`;
   let button = null;
   const pop = el("div", {
@@ -70,6 +76,7 @@ function menuButton({ id, label, ariaLabel, title, items, className = "btn small
       const open = event.newState === "open";
       button.setAttribute("aria-expanded", String(open));
       if (!open) return;
+      if (onOpen) pop.replaceChildren(...itemNodes(items()));
       placeMenu(pop, button);
       // Measured once it shows, before it's painted.
       requestAnimationFrame(() => placeMenu(pop, button));
@@ -85,7 +92,7 @@ function menuButton({ id, label, ariaLabel, title, items, className = "btn small
       if (focused && !button.isConnected) document.getElementById(id)?.focus();
     },
     onkeydown: (event) => menuKeys(event, pop),
-  }, list.map((item) => menuItemButton(item, choices, () => pop)));
+  }, onOpen ? [] : itemNodes(items));
   button = el("button", {
     type: "button", id, class: `${className} menu-btn`, popovertarget: popId,
     "aria-haspopup": "menu", "aria-expanded": "false", "aria-controls": popId,
@@ -96,7 +103,8 @@ function menuButton({ id, label, ariaLabel, title, items, className = "btn small
 
 /** A menu's item `item` (see menuButton): a menuitem, or among `choices` a menuitemradio whose
  * mark shows when it is checked; choosing it closes its menu (`popOf()`) first, and a disabled
- * one does nothing. */
+ * one does nothing. With a `name`, screen readers read that instead of its text ("Remove w1 from
+ * the allowlist" for Remove…), then its hint. */
 function menuItemButton(item, choices, popOf) {
   return el("button", {
     type: "button", class: `menu-item${item.danger ? " danger" : ""}`,
@@ -112,7 +120,8 @@ function menuItemButton(item, choices, popOf) {
   },
   choices ? el("span", { class: "menu-check", "aria-hidden": "true", text: item.checked ? "✓" : "" }) : null,
   el("span", { class: "menu-text" },
-    el("span", { text: item.text }),
+    el("span", { text: item.text, "aria-hidden": item.name ? "true" : null }),
+    item.name ? el("span", { class: "visually-hidden", text: item.name }) : null,
     item.hint ? el("span", { class: "menu-hint", text: item.hint }) : null));
 }
 

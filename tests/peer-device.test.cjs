@@ -31,6 +31,8 @@ const sandbox = Object.assign(loadApp({}, statement("const ACCESS_SHORT =")), {
   syncEditorModels() {},
   ICONS: { trash: [] },
 });
+// The menu each allowlist row's More… opens, as the page loads it.
+vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", "menu.js"), "utf8"), sandbox, { filename: "menu.js" });
 vm.runInContext(`"use strict";\n${slice("const peerUpgradePending =", "function resolvedRefusal(")}`, sandbox, { filename: "app.js" });
 vm.runInContext("renderPeers()", sandbox);
 

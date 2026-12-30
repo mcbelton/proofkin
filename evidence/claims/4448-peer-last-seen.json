@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PEER-LAST-SEEN",
+      "area": "peers",
+      "claim": "A boss keeps in its profile's peer-presence.json the machine each peer last reported and when it was last connected, saved when the peer connects, reports another machine or goes away, not when it reports the same machine again. /api/state gives both for each allowlisted peer, online or not, as machine_id and last_connected_ms, the same after the boss restarts, and null for a peer it never saw connect. A file an earlier release saved still loads, its peers' times read from their outages where those tell them. An agent in WSL stays on its Windows host's machine while the host's agents are offline (issue #4448).",
+      "tests": [
+        "lib::presence::an_offline_peer_keeps_its_machine_and_last_connected_time_after_a_restart",
+        "lib::presence::a_file_of_an_earlier_release_loads_and_says_when_its_peers_were_last_connected",
+        "lib::machine_link::a_wsl_agent_is_kept_on_its_hosts_machine_while_the_host_is_offline",
+        "ui::the_state_keeps_an_offline_peers_machine_and_last_connected_time_over_a_restart"
+      ]
+    }
+  ]
+}

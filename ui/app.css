@@ -341,12 +341,17 @@ p.live-stamp { margin: 0 0 6px; }
 /* Half the line height: a pill on one line, a rounded box (not a blob) if it wraps. */
 .badge { display: inline-flex; align-items: center; padding: 0 7px; border-radius: 9px; font-size: 12px; font-weight: 600; background: var(--accent-soft); color: var(--accent); line-height: 18px; }
 .badge.neutral { background: var(--surface-3); color: var(--muted); }
-.trust-shares, .trust-github, .trust-m365, .trust-own { overflow-wrap: anywhere; }
 .badge.ok { background: var(--success-soft); color: var(--success); }
 
 .invite-panel { display: grid; gap: 6px; border-top: 1px solid var(--border); padding-top: 10px; }
 .invite-panel .card-head { flex-wrap: wrap; }
 .invite-panel h3 { margin: 0; font-size: 13px; font-weight: 600; }
+/* With no open invites (#4448), the heading, what it says and its button share one line. */
+.invite-panel:has(> #invite-list > .empty) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.invite-panel:has(> #invite-list > .empty) > .card-head { display: contents; }
+.invite-panel:has(> #invite-list > .empty) > #invite-list { flex: 1 1 200px; }
+.invite-panel:has(> #invite-list > .empty) > .card-head > .btn { order: 1; align-self: center; }
+.invite-panel:has(> #invite-list > .empty) > .form-error { order: 2; flex-basis: 100%; }
 #invite-list-error:empty { display: none; }
 
 .icon-btn { border: 0; background: transparent; color: var(--muted); padding: 6px; border-radius: var(--radius-sm); cursor: pointer; display: inline-grid; place-items: center; }
@@ -1250,11 +1255,11 @@ textarea { resize: vertical; }
 .peer-head .badge { flex: none; }
 /* No text under 12 px in the peers pane (#1395): its load and machine warning badges too. */
 #peers-pane .badge { font-size: 12px; }
-.peer-meta, .peer-about, .peer-machine, .peer-desc, .peer-id, .trust-tasks, .peer .trust-m365, .peer .trust-github, .peer .trust-own, .peer .trust-usage, .peer .trust-absences, .peer .trust-upgrade-wait { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.peer-meta, .peer-about, .peer-machine, .peer-desc, .peer-id, .trust-line, .trust-details, .peer .trust-upgrade-wait { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 /* A typed GitHub login that isn't the proven account, and a pause until a peer proves its account. */
-.peer .trust-github.trust-flagged, .peer .trust-hold, .peer .trust-upgrade-wait.warn-text { font-size: 12px; color: var(--warn); overflow-wrap: anywhere; }
+.trust-details .trust-flagged, .trust-details .trust-hold, .peer .trust-upgrade-wait.warn-text { font-size: 12px; color: var(--warn); overflow-wrap: anywhere; }
 /* What a peer's tasks used of your accounts: today, this month and its caps, a line each. */
-.peer .trust-usage { display: grid; }
+.trust-usage { display: grid; }
 .peer-meta .mono, .peer-id .mono { font-size: 12px; }
 /* A compact peer card: Details opens what it is, its machine, its hints and its actions. */
 .peer-head .peer-toggle { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 2px; font-size: 12px; }
@@ -1303,6 +1308,10 @@ textarea { resize: vertical; }
 .list .limit-evidence, .limit-evidence { margin: 2px 0; padding-left: 18px; }
 .list .limit-evidence li { display: list-item; padding: 0; border-radius: 0; overflow-wrap: anywhere; }
 .list .limit-evidence li:hover { background: none; }
+.machine-proposal-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+/* Apply… of one (#4450): names, reasons and commands can be long. */
+#capacity-apply-dialog :is(h2, p, li) { overflow-wrap: anywhere; }
+#capacity-apply-dialog p { margin: 0; }
 .limit-proposals { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .limit-proposal { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
 /* A peer's folders whose Rust toolchain will fail their checks, then where the fix is; the
@@ -1318,7 +1327,30 @@ textarea { resize: vertical; }
 .peer-desc { display: block; }
 .peer-desc-text.clamped { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .peer-desc .btn.link { padding: 0; font-size: 12px; }
-.trust-tasks .badge { margin-right: 2px; }
+/* The allowlist (#4448): a group for each machine, its header naming it once, then a compact row
+   for each peer: who it is over what it does and may do, its actions on the right (under it where
+   they don't fit), then a line of their own for the grants that differ from its defaults, and its
+   details under them all while they are open. */
+.list li.trust-group { display: block; padding: 0; border-radius: 0; }
+.list li.trust-group:hover { background: none; }
+.trust-group + .trust-group { margin-top: 10px; }
+.trust-group-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.trust-group-head h4 { margin: 0; font-size: 13px; font-weight: 600; }
+.trust-group-proposal { padding: 0 8px; }
+.trust-group-proposal:empty { display: none; }
+.trust-list li.peer { flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 4px 8px; }
+.trust-list li.peer > .avatar { margin-top: 0; }
+.trust-list li.peer > .who { flex: 1 1 200px; }
+.trust-modified { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; gap: 2px 10px; padding-left: 40px; }
+.trust-chip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0 4px; min-width: 0; }
+.trust-chip .badge { overflow-wrap: anywhere; }
+.trust-chip .btn { min-height: 24px; padding: 0 4px; font-size: 12px; }
+.trust-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-left: auto; }
+.trust-actions .peer-toggle { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 2px; font-size: 12px; }
+.trust-details { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 4px 0 6px 40px; }
+@media (max-width: 760px) {
+  .trust-modified, .trust-details { padding-left: 0; }
+}
 .card-note { margin: -4px 0 0; }
 .peer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
 .peer-actions .btn.small { align-self: center; }
@@ -1342,7 +1374,16 @@ textarea { resize: vertical; }
 .menu-check { width: 1em; flex: none; color: var(--accent); font-weight: 700; }
 .menu-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .menu-hint { font-size: 12px; color: var(--muted); }
-.list li.squad { align-items: flex-start; flex-wrap: wrap; }
+/* A squad (#4448): one row with its name, its members' avatars, its counts and its actions, the
+   actions under it where they don't fit; its members under it while it is open. */
+.list li.squad { flex-wrap: wrap; gap: 4px 10px; padding: 4px 8px; }
+.squad > .who { flex: 1 1 200px; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.squad > .who .name { max-width: 100%; }
+.squad-faces { display: flex; flex-wrap: wrap; gap: 2px; }
+.squad-warning { flex-basis: 100%; }
+.squad > .row-actions { gap: 4px 6px; margin-left: auto; }
+.squad .row-actions > .btn.small { align-self: center; }
+.squad .peer-toggle { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 2px; font-size: 12px; }
 .list li.squad > .squad-members { flex-basis: 100%; }
 .list li.project { align-items: flex-start; flex-wrap: wrap; }
 .list li.project .row-actions { flex-wrap: wrap; }
@@ -1688,10 +1729,17 @@ textarea { resize: vertical; }
 .worker-view > .btn { margin-top: 8px; }
 .worker-view-path { margin: 0; overflow-wrap: anywhere; }
 #worker-name[readonly] { background: var(--surface-2); color: var(--muted); }
-.squad-members { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+.squad-members { list-style: none; margin: 0 0 6px; padding: 0 0 0 40px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
 .squad-members li { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; }
 .squad-members .avatar { margin-right: 2px; }
-.squad-members .squad-times { flex-basis: 100%; padding-left: 26px; }
+/* A member's typical check times, right under its name so the pointer can move onto them. */
+.squad-member { position: relative; min-width: 0; min-height: 24px; display: inline-flex; align-items: center; overflow-wrap: anywhere; }
+.squad-member[tabindex] > :first-child { text-decoration: underline dotted; text-underline-offset: 3px; }
+.squad-tip {
+  position: absolute; top: 100%; left: 0; z-index: 2; box-sizing: border-box; width: max-content; max-width: min(420px, 60vw);
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text);
+  box-shadow: var(--shadow-lg); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere;
+}
 .audit-panel { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 4px; }
 .audit-panel > p, .audit-panel > .card-body > p { margin: 0 0 8px; }
 .audit-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; background: var(--surface); }
@@ -2502,7 +2550,11 @@ dialog .dialog-body { padding: 20px; display: flex; flex-direction: column; gap:
 /* A section's filter-and-sort toolbar (ui/pane-filter.js, #2497): a pressed chip shows it by a
    check mark and a thicker border, not by color alone. */
 .pane-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; }
-.pane-filter-chips, .pane-filter-sort { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pane-filter-chips, .pane-filter-sort, .pane-filter-find { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pane-filter-find input {
+  font: inherit; font-size: 13px; color: var(--text); background: var(--surface); width: 180px; max-width: 100%;
+  min-height: 28px; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 2px 8px;
+}
 .pane-filter-chip { min-height: 24px; font: inherit; font-size: 12.5px; }
 .pane-filter-chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); color: var(--text); }
 .pane-filter-chip[aria-pressed="true"]::before { content: "✓ " / ""; }

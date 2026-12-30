@@ -1312,8 +1312,10 @@
               </button>
             </div>
             <div class="setting-about"></div>
-            <p class="muted small card-note" id="trust-note">Peers that may connect and chat. Change… lets one run tasks on this agent's accounts.</p>
-            <ul class="list" id="trust-list" aria-describedby="trust-note"></ul>
+            <p class="muted small card-note"><span id="trust-note">New peers of yours get: chat only, Read only, data, 20 tasks an hour (60 once marked as your own), no upgrade, no control.</span>
+              <button type="button" class="btn link small" id="trust-defaults" aria-describedby="trust-note">Choose others in Add peer…</button></p>
+            <div class="task-filter-host" id="trust-filter-host" hidden></div>
+            <ul class="list trust-list" id="trust-list" aria-describedby="trust-note"></ul>
             <section class="invite-panel" id="machine-invites" aria-labelledby="invites-h" hidden>
               <div class="card-head">
                 <h3 id="invites-h">Open invites</h3>
@@ -4060,6 +4062,33 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="peer-limits-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="peer-limits-submit" data-icon="save">Save limits</button>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="capacity-apply-dialog" aria-labelledby="capacity-apply-h">
+  <template>
+    <form method="dialog" id="capacity-apply-form" novalidate>
+      <h2 id="capacity-apply-h">Apply the capacity proposal?</h2>
+      <div>
+        <p id="capacity-apply-text"></p>
+        <ul class="small limit-evidence" id="capacity-apply-evidence" aria-label="Evidence"></ul>
+      </div>
+      <div>
+        <p id="capacity-apply-changes">What changes:</p>
+        <ul class="limit-evidence" id="capacity-apply-agents" aria-labelledby="capacity-apply-changes"></ul>
+        <p id="capacity-apply-cost"></p>
+      </div>
+      <div id="capacity-apply-others" hidden>
+        <p id="capacity-apply-others-h">Not asked:</p>
+        <ul class="small limit-evidence" id="capacity-apply-others-list" aria-labelledby="capacity-apply-others-h"></ul>
+      </div>
+      <p class="muted small">Each agent keeps the change in its own profile, with its other limits as they are, and may refuse it.</p>
+      <p class="form-error" id="capacity-apply-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="capacity-apply-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="capacity-apply-submit" data-icon="approve">Apply</button>
       </div>
     </form>
   </template>

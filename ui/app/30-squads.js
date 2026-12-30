@@ -1,64 +1,150 @@
 // ---------- squads ----------
-/** Settings' squads, each with its members and what each takes: drawn while the list shows,
- * else once it shows again (#2332). */
+/** Settings' squads, a row each (#4448), its members under it while it is open: drawn while the
+ * list shows, else once it shows again (#2332). The focus stays on the control it was on. */
 function renderSquads() {
   if (deferUntilSettings(renderSquads)) return;
   const list = $("#squad-list");
   if (deferWhileHidden(list, renderSquads)) return;
-  list.replaceChildren();
+  const refocus = squadFocus(document.activeElement);
   const squads = state.squads ?? [];
-  for (const s of squads) {
-    const online = s.members.filter((m) => m.online).length;
-    // What each online member takes (it says in its hello); offline ones say when they connect.
-    const takes = s.members.map((m) => {
-      const peer = m.online ? state.peers.find((p) => p.name === m.name) : null;
-      return peer ? { peer, about: squadMember(peer, providerLabel) } : null;
-    });
-    const none = online > 0 && takes.every((t) => !t?.about.takes);
-    // A squad of your own named any, saved before #any was built in, hides it: it can only go.
-    const hides = !s.built_in && s.name === "any";
-    list.append(el("li", { class: "squad" },
-      avatar({ key: `squad:${s.name}`, kind: "squad" }),
-      el("div", { class: "who" },
-        el("span", { class: "name", text: `#${s.name}` }),
-        el("span", { class: "sub", text: squadOnline(s) }),
-        none ? el("span", { class: "warn-text small", text: "No online member can take its steps now." }) : null,
-        hides ? el("span", { class: "warn-text small", text: "Saved before #any was built in: it hides the built-in #any (every peer on your allowlist). Remove it to use that one." }) : null),
-      // #any is built in and follows your allowlist: there is nothing to change or remove.
-      s.built_in
-        ? el("div", { class: "row-actions" }, el("span", { class: "muted small", text: "Built in" }))
-        : el("div", { class: "row-actions" },
-          hides ? null : el("button", {
-            type: "button", class: "btn small", "aria-label": `Change squad ${s.name}`,
-            onclick: (e) => openSquadDialog(s, e.currentTarget),
-          }, "Change…"),
-          el("button", {
-            type: "button", class: "icon-btn", title: `Remove squad ${s.name}`, "aria-label": `Remove squad ${s.name}`,
-            onclick: () => removeSquad(s.name),
-          }, icon(ICONS.trash))),
-      // Its members, under it the card's full width.
-      el("ul", { class: "squad-members" }, ...s.members.map((m, i) => {
-        const known = takes[i];
-        const activity = m.online || m.paused ? peerState(known?.peer ?? m, state.tasks) : null;
-        const runs = known?.about.takes
-          ? ` · ${known.peer.capabilities.map(providerLabel).join(", ") || "team steps"}` : "";
-        // Members are named as on your allowlist, where each name is one peer.
-        const id = state.trusted?.find((t) => t.name === m.name)?.id;
-        return el("li", {},
-          avatar({ id, key: id ?? m.name }, m.online, "small"),
-          peerNameNode(m.name),
-          el("span", { class: "muted small", title: activity?.title,
-            text: `${m.online ? "" : " · offline"}${activity ? ` · ${activity.squad}${runs}` : ""}`,
-          }),
-          known && !known.about.takes ? el("span", { class: "warn-text small", text: ` · takes no steps: ${known.about.why}` }) : null,
-          // How long its checks typically take, by folder, as your evidence runs say: steps with checks go to the member that finishes them.
-          m.checks ? el("span", { class: "squad-times muted small", text: `Typical check times ${m.checks}` }) : null);
-      }))));
-  }
+  list.replaceChildren();
+  list.append(...squads.map(squadRow));
   if (!squads.some((s) => !s.built_in)) {
     list.append(el("li", { class: "empty" }, "Group peers into squads of your own, then give a squad steps in a ",
       el("strong", { text: "Plan" }), "."));
   }
+  refocus?.();
+}
+
+/** What puts the focus back once the squads are drawn again, when `focused` is in one: on the
+ * same control, else its squad's Members, else New squad once the squad is gone. Null when the
+ * focus is elsewhere. */
+function squadFocus(focused) {
+  const row = focused?.closest?.("#squad-list li.squad")?.id;
+  if (!row) return null;
+  return () => {
+    const back = document.getElementById(focused.id) ?? document.getElementById(`${row}:toggle`) ?? $("#add-squad-btn");
+    back?.focus({ preventScroll: true });
+  };
+}
+
+/** The squads whose rows show their members, by name. */
+function squadsOpen() {
+  squadsOpen.names ??= new Set();
+  return squadsOpen.names;
+}
+
+/** Squad `s`'s row (#4448): its name, its members' avatars, how many there are and are online,
+ * and its actions; its members under it only while it is open. #any's are your allowlist, listed
+ * above it: it only counts them. */
+function squadRow(s) {
+  const n = s.members.length;
+  const online = s.members.filter((m) => m.online).length;
+  // What each online member takes (it says in its hello); offline ones say when they connect.
+  const takes = s.members.map((m) => {
+    const peer = m.online ? state.peers.find((p) => p.name === m.name) : null;
+    return peer ? { peer, about: squadMember(peer, providerLabel) } : null;
+  });
+  const none = online > 0 && takes.every((t) => !t?.about.takes);
+  // A squad of your own named any, saved before #any was built in, hides it: it can only go.
+  const hides = !s.built_in && s.name === "any";
+  const open = !s.built_in && squadsOpen().has(s.name);
+  const id = `squad:${s.name}`;
+  return el("li", { class: "squad", id },
+    avatar({ key: id, kind: "squad" }),
+    el("div", { class: "who" },
+      el("span", { class: "name", text: `#${s.name}` }),
+      // Decorative: the count says how many are online, and Members who they are.
+      s.built_in ? null : el("span", { class: "squad-faces", "aria-hidden": "true" }, s.members.map((m) =>
+        avatar({ ...squadMemberKey(m), title: `${peerShown(m.name)} · ${m.online ? "online" : "offline"}` }, m.online, "small"))),
+      el("span", { class: "sub", text: s.built_in
+        ? `every peer on your allowlist · ${n} peer${n === 1 ? "" : "s"} · ${online} online`
+        : `${n} member${n === 1 ? "" : "s"} · ${online} online` }),
+      none ? el("span", { class: "squad-warning warn-text small", text: "No online member can take its steps now." }) : null,
+      hides ? el("span", { class: "squad-warning warn-text small", text: "Saved before #any was built in: it hides the built-in #any (every peer on your allowlist). Remove it to use that one." }) : null),
+    // #any is built in and follows your allowlist: there is nothing to change or remove.
+    s.built_in
+      ? el("div", { class: "row-actions" }, el("span", { class: "muted small", text: "Built in" }))
+      : el("div", { class: "row-actions" },
+        squadToggle(s, id, open),
+        hides ? null : el("button", {
+          type: "button", id: `${id}:edit`, class: "btn small", "aria-label": `Edit squad ${s.name}`,
+          onclick: (e) => openSquadDialog(s, e.currentTarget),
+        }, "Edit…"),
+        el("button", {
+          type: "button", id: `${id}:remove`, class: "icon-btn", title: `Remove squad ${s.name}`, "aria-label": `Remove squad ${s.name}`,
+          onclick: () => removeSquad(s.name),
+        }, icon(ICONS.trash))),
+    // Its members, under it the card's full width.
+    open ? el("ul", { class: "squad-members", id: `${id}:members`, "aria-label": `Members of squad ${s.name}` },
+      s.members.map((m, i) => squadMemberNode(m, takes[i], `${id}:member:${encodeURIComponent(m.name)}`))) : null);
+}
+
+/** Members on squad `s`'s row (of id `row`): opens them under it, or closes them; the focus
+ * stays on it as the list is drawn again. */
+function squadToggle(s, row, open) {
+  const id = `${row}:toggle`;
+  return el("button", {
+    type: "button", id, class: "btn link small peer-toggle", "aria-expanded": String(open),
+    "aria-controls": open ? `${row}:members` : null, "aria-label": `Members of squad ${s.name}`,
+    title: open ? "Hide its members" : "Show its members and what each does",
+    onclick: () => {
+      if (open) squadsOpen().delete(s.name);
+      else squadsOpen().add(s.name);
+      renderSquads();
+      document.getElementById(id)?.focus();
+    },
+  }, "Members");
+}
+
+/** What squad member `m`'s avatar is drawn from: its endpoint id, or its name once it is off
+ * your allowlist, where each name is one peer. */
+function squadMemberKey(m) {
+  const id = state.trusted?.find((t) => t.name === m.name)?.id;
+  return { id, key: id ?? m.name };
+}
+
+/** Member `m` of an open squad: its state and what it runs, or why it takes no steps. `known` is
+ * its connected peer with what that takes. */
+function squadMemberNode(m, known, id) {
+  const activity = m.online || m.paused ? peerState(known?.peer ?? m, state.tasks) : null;
+  const runs = known?.about.takes
+    ? ` · ${known.peer.capabilities.map(providerLabel).join(", ") || "team steps"}` : "";
+  return el("li", {},
+    avatar(squadMemberKey(m), m.online, "small"),
+    squadMemberName(m, id),
+    el("span", { class: "muted small", title: activity?.title,
+      text: `${m.online ? "" : " · offline"}${activity ? ` · ${activity.squad}${runs}` : ""}`,
+    }),
+    known && !known.about.takes ? el("span", { class: "warn-text small", text: ` · takes no steps: ${known.about.why}` }) : null);
+}
+
+/** Member `m`'s name. How long its checks typically take, by folder, as your evidence runs say
+ * (steps with checks go to the member that finishes them), is its tooltip: it shows while the
+ * pointer or the focus is on the name, and Escape hides it. */
+function squadMemberName(m, id) {
+  const name = peerNameNode(m.name);
+  if (!m.checks) return el("span", { class: "squad-member" }, name);
+  const tip = el("span", {
+    class: "squad-tip", id: `${id}:times`, role: "tooltip", hidden: true, text: `Typical check times ${m.checks}`,
+  });
+  // A tooltip drawn again while it showed is off the page: its listener goes at the next key.
+  const escape = (press) => {
+    if (press.key === "Escape" || !tip.isConnected) show(false);
+  };
+  const show = (on) => {
+    tip.hidden = !on;
+    if (on) document.addEventListener("keydown", escape);
+    else document.removeEventListener("keydown", escape);
+  };
+  const node = el("span", {
+    class: "squad-member", id, tabindex: "0", "aria-describedby": tip.id,
+    onfocus: () => show(true),
+    onblur: () => show(false),
+    onmouseenter: () => show(true),
+    onmouseleave: () => show(document.activeElement === node),
+  }, name, tip);
+  return node;
 }
 
 /** The steps of a team plan: its lines that are neither blank, comments nor claims, nor the continuation of a step's text. */
@@ -472,7 +558,7 @@ function openSquadDialog(squad = null, opener = $("#add-squad-btn")) {
   squadOpener = opener;
   $("#squad-form").reset();
   $("#squad-error").textContent = "";
-  $("#squad-h").textContent = squad ? `Change squad #${squad.name}` : "New squad";
+  $("#squad-h").textContent = squad ? `Edit squad #${squad.name}` : "New squad";
   const name = $("#squad-name");
   name.value = squad?.name ?? "";
   name.readOnly = !!squad;
@@ -514,7 +600,7 @@ async function submitSquad(e) {
   }
   // any is built in: the server says so in its own words.
   if (!squadEditing && name !== "any" && (state.squads ?? []).some((s) => s.name === name)) {
-    $("#squad-error").textContent = `There is already a squad #${name}: use Change… on it instead.`;
+    $("#squad-error").textContent = `There is already a squad #${name}: use Edit… on it instead.`;
     return;
   }
   // A squad no step can go to: every member is online and takes none (offline ones may).
