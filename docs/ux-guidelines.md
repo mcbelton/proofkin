@@ -320,10 +320,16 @@ secondary 12.5 px, headings 13 to 16 px; never below 12 px, badges and notice ti
 - **Sections** (#1849): a long dialog, a dialog's tab or long help is a column of section
   cards, with one set of classes for all of them; see [Sections](#sections).
 - **Switches of radios** (`role="radiogroup"`: the message box's Chat, Run task, Plan and
-  Lead, Write | Preview, a plan view's Graph, Timeline and Table): choosing one sets
+  Lead, Edit | Preview, a plan view's Graph, Timeline and Table): choosing one sets
   `aria-checked` and the one tab stop on the group's own radios only, never on whatever else
   carries the same data attribute: the message box keeps its mode in `data-mode` for its
-  layout, and a form's role allows no `aria-checked` (#1676).
+  layout, and a form's role allows no `aria-checked` (#1676). In a form, New topic's source is
+  the same switch made of native radios in a `<fieldset>` (`.radio-switch`), whose keys and
+  names are the browser's (#4594).
+- **Drop area** (`.file-drop`, New topic's file, #4594): a field that takes one file. Its
+  button opens the picker, a file dropped on it is chosen the same way, and it shows the file's
+  name and size with **Remove**. The browser's own file input stays hidden, so the button takes
+  the field's hint, problem and focus. A file dropped beside it is refused, never opened.
 - **Plan graph** (`planGraph.show()` in `ui/plan-graph.js`): a plan's steps as SVG, drawn
   from the plan view's layout (`ui/plan-layout.js`) at 100% and never shrunk (no text under
   12 px, nothing cut; a long plan scrolls, and zoom never goes below 100%). A focusable card
@@ -800,10 +806,10 @@ risk is a queue that hides what matters or looks emptier than it is.
   about (a step, not just a claim id); when the fix is clear, a button makes it.
 - Live previews for anything with consequences in time or scope (next runs, what a
   plugin contains, the plan check).
-- A text box whose text is shown as Markdown gets a Write / Preview switch
+- A text box whose text is shown as Markdown gets an Edit / Preview switch
   (`mdPreview.attach` in `ui/md-preview.js`) whose preview renders through the same
   `markdownShown` function as the place that shows the text later, so the two never
-  differ. The switch is **Write | Preview** at the box's top left (in the footer for
+  differ. The switch is **Edit | Preview** at the box's top left (in the footer for
   Chat and Lead), one radio group with
   the current option checked (`aria-checked`), never a lone button. Put it inside the
   field after its `<label for>`, never inside a wrapping
@@ -850,7 +856,10 @@ risk is a queue that hides what matters or looks emptier than it is.
   inline `.form-error` with `role="alert"` stays the home of a failed request's own message;
   field messages tie to their field with `aria-describedby` and aren't live regions, so
   several at once don't talk over each other. Why: on a long form the owner can't see which
-  field failed.
+  field failed. New topic (#4594), a short form that must fit its window, has no summary at the
+  top: a problem takes its hint's place, under the label and so without repeating it, and with
+  more than one the sticky footer says how many, in a polite status, and links each
+  ("2 problems: Name, Who gets it").
 - **Don't disable the primary action to say a form is incomplete.** It stays enabled, and
   pressing it lands on the error summary, or on the first field in error
   (`formReady()` in `ui/app/10-core.js`): each problem shows under its field and clears as

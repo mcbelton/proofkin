@@ -1,6 +1,6 @@
 // Cases for writing a chat message (and the other Markdown text boxes): @ and # suggestions
 // in the chat composer (ui/plan-suggest.js's list, ui/plan-text.js mentionAt, app.js's
-// CHAT_SUGGEST_SOURCES) and the Markdown shortcuts that come with Write / Preview
+// CHAT_SUGGEST_SOURCES) and the Markdown shortcuts that come with Edit / Preview
 // (ui/md-preview.js), in sections that tests/ui.rs runs one by one (or all, with no argument):
 // - mentions: @ suggests the peers (online first) and this agent, the names a message shows
 //   as chips, wherever a word starts but not in an e-mail address or code.
@@ -307,7 +307,7 @@ function page({ editing = true, tracker = linked } = {}) {
   };
 }
 
-/// What the box's preview shows (Write / Preview's own switch), then back to writing.
+/// What the box's preview shows (Edit / Preview's own switch), then back to writing.
 function previewOf(p, box = p.input) {
   const c = p.mdPreview.attach(box, {});
   c.previewOption.dispatchEvent({ type: "click" });
@@ -715,7 +715,7 @@ function choosingCases() {
   const p = page();
   const { input } = p;
   const list = p.list();
-  // The suggestions sit in the box's wrapper, with its Write / Preview switch.
+  // The suggestions sit in the box's wrapper, with its Edit / Preview switch.
   const box = p.mdPreview.boxOf(input);
   assert.equal(input.parentNode, box);
   assert.equal(list.parentNode, box);
@@ -786,7 +786,7 @@ function choosingCases() {
 }
 
 // ---------- the Markdown shortcuts ----------
-/// Every box with Write / Preview, as the page makes them: the chat composer and the plan
+/// Every box with Edit / Preview, as the page makes them: the chat composer and the plan
 /// editor's Describe tab here (markdownBoxes), a sign-off's note and the skill editor where
 /// they are drawn (they attach the same way).
 function boxesOf(p) {

@@ -892,7 +892,7 @@ function applyEvent(msg) {
 }
 
 // ---------- wiring ----------
-/// Write / Preview (ui/md-preview.js) for the page's text boxes whose text is shown as
+/// Edit / Preview (ui/md-preview.js) for the page's text boxes whose text is shown as
 /// Markdown; a sign-off's note gets it in renderApprovals, a skill in buildSkillsPanel.
 function markdownBoxes() {
   mdPreview.attach($("#chat-input"), { name: "your message", shown: "chat", refs: chatRefs, mentions: true });

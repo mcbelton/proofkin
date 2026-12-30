@@ -116,16 +116,20 @@ function hideSharing() {
 }
 
 /** The fields that choose who a `kind` ("topic" or "skill") goes to, their ids starting with `id`:
- * the four scopes, each saying what it does; for Named peers, the peers on your allowlist and
- * your squads (and any the scope names that are gone); a topic's personal mark, which picks
- * Private as saving it does. The run dialog's Sharing box and New topic share them. Returns
- * `nodes`, to show in order; `inputs`, the scopes' radios; `fill(sharing)`, which shows a
- * sharing; `chosen()`, what they choose now; `changes(saved, choice)`, what PUT /api/scopes/…
- * takes to make `saved` that choice, {} when nothing; `missing()`, what the choice still needs,
- * or ""; and where the focus goes: `picked()`, the scope chosen, and `firstPick()`, the first
- * peer or squad to pick. */
+ * the four scopes in one row, with what the chosen one does under it; beside them a topic's
+ * personal mark, which picks Private as saving it does, and says so; for Named peers, the peers
+ * on your allowlist and your squads (and any the scope names that are gone), with a filter. The
+ * run dialog's Sharing box and New topic share them. Returns `nodes`, to show in order;
+ * `fill(sharing)`, which shows a sharing; `chosen()`, what they choose now; `changes(saved,
+ * choice)`, what PUT /api/scopes/… takes to make `saved` that choice, {} when nothing;
+ * `check()`, which says what the choice still needs in place of the hint, and returns whether it
+ * needs nothing; `say(text)`, which says any other problem there ("" for none); and where the
+ * focus goes: `picked()`, the scope chosen, and `firstPick()`, the first peer or squad to pick.
+ * A change takes the message away, unless it still holds. */
 function sharingFields(kind, id) {
   let filled = {};
+  // Whether the message says what is missing: it then stands until that is picked.
+  let asking = false;
   const choices = [
     ["private", "No plan step's prompt gets it: only you have it."],
     ["own", "Your own peers: your machines and your digital workers."],
@@ -134,20 +138,29 @@ function sharingFields(kind, id) {
   ].map(([scope, what]) => {
     const input = el("input", { type: "radio", name: `${id}-scope`, value: scope, "aria-describedby": `${id}-${scope}-what` });
     const row = el("label", { class: "check sharing-choice" }, input,
-      el("span", {},
-        el("span", { class: "sharing-choice-name", text: sharingScopeName(scope) }),
-        el("span", { class: "muted small", id: `${id}-${scope}-what`, text: what })));
-    return { scope, input, row };
+      el("span", { class: "sharing-choice-name", text: sharingScopeName(scope) }));
+    const hint = el("p", { class: "muted small", id: `${id}-${scope}-what`, text: what });
+    return { scope, input, row, hint };
   });
-  const peersBox = el("div", { class: "sharing-picks", id: `${id}-peers` });
-  const squadsBox = el("div", { class: "sharing-picks", id: `${id}-squads` });
-  const named = el("div", { class: "sharing-named" },
-    el("fieldset", { class: "field" }, el("legend", { text: "Peers" }), peersBox),
-    el("fieldset", { class: "field" }, el("legend", { text: "Squads" }), squadsBox),
-    el("p", { class: "muted small", text: "Your own peers get it too." }));
+  const error = el("p", { class: "form-error", id: `${id}-error`, role: "alert" });
   const personal = kind === "topic"
     ? el("input", { type: "checkbox", id: `${id}-personal`, "aria-describedby": `${id}-personal-hint` })
     : null;
+  const notice = el("span", { class: "small", id: `${id}-personal-notice`, role: "status" });
+
+  const peersBox = el("div", { class: "sharing-picks", id: `${id}-peers` });
+  const squadsBox = el("div", { class: "sharing-picks", id: `${id}-squads` });
+  const groups = [["Peers", peersBox], ["Squads", squadsBox]].map(([name, box]) => (
+    { box, node: el("fieldset", { class: "field" }, el("legend", { text: name }), box) }));
+  const list = el("div", { class: "sharing-list" }, ...groups.map((g) => g.node));
+  const filter = el("input", {
+    type: "text", id: `${id}-filter`, maxlength: "100", spellcheck: "false", autocomplete: "off", autocapitalize: "off",
+  });
+  const noMatch = el("span", { class: "muted small", id: `${id}-filter-status`, role: "status" });
+  const find = el("div", { class: "sharing-find" },
+    el("label", { for: filter.id, text: "Filter peers and squads" }), filter, noMatch);
+  const pickedNames = el("p", { class: "small sharing-picked", id: `${id}-picked` });
+  const named = el("div", { class: "sharing-named", role: "group", "aria-label": sharingScopeName("peers") }, find, pickedNames, list);
 
   /** Checkboxes in `box` for `names` and for the `kept` ones the scope names, `kept` checked. */
   const picks = (box, names, kept, mark, none) => {
@@ -166,33 +179,113 @@ function sharingFields(kind, id) {
     personal: Boolean(personal?.checked),
   });
   const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
-  const showNamed = () => {
-    named.hidden = chosen().scope !== "peers";
-  };
   const picked = () => (choices.find((c) => c.input.checked) ?? choices[0]).input;
+  const rows = () => groups.flatMap((g) => [...g.box.querySelectorAll("label")]);
+  const missing = () => {
+    const c = chosen();
+    return c.scope === "peers" && !c.peers.length && !c.squads.length
+      ? "Pick at least one peer or squad, or choose another scope." : "";
+  };
+  /** Shows the rows that match the filter, and those picked whatever it says. */
+  const narrow = () => {
+    const words = filter.value.trim().toLowerCase();
+    let matches = 0;
+    for (const { box, node } of groups) {
+      let shown = 0;
+      for (const row of box.querySelectorAll("label")) {
+        const fits = row.textContent.toLowerCase().includes(words);
+        row.hidden = !fits && !row.querySelector("input").checked;
+        if (fits) matches += 1;
+        if (!row.hidden) shown += 1;
+      }
+      node.hidden = Boolean(words) && !shown;
+    }
+    list.hidden = groups.every((g) => g.node.hidden);
+    const said = words && !matches ? "No peer or squad matches." : "";
+    if (noMatch.textContent !== said) noMatch.textContent = said;
+  };
+  /** Says `text` under the row, in place of the chosen scope's hint, as that scope's description
+   * too; `asks`: it says what is missing. */
+  const tell = (text, asks) => {
+    asking = asks;
+    if (error.textContent !== text) error.textContent = text;
+    for (const row of rows()) {
+      const input = row.querySelector("input");
+      if (asks) {
+        input.setAttribute("aria-invalid", "true");
+        input.setAttribute("aria-describedby", error.id);
+      } else {
+        input.removeAttribute("aria-invalid");
+        input.removeAttribute("aria-describedby");
+      }
+    }
+    // It gets the focus when it hides every pick.
+    if (asks) filter.setAttribute("aria-describedby", error.id);
+    else filter.removeAttribute("aria-describedby");
+    const now = chosen();
+    named.hidden = now.scope !== "peers";
+    for (const c of choices) {
+      const replaced = Boolean(text) && c.scope === now.scope;
+      c.hint.hidden = Boolean(text) || c.scope !== now.scope;
+      c.input.setAttribute("aria-describedby", replaced ? error.id : c.hint.id);
+    }
+    const names = sharingTargets(now);
+    pickedNames.textContent = names.length ? `Picked: ${names.join(", ")}` : "None picked yet";
+  };
 
-  for (const c of choices) c.input.addEventListener("change", showNamed);
+  for (const c of choices) c.input.addEventListener("change", () => { notice.textContent = ""; });
   personal?.addEventListener("change", () => {
+    const was = chosen().scope;
     // Marked personal, it is private, as saving it makes it.
-    if (personal.checked && !filled.personal) for (const c of choices) c.input.checked = c.scope === "private";
-    showNamed();
+    const moves = personal.checked && !filled.personal && was !== "private";
+    if (moves) for (const c of choices) c.input.checked = c.scope === "private";
+    notice.textContent = moves ? `Scope changed from ${sharingScopeName(was)} to ${sharingScopeName("private")}.` : "";
   });
+  // Filtering changes nothing the form saves: it is no edit to its dialog, and Enter sends nothing.
+  filter.addEventListener("input", (e) => {
+    e.stopPropagation();
+    narrow();
+  });
+  filter.addEventListener("change", (e) => e.stopPropagation());
+  filter.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") e.preventDefault();
+  });
+  const scopes = el("fieldset", { class: "field sharing-choices" },
+    el("legend", { text: `Who plan steps may give this ${kind} to` }),
+    el("div", { class: "sharing-row" },
+      el("div", { class: "segmented sharing-scopes" }, ...choices.map((c) => c.row)),
+      personal ? el("label", { class: "check sharing-personal", for: personal.id }, personal, el("span", { text: "Personal" })) : null,
+      personal ? notice : null),
+    el("div", { class: "sharing-said" }, ...choices.map((c) => c.hint), error),
+    personal ? el("p", {
+      class: "muted small", id: `${id}-personal-hint`,
+      text: "A personal topic is private until you give it another scope, and delegated knowledge approvals never share it.",
+    }) : null);
+  for (const node of [scopes, named]) {
+    node.addEventListener("change", () => {
+      const still = asking ? missing() : "";
+      tell(still, Boolean(still));
+      // Unpicked, a row the filter doesn't match goes; the focus it had goes to the filter.
+      const at = document.activeElement;
+      narrow();
+      if (rows().some((row) => row.hidden && row.contains(at))) filter.focus();
+    });
+  }
   return {
-    nodes: [
-      el("fieldset", { class: "field sharing-choices" },
-        el("legend", { text: `Who plan steps may give this ${kind} to` }), ...choices.map((c) => c.row)),
-      named,
-      personal ? el("div", { class: "field" },
-        el("label", { class: "check sharing-choice", for: personal.id }, personal, el("span", { text: "Personal" })),
-        el("p", {
-          class: "muted small", id: `${id}-personal-hint`,
-          text: "A personal topic is private until you give it another scope, and delegated knowledge approvals never share it.",
-        })) : null,
-    ].filter(Boolean),
-    inputs: choices.map((c) => c.input),
+    nodes: [scopes, named],
     chosen,
     picked,
-    firstPick: () => peersBox.querySelector("input") ?? squadsBox.querySelector("input") ?? picked(),
+    say: (text) => tell(text, false),
+    check() {
+      const text = missing();
+      tell(text, Boolean(text));
+      return !text;
+    },
+    firstPick() {
+      const all = rows();
+      if (!all.length) return picked();
+      return all.find((row) => !row.hidden)?.querySelector("input") ?? filter;
+    },
     fill(sharing) {
       filled = sharing;
       for (const c of choices) c.input.checked = c.scope === sharing.scope;
@@ -200,7 +293,11 @@ function sharingFields(kind, id) {
       picks(squadsBox, (state.squads ?? []).filter((s) => !s.built_in).map((s) => s.name), sharing.squads ?? [], "#",
         "No squads of your own yet.");
       if (personal) personal.checked = Boolean(sharing.personal);
-      showNamed();
+      notice.textContent = "";
+      filter.value = "";
+      find.hidden = !rows().length;
+      narrow();
+      tell("", false);
     },
     changes(saved, choice = chosen()) {
       const body = {};
@@ -213,11 +310,6 @@ function sharingFields(kind, id) {
       }
       if (personal && choice.personal !== Boolean(saved.personal)) body.personal = choice.personal;
       return body;
-    },
-    missing() {
-      const c = chosen();
-      return c.scope === "peers" && !c.peers.length && !c.squads.length
-        ? "Pick at least one peer or squad, or choose another scope." : "";
     },
   };
 }
@@ -241,7 +333,6 @@ function sharingForm(kind, name, sharing) {
   let saving = false;
   const now = el("p", { class: "small", id: `${id}-now`, role: "status" });
   const fields = sharingFields(kind, id);
-  const error = el("p", { class: "form-error", id: `${id}-error`, role: "alert" });
   const cancel = el("button", { type: "button", class: "btn small", id: `${id}-cancel`, text: "Cancel" });
   const save = el("button", { type: "submit", class: "btn small primary", id: `${id}-save`, text: "Save sharing" });
   const sync = () => {
@@ -255,22 +346,18 @@ function sharingForm(kind, name, sharing) {
     sync();
   };
 
-  for (const input of fields.inputs) input.addEventListener("change", () => { error.textContent = ""; });
   cancel.addEventListener("click", () => {
-    error.textContent = "";
     fill(saved);
     fields.picked().focus();
   });
   const form = el("form", { class: "sharing-form", novalidate: true, "aria-label": `Sharing of ${kind} ${name}` },
     ...fields.nodes,
-    error,
     el("div", { class: "form-actions" }, cancel, save));
   form.addEventListener("change", sync);
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (save.disabled) return;
-    error.textContent = fields.missing();
-    if (error.textContent) {
+    if (!fields.check()) {
       fields.firstPick().focus();
       return;
     }
@@ -283,7 +370,7 @@ function sharingForm(kind, name, sharing) {
       saved = await putSharing(kind, name, body);
       done = true;
     } catch (err) {
-      error.textContent = err.message;
+      fields.say(err.message);
     }
     saving = false;
     save.textContent = "Save sharing";

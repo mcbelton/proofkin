@@ -155,7 +155,7 @@ where the provider reports them), then:
 - the session's total so far, up to and including that turn.
 
 See [what each turn cost](develop-sessions.md#what-each-turn-cost). The text box has **@** and **#**
-suggestions and **Write / Preview**, as Chat has; Enter sends, Shift+Enter starts a new
+suggestions and **Edit / Preview**, as Chat has; Enter sends, Shift+Enter starts a new
 line. The first message starts the session with the lead you chose. The line above the box
 shows usage and, first, why Send is unavailable while a turn runs, a request waits for
 your answer, or this agent makes a change you approved. Scroll sideways to read the rest

@@ -1728,8 +1728,14 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .md p, .md ul, .md ol { margin: 8px 0; }
 .md ul, .md ol { padding-left: 20px; }
 .md li + li { margin-top: 3px; }
-.md h3, .md h4, .md h5, .md h6 { font-size: 13px; margin: 10px 0 4px; }
-.md code { font-family: var(--mono); font-size: 12px; background: var(--surface-3); padding: 1px 5px; border-radius: 4px; }
+/* # to ####: each level in its own size, wherever Markdown shows, as a preview shows it. */
+.md h3, .md h4, .md h5, .md h6 { margin: 10px 0 4px; line-height: 1.3; }
+.md h3 { font-size: 18px; }
+.md h4 { font-size: 16px; }
+.md h5 { font-size: 14.5px; }
+.md h6 { font-size: 13px; }
+/* No ligatures: --> shows as the characters it is, not as an arrow. */
+.md code { font-family: var(--mono); font-size: 12px; font-variant-ligatures: none; background: var(--surface-3); padding: 1px 5px; border-radius: 4px; }
 .md pre { margin: 8px 0; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: auto; }
 .md pre code { background: none; padding: 0; }
 .md hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
@@ -2231,11 +2237,15 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .idea-preview .plan-problems { margin: 0; max-height: none; overflow: visible; }
 .task.approval .approval-note { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--text); font: inherit; resize: vertical; }
 .task.approval .md-box { margin-top: 8px; }
-/* Write / Preview (md-preview.js): Write | Preview at the top left of a Markdown text box, the
+/* Edit / Preview (md-preview.js): Edit | Preview at the top left of a Markdown text box, the
    current one checked, its preview in the box's place and size, and the box's hint under it.
    Checked differs in more than color (bold, an accent edge); both themes meet WCAG AA. */
 .md-box { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .md-box > textarea { flex: none; width: 100%; }
+/* The text's --> is three characters too (a sign-off's note sets its whole font, above). */
+.md-box > textarea, .task.approval .approval-note { font-variant-ligatures: none; }
+/* A topic's text: 8 lines, then as tall as its text up to a preview's height, then it scrolls. */
+.md-box > .topic-text { field-sizing: content; min-height: calc(8lh + 16px); max-height: 60vh; }
 .input-row > .md-box { flex: 1; }
 .md-switch-bar { display: flex; justify-content: flex-start; }
 .md-switch {
@@ -2250,7 +2260,17 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .md-switch-option[aria-checked="true"], .md-switch-option[aria-checked="true"]:hover {
   background: var(--surface); color: var(--text); border-color: var(--accent); font-weight: 600;
 }
+/* The same switch made of native radios (New topic's source): each fills its option, unseen. */
+.field > .radio-switch { align-self: flex-start; }
+.radio-switch .md-switch-option { position: relative; font-weight: 400; white-space: nowrap; }
+.radio-switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.radio-switch .md-switch-option:has(input:checked) { background: var(--surface); color: var(--text); border-color: var(--accent); font-weight: 600; }
+.radio-switch .md-switch-option:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
 .md-hint, .plan-hint { margin: 0; color: var(--muted); }
+/* The hint, and at the right end of its line what else the box says (a topic's size). */
+.md-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; }
+.md-foot > p { margin: 0; }
+.md-foot > p:last-child { white-space: nowrap; }
 /* An example of a mark is shown whole, never broken across lines. */
 .md-hint code, .plan-hint code { font-family: var(--mono); font-size: 12px; white-space: nowrap; }
 .md-preview {
@@ -2259,9 +2279,10 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 }
 .md-preview:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .md-preview .msg { max-width: 100%; margin: 0; }
-.md-preview-empty { margin: 0; }
+.md-preview-empty, .md-preview-note { margin: 0; }
 @media (forced-colors: active) {
   .md-switch-option[aria-checked="true"] { forced-color-adjust: none; background: Highlight; border-color: Highlight; color: HighlightText; }
+  .radio-switch .md-switch-option:has(input:checked) { forced-color-adjust: none; background: Highlight; border-color: Highlight; color: HighlightText; }
 }
 .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 /* Buttons keep their labels on one line; the row wraps, Reject apart on the right. */
@@ -2644,19 +2665,34 @@ mark.pane-find-mark { background: var(--warn-soft); color: inherit; border-radiu
 .kb-origin { overflow-wrap: anywhere; }
 /* A Microsoft 365 topic its import cut to stay within the size kept. */
 .badge.cut { background: var(--warn-soft); color: var(--warn); }
-/* Sharing scopes (#1551): the run dialog's Sharing box for a topic or skill, its four scopes as
-   choices with what each does, and for Named peers the peers and squads to pick, as chips. */
+/* Sharing scopes (#1551, #4594), in the run dialog's Sharing box and New topic: the four scopes
+   and Personal in one row, what the chosen one does (or the problem) under it, and for Named
+   peers the peers and squads to pick, in a list that scrolls by itself under its filter. */
 .run-sharing { display: flex; flex-direction: column; gap: 6px; flex: none; padding: 0 0 10px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
 .run-sharing h3 { margin: 0; font-size: 13px; }
 .run-sharing p { margin: 0; }
-.sharing, .sharing-form, .sharing-named { display: flex; flex-direction: column; gap: 10px; }
-.sharing-choices { display: flex; flex-direction: column; gap: 6px; }
-.sharing-choice { font-weight: 400; min-height: 24px; }
-.sharing-choice-name { display: block; font-weight: 600; }
+.sharing, .sharing-form { display: flex; flex-direction: column; gap: 10px; }
+.field.sharing-choices { font-weight: 400; }
+.sharing-row, .sharing-find { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.sharing-scopes { flex-wrap: wrap; }
+.sharing-row .check { align-items: center; min-height: 24px; cursor: pointer; }
+.sharing-row .sharing-choice { gap: 6px; padding: 2px 10px; border-radius: 6px; color: var(--muted); }
+.sharing-row .sharing-choice:hover { color: var(--text); }
+.sharing-row .sharing-choice:has(input:checked) { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+.sharing-row .check input { margin-top: 0; }
+.sharing-said .form-error { overflow-wrap: anywhere; }
+.sharing-said .form-error:empty { display: none; }
+.sharing-named { display: flex; flex-direction: column; gap: 6px; }
+.sharing-find { font-size: 13px; }
+.sharing-find input { flex: 0 1 220px; min-width: 0; }
+.sharing-picked { overflow-wrap: anywhere; }
+.sharing-list {
+  display: flex; flex-direction: column; flex: none; gap: 8px; max-height: 148px; overflow-y: auto; overscroll-behavior: contain;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+}
 .sharing-picks { display: flex; flex-wrap: wrap; gap: 4px 14px; }
-.sharing-picks .check { font-weight: 400; align-items: center; min-height: 24px; }
-.sharing-picks .check input { margin-top: 0; }
-.sharing-form .form-error:empty { display: none; }
+.sharing-picks .check { font-weight: 400; align-items: center; min-height: 24px; min-width: 0; overflow-wrap: anywhere; }
+.sharing-picks .check input { flex: none; margin-top: 0; }
 /* A knowledge approval names what it shares by its name, size and hash, never its text. */
 .knowledge-facts { margin: 6px 0; }
 .knowledge-approval .field { margin: 8px 0; }
@@ -3074,10 +3110,24 @@ div.team-sub { display: flex; flex-direction: column; gap: 4px; margin-top: 4px;
 .kb-import-outcome p { margin: 0; }
 /* New topic: its fields, which its result replaces, spaced as the dialog's own. */
 .kb-new-fields { display: flex; flex-direction: column; gap: 12px; }
-#kb-new-from .check { align-items: center; min-height: 24px; }
-#kb-new-from .check input { margin-top: 0; }
+/* Where its text comes from: the three share one place, and the text box keeps its room while
+   another shows, so the dialog's height doesn't change with the source. */
+.kb-new-source { display: grid; }
+.kb-new-source > * { grid-area: 1 / 1; min-width: 0; }
+.kb-new-source > #kb-new-write[hidden] { display: block !important; visibility: hidden; }
+/* A file, dropped on the area or chosen with its button, then shown by its name and size. */
+.file-drop {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; min-width: 0;
+  padding: 16px; border: 1px dashed var(--muted); border-radius: var(--radius-sm); font-weight: 400; text-align: center;
+}
+.file-drop-chosen { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 12px; max-width: 100%; }
+.file-drop-chosen > p { min-width: 0; overflow-wrap: anywhere; }
+.file-drop-chosen > .btn { align-self: center; }
 .kb-new-fields p, #kb-new-sharing p { margin: 0; }
-#kb-new-sharing .form-error:empty { display: none; }
+.kb-new-fields .field-problem { font-weight: 400; overflow-wrap: anywhere; }
+/* How many problems, with a link to each, on the empty error's line: the buttons don't move. */
+.kb-new-problems, .kb-new-problems a { color: var(--danger); }
+.kb-new-problems:not(:empty) ~ .form-error:empty { display: none; }
 /* Edit topic: a guide's fields side by side, and Reload topic beside why the edit was refused. */
 #kb-edit-guide p, #kb-edit-write p, #kb-edit-origin { margin: 0; }
 #kb-edit-guide .form-row > .field { min-width: 0; }
