@@ -135,6 +135,14 @@ assert.deepEqual([dismiss.tag, dismiss.attrs.class, dismiss.attrs.type, dismiss.
   ["button", "btn small", "button", ["Dismiss"]]);
 assert.equal(dismiss.attrs["data-dismiss-proposal"], "1797212003123-0");
 
+// The most tasks a machine runs: each agent stops at its own budget, not at the highest. With w1's
+// 4 slots held to 2, w2, which keeps its budget of 4, adds its 1 slot.
+const held = { enforced: { w1: 4, w2: 4 }, without: [] };
+const two = [["w1", 4], ["w2", 1]].map(([name, slots]) => ({ name, machine: budgeted(held), load: { slots } }));
+assert.equal(vmApi.machineMostTasks(two), 4);
+assert.equal(vmApi.machineMostTasks(two, { machine_tasks: 2 }, ["w1"]), 3);
+assert.equal(vmApi.machineMostTasks([...two].reverse(), { machine_tasks: 2 }, ["w1"]), 3, "in any order");
+
 // Dismiss on the page: it says so while the boss answers, then the proposal leaves every card
 // and focus goes to the machine's next proposal, else its heading. A refusal shows in the
 // boss's words under the button, which keeps focus and the proposal.
@@ -234,7 +242,8 @@ async function applyCases() {
       if (![OFFICE, OFFICE2, BUILD].includes(p.name)) continue;
       Object.assign(p, { machine, load: { running: 0, queued: 0, slots: 2 } });
       p.capacity_proposal = agents.includes(p.name) ? {
-        id: ID, peer: p.name, agents, text: "suggest a machine task budget of 5", evidence, changed: ["tasks on this machine 5"],
+        id: ID, peer: p.name, machine_id: fixture.MACHINES.office, agents,
+        text: "suggest a machine task budget of 5", evidence, changed: ["tasks on this machine 5"],
         limits: { machine_tasks: 5 }, at_ms: now, status: "offered", why: "automatic limits are off", targets, applied_at_ms: null,
       } : null;
     }
@@ -280,6 +289,21 @@ async function applyCases() {
   live().peers.find((p) => p.name === OFFICE2).machine = { id: fixture.MACHINES.laptop };
   win.renderPeers();
   assert.equal(doc.querySelectorAll(".machine-proposal").length, 0);
+  // Nor does one that took it before it moved, or that hasn't named its machine since: it shows
+  // only with the machine it was for, while an agent of the proposal is left there.
+  for (const machine of [{ id: fixture.MACHINES.laptop }, null]) {
+    propose([ready(OFFICE), took(OFFICE2)]);
+    live().peers.find((p) => p.name === OFFICE2).machine = machine;
+    win.renderPeers();
+    assert.equal(cards().length, 1);
+    assert.equal(text(cards()[0].closest(".trust-group").querySelector("h4")), "Machine 0f0f0f0f");
+    const drawn = [...at("#peer-list").querySelectorAll(".machine-proposal")];
+    assert.deepEqual(drawn.map((c) => c.closest(".machine-group").getAttribute("data-machine")), [fixture.MACHINES.office]);
+    propose([took(OFFICE2)]);
+    live().peers.find((p) => p.name === OFFICE2).machine = machine;
+    win.renderPeers();
+    assert.equal(doc.querySelectorAll(".machine-proposal").length, 0);
+  }
   // An agent in the machine's WSL counts apart, held to its own budget of 1, not its host's.
   propose([ready(OFFICE)]);
   for (const p of live().peers.filter((peer) => [OFFICE, OFFICE2, BUILD].includes(peer.name))) {
@@ -378,6 +402,20 @@ async function applyCases() {
   assert.deepEqual(texts(at("#capacity-apply-agents").children).map((t) => t.split(":")[0]), [OFFICE2, BUILD]);
   await click(at("#capacity-apply-cancel"));
 
+  // One that didn't answer and is gone since: the card says so, and Apply… leaves it out.
+  const unanswered = { agent: BUILD, status: "no_answer", why: `${BUILD} did not answer`, command: COMMAND };
+  const unknown = `Not known whether ${BUILD} took it: ${BUILD} did not answer. On its machine, run ${COMMAND}`;
+  const connected = live().peers;
+  propose([ready(OFFICE), unanswered]);
+  live().peers = connected.filter((p) => p.name !== BUILD);
+  win.renderPeers();
+  assert.deepEqual(lines(), [unknown]);
+  await click(buttonOf("Apply…"));
+  assert.deepEqual(texts(at("#capacity-apply-agents").children), [`${OFFICE}: task budget 6 now, 5 after`]);
+  assert.deepEqual(texts(at("#capacity-apply-others-list").children), [unknown]);
+  await click(at("#capacity-apply-cancel"));
+  live().peers = connected;
+
   // One that connects while the dialog says it isn't asked, isn't; Apply… then offers it.
   propose([ready(OFFICE), { agent: OFFICE2, status: "offline", why: `${OFFICE2} is not connected` }]);
   await click(buttonOf("Apply…"));
@@ -413,6 +451,34 @@ async function applyCases() {
   await click(buttonOf("Apply…"));
   assert.equal(text(at("#capacity-apply-error")), "", "opened again, without the error of before");
   await click(at("#capacity-apply-cancel"));
+
+  // The proposal goes while the dialog is open, also after that answer: Cancel goes to its
+  // machine's heading in the list it was opened from, else, the machine gone too, by the list.
+  const both = [ready(OFFICE), ready(OFFICE2)];
+  const box = (list, holds) => at(list).querySelector(`${holds}[data-machine="${fixture.MACHINES.office}"]`);
+  propose(both);
+  await click(buttonOf("Apply…"));
+  await click(submit());
+  assert.equal(text(at("#capacity-apply-error")), outdated);
+  propose([]);
+  await click(at("#capacity-apply-cancel"));
+  focused(box("#trust-list", ".trust-group-proposal").closest(".trust-group").querySelector("h4"), "in the allowlist");
+  propose(both);
+  await click(at(`#capacity-apply-peers-${ID}`));
+  propose([]);
+  await click(at("#capacity-apply-cancel"));
+  focused(box("#peer-list", ".machine-group").querySelector(".machine-name"), "among the connected peers");
+  const { peers: online, trusted: allowed } = live();
+  for (const [place, stays] of [["peers", "#peers-settings-link"], ["allowlist", "#add-peer-btn"]]) {
+    propose(both);
+    await click(at(`#capacity-apply-${place}-${ID}`));
+    Object.assign(live(), { peers: [], trusted: [] });
+    win.renderPeers();
+    await click(at("#capacity-apply-cancel"));
+    focused(at(stays), `${place}, without the machine`);
+    Object.assign(live(), { peers: online, trusted: allowed });
+  }
+  propose(both);
 
   // Dismiss in the allowlist: it leaves both lists, and the focus goes to the machine's heading.
   reply(`POST /api/capacity/proposals/${ID}/dismiss`, { dismissed: ID, agents: 2 });

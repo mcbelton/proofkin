@@ -90,7 +90,7 @@ function rows() {
 
   // The defaults are said once, over the list, with where to choose others; a row repeats none.
   assert.equal(words($("#trust-note")),
-    "New peers of yours get: chat only, Read only, data, 20 tasks an hour, no upgrade, no control.");
+    "New peers of yours get: chat only, Read only, data, 20 tasks an hour (60 once marked as your own), no upgrade, no control.");
   assert.equal(words($('[data-setting="allowlist"] .setting-about')).split("Change…").length, 2, "one intro");
   assert.doesNotMatch(words(list()), /default|20\/h|upgrade|control/i);
   assert.equal(list().querySelectorAll(".trust-details, .trust-origins, .settings-history, [role=menuitem]").length, 0,

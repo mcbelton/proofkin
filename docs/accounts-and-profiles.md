@@ -527,27 +527,30 @@ its dialog listed; without a body, it asks them all. The answer's `targets` has 
 
 | Status | What it means |
 | --- | --- |
-| `ready` | Apply asks this agent. In an answer: it wasn't among the `agents` named, so it wasn't asked. |
+| `ready` | Apply asks this agent. In an answer: it wasn't among the `agents` named, or its connection closed before the request was sent, so it wasn't asked. |
 | `applied` | It took the limits. |
 | `in_effect` | It had them already, or a budget past them, so it wasn't asked. |
 | `offline` | It isn't connected, so it wasn't asked. |
 | `elsewhere` | It runs on another machine now, or hasn't said which yet, so it wasn't asked. |
 | `not_allowed` | It doesn't let this boss change its limits, so it was sent nothing. |
 | `refused` | It refused, for the reason in `why`. |
-| `no_answer` | It didn't say whether it took them. |
+| `no_answer` | It was asked, but didn't say whether it took them, also when it disconnected since. |
 
 An agent that isn't set doesn't stop the others. For one that doesn't let the boss, refused or
 didn't answer, `command` is what sets the limits on its own machine, such as `proofkin agent
 limits --machine-tasks 2 --profile <its profile>`. Each peer's `capacity_proposal` in
 `/api/state` has the same `targets` before anything is applied, so the command is there from
-the start. Applying again asks only the agents that haven't taken the limits.
+the start, and `machine_id`, the machine it is for: an agent that moved to another since doesn't
+bring it to that machine's card. Applying again asks only the agents that haven't taken the
+limits.
 
 The boss changes nothing when the proposal was dismissed or is gone (404), or is out of date
 (409, with the reason): its change is in effect already, it no longer applies, or a newer
-proposal for the machine replaced it. An applied proposal stays on the card for a day, with
-`applied_at_ms` and how it ended at each agent, unless it is dismissed, a newer one replaces
-it or the boss restarts. That doesn't make it last longer for the agents left: once it no
-longer applies there, `out_of_date` says why, and applying it again is refused (409).
+proposal for the machine replaced it, even one that left the card since. An applied proposal
+stays on the card for a day, with `applied_at_ms` and how it ended at each agent, unless it is
+dismissed, a newer one replaces it or the boss restarts. That doesn't make it last longer for
+the agents left: once it no longer applies there, `out_of_date` says why, and applying it again
+is refused (409).
 
 Without the owner asking, the boss applies a proposal only when both of these hold:
 - **Automatic limits** is on. It is off by default; find it in **Settings** under the

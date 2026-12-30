@@ -77,8 +77,8 @@ pub use member_quotas::QuotaStand;
 use offers::OfferListings;
 pub(crate) use offers::{OfferListStatus, OfferListing};
 pub use pause::{PauseSource, PeerPaused};
-pub(crate) use peer_control::LimitsRefused;
 pub use peer_control::describe_status as describe_control_status;
+pub(crate) use peer_control::{LimitsRefused, LimitsUnanswered};
 pub(crate) use peer_upgrade::waited_text;
 pub use peer_upgrade::{
     HeldBy, RESTARTING, RestartWait, Restarting, RunSection, UpgradeActivity, UpgradeDrain,

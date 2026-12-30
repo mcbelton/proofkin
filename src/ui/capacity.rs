@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{ApiError, AppState, bad_request, internal};
-use crate::agent::{Agent, LimitsRefused, PeerInfo};
+use crate::agent::{Agent, LimitsRefused, LimitsUnanswered, PeerInfo};
 use crate::capacity::{
     DISMISSED_MS, Dismissal, Held, LimitProposal, LongCheck, Looks, Observed, Outcome,
 };
@@ -65,6 +65,9 @@ struct State {
     proposed: BTreeMap<String, u64>,
     /// The latest proposal for each peer as its machine's card shows it, while it applies.
     shown: BTreeMap<String, Shown>,
+    /// When each peer last got a proposal of each kind, kept once `shown` no longer has it: an
+    /// older one doesn't apply again when the newer one is in effect.
+    latest: BTreeMap<(String, Kind), u64>,
     /// The moves of machines' work folders looked at, by machine and when it moved: each
     /// gets one look (#2268).
     moves: BTreeSet<(String, u64)>,
@@ -73,6 +76,9 @@ struct State {
     /// The changes the owner dismissed in the last day (#2408).
     dismissed: Vec<Dismissal>,
 }
+
+/// The machine a proposal is for, and whether it sets its task budget and its agent's slots.
+type Kind = (String, bool, bool);
 
 /// A proposal on its machine's card.
 #[derive(Clone)]
@@ -158,15 +164,25 @@ impl State {
 }
 
 impl Shown {
-    /// How `agent` stands now, by `peers`: what Apply… would do there, or did.
+    /// How `agent` stands now, by `peers`: what Apply… would do there, or did. One that didn't
+    /// answer stands so while it is away, or hasn't said which machine it runs on: it was asked.
     fn target(&self, agent: &str, peers: &[PeerInfo]) -> Target {
         let result = self.results.get(agent);
         if let Some(applied) = result.filter(|result| result.status == Standing::Applied) {
             return applied.clone();
         }
         let live = self.live(agent, peers);
+        let away = peers
+            .iter()
+            .find(|peer| peer.name == agent)
+            .is_none_or(|peer| peer.machine.is_none());
         match result {
-            Some(result) if live.status == Standing::Ready => result.clone(),
+            Some(result)
+                if live.status == Standing::Ready
+                    || (away && result.status == Standing::NoAnswer) =>
+            {
+                result.clone()
+            }
             _ => live,
         }
     }
@@ -261,18 +277,20 @@ impl Shown {
             .then_some("its machine stayed under its floors and ceiling for the last hour")
     }
 
-    /// Whether `other` proposes the same limits, whatever their values, for the same machine.
-    fn same_kind(&self, other: &Self) -> bool {
-        self.card.machine == other.card.machine
-            && self.limits.machine_tasks.is_some() == other.limits.machine_tasks.is_some()
-            && self.limits.tasks.is_some() == other.limits.tasks.is_some()
+    /// The same for each proposal of the same limits, whatever their values, for its machine.
+    fn kind(&self) -> Kind {
+        (
+            self.card.machine.clone(),
+            self.limits.machine_tasks.is_some(),
+            self.limits.tasks.is_some(),
+        )
     }
 }
 
 /// What a machine's card shows of a proposal besides what it says (#2408): its `id`, the same
-/// for each of the machine's agents it goes to, the machine (its ID, never shown), those
-/// `agents`, which of the machine's agents enforce a task budget and which run without one,
-/// and whether it lowers the agent's own budget.
+/// for each of the machine's agents it goes to, the machine (its ID, by which the page keeps it
+/// off the card of one an agent moved to), those `agents`, which of the machine's agents enforce
+/// a task budget and which run without one, and whether it lowers the agent's own budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Card {
     id: String,
@@ -323,7 +341,8 @@ impl Reviews {
 
     /// The proposal `id` to apply `now`, or why it can't be: no card shows it (dismissed, or
     /// gone), or it is out of date, as it no longer applies at any agent that shows it, or at any
-    /// left once one took it, or a newer one for its machine replaced it at one of its agents.
+    /// left once one took it, or a newer one for its machine replaced it at one of its agents,
+    /// whether or not a card still shows the newer one.
     fn to_apply(
         &self,
         id: &str,
@@ -348,9 +367,9 @@ impl Reviews {
         };
         let replaced = shown.card.agents.iter().any(|agent| {
             state
-                .shown
-                .get(agent)
-                .is_some_and(|newer| newer.at_ms > shown.at_ms && newer.same_kind(shown))
+                .latest
+                .get(&(agent.clone(), shown.kind()))
+                .is_some_and(|&latest| latest > shown.at_ms)
         });
         if replaced {
             return Err(out_of_date("a newer one for its machine replaced it"));
@@ -399,7 +418,7 @@ impl Reviews {
             }
             !(took.contains(name.as_str())
                 && shown.at_ms <= applied.at_ms
-                && shown.same_kind(applied))
+                && shown.kind() == applied.kind())
         });
         applied_at_ms
     }
@@ -549,6 +568,7 @@ impl Reviews {
         let mut shown = json!({
             "id": card.id,
             "peer": proposal.peer,
+            "machine_id": card.machine,
             "agents": card.agents,
             "enforcing": card.budgets.enforced,
             "without": card.budgets.without,
@@ -565,18 +585,18 @@ impl Reviews {
         }
         let mut state = self.state.lock().unwrap();
         state.proposed.insert(proposal.peer.clone(), now);
-        state.shown.insert(
-            proposal.peer.clone(),
-            Shown {
-                card,
-                limits: proposal.limits,
-                at_ms: now,
-                value: shown,
-                results: BTreeMap::new(),
-                applied_at_ms: None,
-                late: None,
-            },
-        );
+        let shown = Shown {
+            card,
+            limits: proposal.limits,
+            at_ms: now,
+            value: shown,
+            results: BTreeMap::new(),
+            applied_at_ms: None,
+            late: None,
+        };
+        let kind = shown.kind();
+        state.latest.insert((proposal.peer.clone(), kind), now);
+        state.shown.insert(proposal.peer.clone(), shown);
     }
 }
 
@@ -718,7 +738,7 @@ async fn apply_to_agents(
 /// asked or doesn't let this agent; and how that ended.
 async fn ask(agent: &Agent, shown: &Shown, name: &str, peers: &[PeerInfo]) -> Target {
     let target = shown.target(name, peers);
-    if !target.status.asked() {
+    if !target.status.asked() || shown.live(name, peers).status != Standing::Ready {
         return target;
     }
     let Some(peer) = peers.iter().find(|peer| peer.name == name) else {
@@ -732,13 +752,14 @@ async fn ask(agent: &Agent, shown: &Shown, name: &str, peers: &[PeerInfo]) -> Ta
     if error.is::<LimitsRefused>() {
         return shown.stands(name, Standing::Refused, why);
     }
-    // It may have gone away, or taken the limits without its answer arriving.
-    let live = shown.live(name, &agent.peers());
-    if live.status == Standing::Ready {
-        shown.stands(name, Standing::NoAnswer, why)
-    } else {
-        live
+    // It may have taken the limits without its answer arriving, also when it went away since.
+    if error.is::<LimitsUnanswered>() {
+        return shown.stands(name, Standing::NoAnswer, why);
     }
+    // Nothing was sent: it stands as it does now.
+    let mut target = shown.target(name, &agent.peers());
+    target.why = target.why.or(why);
+    target
 }
 
 /// Reviews the peers' capacity every minute while the agent runs. A digital worker doesn't:
@@ -1367,6 +1388,104 @@ mod tests {
         boss.agent.shutdown().await;
     }
 
+    /// Connects a stand-in `name` to `boss` that lets it set its limits and speaks the protocol
+    /// itself: it takes the first request for them, sends them to the receiver returned, and is
+    /// gone without an answer.
+    async fn drops_once_asked(
+        boss: &Boss,
+        name: &str,
+    ) -> tokio::sync::oneshot::Receiver<ResourceLimits> {
+        use crate::protocol::{ALPN, Message, write_message};
+        use tokio::io::AsyncBufReadExt;
+
+        let key = iroh::SecretKey::generate();
+        boss.agent.allow(trusted(name, key.public(), Vec::new()));
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .secret_key(key)
+            .alpns(vec![ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addr = endpoint.addr();
+        let says = [
+            json!({
+                "type": "hello", "name": name, "version": env!("CARGO_PKG_VERSION"),
+                "addr": addr, "capabilities": [],
+            }),
+            json!({
+                "type": "load", "running": 0, "queued": 0, "slots": 2,
+                "machine": {
+                    "id": "6f1c0f5e-3c1a-4c55-9d8e-2f0a7d3b9e11",
+                    "tasks_running": 0, "checks_running": 0, "checks_waiting": 0,
+                },
+            }),
+        ]
+        .map(|message| serde_json::from_value::<Message>(message).unwrap());
+        let (took, taken) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut writer, reader) = conn.accept_bi().await.unwrap();
+            let mut lines = tokio::io::BufReader::new(reader).lines();
+            lines.next_line().await.unwrap().expect("the boss's hello");
+            for message in &says {
+                write_message(&mut writer, message).await.unwrap();
+            }
+            let allows = Message::ControlPermission {
+                allowed: true,
+                scope: Some(ControlScope::default()),
+            };
+            write_message(&mut writer, &allows).await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Ok(Message::LimitsRequest { limits, .. }) = serde_json::from_str(&line) {
+                    endpoint.close().await;
+                    took.send(limits).unwrap();
+                    return;
+                }
+            }
+        });
+        boss.agent.connect(addr).await.unwrap();
+        until("the stand-in reports its machine and grant", || {
+            boss.agent.peers().iter().any(|peer| {
+                peer.name == name && peer.machine.is_some() && crate::capacity::may_set_limits(peer)
+            })
+        })
+        .await;
+        taken
+    }
+
+    /// #4450: an agent that took the request and dropped its connection before it answered may
+    /// have the limits, so it is named as one that didn't answer, not as offline, which says it
+    /// wasn't asked. The card keeps that while it is away and until it names its machine.
+    #[tokio::test]
+    async fn an_agent_that_disconnects_once_asked_is_named_as_not_answering() {
+        let boss = boss().await;
+        let taken = drops_once_asked(&boss, "gone").await;
+        let id = show_budget(&boss, &["gone"]);
+
+        let (status, answer) = boss.post(&apply_path(&id), Value::Null).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(taken.await.unwrap(), budget(2), "it was asked");
+        assert!(boss.agent.peers().is_empty(), "it is gone");
+        let target = &answer["targets"][0];
+        assert_eq!(target["status"], "no_answer", "{answer}");
+        assert!(target["why"].as_str().unwrap().contains("did not answer"));
+        assert!(target["command"].is_string(), "{answer}");
+        assert_eq!(answer["applied_at_ms"], Value::Null);
+        assert_eq!(on_card(&boss, "gone")["targets"], answer["targets"]);
+        let (_, again) = boss.post(&apply_path(&id), Value::Null).await;
+        assert_eq!(again["targets"], answer["targets"]);
+
+        let reviews = &boss.server.shared.capacity;
+        let mut back = [peer("gone", 2, 0, 0)];
+        let elsewhere = reviews.shown("gone", &back);
+        assert_eq!(elsewhere["targets"][0]["status"], "elsewhere");
+        back[0].machine = None;
+        assert_eq!(reviews.shown("gone", &back)["targets"], answer["targets"]);
+        boss.agent.shutdown().await;
+    }
+
     /// #4450: an agent the owner didn't confirm, such as one that was offline when the dialog
     /// opened and is back since, isn't asked, and may be asked later; the one confirmed is set.
     #[tokio::test]
@@ -1555,9 +1674,41 @@ mod tests {
         assert_eq!(refused(&peers, 1, hour), gone);
     }
 
+    /// #4450: a budget of 6 proposed to office and reader, then one of 2 to office, which its
+    /// owner applies there: the newer one leaves the card, but the older one, still on reader's,
+    /// isn't applied once reader is back, as it would raise office's budget again.
+    #[test]
+    fn a_replaced_proposal_is_refused_once_the_newer_one_is_in_effect() {
+        let mut peers = [peer("office", 2, 1, 0), peer("reader", 2, 1, 0)];
+        let reviews = Reviews::default();
+        let show = |agents: &[&str], tasks: u32, at: u64| {
+            let proposals: Vec<_> = agents.iter().map(|a| propose(a, budget(tasks))).collect();
+            let cards = cards(&proposals, &peers, at);
+            let id = cards[0].id.clone();
+            for (proposal, card) in proposals.iter().zip(cards) {
+                reviews.show(proposal, &offered(), card, at);
+            }
+            id
+        };
+        let older = show(&["office", "reader"], 6, NOW);
+        show(&["office"], 2, NOW + 1);
+        peers[0].machine.as_mut().unwrap().task_budget = Some(2);
+        let history = BTreeMap::new();
+        assert!(reviews.retire(&peers[..1], &history, NOW + 2));
+        assert!(reviews.shown("office", &peers).is_null());
+        assert_eq!(reviews.shown("reader", &peers)["id"], older);
+
+        let applied = reviews.to_apply(&older, &peers, &history, NOW + 3);
+        let (status, Json(body)) = applied.err().expect("it is refused");
+        assert_eq!(status, StatusCode::CONFLICT);
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("a newer one for its machine replaced it"));
+    }
+
     /// #4450: a proposal shows as applied for a day from when an agent took it, though it is in
     /// effect and its machine calm, and takes the older one it replaced off that agent's card. An
-    /// agent that moved to another machine since isn't asked.
+    /// agent that moved to another machine since isn't asked; one that took it before it moved
+    /// still did, on the machine the proposal names.
     #[test]
     fn an_applied_proposal_stays_on_the_card_for_a_day() {
         let mut peers = [peer("w1", 2, 1, 0), peer("w2", 2, 1, 0)];
@@ -1595,6 +1746,10 @@ mod tests {
         assert_eq!(card["applied_at_ms"], later);
         assert_eq!(card["targets"][0]["status"], "applied");
         assert_eq!(card["targets"][1]["status"], "in_effect");
+        peers[0].machine.as_mut().unwrap().id = "elsewhere".into();
+        let card = reviews.shown("w2", &peers);
+        assert_eq!(card["targets"][0]["status"], "applied");
+        assert_eq!(card["machine_id"], MACHINE);
         assert!(reviews.retire(&peers, &BTreeMap::new(), last + 1));
     }
 

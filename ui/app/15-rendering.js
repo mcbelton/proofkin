@@ -1660,9 +1660,10 @@ function capacityChanges(limits, agents, peers) {
   });
 }
 
-/** The most tasks `peers` of one machine run at once, with `limits` set at `agents`: those with
- * a task budget stop at the highest of theirs, those without one at their slots, on top. The
- * agents in a WSL count apart from their host's. */
+/** The most tasks `peers` of one machine run at once, with `limits` set at `agents`: each with
+ * a task budget stops once the machine's tasks reach its own, so those with the lowest start
+ * first; those without one stop at their slots, on top. The agents in a WSL count apart from
+ * their host's. */
 function machineMostTasks(peers, limits = {}, agents = []) {
   const homes = new Map();
   for (const p of peers) {
@@ -1670,15 +1671,14 @@ function machineMostTasks(peers, limits = {}, agents = []) {
     const slots = (set ? limits.tasks : null) ?? p.load?.slots ?? 2;
     const budget = (set ? limits.machine_tasks : null) ?? peerTaskBudget(p);
     const key = p.machine?.joined_from ?? "";
-    if (!homes.has(key)) homes.set(key, { held: 0, budget: 0, free: 0 });
+    if (!homes.has(key)) homes.set(key, { held: [], free: 0 });
     const home = homes.get(key);
     if (budget === null) home.free += slots;
-    else {
-      home.held += slots;
-      home.budget = Math.max(home.budget, budget);
-    }
+    else home.held.push({ slots, budget });
   }
-  return [...homes.values()].reduce((sum, h) => sum + Math.min(h.held, h.budget) + h.free, 0);
+  const most = (held) => held.sort((a, b) => a.budget - b.budget)
+    .reduce((running, { slots, budget }) => Math.min(running + slots, budget), 0);
+  return [...homes.values()].reduce((sum, h) => sum + most(h.held) + h.free, 0);
 }
 
 /** What a proposal's `limits` cost machine `id` of `peers` once set at `agents` (#4450): "The
@@ -1705,7 +1705,7 @@ function capacityStanding(target) {
     no_answer: `Not known whether ${agent} took it: ${why}`,
     ready: null,
   }[target.status];
-  return said === null ? null : { status: target.status, said: said ?? why, command: target.command ?? null };
+  return said === null ? null : { agent: target.agent, status: target.status, said: said ?? why, command: target.command ?? null };
 }
 
 /** What Apply… does or did with `proposal` on machine `id` of `peers` (#4450): the agents it
@@ -1718,12 +1718,14 @@ function capacityApplyState(proposal, peers, id) {
   const known = typeof limits.machine_tasks === "number" || typeof limits.tasks === "number";
   const left = targets.filter(capacityAsks).map((t) => t.agent);
   const late = (left.length && proposal.out_of_date) || null;
-  const asked = known && !late ? left : [];
+  // One that didn't answer and went away since can't be asked again before it is back.
+  const asked = known && !late ? left.filter((agent) => peers.some((p) => p.name === agent)) : [];
   const took = targets.filter((t) => t.status === "applied").map((t) => t.agent);
   const applied = took.length > 0 && !left.length;
   const priced = asked.length ? asked : targets.filter((t) => t.status === "not_allowed").map((t) => t.agent);
   return {
     machine: id ? `Machine ${id.slice(0, 8)}` : null,
+    machine_id: id,
     changes: capacityChanges(limits, asked, peers),
     late: late && `Out of date for ${namesInWords(left.map(peerShown))}: ${late}`,
     cost: known && id && !applied && !late && priced.length ? capacityCost(limits, priced, peers, id) : null,
@@ -1735,10 +1737,12 @@ function capacityApplyState(proposal, peers, id) {
 /** The boss's latest capacity proposals for `peers` (#1114) of machine `id`, as its review left
  * them: one for each change (its id, the same on each agent's card, #2408), the agents it goes
  * to, what it suggests, its evidence, the limits it changes, what became of it at each agent
- * and what Apply… does (#4450). One for the machine an agent left shows only there. */
+ * and what Apply… does (#4450). One for the machine an agent left shows only there, also where
+ * the agent took it before it left. */
 function machineProposals(peers, id = null) {
   const shown = new Map();
-  const left = (p) => (p.capacity_proposal.targets ?? []).some((t) => t.agent === p.name && t.status === "elsewhere");
+  const left = ({ name, capacity_proposal: { machine_id: machine, targets } }) => (machine && machine !== id)
+    || (targets ?? []).some((t) => t.agent === name && t.status === "elsewhere");
   for (const p of peers.filter((peer) => peer.capacity_proposal && !left(peer))) {
     const proposal = p.capacity_proposal;
     // Where the owner applied it, what the review did before no longer says how it stands.
@@ -1817,7 +1821,9 @@ function openCapacityApply(proposal, place) {
   prepareDialog("#capacity-apply-dialog");
   // Closed while it applied another proposal, its button still says so.
   capacityApply?.restore?.();
-  capacityApply = { id: proposal.id, place, agents: proposal.changes.map((c) => c.agent), restore: null };
+  capacityApply = {
+    id: proposal.id, place, machine: proposal.machine_id ?? "", agents: proposal.changes.map((c) => c.agent), restore: null,
+  };
   const agents = namesInWords(proposal.agents);
   const limit = (n) => (n === null ? "none" : n);
   $("#capacity-apply-h").textContent = `Apply the capacity proposal for ${proposal.machine ?? agents}?`;
@@ -1827,7 +1833,7 @@ function openCapacityApply(proposal, place) {
     el("li", { text: `${peerShown(agent)}: ${what} ${limit(now)} now, ${after} after` })));
   $("#capacity-apply-cost").textContent = proposal.cost ?? "";
   // One that refused or didn't answer before is asked again: it is in the list above.
-  const others = proposal.standings.filter((s) => !capacityAsks(s));
+  const others = proposal.standings.filter((s) => !proposal.changes.some((c) => c.agent === s.agent));
   $("#capacity-apply-others").hidden = !others.length;
   $("#capacity-apply-others-list").replaceChildren(...others.map(capacityStandingItem));
   $("#capacity-apply-error").textContent = "";
@@ -1879,15 +1885,25 @@ async function submitCapacityApply(e) {
 }
 
 /** Focuses the Apply… button of proposal `id` in the list `place`, else its card, else, the
- * proposal gone, nothing. */
-function focusCapacityProposal({ id, place }) {
+ * proposal gone, the heading of its `machine`, else, that gone too, what stays by the list. */
+function focusCapacityProposal({ id, place, machine }) {
   (document.getElementById(`capacity-apply-${place}-${id}`)
-    ?? document.getElementById(`capacity-proposal-${place}-${id}`))?.focus();
+    ?? document.getElementById(`capacity-proposal-${place}-${id}`)
+    ?? capacityHeading(machine, place)
+    ?? $(place === "allowlist" ? "#add-peer-btn" : "#peers-settings-link")).focus();
 }
 
 /** What holds a machine's capacity proposals in the list `place`. */
 function capacityBox(place) {
   return place === "allowlist" ? ".trust-group-proposal" : ".machine-group";
+}
+
+/** The heading of machine `machine` (its ID, "" for none reported) in the list `place`, null once
+ * the list doesn't show it. */
+function capacityHeading(machine, place) {
+  const box = [...document.querySelectorAll(`${capacityBox(place)}[data-machine]`)]
+    .find((group) => group.getAttribute("data-machine") === machine);
+  return (place === "allowlist" ? box?.closest(".trust-group").querySelector("h4") : box?.querySelector(".machine-name")) ?? null;
 }
 
 /** The Dismiss button of capacity proposal `id` as the list `place` shows it now, if it does. */
@@ -1926,12 +1942,8 @@ async function dismissCapacityProposal(id, place = "peers") {
     capacityDismissButton(id, place)?.focus();
     return;
   }
-  const box = machine === null ? null : [...document.querySelectorAll(`${capacityBox(place)}[data-machine]`)]
-    .find((group) => group.getAttribute("data-machine") === machine);
-  const heading = place === "allowlist" ? box?.closest(".trust-group").querySelector("h4") : box?.querySelector(".machine-name");
   const next = neighbour ? capacityDismissButton(neighbour, place) : null;
-  if (next) next.focus();
-  else heading?.focus();
+  (next ?? capacityHeading(machine, place))?.focus();
 }
 
 /** A machine's last hour before `nowMs` as small charts of processor use, memory in use and

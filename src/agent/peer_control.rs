@@ -173,6 +173,23 @@ impl std::fmt::Display for LimitsRefused {
 
 impl std::error::Error for LimitsRefused {}
 
+/// A limits request that was sent to its peer, by this name, without an answer: the peer may
+/// have taken the limits. Any other error but [`LimitsRefused`] means that nothing was sent.
+#[derive(Debug)]
+pub(crate) struct LimitsUnanswered(String);
+
+impl std::fmt::Display for LimitsUnanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} did not answer (an older release doesn't take limits requests)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for LimitsUnanswered {}
+
 struct Request {
     peer: EndpointId,
     name: String,
@@ -503,7 +520,7 @@ impl Agent {
             .remove(&(id, request_id));
         match answer {
             Ok(Ok(result)) => result.map_err(|reason| LimitsRefused(reason).into()),
-            _ => bail!("{name} did not answer (an older release doesn't take limits requests)"),
+            _ => Err(LimitsUnanswered(name).into()),
         }
     }
 
