@@ -37,7 +37,9 @@
 //!   didn't pass, once the issue each step was for (the run's `track: #N`, else every issue of
 //!   the run's work) was closed as completed, naming the plan that did their work; a plan that
 //!   leaves an issue open supersedes nothing on it (#2975, see [`superseded_runs`] and
-//!   [`close_superseded`]).
+//!   [`close_superseded`]). When a run ended without finishing, nothing resumes it and every
+//!   issue it worked on is closed, whoever closed it, the issues that run made close as not
+//!   planned (#4674, see [`closed_work`]).
 //!   The
 //!   issue of a run that passed stays open while some of its sub-issues are (waiting for pull
 //!   requests, or other work) and is closed by [`Tracker::settle`] once all of them are. Only
@@ -128,6 +130,7 @@ mod board;
 mod boards;
 mod cache;
 mod cleanup;
+mod closed_work;
 mod comments;
 mod continuations;
 mod filing;
@@ -161,6 +164,8 @@ pub use boards::{
 pub(crate) use boards::{link_pull_request, work_item_text};
 pub use cache::{BoardLink, CacheKey, CacheTiming, CachedItems, Connect, ItemCache, item_cache};
 pub use cleanup::{Cleaned, clean_up};
+pub use closed_work::{ClosedWork, close_what_ended};
+pub(crate) use closed_work::{close_ended_run, close_ended_runs};
 use comments::{
     cell, clip, default_title, defused, done_comment, evidence_line, failed_comment, fenced,
     issue_refs, plural, pull_result, run_body, run_comment, runs_on, safe, step_body, step_title,
@@ -849,6 +854,25 @@ pub struct TrackedRun {
     /// reopened each before the run worked on it. Any later one is a person's.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accepted_reopens: BTreeMap<String, String>,
+    /// The issues the run itself made, noted as GitHub made each: its own issue and its steps',
+    /// with those the run it resumes made; in Azure Boards its work item, if it made one, and its
+    /// Tasks. Neither an issue a plan names, nor a step issue taken
+    /// over from an earlier run or found by its text after GitHub didn't answer, nor an issue
+    /// that continues a full one. Runs saved before #4674 have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<IssueRef>,
+    /// The GitHub node ID of each of `made`, by its URL: an issue that has the number of one now
+    /// but another ID, as in a repository made again under the same name, isn't the run's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub made_ids: BTreeMap<String, String>,
+    /// The Tasks of `made` in Azure Boards that the run closed as done, by URL: one that is open
+    /// again was reopened by a person.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done_tasks: Vec<String>,
+    /// What closing `made` as not planned came to, once the run ended without finishing and the
+    /// issues it worked on were closed (see [`closed_work`]). None until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_work: Option<ClosedWork>,
 }
 
 /// The step issues a tracked run still has to make once GitHub's limit for creating content
@@ -1029,6 +1053,21 @@ impl From<&Issue> for StepIssue {
     }
 }
 
+/// The issues GitHub made for a run, and their node IDs by URL (see [`TrackedRun::made`]).
+#[derive(Clone, Default)]
+struct Made {
+    issues: Vec<IssueRef>,
+    ids: BTreeMap<String, String>,
+}
+
+impl Made {
+    fn note(&mut self, issue: &Issue) {
+        let issue = StepIssue::from(issue);
+        self.issues.push(issue.reference());
+        self.ids.insert(issue.url, issue.id);
+    }
+}
+
 /// A run being tracked.
 struct Run {
     tracker: Tracker,
@@ -1047,6 +1086,8 @@ struct Run {
     /// The full issue the run's issue continues (see [`TrackedRun::continues`]).
     continues: Option<u64>,
     steps: BTreeMap<String, StepIssue>,
+    /// The issues it made itself.
+    made: Made,
     problems: Vec<String>,
     /// Each step's last status and agent on the board.
     last: HashMap<String, (Status, String)>,
@@ -1244,6 +1285,14 @@ fn step_marker(step: &str) -> String {
 /// the step's marker and names the run, as each step issue's body does (see [`step_body`]).
 fn made_for_step(issue: &Issue, run_id: &str, step: &str) -> bool {
     issue.body.contains(&step_marker(step)) && issue.body.contains(&format!("run `{run_id}`"))
+}
+
+/// The run a step issue's text (`body`) is of, as its first words name it (see [`step_body`]):
+/// the one that made it, or the last that took it over. None once a person rewrote them.
+fn run_of_step_issue(body: &str) -> Option<&str> {
+    let mut lines = body.lines().filter(|line| line.starts_with("Step `"));
+    let (_, rest) = lines.find_map(|line| line.split_once("run `"))?;
+    Some(rest.split_once('`')?.0)
 }
 
 /// The start of the marker in the body of a run's issue that a run made (see [`run_body`]).

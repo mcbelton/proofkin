@@ -1407,6 +1407,32 @@ When a run is tracked:
   are. It is recorded in
   the profile's `tracker-cleanups.json` once it ran with no problem; after a problem, the
   next sync tries again.
+- **a run that ended without finishing** (cancelled or failed) leaves its run issue and its
+  unfinished steps' issues open, back to do, so the run can be resumed. That holds while an
+  issue it worked on, the one `track: #N` names or one a step names with `issue=#N`, is open.
+  Once all of them are closed (#4674), by anyone and for any reason, nobody will do what the
+  run left, and the agent closes as not planned the issues the run itself created, its own run
+  issue if it made one and its step issues, and moves them to *Done* on the board when they are
+  on it. It holds in either order: the issue closed before the run was cancelled, or long
+  after, as each tracker check looks again.
+  - One comment on the run's issue says why and names the closed issue and the issues it
+    closed (*Plan 136 … ended without finishing, and the issue it worked on, #10, is closed, so
+    what it left won't be done. The issues it made for that are closed as not planned: #11,
+    #12.*).
+  - A run that is being resumed, or waits to be, by itself or as you queued it, is left alone,
+    and so is an issue another plan running in the agent works on, or an ended one that didn't
+    finish named as its work. A step issue a later run took over waits for that run's issues to
+    close too.
+  - Only issues the run itself created close. An issue a person opened, the `track: #N` issue
+    and one a step works on with `issue=#N` never do. A run with no issue of its own, one whose
+    plan named no issue and one saved before the release with #4674 keep their issues open.
+  - Resuming the run afterwards reopens its run issue at once and each step's issue as the
+    step runs again, as a resume does without this. The end of the resumed run decides
+    again.
+
+  [A stopped run whose issue is closed](troubleshooting.md#a-stopped-run-whose-issue-is-closed)
+  has the details. A run tracked in Azure Boards follows the same rule for its Tasks, with
+  differences ([Closing what a stopped run left](azure-devops.md#closing-what-a-stopped-run-left)).
 - **new issues go on the board** by themselves: each time the tracker looks (every 10
   minutes in a running agent, and **Check now** or `tracker sync`), the open issues filed in
   its repository since the last look go on its board as *Todo* (or *Ready*), including those
@@ -1428,7 +1454,7 @@ proofkin tracker link acme/shop --project https://github.com/users/alice/project
 proofkin tracker status --profile boss   # the board's statuses, or why it isn't updated
 proofkin tracker items --profile boss    # what is on the board, by status, with agents and pull requests
 proofkin tracker add --open --closed --profile boss   # put the repository's existing issues and pull requests on the board
-proofkin tracker sync --profile boss     # close run issues whose pull requests have all merged, put new issues on the board
+proofkin tracker sync --profile boss     # close run issues whose pull requests have all merged and what stopped runs left of closed work, put new issues on the board
 ```
 
 <a id="a-tracker-for-tasks"></a>

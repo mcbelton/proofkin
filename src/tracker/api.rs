@@ -23,6 +23,12 @@ pub trait Api: Send + Sync {
         &super::WORKING
     }
 
+    /// The account it calls GitHub with, to ask once for what several trackers of one account
+    /// need; none: it isn't known to be the account of any other API.
+    fn account(&self) -> Option<&GithubCredentials> {
+        None
+    }
+
     /// The API with the account the issues of `repo`, another repository on the same host, are
     /// reached with, when that is another account than this one's. An error when none is
     /// connected to it: this one's account never stands in for it.
@@ -263,6 +269,10 @@ impl Api for GhApi {
 
     fn pacer(&self) -> Option<Arc<Pacer>> {
         Some(pace::for_account(&self.creds.host, &self.creds.user))
+    }
+
+    fn account(&self) -> Option<&GithubCredentials> {
+        Some(&self.creds)
     }
 
     async fn of_repo(&self, repo: &str) -> Result<Option<Arc<dyn Api>>> {
