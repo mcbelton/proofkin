@@ -106,7 +106,7 @@ pub use scope::{
     compaction_refusal as compaction_repair_refusal, lessons_branch,
     line_rules as repair_line_rules, refusal as repair_refusal, skill_file,
 };
-pub(crate) use takeover::{Followed, Known, stand_back, takeover_due};
+pub(crate) use takeover::{Followed, Known, drop_untended, stand_back, takeover_due};
 pub use takeover::{LeftTo, Opened, OpenedBy};
 
 /// The longest error line a fact keeps, in characters: redacted first, then cut.
@@ -2237,10 +2237,14 @@ impl Tended {
         let mut read = repos.is_ok();
         let mut tended = BTreeSet::new();
         let mut compactions = Vec::new();
+        let mut ending = false;
         for repo in repos.unwrap_or_default().repos {
             match Store::read(&profile.dir, &repo) {
                 Ok(store) => {
-                    compactions.extend(Known::of(&repo, &store));
+                    // One that began before lessons went off: its end may change no file.
+                    let looking = store.off && proposals::try_tending(profile, &repo).is_none();
+                    ending |= looking;
+                    compactions.extend(Known::of(&repo, &store, looking));
                     if store.tends() {
                         tended.insert(Store::of(&repo));
                     }
@@ -2252,7 +2256,7 @@ impl Tended {
         if read {
             self.compactions = Some(compactions);
         }
-        self.seen = read.then_some(files);
+        self.seen = (read && !ending).then_some(files);
         &self.repos
     }
 
@@ -2980,6 +2984,21 @@ pub(crate) mod tests {
             on_ask: false,
         };
         Store::update(&profile.dir, &repo, |store| store.pull = Some(pull)).unwrap();
+    }
+
+    /// `profile`'s agent left its open compaction to boss `id`, for its takeover `taken`.
+    pub(crate) fn leaves(profile: &Profile, id: &str, taken: u64) {
+        let repo = link(profile, &profile.dir);
+        let boss = LeftTo {
+            name: "boss".into(),
+            id: id.into(),
+            taken,
+            disowned: false,
+        };
+        Store::update(&profile.dir, &repo, |store| {
+            store.pull.as_mut().unwrap().left_to = Some(boss)
+        })
+        .unwrap();
     }
 
     /// The id of the boss that `profile`'s agent leaves its open compaction to.

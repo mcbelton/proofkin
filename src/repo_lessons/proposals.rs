@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use super::compaction::{self, At, CompactionFailures, Matched, REVIEW, Unfollowed, Whose};
 use super::merge::{self, Following, MergeMode};
 use super::repair::{Answer, Repair, RepairAsk, RepairMode, Workers};
-use super::takeover::{self, LeftTo, OpenedBy, takeover_due};
+use super::takeover::{self, LeftTo, OpenedBy, drop_untended, takeover_due};
 use super::{
     Account, Cited, Github, Lesson, Store, development_skill, ensure_commit, git, line, same, says,
     words,
@@ -219,7 +219,8 @@ pub struct OpenPull {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_decline: bool,
     /// The owner can have the boss follow this compaction, which it only watches, from its
-    /// branch's head (#4460): the boss recorded that it pushed the branch.
+    /// branch's head (#4460): the boss recorded that it pushed the branch. So can they one left
+    /// to a boss that they no longer mark as their own (#4732).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub can_follow: bool,
     /// Why the boss only watches this open compaction instead of following it (#4460): none
@@ -307,8 +308,9 @@ pub fn set_on(profile: &Profile, repo: &Repo, on: bool, by: &By, from: &str) -> 
     let changed = Store::update(&profile.dir, repo, |store| {
         let changed = store.off == on;
         store.off = !on;
-        // Off, its peers no longer hear that the boss follows it, and the one that opened it
-        // goes on with it: on again, that one has to leave it again first.
+        // Off, its peers no longer hear that the boss follows it, once its look and its repair
+        // round ended, and the one that opened it goes on with it: on again, that one has to
+        // leave it again first.
         let peer = store.pull.as_mut().and_then(|pull| pull.opened_by.as_mut());
         if changed && let Some(peer) = peer {
             peer.again();
@@ -394,7 +396,9 @@ fn listing_at(profile: &Profile, repo: &Repo, now: u64) -> Result<Listing> {
                 at_unix: pull.at_unix,
                 compaction: pull.compaction,
                 can_decline: !store.off && foreign,
-                can_follow: !store.off && foreign && own_branch && !following.merged,
+                can_follow: !store.off
+                    && !following.merged
+                    && (foreign && own_branch || pull.left_to_disowned()),
                 unfollowed,
                 own_branch,
                 opened_by: pull.opened_by.as_ref().map(|peer| peer.name.clone()),
@@ -798,19 +802,16 @@ impl Store {
         if !self.tends() {
             return false;
         }
-        // While its boss makes the room, this agent's own failed attempts hold nothing back.
         let compacts = !super::left_to_boss(profile, repo);
         // Looking for a lost pull request isn't another attempt: it doesn't wait. Nor is looking
         // whether the skill that couldn't be compacted has changed.
         if self.compaction.is_opening() || (compacts && self.compaction.look_due(now)) {
             return true;
         }
-        if compacts && now < self.compaction.retry_at {
-            return false;
-        }
+        // Only the next compaction waits out the failed ones, not the lessons that still fit.
         due(&self.lessons, now)
             || (self.compaction.flush_after.is_some() && !self.lessons.is_empty())
-            || (compacts && self.compaction.due(repo, now))
+            || (compacts && now >= self.compaction.retry_at && self.compaction.due(repo, now))
     }
 }
 
@@ -830,6 +831,15 @@ pub async fn tend_all(
     let Ok(repos) = RepoStore::load(&profile.repos_path()) else {
         return;
     };
+    for repo in &repos.repos {
+        if let Some(Err(error)) = workers.map(|workers| drop_untended(profile, repo, workers)) {
+            failed(format!(
+                "{}: couldn't drop a lessons compaction it doesn't follow: {}",
+                repo.slug,
+                line(&format!("{error:#}"))
+            ));
+        }
+    }
     if !pending_in(profile, &repos, now)
         && !(repos.repos.iter()).any(|repo| says_so(profile, repo, workers))
     {
@@ -1050,7 +1060,10 @@ pub(super) async fn tend_scoped(
         Tend::Pull(number) if store.pull.as_ref().is_none_or(|pull| pull.number != number) => {
             return Ok((Vec::new(), None));
         }
-        Tend::Named if store.off => return Ok((Vec::new(), None)),
+        Tend::Named if store.off => {
+            takeover::end_round(profile, repo, &store, workers, now)?;
+            return Ok((Vec::new(), None));
+        }
         Tend::All(_) | Tend::Draft | Tend::Pull(_) | Tend::Named => (store.merge, None),
         Tend::Repair(number, ask) => (store.merge, Some((number, ask))),
     };
@@ -1452,7 +1465,7 @@ async fn follow_with(
 ) -> Result<String> {
     let _one = tending(profile, repo).await;
     let Some(pull) = super::open_pull(profile, repo)?
-        .filter(|pull| pull.foreign_compaction() && pull.url == url)
+        .filter(|pull| (pull.foreign_compaction() || pull.left_to_disowned()) && pull.url == url)
     else {
         bail!("{url} isn't a lessons compaction the boss only watches");
     };
@@ -1721,7 +1734,7 @@ pub(super) fn cites(line: &str, lesson: &Lesson) -> bool {
 }
 
 /// Proposes what is due (see [`propose_due`]), and counts a compaction that fails, so that the
-/// next one waits longer (#4732).
+/// next one waits longer (#4732). The waiting lessons that still fit are then proposed at once.
 async fn propose(
     executor: Option<&dyn Executor>,
     github: &dyn Github,
@@ -1731,22 +1744,36 @@ async fn propose(
     now: u64,
 ) -> Result<Option<String>> {
     let mut attempted = false;
-    let done = propose_due(executor, github, profile, repo, by, now, &mut attempted).await;
-    if let Err(error) = &done
-        && attempted
-    {
-        let why = line(&format!("{error:#}"));
-        Store::update(&profile.dir, repo, |store| {
-            store.compaction.attempt_failed(why)
-        })
-        .with_context(|| format!("couldn't count this failed compaction: {error:#}"))?;
+    let compacts = Some(&mut attempted);
+    let error = match propose_due(executor, github, profile, repo, by, now, compacts).await {
+        Err(error) if attempted => error,
+        done => return done,
+    };
+    let why = line(&format!("{error:#}"));
+    let opening = Store::update(&profile.dir, repo, |store| {
+        store.compaction.attempt_failed(why.clone());
+        store.compaction.is_opening()
+    })
+    .with_context(|| format!("couldn't count this failed compaction: {error:#}"))?;
+    // GitHub may yet show its pull request.
+    if opening {
+        return Err(error);
     }
-    done
+    match propose_due(None, github, profile, repo, by, now, None).await {
+        Ok(Some(said)) => Ok(Some(format!(
+            "{}: couldn't compact its development skill: {why}. {said}",
+            repo.slug
+        ))),
+        Ok(None) => Err(error),
+        Err(lessons) => Err(error.context(format!(
+            "couldn't propose the waiting lessons either: {lessons:#}"
+        ))),
+    }
 }
 
 /// Open a compaction or a batch of new lessons on the latest base. A compaction
 /// neither consumes nor rejects any waiting lessons. `attempted` is as for
-/// [`compaction::draft`].
+/// [`compaction::draft`]; without it, only lessons are proposed.
 async fn propose_due(
     executor: Option<&dyn Executor>,
     github: &dyn Github,
@@ -1754,7 +1781,7 @@ async fn propose_due(
     repo: &Repo,
     by: &By,
     now: u64,
-    attempted: &mut bool,
+    attempted: Option<&mut bool>,
 ) -> Result<Option<String>> {
     let store = Store::read(&profile.dir, repo)?;
     if store.off || store.pull.is_some() || !store.draft_due(profile, repo, now) {
@@ -1789,12 +1816,15 @@ async fn propose_due(
     if let Some(notice) = compaction::existing(github, profile, repo, &skill, &base).await? {
         return Ok(Some(notice));
     }
-    // While its boss makes the room, its own lessons don't wait out its failed attempts, unless
-    // GitHub may yet show the pull request of the last one.
+    // The lessons that still fit don't wait out the failed attempts, unless GitHub may yet show
+    // the pull request of the last one.
     let left = super::left_to_boss(profile, repo);
-    if now < store.compaction.retry_at && (!left || store.compaction.is_opening()) {
+    let waits = now < store.compaction.retry_at;
+    if waits && store.compaction.is_opening() {
         return Ok(None);
     }
+    // The next compaction may make room for a lesson that doesn't fit: nothing to say of it.
+    let quiet = !left && (waits || attempted.is_none());
     // A decline delays another compaction, not ordinary lessons that still fit.
     let draft = if store.compaction.flush_after.is_some() || store.compaction.waiting(now) {
         None
@@ -1805,11 +1835,13 @@ async fn propose_due(
             })?;
         }
         None
-    } else {
+    } else if let Some(attempted) = attempted.filter(|_| !waits) {
         Box::pin(compaction::draft(
             executor, profile, repo, &base, &skill, now, attempted,
         ))
         .await?
+    } else {
+        None
     };
     let compaction = draft.is_some();
     let (content, chosen, left_out, warning, title, body) = if let Some(draft) = draft {
@@ -1851,6 +1883,9 @@ async fn propose_due(
                 Store::update(&profile.dir, repo, |store| {
                     store.compaction.flush_after = None
                 })?;
+            }
+            if quiet {
+                return Ok(None);
             }
             let said = format!(
                 "{}: no lessons proposed for {}{warning}",
@@ -3132,6 +3167,58 @@ pub(super) mod tests {
         assert_eq!(compaction.retry_at, 0);
     }
 
+    /// #4732: a failed compaction holds back no lesson that still fits: its lessons pull request
+    /// opens in the same look, or later in the wait for the next attempt. One that doesn't fit
+    /// waits on, and nothing is said of it at each look.
+    #[tokio::test]
+    async fn a_failed_compaction_holds_back_no_lesson_that_still_fits() {
+        for same_look in [true, false] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            // Room for one of LOCK and WINDOWS but not both.
+            let (github, _) = full_skill(&mut g, 65_400, 52_428).await;
+            let at = if same_look { now } else { now + 60 };
+            if !same_look {
+                fail_in_a_row(&g, &github, 1, now).await;
+            }
+            Store::update(&g.profile.dir, &g.repo, |store| {
+                store.lessons = vec![waiting(1, LOCK, at - WEEK), waiting(2, WINDOWS, at - WEEK)];
+            })
+            .unwrap();
+            let look = async |answers: &[String], at| {
+                let model = Scripted::new(answers);
+                let scope = Tend::All(Some(&model));
+                let done =
+                    tend_scoped(&github, None, &g.profile, &g.repo, &boss(), scope, at).await;
+                (done.unwrap().0.join("; "), model.asked().len())
+            };
+            let malformed = ["{".to_owned()];
+            let answers = if same_look { &malformed[..] } else { &[] };
+            let (said, asked) = look(answers, at).await;
+            assert_eq!(asked, answers.len(), "{said}");
+            let failed = said.contains("didn't return a complete compaction");
+            assert_eq!(failed, same_look, "{said}");
+            assert!(said.contains("it adds 1 development lesson"), "{said}");
+            let opened = github.opened();
+            assert_eq!(opened.len(), 1);
+            let proposed = skill_at(&g, &opened[0].commit).await;
+            assert!(proposed.contains(LOCK) && !proposed.contains(WINDOWS));
+            let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+            assert_eq!(store.lessons, [waiting(2, WINDOWS, at - WEEK)]);
+            assert_eq!(store.compaction.failures().unwrap().failed, 1);
+
+            let long = format!("{}{WINDOWS}", "Check the whole report. ".repeat(20));
+            Store::update(&g.profile.dir, &g.repo, |store| {
+                store.pull = None;
+                store.lessons = vec![waiting(2, &long, at - WEEK)];
+            })
+            .unwrap();
+            assert_eq!(look(&[], at + 1).await, (String::new(), 0));
+            assert_eq!(github.opened().len(), 1);
+            assert_eq!(lessons(&g.profile, &g.repo).unwrap().len(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn an_open_compaction_queues_even_lessons_that_only_fit_after_it_merges() {
         let mut g = gathering().await;
@@ -3697,10 +3784,10 @@ pub(super) mod tests {
         assert!(opened[1].title.starts_with("Compact "), "{opened:?}");
     }
 
-    /// #4732: a worker whose own compactions failed doesn't wait them out while its connected
-    /// boss tends the repository: it proposes its own lesson, looks for nothing without one, and
-    /// its web UI promises no next attempt. A boss that only has the repository linked makes no
-    /// room, so there the worker waits.
+    /// #4732: a worker whose own compactions failed doesn't try again while its connected boss
+    /// tends the repository: it looks for nothing without a lesson, and its web UI promises no
+    /// next attempt. A boss that only has the repository linked makes no room, so there the
+    /// worker tries again. Its own lesson, which fits, waits for neither.
     #[tokio::test]
     async fn a_workers_failed_compactions_hold_back_no_lesson_while_its_boss_makes_the_room() {
         for tends in [false, true] {
@@ -3724,7 +3811,7 @@ pub(super) mod tests {
             let model = Scripted::new(&[]);
             look_after_run(&g, &github, &model, now).await;
             let opened = github.opened();
-            assert_eq!(opened.len(), usize::from(tends), "{opened:?}");
+            assert_eq!(opened.len(), 1, "{opened:?}");
             for pull in opened {
                 assert!(pull.title.starts_with("Add 1 development lesson "));
             }
@@ -4456,6 +4543,56 @@ pub(super) mod tests {
         }
     }
 
+    /// #4732: an agent that doesn't tend a repository drops the foreign compaction an earlier
+    /// release recorded there, merged or not, without asking GitHub, unless an own peer names it.
+    /// It then takes over the one its own worker opens.
+    #[tokio::test]
+    async fn an_agent_drops_a_foreign_compaction_that_an_earlier_release_recorded() {
+        for merged in [false, true] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = peers_compaction(&mut g, now).await;
+            let saved = json!({
+                "repository": "github.com/acme/app",
+                "pull": {
+                    "number": 40,
+                    "url": "https://github.com/acme/app/pull/40",
+                    "branch": format!("{BRANCH}compact-0000000000000000-0"),
+                    "file": SKILL,
+                    "base": g.merged,
+                    "at_unix": now,
+                    "lessons": [],
+                    "compaction": true,
+                    "following": { "merged": merged },
+                },
+            });
+            std::fs::write(saved_lessons(&g), saved.to_string()).unwrap();
+            assert_eq!(compaction_row(&g).number, 40);
+            let workers = FakeWorkers::with(&["laptop"]);
+            let look = async || {
+                let failed = |why: String| panic!("{why}");
+                tend_all(&g.profile, &boss(), Some(&workers), |_| {}, failed).await;
+                listing(&g.profile, &g.repo).unwrap().pull_request.is_some()
+            };
+            let asked = github.calls();
+
+            says(&workers, true, "acme/app", &commit, 0);
+            workers.opened.lock().unwrap()[0].compactions[0].number = 40;
+            assert!(!drop_untended(&g.profile, &g.repo, &workers).unwrap());
+            workers.opened.lock().unwrap().clear();
+            gathers(&g, &[1]);
+            assert!(!drop_untended(&g.profile, &g.repo, &workers).unwrap());
+            gathers(&g, &[]);
+            assert!(!look().await);
+            assert_eq!(github.calls(), asked);
+
+            says(&workers, true, "acme/app", &commit, 0);
+            heed(&g, &github, &workers, now + 1).await;
+            let row = compaction_row(&g);
+            assert_eq!((row.number, row.opened_by.as_deref()), (31, Some("laptop")));
+        }
+    }
+
     /// #4732: a compaction stays foreign, with no repair and no ask, when another person's peer
     /// says that it opened it, when only GitHub's text says so, or when the peer names another
     /// repository.
@@ -4635,6 +4772,78 @@ pub(super) mod tests {
         }
     }
 
+    /// #4732: lessons go off, or off and on again, while the boss checks the new head of a
+    /// compaction it took over: that check doesn't bring back that the peer left it to the boss.
+    #[tokio::test]
+    async fn a_new_heads_check_brings_back_no_takeover_that_ended_while_the_boss_looked() {
+        for on_again in [false, true] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = peers_compaction(&mut g, now).await;
+            github.ready(31, "ready");
+            let workers = FakeWorkers::with(&["laptop"]);
+            takes_over(&g, &github, &workers, &commit, now + 1).await;
+            look_with(&g, &github, &workers, now + 2).await;
+            let left = takeover(&g);
+            reword_compaction(&g, &github, "Check the tenth fixture.").await;
+            let (profile, repo) = (g.profile.clone(), g.repo.clone());
+            github.meanwhile(move || {
+                set_on(&profile, &repo, false, &owner(), "web UI").unwrap();
+                if on_again {
+                    set_on(&profile, &repo, true, &owner(), "web UI").unwrap();
+                }
+            });
+            let (by, mode) = (boss(), Tend::As(MergeMode::Ask));
+            let (profile, repo) = (&g.profile, &g.repo);
+            let looked = tend_scoped(&github, Some(&workers), profile, repo, &by, mode, now + 3);
+            let error = looked.await.unwrap_err().to_string();
+            assert!(error.contains("changed while the boss checked"), "{error}");
+            let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+            let peer = store.pull.unwrap().opened_by.unwrap();
+            assert!(!peer.left && peer.taken != left, "on again: {on_again}");
+            assert_eq!(recorded_commit(&g), commit);
+        }
+    }
+
+    /// #4732: lessons go off while the boss's repair round or look acts on a compaction it took
+    /// over: the peer that opened it hears that the boss follows it until both ended, also when
+    /// the boss restarted meanwhile.
+    #[tokio::test]
+    async fn a_peer_gets_its_compaction_back_only_once_the_boss_stopped_acting_on_it() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, commit) = peers_compaction(&mut g, now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        takes_over(&g, &github, &workers, &commit, now + 1).await;
+        heed(&g, &github, &workers, now + 2).await;
+        assert_eq!(workers.sent().len(), 1);
+        let mut tended = super::super::Tended::default();
+        let mut follows = || {
+            tended.look(&g.profile);
+            let known = tended.compactions().unwrap();
+            (known.iter()).any(|known| known.followed_from("laptop-id").is_some())
+        };
+        assert!(follows());
+
+        set_on(&g.profile, &g.repo, false, &owner(), "web UI").unwrap();
+        assert!(follows(), "its round runs");
+        let due = |workers: &FakeWorkers| takeover_due(&g.profile, &g.repo, workers).unwrap();
+        assert!(due(&workers).is_none());
+        let restarted = FakeWorkers::with(&["laptop"]);
+        assert!(due(&restarted).is_some());
+        heed(&g, &github, &restarted, now + 3).await;
+        let sent = restarted.sent();
+        assert!(matches!(&sent[..], [(_, 1, Some(_), _)]), "{sent:?}");
+        assert!(due(&restarted).is_none() && follows());
+
+        let look = tending(&g.profile, &g.repo).await;
+        repair::ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 4).unwrap();
+        assert!(follows(), "its look runs");
+        drop(look);
+        assert!(!follows());
+        assert!(due(&restarted).is_none());
+    }
+
     /// #4732: an own peer's word counts while it is connected: the boss takes nothing over from
     /// one that isn't, and gives back what the peer hadn't left to it. What it left stays the
     /// boss's until that peer, connected, no longer says so or is no longer its owner's own.
@@ -4690,21 +4899,7 @@ pub(super) mod tests {
         let workers = FakeWorkers::with(&["laptop"]);
         look_with(&g, &github, &workers, now + 1).await;
         merge::approve(&g.profile, &g.repo, &commit, &owner(), "web UI").unwrap();
-        let said = |boss: bool, numbers: &[u64]| {
-            let compactions = numbers.iter().map(|n| crate::protocol::LessonsCompaction {
-                host: "github.com".into(),
-                repository: "acme/app".into(),
-                number: *n,
-                head: commit.clone(),
-                taken: 7,
-            });
-            [Followed {
-                name: "desk".into(),
-                id: "desk-id".into(),
-                boss,
-                compactions: compactions.collect(),
-            }]
-        };
+        let said = |boss: bool, numbers: &[u64]| boss_says(&commit, boss, numbers);
         let hears = |heard: &[Followed]| stand_back(&g.profile, heard, &|_| true);
         let told = || {
             let mut tended = Tended::default();
@@ -4738,6 +4933,69 @@ pub(super) mod tests {
         repairing(&g, &github, &workers, now + 5).await;
         assert!(!hears(&said(true, &[31])));
         assert_eq!(told(), Some(0), "its own round still runs");
+    }
+
+    /// Connected peer desk, this agent's boss if `boss`, says that it took over compactions
+    /// `numbers` of acme/app from it, at `head`.
+    fn boss_says(head: &str, boss: bool, numbers: &[u64]) -> [super::super::Followed; 1] {
+        let compactions = numbers.iter().map(|n| crate::protocol::LessonsCompaction {
+            host: "github.com".into(),
+            repository: "acme/app".into(),
+            number: *n,
+            head: head.into(),
+            taken: 7,
+        });
+        [super::super::Followed {
+            name: "desk".into(),
+            id: "desk-id".into(),
+            boss,
+            compactions: compactions.collect(),
+        }]
+    }
+
+    /// #4732: a worker whose owner no longer marks its absent boss as their own goes on waiting,
+    /// since that boss may still act on the compaction: until the owner chooses Follow it there,
+    /// or the boss, connected again, no longer follows it.
+    #[tokio::test]
+    async fn a_worker_waits_for_a_boss_no_longer_its_owners_own_until_one_of_them_decides() {
+        for decides in ["owner", "boss"] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = opened_compaction(&mut g, now).await;
+            github.ready(31, "ready");
+            let workers = FakeWorkers::with(&["laptop"]);
+            let hears = |heard: &[super::super::Followed], own: bool| {
+                super::super::stand_back(&g.profile, heard, &|_| own)
+            };
+            let follow = async || {
+                let url = "https://github.com/acme/app/pull/31";
+                follow_with(&github, &g.profile, &g.repo, url, &owner()).await
+            };
+            assert!(hears(&boss_says(&commit, true, &[31]), true));
+            assert!(!hears(&[], true) && !compaction_row(&g).can_follow);
+            assert!(follow().await.is_err());
+
+            assert!(hears(&[], false));
+            for heard in [&[][..], &boss_says(&commit, false, &[31])] {
+                assert!(!hears(heard, false));
+                look_with(&g, &github, &workers, now + 1).await;
+                let row = compaction_row(&g);
+                assert!(row.asked.is_none() && row.can_follow && !row.can_decline);
+                let why = row.waiting.unwrap();
+                assert!(why.contains("desk, which you no longer mark"), "{why}");
+                assert!(why.contains("choose Follow it"), "{why}");
+            }
+            if decides == "owner" {
+                follow().await.unwrap();
+                assert!(!hears(&[], false));
+            } else {
+                assert!(hears(&boss_says(&commit, false, &[]), false));
+            }
+            look_with(&g, &github, &workers, now + 2).await;
+            let row = compaction_row(&g);
+            assert_eq!(row.asked.as_ref(), Some(&commit), "{decides}");
+            assert!(!row.can_follow, "{decides}");
+        }
     }
 
     #[tokio::test]

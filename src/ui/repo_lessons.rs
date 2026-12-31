@@ -785,6 +785,12 @@ fn refresh(s: &AppState, draft: bool) -> anyhow::Result<()> {
     let now = crate::runs::unix_now();
     let workers = agent_workers(s);
     for repo in repos.repos {
+        if let Err(error) = repo_lessons::drop_untended(&profile, &repo, &workers) {
+            eprintln!(
+                "{}: couldn't drop a lessons compaction it doesn't follow: {error:#}",
+                repo.slug
+            );
+        }
         // Whether or not this agent tends the repository: an own peer opened its compaction.
         if let Ok(Some(due)) = repo_lessons::takeover_due(&profile, &repo, &workers)
             && s.lessons.start_named(&repo, due, Utc::now())

@@ -143,7 +143,8 @@ impl Agent {
 impl Inner {
     /// Tells each connected peer of its owner's own which of the compactions `known` this agent
     /// opened, if that peer is its boss, and which it took over from that peer: once on its
-    /// connection, even if none, and when it changes. Another person's peer is told of none.
+    /// connection, even if none, and when it changes. Another person's peer is told of none, and
+    /// only one that says it took one over from this agent is told so: it then gives that back.
     pub(super) fn tell_lessons_compactions(&self, known: &[Known]) {
         let nothing = Compactions::default();
         let peers: Vec<EndpointId> = (self.peers.lock().unwrap().iter())
@@ -177,7 +178,10 @@ impl Inner {
             }
             if let Some(peer) = self.peers.lock().unwrap().get_mut(&id)
                 && peer.told_lessons_compactions.as_ref() != Some(&now)
-                && (owns || peer.told_lessons_compactions.is_some())
+                && (owns
+                    || peer.told_lessons_compactions.is_some()
+                    || (peer.lessons_compactions.as_ref())
+                        .is_some_and(|said| !said.followed.is_empty()))
             {
                 peer.told_lessons_compactions = Some(now.clone());
                 let _ = peer.tx.send(Message::LessonsCompactions {
@@ -220,7 +224,11 @@ impl Inner {
         let own = self.own();
         let trust = self.trust_now(&self.trust.lock().unwrap());
         let heard: Vec<Followed> = (self.peers.lock().unwrap().iter())
-            .filter(|(id, _)| trust.owns(&own, id))
+            // One it left a compaction to says when it gives that back, its owner's own or not.
+            .filter(|(id, _)| {
+                let to = id.to_string();
+                trust.owns(&own, id) || known.iter().any(|one| one.is_left_to(&to))
+            })
             .filter_map(|(id, peer)| {
                 Some(Followed {
                     name: peer.name.clone(),

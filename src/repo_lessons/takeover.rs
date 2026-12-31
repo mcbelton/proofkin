@@ -17,8 +17,10 @@
 //!
 //! The boss gives it back when the peer, connected, no longer says that it opened it or is no
 //! longer its owner's own, or when the peer disconnects before it left it. The peer takes it up
-//! again once its connected boss no longer says that it follows it, or is no longer its owner's
-//! own. A peer whose boss is away goes on waiting: the boss may still act on GitHub.
+//! again once its connected boss no longer says that it follows it. A peer whose boss is away
+//! goes on waiting: the boss may still act on GitHub, also once it is no longer marked as its
+//! owner's own there. Its owner may then have the peer go on ([`LeftTo::disowned`]). A boss whose
+//! lessons are turned off says that it follows it until its look and its repair round ended.
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,8 +31,8 @@ use serde::{Deserialize, Serialize};
 use super::compaction::{self, At, REVIEW, Whose};
 use super::merge::{RECHECK, short};
 use super::proposals::{By, audit, try_tending};
-use super::repair::Workers;
-use super::{Following, Github, LessonsPull, RepairState, Store, development_skill, line};
+use super::repair::{self, Workers};
+use super::{Following, Github, LessonsPull, Repair, RepairState, Store, development_skill, line};
 use crate::Profile;
 use crate::github::{Repo, RepoStore};
 use crate::protocol::LessonsCompaction;
@@ -65,12 +67,25 @@ pub struct LeftTo {
     pub id: String,
     /// The number of the boss's takeover.
     pub(super) taken: u64,
+    /// It is no longer marked as its owner's own here, but didn't say that it gave it back: only
+    /// the owner can tell that it no longer acts on it, and have this agent follow it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) disowned: bool,
 }
 
 impl LeftTo {
     /// Why this agent only waits.
     pub(super) fn words(&self) -> String {
-        format!("left to {}, this agent's boss, which follows it", self.name)
+        let name = &self.name;
+        if self.disowned {
+            format!(
+                "left to {name}, which you no longer mark as your own and which may still follow \
+                 it: choose Follow it to have this agent go on with it, or wait until {name} \
+                 connects and gives it back"
+            )
+        } else {
+            format!("left to {name}, this agent's boss, which follows it")
+        }
     }
 }
 
@@ -85,7 +100,8 @@ pub struct Opened {
     pub compactions: Vec<LessonsCompaction>,
 }
 
-/// The compactions a connected peer of its owner's own says it took over from this agent.
+/// The compactions a connected peer of its owner's own, or one that this agent left one to, says
+/// it took over from this agent.
 #[derive(Debug, Clone)]
 pub(crate) struct Followed {
     pub(crate) name: String,
@@ -150,6 +166,39 @@ impl LessonsPull {
     pub(super) fn is_anothers(&self) -> bool {
         self.left_to.is_some() || self.opened_by.as_ref().is_some_and(|peer| !peer.left)
     }
+
+    /// Whether it is left to a boss that its owner no longer marks as their own: they decide
+    /// whether this agent follows it again.
+    pub(super) fn left_to_disowned(&self) -> bool {
+        self.left_to.as_ref().is_some_and(|boss| boss.disowned)
+    }
+}
+
+impl Store {
+    /// The repair round that still runs on a compaction the boss took over, though lessons are
+    /// off now: the peer that opened it goes on with it only once that round ended.
+    fn ending_round(&self) -> Option<&Repair> {
+        let pull = self.pull.as_ref().filter(|_| self.off)?;
+        let runs = pull.opened_by.is_some() && pull.repair_runs();
+        pull.repair.as_ref().filter(|_| runs)
+    }
+}
+
+/// With lessons off, goes on at `now` with the repair round that the boss sent before it
+/// restarted on the compaction it took over, only to learn when that round ends.
+pub(super) fn end_round(
+    profile: &Profile,
+    repo: &Repo,
+    store: &Store,
+    workers: Option<&dyn Workers>,
+    now: u64,
+) -> Result<()> {
+    match &store.pull {
+        Some(pull) if store.ending_round().is_some() => {
+            repair::recover(profile, repo, pull, workers, now)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn due(store: &Store, repo: &Repo, words: &[Opened]) -> Due {
@@ -202,6 +251,11 @@ pub(crate) fn takeover_due(
 ) -> Result<Option<String>> {
     let words = workers.opened();
     let store = Store::read(&profile.dir, repo)?;
+    if let Some(round) = store.ending_round() {
+        // One sent before this process restarted: its peer waits until its end is known.
+        let lost = !workers.live(round.task);
+        return Ok(lost.then(|| format!("Ending round {} {}", round.round, round.task)));
+    }
     let due = due(&store, repo, &words);
     if due == Due::Nothing {
         return Ok(None);
@@ -217,6 +271,34 @@ pub(crate) fn takeover_due(
         .filter(|(_, about)| !about.is_empty())
         .collect();
     Ok(Some(format!("{due:?} {pull:?} {counted:?}")))
+}
+
+/// Drops the foreign compaction that an earlier release recorded in `repo`, whose lessons this
+/// agent doesn't tend, once no connected own peer names it: nothing else here would follow it to
+/// its end, and its record would hide the next one that an own peer opens. Without asking GitHub;
+/// whether it did.
+pub(crate) fn drop_untended(profile: &Profile, repo: &Repo, workers: &dyn Workers) -> Result<bool> {
+    let untended = |store: &Store| {
+        !store.off
+            && !store.tends()
+            && (store.pull.as_ref()).is_some_and(|pull| {
+                pull.foreign_compaction() && opener(&workers.opened(), repo, pull.number).is_none()
+            })
+    };
+    if !untended(&Store::read(&profile.dir, repo)?) {
+        return Ok(false);
+    }
+    // Never while a look may be taking it over.
+    let Some(_one) = try_tending(profile, repo) else {
+        return Ok(false);
+    };
+    Store::update(&profile.dir, repo, |store| {
+        let drops = untended(store);
+        if drops {
+            store.pull = None;
+        }
+        drops
+    })
 }
 
 /// Records the open compaction that an own peer of `workers` says it opened in `repo`, which has
@@ -472,8 +554,13 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    pub(super) fn of(repo: &Repo, store: &Store) -> Option<Self> {
-        let pull = store.pull.as_ref().filter(|_| !store.off)?;
+    /// The compaction `store` has open in `repo`. While lessons are off, only one the boss took
+    /// over and still acts on: in a look that runs (`looking`), or a repair round.
+    pub(super) fn of(repo: &Repo, store: &Store, looking: bool) -> Option<Self> {
+        let acts = |pull: &LessonsPull| {
+            pull.opened_by.is_some() && (looking || store.ending_round().is_some())
+        };
+        let pull = (store.pull.as_ref()).filter(|pull| !store.off || acts(pull))?;
         // One its owner asked this agent to follow isn't one it can say it opened.
         (pull.compaction && !pull.foreign_compaction() && !pull.on_ask).then(|| Self {
             said: LessonsCompaction {
@@ -491,6 +578,11 @@ impl Known {
     /// Whether this agent opened it, rather than took it over.
     pub(crate) fn opened_here(&self) -> bool {
         self.opened_by.is_none()
+    }
+
+    /// Whether this agent left it to peer `id`.
+    pub(crate) fn is_left_to(&self, id: &str) -> bool {
+        self.left_to.as_ref().is_some_and(|boss| boss.id == id)
     }
 
     /// What boss `id` is told of it, as one this agent opened: nothing once another boss has it.
@@ -517,9 +609,9 @@ impl Known {
 }
 
 /// Leaves each compaction `profile`'s agent opened to the boss that took it over, as `heard`
-/// says, and takes it up again once that boss, connected, no longer follows it, or `owns` says
-/// that it isn't its owner's own any more. Whether anything changed. One this agent is busy
-/// with, or whose repair round it still runs, waits for the next look.
+/// says, and takes it up again once that boss, connected, no longer follows it. When `owns` says
+/// that it isn't its owner's own any more, the owner may decide sooner. Whether anything changed.
+/// One this agent is busy with, or whose repair round it still runs, waits for the next look.
 pub(crate) fn stand_back(
     profile: &Profile,
     heard: &[Followed],
@@ -554,13 +646,16 @@ fn stand_back_in(
                 name: line(&boss.name),
                 id: boss.id.clone(),
                 taken: said.taken,
+                disowned: !owns(&boss.id),
             })
         };
         match &pull.left_to {
-            Some(boss) if !owns(&boss.id) => None,
             Some(boss) => match heard.iter().find(|peer| peer.id == boss.id) {
                 Some(said) => followed_by(said),
-                None => Some(boss.clone()),
+                None => Some(LeftTo {
+                    disowned: !owns(&boss.id),
+                    ..boss.clone()
+                }),
             },
             None if pull.repair_runs() => None,
             None => heard.iter().filter(|peer| peer.boss).find_map(followed_by),

@@ -601,7 +601,8 @@ function lessonsRepairNodes(p) {
  * runs, Approve merge… when the boss asks, and Hold or Release… unless its owner merges it.
  * Needs you goes to the row itself, so it can take the focus. A compaction the boss only watches
  * offers Decline… instead, with the boss's notice of why it isn't followed and about fitting new
- * lessons, and Follow it when its branch is this boss's (#4460). */
+ * lessons, and Follow it when its branch is this boss's (#4460). Follow it also shows for one
+ * left to a boss that its owner no longer marks as their own (#4732). */
 function lessonsPullRow(p) {
   const pull = p.pull_request;
   const name = `#${pull.number} of ${p.repository}`;
@@ -626,7 +627,7 @@ function lessonsPullRow(p) {
   const checkWord = acting === "check" ? "Checking…" : "Check now";
   const refused = lessonsCheckErrors.get(pull.url);
   // Followed since, as at the boss's own look: why Follow it was refused no longer holds.
-  const error = refused?.act === "follow" && !pull.can_decline ? "" : refused?.text;
+  const error = refused?.act === "follow" && !pull.can_decline && !pull.can_follow ? "" : refused?.text;
   const approving = acting === "approve";
   const declineWord = acting === "decline" ? "Declining…" : "Decline…";
   const followWord = acting === "follow" ? "Following…" : "Follow it";
@@ -640,9 +641,9 @@ function lessonsPullRow(p) {
     }) : null,
     pull.can_decline ? null : el("p", { class: "muted small", text: merge.join(" · ") }),
     why.length ? el("p", { class: "muted small lessons-wait", text: why.join(" · ") }) : null,
-    pull.can_decline ? el("p", { class: "muted small" },
-      "Merge or close it on GitHub. Decline closes it without merging and lets new lessons fit.",
-      pull.can_follow ? " Follow it has the boss check the branch's current commit, then repair the pull request as your repair setting says. The boss merges it only once you approve." : "") : null,
+    pull.can_decline || pull.can_follow ? el("p", { class: "muted small" },
+      pull.can_decline ? "Merge or close it on GitHub. Decline closes it without merging and lets new lessons fit. " : "",
+      pull.can_follow ? "Follow it has the boss check the branch's current commit, then repair the pull request as your repair setting says. The boss merges it only once you approve." : "") : null,
     ...lessonsRepairNodes(p),
     el("div", { class: "row-actions" },
       lessonsRepairWanted(p) ? el("button", {

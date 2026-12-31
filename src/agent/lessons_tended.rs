@@ -1,9 +1,12 @@
 //! One agent tends a repository's development lessons (#4732, see [`crate::repo_lessons`]): this
 //! agent tells its owner's own peers which repositories it tends, as they connect and when that
 //! changes ([`Message::LessonsTended`]). As a worker, it leaves a compaction to its boss while
-//! the boss is connected and says that it tends the repository. The same looks tell them which
-//! compactions this agent opened or took over (see [`super::lessons_repairs`]).
+//! the boss is connected and says that it tends the repository. Three or more agents can be each
+//! other's bosses in a circle, which no two of them see: so each also says whom it leaves a
+//! compaction to, and one of the circle compacts (see [`leaves_to`]). The same looks tell them
+//! which compactions this agent opened or took over (see [`super::lessons_repairs`]).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +19,13 @@ use crate::repo_lessons::{Tended, ask_boss, pulls_changed};
 /// The most repositories a peer's word names, and the longest name.
 const MAX_REPOS: usize = 500;
 const MAX_NAME: usize = 300;
+/// The most agents a peer's word names that a compaction is left to, one after the other.
+const MAX_LEFT: usize = 32;
+
+/// The repositories, `host/owner/name` in lower case, whose development lessons an agent tends,
+/// each with the endpoint ids of those it leaves the compaction to: its boss, the one that boss
+/// leaves it to, and so on. With none, it compacts the skill itself.
+pub(super) type Tends = BTreeMap<String, Vec<String>>;
 
 /// How far one agent lets another use it: not at all, to run tasks, or to control or upgrade it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,6 +50,22 @@ impl Grant {
 /// a compaction to the other.
 fn is_boss(mine: Grant, its: Grant, lower: bool) -> bool {
     mine > its || (mine == its && mine > Grant::None && lower)
+}
+
+/// Whom agent `me` leaves a compaction to, as in [`Tends`]: the first of `bosses`, those that
+/// tend the repository, each with whom it leaves the compaction to itself. If that leads back
+/// to `me`, they are bosses in a circle: the one with its lowest id doesn't leave it to that
+/// boss, and the others do, so that one of them compacts.
+fn leaves_to(me: &str, bosses: &[(String, Vec<String>)]) -> Vec<String> {
+    for (boss, then) in bosses {
+        let back = then.iter().position(|id| id == me);
+        let mut left = vec![boss.clone()];
+        left.extend_from_slice(&then[..back.unwrap_or(then.len())]);
+        if back.is_none() || left.iter().any(|id| id.as_str() < me) {
+            return left;
+        }
+    }
+    Vec::new()
 }
 
 impl Agent {
@@ -107,28 +133,50 @@ impl Inner {
         if peers.is_empty() {
             return;
         }
+        let tends: Tends = (repos.iter())
+            .map(|repo| (repo.clone(), self.lessons_left_to(repo)))
+            .collect();
         let own = self.own();
         let trust = self.trust_now(&self.trust.lock().unwrap());
         for id in peers {
-            let now = if trust.owns(&own, &id) { repos } else { &[] };
+            let now = if trust.owns(&own, &id) {
+                tends.clone()
+            } else {
+                Tends::new()
+            };
             if let Some(handle) = self.peers.lock().unwrap().get_mut(&id)
                 && handle.told_lessons_tended != now
             {
-                handle.told_lessons_tended = now.to_vec();
+                handle.told_lessons_tended = now.clone();
+                let repos = now.keys().cloned().collect();
+                let left = now.into_iter().filter(|(_, left)| !left.is_empty());
                 let _ = handle.tx.send(Message::LessonsTended {
-                    repos: now.to_vec(),
+                    repos,
+                    left: left.collect(),
                 });
             }
         }
     }
 
-    /// Keeps what `peer` says on connection `conn_id` that it tends.
-    pub(super) fn hear_lessons_tended(&self, peer: EndpointId, conn_id: u64, repos: Vec<String>) {
+    /// Keeps what `peer` says on connection `conn_id` that it tends, and whom it leaves the
+    /// compactions of those in `left` to.
+    pub(super) fn hear_lessons_tended(
+        &self,
+        peer: EndpointId,
+        conn_id: u64,
+        repos: Vec<String>,
+        mut left: BTreeMap<String, Vec<String>>,
+    ) {
         let repos = repos
             .into_iter()
             .filter(|repo| repo.len() <= MAX_NAME && !repo.chars().any(char::is_control))
             .take(MAX_REPOS)
-            .map(|repo| repo.to_ascii_lowercase())
+            .map(|repo| {
+                let mut left = left.remove(&repo).unwrap_or_default();
+                left.retain(|id| id.len() <= MAX_NAME);
+                left.truncate(MAX_LEFT);
+                (repo.to_ascii_lowercase(), left)
+            })
             .collect();
         if let Some(handle) = self.peers.lock().unwrap().get_mut(&peer)
             && handle.conn_id == conn_id
@@ -137,11 +185,27 @@ impl Inner {
         }
     }
 
-    /// Whether this agent's boss is connected and says that it tends the development lessons of
-    /// `repo`, `host/owner/name` in lower case.
+    /// Whether this agent leaves the compaction of `repo`, `host/owner/name` in lower case, to
+    /// its boss, which is connected and says that it tends its development lessons.
     fn boss_tends_lessons(&self, repo: &str) -> bool {
-        let says = |peer: &PeerHandle| peer.lessons_tended.iter().any(|tended| tended == repo);
-        !*self.shutdown.borrow() && !self.bosses(says).is_empty()
+        !self.lessons_left_to(repo).is_empty()
+    }
+
+    /// Whom this agent leaves the compaction of `repo` to now (see [`leaves_to`]).
+    fn lessons_left_to(&self, repo: &str) -> Vec<String> {
+        if *self.shutdown.borrow() {
+            return Vec::new();
+        }
+        let ids = self.bosses(|peer| peer.lessons_tended.contains_key(repo));
+        let mut bosses: Vec<(String, Vec<String>)> = {
+            let peers = self.peers.lock().unwrap();
+            let left = |id| peers.get(id)?.lessons_tended.get(repo).cloned();
+            (ids.iter())
+                .filter_map(|id| Some((id.to_string(), left(id)?)))
+                .collect()
+        };
+        bosses.sort_unstable();
+        leaves_to(&self.endpoint.id().to_string(), &bosses)
     }
 
     /// The connected peers that are this agent's boss and that `that` holds for: each is its
@@ -177,7 +241,7 @@ mod tests {
     use super::*;
     use crate::agent::AgentConfig;
     use crate::agent::tests::{grant, local_peer};
-    use crate::repo_lessons::tests::{compacting, gathered, left_to};
+    use crate::repo_lessons::tests::{compacting, gathered, leaves, left_to};
     use crate::shares::DATA_SHARE;
 
     const REPO: &str = "github.com/acme/app";
@@ -207,6 +271,44 @@ mod tests {
         }
     }
 
+    /// However four agents that tend a repository are each other's bosses, also in circles, they
+    /// settle on whom each leaves a compaction to, and that always ends at one that compacts.
+    #[test]
+    fn agents_that_are_bosses_in_a_circle_leave_a_compaction_to_one_that_compacts() {
+        const PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+        let ids = ["a", "b", "c", "d"].map(str::to_owned);
+        for case in 0..3_usize.pow(6) {
+            // Of each pair, one is the other's boss, or neither is.
+            let mut bosses: [Vec<usize>; 4] = Default::default();
+            for (n, (a, b)) in (0..).zip(PAIRS) {
+                match case / 3_usize.pow(n) % 3 {
+                    1 => bosses[a].push(b),
+                    2 => bosses[b].push(a),
+                    _ => {}
+                }
+            }
+            bosses.iter_mut().for_each(|of| of.sort_unstable());
+            let mut said: [Vec<String>; 4] = Default::default();
+            let settled = (0..20).any(|_| {
+                let now = std::array::from_fn(|me| {
+                    let heard = bosses[me]
+                        .iter()
+                        .map(|&b| (ids[b].clone(), said[b].clone()));
+                    leaves_to(&ids[me], &heard.collect::<Vec<_>>())
+                });
+                std::mem::replace(&mut said, now) == said
+            });
+            assert!(settled, "{bosses:?}: {said:?}");
+            for (left, of) in said.iter().zip(&bosses) {
+                assert!(!of.is_empty() || left.is_empty());
+                if let Some(last) = left.last() {
+                    let last = ids.iter().position(|id| id == last).unwrap();
+                    assert!(said[last].is_empty(), "{bosses:?}: {said:?}");
+                }
+            }
+        }
+    }
+
     /// Agent `name` with `key`, which trusts each of `peers`: whether it is its owner's own, and
     /// whether it may control this agent.
     fn agent(name: &str, key: &SecretKey, peers: &[(EndpointId, bool, bool)]) -> AgentConfig {
@@ -223,7 +325,8 @@ mod tests {
     /// What `agent` last heard that connected peer `by` tends.
     fn heard(agent: &Agent, by: EndpointId) -> Option<Vec<String>> {
         let peers = agent.inner.peers.lock().unwrap();
-        peers.get(&by).map(|peer| peer.lessons_tended.clone())
+        let peer = peers.get(&by)?;
+        Some(peer.lessons_tended.keys().cloned().collect())
     }
 
     /// A boss tells its worker which repositories' lessons it tends, and tells it again as that
@@ -277,6 +380,84 @@ mod tests {
         once("the word ends with the connection", || !left()).await;
         worker.shutdown().await;
         other.shutdown().await;
+    }
+
+    /// Three agents that all tend a repository, each controlled by the next in a circle and
+    /// running tasks for it: the one with the lowest id compacts, and the others leave it to it.
+    #[tokio::test]
+    async fn of_three_agents_that_control_each_other_in_a_circle_one_compacts() {
+        let root = tempfile::tempdir().unwrap();
+        let mut keys = [(); 3].map(|()| SecretKey::generate());
+        keys.sort_by_key(|key| key.public().to_string());
+        let ids = keys.each_ref().map(SecretKey::public);
+        let mut agents = Vec::new();
+        for (n, key) in keys.iter().enumerate() {
+            let name = format!("agent{n}");
+            let at = Profile::open_in(root.path(), &name).unwrap();
+            gathered(&at, &[9]);
+            let (next, last) = (ids[(n + 1) % 3], ids[(n + 2) % 3]);
+            let config = agent(&name, key, &[(next, true, true), (last, true, false)]);
+            let (bound, events) = Agent::bind(config).await.unwrap();
+            bound.watch_lessons_tended(&at, Duration::from_millis(50));
+            agents.push((bound, events));
+        }
+        for n in 0..3 {
+            let next = agents[(n + 1) % 3].0.addr();
+            agents[n].0.connect(next).await.unwrap();
+        }
+        let left = |n: usize| agents[n].0.inner.lessons_left_to(REPO);
+        let [first, _, third] = ids.map(|id| id.to_string());
+        once("they leave it to the first", || {
+            left(0).is_empty()
+                && left(1) == [third.clone(), first.clone()]
+                && left(2) == [first.clone()]
+        })
+        .await;
+        for (agent, _) in &agents {
+            agent.shutdown().await;
+        }
+    }
+
+    /// A worker left its compaction to a boss that its owner unmarked as their own while the two
+    /// were apart. Connected again, the boss hears that the worker names none, and the worker
+    /// takes it up only once the boss no longer says that it follows it.
+    #[tokio::test]
+    async fn a_worker_waits_until_a_boss_no_longer_its_owners_own_gives_its_compaction_back() {
+        let root = tempfile::tempdir().unwrap();
+        let open = |name: &str| Profile::open_in(root.path(), name).unwrap();
+        let (at_boss, at_worker) = (open("boss"), open("worker"));
+        let head = "ab".repeat(20);
+        let [boss_key, worker_key] = [(); 2].map(|()| SecretKey::generate());
+        let (boss_id, worker_id) = (boss_key.public(), worker_key.public());
+        compacting(&at_boss, &head, Some((&worker_id.to_string(), 5)));
+        compacting(&at_worker, &head, None);
+        leaves(&at_worker, &boss_id.to_string(), 5);
+        let config = agent("boss", &boss_key, &[(worker_id, true, false)]);
+        let (boss, _be) = Agent::bind(config).await.unwrap();
+        let config = agent("worker", &worker_key, &[(boss_id, false, true)]);
+        let (worker, _we) = Agent::bind(config).await.unwrap();
+        let every = Duration::from_millis(50);
+        boss.watch_lessons_tended(&at_boss, every);
+        worker.watch_lessons_tended(&at_worker, every);
+        tokio::time::sleep(every * 4).await;
+        assert_eq!(left_to(&at_worker), Some(boss_id.to_string()), "apart");
+
+        boss.connect(worker.addr()).await.unwrap();
+        once("the boss hears that the worker names none", || {
+            let said = boss.lessons_opened();
+            (said.iter()).any(|peer| peer.own && peer.compactions.is_empty())
+        })
+        .await;
+        tokio::time::sleep(every * 4).await;
+        assert_eq!(left_to(&at_worker), Some(boss_id.to_string()), "followed");
+
+        compacting(&at_boss, &head, None);
+        once("the worker takes it up again", || {
+            left_to(&at_worker).is_none()
+        })
+        .await;
+        boss.shutdown().await;
+        worker.shutdown().await;
     }
 
     /// A worker tells its boss which compaction it opened, and leaves it to the boss once that

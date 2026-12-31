@@ -315,6 +315,17 @@ async function followCases() {
   assert.equal(row().querySelectorAll("a").length, 1, "only the pull request's own link");
   assert.equal(follow(), null);
 
+  // #4732: one left to a boss its owner no longer marks as their own offers Follow it, no Decline.
+  const left = "Compaction: left to desk, which you no longer mark as your own";
+  list({ ...followed, can_follow: true, waiting: left });
+  await sandbox.loadLessonsPulls();
+  assert.equal(words(row().querySelector(".lessons-wait")), left);
+  assert.match(words(row()), /Follow it has the boss check/);
+  assert.doesNotMatch(words(row()), /Decline/);
+  post = () => ({ status: 409, body: { error: why } });
+  await fire(follow(), "click");
+  assert.equal(words(refusal()), why);
+
   // The boss follows it by itself after a refusal: the row no longer says why it couldn't.
   list(own);
   await sandbox.loadLessonsPulls();

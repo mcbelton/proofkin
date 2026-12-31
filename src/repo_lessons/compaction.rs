@@ -842,8 +842,9 @@ pub(super) enum At {
 
 /// Records `head` as the boss's commit on compaction `pull`, so that its repairs, its owner's
 /// approval and its merge apply to it. `state` is what its branch was checked against: it must
-/// still be the store's. Unless this boss pushed it (`whose`), the head may be anyone's: it
-/// must be a change the boss could have drafted ([`check_rewrite`]).
+/// still be the store's, as must the takeover that `pull` names, with lessons on. Unless this
+/// boss pushed it (`whose`), the head may be anyone's: it must be a change the boss could have
+/// drafted ([`check_rewrite`]).
 pub(super) async fn follow_at(
     github: &dyn Github,
     profile: &Profile,
@@ -869,9 +870,13 @@ pub(super) async fn follow_at(
         let open = store.pull.as_mut();
         let Some(open) = open
             .filter(|open| {
-                open.number == pull.number && open.compaction && open.commit == pull.commit
+                open.number == pull.number
+                    && open.compaction
+                    && open.commit == pull.commit
+                    // Lessons turned off and on meanwhile end what its peer left to the boss.
+                    && open.opened_by == pull.opened_by
             })
-            .filter(|_| store.compaction == *state)
+            .filter(|_| !store.off && store.compaction == *state)
         else {
             bail!("the compaction changed while the boss checked it: retrying later");
         };
@@ -887,6 +892,7 @@ pub(super) async fn follow_at(
             Whose::Peer(peer) => Some(peer),
             Whose::Pushed | Whose::Asked => None,
         };
+        open.left_to = None;
         let own = open.opened_by.is_none();
         // An earlier decline still delays the next compaction, unless this one merges.
         if store.compaction.declined_at.is_none() {

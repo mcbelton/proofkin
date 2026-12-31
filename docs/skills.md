@@ -346,8 +346,9 @@ lessons only once it has worked on them
 pull request of the repository, has a lesson waiting for it, or has its own lessons pull request
 open. Its own files say so, before it asks GitHub or a model anything. Any other agent makes no
 GitHub request and no model run for the repository's lessons, even when the development skill is
-nearly full. It doesn't follow another boss's compaction either: its row stays until you decline
-it. The exception is one that your own connected agent says it opened
+nearly full. It doesn't follow another boss's compaction either, and drops the record of one that
+an earlier release kept, so that it no longer shows a row for it. The exception is one that your
+own connected agent says it opened
 ([below](#the-boss-takes-over-its-own-peers-compaction)). A repair you ask for, **Follow it** and
 **Decline…** work as before.
 
@@ -364,7 +365,9 @@ itself, as before, when its boss:
 
 Of two of your agents, the boss is the one that the other lets do more: control or upgrade it,
 or else run tasks on it. If each lets the other do the same, one of them counts as the boss, so
-they never both leave the compaction to each other.
+they never both leave the compaction to each other. Three or more agents can be each other's
+bosses in a circle. They tell each other whom they leave the compaction to, and the one of them
+with the lowest endpoint id offers it.
 
 ### The boss takes over its own peer's compaction
 
@@ -389,7 +392,14 @@ worker doesn't repair it, ask for approval or merge it, and an approval you gave
 longer counts. If the worker runs a repair round, it finishes that first. If the boss disconnects
 later, the worker goes on waiting, because the boss may still act on GitHub. It takes the pull
 request up again once that boss, connected, no longer follows it (you turned the repository's
-lessons off there, for example), or once you no longer mark the boss as your own.
+lessons off there, for example, or no longer mark the boss as your own on the worker). When you
+turn the lessons off while the boss looks at the pull request or a repair round of the boss runs,
+the worker waits until that has ended.
+
+If you no longer mark the boss as your own while the two aren't connected, the worker can't know
+whether the boss still acts on the pull request, so it waits and its row says so. The decision is
+yours: choose **Follow it** there to have the worker go on now, once you know that the boss no
+longer acts on it, or wait until the boss connects and gives it back.
 
 The boss gives the pull request back when a later head fails the checks, when the worker is
 connected but no longer says that it opened it or is no longer your own, or when the worker
@@ -505,10 +515,12 @@ keeps the count, the last reason, the time of the next attempt and the version o
 they were for, so a restart changes none of them. It starts again from no failures once a
 compaction opens, or once the skill changes on the linked branch, which it looks for once an
 hour while it waits. The repository's **Lessons** dialog says how many attempts failed in a row,
-why the last one did and when the next may start. Meanwhile new lessons wait: no lessons pull
-request opens until a compaction succeeds or the skill no longer needs one. A worker whose boss
-[makes the room instead](#which-agent-tends-a-repositorys-lessons) doesn't wait for its own next
-attempt: it proposes its lessons that fit, and its dialog says nothing of the failed ones.
+why the last one did and when the next may start. Lessons don't wait for it: after a failed
+attempt, and until the next one, the boss proposes the lessons that are due and still fit the
+skill, and the others stay in the queue. Only when GitHub may yet show the pull request of the
+last attempt do all of them wait. A worker whose boss
+[makes the room instead](#which-agent-tends-a-repositorys-lessons) does the same, but makes no
+next attempt of its own, and its dialog says nothing of the failed ones.
 
 **The boss follows the compaction it opens** as it follows any lessons pull request
 ([#4460](https://github.com/mcbelton/proofkin/issues/4460)). It records the commit it pushed
@@ -581,7 +593,9 @@ shows the reason (the sentences above, for a branch that isn't this boss's or sh
 changing nothing. Once followed, the row stops saying why and shows the pull request as any lessons pull
 request. For another boss's compaction there is no **Follow it**: review it on GitHub or decline
 it. One that your own connected peer says it opened needs none: the boss takes it over by itself,
-as below, or the row says why it can't.
+as below, or the row says why it can't. **Follow it** also shows, without **Decline…**, for a
+compaction that this agent [left to a boss](#the-boss-takes-over-its-own-peers-compaction) you no
+longer mark as your own.
 
 **Another boss's compaction stays foreign**, unless the boss
 [takes it over from your own peer](#the-boss-takes-over-its-own-peers-compaction). The boss never
@@ -1071,7 +1085,8 @@ it opens (for example *waiting for GitHub checks to finish*), and when the boss 
 For a compaction the boss only watches, the row says why it isn't followed, offers **Decline…**
 instead of **Hold**, and **Follow it** when its branch is this boss's. It also says whether new
 lessons wait for it or, 24 hours after its creation, are fitted. For one the boss took over from
-your own peer, the row names that peer and says that this is on that peer's word.
+your own peer, the row names that peer and says that this is on that peer's word. For one left to
+a boss you no longer mark as your own, it says so and offers **Follow it**.
 
 **Approve merge…** shows when the boss asks for your approval, with the commit it asks about: your
 approval is for that commit, and is refused once the boss asks about another. Right after you

@@ -968,9 +968,9 @@ struct PeerHandle {
     /// The repositories whose pull requests it reviews for this agent (#1127).
     reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     /// The repositories whose development lessons it says it tends (#4732).
-    lessons_tended: Vec<String>,
+    lessons_tended: lessons_tended::Tends,
     /// Those this agent last told it that it tends itself.
-    told_lessons_tended: Vec<String>,
+    told_lessons_tended: lessons_tended::Tends,
     /// What it last said of the lessons compactions it opened, and of this agent's that it took
     /// over (#4732): none until it says so on this connection.
     lessons_compactions: Option<lessons_repairs::Compactions>,

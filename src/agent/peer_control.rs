@@ -134,7 +134,7 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             branches: _,
         } => task_ids.is_empty() && repairs.is_empty(),
         // Likewise said once, until it changes (#4732).
-        Message::LessonsTended { repos: _ } => true,
+        Message::LessonsTended { repos: _, left: _ } => true,
         Message::LessonsCompactions {
             opened: _,
             followed: _,

@@ -486,6 +486,11 @@ pub enum Message {
     LessonsTended {
         #[serde(default)]
         repos: Vec<String>,
+        /// Those of `repos` whose compaction the sender leaves to its own boss, each with the
+        /// endpoint ids of that boss, of the one that boss leaves it to, and so on: how agents
+        /// that are each other's bosses in a circle learn of it.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        left: std::collections::BTreeMap<String, Vec<String>>,
     },
     /// The open lessons compactions the sender and the receiver both know (#4732), sent only
     /// to its owner's own peers, once as they connect and then when they change. Anyone can
