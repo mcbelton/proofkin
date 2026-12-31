@@ -1156,13 +1156,15 @@ function releaseSettingsForm(repo, path, settings, error, edit) {
         title: `Let the boss release ${repo.slug}, a protected repository?`,
         body: `The boss will then tag, publish and deploy ${repo.slug} by itself. A published release can't be taken back. ${automatic}`,
         confirm: `Allow releases of ${repo.slug}`,
+        irreversible: true,
       };
     } else if (change.enabled) {
       ask = {
         title: `Allow automatic releases for ${repo.slug}?`, body: automatic, confirm: "Allow automatic releases",
+        irreversible: true,
       };
     }
-    if (ask && !(await confirmDialog({ ...ask, irreversible: true }))) return;
+    if (ask && !(await confirmDialog(ask))) return;
     if (!form.isConnected) return;
     const restore = holdButtons([cancel]);
     if (fields.contains(document.activeElement)) save.focus();
