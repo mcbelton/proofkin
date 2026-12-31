@@ -1061,7 +1061,7 @@ pub(super) async fn tend_scoped(
             return Ok((Vec::new(), None));
         }
         Tend::Named if store.off => {
-            takeover::end_round(profile, repo, &store, workers, now)?;
+            takeover::end_round(profile, repo, true, &store, workers, now)?;
             return Ok((Vec::new(), None));
         }
         Tend::All(_) | Tend::Draft | Tend::Pull(_) | Tend::Named => (store.merge, None),
@@ -1949,6 +1949,11 @@ async fn propose_due(
     } else {
         0
     };
+    // Its boss may have connected, or begun to tend it, since the model was asked (#4732): then
+    // only the waiting lessons are proposed.
+    if compaction && super::left_to_boss(profile, repo) {
+        return Box::pin(propose_due(None, github, profile, repo, by, now, None)).await;
+    }
     github
         .push(repo, &commit, &branch)
         .await
@@ -3784,6 +3789,38 @@ pub(super) mod tests {
         assert!(opened[1].title.starts_with("Compact "), "{opened:?}");
     }
 
+    /// #4732: a worker's boss begins to tend the repository during the first or second model call
+    /// of its compaction: the worker asks the model no more and opens no compaction, but still
+    /// proposes the lesson that waits.
+    #[tokio::test]
+    async fn a_boss_that_tends_during_a_model_call_gets_the_compaction_its_worker_drafted() {
+        for (fails, calls) in [(true, 1), (true, 2), (false, 1)] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, rewrite) = full_skill(&mut g, 62_260, 52_428).await;
+            Store::update(&g.profile.dir, &g.repo, |store| {
+                store.lessons.push(waiting(1, FIXTURES, now - WEEK))
+            })
+            .unwrap();
+            let first = if fails {
+                with_texts(&rewrite, &[(4, wordy(4))])
+            } else {
+                rewrite
+            };
+            let model = Arc::new(Scripted::new(&[first, "{}".into()]));
+            let asked = model.clone();
+            let tends = move |_: &str| asked.asked().len() >= calls;
+            super::super::ask_boss(&g.profile, Arc::new(tends));
+            look_after_run(&g, &github, &model, now).await;
+            assert_eq!(model.asked().len(), calls);
+            let opened = github.opened();
+            assert_eq!(opened.len(), 1, "{opened:?}");
+            assert!(opened[0].title.starts_with("Add 1 development lesson "));
+            let proposed = skill_at(&g, &opened[0].commit).await;
+            assert!(proposed.contains(FIXTURES) && proposed.contains(&wordy(5)));
+        }
+    }
+
     /// #4732: a worker whose own compactions failed doesn't try again while its connected boss
     /// tends the repository: it looks for nothing without a lesson, and its web UI promises no
     /// next attempt. A boss that only has the repository linked makes no room, so there the
@@ -4770,6 +4807,98 @@ pub(super) mod tests {
             heed(&g, &github, &workers, now + 4).await;
             assert!(acted(), "{state}");
         }
+    }
+
+    /// #4732: the boss's owner no longer marks the peer that opened a compaction as their own, or
+    /// unlinks its repository, while the boss looks at it: that look starts no repair round,
+    /// pushes nothing on its branch and doesn't merge it, though its owner approved it. The peer
+    /// hears that the boss follows it until that look ended.
+    #[tokio::test]
+    async fn a_takeover_withdrawn_while_the_boss_looks_starts_nothing_and_is_followed_until_then() {
+        let follows = |profile: &Profile| {
+            let mut tended = super::super::Tended::default();
+            tended.look(profile);
+            let known = tended.compactions().unwrap();
+            (known.iter()).any(|known| known.followed_from("laptop-id").is_some())
+        };
+        for unlinks in [false, true] {
+            for state in ["threads", "outdated", "ready"] {
+                let mut g = gathering().await;
+                let now = 1_700_000_000;
+                let (github, commit) = peers_compaction(&mut g, now).await;
+                github.ready(31, "ready");
+                let workers = Arc::new(FakeWorkers::with(&["laptop"]));
+                takes_over(&g, &github, &workers, &commit, now + 1).await;
+                look_with(&g, &github, &workers, now + 2).await;
+                merge::approve(&g.profile, &g.repo, &commit, &owner(), "web UI").unwrap();
+                let moves = ["commit", "-q", "--allow-empty", "-m", "Move main on"];
+                run_git(&g.repo.path, &moves).await;
+                github.moved(&run_git(&g.repo.path, &["rev-parse", "HEAD"]).await);
+
+                github.ready(31, state);
+                let (profile, peers) = (g.profile.clone(), workers.clone());
+                let looked = Arc::new(Mutex::new(false));
+                let followed = looked.clone();
+                github.meanwhile(move || {
+                    if unlinks {
+                        RepoStore::default().save(&profile.repos_path()).unwrap();
+                    } else {
+                        peers.opened.lock().unwrap()[0].own = false;
+                    }
+                    *followed.lock().unwrap() = follows(&profile);
+                });
+                look_with(&g, &github, &workers, now + 3).await;
+                let case = format!("{state}, unlinks: {unlinks}");
+                assert!(*looked.lock().unwrap(), "{case}");
+                let wrote = |call: &String| call == "merged #31" || call.starts_with("pushed on ");
+                assert!(!github.calls().iter().any(wrote), "{case}");
+                assert!(workers.sent().is_empty(), "{case}");
+
+                assert_eq!(follows(&g.profile), !unlinks, "{case}");
+                if !unlinks {
+                    heed(&g, &github, &workers, now + 4).await;
+                    assert_foreign(&g, &case);
+                    assert!(!follows(&g.profile), "{case}");
+                }
+            }
+        }
+    }
+
+    /// #4732: its repository is unlinked while the boss's repair round or look acts on a
+    /// compaction it took over: the peer that opened it hears that the boss follows it until both
+    /// ended, also when the boss restarted meanwhile.
+    #[tokio::test]
+    async fn unlinking_gives_a_compaction_back_only_once_the_boss_stopped_acting_on_it() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, commit) = peers_compaction(&mut g, now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        takes_over(&g, &github, &workers, &commit, now + 1).await;
+        heed(&g, &github, &workers, now + 2).await;
+        assert_eq!(workers.sent().len(), 1);
+        let mut tended = super::super::Tended::default();
+        let mut follows = || {
+            tended.look(&g.profile);
+            let known = tended.compactions().unwrap();
+            (known.iter()).any(|known| known.followed_from("laptop-id").is_some())
+        };
+        assert!(follows());
+
+        RepoStore::default().save(&g.profile.repos_path()).unwrap();
+        assert!(follows(), "its round runs");
+        let restarted = FakeWorkers::with(&["laptop"]);
+        super::super::end_unlinked(&g.profile, &restarted, now + 3).unwrap();
+        let sent = restarted.sent();
+        assert!(matches!(&sent[..], [(_, 1, Some(_), _)]), "{sent:?}");
+        super::super::end_unlinked(&g.profile, &restarted, now + 4).unwrap();
+        assert_eq!(restarted.sent().len(), 1);
+        assert!(follows());
+
+        let look = tending(&g.profile, &g.repo).await;
+        repair::ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 5).unwrap();
+        assert!(follows(), "its look runs");
+        drop(look);
+        assert!(!follows());
     }
 
     /// #4732: lessons go off, or off and on again, while the boss checks the new head of a

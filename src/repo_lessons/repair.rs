@@ -1063,6 +1063,9 @@ pub(super) fn needed(
     let peers = workers.peers(repo);
     let rejoinable = workers.rejoinable(repo);
     let number = pull.number;
+    if super::takeover::withdrawn(profile, repo, number, Some(workers))? {
+        return Ok(Followed::default());
+    }
     let next = Store::update(&profile.dir, repo, |store| {
         // The setting as it is now: one its owner changed while the boss looked starts nothing.
         let mode = store.repairs;

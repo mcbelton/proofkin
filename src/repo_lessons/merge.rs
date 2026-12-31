@@ -515,6 +515,7 @@ pub(super) async fn follow(
     if let Some(boss) = &pull.left_to {
         let follow = Follow {
             github,
+            workers,
             profile,
             repo,
             by,
@@ -535,6 +536,7 @@ pub(super) async fn follow(
     };
     let follow = Follow {
         github,
+        workers,
         profile,
         repo,
         by,
@@ -567,7 +569,7 @@ pub(super) async fn follow(
     // boss followed it on without an error, which would lose what it said.
     let failed = follow.ci_failed(&readiness);
     let mut followed = follow
-        .after_readiness(workers, asked, stored, mode, readiness)
+        .after_readiness(asked, stored, mode, readiness)
         .await?;
     if let Some((head, told)) = failed {
         follow.following(|following| following.ci_failed = Some(head))?;
@@ -624,7 +626,7 @@ impl Follow<'_> {
             return Ok(None);
         }
         let labels = pr_labels(repo, &pull.base).await?;
-        if labels.is_empty() {
+        if labels.is_empty() || self.withdrawn()? {
             return Ok(None);
         }
         Store::update(&self.profile.dir, repo, |store| {
@@ -642,12 +644,11 @@ impl Follow<'_> {
         ))))
     }
 
-    /// Follows it on, once GitHub said how ready it is: `readiness`, with `workers` to repair
-    /// it, with the round its owner `asked` for if they did, under merge setting `mode`, which
-    /// was `stored` when the boss started to follow it.
+    /// Follows it on, once GitHub said how ready it is: `readiness`, with the round its owner
+    /// `asked` for if they did, under merge setting `mode`, which was `stored` when the boss
+    /// started to follow it.
     async fn after_readiness(
         &self,
-        workers: Option<&dyn super::repair::Workers>,
         asked: Option<&super::repair::RepairAsk>,
         stored: MergeMode,
         mode: MergeMode,
@@ -655,7 +656,7 @@ impl Follow<'_> {
     ) -> Result<Followed> {
         let (github, profile, repo, pull, now) =
             (self.github, self.profile, self.repo, self.pull, self.now);
-        let follow = self;
+        let (follow, workers) = (self, self.workers);
         if let Readiness::Waiting(why) = readiness {
             // It names no head: an approval is shown only for the one the branch is at.
             let head = match pull.following.approved {
@@ -732,6 +733,7 @@ impl Follow<'_> {
             follow.wait(format!("ready to merge; {why}"))?;
             return Ok(Followed::default());
         }
+        let withdrawn = follow.withdrawn()?;
         let since = Store::update(&profile.dir, repo, |store| {
             let changed = store.merge != stored;
             let open = store
@@ -740,7 +742,7 @@ impl Follow<'_> {
                 .filter(|open| open.number == pull.number)?;
             // Held, or its merge setting changed, while the boss looked: it doesn't merge it
             // now. Nor while another agent may act on it (#4732).
-            let waits = open.is_anothers();
+            let waits = withdrawn || open.is_anothers();
             let following = &mut open.following;
             if changed || following.held.is_some() || waits {
                 return Some(None);
@@ -871,6 +873,7 @@ enum Gate {
 /// A lessons pull request the boss follows.
 struct Follow<'a> {
     github: &'a dyn Github,
+    workers: Option<&'a dyn super::repair::Workers>,
     profile: &'a Profile,
     repo: &'a Repo,
     by: &'a By,
@@ -940,11 +943,10 @@ impl Follow<'_> {
             .map(|said| Some(Followed::said(said)))
     }
 
-    /// Whether another agent may act on it by now (#4732), as once its owner turned lessons off
-    /// while the boss looked.
-    fn is_anothers(&self) -> Result<bool> {
-        let open = Store::read(&self.profile.dir, self.repo)?.pull;
-        Ok(open.is_some_and(|open| open.number == self.pull.number && open.is_anothers()))
+    /// Whether the boss may start nothing more on it (see [`takeover::withdrawn`]), as once its
+    /// owner turned lessons off or unlinked the repository while the boss looked.
+    fn withdrawn(&self) -> Result<bool> {
+        takeover::withdrawn(self.profile, self.repo, self.pull.number, self.workers)
     }
 
     /// Whether its diff from `base` at `head` changes only the development skill's Lessons
@@ -1307,7 +1309,7 @@ impl Follow<'_> {
                 repo.branch, pull.branch
             );
             let merge = checkout.commit_merge(tree.trim(), base, &message).await?;
-            if self.is_anothers()? {
+            if self.withdrawn()? {
                 return Ok(None);
             }
             self.github

@@ -488,7 +488,8 @@ pub enum Message {
         repos: Vec<String>,
         /// Those of `repos` whose compaction the sender leaves to its own boss, each with the
         /// endpoint ids of that boss, of the one that boss leaves it to, and so on: how agents
-        /// that are each other's bosses in a circle learn of it.
+        /// that are each other's bosses in a circle learn of it. Of more than 32, only the first
+        /// 33 count, which says that there are more.
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         left: std::collections::BTreeMap<String, Vec<String>>,
     },
@@ -500,7 +501,8 @@ pub enum Message {
         /// Those the sender opened, for the receiver, its boss, to take over.
         #[serde(default)]
         opened: Vec<LessonsCompaction>,
-        /// Those the sender took over from the receiver, which leaves them alone meanwhile.
+        /// Those the sender took over from the receiver, which leaves them alone meanwhile. Once
+        /// the receiver is no longer its owner's own, until the sender's work on them ended.
         #[serde(default)]
         followed: Vec<LessonsCompaction>,
     },

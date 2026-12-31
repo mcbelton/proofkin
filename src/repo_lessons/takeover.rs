@@ -20,9 +20,13 @@
 //! again once its connected boss no longer says that it follows it. A peer whose boss is away
 //! goes on waiting: the boss may still act on GitHub, also once it is no longer marked as its
 //! owner's own there. Its owner may then have the peer go on ([`LeftTo::disowned`]). A boss whose
-//! lessons are turned off says that it follows it until its look and its repair round ended.
+//! lessons are turned off, or whose repository is unlinked, starts nothing more on it
+//! ([`withdrawn`]) and says that it follows it until its look and its repair round ended. So does
+//! one that no longer marks the peer as its owner's own.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -32,7 +36,9 @@ use super::compaction::{self, At, REVIEW, Whose};
 use super::merge::{RECHECK, short};
 use super::proposals::{By, audit, try_tending};
 use super::repair::{self, Workers};
-use super::{Following, Github, LessonsPull, Repair, RepairState, Store, development_skill, line};
+use super::{
+    DIR, Following, Github, LessonsPull, Repair, RepairState, Store, development_skill, line,
+};
 use crate::Profile;
 use crate::github::{Repo, RepoStore};
 use crate::protocol::LessonsCompaction;
@@ -176,29 +182,110 @@ impl LessonsPull {
 
 impl Store {
     /// The repair round that still runs on a compaction the boss took over, though lessons are
-    /// off now: the peer that opened it goes on with it only once that round ended.
-    fn ending_round(&self) -> Option<&Repair> {
-        let pull = self.pull.as_ref().filter(|_| self.off)?;
+    /// off now or its repository isn't `linked` any more: the peer that opened it goes on with it
+    /// only once that round ended.
+    fn ending_round(&self, linked: bool) -> Option<&Repair> {
+        let pull = self.pull.as_ref().filter(|_| self.off || !linked)?;
         let runs = pull.opened_by.is_some() && pull.repair_runs();
         pull.repair.as_ref().filter(|_| runs)
     }
 }
 
-/// With lessons off, goes on at `now` with the repair round that the boss sent before it
-/// restarted on the compaction it took over, only to learn when that round ends.
+/// With lessons off, or `repo` not `linked` any more, goes on at `now` with the repair round that
+/// the boss sent before it restarted on the compaction it took over, only to learn when that
+/// round ends.
 pub(super) fn end_round(
     profile: &Profile,
     repo: &Repo,
+    linked: bool,
     store: &Store,
     workers: Option<&dyn Workers>,
     now: u64,
 ) -> Result<()> {
     match &store.pull {
-        Some(pull) if store.ending_round().is_some() => {
+        Some(pull) if store.ending_round(linked).is_some() => {
             repair::recover(profile, repo, pull, workers, now)
         }
         _ => Ok(()),
     }
+}
+
+/// The repositories not among the `linked` ones of `profile` any more whose saved lessons have a
+/// compaction the boss took over, as far as that file names them: without their clone.
+pub(super) fn unlinked(profile: &Profile, linked: &[Repo]) -> Result<Vec<Repo>> {
+    let entries = match std::fs::read_dir(profile.dir.join(DIR)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut repos = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let name = path.file_stem().and_then(|name| name.to_str());
+        let Some(name) = name.filter(|_| path.extension().is_some_and(|ext| ext == "json")) else {
+            continue;
+        };
+        let saved = match std::fs::read(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            saved => saved?,
+        };
+        // One that can't be parsed stays so: it must not hold back what peers are told of others.
+        let Ok(store) = serde_json::from_slice::<Store>(&saved) else {
+            continue;
+        };
+        let taken = (store.pull.as_ref()).is_some_and(|pull| pull.opened_by.is_some());
+        let is_linked = |repo: &Repo| repo.name == name && Store::of(repo) == store.repository;
+        if let Some((host, slug)) = store.repository.split_once('/')
+            && taken
+            && !linked.iter().any(is_linked)
+        {
+            repos.push(Repo {
+                name: name.to_owned(),
+                slug: slug.to_owned(),
+                host: host.to_owned(),
+                path: PathBuf::new(),
+                branch: String::new(),
+            });
+        }
+    }
+    Ok(repos)
+}
+
+/// Goes on with the repair rounds that the boss sent before it restarted on compactions it took
+/// over in repositories unlinked since, only to learn when they end: no look tends those.
+pub(crate) fn end_unlinked(profile: &Profile, workers: &dyn Workers, now: u64) -> Result<()> {
+    let linked = RepoStore::load(&profile.repos_path())?.repos;
+    for repo in unlinked(profile, &linked)? {
+        if let Some(_one) = try_tending(profile, &repo) {
+            let store = Store::read(&profile.dir, &repo)?;
+            end_round(profile, &repo, false, &store, Some(workers), now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether this agent may start nothing more on `repo`'s open pull request `number`, however its
+/// look at it began (#4732): another agent may act on it by now, or the boss took it over and
+/// gives it back, as its files and the connected peers of `workers` say now.
+pub(super) fn withdrawn(
+    profile: &Profile,
+    repo: &Repo,
+    number: u64,
+    workers: Option<&dyn Workers>,
+) -> Result<bool> {
+    let store = Store::read(&profile.dir, repo)?;
+    let Some(pull) = store.pull.as_ref().filter(|pull| pull.number == number) else {
+        return Ok(false);
+    };
+    if pull.is_anothers() || pull.opened_by.is_none() {
+        return Ok(pull.is_anothers());
+    }
+    let linked = RepoStore::load(&profile.repos_path())?.repos;
+    let is_repo = |one: &Repo| one.name == repo.name && Store::of(one) == Store::of(repo);
+    Ok(!linked.iter().any(is_repo)
+        || workers.is_some_and(|workers| {
+            let due = due(&store, repo, &workers.opened());
+            matches!(due, Due::GiveBack | Due::Left(false))
+        }))
 }
 
 fn due(store: &Store, repo: &Repo, words: &[Opened]) -> Due {
@@ -251,7 +338,7 @@ pub(crate) fn takeover_due(
 ) -> Result<Option<String>> {
     let words = workers.opened();
     let store = Store::read(&profile.dir, repo)?;
-    if let Some(round) = store.ending_round() {
+    if let Some(round) = store.ending_round(true) {
         // One sent before this process restarted: its peer waits until its end is known.
         let lost = !workers.live(round.task);
         return Ok(lost.then(|| format!("Ending round {} {}", round.round, round.task)));
@@ -554,13 +641,15 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    /// The compaction `store` has open in `repo`. While lessons are off, only one the boss took
-    /// over and still acts on: in a look that runs (`looking`), or a repair round.
-    pub(super) fn of(repo: &Repo, store: &Store, looking: bool) -> Option<Self> {
+    /// The compaction `store` has open in `repo`. While lessons are off, or once `repo` isn't
+    /// `linked` any more, only one the boss took over and still acts on: in a look that runs
+    /// (`looking`), or a repair round.
+    pub(super) fn of(repo: &Repo, linked: bool, store: &Store, looking: bool) -> Option<Self> {
         let acts = |pull: &LessonsPull| {
-            pull.opened_by.is_some() && (looking || store.ending_round().is_some())
+            pull.opened_by.is_some() && (looking || store.ending_round(linked).is_some())
         };
-        let pull = (store.pull.as_ref()).filter(|pull| !store.off || acts(pull))?;
+        let tends = linked && !store.off;
+        let pull = (store.pull.as_ref()).filter(|pull| tends || acts(pull))?;
         // One its owner asked this agent to follow isn't one it can say it opened.
         (pull.compaction && !pull.foreign_compaction() && !pull.on_ask).then(|| Self {
             said: LessonsCompaction {

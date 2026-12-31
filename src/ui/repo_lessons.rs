@@ -784,6 +784,9 @@ fn refresh(s: &AppState, draft: bool) -> anyhow::Result<()> {
     let mut open = HashSet::new();
     let now = crate::runs::unix_now();
     let workers = agent_workers(s);
+    if let Err(error) = repo_lessons::end_unlinked(&profile, &workers, now) {
+        eprintln!("couldn't end the lessons repairs of unlinked repositories: {error:#}");
+    }
     for repo in repos.repos {
         if let Err(error) = repo_lessons::drop_untended(&profile, &repo, &workers) {
             eprintln!(

@@ -1014,7 +1014,8 @@ pub(super) struct Draft {
 }
 
 /// Drafts a compaction of `skill`, as `base` has it. `attempted` becomes true once this counts
-/// as an attempt, just before the model is asked: an error from then on is a failed one.
+/// as an attempt, just before the model is asked: an error from then on is a failed one. None
+/// when there is nothing to compact, or this agent's boss does it by now.
 pub(super) async fn draft(
     executor: Option<&dyn Executor>,
     profile: &Profile,
@@ -1066,6 +1067,10 @@ pub(super) async fn draft(
     let failed = compacting.apply(written(&answer)?, None);
     let mut unanswered = None;
     if !failed.is_empty() {
+        // Its boss may have connected, or begun to tend it, during the first call (#4732).
+        if super::left_to_boss(profile, repo) {
+            return Ok(None);
+        }
         // The owner may have switched lessons off during the first call.
         let store = Store::read(&profile.dir, repo)?;
         if !store.off && store.pull.is_none() {

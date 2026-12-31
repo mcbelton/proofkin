@@ -106,7 +106,7 @@ pub use scope::{
     compaction_refusal as compaction_repair_refusal, lessons_branch,
     line_rules as repair_line_rules, refusal as repair_refusal, skill_file,
 };
-pub(crate) use takeover::{Followed, Known, drop_untended, stand_back, takeover_due};
+pub(crate) use takeover::{Followed, Known, drop_untended, end_unlinked, stand_back, takeover_due};
 pub use takeover::{LeftTo, Opened, OpenedBy};
 
 /// The longest error line a fact keeps, in characters: redacted first, then cut.
@@ -2238,15 +2238,35 @@ impl Tended {
         let mut tended = BTreeSet::new();
         let mut compactions = Vec::new();
         let mut ending = false;
-        for repo in repos.unwrap_or_default().repos {
-            match Store::read(&profile.dir, &repo) {
+        let repos = repos.unwrap_or_default().repos;
+        for repo in &repos {
+            match Store::read(&profile.dir, repo) {
                 Ok(store) => {
                     // One that began before lessons went off: its end may change no file.
-                    let looking = store.off && proposals::try_tending(profile, &repo).is_none();
+                    let looking = store.off && proposals::try_tending(profile, repo).is_none();
                     ending |= looking;
-                    compactions.extend(Known::of(&repo, &store, looking));
+                    compactions.extend(Known::of(repo, true, &store, looking));
                     if store.tends() {
-                        tended.insert(Store::of(&repo));
+                        tended.insert(Store::of(repo));
+                    }
+                }
+                Err(_) => read = false,
+            }
+        }
+        if read {
+            match takeover::unlinked(profile, &repos) {
+                Ok(unlinked) => {
+                    for repo in unlinked {
+                        // Before its file is read: a look that just ended may have sent a round.
+                        let turn = proposals::try_tending(profile, &repo);
+                        let looking = turn.is_none();
+                        ending |= looking;
+                        match Store::read(&profile.dir, &repo) {
+                            Ok(store) => {
+                                compactions.extend(Known::of(&repo, false, &store, looking));
+                            }
+                            Err(_) => read = false,
+                        }
                     }
                 }
                 Err(_) => read = false,

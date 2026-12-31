@@ -143,8 +143,10 @@ impl Agent {
 impl Inner {
     /// Tells each connected peer of its owner's own which of the compactions `known` this agent
     /// opened, if that peer is its boss, and which it took over from that peer: once on its
-    /// connection, even if none, and when it changes. Another person's peer is told of none, and
-    /// only one that says it took one over from this agent is told so: it then gives that back.
+    /// connection, even if none, and when it changes. Another person's peer is told of none this
+    /// agent opened, and of one it took over from that peer, as its owner's own then, only until
+    /// this agent's work on it ended: told of none, that peer goes on with it at once. One that
+    /// says it took one over from this agent is told of none too, and then gives that back.
     pub(super) fn tell_lessons_compactions(&self, known: &[Known]) {
         let nothing = Compactions::default();
         let peers: Vec<EndpointId> = (self.peers.lock().unwrap().iter())
@@ -165,20 +167,19 @@ impl Inner {
         let trust = self.trust_now(&self.trust.lock().unwrap());
         for id in peers {
             let owns = trust.owns(&own, &id);
+            let to = id.to_string();
             let mut now = Compactions::default();
-            if owns {
-                let to = id.to_string();
-                if bosses.contains(&id) {
-                    now.opened = known.iter().filter_map(|one| one.opened_for(&to)).collect();
-                }
-                now.followed = known
-                    .iter()
-                    .filter_map(|one| one.followed_from(&to))
-                    .collect();
+            if owns && bosses.contains(&id) {
+                now.opened = known.iter().filter_map(|one| one.opened_for(&to)).collect();
             }
+            now.followed = known
+                .iter()
+                .filter_map(|one| one.followed_from(&to))
+                .collect();
             if let Some(peer) = self.peers.lock().unwrap().get_mut(&id)
                 && peer.told_lessons_compactions.as_ref() != Some(&now)
                 && (owns
+                    || !now.followed.is_empty()
                     || peer.told_lessons_compactions.is_some()
                     || (peer.lessons_compactions.as_ref())
                         .is_some_and(|said| !said.followed.is_empty()))

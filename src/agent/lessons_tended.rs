@@ -19,7 +19,8 @@ use crate::repo_lessons::{Tended, ask_boss, pulls_changed};
 /// The most repositories a peer's word names, and the longest name.
 const MAX_REPOS: usize = 500;
 const MAX_NAME: usize = 300;
-/// The most agents a peer's word names that a compaction is left to, one after the other.
+/// The most agents a peer's word names that a compaction is left to, one after the other. One
+/// more is kept, which says that there are more than that.
 const MAX_LEFT: usize = 32;
 
 /// The repositories, `host/owner/name` in lower case, whose development lessons an agent tends,
@@ -55,17 +56,25 @@ fn is_boss(mine: Grant, its: Grant, lower: bool) -> bool {
 /// Whom agent `me` leaves a compaction to, as in [`Tends`]: the first of `bosses`, those that
 /// tend the repository, each with whom it leaves the compaction to itself. If that leads back
 /// to `me`, they are bosses in a circle: the one with its lowest id doesn't leave it to that
-/// boss, and the others do, so that one of them compacts.
+/// boss, and the others do, so that one of them compacts. More than [`MAX_LEFT`] may hide such a
+/// circle, so they count as one: in a longer circle more than one may compact, but never none.
 fn leaves_to(me: &str, bosses: &[(String, Vec<String>)]) -> Vec<String> {
     for (boss, then) in bosses {
         let back = then.iter().position(|id| id == me);
         let mut left = vec![boss.clone()];
         left.extend_from_slice(&then[..back.unwrap_or(then.len())]);
-        if back.is_none() || left.iter().any(|id| id.as_str() < me) {
-            return left;
+        let ends = back.is_none() && then.len() <= MAX_LEFT;
+        if ends || left.iter().any(|id| id.as_str() < me) {
+            return at_most(left);
         }
     }
     Vec::new()
+}
+
+/// Those a compaction is `left` to, as far as an agent says and keeps them (see [`MAX_LEFT`]).
+fn at_most(mut left: Vec<String>) -> Vec<String> {
+    left.truncate(MAX_LEFT + 1);
+    left
 }
 
 impl Agent {
@@ -174,8 +183,7 @@ impl Inner {
             .map(|repo| {
                 let mut left = left.remove(&repo).unwrap_or_default();
                 left.retain(|id| id.len() <= MAX_NAME);
-                left.truncate(MAX_LEFT);
-                (repo.to_ascii_lowercase(), left)
+                (repo.to_ascii_lowercase(), at_most(left))
             })
             .collect();
         if let Some(handle) = self.peers.lock().unwrap().get_mut(&peer)
@@ -306,6 +314,35 @@ mod tests {
                     assert!(said[last].is_empty(), "{bosses:?}: {said:?}");
                 }
             }
+        }
+    }
+
+    /// In a circle of more agents than a word names, whom each leaves a compaction to still
+    /// settles, and one compacts.
+    #[test]
+    fn a_circle_longer_than_the_agents_a_word_names_still_has_one_that_compacts() {
+        for agents in [MAX_LEFT + 1, MAX_LEFT + 2, MAX_LEFT + 3, 3 * MAX_LEFT] {
+            // Their ids in no order along the circle: 37 is a prime that divides no `agents`.
+            let ids: Vec<_> = (0..agents)
+                .map(|n| format!("{:03}", n * 37 % agents))
+                .collect();
+            let mut said = vec![Vec::new(); agents];
+            let settled = (0..500).any(|_| {
+                let now: Vec<_> = (0..agents)
+                    .map(|me| {
+                        let boss = (me + 1) % agents;
+                        let heard = at_most(said[boss].clone());
+                        leaves_to(&ids[me], &[(ids[boss].clone(), heard)])
+                    })
+                    .collect();
+                std::mem::replace(&mut said, now) == said
+            });
+            assert!(settled, "{agents}");
+            let compact = said.iter().filter(|left| left.is_empty()).count();
+            assert!(
+                compact == 1 || (agents == 3 * MAX_LEFT && compact > 0),
+                "{agents}: {compact}"
+            );
         }
     }
 
@@ -450,6 +487,52 @@ mod tests {
         .await;
         tokio::time::sleep(every * 4).await;
         assert_eq!(left_to(&at_worker), Some(boss_id.to_string()), "followed");
+
+        compacting(&at_boss, &head, None);
+        once("the worker takes it up again", || {
+            left_to(&at_worker).is_none()
+        })
+        .await;
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// The boss's owner no longer marks a connected worker as their own: the worker goes on
+    /// waiting with the compaction the boss took over from it until the boss's files say that
+    /// its work on that ended.
+    #[tokio::test]
+    async fn a_connected_worker_no_longer_its_boss_owners_own_waits_until_the_boss_is_done() {
+        let root = tempfile::tempdir().unwrap();
+        let open = |name: &str| Profile::open_in(root.path(), name).unwrap();
+        let (at_boss, at_worker) = (open("boss"), open("worker"));
+        let head = "ab".repeat(20);
+        let [boss_key, worker_key] = [(); 2].map(|()| SecretKey::generate());
+        let (boss_id, worker_id) = (boss_key.public(), worker_key.public());
+        compacting(&at_boss, &head, Some((&worker_id.to_string(), 5)));
+        compacting(&at_worker, &head, None);
+        let config = agent("boss", &boss_key, &[(worker_id, true, false)]);
+        let (boss, _be) = Agent::bind(config).await.unwrap();
+        let config = agent("worker", &worker_key, &[(boss_id, true, true)]);
+        let (worker, _we) = Agent::bind(config).await.unwrap();
+        let every = Duration::from_millis(50);
+        boss.watch_lessons_tended(&at_boss, every);
+        worker.watch_lessons_tended(&at_worker, every);
+        boss.connect(worker.addr()).await.unwrap();
+        once("the worker leaves it to its boss", || {
+            left_to(&at_worker) == Some(boss_id.to_string())
+        })
+        .await;
+
+        let mut peer = grant("peer0", worker_id, DATA_SHARE);
+        peer.own = false;
+        boss.inner.trust.lock().unwrap().allow(peer);
+        once("the worker hears it is no longer the boss's own", || {
+            heard(&worker, boss_id) == Some(Vec::new())
+                && (boss.lessons_opened().iter()).all(|peer| !peer.own)
+        })
+        .await;
+        tokio::time::sleep(every * 4).await;
+        assert_eq!(left_to(&at_worker), Some(boss_id.to_string()));
 
         compacting(&at_boss, &head, None);
         once("the worker takes it up again", || {

@@ -367,7 +367,12 @@ Of two of your agents, the boss is the one that the other lets do more: control 
 or else run tasks on it. If each lets the other do the same, one of them counts as the boss, so
 they never both leave the compaction to each other. Three or more agents can be each other's
 bosses in a circle. They tell each other whom they leave the compaction to, and the one of them
-with the lowest endpoint id offers it.
+with the lowest endpoint id offers it. In a circle of more than 33 agents, which no longer say
+all of them, more than one may offer it.
+
+A worker whose boss begins to tend the repository while the worker's model writes a compaction
+doesn't ask the model again and doesn't open the pull request. It still proposes the lessons that
+wait.
 
 ### The boss takes over its own peer's compaction
 
@@ -393,8 +398,9 @@ longer counts. If the worker runs a repair round, it finishes that first. If the
 later, the worker goes on waiting, because the boss may still act on GitHub. It takes the pull
 request up again once that boss, connected, no longer follows it (you turned the repository's
 lessons off there, for example, or no longer mark the boss as your own on the worker). When you
-turn the lessons off while the boss looks at the pull request or a repair round of the boss runs,
-the worker waits until that has ended.
+turn the lessons off, unlink the repository or no longer mark the worker as your own there while
+the boss looks at the pull request or a repair round of the boss runs, the boss starts nothing
+new on it, and the worker waits until that has ended.
 
 If you no longer mark the boss as your own while the two aren't connected, the worker can't know
 whether the boss still acts on the pull request, so it waits and its row says so. The decision is
