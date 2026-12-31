@@ -18874,14 +18874,21 @@ async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_t
     assert_eq!(
         state["peers"][0]["shares"],
         json!([
-            {"name": "docs", "access": "full", "repo": "acme/docs", "tasks": idle},
+            {
+                "name": "docs",
+                "access": "full",
+                "repo": "acme/docs",
+                "links_read": true,
+                "tasks": idle,
+            },
             {
                 "name": "intranet",
                 "access": "full",
                 "repo": "code.example.com/acme/intranet",
+                "links_read": true,
                 "tasks": idle,
             },
-            {"name": "notes", "access": "full", "tasks": idle},
+            {"name": "notes", "access": "full", "links_read": true, "tasks": idle},
         ]),
         "only linked folders shared with the boss include repository names"
     );
