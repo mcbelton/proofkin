@@ -590,6 +590,45 @@ mod tests {
         assert_eq!(path_with_real_node(&path).await, None);
     }
 
+    /// Issue #4914: with no Copilot CLI here, a start fails before the SDK looks for a runtime
+    /// of its own, even where there is one. A child process of this test has the environment.
+    #[tokio::test]
+    async fn without_a_copilot_cli_a_start_says_so_and_how_to_get_one() {
+        const CHILD: &str = "PROOFKIN_TEST_NO_COPILOT_CLI";
+        if std::env::var_os(CHILD).is_some() {
+            let expected = "Copilot CLI not found; install it or set COPILOT_CLI_PATH";
+            assert_eq!(find_copilot_cli().unwrap_err().to_string(), expected);
+            let started = start_client(|program| client_options(program, &[], None)).await;
+            assert_eq!(started.unwrap_err().to_string(), expected);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("bin");
+        std::fs::create_dir(&empty).unwrap();
+        let wrapper = format!("copilot-runtime{}", std::env::consts::EXE_SUFFIX);
+        for file in [wrapper.as_str(), "runtime.node"] {
+            std::fs::write(dir.path().join(file), "not a runtime").unwrap();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "llm::copilot::cli::tests::without_a_copilot_cli_a_start_says_so_and_how_to_get_one",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PATH", &empty)
+            .env("COPILOT_CLI_EXTRACT_DIR", dir.path())
+            .env_remove("COPILOT_CLI_PATH")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn earlier_cli_versions_kept_after_an_update_are_found_newest_first() {
         let cache = tempfile::tempdir().unwrap();
