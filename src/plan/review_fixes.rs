@@ -481,7 +481,8 @@ pub(super) fn fix_round<'a>(
     state: &StepState,
     states: &BTreeMap<String, StepState>,
 ) -> Option<FixRound<'a>> {
-    if !changes_nothing(review) {
+    // A review its own answer failed isn't run again (#4569), whatever its checks said.
+    if !changes_nothing(review) || state.failed_on_answer() {
         return None;
     }
     let StepState::Failed {
@@ -616,6 +617,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         }
     }
 

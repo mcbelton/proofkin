@@ -1,0 +1,55 @@
+{
+  "claims": [
+    {
+      "id": "STEP-ANSWER-EXPECT",
+      "area": "plans",
+      "claim": "A plan step a model runs may have one expect=<pattern>, which its model's whole answer must match, letter case ignored: * stands for any text, line breaks included, and every other character for itself, a regular expression's too. An answer that doesn't match, or is empty, fails the step with the pattern and the answer, redacted and cut. An empty pattern, a second one, and one on a sign-off, a team step, a pull request step, an @workiq step or a step that waits for a peer are refused, naming expect= (#4569).",
+      "tests": [
+        "lib::plan::parsing::expect_is_a_pattern_given_once_on_steps_a_model_runs",
+        "lib::plan::answers::a_pattern_matches_the_whole_answer_whatever_its_letter_case",
+        "lib::plan::answers::every_character_but_the_star_stands_for_itself",
+        "lib::plan::answers::a_mismatch_names_the_pattern_then_gives_the_answer_redacted_and_cut",
+        "lib::plan::answers::an_empty_answer_never_matches"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-NOT-DONE",
+      "area": "plans",
+      "claim": "Each plan step a model runs is told to end its answer with NOT DONE: <why> when it couldn't do its work. An answer whose last line that isn't empty starts so fails the step with that reason, redacted; the same words earlier change nothing. Only the model's own answer is read, not what its worker writes around it, and only when a model answered (#4569).",
+      "tests": [
+        "lib::plan::answers::a_last_line_not_done_fails_the_step_and_the_same_words_earlier_do_not",
+        "lib::plan::answers::what_a_peer_writes_around_the_answer_is_not_judged",
+        "lib::plan::answers::only_a_model_step_whose_model_answered_is_judged",
+        "lib::agent::tasks::a_result_says_where_its_models_answer_is_once_secrets_are_removed"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-ENDS-THE-STEP",
+      "area": "plans",
+      "claim": "A step its own answer failed is tried once: no other member of its squad gets it, the steps after it are skipped, nothing is saved as knowledge and the run fails, while its worker's signature on what it sent still verifies. The boss doesn't resume such a run by itself, even beside a step a machine stopped; its owner still can (#4569).",
+      "tests": [
+        "agents::a_steps_answer_fails_it_at_once_and_its_peer_never_hears_what_it_expects",
+        "lib::resume::a_run_a_steps_answer_failed_is_resumed_only_by_its_owner"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-OFF-TRACKERS",
+      "area": "plans",
+      "claim": "Why a step failed on its answer stays off GitHub wherever its answer would. When a model couldn't make a pull request step's branch again from its kept work, that pull request step's failure holds the model's words, so it stays off GitHub too (#4569).",
+      "tests": [
+        "lib::tracker::tracking::microsoft_365_content_stays_off_github",
+        "lib::plan::remakes::a_branch_made_again_from_kept_work_keeps_that_work_if_making_it_fails"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-OLDER-PEERS",
+      "area": "plans",
+      "claim": "A step's expect= never reaches a peer: its worker gets only the step's task, without the pattern, and the record of a team's plan sent to other releases leaves out expect= and the answer a failed step was signed for, changing nothing a step is told (#4569).",
+      "tests": [
+        "agents::a_steps_answer_fails_it_at_once_and_its_peer_never_hears_what_it_expects",
+        "lib::plan::parsing::without_expect_leaves_out_the_option_and_nothing_a_step_is_told",
+        "lib::team::a_team_record_leaves_out_expect_and_what_a_failed_answer_was_signed_for"
+      ]
+    }
+  ]
+}

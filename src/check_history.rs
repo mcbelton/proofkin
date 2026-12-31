@@ -1109,6 +1109,7 @@ pub(crate) mod testing {
                 model: None,
                 note: None,
                 machine_stop: None,
+                judged: None,
             }
         };
         StepRecord { step, state }

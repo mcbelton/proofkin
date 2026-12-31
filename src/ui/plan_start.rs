@@ -331,6 +331,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             model,
             note,
             machine_stop: _,
+            judged: _,
         } => {
             t.status = "failed";
             if let Some(peer) = peer {

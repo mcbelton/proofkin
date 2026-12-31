@@ -30,12 +30,12 @@ const planText = (() => {
   const LISTS = new Map([["verify", "verify"], ["force", "force"], ["mcp", "mcp"], ["skill", "skill"], ["skills", "skill"],
     ["context", "context"], ["claims", "claims"], ["claim", "claims"], ["workiq", "workiq"],
     ["reviewers", "reviewers"], ["reviewer", "reviewers"], ["labels", "labels"], ["os", "os"]]);
-  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after", "pin", "access"]);
+  const SINGLE = new Set(["attempts", "save", "apply", "agent", "levels", "timeout", "issue", "model", "effort", "changes", "delegate", "base", "update", "comments", "ci", "draft", "merge", "approvers", "move-after", "pin", "access", "expect"]);
   const OPTION_KEYS = new Set([...LISTS.keys(), ...SINGLE]);
-  // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort, system, search or access.
-  const NOT_IN_SIGNOFF = new Set(["verify", "force", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base", "os", "access"]);
+  // A sign-off is a person's decision: no checks, retries, patches, saved result, agent, model, effort, system, search, access or expected answer.
+  const NOT_IN_SIGNOFF = new Set(["verify", "force", "attempts", "apply", "save", "agent", "levels", "workiq", "model", "effort", "base", "os", "access", "expect"]);
   // A team step is done and proven by the lead's team plan.
-  const NOT_IN_TEAM = new Set(["verify", "force", "attempts", "apply", "mcp", "agent", "model", "effort", "base", "os", "access"]);
+  const NOT_IN_TEAM = new Set(["verify", "force", "attempts", "apply", "mcp", "agent", "model", "effort", "base", "os", "access", "expect"]);
   // A step that only reads (access=read) has its model read its folder: nothing it applies, runs or reaches.
   const NOT_WITH_ACCESS = ["verify", "force", "attempts", "apply", "base", "mcp"];
   const IN_PR = new Set(["timeout", "issue", "reviewers", "approvers", "labels", "update", "comments", "ci", "draft", "merge", "delegate"]);
@@ -43,7 +43,7 @@ const planText = (() => {
   // agent id; it has no skills, MCP servers, checks, claims, folder, model or search of its own.
   // With apply=STEP it makes the Microsoft 365 changes STEP proposed, once you signed them off.
   const WORKIQ = "@workiq";
-  const NOT_IN_WORKIQ = new Set(["verify", "force", "attempts", "mcp", "skill", "claims", "levels", "context", "workiq", "model", "effort", "base", "os", "access"]);
+  const NOT_IN_WORKIQ = new Set(["verify", "force", "attempts", "mcp", "skill", "claims", "levels", "context", "workiq", "model", "effort", "base", "os", "access", "expect"]);
   /// Whether `target` is Microsoft 365 Copilot (@workiq; with a folder, which it can't have).
   const isWorkiq = (target) => target === WORKIQ || Boolean(target?.startsWith(`${WORKIQ}:`));
   // The options only a pull request step takes.
@@ -106,6 +106,7 @@ const planText = (() => {
       pin: "strict keeps a pinned step on its peer; own needs it to be your own, own:squad also in that squad",
       os: "systems its runs need (linux, windows, macos): the plan check warns if no member runs one",
       access: "access=read: its member runs its model read-only, with no shell and no writes",
+      expect: "what the model's whole answer must match, else the step fails: *word* finds a word anywhere",
     },
     kinds: {
       approve: "a sign-off: a person approves the work so far before the steps after it go on",
@@ -164,9 +165,9 @@ const planText = (() => {
   const TODO = "What to do";
   const ERRORS = {
     squadSignoff: "A sign-off needs a person (@name or @me), not a squad.",
-    signoffOption: "A sign-off is a person's decision: it has no checks, retries, patches, saved result, agent, model, reasoning effort, operating system or Microsoft 365 search.",
-    teamOption: "A team step is done and proven by the lead's team plan: it has no checks, retries, patches, MCP servers, agent, model, reasoning effort or operating system of its own.",
-    workiqOption: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it has no checks, claims, retries, skills, MCP servers, model, reasoning effort, operating system or search of its own.",
+    signoffOption: "A sign-off is a person's decision: it has no checks, retries, patches, saved result, agent, model, reasoning effort, operating system, expected answer or Microsoft 365 search.",
+    teamOption: "A team step is done and proven by the lead's team plan: it has no checks, retries, patches, MCP servers, agent, model, reasoning effort, operating system or expected answer of its own.",
+    workiqOption: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it has no checks, claims, retries, skills, MCP servers, model, reasoning effort, operating system, expected answer or search of its own.",
     workiqKind: "A @workiq step is an answer from Microsoft 365, which is context and never proof: it can't be a sign-off or a team step.",
     workiqApply: "A @workiq step doesn't start from another step's work: with apply=, it makes the Microsoft 365 changes that step proposed. Take out apply= first.",
     prOption: "A pull request step opens the pull request with the work before it: it takes only a time limit, an issue, who reviews and approves it, its labels, update=off, comments=off, ci=off, draft=on, merge=owner or merge=hold, and delegate=off.",
@@ -200,6 +201,8 @@ const planText = (() => {
 
   const keyOf = (word) => word.slice(0, Math.max(word.indexOf("="), 0)) || null;
   const valueOf = (word) => word.slice(word.indexOf("=") + 1);
+  /// The values of option word `word`: expect='s pattern is one, whatever commas it has.
+  const splitValues = (word) => (keyOf(word) === "expect" ? [valueOf(word)] : valueOf(word).split(",")).filter(Boolean);
   /// The option `word` sets ("skill" for skills=a), or null if it isn't one.
   const optionOf = (word) => {
     const key = keyOf(word);
@@ -275,8 +278,8 @@ const planText = (() => {
   function removeOption(step, word) {
     const at = step.options.findIndex((o) => optionOf(o) === optionOf(word));
     if (at < 0) return;
-    const drop = valueOf(word).split(",");
-    const values = valueOf(step.options[at]).split(",").filter((v) => v && !drop.includes(v));
+    const drop = splitValues(word);
+    const values = splitValues(step.options[at]).filter((v) => !drop.includes(v));
     if (values.length) step.options[at] = `${keyOf(step.options[at])}=${values.join(",")}`;
     else step.options.splice(at, 1);
   }
@@ -556,7 +559,7 @@ const planText = (() => {
   /// The values of a step's option, by the option it sets ("skill", "claims", ...).
   function valuesOf(step, option) {
     const word = step.options.find((o) => optionOf(o) === option);
-    return word ? valueOf(word).split(",").filter(Boolean) : [];
+    return word ? splitValues(word) : [];
   }
 
   /// Sets a step's option to `values` (a list or one value) where it stands; no value

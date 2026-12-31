@@ -27,8 +27,29 @@ const line = (text, what, given = defaults) => {
   return show(plan, planText.addLine(plan, pos, what, given));
 };
 const fixed = (text, edits) => planText.applyFix(text, edits);
+/// Plan `text` after `change` edits its first step in the builder's model.
+const edited = (text, change) => {
+  const plan = planText.parsePlan(text);
+  change(plan.steps[0]);
+  return planText.formatPlan(plan).text;
+};
+const EXPECT = "a @x expect=^(DONE|OK),\\d{1,3}=<b>,,$ Do it";
 
 const cases = [
+  // expect='s pattern (#4569) is one value, whatever commas and = it has.
+  ["Builder keeps an expected answer as written", edited(EXPECT, () => {}), EXPECT],
+  ["An expected answer is read whole",
+    planText.valuesOf(planText.parseStep(EXPECT), "expect").join(" and "), "^(DONE|OK),\\d{1,3}=<b>,,$"],
+  ["Changing another option keeps the expected answer",
+    edited(EXPECT, (s) => planText.setValues(s, "timeout", "1h")), EXPECT.replace(" Do it", " timeout=1h Do it")],
+  ["An expected answer with commas is set whole",
+    edited("a @x expect=OK Do it", (s) => planText.setValues(s, "expect", "a,,b")), "a @x expect=a,,b Do it"],
+  ["A skill clicked beside an expected answer keeps it", part("a @x expect=^OK,,\\d{1,3}$ Do it|", "skill=adr"),
+    "a @x expect=^OK,,\\d{1,3}$ skill=adr Do it[]"],
+  ["Only a model step has an expected answer",
+    ["a @x Do", "a @x access=read Do", "a approve @me Do", "a team #q:app Do", "a pr @x:app Do", "a @workiq Do"]
+      .map((l) => planText.takesOption(planText.parseStep(l), "expect")).join(),
+    "true,true,false,false,false,false"],
   ["Builder preserves a run's retrospective opt-out",
     planText.formatPlan(planText.parsePlan("retro: off\na @x Do it")).text,
     "retro: off\n\na @x Do it"],

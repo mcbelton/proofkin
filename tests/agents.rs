@@ -4,6 +4,8 @@
 #[path = "common/check_slots.rs"]
 mod check_slots;
 mod common;
+#[path = "common/told.rs"]
+mod told;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -110,6 +112,7 @@ impl Executor for FakeExecutor {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let task = &told::as_written(task);
         // The model it ran on, as a provider says; "which model": a provider that says
         // which model answered a task that named none. It works at the effort it is given.
         let model = task.model.clone().or_else(|| {
@@ -141,6 +144,7 @@ impl Executor for FakeExecutor {
         ctx: &TaskContext,
         activity: Option<&ActivityReporter>,
     ) -> anyhow::Result<Ran> {
+        let task = &told::as_written(task);
         if task.prompt.ends_with("stops-once")
             && !task.prompt.contains("stopped before you finished")
             && let Some(activity) = activity
@@ -3342,7 +3346,7 @@ async fn a_peer_upgrade_waits_for_the_last_task_and_serves_new_tasks_while_waiti
             let (finish, wait) = oneshot::channel();
             self.0.send(finish).unwrap();
             wait.await?;
-            Ok(Ran::new(task.prompt.clone(), None))
+            Ok(Ran::new(told::as_written(task).prompt, None))
         }
     }
 
@@ -7790,6 +7794,7 @@ impl Executor for EmptyAttemptModel {
             asked.push(task.prompt.clone());
             asked.len()
         };
+        let task = &told::as_written(task);
         let path = ctx.workspace.join("feature.txt");
         if task.prompt.ends_with("show feature.txt") {
             return Ok(Ran::new(std::fs::read_to_string(path)?, None));
@@ -8037,7 +8042,8 @@ async fn an_empty_step_retries_and_fails_before_its_work_is_applied() {
     );
     assert_eq!(asked.len(), 3);
     assert!(asked[0].contains("The worker runs these checks after you finish: stamp."));
-    assert!(asked[0].ends_with("make feature"));
+    let task = format!("make feature{}", proofkin::plan::NOT_DONE_NOTE);
+    assert!(asked[0].ends_with(&task));
     for (i, prompt) in asked[1..].iter().enumerate() {
         assert!(
             prompt.starts_with(proofkin::boundary::DIRECTIVE),
@@ -8045,7 +8051,7 @@ async fn an_empty_step_retries_and_fails_before_its_work_is_applied() {
         );
         assert!(prompt.contains(reason), "{prompt}");
         assert!(!prompt.contains(&fake_deploy_token()), "{prompt}");
-        assert!(prompt.ends_with("make feature"), "{prompt}");
+        assert!(prompt.ends_with(&task), "{prompt}");
         let (_, reply) = prompt
             .split_once(r#"<external_content source="previous attempt reply">"#)
             .unwrap();
@@ -8093,7 +8099,7 @@ async fn a_step_that_nothing_applies_can_finish_without_changes() {
         panic!("{:?}", states["review"]);
     };
     assert_eq!(asked.len(), 1);
-    assert!(asked[0].ends_with("read the code"));
+    assert!(asked[0].ends_with(&format!("read the code{}", proofkin::plan::NOT_DONE_NOTE)));
     assert_eq!(e.attempts, 1);
     assert_eq!(e.checks.len(), 1);
     assert!(e.checks[0].passed);
@@ -16226,6 +16232,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
         model: _,
         note: _,
         machine_stop: _,
+        judged: _,
     } = &states["ok"]
     else {
         panic!("{:?}", states["ok"]);
@@ -18492,7 +18499,7 @@ impl Executor for Echo {
     }
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
-        Ok(Ran::new(task.prompt.clone(), None))
+        Ok(Ran::new(told::as_written(task).prompt, None))
     }
 }
 
@@ -18512,7 +18519,7 @@ impl Executor for HeldRuns {
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         self.release.notified().await;
-        Ok(Ran::new(task.prompt.clone(), None))
+        Ok(Ran::new(told::as_written(task).prompt, None))
     }
 }
 
@@ -20394,6 +20401,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         }
     };
     let names: Vec<&str> = checks.iter().map(|&(name, ..)| name).collect();
@@ -21865,7 +21873,9 @@ async fn a_workers_memory_goes_in_front_of_tasks_for_whoever_may_have_it() {
     assert_eq!(e.context[0].labels, ["Confidential"]);
     assert_eq!(
         e.prompt_sha256,
-        proofkin::evidence::sha256_hex(b"Summarize Q3")
+        proofkin::evidence::sha256_hex(
+            format!("Summarize Q3{}", proofkin::plan::NOT_DONE_NOTE).as_bytes()
+        )
     );
     // The result holds Confidential content: it goes no further than the grants allow.
     let StepState::Failed { error, .. } = &states["b"] else {
@@ -23469,6 +23479,456 @@ impl Executor for ExpiredCopilot {
             anyhow::ensure!(!self.expired.load(Ordering::SeqCst), "{SIGN_IN_EXPIRED}");
         }
         Ok(Ran::new(format!("{} ran", task.provider), None))
+    }
+}
+
+/// Answers each task as its words ask, some without having done it, and keeps what it was sent.
+#[derive(Default)]
+struct SaysHowItWent(Mutex<Vec<String>>);
+
+#[async_trait]
+impl Executor for SaysHowItWent {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.0.lock().unwrap().push(task.prompt.clone());
+        let said = if task.prompt.contains("Count them") {
+            // It ends in a list like the one of the files a run changed, but its own words.
+            "Both are SYNCED.\nNOT DONE: is what I'd say without access.\n\n---\n\
+             **Files changed in the workspace (1):**\n- added `calendars.txt`"
+        } else if task.prompt.contains("Sync them") {
+            "The calendar tool isn't connected here."
+        } else {
+            "I looked twice.\n\nNOT DONE: the notes tool is signed out"
+        };
+        Ok(Ran::new(said, Some("fake-big".into())))
+    }
+}
+
+/// Issue #4569: the boss alone judges a model step's answer. One that doesn't match the step's
+/// `expect=`, or whose last line says it isn't done, fails the step at once: no other member of
+/// its squad tries it, the steps after it are skipped, nothing is saved as knowledge and the run
+/// fails, while its peer's signature on what it sent still verifies. Each peer is told how to
+/// say it couldn't do its work, and never what the step expects.
+#[tokio::test]
+async fn a_steps_answer_fails_it_at_once_and_its_peer_never_hears_what_it_expects() {
+    let model = Arc::new(SaysHowItWent::default());
+    let nodes = ["w1", "w2"].map(|name| {
+        let mut node = Node::new(name);
+        node.executor = Some(model.clone());
+        node
+    });
+    let (boss, _workers) = boss_with(nodes.into()).await;
+    let mut squads = SquadStore::default();
+    squads.set("sq", vec!["w1".into(), "w2".into()]).unwrap();
+    let text = "count #sq expect=*synced* Count them\n\
+                sync #sq expect=*synced* save=calendars Sync them\n\
+                notes #sq save=notes Read the notes\n\
+                report after sync #sq Report on it\n\
+                tell after notes #sq Tell the team";
+    let plan = Plan::parse(text).unwrap();
+    let states = timeout(wait(), run_plan(&boss, &squads, &plan, |_, _| {}))
+        .await
+        .expect("the plan ends");
+    assert!(
+        matches!(&states["count"], StepState::Done { .. }),
+        "{:?}",
+        states["count"]
+    );
+    let error = |id: &str| match &states[id] {
+        StepState::Failed { error, .. } => error.as_str(),
+        other => panic!("{id}: {other:?}"),
+    };
+    assert_eq!(
+        error("sync"),
+        "Its answer doesn't match expect=*synced*\n\nIts answer:\n\n\
+         The calendar tool isn't connected here."
+    );
+    assert_eq!(error("notes"), "Not done: the notes tool is signed out");
+    for id in ["report", "tell"] {
+        assert!(matches!(&states[id], StepState::Skipped { .. }), "{id}");
+    }
+
+    let asked = model.0.lock().unwrap().clone();
+    assert_eq!(asked.len(), 3, "each ran once: {asked:#?}");
+    for prompt in &asked {
+        assert!(!prompt.contains("expect=") && !prompt.contains("*synced*"));
+        assert!(prompt.ends_with(proofkin::plan::NOT_DONE_NOTE), "{prompt}");
+    }
+    let home = tempfile::tempdir().unwrap();
+    let kb = proofkin::knowledge::KnowledgeBase::new(home.path());
+    assert!(proofkin::plan::save_knowledge(&kb, &plan, &states, "run-1").is_empty());
+    let run = RunRecord::new("boss", &boss.id().to_string(), text, &plan, &states, 0);
+    assert!(!run.passed());
+    let checks = run.verify(None);
+    assert_eq!(checks.len(), 3, "{checks:?}");
+    assert!(checks.iter().all(|(_, check)| check.is_ok()), "{checks:?}");
+}
+
+/// Issue #4569: a check that stops for a reason of its machine leaves the step's answer as it is:
+/// one that fails the step isn't tried on another machine, as one that did its work may be.
+#[tokio::test]
+async fn an_answer_that_fails_its_step_is_judged_though_its_check_stopped() {
+    let repo = git_repo();
+    let model = Arc::new(SaysHowItWent::default());
+    let separator = if cfg!(windows) { "&" } else { ";" };
+    let full = format!("disk=echo No space left on device {separator} exit 1");
+    let mut boss = Node::new("boss");
+    let mut workers = Vec::new();
+    for name in ["w1", "w2"] {
+        let mut worker = Node::new(name);
+        mutual(&mut worker, &mut boss);
+        worker.executor = Some(model.clone());
+        let checks = parse_checks(std::slice::from_ref(&full)).unwrap();
+        worker
+            .shares
+            .add_with("app", repo.path(), Access::Full, checks, true)
+            .unwrap();
+        worker.grant("boss", Access::Full, &["app"]);
+        workers.push(worker.start().await);
+    }
+    let (boss, _be) = boss.start().await;
+    for (worker, _) in &workers {
+        boss.connect(worker.addr()).await.unwrap();
+    }
+    wait_for_peers(&boss, 2).await;
+
+    let mut squads = SquadStore::default();
+    squads.set("sq", vec!["w1".into(), "w2".into()]).unwrap();
+    let plan = Plan::parse("sync #sq:app verify=disk expect=*synced* Sync them").unwrap();
+    let states = timeout(wait(), run_plan(&boss, &squads, &plan, |_, _| {}))
+        .await
+        .expect("the plan ends");
+    let StepState::Failed {
+        error,
+        verified: true,
+        ..
+    } = &states["sync"]
+    else {
+        panic!("{:?}", states["sync"]);
+    };
+    assert!(
+        error.starts_with("Its answer doesn't match expect=*synced*"),
+        "{error}"
+    );
+    assert_eq!(model.0.lock().unwrap().len(), 1, "no other machine ran it");
+}
+
+/// Issue #4569: a worker's memory learns from a plan step only once the plan takes the step's
+/// answer: one that fails its step teaches nothing, though its checks passed.
+#[tokio::test]
+async fn a_workers_memory_learns_only_from_the_answers_its_plan_takes() {
+    use proofkin::knowledge::KnowledgeBase;
+
+    if check_slots::private_home().await.is_none() {
+        return;
+    }
+    let (knowledge, memory) = worker_memory("worker", &[], Some("lessons"));
+    let repo = git_repo();
+    let mut boss = Node::new("boss");
+    let mut worker = Node::new("worker");
+    mutual(&mut worker, &mut boss);
+    worker.executor = Some(Arc::new(SaysHowItWent::default()));
+    worker.owner = Some("boss".into());
+    worker.owner_id = Some(boss.id());
+    worker.memory = Some(memory);
+    let checks = parse_checks(&[format!("ok={}", exists_check("README.md"))]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    // The step whose answer fails it comes first: its lesson would be there by the other's.
+    for (step, taken) in [("Sync them", false), ("Count them", true)] {
+        let text = format!("one @worker:app verify=ok expect=*synced* {step}");
+        let plan = Plan::parse(&text).unwrap();
+        let states = timeout(
+            wait(),
+            run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+        )
+        .await
+        .expect("the plan ends");
+        let done = matches!(&states["one"], StepState::Done { .. });
+        assert_eq!(done, taken, "{:?}", states["one"]);
+    }
+    let kb = KnowledgeBase::new(knowledge.path());
+    let lessons = || kb.read("lessons").unwrap_or_default();
+    wait_until(|| lessons().contains("Both are SYNCED.")).await;
+    let text = lessons();
+    assert_eq!(text.matches("<!-- lesson sha256=").count(), 1, "{text}");
+    assert!(!text.contains("The calendar tool"), "{text}");
+}
+
+/// Changes nothing and says it couldn't do its work, counting its runs.
+#[derive(Default)]
+struct GivesUp(AtomicUsize);
+
+#[async_trait]
+impl Executor for GivesUp {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Ran::new("I looked.\nNOT DONE: no access to the feed", None))
+    }
+}
+
+/// Issue #4569: a worker ends a step's attempts once its model says it couldn't do the work: it
+/// runs no check and no other attempt, also when a later step builds on work it doesn't have,
+/// and the step fails with the model's reason. A task not told of that line is tried again.
+#[tokio::test]
+async fn a_step_whose_model_says_not_done_gets_no_other_attempt_and_fails_with_its_reason() {
+    let repo = git_repo();
+    let model = Arc::new(GivesUp::default());
+    let mut boss = Node::new("boss");
+    let mut worker = Node::new("worker");
+    mutual(&mut worker, &mut boss);
+    worker.executor = Some(model.clone());
+    let checks = parse_checks(&[format!("test={}", exists_check("missing.txt"))]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    worker.pulls = Some(Arc::new(FakePulls::default()));
+    let (worker, _we) = worker.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let text = "feed @worker:app verify=test attempts=3 Read the feed\n\
+                fix @worker:app verify=test attempts=3 Fix it\n\
+                ship after fix pr @worker:app";
+    let plan = Plan::parse(text).unwrap();
+    let states = timeout(
+        wait(),
+        run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+    )
+    .await
+    .expect("the plan ends");
+    for id in ["feed", "fix"] {
+        let StepState::Failed {
+            error,
+            evidence: Some(evidence),
+            verified: true,
+            ..
+        } = &states[id]
+        else {
+            panic!("{id}: {:?}", states[id]);
+        };
+        assert_eq!(error, "Not done: no access to the feed", "{id}");
+        assert_eq!(evidence.attempts, 1, "{id}");
+        assert!(evidence.checks.is_empty(), "{id}: {:?}", evidence.checks);
+    }
+    assert!(matches!(&states["ship"], StepState::Skipped { .. }));
+    assert_eq!(model.0.load(Ordering::SeqCst), 2, "each step ran once");
+
+    let task = LlmTask::new(Provider::Copilot, "Read the feed")
+        .in_share("app")
+        .with_checks(vec!["test".into()], Some(2));
+    let done = boss.delegate_verified(worker.id(), task).await.unwrap();
+    assert!(!done.ok, "its check failed: {}", done.output);
+    assert_eq!(model.0.load(Ordering::SeqCst), 4, "it was tried again");
+}
+
+/// A model that answers `first` while someone pushes a change that conflicts with its own, then
+/// resolves the conflict and answers `resolved`.
+struct AnswersThenResolves {
+    repo: Arc<LinkedRepo>,
+    first: &'static str,
+    resolved: &'static str,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl Executor for AnswersThenResolves {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        if task.prompt.contains("left conflicts in these files:") {
+            resolve_conflicts(&ctx.workspace)?;
+            return Ok(Ran::new(self.resolved, None));
+        }
+        std::fs::write(ctx.workspace.join("README.md"), "made by the model\n")?;
+        self.repo.push("README.md", "new upstream\n");
+        Ok(Ran::new(self.first, None))
+    }
+}
+
+/// Issue #4569: a step is judged on its model's answer on the task, not on that of a run that
+/// only resolved the conflicts a repository update brought, unless that run says it isn't done.
+/// A first answer that says so ends the step before any update.
+#[tokio::test]
+async fn a_step_is_judged_on_the_answer_from_before_its_conflicts_were_resolved() {
+    let resolved = "Resolved the conflict in README.md";
+    for (first, resolved, runs, fails) in [
+        ("All of it: parser-fixed", resolved, 2, None),
+        (
+            "parser-fixed, in part\nNOT DONE: no access",
+            resolved,
+            1,
+            Some("Not done: no access"),
+        ),
+        (
+            "All of it: parser-fixed",
+            "NOT DONE: both sides rewrote it",
+            2,
+            Some("Not done: both sides rewrote it"),
+        ),
+    ] {
+        let repo = Arc::new(LinkedRepo::new());
+        let model = Arc::new(AnswersThenResolves {
+            repo: repo.clone(),
+            first,
+            resolved,
+            runs: AtomicUsize::new(0),
+        });
+        let ((_worker, _we), (boss, _be)) =
+            linked_worker(&repo, Some(model.clone()), &[], false).await;
+        let plan = Plan::parse("fix @worker:app expect=*parser-fixed* Fix the parser").unwrap();
+        let states = timeout(
+            wait(),
+            run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+        )
+        .await
+        .expect("the plan ends");
+        match (&states["fix"], fails) {
+            (StepState::Done { .. }, None) => {}
+            (StepState::Failed { error, .. }, Some(why)) => assert_eq!(error, why),
+            (state, _) => panic!("{first}: {state:?}"),
+        }
+        assert_eq!(model.runs.load(Ordering::SeqCst), runs, "{first}");
+    }
+}
+
+/// What a [`GivesUpUnsafely`] says it isn't done with, and what it leaves then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Leaves {
+    /// The conflicts that a repository update brought to its finished work.
+    Conflicts,
+    /// Conflict markers in its own unfinished work.
+    Markers,
+    /// A file that its task may not change.
+    Refused,
+}
+
+/// A model that says `NOT DONE:` and leaves files that can't be committed. Run again after
+/// that, it puts them right and says so.
+struct GivesUpUnsafely {
+    repo: Arc<LinkedRepo>,
+    leaves: Leaves,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl Executor for GivesUpUnsafely {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let gives_up = || Ok(Ran::new("NOT DONE: both sides rewrote it", None));
+        let skills = ctx.workspace.join(".proofkin").join("skills");
+        if task.prompt.contains("left conflict markers") {
+            resolve_conflicts(&ctx.workspace)?;
+            return Ok(Ran::new("Removed the markers", None));
+        }
+        if task.prompt.contains("changed files it may not change") {
+            std::fs::remove_file(skills.join("x.md"))?;
+            return Ok(Ran::new("All of it: parser-fixed", None));
+        }
+        if task.prompt.contains("left conflicts in these files:") {
+            return gives_up();
+        }
+        let readme = ctx.workspace.join("README.md");
+        match self.leaves {
+            Leaves::Conflicts => {
+                std::fs::write(readme, "made by the model\n")?;
+                self.repo.push("README.md", "new upstream\n");
+                Ok(Ran::new("All of it: parser-fixed", None))
+            }
+            Leaves::Markers => {
+                std::fs::write(
+                    readme,
+                    "<<<<<<< ours\nmine\n=======\ntheirs\n>>>>>>> theirs\n",
+                )?;
+                gives_up()
+            }
+            Leaves::Refused => {
+                std::fs::create_dir_all(&skills)?;
+                std::fs::write(skills.join("x.md"), "made by the model\n")?;
+                gives_up()
+            }
+        }
+    }
+}
+
+/// Issue #4569: a model that says `NOT DONE:` of the task gets no other attempt, also when it
+/// leaves conflict markers or a file its task may not change; one that says it only of a
+/// repository update's conflicts does while one is left, and the answer from before then counts.
+/// A step that ends there fails with the model's reason first, as its own answer failed it.
+#[tokio::test]
+async fn a_model_that_gives_up_and_leaves_unsafe_files_is_tried_again_only_for_conflicts() {
+    let markers = "conflict markers are left in `README.md`";
+    let refused = "the model changed files its task may not change";
+    for (leaves, attempts, runs, fails) in [
+        (Leaves::Conflicts, 2, 3, None),
+        (Leaves::Conflicts, 1, 2, Some(markers)),
+        (Leaves::Markers, 2, 1, Some(markers)),
+        (Leaves::Refused, 2, 1, Some(refused)),
+    ] {
+        let case = format!("{leaves:?}, attempts={attempts}");
+        let repo = Arc::new(LinkedRepo::new());
+        let model = Arc::new(GivesUpUnsafely {
+            repo: repo.clone(),
+            leaves,
+            runs: AtomicUsize::new(0),
+        });
+        let checks = [format!("test={}", exists_check("README.md"))];
+        let ((_worker, _we), (boss, _be)) =
+            linked_worker(&repo, Some(model.clone()), &checks, false).await;
+        let plan = Plan::parse(&format!(
+            "fix @worker:app verify=test attempts={attempts} expect=*parser-fixed* Fix the parser"
+        ))
+        .unwrap();
+        let states = timeout(
+            wait(),
+            run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+        )
+        .await
+        .expect("the plan ends");
+        match (&states["fix"], fails) {
+            (StepState::Done { .. }, None) => {}
+            (
+                StepState::Failed {
+                    error,
+                    judged: Some(judged),
+                    ..
+                },
+                Some(left),
+            ) => {
+                let why = format!("Not done: both sides rewrote it\n\n{left}");
+                assert!(error.starts_with(&why), "{case}: {error}");
+                let sent = format!("NOT DONE: both sides rewrote it\n\n{left}");
+                assert!(judged.starts_with(&sent), "{case}: {judged}");
+            }
+            (state, _) => panic!("{case}: {state:?}"),
+        }
+        assert_eq!(model.runs.load(Ordering::SeqCst), runs, "{case}");
     }
 }
 
