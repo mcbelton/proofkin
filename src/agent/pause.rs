@@ -9,6 +9,7 @@ use super::{Agent, Event, PeerHandle, PeerLoad};
 use crate::profile::Profile;
 use crate::protocol::{ControlState, PeerAvailability, PeerPauseReport};
 use crate::settings_history::Origin;
+use crate::trust::TrustStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseSource {
@@ -276,13 +277,12 @@ impl Agent {
         Ok(())
     }
 
-    fn refresh_peer_pauses(&self, profile: &Profile) -> Result<()> {
-        // Without the file, the peers and accounts this agent has stay.
-        if !profile.trust_path().is_file() {
-            return Ok(());
-        }
+    pub(super) fn refresh_peer_pauses(&self, profile: &Profile) -> Result<()> {
         let mut trust = self.inner.trust.lock().unwrap();
-        let saved = profile.trust()?;
+        // Without the file, the peers and accounts this agent has stay.
+        let Some(saved) = TrustStore::read(&profile.trust_path())? else {
+            return Ok(());
+        };
         // The owner's own GitHub accounts (`proofkin peers mine`) apply at once too.
         trust.own_accounts.clone_from(&saved.own_accounts);
         // Only the local scheduling setting changes here; grants and connections are untouched.

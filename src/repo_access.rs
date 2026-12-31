@@ -329,8 +329,7 @@ impl RepoAccess {
     pub fn trust_now(&self, live: &TrustStore) -> TrustStore {
         let mut trust = live.clone();
         if let OwnSource::Profile { profile, .. } = &self.own
-            && profile.trust_path().is_file()
-            && let Ok(saved) = profile.trust()
+            && let Ok(Some(saved)) = TrustStore::read(&profile.trust_path())
         {
             trust.others = saved.others;
             for peer in &mut trust.peers {

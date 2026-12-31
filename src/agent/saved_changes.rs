@@ -12,6 +12,7 @@ use iroh::EndpointId;
 use super::Agent;
 use crate::plan::{SavedSquads, SquadStore};
 use crate::profile::Profile;
+use crate::store::FileLock;
 use crate::trust::TrustStore;
 
 /// `profile`'s saved allowlist. A missing one is an error: read as empty, it would take away
@@ -25,7 +26,8 @@ fn saved_trust(profile: &Profile) -> Result<TrustStore> {
 pub(super) struct Squads {
     live: Arc<Mutex<SquadStore>>,
     /// Which making of the squads file `live` is from (see [`SavedSquads::made`]). Held while a
-    /// change is saved and applied. Taken before the file's lock and `live`'s.
+    /// change is saved and applied. Taken before the allowlist file's lock, the squads file's
+    /// and `live`'s, in that order.
     edits: Mutex<Option<String>>,
 }
 
@@ -150,8 +152,14 @@ impl Agent {
     /// changes nothing here. `gone`: the worker that was deleted, which leaves the squads this
     /// agent uses even without a file, unless the saved allowlist has a peer of that name.
     pub(crate) fn take_saved_squads(&self, profile: &Profile, gone: Option<&str>) -> Result<()> {
+        let squads = &self.inner.squads;
+        let mut made = squads.edits.lock().unwrap();
+        // Held until the squads are saved: a worker made again under that name meanwhile, by any
+        // process, could join a squad that this would take it out of.
+        let mut _trust_lock = None;
         let gone = match gone {
             Some(name) => {
+                _trust_lock = Some(FileLock::acquire(&profile.trust_path())?);
                 let saved = saved_trust(profile)?;
                 saved.get_by_name(name).is_none().then_some(name)
             }
@@ -162,8 +170,6 @@ impl Agent {
                 squads.remove_member(name);
             }
         };
-        let squads = &self.inner.squads;
-        let mut made = squads.edits.lock().unwrap();
         let mut used = squads.live.lock().unwrap().clone();
         leave(&mut used);
         let path = profile.squads_path();
@@ -203,6 +209,8 @@ mod tests {
     use crate::agent::tests::{grant, local_peer};
     use crate::llm::{LlmTask, Provider};
     use crate::protocol::Message;
+    use crate::repo_access::RepoAccess;
+    use crate::trust::GithubAccount;
 
     /// An agent for a new profile that uses squad `devs` (of `m1`), whose file is gone.
     async fn keeps_devs_without_a_file(dir: &Path) -> (Agent, Profile) {
@@ -279,12 +287,35 @@ mod tests {
         agent.shutdown().await;
     }
 
+    /// Whether `holds` is true each time while `profile`'s allowlist file goes missing and comes
+    /// back.
+    fn holds_as_the_allowlist_comes_and_goes(
+        profile: &Profile,
+        mut holds: impl FnMut() -> bool,
+    ) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let path = profile.trust_path();
+        let away = path.with_file_name("away.json");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // Windows may refuse either while the file is being read.
+                    let _ = std::fs::rename(&path, &away);
+                    let _ = std::fs::rename(&away, &path);
+                }
+            });
+            let held = (0..5_000).all(|_| holds());
+            done.store(true, Ordering::Relaxed);
+            held
+        })
+    }
+
     /// An allowlist file that goes missing as a request is taken is an error, never read as an
     /// empty allowlist: its peers stay, in their squads too.
     #[tokio::test]
     async fn an_allowlist_that_goes_missing_as_it_is_read_removes_no_peer() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let dir = tempfile::tempdir().unwrap();
         let (agent, profile) = keeps_devs_without_a_file(dir.path()).await;
         let m1 = SecretKey::generate().public();
@@ -296,28 +327,104 @@ mod tests {
             .unwrap();
         agent.take_peer_from(&profile, m1).unwrap();
 
-        let (path, away) = (profile.trust_path(), dir.path().join("away.json"));
-        let done = AtomicBool::new(false);
-        let kept = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !done.load(Ordering::Relaxed) {
-                    // Windows may refuse either while the file is being read.
-                    let _ = std::fs::rename(&path, &away);
-                    let _ = std::fs::rename(&away, &path);
-                }
-            });
-            // Each time, as the next request may add a removed peer again.
-            let kept = (0..5_000).all(|_| {
-                let _ = agent.take_peer_from(&profile, m1);
-                let _ = agent.take_saved_squads(&profile, Some("m1"));
-                let squads = agent.live_squads();
-                let in_squad = squads.lock().unwrap().get("devs").is_some();
-                in_squad && agent.trusted().get(&m1).is_some()
-            });
-            done.store(true, Ordering::Relaxed);
-            kept
+        // Each time, as the next request may add a removed peer again.
+        let kept = holds_as_the_allowlist_comes_and_goes(&profile, || {
+            let _ = agent.take_peer_from(&profile, m1);
+            let _ = agent.take_saved_squads(&profile, Some("m1"));
+            let squads = agent.live_squads();
+            let in_squad = squads.lock().unwrap().get("devs").is_some();
+            in_squad && agent.trusted().get(&m1).is_some()
         });
         assert!(kept, "the missing allowlist was read as an empty one");
+        agent.shutdown().await;
+    }
+
+    /// Nor is it read as an empty one where the agent takes the owner's own accounts and peers
+    /// from it: those it has stay.
+    #[tokio::test]
+    async fn an_allowlist_that_goes_missing_as_it_is_read_keeps_the_owners_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (agent, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let m1 = SecretKey::generate().public();
+        let account = GithubAccount::new("github.com", "alice").unwrap();
+        profile
+            .update_trust(|trust| {
+                let mut mine = grant("m1", m1, "data");
+                mine.own = true;
+                trust.allow(mine);
+                trust.own_accounts.push(account);
+                Ok(())
+            })
+            .unwrap();
+        agent.take_peer_from(&profile, m1).unwrap();
+        agent.refresh_peer_pauses(&profile).unwrap();
+        let has_own = |trust: &TrustStore| {
+            trust.own_accounts.len() == 1 && trust.get(&m1).is_some_and(|peer| peer.own)
+        };
+        let live = agent.trusted();
+        assert!(has_own(&live));
+
+        let access = RepoAccess::for_profile(&profile);
+        let kept =
+            holds_as_the_allowlist_comes_and_goes(&profile, || has_own(&access.trust_now(&live)));
+        assert!(kept, "a repository check read it as an empty one");
+        let kept = holds_as_the_allowlist_comes_and_goes(&profile, || {
+            let _ = agent.refresh_peer_pauses(&profile);
+            has_own(&agent.trusted())
+        });
+        assert!(kept, "the pause refresh read it as an empty one");
+        agent.shutdown().await;
+    }
+
+    /// A worker made again under a deleted one's name, and put in a squad, while the request that
+    /// says the deleted one is gone is being taken stays in that squad.
+    #[tokio::test]
+    async fn a_worker_made_again_as_its_removal_is_taken_stays_in_its_new_squad() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, profile) = keeps_devs_without_a_file(dir.path()).await;
+        let squads_path = profile.squads_path();
+        let save_devs = |member: &str| {
+            let mut squads = SquadStore::default();
+            squads.set("devs", vec![member.into()]).unwrap();
+            squads.save(&squads_path).unwrap();
+        };
+        save_devs("m2");
+        profile.update_trust(|_| Ok(())).unwrap();
+
+        std::thread::scope(|scope| {
+            // The request waits for this before it saves the squads.
+            let saving = FileLock::acquire(&squads_path).unwrap();
+            let taken = scope.spawn(|| agent.take_saved_squads(&profile, Some("m1")));
+            while agent.inner.squads.edits.try_lock().is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let (made, is_made) = std::sync::mpsc::channel();
+            let profile = &profile;
+            scope.spawn(move || {
+                let m1 = SecretKey::generate().public();
+                let allowed = profile.update_trust(|trust| {
+                    trust.allow(grant("m1", m1, "data"));
+                    Ok(())
+                });
+                allowed.unwrap();
+                made.send(()).unwrap();
+            });
+            // Either its squad is saved before the request's change, or the worker is made only
+            // once the request is done.
+            let made_first = is_made.recv_timeout(Duration::from_secs(1)).is_ok();
+            if made_first {
+                save_devs("m1");
+            }
+            drop(saving);
+            taken.join().unwrap().unwrap();
+            if !made_first {
+                is_made.recv().unwrap();
+                save_devs("m1");
+            }
+        });
+        let devs = SquadStore::load(&squads_path).unwrap().get("devs").cloned();
+        assert_eq!(devs.unwrap().members, ["m1"]);
         agent.shutdown().await;
     }
 
