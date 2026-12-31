@@ -72,7 +72,8 @@ impl ScheduleLine {
             // The agent holds the run until its retrospective ends, even after saving evidence.
             Some("running") => return Some("running".into()),
             Some("cancelled") if verdict == "running" => return Some("cancelled".into()),
-            Some("passed") => Some(true),
+            // Older agents call a finished run without claims "passed" too.
+            Some("passed" | "unverified") => Some(true),
             Some("failed") => Some(false),
             // Older agents reported no status or "no-claims" instead of a result.
             None | Some("no-claims") => None,

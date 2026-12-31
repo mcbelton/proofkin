@@ -248,6 +248,54 @@ async function claimless() {
   }
 }
 
+/** A run that proved nothing (#4569) reads apart from a passed and a failed one, by its words and
+ * its icon and not only its color, as the last run, among the earlier ones and in the filter. */
+async function unverified() {
+  app.URLSearchParams = URLSearchParams;
+  loadUi("pane-filter.js", "pane-sections.js");
+  app.paneSectionsInit({ win: {
+    location: { hash: "#tasks" }, history: { replaceState() {} },
+    addEventListener() {}, setTimeout() {}, clearTimeout() {},
+  } });
+  const opened = [];
+  app.openRun = (id, { verdict }) => opened.push([id, verdict]);
+  const shown = [
+    ["unverified", "done · nothing proven", "tag unverified", "○"],
+    ["passed", "Passed", "tag done", "✓"],
+    ["failed", "Failed", "tag failed", "✕"],
+  ];
+  const looks = (tag) => {
+    const icon = tag.querySelector(".status-icon");
+    assert.equal(icon.getAttribute("aria-hidden"), "true");
+    return [tag.textContent, tag.className, icon.getAttribute("data-glyph")];
+  };
+  const recent = shown.map(([status], i) => ({ id: `old-${status}`, status, started_unix: next[0] - 86400 * (i + 2) }));
+  const list = $("#schedule-list");
+  app.renderSchedules([
+    ...shown.map(([status]) => ({ ...schedule, name: status, last_status: status, last_run_id: `last-${status}`, recent_runs: recent })),
+    ...["a", "b", "c"].map((name) => ({ ...schedule, name })),
+  ], zone);
+  for (const [status, ...look] of shown) {
+    const card = $(`[data-schedule="${status}"]`);
+    const [last, ...earlier] = card.querySelectorAll(".last-run .tag");
+    assert.deepEqual(looks(last), look);
+    assert.deepEqual(earlier.map(looks), shown.map(([, ...each]) => each));
+    const buttons = card.querySelectorAll("button");
+    await fire(buttons.find((b) => b.textContent === "Open run"), "click");
+    const run = buttons.find((b) => b.textContent === look[0]);
+    assert.ok(run.getAttribute("aria-label").startsWith(`Open run: ${look[0]} · `));
+    await fire(run, "click");
+    assert.deepEqual(opened.splice(0), [[`last-${status}`, look[0]], [`old-${status}`, look[0]]]);
+  }
+  for (const [status, label] of shown) {
+    const chip = $(`#schedules-filter [data-param="last"][data-chip="${status}"]`);
+    assert.equal(chip.textContent, label);
+    await fire(chip, "click");
+    assert.deepEqual(list.children.map((card) => card.getAttribute("data-schedule")), [status]);
+    await fire(chip, "click");
+  }
+}
+
 async function focus() {
   const card = (key) => $(`[data-schedule="${key}"]`);
   const button = (key, label) => card(key).querySelectorAll("button").find((b) => b.textContent === label);
@@ -863,7 +911,7 @@ async function links() {
 }
 
 (async () => {
-  const sections = { times, live, focus, fields, check, claimless, waits, delegated, draft, settings, links };
+  const sections = { times, live, focus, fields, check, claimless, unverified, waits, delegated, draft, settings, links };
   for (const section of process.argv[2] ? [process.argv[2]] : Object.keys(sections)) {
     await sections[section]();
     console.log(`ok: ${section}`);

@@ -1945,7 +1945,7 @@ impl OneOf {
 /// Whether the wildcard pattern `pattern` matches all of `name`: `*` any run of characters, `?`
 /// any one, and `[...]` one it lists (`a-z` a range; after `[!` or `[^`, one it doesn't); a `[`
 /// that no `]` closes is itself. In time linear in each.
-fn wildcard_matches(pattern: &str, name: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &str, name: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let name: Vec<char> = name.chars().collect();
     // Whether the pattern so far matches the first `j` characters of the name, for each `j`.

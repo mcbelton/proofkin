@@ -246,6 +246,14 @@ pub enum Message {
             deserialize_with = "readable"
         )]
         timing: Option<Vec<crate::llm::timing::AttemptTiming>>,
+        /// Where in `output` its model's own answer is, in bytes: the worker's notes and summary
+        /// are around it (#4569). None if no model answered, and from older peers.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "readable"
+        )]
+        answer: Option<std::ops::Range<usize>>,
     },
     /// Where a task the receiver delegated is now (sent while it runs, when it moves on).
     TaskProgress {
@@ -374,6 +382,11 @@ pub enum Message {
         task_id: u64,
         #[serde(default)]
         rank: Rank,
+    },
+    /// The sender's plan takes the model's answer of its task `task_id`, a step told how to say
+    /// that it isn't done (#4569): the worker's memory may learn from it. Older peers ignore it.
+    AnswerAccepted {
+        task_id: u64,
     },
     /// Ask for the action its card offered. Older peers send no offer number.
     PullRetry {
@@ -3360,6 +3373,7 @@ mod tests {
             failed_sign_ins: None,
             quota: None,
             timing: None,
+            answer: None,
         };
         let json = serde_json::to_string(&with_model).unwrap();
         assert!(json.contains(r#""model":"claude-sonnet-5.5""#), "{json}");
@@ -3472,6 +3486,7 @@ mod tests {
             failed_sign_ins: None,
             quota: None,
             timing: None,
+            answer: None,
         };
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(json["stopped"], output);

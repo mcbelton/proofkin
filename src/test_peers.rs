@@ -378,6 +378,7 @@ impl TestPeer {
                 failed_sign_ins: None,
                 quota: None,
                 timing: None,
+                answer: None,
             }],
             _ => Vec::new(),
         })

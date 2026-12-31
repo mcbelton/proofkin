@@ -153,7 +153,7 @@ impl Inner {
             provider,
             answer.output,
             answer.stopped,
-            answer.evidence,
+            answer.ran,
         );
         failed.then(|| self.sign_in_failed(peer, name, provider, crate::runs::unix_now()))
     }
@@ -246,8 +246,8 @@ pub(super) struct Answer<'a> {
     pub(super) ok: bool,
     pub(super) output: &'a str,
     pub(super) stopped: Option<&'a str>,
-    /// Whether it has evidence: the task ran.
-    pub(super) evidence: bool,
+    /// Whether the task ran: it has evidence, or says where its model's answer is.
+    pub(super) ran: bool,
     /// Whether it names the model that did the work.
     pub(super) model: bool,
     /// The route that did the work instead of the task's own, and why, as signed.

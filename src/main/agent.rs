@@ -2022,6 +2022,7 @@ pub(super) fn print_step(id: &str, state: &StepState) {
             model,
             note,
             machine_stop: _,
+            judged: _,
         } => {
             println!(
                 "=== step {id}{}{} failed: {error}",

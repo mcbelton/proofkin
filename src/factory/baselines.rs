@@ -818,6 +818,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         };
         let save = |id: &str, ended_ms: u64, times: &[(&str, u64)], ledger: bool| {
             let states = BTreeMap::from(

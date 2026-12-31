@@ -1015,7 +1015,9 @@ What a digital worker is, and what it does:
   A task whose checks passed adds a lesson to the `--lessons` topic, once, marked with the
   labels of what the task was given (what its plan says the task holds, and `unknown` if
   its model read Work IQ itself, so no peer gets it); lessons older than `--retention-days`
-  (90) are removed. A task from another person's agent that carried their topics or skills
+  (90) are removed. A plan step's lesson waits until the plan takes the step's
+  [answer](plans.md#step-answers), in memory only: one that fails its step teaches nothing.
+  A task from another person's agent that carried their topics or skills
   adds no lesson until the worker's owner lets its memory learn from it
   ([what a peer keeps](knowledge-sharing.md#6-on-the-peer-that-gets-it)). The topics you
   copy here aren't held to their [sharing scopes](knowledge-sharing.md), which govern

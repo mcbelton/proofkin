@@ -4994,6 +4994,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: Some("the worker went away".into()),
+            judged: None,
         };
         record("r4", "work @worker Do it", vec![("work", stopped)], 8)
             .save(runs)
@@ -5294,6 +5295,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         };
         let skipped = StepState::Skipped {
             reason: "step a did not succeed".into(),

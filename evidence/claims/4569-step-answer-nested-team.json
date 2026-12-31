@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "STEP-ANSWER-FAILS-TEAM-REQUESTER",
+      "area": "plans",
+      "claim": "A step its own answer failed in a team's run, or in that of a team under it, fails the run that asked the team too, though that run's other steps prove every claim (#4569).",
+      "tests": [
+        "lib::runs::a_teams_step_its_answer_failed_fails_the_run_that_asked_the_team"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-CASE-FOLDED",
+      "area": "plans",
+      "claim": "expect= ignores letter case as Unicode does: letters that share an uppercase match, such as a final sigma and any other sigma (#4569).",
+      "tests": [
+        "lib::plan::answers::letters_of_one_uppercase_match_whichever_lowercase_the_answer_has"
+      ]
+    }
+  ]
+}

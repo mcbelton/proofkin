@@ -858,6 +858,19 @@ pub(super) fn holds_m365(
             .any(|id| held.contains(id) || plan.steps.iter().any(|s| &s.id == id && brings(s)))
 }
 
+/// Whether what `step` ended with, in `state`, stays off its tracker, as it may hold Microsoft
+/// 365 content (`m365`, see [`holds_m365`]). A sign-off's note (its approver's own words) and a
+/// pull request step's result (Proofkin's own) are posted as they are, but for one that failed
+/// with the answer of the model that made its branch again (#4569): what that answer held isn't
+/// known here.
+pub(super) fn stays_off(step: &Step, state: &StepState, m365: bool) -> bool {
+    if step.pr {
+        state.failed_on_answer()
+    } else {
+        m365 && !step.approve
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1008,8 +1021,8 @@ mod tests {
     /// What a step that may hold Microsoft 365 content ends with stays off GitHub, whose
     /// repository may be public: a `workiq=` step's result, an `@workiq` answer, the work of a
     /// step after one, of a step whose evidence names labels, and why a step that read Work
-    /// IQ itself failed. Other steps' results, and a sign-off's note (its approver's own
-    /// words), are posted as before.
+    /// IQ itself failed, or a pull request step whose branch a model couldn't make again. Other
+    /// steps' results, and a sign-off's note (its approver's own words), are posted as before.
     #[tokio::test]
     async fn microsoft_365_content_stays_off_github() {
         let fake = Fake::with(&[]);
@@ -1019,6 +1032,7 @@ mod tests {
                     other @worker:app Fix the parser\n\
                     memo @worker:app Recall the plan\n\
                     lost @worker:app mcp=workiq Look it up\n\
+                    ship after other pr @worker:app\n\
                     ok after notes approve @me Approve the notes";
         let plan = Plan::parse(text).unwrap();
         let tracking = start_with(fake.clone(), config(), &plan, "r1", "boss", None)
@@ -1052,6 +1066,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         };
         let mut states = BTreeMap::new();
         for (id, state) in [
@@ -1060,7 +1075,9 @@ mod tests {
             ("notes", ended("worker", None)),
             ("other", ended("worker", None)),
             ("memo", ended("worker", Some(labeled))),
-            ("lost", lost),
+            ("lost", lost.clone()),
+            // The answer of the model that made its branch again failed it (#4569).
+            ("ship", lost.judged_on(Some(secret.into()))),
             ("ok", ended("you", None)),
         ] {
             tracking.update(id, &state);
@@ -1080,7 +1097,7 @@ mod tests {
             comments.iter().find(|c| c.contains(&key)).unwrap().clone()
         };
         let kept = "may hold Microsoft 365 content, so it stays off GitHub: it is in run `r1`'s record with **boss**.";
-        for step in ["find", "ask", "notes", "memo", "lost"] {
+        for step in ["find", "ask", "notes", "memo", "lost", "ship"] {
             let comment = of(step);
             assert!(
                 !comment.contains(secret) && comment.contains(kept),
