@@ -207,6 +207,15 @@ pub struct Run {
     drafting: Option<u64>,
     last_start_unix: Option<u64>,
     finished: BTreeMap<u64, Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_released: Option<Released>,
+}
+
+/// The last set that counted as released, and the version it is in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Released {
+    pub version: String,
+    pub items: Vec<u64>,
 }
 
 /// The issue a draft was written from.
@@ -371,9 +380,12 @@ impl Run {
         !self.current.is_empty() && self.current.iter().all(|n| self.finished.contains_key(n))
     }
 
-    pub fn released(&mut self) -> Result<()> {
+    pub fn released(&mut self, version: &str) -> Result<()> {
         ensure!(self.awaiting_release(), "no finished set awaits release");
-        self.current.clear();
+        self.last_released = Some(Released {
+            version: version.to_owned(),
+            items: std::mem::take(&mut self.current),
+        });
         Ok(())
     }
 }
@@ -443,6 +455,8 @@ pub struct Status {
     pub settings: Settings,
     pub current: Vec<u64>,
     pub awaiting_release: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_released: Option<Released>,
     pub next: Vec<Next>,
     pub waiting: Vec<Waiting>,
     pub needs_you: BTreeMap<u64, String>,
@@ -569,6 +583,7 @@ impl Run {
             settings: settings.clone(),
             current: self.current.clone(),
             awaiting_release: self.awaiting_release(),
+            last_released: self.last_released.clone(),
             next: Vec::new(),
             waiting: Vec::new(),
             needs_you: self

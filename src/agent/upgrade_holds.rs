@@ -72,12 +72,23 @@ impl Drop for BranchHolds {
     }
 }
 
+/// Who has the boss ask a peer to upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AskedBy {
+    Owner,
+    /// Its setting to upgrade its peers.
+    Setting,
+    /// An automatic release (#4742). It checks its permission right before each request, so
+    /// none is held back or sent again without it.
+    Release,
+}
+
 /// A request to upgrade when idle, held back until the branches its peer holds are taken, as
 /// it was asked.
 pub(super) struct HeldAsk {
     pub(super) name: String,
     pub(super) requested: Version,
-    pub(super) automatic: bool,
+    pub(super) by: AskedBy,
     pub(super) retry: u32,
 }
 
@@ -491,6 +502,46 @@ mod tests {
         );
         drop(run);
         assert!(boss.steps_waiting_for_upgrade("worker").is_empty());
+        boss.shutdown().await;
+    }
+
+    /// Issue #4742: a release's request is neither held back for a branch nor sent later: the
+    /// release asks again itself, once it has checked its permission. It goes only to the
+    /// connection the release looked at.
+    #[tokio::test]
+    async fn a_releases_request_goes_at_once_on_the_connection_it_looked_at_or_not_at_all() {
+        let mut config = crate::agent::tests::local_peer("boss");
+        config.version = "0.40.0".into();
+        let (boss, _events) = Agent::bind(config).await.unwrap();
+        let worker = SecretKey::generate().public();
+        let _before = worker_on(&boss, worker, 1, "0.39.0");
+        let looked = boss.connection_to(&worker).unwrap();
+        boss.inner.peers.lock().unwrap().remove(&worker);
+        assert!(boss.request_release_upgrade(&worker, looked).is_err());
+        let mut sent = worker_on(&boss, worker, 2, "0.39.0");
+        assert!(boss.request_release_upgrade(&worker, looked).is_err());
+
+        let looked = boss.connection_to(&worker).unwrap();
+        let run = boss.branch_holds(Some(4));
+        run.set(vec![BranchHold {
+            peer: "worker".into(),
+            step: "ship".into(),
+            source: "review".into(),
+        }]);
+        let why = boss.request_release_upgrade(&worker, looked).unwrap_err();
+        let waits = "step ship of plan 4 has taken the branch it holds from step review";
+        assert!(why.to_string().contains(waits), "{why}");
+        assert_eq!(boss.upgrade_waits_for("worker").as_deref(), Some(waits));
+        assert_eq!(boss.peer_upgrade_status(worker), None);
+        run.set(Vec::new());
+        assert!(
+            upgrade_requests(&mut sent).is_empty(),
+            "nothing is sent later"
+        );
+        assert!(boss.upgrade_activity().is_empty());
+
+        boss.request_release_upgrade(&worker, looked).unwrap();
+        assert_eq!(upgrade_requests(&mut sent).len(), 1);
         boss.shutdown().await;
     }
 

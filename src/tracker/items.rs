@@ -2071,7 +2071,7 @@ mod tests {
         let status = tracker.backlog_status(&profile, &[], 221).await.unwrap();
         assert!(status.awaiting_release);
         assert_eq!(status.waiting[0].reason, BacklogWait::Release);
-        Backlogs::update(&profile, &tracker.config, |run| run.released()).unwrap();
+        Backlogs::update(&profile, &tracker.config, |run| run.released("1.2.4")).unwrap();
         let status = tracker.backlog_status(&profile, &[], 222).await.unwrap();
         assert!(status.current.is_empty());
         assert_eq!(status.next[0].number, 3);

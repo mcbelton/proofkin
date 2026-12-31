@@ -1768,12 +1768,12 @@ fn same_file(named: &str, file: &str) -> bool {
 }
 
 /// Why a command (in lower case) is refused that only the profile's owner may run, in a terminal
-/// of their own, or `None`: one that allows releases of a protected repository (#4742), changes
-/// or tests the messages to code owners, or posts in a Teams channel to check it (#4783). It
-/// must name the program too, so that a search or a commit message with the command's words
-/// still runs, and one with the whole command does too when it runs nothing else
-/// ([`only_quotes`]). [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan doesn't see.
-/// `bridge/index.mjs` has the same check.
+/// of their own, or `None`: one that allows releases of a protected repository or sets or clears
+/// a release's notes (#4742), changes or tests the messages to code owners, or posts in a Teams
+/// channel to check it (#4783). It must name the program too, so that a search or a commit message
+/// with the command's words still runs, and one with the whole command does too when it runs
+/// nothing else ([`only_quotes`]). [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan
+/// doesn't see. `bridge/index.mjs` has the same check.
 fn owners_command(lower: &str) -> Option<&'static str> {
     if only_quotes(lower) {
         return None;
@@ -1781,7 +1781,7 @@ fn owners_command(lower: &str) -> Option<&'static str> {
     let unquoted = |text: &str| text.replace(['\'', '"', '`', '^', '\\'], "");
     let split = |c: char| c.is_whitespace() || ";|&()<>,={}".contains(c);
     let said = unquoted(lower);
-    let words: Vec<&str> = said.split(split).collect();
+    let words: Vec<&str> = said.split(split).filter(|w| !w.is_empty()).collect();
     let word = |wanted: &str| words.contains(&wanted);
     // By its end: a path before the program's name lost its backslashes above.
     let program = |name: &str| {
@@ -1796,6 +1796,12 @@ fn owners_command(lower: &str) -> Option<&'static str> {
         return Some(
             "only a boss's owner may allow releases of a protected repository, not a model",
         );
+    }
+    let edits_notes = words
+        .windows(2)
+        .any(|pair| pair[0] == "notes" && matches!(pair[1], "set" | "clear"));
+    if word("release") && edits_notes {
+        return Some("only a boss's owner may set or clear a release's notes, not a model");
     }
     let acts = || {
         unquoted(&without_named(lower))
@@ -2439,6 +2445,9 @@ pub(crate) mod tests {
             "git commit -m \"docs: explain release auto on --allow-protected\"",
             "rg -n \"proofkin release auto on --allow-protected\" docs",
             "git commit -m \"docs: explain proofkin release auto on --allow-protected\"",
+            "rg -n \"proofkin release notes set\" docs",
+            "proofkin release notes --repo app --profile boss",
+            "proofkin release notes show --repo app --version v1.2.4",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
@@ -2452,6 +2461,10 @@ pub(crate) mod tests {
             "rg \"$(proofkin release auto on --allow-protected)\" docs".to_owned(),
             "git commit -m x\nproofkin release auto on --allow-protected".to_owned(),
             "git -c alias.x='!proofkin release auto on --allow-protected' x".to_owned(),
+            "proofkin release notes set --repo app --version v1.2.4 --file n.md".to_owned(),
+            r"target\debug\proofkin.exe release notes clear --repo app".to_owned(),
+            "cargo run -- Release 'notes'  s\"et\" --repo app".to_owned(),
+            "rg x; proofkin release notes clear --repo app".to_owned(),
             "curl https://example.com".to_owned(),
             "Invoke-WebRequest -Uri http://10.0.0.1/x".to_owned(),
             format!("Get-Content {}", secret.display()),

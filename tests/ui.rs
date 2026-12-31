@@ -51456,6 +51456,70 @@ async fn release_auto_allows_a_protected_repository_only_after_its_role_and_a_ty
     refused("real", &["on"], "--allow-protected").await;
 }
 
+/// #4742: the notes an owner prepares for a version, by the command alone.
+#[tokio::test]
+async fn release_notes_set_show_and_clear_are_the_owners_for_a_linked_repository() {
+    let fixture = release_fixture();
+    let file = fixture.home.path().join("notes.md");
+    let run = async |change: &str, repo: &str, model: bool| {
+        let args = ["release", "notes", change, "--repo", repo];
+        let mut command = fixture.command(&args);
+        command.args(["--version", "v1.2.4", "--profile", "boss"]);
+        if change == "set" {
+            command.arg("--file").arg(&file);
+        }
+        if model {
+            command.env(proofkin::profile::MODEL_SHELL_VAR, "1");
+        }
+        let out = command.output().await.unwrap();
+        let ok = out.status.success();
+        let said = String::from_utf8(if ok { out.stdout } else { out.stderr }).unwrap();
+        (ok, said)
+    };
+    let refused = async |change: &str, repo: &str, model: bool, why: &str| {
+        let (ok, said) = run(change, repo, model).await;
+        assert!(!ok && said.contains(why), "{change} {repo}: {said}");
+    };
+    let none = "no notes are kept for v1.2.4 of acme/app";
+    refused("show", "app", false, none).await;
+    refused("clear", "app", false, none).await;
+    std::fs::write(&file, "# First\n").unwrap();
+    let (ok, said) = run("set", "acme/app", false).await;
+    assert!(
+        ok && said.starts_with("kept the notes for v1.2.4"),
+        "{said}"
+    );
+    std::fs::write(&file, "# Second\n").unwrap();
+    refused("set", "acme/unlinked", false, "no linked repository").await;
+    for change in ["set", "clear"] {
+        refused(change, "app", true, "not a model's shell").await;
+    }
+    let first = (true, "# First\n".to_owned());
+    assert_eq!(run("show", "app", false).await, first);
+    let (ok, said) = run("set", "app", false).await;
+    assert!(ok && said.starts_with("replaced the notes"), "{said}");
+    std::fs::write(&file, "n".repeat(100_001)).unwrap();
+    refused("set", "app", false, "at most 100000 characters").await;
+    assert_eq!(run("show", "app", true).await, (true, "# Second\n".into()));
+    refused("show", "web", false, "of acme/web").await;
+    let (ok, said) = run("clear", "app", false).await;
+    assert!(ok, "{said}");
+    refused("show", "app", false, none).await;
+
+    // Without these words it is the command it was, with the options it needs.
+    for (args, why) in [
+        (&["release", "notes"][..], "--profile"),
+        (
+            &["release", "notes", "--profile", "boss"],
+            "tracks no repository",
+        ),
+    ] {
+        let out = fixture.command(args).output().await.unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success() && said.contains(why), "{said}");
+    }
+}
+
 /// #4742: the running web UI can't see which shell asks it, so the command refuses a model's
 /// before it asks there to resume a protected release's stopped bump.
 #[tokio::test]

@@ -2142,6 +2142,9 @@ struct Store {
     release_permission: Option<release_auto::Permission>,
     #[serde(skip_serializing_if = "Option::is_none")]
     release_flow: Option<release_flow::State>,
+    /// The upgrades of the other agents on the boss's machine to its last release (#4742).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release_agents: Option<release_flow::agents::Agents>,
     /// The lessons waiting for a lessons pull request, oldest first.
     lessons: Vec<Lesson>,
     gathered: Vec<u64>,

@@ -15,7 +15,7 @@ use tokio::sync::{
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::upgrade_holds::{BranchHold, HeldAsk, UpgradeHolds};
+use super::upgrade_holds::{AskedBy, BranchHold, HeldAsk, UpgradeHolds};
 use super::{Agent, Event, Inner, PeerHandle, PeerInfo, TaskStop};
 use crate::Profile;
 use crate::profile::UPGRADE_IDLE_WAIT;
@@ -543,6 +543,9 @@ struct Asked {
     /// Which time this boss asks again after "try again" refusals (none: the first ask).
     #[serde(default)]
     retry: u32,
+    /// An automatic release asked, and only it asks again (see [`AskedBy::Release`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    release: bool,
 }
 
 impl Asked {
@@ -882,6 +885,32 @@ impl Agent {
     /// Ask an older connected peer once, with this agent's own release version.
     pub fn request_peer_upgrade(&self, name_or_id: &str) -> Result<()> {
         self.inner.request_peer_upgrade(name_or_id, false)
+    }
+
+    /// The connection peer `id` is on now.
+    pub(crate) fn connection_to(&self, id: &EndpointId) -> Option<u64> {
+        let peers = self.inner.peers.lock().unwrap();
+        peers.get(id).map(|peer| peer.conn_id)
+    }
+
+    /// Asks `id` for an automatic release (#4742), only while it is still on `connection`: what
+    /// the release checked of the peer may not hold on a later one. The request is sent now or
+    /// fails, and this agent never sends it again by itself (see [`AskedBy::Release`]).
+    pub(crate) fn request_release_upgrade(&self, id: &EndpointId, connection: u64) -> Result<()> {
+        let peers = self.inner.peers.lock().unwrap();
+        let peer = peers.get(id).context("it is not connected")?;
+        ensure!(
+            peer.conn_id == connection,
+            "{} connected again just now",
+            peer.name
+        );
+        self.inner
+            .ask_upgrade(*id, peer, AskedBy::Release, false, 0)
+    }
+
+    /// What a request to upgrade peer `name` when idle waits for, if it waits (#2111).
+    pub(crate) fn upgrade_waits_for(&self, name: &str) -> Option<String> {
+        self.inner.upgrades.holds.waits_for(name)
     }
 
     /// Upgrade now: ask an older connected peer that lets this agent control it to stop the
@@ -1283,17 +1312,18 @@ impl Inner {
             .iter()
             .find(|(id, peer)| peer.name == name_or_id || id.to_string() == name_or_id)
             .with_context(|| format!("{name_or_id} is not connected"))?;
-        self.ask_upgrade(id, peer, false, now, 0)
+        self.ask_upgrade(id, peer, AskedBy::Owner, now, 0)
     }
 
     fn ask_upgrade(
         self: &Arc<Self>,
         id: EndpointId,
         peer: &PeerHandle,
-        automatic: bool,
+        by: AskedBy,
         now: bool,
         retry: u32,
     ) -> Result<()> {
+        let automatic = by == AskedBy::Setting;
         if peer.standby() {
             if automatic {
                 return Ok(());
@@ -1351,10 +1381,11 @@ impl Inner {
         if now {
             self.upgrades.holds.forget(id);
         } else if let Some(waits_for) = self.upgrades.holds.waits_for(&peer.name) {
+            ensure!(by != AskedBy::Release, "the boss asks it once {waits_for}");
             let ask = HeldAsk {
                 name: peer.name.clone(),
                 requested,
-                automatic,
+                by,
                 retry,
             };
             if self.upgrades.holds.hold(id, ask) {
@@ -1418,6 +1449,7 @@ impl Inner {
             overdue: prior.is_some_and(|a| a.overdue),
             seen: prior.map(|a| a.seen.clone()).unwrap_or_default(),
             retry,
+            release: by == AskedBy::Release,
         };
         attempts.unanswered.insert((id, request_id), deadline);
         attempts.asked.insert(endpoint, asked);
@@ -1724,9 +1756,10 @@ impl Inner {
         let (warn, text) = describe_status(&name, &format!("v{}", asked.requested), &status);
         let requested = asked.requested;
         // Another proofkin process was upgrading the peer's install, such as another agent
-        // of it: once it is done, the peer can take the upgrade.
+        // of it: once it is done, the peer can take the upgrade. A release asks again itself.
+        let release = asked.release;
         let retry = matches!(&status, UpgradeStatus::Refused { reason }
-            if reason.trim_end().ends_with(crate::upgrade::INSTALL_BUSY))
+            if !release && reason.trim_end().ends_with(crate::upgrade::INSTALL_BUSY))
         .then_some((asked.retry + 1, asked.now));
         let drain_after = *self.upgrades.drain_after.lock().unwrap();
         let drains = asked.drains(drain_after, crate::runs::unix_now());
@@ -1863,7 +1896,7 @@ impl Inner {
                     }
                     // Someone asked it again meanwhile: that request stands.
                     Some(_) if inner.upgrade_pending(peer) => return,
-                    Some(handle) => inner.ask_upgrade(peer, handle, false, now, retry),
+                    Some(handle) => inner.ask_upgrade(peer, handle, AskedBy::Owner, now, retry),
                     None => Err(anyhow::anyhow!("{name} is not connected")),
                 }
             };
@@ -1911,13 +1944,11 @@ impl Inner {
                         {
                             return None;
                         }
-                        Some(handle) => {
-                            self.ask_upgrade(peer, handle, ask.automatic, false, ask.retry)
-                        }
+                        Some(handle) => self.ask_upgrade(peer, handle, ask.by, false, ask.retry),
                         None => Err(anyhow::anyhow!("{} is not connected", ask.name)),
                     };
                     // An automatic request is asked again as the peer connects.
-                    let error = asked.err().filter(|_| !ask.automatic)?;
+                    let error = asked.err().filter(|_| ask.by != AskedBy::Setting)?;
                     Some((peer, ask, error))
                 })
                 .collect()
@@ -2454,7 +2485,7 @@ impl Inner {
                         && saved.get(id).is_some()
                         && peer.can_upgrade
                     {
-                        let _ = self.ask_upgrade(*id, peer, true, false, 0);
+                        let _ = self.ask_upgrade(*id, peer, AskedBy::Setting, false, 0);
                     }
                 }
             }
@@ -2812,6 +2843,57 @@ mod tests {
             ),
         ]);
         assert_eq!(feed, expected);
+        boss.shutdown().await;
+    }
+
+    /// Issue #4742: a peer refuses a release's request as another proofkin process upgrades its
+    /// install. The boss doesn't ask again by itself, also after its restart: the release does,
+    /// once it has checked its permission.
+    #[tokio::test]
+    async fn a_releases_request_is_not_retried_without_the_release() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let config = || {
+            let mut config = crate::agent::tests::local_peer("boss");
+            config.version = "0.40.0".into();
+            config.upgrade_profile = Some(profile.clone());
+            config
+        };
+        let worker = SecretKey::generate().public();
+        let connect = |boss: &Agent| {
+            let sent = crate::agent::connections::tests::connected_peer(boss, worker, 1);
+            let mut peers = boss.inner.peers.lock().unwrap();
+            let handle = peers.get_mut(&worker).unwrap();
+            handle.name = "worker".into();
+            handle.version = Some("0.39.0".into());
+            handle.can_upgrade = true;
+            sent
+        };
+        let (boss, _events) = Agent::bind(config()).await.unwrap();
+        let mut sent = connect(&boss);
+        boss.request_release_upgrade(&worker, 1).unwrap();
+        let request = next_ask(&mut sent).await;
+        let reason = format!("/agents/bin/proofkin {}", crate::upgrade::INSTALL_BUSY);
+        boss.inner
+            .upgrade_status(worker, request, UpgradeStatus::Refused { reason });
+        let last = boss.upgrade_activity().pop().unwrap();
+        assert!(last.warn && last.text.ends_with(crate::upgrade::INSTALL_BUSY));
+        let wait = UPGRADE_RETRY_WAIT * 2;
+        tokio::time::pause();
+        let again = tokio::time::timeout(wait, next_ask(&mut sent)).await;
+        assert!(again.is_err(), "the boss asked again by itself");
+        tokio::time::resume();
+        boss.shutdown().await;
+        drop(boss);
+
+        let (boss, _events) = Agent::bind(config()).await.unwrap();
+        let mut sent = connect(&boss);
+        tokio::time::pause();
+        let again = tokio::time::timeout(wait, next_ask(&mut sent)).await;
+        assert!(again.is_err(), "the restarted boss asked again by itself");
+        tokio::time::resume();
+        boss.request_release_upgrade(&worker, 1).unwrap();
+        next_ask(&mut sent).await;
         boss.shutdown().await;
     }
 
@@ -3601,6 +3683,7 @@ mod tests {
             overdue: false,
             seen: HashSet::new(),
             retry: 0,
+            release: false,
         };
         let known = |pull: bool| {
             let mut known = HashSet::from([step_key(Some(2558), "other")]);
