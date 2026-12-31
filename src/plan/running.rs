@@ -11,8 +11,8 @@ use tokio::task::JoinSet;
 
 use super::answers;
 use super::checking::{
-    copilot_version_note, labels_warning, preflight, same_peer_note, supersedes_version_note,
-    work_item_version_note,
+    copilot_version_note, description_version_note, labels_warning, preflight, same_peer_note,
+    supersedes_version_note, work_item_version_note,
 };
 use super::controls::{
     MoveAsk, Moves, RunCancellation, StepMoved, StepStopped, Stop, ended_to_start_again,
@@ -40,8 +40,8 @@ use super::priority::RunLine;
 use super::prompts::{Earlier, NOT_DONE_NOTE, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
     PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci, plan_checks,
-    pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_sources, reviewers_for, round_provider,
-    round_signed_out, signed_out_members, signoff_steps, sources_rely_on_ci,
+    pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_description, pr_sources, reviewers_for,
+    round_provider, round_signed_out, signed_out_members, signoff_steps, sources_rely_on_ci,
 };
 use super::release_bump::may_open;
 use super::releases;
@@ -79,6 +79,7 @@ use crate::check_history::CheckHistory;
 use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, union_labels};
 use crate::llm::LlmTask;
+use crate::project::StepRepo;
 use crate::protocol::{
     ControlOrigin, ControlState, ControlStatus, Origin, Phase, Progress, Rank, Waiting,
 };
@@ -1565,6 +1566,14 @@ pub(crate) async fn run_plan_reporting(
     let mut pull_asks: Box<HashMap<String, crate::pulls::PullRequestAsk>> = Box::default();
     let mut handovers: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
     let mut handing: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
+    // The repository each step this run sent works in, as its peer's folder was linked then, if
+    // it was, until its state keeps it once it is done (#4643). A step taken up again after a
+    // restart keeps the one it was sent with.
+    let mut step_repos: Box<BTreeMap<String, Option<StepRepo>>> = Box::new(
+        (ctx.resume.sent.iter())
+            .map(|(id, sent)| (id.clone(), sent.repo.clone()))
+            .collect(),
+    );
     // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
     let mut upgrade_waits: Box<HashMap<String, UpgradeWait>> = Box::default();
     let mut upgrade_aways = Box::<UpgradeAways>::default();
@@ -1971,6 +1980,7 @@ pub(crate) async fn run_plan_reporting(
                         merge_attempts: BTreeMap::new(),
                         reviewed_declines: BTreeMap::new(),
                         built_on: None,
+                        repo: None,
                         work: SentWork::PullWatch,
                     });
                     let watching = match &step.target {
@@ -2371,6 +2381,7 @@ pub(crate) async fn run_plan_reporting(
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
+                                        repo: None,
                                         work: SentWork::Approval {
                                             title: title.clone(),
                                             text: text.clone(),
@@ -2492,6 +2503,7 @@ pub(crate) async fn run_plan_reporting(
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
+                                        repo: None,
                                         work: SentWork::Changes,
                                     },
                                 );
@@ -3204,6 +3216,9 @@ pub(crate) async fn run_plan_reporting(
                         .as_deref()
                         .and_then(|f| peer.shares.iter().find(|s| s.name == f))
                         .and_then(|s| s.repo.as_deref());
+                    let worked_in = (original.share.as_deref())
+                        .and_then(|folder| StepRepo::of_folder(&peer, folder));
+                    step_repos.insert(step.id.clone(), worked_in.clone());
                     // A step working on an issue commits with the issue's title.
                     task.subject = issue_subject(&ctx.issue_texts.get(&step.id), repo);
                     task.issues = if step.pr {
@@ -3579,6 +3594,28 @@ pub(crate) async fn run_plan_reporting(
                                 skipped.extend(supersedes_version_note(&peer).filter(|_| {
                                     ask.takeover.is_none() && !ask.supersedes.is_empty()
                                 }));
+                                // The description its plan wrote (#4643): an older peer
+                                // ignores it, and what may hold Microsoft 365 content, or is
+                                // about code no one knows the repository of, stays off the
+                                // pull request.
+                                if ask.takeover.is_none() {
+                                    match pr_description(
+                                        plan,
+                                        original,
+                                        &states,
+                                        worked_in.as_ref(),
+                                    ) {
+                                        Ok(Some(section)) => {
+                                            skipped.extend(section.note());
+                                            if !section.text.is_empty() {
+                                                skipped.extend(description_version_note(&peer));
+                                                ask.description = Some(section.text);
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(why) => skipped.push(why),
+                                    }
+                                }
                                 if !skipped.is_empty() {
                                     let said: Vec<String> =
                                         note.take().into_iter().chain(skipped.clone()).collect();
@@ -3701,6 +3738,7 @@ pub(crate) async fn run_plan_reporting(
                             merge_attempts: BTreeMap::new(),
                             reviewed_declines: BTreeMap::new(),
                             built_on: built_on.get(&step.id).cloned(),
+                            repo: worked_in,
                             work: SentWork::Task {
                                 task: Box::new(task),
                                 origin: Some(origin),
@@ -5070,6 +5108,8 @@ pub(crate) async fn run_plan_reporting(
                 // Its result keeps what the work it started from was made on, for the fan-ins
                 // after it (#2480).
                 let state = state.built_on_with(built_on.get(&id).cloned());
+                // And the repository it worked in, for a pull request's description (#4643).
+                let state = state.worked_in(step_repos.get(&id).cloned().flatten());
                 // Made again from its kept work, it ends as it did before unless it is done:
                 // its pull request step fails, saying why (#2176).
                 let (state, failed) = holder_waits.remakes.ended(&id, state);
@@ -6060,6 +6100,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         };
         let mut states = BTreeMap::from([
@@ -6127,6 +6168,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     }
 

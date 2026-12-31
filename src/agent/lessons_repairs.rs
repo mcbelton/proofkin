@@ -300,6 +300,7 @@ impl Inner {
             state: status.state,
             existed: true,
             proof: false,
+            description_note: None,
         };
         if opened.state != "OPEN" {
             return Err(blocked(&format!(

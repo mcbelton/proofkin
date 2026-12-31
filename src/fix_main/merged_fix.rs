@@ -350,6 +350,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             },
         );
         assert_eq!(read(), Some(vec![(43, url.to_owned())]));
@@ -378,6 +379,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             let ship = match merged {
                 Some(n) => done(format!("Pull request #{n} was merged: {}", pull(n).1)),

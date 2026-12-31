@@ -21,8 +21,26 @@ The folder's agent does what it does on GitHub:
 - It opens the pull request (`az repos pr create`) from the task branch into the repository's
   branch, with the step's title and description (who asked, the sign-offs, the commit's
   proof), as a draft if the step says so. An earlier try's pull request from the same commit
-  (`az repos pr list`) is followed instead of opening another. Azure DevOps keeps 4000
-  characters of a description: a longer one is cut, and says so.
+  (`az repos pr list`) is followed instead of opening another.
+- The description starts with the one the plan wrote, else the repository's template
+  ([What the description starts with](pull-request-steps.md), #4643). Templates are read from the
+  repository's default branch, in `.azuredevops`, `.vsts`, `docs` and the root, whatever the case
+  of their names: first the one for the branch the pull request goes into
+  (`pull_request_template/branches/<branch>.md` or `.txt`, by the branch's whole name, else the
+  nearest level above it that has one: `release/october`, then `release`, for
+  `release/october/week1`), then the default one (`pull_request_template.md` or `.txt`). With
+  only others in `pull_request_template`, none is used, and the step's record says so.
+- In the description the plan wrote, every work item mention (`#12`, `AB#12`) is posted as code,
+  so that it links and completes no work item
+  ([What the description starts with](pull-request-steps.md), #4643).
+- Azure DevOps keeps 4000 characters of a description. A longer one is cut before Proofkin's
+  part, which stays whole, with a note there, and leaves 800 characters for what that part gets
+  later. Proofkin's part alone, when too long, is cut at its end, and says so.
+- While the pull request is open, it fills in the head commit and its build validations' result
+  in Proofkin's part, and leaves the rest as people wrote it
+  ([What changes in the description later](pull-request-steps.md), #4643). It reads the
+  description with its length (`az repos pr show --query`) and writes nothing when az printed
+  less than all of it.
 - It asks the step's reviewers (`az repos pr reviewer add`): Azure DevOps users its
   `reviewers=` names by email, optional ones, or required ones with a `!` after the email, which
   it then makes required through Azure DevOps' REST API. It tags the pull request with its

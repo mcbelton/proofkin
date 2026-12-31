@@ -24,7 +24,7 @@ use proofkin::protocol::{Origin, Phase, WaitCounts, Waiting};
 use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
     Asked, CommitStatus, FailedCheck, Opened, ProfilePulls, PullRequestAsk, PullRequests,
-    PullTakeover, Review, ReviewThreads, Status,
+    PullTakeover, Review, ReviewThreads, Status, body,
 };
 use proofkin::resume::{self, Ask, ReadyResume, automatic::Retrier};
 use proofkin::runs::{RunRecord, unix_now};
@@ -643,6 +643,15 @@ impl PullRequests for FastPulls {
         let status = self.inner.status(share, number).await?;
         self.polled.fetch_add(1, Ordering::SeqCst);
         Ok(status)
+    }
+
+    async fn update_description(
+        &self,
+        share: &str,
+        number: u64,
+        head: &body::HeadChecks,
+    ) -> Result<body::Update> {
+        self.inner.update_description(share, number, head).await
     }
 
     async fn merged_evidence(
@@ -1652,6 +1661,7 @@ impl StoppedPull<'_> {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             },
         );
         let mut approval = Evidence::new(
@@ -1675,6 +1685,7 @@ impl StoppedPull<'_> {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             },
         );
         (text, plan, ctx)
@@ -2267,6 +2278,7 @@ impl StoppedPull<'_> {
             work_item: None,
             supersedes: Vec::new(),
             lessons: None,
+            description: None,
         }));
         ctx.moves = RunMoves::new([("ship".to_owned(), Target::Peer("replacement".into()))].into());
         ctx.resume.sent.insert(
@@ -2291,6 +2303,7 @@ impl StoppedPull<'_> {
                     handoff: None,
                 },
                 built_on: None,
+                repo: None,
             },
         );
         let moves = ctx.moves.clone();
@@ -3227,6 +3240,7 @@ impl StoppedPull<'_> {
                     note,
                     pull,
                     built_on: _,
+                    repo: _,
                 } = ship
                 else {
                     panic!("expected a merge; got {ship:?}");
@@ -3440,6 +3454,595 @@ fn a_plan_retries_and_blocks_a_check_that_only_fails_with_the_change() {
     with_fake_gh_run(
         "a_plan_retries_and_blocks_a_check_that_only_fails_with_the_change",
         async |gh| run_chain(gh, false, Some(PlanCheck::Regression)).await,
+    );
+}
+
+/// What a template of the tests' repositories says.
+const TEMPLATE: &str = "## What\n\n<!-- Say what it does. -->\n\n- [ ] Tested\n";
+/// A step's result with a pull request description in it.
+const REPORT: &str = "Added pause.\n\n## Pull request description\n\nAdds pause.\n\n### Why\n\n\
+                      Asked for.\n\n## Log\n\nRan it.";
+/// One whose description's heading a higher one follows at once.
+const EMPTY: &str = "Added pause.\n\n## Pull request description\n\n# What\n\nAdds pause.";
+
+/// Issue #4643: on GitHub, a plan's pull request starts with the description its last model
+/// step wrote, found past the sign-off, else with the repository's template; Proofkin's part
+/// follows between its marks. With neither, the description is Proofkin's part alone.
+#[test]
+fn a_plans_pull_request_starts_with_the_written_description_else_the_template() {
+    with_fake_gh_run(
+        "a_plans_pull_request_starts_with_the_written_description_else_the_template",
+        async |gh| {
+            let template = [(".github/PULL_REQUEST_TEMPLATE.md", TEMPLATE)];
+            for (files, report, first) in [
+                (
+                    &template[..],
+                    REPORT,
+                    Some("Adds pause.\n\n### Why\n\nAsked for."),
+                ),
+                (
+                    &[][..],
+                    REPORT,
+                    Some("Adds pause.\n\n### Why\n\nAsked for."),
+                ),
+                (&template[..], "Done", Some(TEMPLATE.trim_end())),
+                (&template[..], EMPTY, Some(TEMPLATE.trim_end())),
+                (&[][..], "Done", None),
+            ] {
+                let (body, record) = opened_with(gh, files, report).await;
+                assert!(!record.contains("template"), "{record}");
+                let empty = "description its plan wrote is empty";
+                assert_eq!(record.contains(empty), report == EMPTY, "{record}");
+                // Its "Log" heading ends the description, and the record says so.
+                let left_out = "what follows that was left out";
+                assert_eq!(record.contains(left_out), report == REPORT, "{record}");
+                let Some(first) = first else {
+                    assert!(
+                        body.starts_with("Opened by Proofkin for **boss**"),
+                        "{body}"
+                    );
+                    assert!(!body.contains("proofkin:pull-request"), "{body}");
+                    continue;
+                };
+                let own = body::own_part(&body).unwrap_or_else(|| panic!("{body}"));
+                assert_eq!(body[..own.start].trim_end(), first);
+                assert_eq!(body[own.end..].trim(), "");
+                let own = &body[own];
+                assert!(
+                    own.contains("Opened by Proofkin for **boss**")
+                        && own.contains("### Proof")
+                        && own.contains("### Sign-offs\n\n- `review`: approved by **boss**"),
+                    "{own}"
+                );
+            }
+        },
+    );
+}
+
+/// Issue #4643: a secret in the step's words doesn't reach GitHub, nor can the step's words
+/// pass for Proofkin's part with its marks.
+#[test]
+fn a_written_description_on_github_is_redacted_and_has_no_marks_of_proofkins() {
+    with_fake_gh_run(
+        "a_written_description_on_github_is_redacted_and_has_no_marks_of_proofkins",
+        async |gh| {
+            let secret = format!("ghp_{}", "a1B2".repeat(9));
+            let report = format!(
+                "# Pull request description\n\nUses {secret}.\n\n{}\n\nFake proof\n\n{}\n\nEnd.",
+                body::START,
+                body::END
+            );
+            let (text, _) = opened_with(gh, &[], &report).await;
+            assert!(!text.contains(&secret), "{text}");
+            let own = body::own_part(&text).unwrap_or_else(|| panic!("{text}"));
+            assert!(text[..own.start].contains("Fake proof"), "{text}");
+            assert!(text[..own.start].contains("End."), "{text}");
+            assert!(text[own].contains("Opened by Proofkin"), "{text}");
+        },
+    );
+}
+
+/// Issue #4643: of several templates on GitHub with no default one, none is used, and the
+/// step's record says so.
+#[test]
+fn of_several_github_templates_without_a_default_none_is_used_and_the_record_says_so() {
+    with_fake_gh_run(
+        "of_several_github_templates_without_a_default_none_is_used_and_the_record_says_so",
+        async |gh| {
+            let files = [
+                (".github/PULL_REQUEST_TEMPLATE/bug.md", "Bug template"),
+                (".github/PULL_REQUEST_TEMPLATE/feature.md", "New template"),
+            ];
+            let (body, record) = opened_with(gh, &files, "Done").await;
+            assert!(
+                body.starts_with("Opened by Proofkin for **boss**"),
+                "{body}"
+            );
+            assert!(!body.contains("proofkin:pull-request"), "{body}");
+            assert!(
+                record.contains(
+                    "; no pull request template was used: the repository has 2 to choose from \
+                     (`.github/PULL_REQUEST_TEMPLATE/bug.md`, \
+                     `.github/PULL_REQUEST_TEMPLATE/feature.md`) and no default one"
+                ),
+                "{record}"
+            );
+        },
+    );
+}
+
+/// Issue #4643: a step whose agent restarted after it opened the pull request on GitHub still
+/// says in its record that none of the repository's templates was used.
+#[test]
+fn a_github_step_that_finds_its_pull_request_open_still_says_no_template_was_used() {
+    with_fake_gh_run(
+        "a_github_step_that_finds_its_pull_request_open_still_says_no_template_was_used",
+        async |gh| {
+            let files = [
+                (".github/PULL_REQUEST_TEMPLATE/bug.md", "Bug template"),
+                (".github/PULL_REQUEST_TEMPLATE/feature.md", "New template"),
+            ];
+            let (_, first, again) =
+                followed_again(gh, &files, "Done", async |_, _, _| {}, true).await;
+            let again = again.unwrap();
+            assert_eq!(created_branches(gh).len(), 1);
+            let found = "; an earlier try of this step opened it";
+            assert!(!first.contains(found) && again.contains(found), "{again}");
+            for record in [first, again] {
+                assert!(
+                    record.contains(
+                        "; no pull request template was used: the repository has 2 to choose from"
+                    ),
+                    "{record}"
+                );
+            }
+        },
+    );
+}
+
+/// A model that adds a file, and reports what the test says.
+struct Reports(String);
+
+#[async_trait]
+impl Executor for Reports {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _task: &LlmTask, ctx: &TaskContext) -> Result<Ran> {
+        fs::write(ctx.workspace.join("pause.txt"), "pause\n")?;
+        Ok(Ran::new(self.0.clone(), None))
+    }
+}
+
+/// Peer `name` with `key`, trusted with the folder `app`.
+fn trusted(name: &str, key: &SecretKey, can_delegate: bool) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id: key.public(),
+        addrs: Default::default(),
+        can_delegate,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::Full,
+        shares: vec!["app".into()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+/// Worker `name` for the boss with `boss` as its key: it shares `clone` as `app`, and its model
+/// reports `report`.
+fn app_worker(
+    name: &str,
+    key: &SecretKey,
+    boss: &SecretKey,
+    home: &Path,
+    clone: &Path,
+    report: &str,
+) -> AgentConfig {
+    let mut worker = AgentConfig::new(name, key.clone());
+    worker.network = Network::Local;
+    worker.worktrees_dir = home.join("worktrees");
+    worker.executor = Some(Arc::new(Reports(report.to_owned())));
+    let share = worker
+        .shares
+        .add_with("app", clone, Access::Full, Default::default(), true)
+        .unwrap();
+    let (pulls, repos_path) = test_pulls(home, share, Case::Clean);
+    worker.pulls = Some(pulls);
+    // The boss learns which repository the folder is linked to: only a step in the pull
+    // request's own writes its description.
+    worker.repos_path = Some(repos_path);
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.trust.allow(trusted("boss", boss, true));
+    worker
+}
+
+/// Issue #4643: a run that goes on after its boss restarted, while the peer that ran its last
+/// model step is away, still opens the pull request with that step's description: the run keeps
+/// which repository each step worked in.
+#[test]
+fn a_resumed_run_uses_the_description_of_a_reviewer_who_is_away() {
+    with_fake_gh_run(
+        "a_resumed_run_uses_the_description_of_a_reviewer_who_is_away",
+        async |gh| {
+            let temp = tempfile::tempdir().unwrap();
+            let (origin, _seed, clone) = local_clones(temp.path());
+            let copy = temp.path().join("copy");
+            git(
+                temp.path(),
+                &[
+                    "clone",
+                    "-q",
+                    origin.to_str().unwrap(),
+                    copy.to_str().unwrap(),
+                ],
+            );
+            let base = git(&clone, &["rev-parse", "HEAD"]);
+            reply(gh, "OPEN", "UNKNOWN", &base, &base);
+            fs::write(
+                gh.join("create-url.txt"),
+                "https://github.com/acme/app/pull/7",
+            )
+            .unwrap();
+            let [boss_key, alice_key, bob_key] = [(); 3].map(|()| SecretKey::generate());
+            let mut boss = AgentConfig::new("boss", boss_key.clone());
+            boss.network = Network::Local;
+            boss.trust.allow(trusted("alice", &alice_key, false));
+            boss.trust.allow(trusted("bob", &bob_key, false));
+            let worker = |name: &str, key, clone: &Path, wrote: &str| {
+                let home = temp.path().join(format!("{name}-home"));
+                fs::create_dir_all(&home).unwrap();
+                let report = format!("Did it.\n\n## Pull request description\n\n{wrote}");
+                app_worker(name, key, &boss_key, &home, clone, &report)
+            };
+            let alice = worker("alice", &alice_key, &clone, "Adds pause.");
+            let bob = worker("bob", &bob_key, &copy, "Adds pause, reviewed.");
+            let (alice, _alice_events) = Box::pin(Agent::bind(alice)).await.unwrap();
+            let (bob, _bob_events) = Box::pin(Agent::bind(bob)).await.unwrap();
+            let (boss, _boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
+            boss.connect(alice.addr()).await.unwrap();
+            boss.connect(bob.addr()).await.unwrap();
+            wait_for(Case::Clean, "the peers' handshakes", || {
+                boss.peers().len() == 2 && !alice.peers().is_empty() && !bob.peers().is_empty()
+            })
+            .await;
+            let steps = "feature @alice:app Add pause\nreview after feature @bob:app Review it\n";
+            let squads = SquadStore::default();
+            let first = Plan::parse(steps).unwrap();
+            let run = Box::pin(run_plan(&boss, &squads, &first, |_, _| {}));
+            let states = timeout(wait(), run).await.unwrap();
+            bob.shutdown().await;
+            wait_for(Case::Clean, "bob to go offline", || boss.peers().len() == 1).await;
+
+            // The boss goes on with what it kept on disk.
+            let kept = serde_json::to_string(&states).unwrap();
+            let mut ctx = RunContext::default();
+            ctx.resume.finished = serde_json::from_str(&kept).unwrap();
+            let plan = Plan::parse(&format!(
+                "{steps}ok after review approve @me Sign off on pause\n\
+                 ship after ok pr @alice:app reviewers=none update=off comments=off ci=off"
+            ))
+            .unwrap();
+            let run = {
+                let (boss, plan) = (boss.clone(), plan.clone());
+                tokio::spawn(async move {
+                    Box::pin(run_plan_with(&boss, &squads, &plan, &ctx, |_, _| {})).await
+                })
+            };
+            wait_for(Case::Clean, "the pull request to be opened", || {
+                for approval in boss.approvals() {
+                    let boss = boss.clone();
+                    tokio::spawn(async move {
+                        let _ = boss.answer_approval(approval.id, true, "Looks good").await;
+                    });
+                }
+                // The fake gh makes the file before it writes the description there.
+                let body = fs::read_to_string(gh.join("pr-bodies.txt")).unwrap_or_default();
+                run.is_finished() || body::own_part(&body).is_some()
+            })
+            .await;
+            if run.is_finished() {
+                panic!("{:?}", run.await);
+            }
+            run.abort();
+            alice.shutdown().await;
+            boss.shutdown().await;
+            let body = fs::read_to_string(gh.join("pr-bodies.txt")).unwrap();
+            let own = body::own_part(&body).unwrap_or_else(|| panic!("{body}"));
+            assert_eq!(body[..own.start].trim_end(), "Adds pause, reviewed.");
+        },
+    );
+}
+
+/// Runs a plan whose model step reports `report`, then a sign-off and a pull request step, in a
+/// repository whose main branch has `files`: the description its pull request was opened with,
+/// and the pull request step's record: its result and the note its card and report have.
+async fn opened_with(gh: &Path, files: &[(&str, &str)], report: &str) -> (String, String) {
+    followed_with(gh, files, report, async |_, _, _| {}).await
+}
+
+/// [`opened_with`], with `meanwhile` run while the pull request is open, given its base commit,
+/// its head commit and the description it was opened with. It merges after that.
+async fn followed_with(
+    gh: &Path,
+    files: &[(&str, &str)],
+    report: &str,
+    meanwhile: impl AsyncFnOnce(&str, &str, String),
+) -> (String, String) {
+    let (body, record, _) = followed_again(gh, files, report, meanwhile, false).await;
+    (body, record)
+}
+
+/// [`followed_with`], and with `restarted` the record of the pull request step run once more
+/// after its agent restarted: that try finds the pull request the first one opened.
+async fn followed_again(
+    gh: &Path,
+    files: &[(&str, &str)],
+    report: &str,
+    meanwhile: impl AsyncFnOnce(&str, &str, String),
+    restarted: bool,
+) -> (String, String, Option<String>) {
+    for recorded in ["created-branches.txt", "pr-bodies.txt", "calls.jsonl"] {
+        let _ = fs::remove_file(gh.join(recorded));
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (origin, seed, clone) = local_clones(temp.path());
+    for (path, text) in files {
+        fs::create_dir_all(seed.join(path).parent().unwrap()).unwrap();
+        commit(&seed, path, text, "Add a template");
+    }
+    git(&seed, &["push", "-q", "origin", "main"]);
+    git(&clone, &["pull", "-q", "--ff-only", "origin", "main"]);
+    let base = git(&clone, &["rev-parse", "HEAD"]);
+    let worker_key = SecretKey::generate();
+    let mut boss = AgentConfig::new("boss", SecretKey::generate());
+    boss.network = Network::Local;
+    let boss_key = boss.secret_key.clone();
+    boss.trust.allow(trusted("worker", &worker_key, false));
+    let worker_config = || {
+        app_worker(
+            "worker",
+            &worker_key,
+            &boss_key,
+            temp.path(),
+            &clone,
+            report,
+        )
+    };
+    reply(gh, "OPEN", "UNKNOWN", &base, &base);
+    fs::write(
+        gh.join("create-url.txt"),
+        "https://github.com/acme/app/pull/7",
+    )
+    .unwrap();
+    let (worker, _worker_events) = Box::pin(Agent::bind(worker_config())).await.unwrap();
+    let (boss, _boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for(Case::Clean, "the peer handshake", || {
+        !boss.peers().is_empty() && !worker.peers().is_empty()
+    })
+    .await;
+    let plan = Plan::parse(
+        "add-pause @worker:app Add pause
+review after add-pause approve @me Sign off on pause
+open-pr after review pr @worker:app reviewers=none update=off comments=off ci=off",
+    )
+    .unwrap();
+    let run = {
+        let (boss, plan) = (boss.clone(), plan.clone());
+        tokio::spawn(async move { run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}).await })
+    };
+    wait_for(Case::Clean, "the pull request to be opened", || {
+        for approval in boss.approvals() {
+            let boss = boss.clone();
+            tokio::spawn(async move {
+                let _ = boss.answer_approval(approval.id, true, "Looks good").await;
+            });
+        }
+        run.is_finished() || (gh.join("pr-bodies.txt").exists() && !created_branches(gh).is_empty())
+    })
+    .await;
+    let opened = || {
+        let body = fs::read_to_string(gh.join("pr-bodies.txt")).unwrap();
+        body.replace("\r\n", "\n")
+    };
+    if !run.is_finished() {
+        let head = bare_git(&origin, &["rev-parse", &created_branches(gh)[0]]);
+        meanwhile(&base, &head, opened()).await;
+        reply(gh, "MERGED", "UNKNOWN", &base, &head);
+    }
+    let states = timeout(wait(), run).await.unwrap().unwrap();
+    let record_of = |state: &StepState| {
+        let StepState::Done { output, note, .. } = state else {
+            panic!("{state:?}");
+        };
+        format!("{output}\n\n{}", note.as_deref().unwrap_or_default())
+    };
+    let record = record_of(&states["open-pr"]);
+    worker.shutdown().await;
+    let mut again = None;
+    if restarted {
+        wait_for(Case::Clean, "the worker to go offline", || {
+            boss.peers().is_empty()
+        })
+        .await;
+        let (worker, _worker_events) = Box::pin(Agent::bind(worker_config())).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        wait_for(Case::Clean, "the restarted peer's handshake", || {
+            !boss.peers().is_empty() && !worker.peers().is_empty()
+        })
+        .await;
+        let mut ctx = RunContext::default();
+        let done = states.into_iter().filter(|(step, _)| step != "open-pr");
+        ctx.resume.finished.extend(done);
+        let squads = SquadStore::default();
+        let run = Box::pin(run_plan_with(&boss, &squads, &plan, &ctx, |_, _| {}));
+        let states = timeout(wait(), run).await.unwrap();
+        again = Some(record_of(&states["open-pr"]));
+        worker.shutdown().await;
+    }
+    boss.shutdown().await;
+    (opened(), record, again)
+}
+
+/// Has GitHub report pull request 7 with `description`, its checks as `rollup` says: with
+/// check `build` passed when it is SUCCESS.
+fn reply_with_description(gh: &Path, base: &str, head: &str, rollup: &str, description: &str) {
+    reply_with_checks(gh, base, head, rollup);
+    let path = gh.join("answer.json");
+    let mut answer: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let pr = &mut answer["data"]["repository"]["pullRequest"];
+    pr["headRefName"] = json!(created_branches(gh)[0]);
+    pr["body"] = json!(description);
+    if rollup == "SUCCESS" {
+        pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] = json!([{
+            "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS",
+            "checkSuite": {"app": {"slug": "github-actions"}}
+        }]);
+    }
+    answer["data"]["updatePullRequest"] = json!({"pullRequest": {"id": "PR_7"}});
+    fs::write(&path, answer.to_string()).unwrap();
+}
+
+/// The GraphQL calls so far whose query has `name` in it.
+fn calls_of(gh: &Path, name: &str) -> Vec<Value> {
+    fs::read_to_string(gh.join("calls.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|call| {
+            call["query"]
+                .as_str()
+                .is_some_and(|query| query.contains(name))
+        })
+        .collect()
+}
+
+/// The descriptions pull request 7 was given since it was opened.
+fn descriptions(gh: &Path) -> Vec<String> {
+    calls_of(gh, "updatePullRequest(")
+        .iter()
+        .map(|call| {
+            assert_eq!(call["variables"]["id"], "PR_7");
+            call["variables"]["body"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// Waits until the step looked at the pull request as it is now a few times.
+async fn looked(gh: &Path) {
+    let looks = || calls_of(gh, "query PullRequestState(").len();
+    let before = looks();
+    wait_for(Case::Clean, "more looks at the pull request", || {
+        looks() >= before + 3
+    })
+    .await;
+}
+
+/// The description the step gave the pull request with `text` in it, once it did.
+async fn description_with(gh: &Path, text: &str) -> String {
+    let given = || descriptions(gh).into_iter().find(|d| d.contains(text));
+    wait_for(Case::Clean, text, || given().is_some()).await;
+    given().unwrap()
+}
+
+/// Issue #4643: a person edits the description of a plan's pull request on GitHub before and
+/// after Proofkin's part. The step then fills in its head commit, and later what the commit's
+/// checks found, in that part alone: the person's text stays byte for byte, with its CRLF line
+/// ends, and one marked part with one line on the head commit is left.
+#[test]
+fn a_persons_edits_on_github_stay_as_the_head_commit_and_its_checks_are_filled_in() {
+    with_fake_gh_run(
+        "a_persons_edits_on_github_stay_as_the_head_commit_and_its_checks_are_filled_in",
+        async |gh| {
+            followed_with(gh, &[], REPORT, async |base, head, opened| {
+                // A person edits the page, which makes the line ends CRLF.
+                let own = body::own_part(&opened).unwrap();
+                let first = opened[..own.start].replace('\n', "\r\n");
+                let own = opened[own].replace('\n', "\r\n");
+                let before = format!("Read this first.  \r\n\r\n{first}");
+                let after = "\r\n\r\n- [x] Tried it \r\n\n";
+                let own_with = |line: &str| {
+                    let line = format!("**Head commit** `{}`: {line}.", &head[..12]);
+                    let end = format!("\r\n\r\n{}", body::END);
+                    own.replace(&end, &format!("\r\n\r\n{line}{end}"))
+                };
+                let edited = format!("{before}{own}{after}");
+                reply_with_description(gh, base, head, "PENDING", &edited);
+                let text = description_with(gh, "no result from its checks yet").await;
+                let own = own_with("no result from its checks yet");
+                assert_eq!(text, format!("{before}{own}{after}"));
+
+                // The person edits it once more before the checks pass.
+                let before = format!("Now with a plan.\r\n{before}");
+                let after = format!("{after}Thanks!");
+                let edited = format!("{before}{own}{after}");
+                reply_with_description(gh, base, head, "SUCCESS", &edited);
+                let text = description_with(gh, "its checks passed").await;
+                let own = own_with("its checks passed (`build`)");
+                assert_eq!(text, format!("{before}{own}{after}"));
+
+                // It says all there is to say: nothing more is written.
+                reply_with_description(gh, base, head, "SUCCESS", &text);
+                looked(gh).await;
+                let written = descriptions(gh).len();
+                looked(gh).await;
+                assert_eq!(descriptions(gh).len(), written);
+            })
+            .await;
+        },
+    );
+}
+
+/// Issue #4643: a description on GitHub whose marks a person removed or broke is left as it is,
+/// and so is that of a pull request opened without a template or a written description. The
+/// step goes on, with nothing to say about it.
+#[test]
+fn a_description_on_github_without_both_of_proofkins_marks_is_never_written() {
+    with_fake_gh_run(
+        "a_description_on_github_without_both_of_proofkins_marks_is_never_written",
+        async |gh| {
+            let own = format!("{}\n\nIt ran.\n\n{}", body::START, body::END);
+            for (report, broken) in [
+                (
+                    REPORT,
+                    vec![own.replace(body::START, ""), own.replace("end -->", "")],
+                ),
+                ("Done", Vec::new()),
+            ] {
+                let (_, record) = followed_with(gh, &[], report, async |base, head, opened| {
+                    if broken.is_empty() {
+                        reply_with_description(gh, base, head, "SUCCESS", &opened);
+                        looked(gh).await;
+                        assert_eq!(descriptions(gh), Vec::<String>::new());
+                    }
+                    // With both marks, the step does write it.
+                    reply_with_description(gh, base, head, "PENDING", &own);
+                    let text = description_with(gh, "no result from its checks yet").await;
+                    // The fake gh records a write before it answers it: the step gets to see
+                    // that the description has it, before the pull request merges.
+                    reply_with_description(gh, base, head, "PENDING", &text);
+                    looked(gh).await;
+                    for text in &broken {
+                        reply_with_description(gh, base, head, "SUCCESS", text);
+                        looked(gh).await;
+                    }
+                })
+                .await;
+                let written = descriptions(gh);
+                assert!(
+                    !written.iter().any(|d| d.contains("its checks passed")),
+                    "{written:#?}"
+                );
+                assert!(!record.contains("description wasn't updated"), "{record}");
+            }
+        },
     );
 }
 
@@ -4294,6 +4897,7 @@ async fn run_case(gh: &Path, case: Case) {
         work_item: None,
         supersedes: Vec::new(),
         lessons: None,
+        description: None,
     }));
     let original_ask = task.clone();
     let pending = boss
@@ -5146,6 +5750,7 @@ async fn run_case(gh: &Path, case: Case) {
                     note: None,
                     pull: None,
                     built_on: None,
+                    repo: None,
                 },
             ),
             (
@@ -5911,6 +6516,7 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
         work_item: None,
         supersedes: Vec::new(),
         lessons: None,
+        description: None,
     }));
     let again = task.clone();
     let pending = boss
@@ -6079,6 +6685,7 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             let verdict = |opening| {
                 let states = std::collections::BTreeMap::from([

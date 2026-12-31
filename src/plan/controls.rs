@@ -2294,6 +2294,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         states.insert("lint".into(), done);
         states.insert("docs".into(), on("w3", attempt(1)));

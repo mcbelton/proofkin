@@ -3153,6 +3153,7 @@ impl Inner {
             state: status.state,
             existed: true,
             proof: false,
+            description_note: None,
         };
         if opened.state == "OPEN" {
             self.send_progress(
@@ -6943,6 +6944,7 @@ mod tests {
             state: "OPEN".to_owned(),
             existed: true,
             proof: false,
+            description_note: None,
         };
         let command = "git grep -q handed -- a.txt";
         let mut share = ci_share(&[]);
@@ -7662,6 +7664,7 @@ mod tests {
             state: "OPEN".to_owned(),
             existed: true,
             proof: false,
+            description_note: None,
         };
         let skill = [SKILL.to_owned()];
         for (pull_changes, allow, applies) in [
@@ -7788,6 +7791,7 @@ mod tests {
             work_item: None,
             supersedes: Vec::new(),
             lessons: None,
+            description: None,
         };
         let me = key.public().to_string();
         let resumed = async || {
@@ -9144,6 +9148,7 @@ mod tests {
             state: "OPEN".to_owned(),
             existed: true,
             proof: false,
+            description_note: None,
         };
         let check = "git grep -q handed -- a.txt";
         let signer = SecretKey::generate().public();
@@ -9502,6 +9507,7 @@ mod tests {
                 state: "OPEN".to_owned(),
                 existed: true,
                 proof: false,
+                description_note: None,
             };
             let command = "git grep -q finished -- a.txt";
             let mut share = ci_share(&[]);
@@ -10668,6 +10674,7 @@ mod tests {
             state: "OPEN".to_owned(),
             existed: true,
             proof: false,
+            description_note: None,
         };
         let said = || {
             let progress = inner.last_progress.lock().unwrap();

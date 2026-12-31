@@ -4089,6 +4089,7 @@ async fn a_kept_step_its_peer_stopped_right_after_a_restart_is_sent_again() {
                 handoff: None,
             },
             built_on: None,
+            repo: None,
         },
     );
     ctx.restarts = Some(RestartNotes({
@@ -4173,6 +4174,7 @@ async fn a_step_taken_up_again_after_a_restart_goes_on_with_its_kept_timeout_clo
                 handoff: None,
             },
             built_on: None,
+            repo: None,
         };
         ctx.resume.sent.insert(step.into(), kept);
         // It had run 40 minutes there when the boss went away.
@@ -6661,6 +6663,7 @@ async fn a_peer_whose_github_account_can_only_read_works_read_only_without_pull_
         work_item: None,
         supersedes: Vec::new(),
         lessons: None,
+        description: None,
     }));
     let refused = bob.delegate(alice.id(), ship).await.unwrap_err();
     assert!(
@@ -9110,6 +9113,7 @@ impl PullRequests for FakePulls {
             state: states[&number].clone(),
             existed,
             proof: true,
+            description_note: None,
         })
     }
 
@@ -9124,6 +9128,7 @@ impl PullRequests for FakePulls {
                 state: self.states.lock().unwrap()[&number].clone(),
                 existed: true,
                 proof: false,
+                description_note: None,
             }
         }))
     }
@@ -9952,6 +9957,7 @@ async fn a_pull_request_step_reuses_the_task_check_cache_in_its_folders_slot() {
         work_item: None,
         supersedes: Vec::new(),
         lessons: None,
+        description: None,
     }));
     let shipped = timeout(wait(), boss.delegate_verified(worker.id(), ship))
         .await
@@ -16211,6 +16217,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
                 sent_back: Vec::new(),
             },
             built_on: None,
+            repo: None,
         },
     );
     let review = async {
@@ -20391,6 +20398,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     } else {
         StepState::Failed {

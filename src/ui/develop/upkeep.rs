@@ -1311,6 +1311,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let merged = format!("Pull request #12 was merged: https://{host}/acme/app/pull/12");
         let states = BTreeMap::from([

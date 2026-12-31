@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "PR-DESCRIPTION-REPOSITORY-KEPT-4643",
+      "area": "pull-requests",
+      "claim": "A run keeps which repository each step worked in, also for a step it was waiting for, so a run that goes on after its boss restarted, while the peer that ran the last model step is away, still opens the pull request with that step's description (issue #4643).",
+      "tests": [
+        "pull_updates::a_resumed_run_uses_the_description_of_a_reviewer_who_is_away",
+        "lib::plan::pull_requests::the_repository_a_step_worked_in_is_kept_with_the_run"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-REPOSITORY-UNKNOWN-4643",
+      "area": "pull-requests",
+      "claim": "When it isn't known which repository the last model step before a pull request step worked in, no description an earlier step wrote is used, nor its own, and the pull request step's record says so. One side by side with a step in the pull request's repository doesn't keep that step's description off (issue #4643).",
+      "tests": [
+        "lib::plan::pull_requests::a_later_step_in_an_unknown_repository_keeps_earlier_descriptions_off"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-AZURE-BOARDS-4643",
+      "area": "pull-requests",
+      "claim": "In a written description on GitHub, each AB#N, by which the Azure Boards app links a work item and can move it, gets a space after its #, with or without a word before it, in code and HTML too, and when an escape, an entity or markup is in it (issue #4643).",
+      "tests": [
+        "lib::pulls::closing::on_github_an_azure_boards_mention_is_broken"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-EMPTY-4643",
+      "area": "pull-requests",
+      "claim": "When a higher heading follows a written description's own at once, or after HTML comments alone, the description is empty, and the pull request step's record says so (issue #4643).",
+      "tests": [
+        "lib::pulls::body::a_description_a_higher_heading_follows_at_once_says_it_is_empty",
+        "lib::plan::pull_requests::a_pull_requests_description_is_the_last_model_steps_unless_it_may_hold_microsoft_365",
+        "pull_updates::a_plans_pull_request_starts_with_the_written_description_else_the_template"
+      ]
+    }
+  ]
+}

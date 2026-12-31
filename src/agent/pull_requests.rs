@@ -39,8 +39,9 @@ use crate::worktree::{Worktree, conflicts_named};
 /// How following a pull request ended.
 enum FollowEnd {
     /// It merged or closed: its state then, and the signed record of the checks this agent
-    /// ran on its head merged with its base when its repository has no CI (#1153).
-    Closed(String, Option<Box<Evidence>>),
+    /// ran on its head merged with its base when its repository has no CI (#1153), and why
+    /// its description wasn't updated, if it wasn't (#4643).
+    Closed(String, Option<Box<Evidence>>, Option<String>),
     /// A lessons repair's round is over (#2816): where its pull request is.
     Repaired(String),
 }
@@ -801,6 +802,10 @@ impl Inner {
                 if checked.draft {
                     text += "- Opens as a draft\n";
                 }
+                if checked.description.is_some() {
+                    text +=
+                        "- Its description starts with the one the plan's last model step wrote\n";
+                }
                 text += "\nApproving pushes the branch and opens the pull request, which says you approved it.";
                 let answer = self
                     .ask_own_user(ApprovalAsk {
@@ -980,8 +985,10 @@ impl Inner {
             })
             .await;
             drop(waiting);
-            let (state, without_ci) = match followed? {
-                FollowEnd::Closed(state, without_ci) => (state, without_ci.map(|record| *record)),
+            let (state, without_ci, not_updated) = match followed? {
+                FollowEnd::Closed(state, without_ci, not_updated) => {
+                    (state, without_ci.map(|record| *record), not_updated)
+                }
                 FollowEnd::Repaired(note) => {
                     return Ok(self.lessons_repaired(id, task_id, &share, task, &opened, &note));
                 }
@@ -1023,6 +1030,13 @@ impl Inner {
             if let Some(approval) = &asked.approval {
                 notes.push(format!("{} approved opening it", approval.by));
             }
+            // One an earlier try opened has its note in the clone: this try didn't write it.
+            notes.extend(if opened.existed && ask.lessons.is_none() {
+                crate::pulls::body::kept_note(&share.path, ask).await
+            } else {
+                opened.description_note.clone()
+            });
+            notes.extend(not_updated);
             let mut output = format!(
                 "Pull request #{} {}: {}\n\nIt has the work of branch `{}` (commit `{}`){}{}.{}",
                 opened.number,
@@ -1338,7 +1352,7 @@ impl Inner {
         leftovers: &workspace::Leftovers,
     ) -> Result<FollowEnd> {
         if matches!(opened.state.as_str(), "MERGED" | "CLOSED") {
-            return Ok(FollowEnd::Closed(opened.state.clone(), None));
+            return Ok(FollowEnd::Closed(opened.state.clone(), None, None));
         }
         let retry_signal = Arc::new(Notify::new());
         // Set by the boss's merge queue: merge the base in, though GitHub reports no conflict;
@@ -1383,6 +1397,7 @@ impl Inner {
             None => None,
         };
         let mut link_checked = tokio::time::Instant::now();
+        let mut description = crate::pulls::body::Updates::default();
         self.send_progress(
             id,
             task_id,
@@ -1723,7 +1738,11 @@ impl Inner {
                 let checked = no_ci
                     .and_then(|(at, checked)| checked.ok().filter(|_| at == head))
                     .filter(|_| now.state == "MERGED");
-                return Ok(FollowEnd::Closed(now.state, checked.map(Box::new)));
+                return Ok(FollowEnd::Closed(
+                    now.state,
+                    checked.map(Box::new),
+                    description.note,
+                ));
             }
             // Its base branch's rules changed: the kept ones go stale now, and are read again
             // the next time it looks at them.
@@ -1785,6 +1804,9 @@ impl Inner {
                 );
                 continue;
             };
+            description
+                .look(pulls, &share.name, opened.number, &now, &tip.commit)
+                .await;
             if run_ci_requested && !offered_head.is_empty() && offered_head != tip.commit {
                 run_ci_requested = false;
                 notice("Run CI again didn't run: the pull request's head changed");
@@ -3465,6 +3487,7 @@ impl Inner {
                 }
                 // Why its Azure Boards work item isn't linked: a branch policy may need it.
                 notes.extend(unlinked.clone());
+                notes.extend(description.note.clone());
                 let mut note = notes.join("; ");
                 // Before what its owner can ask for, which a lessons repair's reason ends with.
                 if kind == Waiting::Person
@@ -3693,10 +3716,10 @@ impl Inner {
                 ),
             };
             // Why its Azure Boards work item isn't linked, though no branch policy needs it.
-            let note = match &unlinked {
-                Some(why) => format!("{note}; {why}"),
-                None => note,
-            };
+            let note = [&unlinked, &description.note]
+                .into_iter()
+                .flatten()
+                .fold(note, |note, why| format!("{note}; {why}"));
             let note = if rounds.loaded {
                 format!("{note}; {}", rounds.budgets())
             } else {
@@ -5471,6 +5494,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let plan = Plan::parse(text).unwrap();
         let states = BTreeMap::from([("ship".to_owned(), ship)]);

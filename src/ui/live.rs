@@ -899,6 +899,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         // Restoring a finished task has only its signed result, not its live progress.
         let mut restored = step_view(2, 1, &plan.steps[1], None);

@@ -870,10 +870,17 @@ fn for_any_release(record: &mut RunRecord) {
     for s in &mut record.steps {
         s.step.expect = None;
         match &mut s.state {
-            // The pull request a step ended with (#2468), and what its work was made on (#2480).
-            StepState::Done { pull, built_on, .. } => {
+            // The pull request a step ended with (#2468), what its work was made on (#2480), and
+            // the repository it worked in (#4643).
+            StepState::Done {
+                pull,
+                built_on,
+                repo,
+                ..
+            } => {
                 *pull = None;
                 *built_on = None;
+                *repo = None;
             }
             // What a step its own answer failed was sent back (#4569): it still fails the run.
             state => state.without_judged(),
@@ -960,6 +967,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             let mut failed = StepState::failed(Some("bob".into()), "Not done: no access".into())
                 .judged_on(judged.map(Into::into));

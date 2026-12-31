@@ -836,7 +836,7 @@ async fn until(at: Option<tokio::time::Instant>) {
 /// some (`mcp=workiq`), it proposes Microsoft 365 changes a later step makes (`@workiq
 /// apply=`), it is marked with some (a `context=` topic from Microsoft 365), its peer's
 /// signed evidence names labels, or a step it waits for held some (`held`, as those ended).
-pub(super) fn holds_m365(
+pub(crate) fn holds_m365(
     plan: &Plan,
     step: &Step,
     state: &StepState,
@@ -1049,6 +1049,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         // A worker's memory put labeled knowledge in its task: its signed evidence says so.
         let mut labeled = evidence(None);
@@ -1437,6 +1438,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         resumed.update("api", &work());
         resumed.update("ui", &running("worker"));
@@ -1699,6 +1701,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             resumed.update("api", &work);
             resumed.update("ship", &pull);
@@ -1753,6 +1756,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let held = HashSet::new();
         let holds = |id: &str| {

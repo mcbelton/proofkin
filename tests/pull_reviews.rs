@@ -1528,6 +1528,7 @@ impl Fixture {
             work_item: None,
             supersedes: Vec::new(),
             lessons: None,
+            description: None,
         }));
         task
     }
@@ -2319,6 +2320,7 @@ impl Fixture {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     }
 
@@ -2409,6 +2411,7 @@ fn no_claims_runs_report_passing_merged_pr_checks_or_warn() {
                         note: None,
                         pull: None,
                         built_on: None,
+                        repo: None,
                     },
                 )]);
                 let mut earlier = RunRecord::new(
@@ -6356,6 +6359,7 @@ fn the_owners_resume_keeps_a_merge_hold_until_released_from_the_new_runs_card() 
                     note: None,
                     pull: None,
                     built_on: None,
+                    repo: None,
                 },
             )]);
             let mut earlier = RunRecord::new(
@@ -6529,6 +6533,7 @@ fn a_hold_released_in_a_resumed_run_stays_released_when_it_is_resumed_again() {
                     note: None,
                     pull: None,
                     built_on: None,
+                    repo: None,
                 },
             )]);
             let mut earlier = RunRecord::new(
@@ -24460,6 +24465,7 @@ fn lessons_repair_task(head: &str) -> LlmTask {
             last_refusal: None,
             asked: false,
         })),
+        description: None,
     }));
     task
 }
@@ -27181,6 +27187,7 @@ impl PullRequests for CorpPulls {
             state: "OPEN".into(),
             existed: false,
             proof: true,
+            description_note: None,
         })
     }
 
