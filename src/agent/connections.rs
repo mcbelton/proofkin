@@ -2554,7 +2554,7 @@ async fn run_connection(
                             ok,
                             output: &output,
                             stopped: stopped.as_deref(),
-                            evidence: evidence.is_some(),
+                            ran: evidence.is_some() || answer.is_some(),
                             model: model.is_some(),
                             fallback: evidence
                                 .as_ref()
@@ -3027,10 +3027,14 @@ impl Inner {
                     .downcast_ref::<crate::model_refusals::ModelRefused>()
                     .cloned()
                     .map(crate::model_refusals::ModelRefused::cleaned);
+                let output = crate::redact::redact(&format!("{e:#}")).0;
+                let answer = e
+                    .downcast_ref::<super::tasks::GaveUp>()
+                    .and_then(|gave_up| gave_up.answer(&output));
                 Message::TaskResult {
                     task_id,
                     ok: false,
-                    output: crate::redact::redact(&format!("{e:#}")).0,
+                    output,
                     evidence: None,
                     patch: None,
                     refused: refused || model_refused.is_some(),
@@ -3047,7 +3051,7 @@ impl Inner {
                     failed_sign_ins: None,
                     quota,
                     timing: None,
-                    answer: None,
+                    answer,
                 }
             }
         }

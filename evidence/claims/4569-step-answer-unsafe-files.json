@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "STEP-ANSWER-NOT-DONE-UNSAFE-FILES",
+      "area": "plans",
+      "claim": "A model that says NOT DONE: of its step gets no other attempt, also when it leaves conflict markers or files its task may not change: nothing of its work is taken, and the step fails on its answer, its error starting with the model's reason. One that says it only of a repository update's conflicts and leaves their markers is tried again while an attempt is left, and the answer from before that run then counts (#4569).",
+      "tests": [
+        "agents::a_model_that_gives_up_and_leaves_unsafe_files_is_tried_again_only_for_conflicts",
+        "lib::plan::answers::a_failure_without_evidence_is_judged_only_on_a_marked_line_not_done"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-FAILS-TEAM-RECORD",
+      "area": "plans",
+      "claim": "The record a team's lead sends its requester still fails when a step's own answer failed it, though the team's other steps prove every claim; the answer itself stays out of that record (#4569).",
+      "tests": [
+        "lib::team::a_team_record_fails_on_a_steps_answer_though_its_claims_are_proven"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-FAILS-PULL-REQUEST-RUN",
+      "area": "plans",
+      "claim": "A run without claims whose pull request merged with its checks passed isn't shown as passed by them when another step's own answer failed it (#4569).",
+      "tests": [
+        "lib::runs::a_step_its_answer_failed_fails_a_run_whose_pull_request_merged"
+      ]
+    }
+  ]
+}

@@ -1432,8 +1432,10 @@ claim or reaches a later step, and fails the step in two cases (#4569):
 
 When the repository moves on while a step works and its model runs again only to resolve the
 conflicts, the answer from before that run counts, unless that run itself ends with
-`NOT DONE:`. A step whose branch a resumed run makes again from its kept work isn't held to
-its `expect=`, as its model only resolves conflicts, but a `NOT DONE:` still fails it.
+`NOT DONE:`. If that run leaves conflict markers and the step has an attempt left, the next
+one removes them, and the answer from before counts again. A step whose branch a resumed run
+makes again from its kept work isn't held to its `expect=`, as its model only resolves
+conflicts, but a `NOT DONE:` still fails it.
 
 ```text
 sync @alice:notes expect=*synced* Sync the two calendars, then say "synced" and what changed
@@ -1459,9 +1461,12 @@ The step's card says why it failed, and the run fails with it. A step that fails
 isn't tried again by itself: it gets no further attempt, no stronger model and no other peer,
 the steps after it are skipped, and the boss doesn't resume the run on its own
 ([what the boss resumes](troubleshooting.md#when-the-boss-resumes-on-its-own)).
-On a `NOT DONE:`, the worker stops there and doesn't run the step's checks. A check that stops
-for a reason of its machine, such as a full disk, doesn't save an answer that fails the step.
-The run fails with the step even when its other steps prove every claim. What the step's worker
+On a `NOT DONE:`, the worker stops there and doesn't run the step's checks. When the model
+also left conflict markers or files the step may not change, the step's error gives the
+model's reason first, then those files. A check that stops for a reason of its machine, such
+as a full disk, doesn't save an answer that fails the step.
+The run fails with the step even when its other steps prove every claim, and one without claims
+isn't shown as *PR checks passed*, though its pull request merged. What the step's worker
 would learn from it into its [memory](accounts-and-profiles.md#digital-workers) waits until
 the boss takes the answer, and is dropped when it doesn't.
 **Resume…** still runs it again when you ask. The reason and the answer are the model's

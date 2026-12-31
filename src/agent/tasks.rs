@@ -37,6 +37,37 @@ pub(crate) const PAST_LIMIT: &str = "going on past the 1 h limit (once)";
 /// work (#2490).
 const STILL_WORKING: Duration = Duration::from_secs(5 * 60);
 
+/// Why a task failed whose model said it couldn't do its work and left files that can't be
+/// committed (#4569): the model's own line first, then what it left.
+#[derive(Debug)]
+pub(super) struct GaveUp {
+    said: String,
+    left: String,
+}
+
+impl GaveUp {
+    /// The failure for `left`, after the model's line `said` if it gave up.
+    fn or_left(said: Option<String>, left: String) -> anyhow::Error {
+        match said {
+            Some(said) => Self { said, left }.into(),
+            None => anyhow!("{left}"),
+        }
+    }
+
+    /// Where in `output`, this failure as it is sent, the model's own line is.
+    pub(super) fn answer(&self, output: &str) -> Option<std::ops::Range<usize>> {
+        output.starts_with(&self.said).then_some(0..self.said.len())
+    }
+}
+
+impl std::fmt::Display for GaveUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}\n\n{}", self.said, self.left)
+    }
+}
+
+impl std::error::Error for GaveUp {}
+
 impl Inner {
     /// Why no task runs in `share` here (#2311), if none does: it holds the clone of a work
     /// repository (by its host, or this agent's owner's work accounts), and this machine isn't
@@ -2611,11 +2642,15 @@ Your task:
             // Its model says that it couldn't do the work: no attempt or check changes that. Only
             // for a requester that asked for that line, as an older one would take the step as
             // done (#4569).
-            let gave_up = !kept
-                && task.prompt.ends_with(crate::plan::NOT_DONE_NOTE)
-                && crate::plan::says_not_done(&ran.output[..said]);
+            let gave_up = (!kept && task.prompt.ends_with(crate::plan::NOT_DONE_NOTE))
+                .then(|| crate::plan::not_done_line(&ran.output[..said]))
+                .flatten();
+            // Files it left that can't be committed get another attempt, but not once it gave up
+            // on the task itself: giving up on conflicts alone leaves the task's work done.
+            let repairs = used < attempts && (gave_up.is_none() || only_resolves);
+            let answered_before = answered;
             // A run that only resolved conflicts leaves the answer on the task as it was.
-            if gave_up || !only_resolves || answered.is_none() {
+            if gave_up.is_some() || !only_resolves || answered.is_none() {
                 answered = (!kept).then_some((reports.len(), said));
             }
             reports.push(ran.output);
@@ -2630,7 +2665,7 @@ Your task:
                     .await
                     .context("checking the files the model changed")?;
                 if !refused.is_empty() {
-                    if used < attempts {
+                    if repairs {
                         let said = crate::worktree::refusals_said(&refused);
                         reports.push(format!(
                             "Attempt {} of {attempts}, after the model changed files its task \
@@ -2648,8 +2683,7 @@ Your task:
                     if !made.is_empty() {
                         why += &format!("\n\n{made}");
                     }
-                    let why = with_task_notes(why, &updates);
-                    bail!("{why}");
+                    return Err(GaveUp::or_left(gave_up, with_task_notes(why, &updates)));
                 }
                 // Nothing is committed with conflict markers: an attempt that leaves any fails,
                 // and the next one is told where they are.
@@ -2667,7 +2701,7 @@ Your task:
                     let named = crate::worktree::markers_named(&found);
                     failed_before = vec!["conflict markers".to_owned()];
                     stopped_before = false;
-                    if used < attempts {
+                    if repairs {
                         reports.push(format!(
                             "Attempt {} of {attempts}, after conflict markers were left in \
                              {named}",
@@ -2675,6 +2709,9 @@ Your task:
                         ));
                         prompt.prompt = crate::evidence::markers_prompt(&current, &named, false);
                         only_markers = only_resolves;
+                        if gave_up.is_some() {
+                            answered = answered_before;
+                        }
                         continue;
                     }
                     let mut why = format!("conflict markers are left in {named}");
@@ -2691,11 +2728,10 @@ Your task:
                     if !made.is_empty() {
                         why += &format!("\n\n{made}");
                     }
-                    let why = with_task_notes(why, &updates);
-                    bail!("{why}");
+                    return Err(GaveUp::or_left(gave_up, with_task_notes(why, &updates)));
                 }
             }
-            if gave_up {
+            if gave_up.is_some() {
                 report(
                     used,
                     Observation::AttemptEnded {

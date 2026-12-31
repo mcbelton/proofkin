@@ -875,19 +875,8 @@ fn for_any_release(record: &mut RunRecord) {
                 *pull = None;
                 *built_on = None;
             }
-            // What a step its own answer failed was sent back (#4569), so also the evidence
-            // signed for it, which nothing left there could be checked against.
-            StepState::Failed {
-                judged,
-                evidence,
-                verified,
-                ..
-            } if judged.is_some() => {
-                *judged = None;
-                *evidence = None;
-                *verified = false;
-            }
-            _ => {}
+            // What a step its own answer failed was sent back (#4569): it still fails the run.
+            state => state.without_judged(),
         }
     }
 }
@@ -934,6 +923,63 @@ mod tests {
         // The reason still goes to it, and what the steps are told is as it was.
         assert!(sent.contains("Not done: no access"), "{sent}");
         assert!(sent.contains("Say expect=x"), "{sent}");
+    }
+
+    /// Issue #4569: a team's record still fails, once its requester reads it, when a step's own
+    /// answer failed it, though another step proved every claim. A step that failed for another
+    /// reason leaves the verdict to the claims.
+    #[test]
+    fn a_team_record_fails_on_a_steps_answer_though_its_claims_are_proven() {
+        let text = "claim: C-1 the parser handles empty input\n\
+                    impl @alice:app verify=test claims=C-1 Fix the parser\n\
+                    sync @bob:app Sync the calendars";
+        let plan = Plan::parse(text).unwrap();
+        let key = iroh::SecretKey::generate();
+        let sent = |judged: Option<&str>, note: Option<&str>| {
+            let mut evidence =
+                Evidence::new(EvidenceKind::Task, "alice", key.public(), key.public(), 1);
+            evidence.checks = vec![crate::evidence::CheckResult {
+                name: "test".into(),
+                command: "cargo test".into(),
+                exit_code: Some(0),
+                passed: true,
+                fails_without_change: false,
+                timed_out_to_ci: false,
+                toolchain: None,
+                millis: 1500,
+                output: "ok".into(),
+                cost: None,
+            }];
+            let done = StepState::Done {
+                peer: "alice".into(),
+                output: "fixed".into(),
+                evidence: Some(evidence.sign("fixed", &key)),
+                patch: None,
+                verified: true,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+            };
+            let mut failed = StepState::failed(Some("bob".into()), "Not done: no access".into())
+                .judged_on(judged.map(Into::into));
+            if let StepState::Failed { note: kept, .. } = &mut failed {
+                *kept = note.map(Into::into);
+            }
+            let states = BTreeMap::from([("impl".to_owned(), done), ("sync".to_owned(), failed)]);
+            let mut record = RunRecord::new("lead", "x", text, &plan, &states, 0);
+            for_any_release(&mut record);
+            let json = serde_json::to_string(&record).unwrap();
+            assert!(!json.contains("\"judged\""), "{json}");
+            serde_json::from_str::<RunRecord>(&json).unwrap()
+        };
+        for note in [None, Some("tried on two peers")] {
+            let failed = sent(Some("NOT DONE: no access"), note);
+            assert!(!failed.passed(), "{note:?}");
+            let verdict = failed.team_verdict();
+            assert!(verdict.starts_with("FAIL: 1/1 claims proven"), "{verdict}");
+            assert!(sent(None, note).passed(), "{note:?}");
+        }
     }
 
     const TEAM: &str = "claim: T-1 {task} works\n\

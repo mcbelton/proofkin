@@ -734,11 +734,16 @@ impl RunRecord {
     /// A run passes when it wasn't cancelled, has claims and every one is proven, and no step
     /// failed on its own answer: one that proves no claim says so nowhere else (#4569).
     pub fn passed(&self) -> bool {
-        if self.cancelled() || self.steps.iter().any(|s| s.state.failed_on_answer()) {
+        if self.cancelled() || self.failed_on_answer() {
             return false;
         }
         let results = self.claim_results();
         !results.is_empty() && results.iter().all(|r| r.verdict == Verdict::Proven)
+    }
+
+    /// Whether a step's own answer failed it, which fails the run too (#4569).
+    fn failed_on_answer(&self) -> bool {
+        self.steps.iter().any(|s| s.state.failed_on_answer())
     }
 
     pub fn summary(&self) -> RunSummary {
@@ -1046,9 +1051,10 @@ impl RunRecord {
                 .is_some_and(|g| g.commit.is_some())
     }
 
-    /// Run evidence from GitHub instead of claims, attested by the pull request worker.
+    /// Run evidence from GitHub instead of claims, attested by the pull request worker. None
+    /// for a run that a step's own answer failed.
     pub(crate) fn checked_pull_request(&self) -> Option<&MergedPullRequest> {
-        if !self.claims.is_empty() || self.cancelled() {
+        if !self.claims.is_empty() || self.cancelled() || self.failed_on_answer() {
             return None;
         }
         self.steps.iter().filter(|s| s.step.pr).find_map(|s| {
@@ -2028,6 +2034,52 @@ mod tests {
 
         // One that failed for another reason leaves it to the claims, as before.
         assert!(run(failed()).passed());
+    }
+
+    /// Issue #4569: a run without claims doesn't pass by its merged pull request's checks when
+    /// the answer of another step failed that step.
+    #[test]
+    fn a_step_its_answer_failed_fails_a_run_whose_pull_request_merged() {
+        use crate::pulls::{MergedPullRequest, PullRequestCheck};
+        let text = "impl @worker:repo Fix the parser\n\
+                    ship after impl pr @worker:repo Fix the parser\n\
+                    sync @worker expect=*synced* Sync the calendars";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let run = |sync: StepState| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 2);
+            e.pull_request = Some(MergedPullRequest {
+                number: 7,
+                head: "abc1234".into(),
+                checks: vec![PullRequestCheck {
+                    name: "CI / test".into(),
+                    required: true,
+                    result: "SUCCESS".into(),
+                    millis: None,
+                }],
+            });
+            let states = BTreeMap::from([
+                ("impl".to_owned(), done("fixed", None, false)),
+                (
+                    "ship".to_owned(),
+                    done("merged", Some(e.sign("merged", &key)), true),
+                ),
+                ("sync".to_owned(), sync),
+            ]);
+            RunRecord::new("boss", "x", text, &plan, &states, 0)
+        };
+        let failed = || StepState::failed(Some("worker".into()), "Not done: no access".into());
+        let judged = run(failed().judged_on(Some("NOT DONE: no access".into())));
+        let summary = judged.summary();
+        assert!(!summary.passed && !summary.pull_request_checks_passed);
+        let verdict = judged.verdict_line();
+        assert!(
+            verdict.starts_with("NO CLAIMS: 2/3 steps done"),
+            "{verdict}"
+        );
+
+        // One that failed for another reason leaves it to the pull request, as before.
+        assert!(run(failed()).summary().pull_request_checks_passed);
     }
 
     /// Issue #2884: a step whose checks its change didn't affect proves its claim by the signed

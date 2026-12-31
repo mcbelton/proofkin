@@ -14,6 +14,10 @@ use crate::evidence::{EvidenceKind, KEPT_WORK_COMMITTED};
 /// How the last line of an answer starts whose model couldn't do its work.
 pub(super) const NOT_DONE: &str = "NOT DONE:";
 
+/// How the note of a step its own answer failed ends in a team's record, which goes to its
+/// requester without that answer.
+const ANSWER_FAILED: &str = "its own answer failed it";
+
 /// `result` of `step` as its model's answer leaves it: one whose answer fails the step is not
 /// ok, with why as its output, and what it sent back, as its peer signed it, comes with it.
 /// `remade`: the step is made again from its kept work, so a model that ran only resolved that
@@ -26,6 +30,13 @@ pub(super) fn judge(
     let Ok(mut delivered) = result else {
         return (result, None);
     };
+    if step.runs_model()
+        && let Some(why) = gave_up(&delivered)
+    {
+        delivered.stopped = None;
+        let output = std::mem::replace(&mut delivered.output, why);
+        return (Ok(delivered), Some(output));
+    }
     // Its kept work committed as it was: no model ran, and the answer that came with that work
     // was judged when it was made (#2176).
     let committed =
@@ -50,6 +61,22 @@ pub(super) fn judge(
     delivered.stopped = None;
     let output = std::mem::replace(&mut delivered.output, why);
     (Ok(delivered), Some(output))
+}
+
+/// Why the step of `delivered` failed, if its model said it couldn't do its work and left files
+/// that can't be committed: the model's reason, then what its peer says of them. Nothing is
+/// signed for such a task, but its peer says where the model's words are.
+fn gave_up(delivered: &Delivered) -> Option<String> {
+    if delivered.ok
+        || delivered.refused
+        || delivered.evidence.is_some()
+        || delivered.model_refused.is_some()
+    {
+        return None;
+    }
+    let at = delivered.answer.clone()?;
+    let why = failure(None, delivered.output.get(at.clone())?)?;
+    Some(why + &delivered.output[at.end..])
 }
 
 /// Whether `delivered` holds an answer to judge: its model finished, whatever its checks said.
@@ -121,10 +148,11 @@ fn not_done(answer: &str) -> Option<&str> {
     last.trim_start().strip_prefix(NOT_DONE)
 }
 
-/// Whether `answer`, a model's own words, says that it couldn't do its work: its worker then
-/// tries no further.
-pub(crate) fn says_not_done(answer: &str) -> bool {
-    not_done(answer).is_some()
+/// The last line of `answer`, a model's own words, redacted, if it says that the model couldn't
+/// do its work.
+pub(crate) fn not_done_line(answer: &str) -> Option<String> {
+    let why = not_done(answer)?;
+    Some(crate::redact::redact(&format!("{NOT_DONE}{why}")).0)
 }
 
 /// Why `answer` fails a step whose `expect=` is `expect`, if it does. It holds the model's own
@@ -182,13 +210,33 @@ impl StepState {
     /// Whether the step's own answer failed it (#4569): nothing the boss does by itself tries it
     /// again.
     pub(crate) fn failed_on_answer(&self) -> bool {
-        matches!(
-            self,
-            StepState::Failed {
-                judged: Some(_),
-                ..
-            }
-        )
+        let StepState::Failed { judged, note, .. } = self else {
+            return false;
+        };
+        let noted = |note: &String| note.ends_with(ANSWER_FAILED);
+        judged.is_some() || note.as_ref().is_some_and(noted)
+    }
+
+    /// Leaves out what a step its own answer failed was sent back, which older releases don't
+    /// know, and the evidence signed for it, which nothing left could be checked against. Its
+    /// note says instead that its answer failed it, so [`Self::failed_on_answer`] still holds.
+    pub(crate) fn without_judged(&mut self) {
+        if let StepState::Failed {
+            judged,
+            evidence,
+            verified,
+            note,
+            ..
+        } = self
+            && judged.take().is_some()
+        {
+            *evidence = None;
+            *verified = false;
+            *note = Some(match note.take() {
+                Some(note) => format!("{note}; {ANSWER_FAILED}"),
+                None => ANSWER_FAILED.to_owned(),
+            });
+        }
     }
 }
 
@@ -352,6 +400,33 @@ mod tests {
             Some("Not done: no access")
         );
         assert_eq!(fails("synced", &format!("Synced{changed}")), None);
+    }
+
+    #[test]
+    fn a_failure_without_evidence_is_judged_only_on_a_marked_line_not_done() {
+        let said = "NOT DONE: both sides rewrote it";
+        let left = "\n\nconflict markers are left in `a.rs`";
+        let failed = |said: &str, marked: bool| Delivered {
+            output: format!("{said}{left}"),
+            answer: marked.then_some(0..said.len()),
+            ..Delivered::default()
+        };
+        let step = step("fix @w1:app expect=*fixed* Fix it");
+        let (result, judged) = judge(&step, false, Ok(failed(said, true)));
+        let delivered = result.unwrap();
+        assert!(!delivered.ok);
+        assert_eq!(
+            delivered.output,
+            format!("Not done: both sides rewrote it{left}")
+        );
+        assert_eq!(judged, Some(format!("{said}{left}")));
+
+        // Any other failure stays its peer's words, whatever the step expects.
+        for other in [failed(said, false), failed("It broke", true)] {
+            let output = other.output.clone();
+            let (result, judged) = judge(&step, false, Ok(other));
+            assert_eq!((result.unwrap().output, judged), (output, None));
+        }
     }
 
     #[test]

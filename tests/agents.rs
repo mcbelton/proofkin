@@ -23814,6 +23814,124 @@ async fn a_step_is_judged_on_the_answer_from_before_its_conflicts_were_resolved(
     }
 }
 
+/// What a [`GivesUpUnsafely`] says it isn't done with, and what it leaves then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Leaves {
+    /// The conflicts that a repository update brought to its finished work.
+    Conflicts,
+    /// Conflict markers in its own unfinished work.
+    Markers,
+    /// A file that its task may not change.
+    Refused,
+}
+
+/// A model that says `NOT DONE:` and leaves files that can't be committed. Run again after
+/// that, it puts them right and says so.
+struct GivesUpUnsafely {
+    repo: Arc<LinkedRepo>,
+    leaves: Leaves,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl Executor for GivesUpUnsafely {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let gives_up = || Ok(Ran::new("NOT DONE: both sides rewrote it", None));
+        let skills = ctx.workspace.join(".proofkin").join("skills");
+        if task.prompt.contains("left conflict markers") {
+            resolve_conflicts(&ctx.workspace)?;
+            return Ok(Ran::new("Removed the markers", None));
+        }
+        if task.prompt.contains("changed files it may not change") {
+            std::fs::remove_file(skills.join("x.md"))?;
+            return Ok(Ran::new("All of it: parser-fixed", None));
+        }
+        if task.prompt.contains("left conflicts in these files:") {
+            return gives_up();
+        }
+        let readme = ctx.workspace.join("README.md");
+        match self.leaves {
+            Leaves::Conflicts => {
+                std::fs::write(readme, "made by the model\n")?;
+                self.repo.push("README.md", "new upstream\n");
+                Ok(Ran::new("All of it: parser-fixed", None))
+            }
+            Leaves::Markers => {
+                std::fs::write(
+                    readme,
+                    "<<<<<<< ours\nmine\n=======\ntheirs\n>>>>>>> theirs\n",
+                )?;
+                gives_up()
+            }
+            Leaves::Refused => {
+                std::fs::create_dir_all(&skills)?;
+                std::fs::write(skills.join("x.md"), "made by the model\n")?;
+                gives_up()
+            }
+        }
+    }
+}
+
+/// Issue #4569: a model that says `NOT DONE:` of the task gets no other attempt, also when it
+/// leaves conflict markers or a file its task may not change; one that says it only of a
+/// repository update's conflicts does while one is left, and the answer from before then counts.
+/// A step that ends there fails with the model's reason first, as its own answer failed it.
+#[tokio::test]
+async fn a_model_that_gives_up_and_leaves_unsafe_files_is_tried_again_only_for_conflicts() {
+    let markers = "conflict markers are left in `README.md`";
+    let refused = "the model changed files its task may not change";
+    for (leaves, attempts, runs, fails) in [
+        (Leaves::Conflicts, 2, 3, None),
+        (Leaves::Conflicts, 1, 2, Some(markers)),
+        (Leaves::Markers, 2, 1, Some(markers)),
+        (Leaves::Refused, 2, 1, Some(refused)),
+    ] {
+        let case = format!("{leaves:?}, attempts={attempts}");
+        let repo = Arc::new(LinkedRepo::new());
+        let model = Arc::new(GivesUpUnsafely {
+            repo: repo.clone(),
+            leaves,
+            runs: AtomicUsize::new(0),
+        });
+        let checks = [format!("test={}", exists_check("README.md"))];
+        let ((_worker, _we), (boss, _be)) =
+            linked_worker(&repo, Some(model.clone()), &checks, false).await;
+        let plan = Plan::parse(&format!(
+            "fix @worker:app verify=test attempts={attempts} expect=*parser-fixed* Fix the parser"
+        ))
+        .unwrap();
+        let states = timeout(
+            wait(),
+            run_plan(&boss, &SquadStore::default(), &plan, |_, _| {}),
+        )
+        .await
+        .expect("the plan ends");
+        match (&states["fix"], fails) {
+            (StepState::Done { .. }, None) => {}
+            (
+                StepState::Failed {
+                    error,
+                    judged: Some(judged),
+                    ..
+                },
+                Some(left),
+            ) => {
+                let why = format!("Not done: both sides rewrote it\n\n{left}");
+                assert!(error.starts_with(&why), "{case}: {error}");
+                let sent = format!("NOT DONE: both sides rewrote it\n\n{left}");
+                assert!(judged.starts_with(&sent), "{case}: {judged}");
+            }
+            (state, _) => panic!("{case}: {state:?}"),
+        }
+        assert_eq!(model.runs.load(Ordering::SeqCst), runs, "{case}");
+    }
+}
+
 /// The providers whose sign-in failed on peer `name`, as `boss` keeps them.
 fn signed_out_on(boss: &Agent, name: &str) -> Vec<Provider> {
     let peers = boss.peers();
