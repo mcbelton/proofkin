@@ -14,7 +14,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-use super::account::{CLI_USER, DEFAULT_AUTHORITY, HostedTokens, SCOPE, encode, logout};
+use super::account::{
+    CLI_TENANT, CLI_USER, DEFAULT_AUTHORITY, HostedTokens, SCOPE, encode, logout,
+};
 use super::client::{Client, DEFAULT_URL, http_client};
 use super::stdio::{NoToken, StdioTransport, find_cli};
 use crate::profile::{Profile, WorkIqAccount, WorkIqConnection};
@@ -147,7 +149,7 @@ impl CliLogin {
             },
             display_name: CLI_USER.to_string(),
             upn: CLI_USER.to_string(),
-            tenant_id: "unknown".into(),
+            tenant_id: CLI_TENANT.to_string(),
             added: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())

@@ -50,7 +50,13 @@ Modes:
                 19:proofkin-checks@thread.v2 (the only chat the account is a member of) and
                 the presence in <state dir>/owner.json across starts. Each change call is
                 recorded in <state dir>/writes.jsonl. sendMail delivers only to the
-                `--account` address; a posted Teams message gets the id msg-<n>
+                `--account` address; a posted Teams message gets the id msg-<n>. It is also a
+                member of the teams of OWNER_PAGES, gives who it is (/me, refused while
+                <state dir>/no-me exists) and what OWNER_ENTITIES
+                says of their channels, and a message created in one of their
+                channels is answered with its id and link; while <state dir>/refuse exists,
+                that and sendMail are refused as the tenant's policy refuses them (403), and
+                while <state dir>/no-answer exists, the CLI exits once it recorded one
   owner-sticky  like owner, but the owner has their own status message ("In a workshop")
                 and Microsoft Graph refuses (403) deleting a mail or a Teams message
   teams         offers only `fetch`, answering the owner's teams (/me/joinedTeams: Payments
@@ -433,7 +439,22 @@ def owner_fetch(state, path):
                 return entity(200, message)
     if route == "/me/presence":
         return entity(200, {"availability": "Available", "statusMessage": state["status"]})
+    if route in OWNER_PAGES:
+        return entity(200, {"value": OWNER_PAGES[route]})
+    if route == "/me" and os.path.exists(os.path.join(STATE_DIR, "no-me")):
+        return entity(403, {"error": {"code": "Forbidden", "message": "Access denied."}})
+    if route in OWNER_ENTITIES:
+        return entity(200, OWNER_ENTITIES[route])
     return entity(404, {"error": {"code": "NotFound", "message": "Not found."}})
+
+
+def in_a_channel(path):
+    """Whether `path` is where the messages of a channel of OWNER_PAGES are created."""
+    return any(
+        path == "%s/%s/messages" % (page, one["id"])
+        for page, channels in OWNER_PAGES.items() if page.endswith("/channels")
+        for one in channels
+    )
 
 
 def owner_change(state, name, arguments):
@@ -442,6 +463,14 @@ def owner_change(state, name, arguments):
     body = arguments.get("jsonBody") or {}
     who = ARGV[ARGV.index("--account") + 1] if "--account" in ARGV else None
     refused = MODE == "owner-sticky"
+    if path == "/me/sendMail" or in_a_channel(path):
+        if os.path.exists(os.path.join(STATE_DIR, "no-answer")):
+            os._exit(1)
+        if os.path.exists(os.path.join(STATE_DIR, "unclear")):
+            return {}
+        if os.path.exists(os.path.join(STATE_DIR, "refuse")):
+            return entity(403, {"error": {
+                "code": "Forbidden", "message": "Blocked by the tenant's Work IQ MCP policy."}})
     if name == "do_action" and path == "/me/sendMail":
         message = body["message"]
         to = [r["emailAddress"]["address"] for r in message.get("toRecipients", [])]
@@ -458,6 +487,11 @@ def owner_change(state, name, arguments):
         state["next"] += 1
         state["chat"].append(message)
         return entity(201, {"id": message["id"]})
+    if name == "create_entity" and in_a_channel(path):
+        mid = "msg-%d" % state["next"]
+        state["next"] += 1
+        link = "https://teams.microsoft.com/l/message/%s/%s" % (path.split("/")[4], mid)
+        return entity(201, {"id": mid, "webUrl": link})
     if name == "do_action" and path.endswith("/softDelete") and not refused:
         for message in state["chat"]:
             if path == "/me/chats/%s/messages/%s/softDelete" % (OWNER_CHAT, message["id"]):
@@ -557,6 +591,36 @@ TEAMS_ENTITIES = {
     "/teams/%s/channels/%s" % (PAYMENTS, PAY_RELEASES): channel(PAY_RELEASES, "Releases", "shared"),
     "/teams/%s/channels/%s" % (PLATFORM, PLAT_GENERAL): channel(PLAT_GENERAL, "General", "private"),
 }
+
+# What the `owner` modes add: who the account is, its entry among the members of its team
+# Payments, the members of the shared Releases (the account among them), and two more channels of
+# Platform: the private Leads, which the account isn't in, and the archived Old.
+ADA = "ada0e000-0000-4000-8000-00000000ada0"
+PLAT_LEADS = "19:platleads@thread.tacv2"
+PLAT_OLD = "19:platold@thread.tacv2"
+
+OWNER_PAGES = dict(TEAMS_PAGES, **{
+    "/teams/%s/members" % PAYMENTS: [
+        person("Megan Bowen"), dict(person("Ada Example", ["owner"]), userId=ADA),
+    ],
+    "/teams/%s/channels" % PLATFORM: TEAMS_PAGES["/teams/%s/channels" % PLATFORM] + [
+        {"id": PLAT_LEADS, "displayName": "Leads"},
+        {"id": PLAT_OLD, "displayName": "Old"},
+    ],
+    "/teams/%s/channels/%s/allMembers" % (PAYMENTS, PAY_RELEASES): [
+        dict(person("Ada Example"), userId=ADA),
+    ],
+    "/teams/%s/channels/%s/members" % (PLATFORM, PLAT_LEADS): [
+        dict(person("Megan Bowen"), userId="3e6a0000-0000-4000-8000-000000003e6a"),
+    ],
+})
+OWNER_ENTITIES = dict(TEAMS_ENTITIES, **{
+    "/me": {"id": ADA, "displayName": "Ada Example"},
+    "/teams/%s" % PAYMENTS: {"id": PAYMENTS, "displayName": "Payments", "isArchived": False},
+    "/teams/%s/channels/%s" % (PLATFORM, PLAT_LEADS): channel(PLAT_LEADS, "Leads", "private"),
+    "/teams/%s/channels/%s" % (PLATFORM, PLAT_OLD): dict(
+        channel(PLAT_OLD, "Old", "standard"), isArchived=True),
+})
 
 
 ALICE = "a11ce000-0000-4000-8000-00000000a11c"

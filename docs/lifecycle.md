@@ -665,6 +665,7 @@ proofkin repo lessons off --repo shop --profile alice  # no development lessons 
 proofkin repo lessons merge auto --repo shop --profile alice  # the boss merges its lessons pull requests
 proofkin repo deps on --repo shop --profile alice      # take over failing bot updates, merge green ones
 proofkin repo deps take 42 --repo shop --profile alice # take over bot pull request #42 now
+proofkin repo notify --repo shop --profile alice       # its messages to code owners in Teams
 ```
 
 Before a task starts in a linked repository's folder, its agent brings the clone up to date: it

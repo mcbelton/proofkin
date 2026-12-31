@@ -68,6 +68,11 @@ In terminal 2, once `+ worker` appears:
 | `proofkin release auto on --repo OWNER/REPO --workflow NAME --profile P` | Turn the release flow on, waiting for the workflow `NAME` to pass on the bump's merge commit. Repeat `--workflow` for each; without it, the release waits for the workflows the branch's protection requires. Other options: [Releases](releases.md#turning-it-on) |
 | `proofkin release auto on --repo OWNER/REPO --allow-protected --profile P` | Allow the [release flow](releases.md#releasing-a-protected-repository) for a protected repository such as `mcbelton/proofkin`, on this boss only: it then tags, publishes and deploys its releases. Only the owner at this machine can use it, in a terminal, and the profile's GitHub account needs the `admin` or `maintain` role there, checked again before each tag and publication. `proofkin release auto off --repo OWNER/REPO --profile P` removes it before the boss's next write. Other options: [Releases](releases.md#turning-it-on) |
 | `proofkin release notes set --repo OWNER/REPO --version vX.Y.Z --file notes.md --profile P` | Keep a file's text on this boss as the [notes of that version](releases.md#preparing-the-notes): its automatic release publishes them as written, then lists the merged pull requests they don't name. `show` and `clear`, with the same `--repo` and `--version`, print and remove them. Only the owner at this machine can set or clear them |
+| `proofkin repo notify --repo R --profile P` | Show repository `R`'s [messages to code owners](work-iq.md#messages-to-code-owners) in Teams: each value, where it comes from and what limits it. No plan sends these messages yet. `--project NAME` instead of `--repo` takes each of a project's repositories (not with `test`), and `--json` prints JSON |
+| `proofkin repo notify on\|set [--channel TEAM/CHANNEL] [--mention-channel on\|off] --repo R --profile P` | At a terminal: turn them on, once you typed yes to where and as whom they are posted and who sees them (`on`), or change only the values you give, asking the same when messages that are on would reach more (`set`) |
+| `proofkin repo notify off --repo R --profile P` | Turn them off, keeping the channel |
+| `proofkin repo notify reset on\|channel\|mention-channel --repo R --profile P` | At a terminal: give one value its default again |
+| `proofkin repo notify test [--channel TEAM/CHANNEL] [--mention-channel on\|off] --repo R --profile P` | Mail a made-up message to yourself alone, with these values, without saving them |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](evidence-driven-development.md)) |
 | `/approvals` | Show approval requests waiting for you |
@@ -314,7 +319,9 @@ failed or refused, is one line in the profile's `workiq-audit.jsonl`: time, tool
 step of a run with the run id, a knowledge import, a gateway task, `doctor`, a command, a
 chat question (`chat-ask`), a chat answer's card (`chat-action`: the read of its item, or its
 change), a search for people from Chat (`people-search`), a sign-off's `notice`, with its run
-and step when it has them, the `stand-in`, or the [Inbox](inbox.md)'s `inbox`),
+and step when it has them, a test of the
+[messages to code owners](work-iq.md#messages-to-code-owners) (`approval-message`), the
+`stand-in`, or the [Inbox](inbox.md)'s `inbox`),
 audience (`local` or the peer's name), the query's SHA-256 and length (never its text; for a
 change, its path's), outcome (`ok`, `refused`, or the error's class), the counts of results
 and withheld results and the sensitivity labels seen when known, the request and correlation
@@ -392,6 +399,17 @@ isn't one) makes no call, so it is told in the activity only. Either way, it isn
 and the sign-off still waits. `workiq doctor` and the web UI's Work IQ card say where
 notices go.
 
+### Checking that Proofkin can post in a Teams channel
+
+```text
+> proofkin workiq check-writes --account you@contoso.com --channel "Payments/Releases" --profile alice [--json]
+```
+
+Work IQ lists creating a message in a channel, but only a real post shows whether your tenant's
+policy lets it through. This posts one, once you typed `yes`, at a terminal, to exactly what it
+will post, where and as whom, and says what Work IQ answered. The message stays in the channel.
+See [Checking a Teams channel](work-iq.md#checking-a-teams-channel).
+
 ### Checking the Work IQ connection
 
 ```text
@@ -426,6 +444,19 @@ the JSON: `{"to": "mail", "address"}`, `{"to": "teams", "chat"}`, or `null` when
 off).
 `proofkin doctor` also shows one Work IQ line per profile (signed in or not, and
 the connection) without calling Work IQ.
+
+### Checking that a write works: `workiq check-writes`
+
+```text
+> proofkin workiq check-writes --account you@contoso.com --mail --chat <id> --status --profile alice
+```
+
+A live check that Proofkin's writes through Work IQ work, only on surfaces of your own: a mail
+to your account's own address (`--mail`), a message in a Teams chat you name (`--chat`) and your
+Teams status message (`--status`), any of them. Each write is read back and cleaned up, and the
+command exits with 1 unless every write was. See [Work IQ: Testing](work-iq.md#testing).
+`--channel` is a check of its own, whose message stays in the channel
+([above](#checking-that-proofkin-can-post-in-a-teams-channel)).
 
 ### Doctor and GitHub CLI accounts
 
@@ -676,7 +707,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume|stats`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|match|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons|deps`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release auto|notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [work-drive]`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons|deps|notify`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release auto|notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [work-drive]`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_WORK_DIR` moves the worktrees and
 clones of the profiles that set no [work folder](work-folder.md) of their own.
 `PROOFKIN_SCHEDULE_TICK_SECS` sets how

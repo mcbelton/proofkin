@@ -331,7 +331,7 @@ fn lock(path: &Path) -> Result<FileLock> {
 }
 
 /// The JSON file at `path`, or its default when there is none yet.
-fn read<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn read<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
@@ -342,7 +342,7 @@ fn read<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 /// Writes `value` to `path` atomically as JSON, owner-only.
-fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let text = serde_json::to_string_pretty(value)?;
     crate::store::write_atomic_private(path, text.as_bytes())
 }

@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::llm::Access;
 use crate::mcp_preset::McpPreset;
+use crate::profile::MODEL_SHELL_VAR;
 
 fn full() -> Access {
     Access::Full
@@ -836,6 +837,14 @@ impl McpServer {
         text
     }
 
+    /// The variables its process gets in a model's session: its own, and the mark that a model
+    /// runs it ([`MODEL_SHELL_VAR`]), as a provider's CLI may not pass on the variables it has.
+    pub(crate) fn session_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.env.clone();
+        env.insert(MODEL_SHELL_VAR.to_owned(), "1".to_owned());
+        env
+    }
+
     /// The server as JSON for the providers' SDKs: `{type, command, args, env}` or
     /// `{type, url, headers}`, plus `tools`, `timeout` (in milliseconds) when it has one,
     /// and `argRules` (its [`ArgRule`]s) when it has any.
@@ -846,7 +855,7 @@ impl McpServer {
                 "type": "stdio",
                 "command": command,
                 "args": self.args,
-                "env": self.env,
+                "env": self.session_env(),
             }),
             (_, Some(url)) => json!({
                 "type": if self.sse { "sse" } else { "http" },

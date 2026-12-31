@@ -2,7 +2,8 @@
 // the main page, the Settings page and the dialogs its sections open load as the browser parses
 // ui/index.html, on a small fake page (tests/fake-page.cjs), with the page's own scripts: the
 // parts of ui/app.js these controls use (with app.js's own wiring of them), ui/standin.js,
-// ui/workers.js, ui/connect.js, ui/devices.js, ui/inbox.js, ui/settings-history.js and ui/settings.js. The API is a fake that records each request,
+// ui/workers.js, ui/connect.js, ui/devices.js, ui/inbox.js, ui/settings-history.js,
+// ui/approval-messages.js and ui/settings.js. The API is a fake that records each request,
 // so a case sees the method, path and body each control sends, as the agent would get them.
 //
 //   node tests/settings.test.cjs <sections|routes|main|…|events>
@@ -17,7 +18,8 @@
 // setting-links: #settings/<section>/<setting> (#4552) opens that setting's card: it scrolls into
 //   view, its heading takes the focus and it is marked for a moment, once per navigation, also
 //   for a link opened as the page loads whose card shows later; an unknown setting and the
-//   section's own link open the section's top, a peer's and a message's address stay theirs.
+//   section's own link open the section's top, a peer's and a message's address stay theirs;
+//   #settings/merging/approval-messages opens Ask code owners for approval (#4783).
 // main:     the main page keeps the peers, the conversation and the tasks and no configuration
 //   card, and each of its links to a setting opens a section that exists.
 // link:     Link repo and Get started offer Connect with the URL filled in for another host (#4046).
@@ -395,6 +397,20 @@ answer("GET /api/chat/settings", {
   limits: { at_hand: 50, archived: 1000, messages: 200, message_chars: 40000, retention_days: 3650,
     memory_chars: 20000, memory_chars_min: 500, memory_chars_default: 2000 },
 });
+// Ask code owners for approval (#4783): on in one repository.
+answer("GET /api/approval-messages", {
+  can_change: true, why_not: null,
+  repos: [{
+    repo: "github.com/octo/app", on: true, channel: { team: "Payments", channel: "Releases" },
+    channel_shown: "Payments/Releases", mention_channel: false, agents: ["boss"], offline: [],
+    sends: true, limits: [], shown: "On, in Payments/Releases",
+    origins: {
+      on: { value: true, source: "set", level: "repository", fallback: false, modified: true, shown: "Set for this repository" },
+      channel: { value: "Payments/Releases", source: "set", level: "repository", fallback: null, modified: true, shown: "Set for this repository" },
+      mention_channel: { value: false, source: "default", fallback: false, modified: false, shown: "Default: off" },
+    },
+  }],
+});
 // Settings' repositories (#2197): ada's account is the default on github.com, and bob's account
 // is octo/app's; the profile's tracker isn't linked, and octo/app tracks its runs in its own issues.
 answer("GET /api/repo-accounts", {
@@ -487,7 +503,7 @@ run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge"
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
 for (const id of DIALOGS) assert.ok(guarded.includes(`"#${id}"`), `app.js guards #${id}`);
 for (const id of DIALOGS) sandbox.guardDialog($(`#${id}`));
-for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "devices.js", "inbox.js", "settings-history.js", "settings.js"]) run(read(file), file);
+for (const file of ["standin.js", "workers.js", "connect.js", "tunnel.js", "devices.js", "inbox.js", "settings-history.js", "approval-messages.js", "settings.js"]) run(read(file), file);
 sandbox.initSettingsHistory();
 sandbox.initChatMemorySettings();
 const S = run("({ SETTINGS, SETTINGS_SECTIONS, settingsRoute, settingsFind, settingsValue, settingsSnapshot, settingsRefresh, initSettings, renderMe, loadAutoResume, loadDelegateSetting, loadMergeSetting, loadMergeQueueSetting, loadMergeFreezeSetting, loadLessonsPulls, loadDepsPulls, loadCancelCiSetting, loadChecksSetting, loadUpgradeSettings, loadKeepAwake, loadAgentLimits, loadPeerReviews, initPeerReviews, loadWorkiq, loadStandin, loadOwnerName, loadWorkers, loadConnect, loadTunnel, loadChatSettings, loadInboxHandlers })", "test");
@@ -518,7 +534,7 @@ function confirmWith(yes) {
 async function loadAll() {
   go("#settings");
   S.renderMe();
-  const keys = ["plans", "merge-freeze", "reviews", "standin", "owner-name", "connect", "tunnel", "chat-settings", "handlers", "draft-defaults"];
+  const keys = ["plans", "merge-freeze", "reviews", "standin", "owner-name", "connect", "tunnel", "chat-settings", "handlers", "draft-defaults", "approval-messages"];
   await Promise.all([S.loadWorkiq(), S.loadWorkers(), ...keys.map(sandbox.settingsRead)]);
   S.settingsRefresh();
 }
@@ -594,6 +610,7 @@ async function sectionsCases() {
     github: "Default for new repositories: ada@github.com · 1 linked repository", tracker: "Not linked", projects: "None yet", merge: "Off", "cancel-ci": "On",
     "repo-accounts": "2 accounts on 1 host · 2 repositories", "repo-trackers": "No trackers · 1 repository mapped",
     "github-events": "1 of 2 repositories listening",
+    "approval-messages": "On for github.com/octo/app",
     "fix-main-first": "On",
     workiq: "Signed in · notices off", "inbox-actions": "1 handler: review", standin: "Off", workers: "None yet", factory: "None yet", "ui-hosts": "tunnel.example",
     "github-signin": "Set", tunnel: "Not set up", devices: "3 devices signed in: this one and 2 others", connect: "Off", "standin-retention": "30 days", "chat-retention": "Off",
@@ -1036,6 +1053,10 @@ async function settingLinksCases() {
     assert.deepEqual(plain(S.settingsRoute(`#settings/${section}/${id}`)), { open: true, section, setting: id });
   }
   assert.deepEqual(plain(S.settingsRoute("#settings/github/delegate")), { open: true, section: "github" });
+  // Merging's own address names its cards, which are in GitHub and the tracker (#4783).
+  go("#settings/merging/approval-messages");
+  await arrived("approval-messages", "github");
+  assert.deepEqual(plain(S.settingsRoute("#settings/merging/delegate")), { open: true, section: "agent" });
 
   // An unknown setting, and the section's own link, open the section's top.
   go("#settings/agent/nonsense");
@@ -4295,8 +4316,8 @@ async function originsCases() {
     const box = $(`[data-setting="${id}"]`);
     return box && shown(box);
   });
-  assert.deepEqual(plain(visible()), ["allowlist", "ci-checks", "inbox-actions"]);
-  assert.equal(status.textContent, "3 modified settings");
+  assert.deepEqual(plain(visible()), ["allowlist", "ci-checks", "approval-messages", "inbox-actions"]);
+  assert.equal(status.textContent, "4 modified settings");
   // With a search, only the modified ones it finds.
   const search = $("#settings-search");
   search.value = "CI's checks";
@@ -4310,10 +4331,27 @@ async function originsCases() {
   // A Reset keeps its card shown, with the focus, until the filter applies again.
   await fire(reset(policyOf("review github.com/ada/app")), "click");
   await fire(reset($("#plan-checks-folder-list")), "click");
+  // Each value of the messages to code owners has its own (#4783).
+  const messages = answers.get("GET /api/approval-messages").repos[0];
+  answer("PUT /api/approval-messages", ({ repo, ...change }) => {
+    assert.equal(repo, messages.repo);
+    for (const [name, value] of Object.entries(change)) {
+      assert.equal(value, null);
+      const { fallback } = messages.origins[name];
+      messages.origins[name] = { value: fallback, source: "default", fallback, modified: false };
+      messages[name] = fallback;
+    }
+    return { ...messages, warnings: [], unknown: null };
+  });
+  sent = await writes(async () => {
+    for (let n = 0; n < 2; n += 1) await fire(reset($("#approval-messages")), "click");
+  });
+  assert.deepEqual(plain(sent.map((r) => r.body)), [{ repo: messages.repo, on: null }, { repo: messages.repo, channel: null }]);
+  assert.equal(reset($("#approval-messages")), null);
   reset(grantOf("tasks_per_hour")).focus();
   await fire(reset(grantOf("tasks_per_hour")), "click");
   assert.ok(!$("#confirm-dialog").open, "8 tasks an hour back to 5 asks nothing");
-  assert.deepEqual(plain(visible()), ["allowlist", "ci-checks", "inbox-actions"]);
+  assert.deepEqual(plain(visible()), ["allowlist", "ci-checks", "approval-messages", "inbox-actions"]);
   assert.equal(document.activeElement, grantOf("tasks_per_hour"));
   modified.checked = false;
   await fire(modified, "change");

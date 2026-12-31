@@ -57,24 +57,28 @@ export async function routeStandinChannels(page) {
 
 /** The failures of the Inbox settings dialog's layout under `root`: its fields scroll in their
  * body (contained), and its title and its footer's error and buttons stay in view, outside the
- * body, with the body scrolled to its top, its middle and its end; nothing in it runs sideways. */
+ * body, with the body scrolled to its top, its middle and its end; nothing in it runs sideways.
+ * `root` may be another dialog built the same way, `#<name>-dialog` with `#<name>-body`, `-h`,
+ * `-cancel` and `-save` (approval-messages.mjs). */
 export function inboxRepoLayout({ root = "#inbox-repo-dialog", slack = 1 } = {}) {
+  const own = root.replace(/-dialog$/, "");
+  const check = `${own.slice(1)}-layout`;
   const dialog = document.querySelector(root);
-  if (!dialog) return [{ check: "inbox-repo-layout", element: root, measurement: "isn't on the page" }];
+  if (!dialog) return [{ check, element: root, measurement: "isn't on the page" }];
   const failures = [];
-  const fail = (element, measurement) => failures.push({ check: "inbox-repo-layout", element, measurement });
+  const fail = (element, measurement) => failures.push({ check, element, measurement });
   const round = (n) => Math.round(n * 10) / 10;
   const words = (text) => (text ?? "").replace(/\s+/g, " ").trim();
   const shown = (el) => el.getClientRects().length > 0 && !el.closest("[hidden]");
   const name = (el) => `#${el.id} "${words(el.textContent).slice(0, 60)}"`;
-  const body = dialog.querySelector("#inbox-repo-body");
-  if (!body) return [{ check: "inbox-repo-layout", element: `${root} #inbox-repo-body`, measurement: "isn't on the page" }];
+  const body = dialog.querySelector(`${own}-body`);
+  if (!body) return [{ check, element: `${root} ${own}-body`, measurement: "isn't on the page" }];
 
   const s = getComputedStyle(body);
-  if (!/(auto|scroll)/.test(s.overflowY)) fail("#inbox-repo-body", `doesn't scroll: its overflow-y is ${s.overflowY}`);
-  if (s.overscrollBehaviorY !== "contain") fail("#inbox-repo-body", `its overscroll-behavior is ${s.overscrollBehaviorY}, not contain`);
+  if (!/(auto|scroll)/.test(s.overflowY)) fail(`${own}-body`, `doesn't scroll: its overflow-y is ${s.overflowY}`);
+  if (s.overscrollBehaviorY !== "contain") fail(`${own}-body`, `its overscroll-behavior is ${s.overscrollBehaviorY}, not contain`);
   const range = Math.max(0, body.scrollHeight - body.clientHeight);
-  const stay = [dialog.querySelector("#inbox-repo-h"), dialog.querySelector("#inbox-repo-cancel"), dialog.querySelector("#inbox-repo-save")]
+  const stay = ["h", "cancel", "save"].map((part) => dialog.querySelector(`${own}-${part}`))
     .filter((el) => el && shown(el));
   if (stay.length !== 3) fail(root, `shows ${stay.length} of its title, Cancel and Save changes`);
   const width = document.documentElement.clientWidth;

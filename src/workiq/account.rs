@@ -279,6 +279,8 @@ pub(crate) fn encode(value: &str) -> String {
 
 /// Who a CLI account is when neither the owner nor the CLI said.
 pub const CLI_USER: &str = "Work IQ CLI";
+/// The tenant a CLI account is saved with: the CLI picks it from the account and doesn't say it.
+pub const CLI_TENANT: &str = "unknown";
 
 /// Who `account` is and how it connects: `Ada (ada@contoso.com), tenant T, hosted`, or
 /// `ada@contoso.com through the Work IQ CLI` (the CLI picks the tenant from the account).

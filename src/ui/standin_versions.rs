@@ -561,13 +561,13 @@ fn files(profile: &Profile) -> Vec<PathBuf> {
 type Stamp = Option<(u64, Option<SystemTime>)>;
 
 fn stamps(files: &[PathBuf]) -> Vec<Stamp> {
-    files
-        .iter()
-        .map(|path| {
-            let meta = std::fs::metadata(path).ok()?;
-            Some((meta.len(), meta.modified().ok()))
-        })
-        .collect()
+    files.iter().map(|path| stamp(path)).collect()
+}
+
+/// `path`'s size and when it changed, or none while it can't be read.
+pub(super) fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 /// While a page follows `/api/events`, reads the collections again when one of their files

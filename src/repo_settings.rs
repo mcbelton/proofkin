@@ -109,7 +109,7 @@ fn kind(account: &RepoAccount) -> &'static str {
     }
 }
 
-fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
+pub(crate) fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
     a.host.eq_ignore_ascii_case(&b.host) && a.slug.eq_ignore_ascii_case(&b.slug)
 }
 

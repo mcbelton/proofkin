@@ -26,8 +26,14 @@ use crate::llm::Provider;
 use crate::pulls::peer_approve::{AutoApprove, AutoPolicy};
 
 /// Set for every process a model runs or that runs for one, its checks too: what only the
-/// profile's owner may do is refused there (#4742).
+/// profile's owner may do is refused there (#4742, see [`run_by_a_model`]).
 pub const MODEL_SHELL_VAR: &str = "PROOFKIN_MODEL_SHELL";
+
+/// Whether a model or a check started this process, as [`MODEL_SHELL_VAR`] says. A model could
+/// unset it, so a command that relies on it also asks the owner on a terminal.
+pub fn run_by_a_model() -> bool {
+    std::env::var_os(MODEL_SHELL_VAR).is_some()
+}
 
 /// Inherited credential/config variables that must not leak into an agent's
 /// provider processes; each agent sets its own instead. Its work folder (`PROOFKIN_WORK_DIR`,

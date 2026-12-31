@@ -1,7 +1,8 @@
 //! The history of changes to a profile's settings (#2622): its Inbox handlers' policies, its
-//! stand-in's instructions, chat memory and its allowlist. Each change says who made it, when,
-//! from where (the web UI, the CLI, a peer or Proofkin on its own) and the setting's value
-//! before and after. Each setting keeps its last [`KEEP`] changes; the 21st drops the oldest.
+//! stand-in's instructions, chat memory, its allowlist and its repositories' messages to code
+//! owners. Each change says who made it, when, from where (the web UI, the CLI, a peer or
+//! Proofkin on its own) and the setting's value before and after. Each setting keeps its last
+//! [`KEEP`] changes; the 21st drops the oldest.
 //!
 //! The stores record their own changes as they save them, still holding their own lock, so
 //! two changes to one setting are recorded in the order they were made. A change can be
@@ -187,7 +188,8 @@ pub struct History {
     pub next: u64,
     /// Each setting's changes, by its key: `standin.FIELD` and `standin.brief.PLACE` for the
     /// stand-in, `handler.KIND.policies` for an Inbox handler, `peer.ID` for an allowlisted
-    /// peer, `chat.FIELD` for chat memory.
+    /// peer, `chat.FIELD` for chat memory, `approval_messages.HOST/SLUG.FIELD` for a
+    /// repository's messages to code owners.
     #[serde(default)]
     pub settings: BTreeMap<String, Vec<Change>>,
 }
@@ -351,6 +353,18 @@ fn label(setting: &str, changes: &[Change]) -> String {
         .and_then(|rest| rest.strip_suffix(".policies"))
     {
         return format!("Inbox handler {kind}: policies");
+    }
+    if let Some((repo, field)) = setting
+        .strip_prefix("approval_messages.")
+        .and_then(|rest| rest.rsplit_once('.'))
+    {
+        // As the web UI names each value.
+        let field = match field {
+            "on" => "on or off",
+            "mention_channel" => "mention the whole channel",
+            field => field,
+        };
+        return format!("Messages to code owners of {repo}: {field}");
     }
     if let Some(id) = setting.strip_prefix("peer.") {
         let named = changes

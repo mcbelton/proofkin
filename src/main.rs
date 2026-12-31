@@ -57,6 +57,8 @@ mod plugins;
 mod release;
 #[path = "main/repo.rs"]
 mod repo;
+#[path = "main/repo_notify.rs"]
+mod repo_notify;
 #[path = "main/runs.rs"]
 mod runs;
 #[path = "main/service.rs"]
@@ -103,6 +105,7 @@ use plan::{PlanCommand, run_plan_command};
 use plugins::{PluginCommand, run_plugin};
 use release::{ReleaseCommand, run_release};
 use repo::{RepoCommand, add_detected_checks, hint_detected_checks, run_repo, try_folder_checks};
+use repo_notify::{NotifyArgs, run_notify};
 use runs::{PrCommand, RunsCommand, run_pr, run_runs, terminal_lines};
 use service::{ServiceCommand, run_service};
 use share::{ShareCommand, print_followed, print_restarts, run_share, share_extras};

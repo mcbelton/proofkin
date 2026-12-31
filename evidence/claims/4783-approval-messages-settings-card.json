@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "approval-messages-settings-card",
+      "area": "integrations",
+      "claim": "Settings › Merging › Ask code owners for approval shows, for each repository, whether a Teams channel gets messages that ask a pull request's code owners for their approval, what limits it, where each value comes from with its own Reset, and its own last change with History…. Its dialog takes the channel chosen from the owner's teams or typed, shows a preview, sends a test to the owner alone with what is typed, and saves only what changed. When the agent answers that messages would reach more, Save and Restore previous value ask in its words, such as its warning that people outside the organization can read the channel, before anything is saved, open on Cancel, and send back exactly what was agreed to; turning either off and a Reset apply at once. The Work IQ card's Check a channel… shows the message before it posts it, once. Names from Teams, the preview and the agent's words show as text, never as markup. Tested on a small fake page against a fake API: that Teams delivers a message is not tested.",
+      "tests": [
+        "ui::approval_messages_rows_show_their_state_origins_and_limits_and_reset_at_once",
+        "ui::approval_messages_dialog_saves_only_what_changed_and_keeps_what_was_refused",
+        "ui::approval_messages_ask_in_the_agents_words_before_they_reach_more",
+        "ui::approval_messages_history_restores_only_what_the_owner_agreed_to",
+        "ui::approval_messages_test_to_me_sends_what_is_typed_and_saves_nothing",
+        "ui::the_workiq_card_checks_a_channel_only_after_showing_what_it_posts"
+      ]
+    }
+  ]
+}
