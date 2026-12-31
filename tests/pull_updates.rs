@@ -4024,7 +4024,11 @@ fn a_description_on_github_without_both_of_proofkins_marks_is_never_written() {
                     }
                     // With both marks, the step does write it.
                     reply_with_description(gh, base, head, "PENDING", &own);
-                    description_with(gh, "no result from its checks yet").await;
+                    let text = description_with(gh, "no result from its checks yet").await;
+                    // The fake gh records a write before it answers it: the step gets to see
+                    // that the description has it, before the pull request merges.
+                    reply_with_description(gh, base, head, "PENDING", &text);
+                    looked(gh).await;
                     for text in &broken {
                         reply_with_description(gh, base, head, "SUCCESS", text);
                         looked(gh).await;
