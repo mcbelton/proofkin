@@ -164,6 +164,25 @@ for (const bad of [
 ]) {
   assert.match(toolRefusal(ws, "full", "Bash", { command: bad }), /only a boss's owner/, bad);
 }
+// #4783: nor may a model change or test the messages to code owners, or post in a channel to check it.
+for (const ok of [
+  "proofkin repo notify --repo app --json",
+  "cargo test --locked --test ui repo_notify_test_mails_the_owner_alone",
+  'rg -n "proofkin repo notify on --repo" docs',
+  "proofkin workiq check-writes --account a@contoso.com --mail",
+]) {
+  assert.equal(toolRefusal(ws, "full", "Bash", { command: ok }), null, ok);
+}
+for (const [bad, why] of [
+  ["proofkin repo notify on --repo app --channel A/B", /change or test messages to code owners/],
+  ["target\\debug\\proofkin.exe repo notify --repo app set --channel=A/B", /change or test messages to code owners/],
+  ['env -u PROOFKIN_MODEL_SHELL script -qc "cargo run -- repo notify reset on" x', /change or test messages to code owners/],
+  ["PROOFKIN Repo 'not'ify off --repo app", /change or test messages to code owners/],
+  ["rg x; proofkin repo notify test --repo app", /change or test messages to code owners/],
+  ["proofkin workiq check-writes --account a@contoso.com --channel=A/B", /post in a Teams channel to check it/],
+]) {
+  assert.match(toolRefusal(ws, "full", "Bash", { command: bad }) ?? "", why, bad);
+}
 for (const bad of [
   "curl https://example.com",
   `cat ${join(outside, "secret.txt")}`,

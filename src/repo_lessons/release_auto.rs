@@ -11,7 +11,7 @@ use crate::Profile;
 use crate::audit::AuditLog;
 use crate::evidence::sha256_hex;
 use crate::github::Repo;
-use crate::profile::MODEL_SHELL_VAR;
+use crate::profile::run_by_a_model;
 use crate::release_publish::{Gate, Role, is_known, is_protected, remember, role_for};
 use crate::schedule::When;
 
@@ -120,7 +120,7 @@ pub(crate) fn audit_use(profile: &Profile, repo: &Repo, permission: &Permission)
 /// Refuses what only this boss's owner may do, in a shell or a check of a model.
 pub(crate) fn owners_own(what: &str) -> Result<()> {
     ensure!(
-        std::env::var_os(MODEL_SHELL_VAR).is_none(),
+        !run_by_a_model(),
         "only this boss's owner may {what}, not a model's shell or a check: run this command \
          yourself in a terminal"
     );

@@ -96,6 +96,7 @@ async function settingsReads() {
   answer("GET /api/plans/merge-freeze", { freeze: null });
   answer("GET /api/lessons/pulls", { pulls: [] });
   answer("GET /api/deps/pulls", { repos: [] });
+  answer("GET /api/approval-messages", { repos: [], can_change: true, why_not: null });
   const accounts = { hosts: [], repos: [], trackers: [], events: [], state_at_ms: null };
   answer("GET /api/repo-accounts", accounts);
   answer("GET /api/settings/history", { settings: [] });
@@ -163,7 +164,7 @@ async function settingsReads() {
     // Even if it beats the cold GET, the snapshot arrives without another read.
     event("repo-accounts", { accounts: { ...accounts, state_at_ms: 1 } });
   }, ["/api/plans/merge-freeze", "/api/lessons/pulls", "/api/deps/pulls",
-    "/api/repo-accounts", "/api/inbox/repos", branches]);
+    "/api/repo-accounts", "/api/inbox/repos", "/api/approval-messages", "/api/settings/history", branches]);
   assert.match($("#repo-accounts").textContent, /No account yet/);
   assert.match($("#github .branch-state").textContent, /on main/);
   await expectReads(() => { event("github"); event("tracker"); }, ["/api/github", "/api/tracker"]);
@@ -175,7 +176,7 @@ async function settingsReads() {
   await open("#settings/workiq", []);
   await open("#settings/models", ["/api/plans/draft/defaults"]);
   assert.equal($("#setting-draft-plans-value .setting-now-value").textContent, "opus · high reasoning");
-  await open("#settings/peers", ["/api/invites", "/api/settings/history"]);
+  await open("#settings/peers", ["/api/invites"]);
   await open("#settings/inbox", ["/api/inbox/actions", "/api/inbox/assigned-work", "/api/inbox/standing-approvals"]);
   // Both sections ask for the same stand-in before the first answer arrives.
   await expectReads(() => {
@@ -208,7 +209,7 @@ async function settingsReads() {
   await settle();
   answer(`GET ${plans}`, new Versioned(304, null, etag));
   await open("#settings/github", [plans, "/api/plans/merge-freeze", "/api/lessons/pulls", "/api/deps/pulls",
-    "/api/repo-accounts", "/api/inbox/repos", branches]);
+    "/api/repo-accounts", "/api/inbox/repos", "/api/approval-messages", "/api/settings/history", branches]);
   assert.equal(requests.findLast((r) => r.path === plans).headers["If-None-Match"], etag);
   assert.equal($("#plan-merge-state").textContent, "Off");
   assert.equal($("#plan-merge-error").textContent, "");

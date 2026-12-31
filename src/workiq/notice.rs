@@ -25,6 +25,7 @@ use super::audit::{Audit, CallContext, Purpose};
 use super::changes::{self, Change};
 use super::client::{Client, ToolResult, WorkIqError};
 use super::document::number;
+use super::write_check::Answer;
 use super::{Endpoints, connect_at};
 use crate::profile::{Profile, WorkIqNotices};
 use crate::redact::redact;
@@ -145,25 +146,64 @@ pub fn change(setting: &WorkIqNotices, address: &str, sign_off: &SignOff) -> Cha
 
 fn message_change(setting: &WorkIqNotices, address: &str, subject: &str, content: &str) -> Change {
     match setting {
-        WorkIqNotices::Mail => Change {
-            tool: "do_action".to_owned(),
-            path: "/me/sendMail".to_owned(),
-            body: Some(json!({
-                "message": {
-                    "subject": subject,
-                    "body": { "contentType": "Text", "content": content },
-                    "toRecipients": [{ "emailAddress": { "address": address } }],
-                },
-                "saveToSentItems": false,
-            })),
-            if_match: None,
-        },
+        WorkIqNotices::Mail => mail(address, subject, "Text", content),
         WorkIqNotices::Teams { chat } => Change {
             tool: "create_entity".to_owned(),
             path: format!("/chats/{chat}/messages"),
             body: Some(json!({ "body": { "contentType": "text", "content": content } })),
             if_match: None,
         },
+    }
+}
+
+/// The change that mails `content`, whose content type is `kind` (`Text` or `HTML`), to
+/// `address` alone, not kept in Sent Items.
+fn mail(address: &str, subject: &str, kind: &str, content: &str) -> Change {
+    Change {
+        tool: "do_action".to_owned(),
+        path: "/me/sendMail".to_owned(),
+        body: Some(json!({
+            "message": {
+                "subject": subject,
+                "body": { "contentType": kind, "content": content },
+                "toRecipients": [{ "emailAddress": { "address": address } }],
+            },
+            "saveToSentItems": false,
+        })),
+        if_match: None,
+    }
+}
+
+/// Sends the test of the messages to code owners (see [`crate::approval_messages`]) with
+/// `client`: a mail of `html` to `address`, the account's own, and to no one else. It never
+/// goes where notices do, as a Teams chat can have other members. It is one call, audited with
+/// purpose `approval-message` and counted against the profile's budgets, and is never sent
+/// again. An error says why it wasn't sent, or that it may have been.
+pub(crate) async fn send_approval_test(
+    client: &Client,
+    address: &str,
+    subject: &str,
+    html: &str,
+) -> std::result::Result<(), Answer> {
+    if !address.contains('@') {
+        return Err(Answer::NotSent {
+            why: format!("the Work IQ account's address, {address:?}, isn't a mail address"),
+            fix: "sign in to Work IQ again with your account's address".to_owned(),
+        });
+    }
+    let change = mail(address, subject, "HTML", html);
+    changes::check(&change).map_err(|why| Answer::NotSent {
+        why: why.to_string(),
+        fix: "report it as a Proofkin bug".to_owned(),
+    })?;
+    let context = CallContext::local(Purpose::ApprovalMessage);
+    let own = "your mailbox's own settings";
+    match client
+        .call_tool_in(&context, &change.tool, change.arguments())
+        .await
+    {
+        Ok(sent) => Answer::failed(&change.tool, &sent, own).map_or(Ok(()), Err),
+        Err(error) => Err(Answer::of_error(&error, own)),
     }
 }
 

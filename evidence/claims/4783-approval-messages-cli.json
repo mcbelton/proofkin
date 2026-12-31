@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MESSAGES-CLI-4783",
+      "area": "integrations",
+      "claim": "proofkin repo notify shows a repository's messages to code owners with each value's origin and what limits them, also of a repository that only a connected peer has, which it learns from the running web UI. set changes only the values it is given and reset one value; its JSON is the web UI's API's, and it exits with 1 while messages are on but can't be sent. on, and set while messages that are on would go to another channel or start to mention the whole one, first says where and as whom they are posted, warns when people outside the organization can read the channel, and saves only after a yes. --project changes each of a project's repositories or none. on, set, off, reset and test are refused for a digital worker and where Proofkin marks a process as a model's: what Copilot, Claude and Codex run, their sessions' MCP servers, those Proofkin starts itself, and a task's checks. A model's shell command that names one of them, with the mark removed or in a terminal it made, is refused before it runs. on, set and reset are refused without a terminal too, as in a hook or an MCP server. test sends one mail, to the owner's own address, and saves nothing. Tested with the Work IQ fakes and with the owner's answer given by the test: no test types it at a real terminal, and code that runs as the owner outside a sandbox isn't stopped by any of this.",
+      "tests": [
+        "ui::repo_notify_shows_the_apis_values_and_without_a_terminal_only_turns_messages_off",
+        "ui::repo_notify_changes_and_tests_nothing_for_a_model_or_a_digital_worker",
+        "ui::repo_notify_test_mails_the_owner_alone_and_saves_nothing",
+        "ui::repo_notify_knows_a_connected_peers_repository_from_the_running_web_ui",
+        "bin::repo_notify::repo_notify_takes_each_value_only_where_it_belongs",
+        "bin::repo_notify::set_changes_only_what_it_is_given_and_reset_one_value_in_the_apis_words",
+        "bin::repo_notify::messages_reach_more_people_only_once_the_owner_said_yes_to_whom_and_as_whom",
+        "bin::repo_notify::a_projects_repositories_get_messages_all_or_none",
+        "lib::llm::bridge::the_bridge_marks_the_commands_of_its_models",
+        "lib::llm::copilot::cli::a_copilot_client_runs_the_chosen_cli_signed_in_only_as_the_agents_account",
+        "lib::llm::copilot::permissions::an_mcp_server_of_a_models_session_is_marked_as_a_models",
+        "lib::mcp_client::a_local_server_is_marked_as_a_models_whatever_its_own_settings_say",
+        "lib::evidence::a_checks_commands_are_marked_as_a_models",
+        "lib::llm::policy::a_models_shell_cant_run_what_only_the_owner_may_about_messages_to_code_owners",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    }
+  ]
+}

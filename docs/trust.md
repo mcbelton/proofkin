@@ -945,9 +945,10 @@ follow-up's turns, but only if the label policy allows it
 
 - **A change to a setting is recorded, and can be taken back**
   ([#2622](https://github.com/mcbelton/proofkin/issues/2622)). For handler policies, stand-in
-  settings and instructions, and allowlists, the change history records who made each change
-  (you, a peer by its name, or Proofkin), when, where from (web UI, CLI, peer or automatic) and
-  the value before and after, and shows it as *Changed by you yesterday, 09:00 · web UI*. It is
+  settings and instructions, messages to code owners, and allowlists, the change history records
+  who made each change (you, a peer by its name, or Proofkin), when, where from (web UI, CLI,
+  peer or automatic) and the value before and after, and shows it as *Changed by you yesterday,
+  09:00 · web UI*. It is
   kept in the profile's owner-only `settings-history.json`, never sent to peers or a model. It
   keeps the last 20 changes per setting, with no time limit, and drops older ones, so it is not
   a complete audit: the older changes of a setting that is changed often are gone. **Restore
@@ -961,6 +962,46 @@ follow-up's turns, but only if the label policy allows it
   keepalive. **Revoke all others** ends every session but this device's, which stays signed in
   ([remote access devices](settings.md#remote-access-devices),
   [Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)).
+
+## Asking code owners in a Teams channel
+
+([#4783](https://github.com/mcbelton/proofkin/issues/4783), part 1.) A repository can be set
+to tell the people who can approve its pull requests in a Teams channel
+([settings](pull-request-steps.md#asking-code-owners-for-approval-4783)). This version keeps
+the settings and sends a test message to the owner only; pull request steps don't post yet.
+
+- **Off by default.** With nothing set, nothing is sent. *On* needs a channel.
+- **Only the owner, at this machine, changes it.** `proofkin repo notify on`, `set`, `off`,
+  `reset` and `test`, and Settings › Merging and **Restore previous value** in the owner's web
+  UI, are the only ways. A plan, a model's step, a peer, an MCP tool or a file in a repository
+  can't turn it on or change a channel:
+  - What a model runs and a task's checks carry the mark `PROOFKIN_MODEL_SHELL`: a model's shell,
+    its session's MCP servers and those Proofkin starts itself among them. The commands are
+    refused there, and a model's shell command that names one is refused before it runs. `on`,
+    `set` and `reset` also need a terminal to ask on, which a check, a repository's hook and an
+    MCP server don't have.
+  - No peer request, plan option or MCP tool of Proofkin's leads to it. The web UI takes a
+    change only with its access token, from a page open at this machine.
+  - A file in the repository is never read for it, since it would let anyone who can push choose
+    where messages go in the owner's name.
+
+  These are guards, not a hard boundary: code that runs unsandboxed as you could change your
+  files itself, [as with a protected repository's releases](#releasing-a-protected-repository).
+- **It is kept in the owner's profile on the boss** (`approval-messages.json`, owner-only), per
+  repository (host, owner and name), not in the repository, not for the whole profile and not as
+  a project setting.
+- **What reaches more is agreed to first.** Turning it on, another channel while it is on, and
+  mentioning the whole channel say where and as whom messages are posted and who sees them, after
+  a check that the account may post in the channel and is a member of it. A channel that people
+  outside the organization can read, or may, is warned of there, before anything is saved. The
+  server saves only exactly what the owner agreed to: what changed since is asked anew. Each
+  change is in the [change history](settings.md#the-change-history), and a restore asks the same.
+- **The test message goes to the owner only**, never to the channel. The channel check
+  (`proofkin workiq check-writes --channel`) is the one real post, made by the owner's own
+  command; no plan step, test or worker posts in a real channel. Both go through the audited
+  Work IQ client and count against its budgets.
+- **The tenant's policy still applies.** Work IQ's policy allows no changes by default; a
+  refusal is a decision, and is told as such.
 
 ## Known limits
 

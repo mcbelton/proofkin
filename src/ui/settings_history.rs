@@ -1,16 +1,18 @@
 //! The web UI's API for the settings history (#2622, see [`crate::settings_history`]): each
 //! change to the Inbox handlers' policies, the stand-in's settings and instructions, chat
-//! memory and the allowlist, with who made it, when and from where, and Restore previous value.
+//! memory, the messages to code owners and the allowlist, with who made it, when and from
+//! where, and Restore previous value.
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{FromRequest, Query, Request, State};
 use axum::http::StatusCode;
 use iroh::EndpointId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::peers::{ShellConsentNeeded, check_repo_grant, granted_shares, trust_edit_error};
-use super::{ApiError, AppState, ConfirmAsYou, bad_request, internal};
+use super::{ApiError, AppState, ConfirmAsYou, bad_request, internal, is_local_request};
+use crate::approval_messages::settings::{ApprovalMessages, HISTORY_KEY};
 use crate::chats::Conversations;
 use crate::inbox::actions::{builtin, handlers};
 use crate::profile::Profile;
@@ -48,6 +50,7 @@ fn listed(profile: &Profile, only: Option<&str>) -> Result<Value, ApiError> {
     );
     current.extend(trust.setting_values());
     current.extend(handlers::Handlers::load(profile).map_err(failed)?.values());
+    current.extend(ApprovalMessages::load(profile).map_err(failed)?.values());
     // A change that still holds is listed as not restorable all the same where its restore
     // would be refused, saying why.
     Ok(history.to_json_checked(&current, only, |setting, change| {
@@ -100,6 +103,10 @@ pub(super) struct RestoreBody {
     /// commands here.
     #[serde(default)]
     allow_shell: bool,
+    /// For messages to code owners: what the owner agreed to, as the `agree` of the answer
+    /// before said it.
+    #[serde(default)]
+    agreed: Vec<String>,
 }
 
 /// `POST /api/settings/history/restore {setting, change}`: sets the value `setting` had before
@@ -107,14 +114,38 @@ pub(super) struct RestoreBody {
 /// a restore of it; answers the setting's history then. Refused with 409, changing nothing,
 /// when the setting no longer holds the value that change set, and 404 when the history no
 /// longer has that change. A peer's grants are checked as the allowlist's Change… checks
-/// them.
+/// them, and messages to code owners are restored only by the owner at this machine, once
+/// their channel is checked and the owner agreed to messages that reach more, as they are
+/// changed.
 pub(super) async fn restore(
     State(s): State<AppState>,
-    Json(body): Json<RestoreBody>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let local = is_local_request(&s, &req);
+    let Json(body) = Json::<RestoreBody>::from_request(req, &())
+        .await
+        .map_err(|e| (e.status(), Json(json!({ "error": e.body_text() }))))?;
+    restored(s, local, body).await
+}
+
+/// What [`restore`] does with `body`, asked at this machine or not (`local`).
+pub(super) async fn restored(
+    s: AppState,
+    local: bool,
+    body: RestoreBody,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let setting = body.setting.trim().to_owned();
-    if matches!(setting.as_str(), "chat.memory_model" | "chat.memory_chars") {
+    if setting.starts_with(HISTORY_KEY) {
+        use super::approval_messages::{asks_first, connections, owner_here};
+
+        let profile = owner_here(&s, local)?;
+        let (connections, origin) = (connections(&s, &profile)?, Origin::web_ui());
+        let (id, agreed) = (body.change, &body.agreed);
+        crate::approval_messages::restore(&profile, &connections, &setting, id, origin, agreed)
+            .await
+            .map_err(|e| asks_first(&e).unwrap_or_else(|| not_restored(e)))?;
+    } else if matches!(setting.as_str(), "chat.memory_model" | "chat.memory_chars") {
         restore_chat(&s, &profile, &setting, body.change).await?;
     } else if setting.starts_with("standin.") {
         crate::standin::history::restore(&profile, &setting, body.change, Origin::web_ui())

@@ -417,17 +417,28 @@ function profilesWordRefusal(words) {
   return null;
 }
 
-/** Whether a command (in lower case) names the program and allows releases of a protected
- * repository (#4742), as allows_protected_release in src/llm/policy.rs finds it. */
-function allowsProtectedRelease(lower) {
+/** Why a command (in lower case) is refused that only the profile's owner may run, or null: one that
+ * allows releases of a protected repository (#4742), changes or tests the messages to code owners,
+ * or posts in a Teams channel to check it (#4783), as owners_command in src/llm/policy.rs finds it. */
+function ownersCommand(lower) {
   // One search or one commit only names a command in its words (only_quotes there).
   const quotes = /^\s*(?:(?:rg|grep)(?:\.exe)?|git(?:\.exe)?\s+commit)\s/.test(lower);
-  if (quotes && !/[;|&`$()<>\n\r]/.test(lower)) return false;
+  if (quotes && !/[;|&`$()<>\n\r]/.test(lower)) return null;
   const said = lower.replace(/['"`^\\]/g, "");
   const words = said.split(/[\s;|&()<>,={}]+/);
-  const program = (name) => words.some((word) => word.replace(/\.exe$/, "").endsWith(name));
-  return said.includes("allow-protected") && words.includes("release") && words.includes("auto")
-    && (program("proofkin") || (program("cargo") && words.includes("run")));
+  const word = (...wanted) => wanted.some((one) => words.includes(one));
+  const program = (name) => words.some((one) => one.replace(/\.exe$/, "").endsWith(name));
+  if (!program("proofkin") && !(program("cargo") && word("run"))) return null;
+  if (said.includes("allow-protected") && word("release") && word("auto")) {
+    return "only a boss's owner may allow releases of a protected repository, not a model";
+  }
+  if (word("repo") && word("notify") && word("on", "set", "off", "reset", "test")) {
+    return "only the profile's owner may change or test messages to code owners, not a model";
+  }
+  if (word("check-writes") && word("--channel")) {
+    return "only the profile's owner may post in a Teams channel to check it, not a model";
+  }
+  return null;
 }
 
 /** Best-effort scan of a shell command (same rules as Workspace::check_command); not a sandbox. */
@@ -435,9 +446,8 @@ export function commandRefusal(cwd, text) {
   if (typeof text !== "string" || !text) return "missing command";
   const lower = text.toLowerCase();
   if (lower.includes("://")) return "shell commands may not access URLs";
-  if (allowsProtectedRelease(lower)) {
-    return "only a boss's owner may allow releases of a protected repository, not a model";
-  }
+  const owners = ownersCommand(lower);
+  if (owners) return owners;
   const tokens = text.split(/[\s'"`;|&()<>,={}]+/).filter(Boolean);
   // Every word as written, options and switches too: the shell may build what comes before a
   // `.proofkin` in it. Before the home folder's names, so that a command that names both is

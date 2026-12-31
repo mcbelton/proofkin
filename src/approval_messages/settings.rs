@@ -1,0 +1,1215 @@
+//! Each repository's settings for messages that ask code owners for approval:
+//! `approval-messages.json` in the owner's profile on the boss, owner-only. Nothing is read
+//! from a file in a repository, so what a pull request changes can't turn them on.
+//!
+//! They are the repository's own, by its host, owner and name: one name can be on two hosts.
+//! A repository has three, each with its [`Origin`] and its own Reset, and each change is
+//! recorded in the settings history (see [`crate::settings_history`]):
+//!
+//! - whether messages are sent (by default off), which needs a channel;
+//! - the one Teams channel they go to (by default none);
+//! - whether they mention the whole channel (by default not).
+//!
+//! What a repository's settings come to is its [`Effective`] value: they, and what limits them:
+//! where the repository is connected, the tenant's Work IQ policy and Work IQ's budgets. The
+//! most restrictive wins, and it is named.
+//!
+//! Every repository the boss's pull request steps can work on is listed, also one that only a
+//! worker's folder is connected to (see [`Connections`]). One that is connected nowhere any
+//! more keeps its settings, but sends nothing.
+
+use std::path::PathBuf;
+
+use anyhow::{Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::agent::PeerInfo;
+use crate::github::RepoStore;
+use crate::inbox::repos::{ChannelRef, Invalid};
+use crate::overrides::{Level, Origin, Parent};
+use crate::profile::Profile;
+use crate::project::Named;
+use crate::repo_account::RepoRef;
+use crate::repo_settings::same_repo;
+use crate::settings_history::{self, Values};
+use crate::shares::ShareInfo;
+use crate::store::FileLock;
+use crate::workiq::audit::Audit;
+
+/// The settings' file in the profile's folder.
+pub const FILE: &str = "approval-messages.json";
+/// What the settings history's keys of these settings start with.
+pub const HISTORY_KEY: &str = "approval_messages.";
+
+/// One of a repository's settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    On,
+    Channel,
+    MentionChannel,
+}
+
+impl Setting {
+    pub const ALL: [Self; 3] = [Self::On, Self::Channel, Self::MentionChannel];
+
+    /// Its name, as the file, the settings history and an [`Invalid`] value name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Channel => "channel",
+            Self::MentionChannel => "mention_channel",
+        }
+    }
+}
+
+/// A repository's settings, each none while the owner hasn't set it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoMessages {
+    #[serde(flatten)]
+    pub repo: RepoRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<ChannelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mention_channel: Option<bool>,
+    /// Settings a newer release wrote, kept as they are.
+    #[serde(flatten)]
+    newer: Map<String, Value>,
+}
+
+impl RepoMessages {
+    /// `repo`'s settings before the owner set any.
+    pub fn new(repo: RepoRef) -> Self {
+        Self {
+            repo,
+            on: None,
+            channel: None,
+            mention_channel: None,
+            newer: Map::new(),
+        }
+    }
+
+    /// Whether the owner turned its messages on. Whether any is sent is its [`Effective`]
+    /// value's to say.
+    pub fn on(&self) -> bool {
+        self.on.unwrap_or(false)
+    }
+
+    pub fn channel(&self) -> Option<&ChannelRef> {
+        self.channel.as_ref()
+    }
+
+    /// Whether its messages mention the whole channel.
+    pub fn mention_channel(&self) -> bool {
+        self.mention_channel.unwrap_or(false)
+    }
+
+    /// `setting`'s own value, null while it isn't set.
+    fn own(&self, setting: Setting) -> Value {
+        match setting {
+            Setting::On => json!(self.on),
+            Setting::Channel => json!(self.channel),
+            Setting::MentionChannel => json!(self.mention_channel),
+        }
+    }
+
+    /// Where `setting`'s value comes from: set for this repository, or its default, which its
+    /// Reset gives it.
+    pub fn origin(&self, setting: Setting) -> Origin {
+        let default = match setting {
+            Setting::On | Setting::MentionChannel => json!(false),
+            Setting::Channel => Value::Null,
+        };
+        let own = self.own(setting);
+        let set_at = (!own.is_null()).then_some(Level::Repository);
+        let value = if own.is_null() { default.clone() } else { own };
+        Origin::of(value, default, set_at, Parent::Default)
+    }
+
+    /// Each setting with where its value comes from.
+    pub fn origins(&self) -> Vec<(Setting, Origin)> {
+        Setting::ALL
+            .into_iter()
+            .map(|setting| (setting, self.origin(setting)))
+            .collect()
+    }
+
+    /// Whether nothing is set.
+    fn is_empty(&self) -> bool {
+        self.newer.is_empty() && Setting::ALL.iter().all(|s| self.own(*s).is_null())
+    }
+
+    /// Makes `change`, then checks what it makes. On an error, nothing changed.
+    fn apply(&mut self, change: Change) -> Result<()> {
+        let mut next = self.clone();
+        if let Some(on) = change.on {
+            next.on = on;
+        }
+        if let Some(channel) = change.channel {
+            next.channel = channel.map(ChannelRef::trimmed);
+        }
+        if let Some(mention) = change.mention_channel {
+            next.mention_channel = mention;
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        let Some(channel) = &self.channel else {
+            if self.on() {
+                return Err(invalid(
+                    Setting::Channel,
+                    "messages to code owners need a Teams channel while they are on: choose \
+                     one, or turn them off",
+                ));
+            }
+            return Ok(());
+        };
+        channel
+            .validate()
+            .map_err(|e| invalid(Setting::Channel, format!("{e:#}")))?;
+        let no_id = |id: &Option<String>| id.as_ref().is_none_or(String::is_empty);
+        if no_id(&channel.channel_id) && (channel.channel.is_empty() || channel.team.is_empty()) {
+            return Err(invalid(
+                Setting::Channel,
+                "a Teams channel needs its team's name and its own (team/channel), or its ID",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// An [`Invalid`] error in `setting`.
+fn invalid(setting: Setting, why: impl Into<String>) -> anyhow::Error {
+    Invalid {
+        field: setting.name(),
+        why: why.into(),
+    }
+    .into()
+}
+
+/// A change to a repository's settings: each given is set, or reset by `Some(None)`; the
+/// others stay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Change {
+    pub on: Option<Option<bool>>,
+    pub channel: Option<Option<ChannelRef>>,
+    pub mention_channel: Option<Option<bool>>,
+}
+
+impl Change {
+    /// The Reset of `setting` alone.
+    pub fn reset(setting: Setting) -> Self {
+        let mut change = Self::default();
+        match setting {
+            Setting::On => change.on = Some(None),
+            Setting::Channel => change.channel = Some(None),
+            Setting::MentionChannel => change.mention_channel = Some(None),
+        }
+        change
+    }
+
+    /// The change that gives `setting` the value the settings history kept of it; null resets
+    /// it.
+    pub(super) fn to_kept(setting: Setting, value: &Value) -> Result<Self> {
+        let value = value.clone();
+        let mut change = Self::default();
+        match setting {
+            Setting::On => change.on = Some(serde_json::from_value(value)?),
+            Setting::Channel => change.channel = Some(serde_json::from_value(value)?),
+            Setting::MentionChannel => {
+                change.mention_channel = Some(serde_json::from_value(value)?);
+            }
+        }
+        Ok(change)
+    }
+}
+
+/// The repositories' settings, as their file keeps them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalMessages {
+    #[serde(default)]
+    repos: Vec<RepoMessages>,
+    /// What a newer release wrote beside them, kept as it is.
+    #[serde(flatten)]
+    newer: Map<String, Value>,
+}
+
+impl ApprovalMessages {
+    /// Where `profile` keeps them.
+    pub fn path(profile: &Profile) -> PathBuf {
+        profile.dir.join(FILE)
+    }
+
+    /// `profile`'s settings: none when it has none yet.
+    pub fn load(profile: &Profile) -> Result<Self> {
+        crate::inbox::read(&Self::path(profile))
+    }
+
+    /// `repo`'s settings: nothing set when the owner set none.
+    pub fn of(&self, repo: &RepoRef) -> RepoMessages {
+        self.repos
+            .iter()
+            .find(|settings| same_repo(&settings.repo, repo))
+            .cloned()
+            .unwrap_or_else(|| RepoMessages::new(repo.clone()))
+    }
+
+    /// The repository `text` names (`HOST/SLUG`, or a slug on github.com alone), in any case,
+    /// among those with settings and those `connections` has a folder of.
+    pub fn named(&self, connections: &Connections, text: &str) -> Result<RepoRef> {
+        let text = text.trim();
+        let set = self.repos.iter().map(|settings| &settings.repo);
+        let connected = connections.folders.iter().map(|folder| &folder.repo);
+        set.chain(connected)
+            .find(|repo| {
+                repo.to_string().eq_ignore_ascii_case(text)
+                    || (repo.host.eq_ignore_ascii_case("github.com")
+                        && repo.slug.eq_ignore_ascii_case(text))
+            })
+            .cloned()
+            .ok_or_else(|| anyhow!("“{text}”: {}", not_connected(&connections.offline)))
+    }
+
+    /// The repositories `text` names in any form a project takes (`owner/name`, with its host or
+    /// as a URL), by name, among those with settings and those `connections` has a folder of:
+    /// more than one when it names no host and several have it.
+    pub fn matching(&self, connections: &Connections, text: &str) -> Vec<RepoRef> {
+        let wanted = Named::saved(text.trim());
+        let set = self.repos.iter().map(|settings| &settings.repo);
+        let connected = connections.folders.iter().map(|folder| &folder.repo);
+        let mut found: Vec<RepoRef> = Vec::new();
+        for repo in set.chain(connected) {
+            if wanted.is(Some(&repo.host), &repo.slug) && !found.iter().any(|r| same_repo(r, repo))
+            {
+                found.push(repo.clone());
+            }
+        }
+        found.sort_by_key(ToString::to_string);
+        found
+    }
+
+    /// The one repository of [`Self::matching`]; a name on several hosts is refused without
+    /// its host.
+    pub fn find(&self, connections: &Connections, text: &str) -> Result<RepoRef> {
+        let mut found = self.matching(connections, text);
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => bail!("“{text}”: {}", not_connected(&connections.offline)),
+            _ => {
+                let names: Vec<String> = found.iter().map(ToString::to_string).collect();
+                bail!(
+                    "“{text}” is on several hosts: name it with its host, as {}",
+                    names.join(" or ")
+                )
+            }
+        }
+    }
+
+    /// What `change` would make of the settings of `repo`, saving nothing. `repo` must have
+    /// settings already or be one that `connections` has a folder of.
+    pub fn planned(
+        &self,
+        connections: &Connections,
+        repo: &RepoRef,
+        change: Change,
+    ) -> Result<RepoMessages> {
+        let mut settings = self.of(repo);
+        let known = !settings.is_empty();
+        if let (false, Place::NotConnected { offline }) = (known, connections.place(repo)) {
+            bail!("{repo}: {}", not_connected(&offline));
+        }
+        settings.apply(change)?;
+        Ok(settings)
+    }
+
+    /// Each value set, as the settings history records it, under
+    /// `approval_messages.HOST/SLUG.NAME`, its repository in lower case.
+    pub fn values(&self) -> Values {
+        self.repos
+            .iter()
+            .flat_map(|settings| {
+                let repo = settings.repo.to_string().to_ascii_lowercase();
+                Setting::ALL.into_iter().map(move |setting| {
+                    let key = format!("{HISTORY_KEY}{repo}.{}", setting.name());
+                    (key, settings.own(setting))
+                })
+            })
+            .filter(|(_, value)| !value.is_null())
+            .collect()
+    }
+
+    /// Every repository `connections` has a folder of for pull request steps, and every one
+    /// with settings, by name, each with what its settings come to with `workiq`.
+    pub fn listed(&self, connections: &Connections, workiq: &WorkIq) -> Vec<Listed> {
+        let mut repos: Vec<RepoRef> = self.repos.iter().map(|s| s.repo.clone()).collect();
+        for folder in connections.folders.iter().filter(|f| f.pull_requests) {
+            if !repos.iter().any(|repo| same_repo(repo, &folder.repo)) {
+                repos.push(folder.repo.clone());
+            }
+        }
+        repos.sort_by_key(|repo| repo.to_string().to_ascii_lowercase());
+        repos
+            .into_iter()
+            .map(|repo| Listed::of(self.of(&repo), connections, workiq))
+            .collect()
+    }
+}
+
+/// Refuses a digital worker: the settings are its owner's.
+pub fn owners_only(profile: &Profile) -> Result<()> {
+    if let Some(owner) = &profile.config.owner {
+        bail!(
+            "'{}' is a digital worker of '{owner}': messages to code owners are set on '{owner}'",
+            profile.name
+        );
+    }
+    Ok(())
+}
+
+/// Makes each of `changes` to the settings of its repository in `profile`, all or none, only if
+/// `may` accepts the settings as they are saved then, under their lock. It records them in the
+/// settings history as made by `origin`, and returns the settings. A repository must have
+/// settings already or be one that `connections` has a folder of. On an error, nothing
+/// changed. Only [`super::Prepared::save`] calls it, after the owner's checks.
+pub(super) fn set_all_if(
+    profile: &Profile,
+    connections: &Connections,
+    changes: Vec<(RepoRef, Change)>,
+    origin: &settings_history::Origin,
+    may: impl FnOnce(&ApprovalMessages) -> Result<()>,
+) -> Result<Vec<RepoMessages>> {
+    owners_only(profile)?;
+    let path = ApprovalMessages::path(profile);
+    let _lock = FileLock::acquire(&path)?;
+    let mut all: ApprovalMessages = crate::inbox::read(&path)?;
+    may(&all)?;
+    let before = all.clone();
+    let mut set = Vec::with_capacity(changes.len());
+    for (repo, change) in changes {
+        let settings = all.planned(connections, &repo, change)?;
+        all.repos.retain(|other| !same_repo(&other.repo, &repo));
+        if !settings.is_empty() {
+            all.repos.push(settings.clone());
+            all.repos
+                .sort_by_key(|settings| settings.repo.to_string().to_ascii_lowercase());
+        }
+        set.push(settings);
+    }
+    if all != before {
+        crate::inbox::write(&path, &all)?;
+        settings_history::record(&profile.dir, origin, &before.values(), &all.values());
+    }
+    Ok(set)
+}
+
+/// A folder connected to a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    pub repo: RepoRef,
+    /// The agent that has it: this profile, a digital worker of it, or a peer.
+    pub agent: String,
+    /// Whether it takes pull request steps.
+    pub pull_requests: bool,
+}
+
+/// The folders the boss knows to be connected to repositories.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Connections {
+    pub folders: Vec<Folder>,
+    /// The allowlisted peers that are offline, whose folders aren't known now.
+    pub offline: Vec<String>,
+}
+
+impl Connections {
+    /// The folders of `profile` and its digital workers on this machine, as they recorded
+    /// them, and those that the connected `peers` say they share with it.
+    pub fn of(profile: &Profile, peers: &[PeerInfo]) -> Result<Self> {
+        let mut folders = recorded(profile)?;
+        for worker in crate::workers::workers_of(profile)? {
+            folders.extend(recorded(&worker)?);
+        }
+        for peer in peers {
+            folders.extend(peer.shares.iter().filter_map(|share| shared(peer, share)));
+        }
+        let workers = crate::trust::Own::of(profile).peers;
+        let offline = profile
+            .trust()?
+            .peers
+            .into_iter()
+            .filter(|known| !peers.iter().any(|peer| peer.id == known.id))
+            .filter(|known| !workers.contains(&known.id))
+            .map(|known| known.name)
+            .collect();
+        Ok(Self { folders, offline })
+    }
+
+    /// Where `repo` is connected.
+    pub fn place(&self, repo: &RepoRef) -> Place {
+        let mut agents: Vec<String> = self
+            .folders
+            .iter()
+            .filter(|folder| same_repo(&folder.repo, repo))
+            .map(|folder| folder.agent.clone())
+            .collect();
+        agents.sort();
+        agents.dedup();
+        if agents.is_empty() {
+            Place::NotConnected {
+                offline: self.offline.clone(),
+            }
+        } else {
+            Place::Connected { agents }
+        }
+    }
+}
+
+/// The folders `profile` linked to repositories.
+fn recorded(profile: &Profile) -> Result<Vec<Folder>> {
+    let shares = profile.shares()?;
+    let linked = RepoStore::load(&profile.repos_path())?.repos;
+    Ok(linked
+        .into_iter()
+        .map(|linked| Folder {
+            pull_requests: shares.get(&linked.name).is_some_and(|share| {
+                share.path == linked.path && share.worktrees && share.pull_requests
+            }),
+            repo: RepoRef {
+                host: linked.host.to_ascii_lowercase(),
+                slug: linked.slug,
+            },
+            agent: profile.name.clone(),
+        })
+        .collect())
+}
+
+/// The folder `share` of `peer`, if it is connected to a repository.
+fn shared(peer: &PeerInfo, share: &ShareInfo) -> Option<Folder> {
+    let (host, slug) = share.repo_parts()?;
+    Some(Folder {
+        repo: RepoRef {
+            host: host.to_ascii_lowercase(),
+            slug: slug.to_owned(),
+        },
+        agent: peer.name.clone(),
+        pull_requests: share.pull_requests,
+    })
+}
+
+/// Where a repository is connected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// These agents have a folder of it.
+    Connected { agents: Vec<String> },
+    /// No agent the boss can ask has a folder of it. A peer that is `offline` may have one;
+    /// with none offline, it is connected nowhere any more.
+    NotConnected { offline: Vec<String> },
+}
+
+/// A repository, as the settings list it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub settings: RepoMessages,
+    pub place: Place,
+    pub effective: Effective,
+}
+
+impl Listed {
+    /// `settings` with where their repository is connected and what they come to.
+    pub fn of(settings: RepoMessages, connections: &Connections, workiq: &WorkIq) -> Self {
+        let place = connections.place(&settings.repo);
+        Self {
+            effective: Effective::of(&settings, &place, workiq),
+            settings,
+            place,
+        }
+    }
+
+    /// Whether its messages are on, but something stops them.
+    pub fn stopped(&self) -> bool {
+        self.settings.on() && !self.effective.sends
+    }
+
+    /// It in lines: what its settings come to, each value with where it comes from, where the
+    /// repository is connected, and what else limits it.
+    pub fn describe(&self) -> String {
+        let settings = &self.settings;
+        let switch = |on| if on { "on" } else { "off" }.to_owned();
+        let mut text = format!("{}: {}\n", settings.repo, self.effective.shown);
+        for (setting, origin) in settings.origins() {
+            let value = match setting {
+                Setting::On => switch(settings.on()),
+                Setting::Channel => settings
+                    .channel()
+                    .map_or_else(|| "none".to_owned(), ChannelRef::describe),
+                Setting::MentionChannel => switch(settings.mention_channel()),
+            };
+            let name = setting.name().replace('_', "-");
+            text += &format!("  {name}: {value} ({})\n", origin.shown);
+        }
+        if let Place::Connected { agents } = &self.place {
+            text += &format!("  connected on: {}\n", agents.join(", "));
+        }
+        // While they are on, what they come to names the first.
+        let named = usize::from(settings.on());
+        for limit in self.effective.limits.iter().skip(named) {
+            text += &format!("  limited by: {}\n", limit.describe());
+        }
+        text
+    }
+
+    /// It as JSON: each value with its origin, where the repository is connected, whether its
+    /// messages are sent and what limits them.
+    pub fn to_json(&self) -> Value {
+        let settings = &self.settings;
+        let origins: Map<String, Value> = settings
+            .origins()
+            .into_iter()
+            .map(|(setting, origin)| (setting.name().to_owned(), json!(origin)))
+            .collect();
+        let (agents, offline): (&[String], &[String]) = match &self.place {
+            Place::Connected { agents } => (agents, &[]),
+            Place::NotConnected { offline } => (&[], offline),
+        };
+        let limits: Vec<String> = self.effective.limits.iter().map(Limit::describe).collect();
+        json!({
+            "repo": settings.repo.to_string(),
+            "on": settings.on(),
+            "channel": settings.channel(),
+            "channel_shown": settings.channel().map(ChannelRef::describe),
+            "mention_channel": settings.mention_channel(),
+            "origins": origins,
+            "agents": agents,
+            "offline": offline,
+            "sends": self.effective.sends,
+            "limits": limits,
+            "shown": self.effective.shown,
+        })
+    }
+}
+
+/// Whether the tenant's Work IQ policy allows messages in Teams channels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Policy {
+    /// No message was tried yet: only a real one tells.
+    #[default]
+    NotKnown,
+    Allowed,
+    /// It refused the last message: a decision, not a failure to try again.
+    Denied,
+}
+
+/// What a budget of Work IQ calls is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Per {
+    Day,
+    Run,
+}
+
+/// One of a profile's budgets of Work IQ calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Budget {
+    pub per: Per,
+    pub profile: String,
+    pub calls: u32,
+    pub left: u32,
+}
+
+impl Budget {
+    /// What is left of it, or how to raise it once it is used up.
+    pub fn describe(&self) -> String {
+        let Self {
+            profile,
+            calls,
+            left,
+            ..
+        } = self;
+        match (self.per, left) {
+            (Per::Day, 0) => format!(
+                "the daily Work IQ budget of {calls} calls is used up: raise it with `proofkin \
+                 workiq budget --per-day <calls> --profile {profile}`, or wait until tomorrow"
+            ),
+            (Per::Run, 0) => format!(
+                "the Work IQ budget of {calls} calls per run is used up: raise it with `proofkin \
+                 workiq budget --per-run <calls> --profile {profile}`"
+            ),
+            (Per::Day, _) => format!("{left} of the {calls} Work IQ calls a day are left today"),
+            (Per::Run, _) => format!("{left} of the {calls} Work IQ calls a run may make are left"),
+        }
+    }
+}
+
+/// What Work IQ lets a profile send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkIq {
+    /// Why it has no Work IQ account to send with, if it has none.
+    pub no_account: Option<String>,
+    pub policy: Policy,
+    pub budgets: Vec<Budget>,
+}
+
+impl WorkIq {
+    /// What it lets `profile` send now, in the run `run` if one is given, with what is known
+    /// of the tenant's `policy`. Outside a run, only the day's budget counts the calls.
+    pub fn of(profile: &Profile, run: Option<&str>, policy: Policy) -> Self {
+        let audit = Audit::for_profile(profile);
+        let used = audit.usage(run);
+        let budget = |per, calls: u32, used| Budget {
+            per,
+            profile: profile.name.clone(),
+            calls,
+            left: calls.saturating_sub(used),
+        };
+        let mut budgets = vec![budget(Per::Day, audit.budget().per_day(), used.today)];
+        if let Some(calls) = used.run {
+            budgets.push(budget(Per::Run, audit.budget().per_run(), calls));
+        }
+        Self {
+            no_account: profile.workiq_account().err().map(|e| format!("{e:#}")),
+            policy,
+            budgets,
+        }
+    }
+
+    /// The budget with the fewest calls left.
+    fn tightest(&self) -> Option<&Budget> {
+        self.budgets.iter().min_by_key(|budget| budget.left)
+    }
+}
+
+/// Something that stops a repository's messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Limit {
+    NotConnected { offline: Vec<String> },
+    NoChannel,
+    NoAccount(String),
+    Policy,
+    Budget(Budget),
+}
+
+impl Limit {
+    /// It in words, with who can change it.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::NotConnected { offline } => not_connected(offline),
+            Self::NoChannel => "no Teams channel is set".to_owned(),
+            Self::NoAccount(why) => why.clone(),
+            Self::Policy => "the tenant's Work IQ policy doesn't allow messages in Teams \
+                             channels: an admin can change it in the Microsoft 365 admin center \
+                             (Agents, Tools, Work IQ MCP); it takes up to 24 hours to apply"
+                .to_owned(),
+            Self::Budget(budget) => budget.describe(),
+        }
+    }
+}
+
+/// Why a repository that isn't connected sends nothing, naming the peers that are `offline`.
+fn not_connected(offline: &[String]) -> String {
+    if offline.is_empty() {
+        return "it isn't connected on this machine or any peer's: connect it first".to_owned();
+    }
+    format!(
+        "no connected peer has a folder of it now; these are offline and may have one: {}",
+        offline.join(", ")
+    )
+}
+
+/// What a repository's settings come to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effective {
+    /// Whether its messages are sent: they are on, and nothing stops them.
+    pub sends: bool,
+    /// What stops them, or would once they are on: first what holds longest.
+    pub limits: Vec<Limit>,
+    /// It in words, with what limits it.
+    pub shown: String,
+}
+
+impl Effective {
+    /// What `settings` come to for a repository at `place`, with what `workiq` allows.
+    pub fn of(settings: &RepoMessages, place: &Place, workiq: &WorkIq) -> Self {
+        let mut limits = Vec::new();
+        if let Place::NotConnected { offline } = place {
+            limits.push(Limit::NotConnected {
+                offline: offline.clone(),
+            });
+        }
+        if settings.on() && settings.channel().is_none() {
+            limits.push(Limit::NoChannel);
+        }
+        limits.extend(workiq.no_account.clone().map(Limit::NoAccount));
+        if workiq.policy == Policy::Denied {
+            limits.push(Limit::Policy);
+        }
+        let tightest = workiq.tightest();
+        limits.extend(
+            tightest
+                .filter(|budget| budget.left == 0)
+                .cloned()
+                .map(Limit::Budget),
+        );
+        let shown = match (settings.on(), limits.first(), settings.channel()) {
+            (false, ..) => "Off: nothing is sent".to_owned(),
+            (true, Some(limit), _) => format!("On, but nothing is sent: {}", limit.describe()),
+            (true, None, channel) => {
+                let to = channel.map(ChannelRef::describe).unwrap_or_default();
+                let mut shown = format!("On, in {to}");
+                if let Some(budget) = tightest {
+                    shown.push_str(&format!(": {}", budget.describe()));
+                }
+                if workiq.policy == Policy::NotKnown {
+                    shown.push_str(
+                        "; whether the tenant's Work IQ policy allows it isn't known until the \
+                         first message",
+                    );
+                }
+                shown
+            }
+        };
+        Self {
+            sends: settings.on() && limits.is_empty(),
+            limits,
+            shown,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::tests::peer;
+    use crate::settings_history::{By, History, Via};
+
+    const GHE: &str = "corp.ghe.com";
+
+    fn repo(host: &str, slug: &str) -> RepoRef {
+        RepoRef {
+            host: host.into(),
+            slug: slug.into(),
+        }
+    }
+
+    fn channel(team: &str, channel: &str) -> ChannelRef {
+        ChannelRef {
+            team: team.into(),
+            channel: channel.into(),
+            ..ChannelRef::default()
+        }
+    }
+
+    fn turn_on(team: &str) -> Change {
+        Change {
+            on: Some(Some(true)),
+            channel: Some(Some(channel(team, "Reviews"))),
+            ..Change::default()
+        }
+    }
+
+    /// The boss's profile in `dir`, with no folder of its own.
+    fn boss(dir: &tempfile::TempDir) -> Profile {
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        std::fs::create_dir_all(&profile.dir).unwrap();
+        profile
+    }
+
+    /// The folders of `repos` that the worker dev has.
+    fn on_dev(profile: &Profile, repos: &[&str]) -> Connections {
+        let folders: Vec<(&str, &str)> = repos.iter().map(|repo| ("app", *repo)).collect();
+        Connections::of(profile, &[peer("dev", &folders)]).unwrap()
+    }
+
+    /// `change` as [`set_all_if`] makes it, without the owner's checks.
+    fn change(
+        profile: &Profile,
+        connections: &Connections,
+        repo: &RepoRef,
+        change: Change,
+    ) -> Result<RepoMessages> {
+        let origin = settings_history::Origin::cli();
+        let changes = vec![(repo.clone(), change)];
+        let mut set = set_all_if(profile, connections, changes, &origin, |_| Ok(()))?;
+        Ok(set.remove(0))
+    }
+
+    /// Work IQ with an account, `day` calls left today and `run` in the run.
+    fn workiq(policy: Policy, day: u32, run: u32) -> WorkIq {
+        let budget = |per, calls, left| Budget {
+            per,
+            profile: "boss".into(),
+            calls,
+            left,
+        };
+        WorkIq {
+            no_account: None,
+            policy,
+            budgets: vec![budget(Per::Day, 200, day), budget(Per::Run, 25, run)],
+        }
+    }
+
+    #[test]
+    fn the_same_name_on_two_hosts_has_settings_of_its_own_on_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = boss(&dir);
+        let connections = on_dev(&boss, &["github.com/acme/web", "corp.ghe.com/acme/web"]);
+        let (public, ghe) = (repo("github.com", "acme/web"), repo(GHE, "acme/web"));
+        change(&boss, &connections, &ghe, turn_on("Web")).unwrap();
+
+        let saved = ApprovalMessages::load(&boss).unwrap();
+        assert!(saved.of(&ghe).on());
+        assert_eq!(saved.of(&public), RepoMessages::new(public.clone()));
+
+        // One repository in any case, as GitHub has it.
+        let typed = repo("Corp.GHE.com", "Acme/Web");
+        change(&boss, &connections, &typed, turn_on("Platform")).unwrap();
+        change(&boss, &connections, &public, turn_on("Open source")).unwrap();
+        let saved = ApprovalMessages::load(&boss).unwrap();
+        let team = |repo| saved.of(repo).channel().unwrap().team.clone();
+        assert_eq!(team(&ghe), "Platform");
+        assert_eq!(team(&public), "Open source");
+        let listed = saved.listed(&connections, &workiq(Policy::Allowed, 9, 9));
+        assert_eq!(listed.len(), 2, "{listed:?}");
+    }
+
+    #[test]
+    fn a_repository_only_a_workers_folder_is_connected_to_is_listed_and_takes_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = boss(&dir);
+        let mut dev = peer("dev", &[("app", "acme/web"), ("docs", "acme/docs")]);
+        // No pull request step works in this folder.
+        dev.shares[1].pull_requests = false;
+        let connections = Connections::of(&boss, &[dev]).unwrap();
+        let web = repo("github.com", "acme/web");
+
+        let workiq = workiq(Policy::Allowed, 9, 9);
+        let listed = ApprovalMessages::default().listed(&connections, &workiq);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].settings, RepoMessages::new(web.clone()));
+        let agents = vec!["dev".to_owned()];
+        assert_eq!(listed[0].place, Place::Connected { agents });
+        // Nothing is set, so nothing is sent.
+        assert!(!listed[0].effective.sends);
+        assert_eq!(listed[0].effective.shown, "Off: nothing is sent");
+
+        change(&boss, &connections, &web, turn_on("Web")).unwrap();
+        let listed = ApprovalMessages::load(&boss)
+            .unwrap()
+            .listed(&connections, &workiq);
+        assert!(listed[0].effective.sends, "{listed:?}");
+    }
+
+    #[test]
+    fn a_repository_the_boss_or_its_offline_digital_worker_linked_stays_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = boss(&dir);
+        let mut worker = Profile::open_in(dir.path(), "builder").unwrap();
+        worker.config.owner = Some("boss".into());
+        worker.save().unwrap();
+        for (profile, slug) in [(&boss, "acme/web"), (&worker, "acme/api")] {
+            let store = RepoStore {
+                repos: vec![crate::github::Repo {
+                    name: "app".into(),
+                    slug: slug.into(),
+                    host: "github.com".into(),
+                    path: "app".into(),
+                    branch: "main".into(),
+                }],
+            };
+            store.save(&profile.repos_path()).unwrap();
+        }
+        let connections = Connections::of(&boss, &[]).unwrap();
+        let place = |slug| connections.place(&repo("github.com", slug));
+        let on = |agent: &str| Place::Connected {
+            agents: vec![agent.to_owned()],
+        };
+        assert_eq!(place("acme/web"), on("boss"));
+        assert_eq!(place("acme/api"), on("builder"));
+
+        // The settings are the owner's, never a digital worker's.
+        let refused = change(
+            &worker,
+            &connections,
+            &repo("github.com", "acme/api"),
+            turn_on("Web"),
+        );
+        assert!(refused.unwrap_err().to_string().contains("set on 'boss'"));
+    }
+
+    #[test]
+    fn a_repository_connected_nowhere_any_more_keeps_its_settings_and_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = boss(&dir);
+        let web = repo("github.com", "acme/web");
+        let set = change(&boss, &on_dev(&boss, &["acme/web"]), &web, turn_on("Web")).unwrap();
+
+        let nowhere = Connections::of(&boss, &[]).unwrap();
+        let saved = ApprovalMessages::load(&boss).unwrap();
+        let workiq = workiq(Policy::Allowed, 9, 9);
+        let listed = saved.listed(&nowhere, &workiq);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].settings, set);
+        assert_eq!(listed[0].place, Place::NotConnected { offline: vec![] });
+        assert!(!listed[0].effective.sends);
+        let shown = &listed[0].effective.shown;
+        assert!(shown.contains("isn't connected"), "{shown}");
+
+        // A peer that is offline may still have it, so it isn't said to be connected nowhere.
+        let away = Connections {
+            offline: vec!["dev".into()],
+            ..Connections::default()
+        };
+        let effective = saved.listed(&away, &workiq).remove(0).effective;
+        assert!(!effective.sends);
+        assert!(
+            effective.shown.ends_with("may have one: dev"),
+            "{effective:?}"
+        );
+
+        // It can still be turned off, but one that was never set or connected takes nothing.
+        let off = Change {
+            on: Some(Some(false)),
+            ..Change::default()
+        };
+        assert!(!change(&boss, &nowhere, &web, off.clone()).unwrap().on());
+        let typo = repo("github.com", "acme/wbe");
+        let refused = change(&boss, &nowhere, &typo, off).unwrap_err();
+        assert!(
+            refused.to_string().contains("connect it first"),
+            "{refused}"
+        );
+    }
+
+    /// Nothing a plan says or a peer sends is one of these settings: a plan has no header for
+    /// them, a peer no message, and what a peer says of its folder beside its repository only
+    /// lists that repository, off.
+    #[test]
+    fn nothing_a_plan_says_or_a_peer_sends_turns_messages_on_or_names_their_channel() {
+        use crate::plan::Plan;
+        use crate::protocol::Message;
+
+        let mut sent = json!({
+            "repo": "acme/web", "on": true, "channel": channel("Web", "Reviews"), "agreed": [],
+        });
+        for kind in ["approval_messages", "repo_notify"] {
+            sent["type"] = json!(kind);
+            let read: Message = serde_json::from_value(sent.clone()).unwrap();
+            assert_eq!(read, Message::Unknown, "{kind}");
+        }
+        let step = "fix @dev:app Fix the parser";
+        assert!(Plan::parse(step).is_ok());
+        for header in [
+            "notify: on",
+            "approval-messages: on",
+            "channel: Web/Reviews",
+        ] {
+            let plan = Plan::parse(&format!("{header}\n{step}"));
+            assert!(plan.is_err(), "{header}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let boss = boss(&dir);
+        let mut dev = peer("dev", &[("app", "acme/web")]);
+        let mut share = json!(dev.shares[0]);
+        for (name, value) in sent.as_object().unwrap() {
+            share[name] = value.clone();
+        }
+        dev.shares[0] = serde_json::from_value(share).unwrap();
+        let connections = Connections::of(&boss, &[dev]).unwrap();
+        let saved = ApprovalMessages::load(&boss).unwrap();
+        let listed = saved.listed(&connections, &workiq(Policy::Allowed, 9, 9));
+        let web = RepoMessages::new(repo("github.com", "acme/web"));
+        assert_eq!(listed[0].settings, web);
+        assert!(!ApprovalMessages::path(&boss).exists());
+    }
+
+    #[test]
+    fn an_invalid_value_changes_nothing_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = boss(&dir);
+        let connections = on_dev(&boss, &["acme/web"]);
+        let web = repo("github.com", "acme/web");
+        let refused = |with: Change, why: &str| {
+            let before = std::fs::read_to_string(ApprovalMessages::path(&boss)).ok();
+            let history = History::load(&History::path(&boss.dir)).unwrap();
+            let error = change(&boss, &connections, &web, with).unwrap_err();
+            assert_eq!(Invalid::field_of(&error), Some("channel"), "{error:#}");
+            assert!(error.to_string().contains(why), "{error:#}");
+            let after = std::fs::read_to_string(ApprovalMessages::path(&boss)).ok();
+            assert_eq!(after, before);
+            assert_eq!(History::load(&History::path(&boss.dir)).unwrap(), history);
+        };
+        let to = |channel| Change {
+            channel: Some(Some(channel)),
+            mention_channel: Some(Some(true)),
+            ..Change::default()
+        };
+        let on = Change {
+            on: Some(Some(true)),
+            ..Change::default()
+        };
+        refused(on, "need a Teams channel");
+        refused(to(channel("Web", " ")), "its name or its ID");
+        refused(to(channel("Web", "Re\nviews")), "isn't a Teams");
+        refused(to(channel("", "Reviews")), "its team's name");
+        let blank_id = ChannelRef {
+            channel_id: Some(" ".into()),
+            ..ChannelRef::default()
+        };
+        refused(to(blank_id), "or its ID");
+
+        change(&boss, &connections, &web, turn_on(" Web ")).unwrap();
+        refused(Change::reset(Setting::Channel), "turn them off");
+        let saved = ApprovalMessages::load(&boss).unwrap().of(&web);
+        assert_eq!(saved.channel(), Some(&channel("Web", "Reviews")));
+
+        // A channel's ID alone is enough.
+        let id = ChannelRef {
+            channel_id: Some("19:reviews@thread.tacv2".into()),
+            ..ChannelRef::default()
+        };
+        change(&boss, &connections, &web, to(id)).unwrap();
+    }
+
+    #[test]
+    fn each_value_has_its_origin_and_its_own_reset_and_each_change_is_in_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = boss(&dir);
+        let connections = on_dev(&boss, &["corp.ghe.com/Acme/web.app"]);
+        let web = repo(GHE, "Acme/web.app");
+        let shown = |settings: &RepoMessages| -> Vec<String> {
+            let origins = settings.origins().into_iter();
+            origins.map(|(_, origin)| origin.shown).collect()
+        };
+        let unset = ["Default: off", "Default: none", "Default: off"];
+        assert_eq!(shown(&RepoMessages::new(web.clone())), unset);
+
+        let mut all = turn_on("Web");
+        all.mention_channel = Some(Some(false));
+        let set = change(&boss, &connections, &web, all).unwrap();
+        assert_eq!(shown(&set), ["Set for this repository"; 3]);
+        // Set to its default: its own, but not modified.
+        assert!(set.origin(Setting::On).modified);
+        assert!(!set.origin(Setting::MentionChannel).modified);
+
+        let reset = |setting| change(&boss, &connections, &web, Change::reset(setting)).unwrap();
+        let off = reset(Setting::On);
+        assert!(!off.on());
+        assert_eq!(off.channel(), set.channel());
+        assert_eq!(shown(&off)[0], "Default: off");
+        assert_eq!(shown(&off)[1..], shown(&set)[1..]);
+        reset(Setting::Channel);
+        assert_eq!(shown(&reset(Setting::MentionChannel)), unset);
+        // Resetting what isn't set changes nothing.
+        reset(Setting::On);
+        assert_eq!(
+            ApprovalMessages::load(&boss).unwrap(),
+            ApprovalMessages::default()
+        );
+
+        let history = History::load(&History::path(&boss.dir)).unwrap();
+        let key = "approval_messages.corp.ghe.com/acme/web.app.on";
+        let changes = history.changes(key);
+        let values: Vec<_> = changes.iter().map(|c| (&c.before, &c.after)).collect();
+        assert_eq!(
+            values,
+            [(&Value::Null, &json!(true)), (&json!(true), &Value::Null)]
+        );
+        assert_eq!((&changes[0].by, changes[0].via), (&By::Owner, Via::Cli));
+        assert_eq!(history.settings.len(), 3, "{history:?}");
+        let label = &history.to_json(&Values::new(), Some(key))["settings"][0]["label"];
+        assert_eq!(
+            label,
+            "Messages to code owners of corp.ghe.com/acme/web.app: on or off"
+        );
+    }
+
+    #[test]
+    fn the_most_restrictive_of_the_policy_and_the_budgets_wins_and_is_named() {
+        let mut settings = RepoMessages::new(repo("github.com", "acme/web"));
+        settings.apply(turn_on("Web")).unwrap();
+        let place = Place::Connected {
+            agents: vec!["dev".into()],
+        };
+        let of = |workiq: &WorkIq| Effective::of(&settings, &place, workiq);
+
+        // Nothing stops it: the budget with the fewest calls left is the one named.
+        let day = of(&workiq(Policy::Allowed, 3, 20));
+        assert!(day.sends && day.limits.is_empty());
+        assert_eq!(
+            day.shown,
+            "On, in Web/Reviews: 3 of the 200 Work IQ calls a day are left today"
+        );
+        let run = of(&workiq(Policy::NotKnown, 100, 20));
+        assert!(run.sends);
+        assert!(run.shown.contains("20 of the 25"), "{}", run.shown);
+        assert!(run.shown.contains("isn't known until"), "{}", run.shown);
+
+        // Either budget used up stops it, whatever the other has left.
+        for (day, run, named) in [(0, 20, "--per-day"), (100, 0, "--per-run")] {
+            let effective = of(&workiq(Policy::Allowed, day, run));
+            assert!(!effective.sends);
+            assert!(effective.shown.contains(named), "{}", effective.shown);
+        }
+
+        // A budget is back tomorrow, the policy isn't: it is named first.
+        let denied = of(&workiq(Policy::Denied, 0, 20));
+        assert!(!denied.sends);
+        assert_eq!(denied.limits.len(), 2);
+        assert!(denied.shown.contains("an admin can change it"));
+
+        let no_account = WorkIq {
+            no_account: Some("Work IQ is not signed in".into()),
+            ..workiq(Policy::Allowed, 9, 9)
+        };
+        assert!(!of(&no_account).sends);
+    }
+
+    #[test]
+    fn the_budgets_are_the_profiles_and_count_the_calls_it_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut boss = boss(&dir);
+        boss.config.workiq_budget = Some(crate::profile::WorkIqBudget {
+            calls_per_day: Some(2),
+            calls_per_run: Some(1),
+        });
+        let context =
+            crate::workiq::audit::CallContext::local(crate::workiq::audit::Purpose::Notice {
+                run: Some("r1".into()),
+                step: None,
+            });
+        let audit = Audit::for_profile(&boss);
+        drop(audit.begin(&context, "create_entity", &json!({})).unwrap());
+        let left = |run| -> Vec<u32> {
+            let workiq = WorkIq::of(&boss, run, Policy::NotKnown);
+            assert!(workiq.no_account.is_some());
+            workiq.budgets.iter().map(|budget| budget.left).collect()
+        };
+        assert_eq!(left(Some("r1")), [1, 0]);
+        assert_eq!(left(Some("r2")), [1, 1]);
+        // What is sent outside a run, as the settings list it, no run's budget limits.
+        assert_eq!(left(None), [1]);
+    }
+
+    #[test]
+    fn a_change_keeps_what_a_newer_release_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = boss(&dir);
+        let web = repo("github.com", "acme/web");
+        let saved = json!({
+            "repos": [{ "host": "github.com", "slug": "acme/web", "mail": ["ada@example.com"] }],
+            "working_hours": "9-17",
+        });
+        let path = ApprovalMessages::path(&boss);
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let connections = on_dev(&boss, &["acme/web"]);
+        change(&boss, &connections, &web, turn_on("Web")).unwrap();
+        let off = change(&boss, &connections, &web, Change::reset(Setting::On)).unwrap();
+        assert!(!off.on());
+        change(&boss, &connections, &web, Change::reset(Setting::Channel)).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after, saved);
+    }
+}

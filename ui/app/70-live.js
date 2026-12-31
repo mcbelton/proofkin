@@ -411,6 +411,7 @@ function settingReaders() {
   if (typeof loadDevices === "function") reads.devices = loadDevices;
   if (typeof loadDraftDefaults === "function") reads["draft-defaults"] = loadDraftDefaults;
   if (typeof loadSettingsHistory === "function") reads.history = loadSettingsHistory;
+  if (typeof loadApprovalMessages === "function") reads["approval-messages"] = loadApprovalMessages;
   return reads;
 }
 
@@ -951,6 +952,7 @@ function initSettingsControls() {
   $("#tracker-dialog").addEventListener("close", () => $("#tracker-btn").focus({ preventScroll: true }));
   $("#workiq-dialog").addEventListener("close", () => focusWorkiq("sign-in"));
   $("#workiq-budget-dialog").addEventListener("close", () => focusWorkiq("budget"));
+  $("#workiq-channel-dialog").addEventListener("close", workiqChannelClosed);
   $("#share-tasks-dialog").addEventListener("close", () => focusShareTasks(taskLimitFolder));
   $("#link-repo-btn").addEventListener("click", openRepoDialog);
   $("#new-repo-btn").addEventListener("click", openRepoNewDialog);
@@ -1149,6 +1151,12 @@ function init() {
     for (const id of ["#workiq-per-day", "#workiq-per-run"]) {
       $(id).addEventListener("input", (e) => e.target.removeAttribute("aria-invalid"));
     }
+  });
+  onDialogReady("#workiq-channel-dialog", () => {
+    $("#workiq-channel-form").addEventListener("submit", showWorkiqChannel);
+    $("#workiq-channel-name").addEventListener("input", workiqChannelEdited);
+    $("#workiq-channel-post").addEventListener("click", postWorkiqChannel);
+    $("#workiq-channel-cancel").addEventListener("click", () => $("#workiq-channel-dialog").close());
   });
   onDialogReady("#peer-limits-dialog", () => {
     $("#peer-limits-form").addEventListener("submit", submitPeerLimits);
@@ -1355,12 +1363,12 @@ function init() {
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
     "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#backlog-dialog", "#backlog-settings-dialog", "#backlog-item-dialog",
-    "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#kb-new-dialog", "#kb-edit-dialog", "#kb-import-dialog",
+    "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#workiq-channel-dialog", "#kb-new-dialog", "#kb-edit-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#capacity-apply-dialog", "#peer-caps-dialog", "#checks-run-dialog", "#chat-memory-model-dialog", "#chat-memory-chars-dialog",
     "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog", "#owner-merge-dialog",
-    "#mark-handled-dialog", "#reply-address-dialog", "#activity-dialog", "#settings-history-dialog", "#worker-view-dialog"]) guardDialog($(id));
+    "#mark-handled-dialog", "#reply-address-dialog", "#activity-dialog", "#settings-history-dialog", "#approval-messages-dialog", "#worker-view-dialog"]) guardDialog($(id));
   initDevelop();
   wireComposerFrame();
   initPlanEditorPage();

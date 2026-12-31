@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MESSAGE-TEXT",
+      "area": "work-iq",
+      "claim": "The message that asks code owners for an approval is made from facts alone, as Teams HTML with its mentions and as plain text that says the same. It always has the repository, each pull request's number, title, link, what changes, checks and comments, the approval still needed and for which folders, who can give it and who asks: a missing one, or a link that isn't the pull request's own, stops it with an error that names it. A pull request's title and description arrive as plain text, cut and redacted, without links, mentions or working markup, and what changes leaves out code blocks, diffs and logs that it recognizes, or is the title when the description says nothing of the change. A stack is listed in the order to approve it, at most 5 people are named for a pull request, only confirmed people are mentioned, each once, and the whole channel only when chosen. One message holds at most 10 pull requests.",
+      "tests": [
+        "lib::approval_messages::message::the_sample_reads_the_same_in_teams_and_as_plain_text",
+        "lib::approval_messages::message::a_title_with_a_link_a_mention_and_markup_arrives_as_plain_text",
+        "lib::approval_messages::message::a_secret_or_a_link_split_by_hidden_characters_is_still_taken_out",
+        "lib::approval_messages::message::a_very_long_title_is_cut",
+        "lib::approval_messages::message::ten_long_pull_requests_fit_in_one_message_and_an_eleventh_is_refused",
+        "lib::approval_messages::message::each_missing_detail_stops_the_message_and_is_named",
+        "lib::approval_messages::message::a_stack_is_listed_in_the_order_to_approve_it",
+        "lib::approval_messages::message::at_most_five_people_are_named_and_each_confirmed_one_is_mentioned_once",
+        "lib::approval_messages::message::the_whole_channel_is_mentioned_only_when_chosen",
+        "lib::approval_messages::message::what_changes_is_the_summary_without_code_diffs_logs_or_links",
+        "lib::approval_messages::message::a_description_that_says_nothing_of_the_change_gives_the_title",
+        "lib::approval_messages::message::each_policy_and_state_is_said_in_words"
+      ]
+    }
+  ]
+}

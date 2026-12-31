@@ -170,7 +170,7 @@ pub(crate) fn mcp_servers(
                     tools,
                     command: command.clone(),
                     args: s.args.clone(),
-                    env: s.env.clone().into_iter().collect(),
+                    env: s.session_env().into_iter().collect(),
                     timeout: s.timeout_secs.and_then(millis),
                     ..Default::default()
                 }),
@@ -1149,6 +1149,23 @@ mod tests {
         assert_eq!(config["mcp-browser"]["env"]["TOKEN"], "t");
         assert_eq!(config["mcp-docs"]["type"], "sse");
         assert_eq!(config["mcp-docs"]["tools"], json!(["*"]));
+    }
+
+    /// #4783: an MCP server that a model's session starts, Copilot's or Claude's, is marked as a
+    /// model's whatever its own variables say, so that a command only the owner may run refuses
+    /// to run there (see [`crate::profile::run_by_a_model`]).
+    #[test]
+    fn an_mcp_server_of_a_models_session_is_marked_as_a_models() {
+        use crate::profile::MODEL_SHELL_VAR;
+
+        let mut tickets = McpServer::local("npx", vec![]);
+        tickets.env.insert(MODEL_SHELL_VAR.into(), String::new());
+        let claudes = tickets.to_json();
+        let mcp = BTreeMap::from([("tickets".to_owned(), tickets)]);
+        let copilots = serde_json::to_value(mcp_servers(&mcp)).unwrap();
+        for env in [&copilots["mcp-tickets"]["env"], &claudes["env"]] {
+            assert_eq!(env[MODEL_SHELL_VAR], "1", "{env}");
+        }
     }
 
     /// tests/fixtures/args_mcp.mjs as a running MCP server, recording the calls it receives

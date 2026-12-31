@@ -1423,11 +1423,8 @@ impl Workspace {
         if lower.contains("://") {
             return Some("shell commands may not access URLs".into());
         }
-        if allows_protected_release(&lower) {
-            return Some(
-                "only a boss's owner may allow releases of a protected repository, not a model"
-                    .into(),
-            );
+        if let Some(why) = owners_command(&lower) {
+            return Some(why.into());
         }
         let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
         // Each word with where it starts in the text, a slice of it.
@@ -1770,15 +1767,16 @@ fn same_file(named: &str, file: &str) -> bool {
     }
 }
 
-/// Whether a command (in lower case) allows releases of a protected repository (#4742), which
-/// only the boss's owner may, in a terminal of their own. It must name the program too, so that
-/// a search or a commit message with the option's words still runs, and one with the whole
-/// command does too when it runs nothing else ([`only_quotes`]).
-/// [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan doesn't see. `bridge/index.mjs` has
-/// the same check.
-fn allows_protected_release(lower: &str) -> bool {
+/// Why a command (in lower case) is refused that only the profile's owner may run, in a terminal
+/// of their own, or `None`: one that allows releases of a protected repository (#4742), changes
+/// or tests the messages to code owners, or posts in a Teams channel to check it (#4783). It
+/// must name the program too, so that a search or a commit message with the command's words
+/// still runs, and one with the whole command does too when it runs nothing else
+/// ([`only_quotes`]). [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan doesn't see.
+/// `bridge/index.mjs` has the same check.
+fn owners_command(lower: &str) -> Option<&'static str> {
     if only_quotes(lower) {
-        return false;
+        return None;
     }
     let said = lower.replace(['\'', '"', '`', '^', '\\'], "");
     let words: Vec<&str> = said
@@ -1791,10 +1789,22 @@ fn allows_protected_release(lower: &str) -> bool {
             .iter()
             .any(|w| w.strip_suffix(".exe").unwrap_or(w).ends_with(name))
     };
-    said.contains("allow-protected")
-        && word("release")
-        && word("auto")
-        && (program("proofkin") || (program("cargo") && word("run")))
+    if !program("proofkin") && !(program("cargo") && word("run")) {
+        return None;
+    }
+    if said.contains("allow-protected") && word("release") && word("auto") {
+        return Some(
+            "only a boss's owner may allow releases of a protected repository, not a model",
+        );
+    }
+    let changes = ["on", "set", "off", "reset", "test"];
+    if word("repo") && word("notify") && changes.into_iter().any(word) {
+        return Some(
+            "only the profile's owner may change or test messages to code owners, not a model",
+        );
+    }
+    (word("check-writes") && word("--channel"))
+        .then_some("only the profile's owner may post in a Teams channel to check it, not a model")
 }
 
 /// Whether a command (in lower case) is one search or one commit, which only names a command in
@@ -2405,6 +2415,46 @@ pub(crate) mod tests {
             "cd ~".to_owned(),
         ] {
             assert!(w.check_command(&bad).is_some(), "{bad} should be refused");
+        }
+    }
+
+    /// #4783: a model could unset the mark its shell carries and fake a terminal, so its command
+    /// that changes or tests the messages to code owners, or posts in a channel to check it, is
+    /// refused before it runs. One that shows the settings, searches or commits still runs.
+    #[test]
+    fn a_models_shell_cant_run_what_only_the_owner_may_about_messages_to_code_owners() {
+        let (_ws, _outside, w) = setup();
+        for ok in [
+            "proofkin repo notify --repo app --json",
+            "cargo run -- repo notify --help",
+            "cargo test --locked --test ui repo_notify_test_mails_the_owner_alone",
+            "rg -n \"proofkin repo notify on --repo\" docs",
+            "git commit -m \"docs: explain proofkin repo notify set\"",
+            "proofkin workiq check-writes --account a@contoso.com --mail",
+        ] {
+            assert_eq!(w.check_command(ok), None, "{ok} should run");
+        }
+        let messages = "change or test messages to code owners";
+        let channel = "post in a Teams channel to check it";
+        for (bad, why) in [
+            ("proofkin repo notify on --repo app --channel A/B", messages),
+            (
+                r"target\debug\proofkin.exe repo notify --repo app set --channel=A/B",
+                messages,
+            ),
+            (
+                "env -u PROOFKIN_MODEL_SHELL script -qc \"cargo run -- repo notify reset on\" x",
+                messages,
+            ),
+            ("PROOFKIN Repo 'not'ify off --repo app", messages),
+            ("rg x; proofkin repo notify test --repo app", messages),
+            (
+                "proofkin workiq check-writes --account a@contoso.com --channel=A/B",
+                channel,
+            ),
+        ] {
+            let refused = w.check_command(bad).unwrap_or_default();
+            assert!(refused.contains(why), "{bad}: {refused:?}");
         }
     }
 

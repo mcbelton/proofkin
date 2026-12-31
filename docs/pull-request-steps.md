@@ -2032,3 +2032,47 @@ run's sign-offs on that work, the run named as where their records are, and its 
 approval first if the folder asks for that. It shows under **Tasks**, followed until it is
 merged (API: `POST /api/runs/<id>/pull-request` with
 `{"step": "...", "title": "...", "reviewers": "me, carol"}`).
+
+## Asking code owners for approval (#4783)
+
+When a repository's own rules need an approval from someone else, Proofkin is to tell the
+people who can give it, in a Teams channel, on top of GitHub's review request
+([#4783](https://github.com/mcbelton/proofkin/issues/4783)). This is built in parts, one
+pull request each. **This version has the first part: the settings and a test message. Pull
+request steps don't post anything yet**, so nothing is sent to a channel whatever is set.
+
+- **What it keeps.** Per repository, in the owner's profile on the boss and keyed by host,
+  owner and name (two repositories with the same name on two hosts have separate settings):
+
+  | Setting | Values | Default |
+  |---|---|---|
+  | Ask for approval | on, off | off |
+  | Teams channel | one `team/channel`, or its ID | none |
+  | Mention the whole channel | on, off | off |
+
+  *On* needs a channel. A repository that only a worker's folder is connected to can be set
+  too. One that isn't connected anywhere any more keeps its settings, is listed as such, and
+  sends nothing.
+- **Where to set it.** `proofkin repo notify on|set|off|reset|test --repo R`
+  ([Commands](commands.md#commands)), or in **Settings › Merging**, under **Ask code owners
+  for approval** (`#settings/merging/approval-messages`), where each repository has a row
+  with **Edit…** or **Set up…**. They show and change the same values.
+- **Origin, Reset and history.** Each value says where it comes from (*Default: off*, or *Set
+  for this repository*), has its own **Reset**, and is kept in the
+  [change history](settings.md#the-change-history). An invalid value changes nothing and says why.
+- **Reaching more asks first.** Turning it on, changing the channel while it is on, or
+  mentioning the whole channel, says what it does ("Pull requests in github.com/acme/shop will
+  post in Shop/Reviews as Dana Reyes (dana@contoso.com), without asking you about each"). It
+  comes after a check that the account is signed in to Work IQ, is a member of the channel and
+  may post in it, as far as can be told without posting, and it warns when people outside the
+  organization can read the channel. Turning it off, or no longer mentioning the whole channel,
+  applies at once.
+- **The test message.** `proofkin repo notify test --repo R`, or **Send a test to me** in the
+  dialog, sends a sample message to you only, never to the channel, with the values as typed,
+  before they are saved. Prove once that the tenant's Work IQ policy lets a post in the
+  channel through with
+  `proofkin workiq check-writes --account <you> --channel "<team>/<channel>" --profile P`
+  ([Work IQ](work-iq.md#checking-a-teams-channel)).
+- **What limits it.** The most restrictive wins: the tenant's Work IQ policy and Work IQ's
+  budgets, and the setting says what limits it. A plan can't turn it on or name a channel.
+- **Only the owner.** See [Trust](trust.md#asking-code-owners-in-a-teams-channel).
