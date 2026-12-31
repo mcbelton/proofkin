@@ -569,6 +569,16 @@ Visual Studio developer prompt and the model's sandbox reads the folders they na
 Studio and Windows Kits; otherwise it says what is missing. The agent finds them when it
 starts: after installing or updating Visual Studio, restart the agent.
 
+**A build script that downloads.** A model's shell has no network and can't read the user's
+cache folder, so a crate whose build script downloads something fails there. Proofkin's own
+repository had one: `copilot-sdk`, whose build script downloads the Copilot runtime. Builds of
+this repository don't download it, and so work in a model's shell once the crates are cached:
+`.cargo/config.toml` sets `COPILOT_SKIP_CLI_DOWNLOAD` for every build, inside the sandbox and
+outside it (issue #4914). Don't set it to another value in one environment: Cargo builds the
+crate again each time the value changes. Proofkin doesn't need that runtime: it starts the
+Copilot CLI that `COPILOT_CLI_PATH` names, else `copilot` on `PATH`, and without one says
+`Copilot CLI not found`.
+
 **Cargo doesn't start in a model's shell.** When a model reports that Cargo can't create
 `~\.rustup` or `~\.cargo`, the toolchain home may be a junction or symbolic link (into a Dev
 Drive, say). This also applies to a link in the path set by `RUSTUP_HOME` or `CARGO_HOME`.
