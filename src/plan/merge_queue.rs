@@ -87,8 +87,9 @@ pub struct Entry {
     /// passes to one before it, it may be tested with others again (#3041).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone_turn: bool,
-    /// Held while its repository's main is failing (#1879): it keeps its place, and the pull
-    /// requests after it take their turns, until it is released.
+    /// Held while its repository's main is failing (#1879), or while a release merges its
+    /// version bump (#4743): it keeps its place, and the pull requests after it take their
+    /// turns, until it is released.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
     /// What it waits for besides its turn, if anything (#3041); see [`Waits`].
@@ -128,7 +129,7 @@ impl Entry {
         self
     }
 
-    /// The entry, held while its repository's main is failing, or not (see [`Entry::held`]).
+    /// The entry, held or not (see [`Entry::held`]).
     pub fn with_held(mut self, held: bool) -> Self {
         self.held = held;
         self
@@ -144,7 +145,7 @@ impl Entry {
         self.run == run && self.step == step
     }
 
-    /// Whether it is in line for its turn: not held while main is failing (#1879), nor
+    /// Whether it is in line for its turn: not held (see [`Entry::held`]), nor
     /// stepped aside while it waits for anything but CI on its head (#3041). The others go
     /// before those that aren't.
     pub fn in_line(&self) -> bool {
@@ -1136,7 +1137,7 @@ impl Queues {
             let ci = entry.is_some_and(|entry| entry.waits == Some(Waits::Ci));
             match entry {
                 Some(entry) if entry.held => {
-                    return Err(format!("#{} is held: main is failing", member.number));
+                    return Err(format!("#{} is held", member.number));
                 }
                 Some(_) if first && ci && stage != Stage::Merging => {}
                 Some(_) if first && ci => {

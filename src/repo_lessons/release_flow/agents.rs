@@ -3,9 +3,15 @@
 //! held agent follows days later, while the next release may already be under way.
 
 use super::*;
+use crate::upgrade::deploys;
 
 /// How long an ask may go unanswered before the agent is asked again.
 const ANSWER: u64 = 60_000;
+
+/// How many requests in a row an agent may leave unanswered before it is asked less often, and
+/// how long the boss waits then.
+const MISSES: u32 = 3;
+const MISSED: u64 = 60 * 60 * 1000;
 
 /// How long after an agent refused it is asked again.
 const REFUSED: u64 = 6 * 60 * 60 * 1000;
@@ -37,6 +43,15 @@ pub(crate) enum Stands {
         at_ms: u64,
     },
     Upgrading(String),
+    /// Another process upgrades its install, as it answered: it may be asked again soon.
+    TryAgain,
+}
+
+/// Why an agent refused, and when.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct Refusal {
+    why: String,
+    at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -73,6 +88,16 @@ struct Upgrade {
     /// Saved before the boss asks it, so that a restart doesn't ask it twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked_ms: Option<u64>,
+    /// How many requests in a row it hasn't answered.
+    #[serde(default, skip_serializing_if = "none_missed")]
+    missed: u32,
+    /// Its answer to the last request: the boss's own feed keeps only the latest entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<Refusal>,
+}
+
+fn none_missed(missed: &u32) -> bool {
+    *missed == 0
 }
 
 impl Upgrade {
@@ -139,29 +164,55 @@ impl Agents {
                 now: Now::NotAsked,
                 why: None,
                 asked_ms: None,
+                missed: 0,
+                refused: None,
             });
             agent.name = seen.name;
             if agent.now == Now::Upgraded || seen.version.is_some_and(|v| Some(v) >= wanted) {
                 agent.set(Now::Upgraded, None);
+                (agent.missed, agent.refused) = (0, None);
                 list.push(agent);
                 continue;
             }
             let since = |at: u64| now_ms.saturating_sub(at);
             let mut ask = false;
-            match seen.stands {
+            if !matches!(seen.stands, Stands::Free | Stands::OnHold(_)) {
+                agent.missed = 0;
+            }
+            let asked = agent.asked_ms.unwrap_or(0);
+            let stands = match (seen.stands, &agent.refused) {
+                (Stands::Free, Some(refused)) if refused.at_ms >= asked => Stands::Refused {
+                    why: refused.why.clone(),
+                    at_ms: refused.at_ms,
+                },
+                (stands, _) => stands,
+            };
+            match stands {
                 Stands::Away(why) => agent.set(Now::Away, Some(why)),
                 Stands::Busy(why) => agent.set(Now::Busy, Some(why)),
                 Stands::OnHold(why) => agent.set(Now::OnHold, Some(why)),
                 Stands::Upgrading(why) => agent.set(Now::Upgrading, Some(why)),
                 Stands::Refused { why, at_ms } => {
-                    agent.set(Now::OnHold, Some(why));
-                    ask = since(at_ms.max(agent.asked_ms.unwrap_or(0))) >= REFUSED;
+                    let at_ms = at_ms.max(asked);
+                    ask = since(at_ms) >= REFUSED;
+                    agent.set(Now::OnHold, Some(why.clone()));
+                    agent.refused = Some(Refusal { why, at_ms });
                 }
-                Stands::Free if agent.asked_ms.is_some_and(|at| since(at) < ANSWER) => {
+                Stands::Free | Stands::TryAgain
+                    if agent.asked_ms.is_some_and(|at| since(at) < ANSWER) =>
+                {
                     let why = "asked, and hasn't answered yet".to_owned();
                     agent.set(Now::Upgrading, Some(why));
                 }
-                Stands::Free => {
+                Stands::Free if agent.missed >= MISSES && since(asked) < MISSED => {
+                    let why = format!(
+                        "it didn't answer {} requests, so the boss asks it again an hour after \
+                         the last",
+                        agent.missed
+                    );
+                    agent.set(Now::OnHold, Some(why));
+                }
+                Stands::Free | Stands::TryAgain => {
                     ask = true;
                     // Why the last ask wasn't allowed stays until one is.
                     if agent.now != Now::NotAsked || barred.is_some() {
@@ -215,7 +266,7 @@ pub(crate) fn refresh(profile: &Profile, repo: &Repo, boss: &dyn Boss) -> Result
     };
     let wanted: Version = before.version.parse()?;
     let barred = if store.release_auto.enabled {
-        not_running(repo, boss, wanted)
+        no_version(profile, repo, boss, wanted)
     } else {
         Some(OFF.to_owned())
     };
@@ -233,14 +284,22 @@ pub(crate) fn refresh(profile: &Profile, repo: &Repo, boss: &dyn Boss) -> Result
     Ok(due)
 }
 
-/// A boss can only ask for the version it runs itself: the `wanted` one, or a newer one that its
-/// owner installed.
-fn not_running(repo: &Repo, boss: &dyn Boss, wanted: Version) -> Option<String> {
-    match boss.running(repo) {
-        Ok(running) if running >= wanted => None,
-        Ok(running) => Some(format!("the boss runs v{running} now, not v{wanted}")),
-        Err(error) => Some(format!("{error:#}")),
-    }
+/// Why the boss has no version to ask for. It can only ask for the one it runs itself: the `wanted`
+/// one, or a newer one that its owner installed, or that the next release deployed. That one has
+/// to pass its check first, as the boss may still go back from it.
+fn no_version(profile: &Profile, repo: &Repo, boss: &dyn Boss, wanted: Version) -> Option<String> {
+    let checked = boss.running(repo).and_then(|running| {
+        ensure!(
+            running >= wanted,
+            "the boss runs v{running} now, not v{wanted}"
+        );
+        ensure!(
+            !deploys::unchecked(profile, running)?,
+            "the boss still has to check v{running}, which it runs now"
+        );
+        Ok(())
+    });
+    checked.err().map(|error| format!("{error:#}"))
 }
 
 /// Asks each of the `due` agents to upgrade, as the boss asks any peer: it installs the version
@@ -287,7 +346,7 @@ async fn reserve<G: GitHub>(
         let Some(agents) = &mut store.release_agents else {
             return Ok(false);
         };
-        if let Some(why) = not_running(repo, boss, agents.version.parse()?) {
+        if let Some(why) = no_version(profile, repo, boss, agents.version.parse()?) {
             bail!(why);
         }
         let agent = agents.list.iter_mut().find(|agent| agent.id == id);
@@ -295,6 +354,7 @@ async fn reserve<G: GitHub>(
             return Ok(false);
         };
         agent.asked_ms = Some(now_ms());
+        agent.missed += 1;
         agent.set(
             Now::Upgrading,
             Some("asked, and hasn't answered yet".to_owned()),

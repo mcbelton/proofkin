@@ -636,6 +636,23 @@ pub fn kept(profile_dir: &Path, repo: &Repo, version: &str) -> Result<Option<Str
     Ok(Prepared::read(profile_dir, repo)?.versions.remove(&tag))
 }
 
+/// Keeps the notes of `repo`'s release `from`, which stays unpublished, also for `to`, which takes
+/// its place: whether it did. Notes kept for `to` itself stay as they are.
+pub(crate) fn carry_over(profile_dir: &Path, repo: &Repo, from: &str, to: &str) -> Result<bool> {
+    let (from, to) = (version_tag(from)?, version_tag(to)?);
+    let due = |kept: &Prepared| {
+        let text = kept.versions.get(&from)?;
+        (!kept.versions.contains_key(&to)).then(|| text.clone())
+    };
+    if due(&Prepared::read(profile_dir, repo)?).is_none() {
+        return Ok(false);
+    }
+    Prepared::update(profile_dir, repo, |kept| match due(kept) {
+        Some(text) => kept.versions.insert(to.clone(), text).is_none(),
+        None => false,
+    })
+}
+
 /// The prepared `text` as it is published: as written, then a list of the pull requests of
 /// `groups` that it doesn't name, whose titles are escaped already. Fails when GitHub wouldn't
 /// take it all.

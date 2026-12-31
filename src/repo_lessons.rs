@@ -95,6 +95,10 @@ pub(crate) use proposals::{
     audit as audit_repo, decline_compaction, scheduled, tend_named, tend_scheduled,
     try_audit as try_audit_repo,
 };
+pub use release_flow::{
+    Answer as ReleaseAnswer, Confirm as ReleaseConfirm, pause as pause_release,
+    resume as resume_release,
+};
 pub(crate) use repair::request as repair_request;
 pub use repair::{
     AWAY as REPAIR_AWAY, Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES,

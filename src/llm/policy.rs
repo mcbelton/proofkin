@@ -1836,7 +1836,7 @@ fn owners_command(lower: &str) -> Option<&'static str> {
             .iter()
             .any(|w| w.strip_suffix(".exe").unwrap_or(w).ends_with(name))
     };
-    if !program("proofkin") && !(program("cargo") && word("run")) {
+    if !(program("proofkin") || (program("cargo") && word("run"))) {
         return None;
     }
     if said.contains("allow-protected") && word("release") && word("auto") {

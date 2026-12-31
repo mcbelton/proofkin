@@ -1,7 +1,7 @@
 use super::*;
 use proofkin::release_publish::Role;
-use proofkin::repo_lessons::By;
-use proofkin::repo_lessons::release_auto::{Change, Shown, Trigger, status};
+use proofkin::repo_lessons::release_auto::{Change, Shown, Trigger, check_pause, status};
+use proofkin::repo_lessons::{By, ReleaseAnswer, pause_release, resume_release};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum AutoSetting {
@@ -88,6 +88,34 @@ examples:
   proofkin release auto on --repo OWNER/REPO --allow-protected --profile boss
   proofkin release auto off --repo shop --profile boss")]
     Auto(AutoArgs),
+    /// Pause a linked repository's automatic release, at any stage before its tag. The boss
+    /// does nothing more for it until you resume it.
+    #[command(after_help = "\
+examples:
+  proofkin release pause --repo acme/shop --profile boss")]
+    Pause {
+        /// The linked repository: its folder name or owner/name.
+        #[arg(long)]
+        repo: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Resume a paused automatic release. If it is paused while something is being fixed, this
+    /// says what isn't fixed yet and asks first; the failed check must then run again.
+    #[command(after_help = "\
+examples:
+  proofkin release resume --repo acme/shop --profile boss
+  proofkin release resume --repo acme/shop --yes --profile boss")]
+    Resume {
+        /// The linked repository: its folder name or owner/name.
+        #[arg(long)]
+        repo: String,
+        /// Don't ask: go on without a fix that isn't in yet.
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
     /// Release notes: the pull requests merged into the default branch since the last
     /// release, each with its author and the issues it closed, grouped by the issues' kind
     /// labels (feature, enhancement, bug, documentation, task; else Other). Read with the
@@ -154,6 +182,22 @@ examples:
 pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
     match command {
         ReleaseCommand::Auto(args) => auto(args).await?,
+        ReleaseCommand::Pause { repo, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let repo = repo::linked_repo(&profile, &repo)?;
+            check_pause(&profile, &repo, "pause")?;
+            match pause_release(&profile, &repo, &owner(&profile)?, FROM)? {
+                ReleaseAnswer::Done(said) => println!("{said}"),
+                ReleaseAnswer::Refused(why) => bail!("nothing changed: {why}"),
+                ReleaseAnswer::Confirm(confirm) => bail!("nothing changed: {}", confirm.text),
+            }
+        }
+        ReleaseCommand::Resume { repo, yes, profile } => {
+            let profile = Profile::open(&profile.name)?;
+            let repo = repo::linked_repo(&profile, &repo)?;
+            check_pause(&profile, &repo, "resume")?;
+            resume(&profile, &repo, yes)?;
+        }
         ReleaseCommand::Notes {
             prepared: Some(command),
             ..
@@ -206,6 +250,43 @@ pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const FROM: &str = "the command line";
+
+fn owner(profile: &Profile) -> Result<By> {
+    Ok(By {
+        name: profile.name.clone(),
+        id: profile.identity()?.public().to_string(),
+    })
+}
+
+fn resume(profile: &Profile, repo: &proofkin::github::Repo, yes: bool) -> Result<()> {
+    let by = owner(profile)?;
+    let mut token: Option<String> = None;
+    // Asks again if what isn't fixed changed after the question.
+    loop {
+        match resume_release(profile, repo, &by, FROM, token.as_deref())? {
+            ReleaseAnswer::Done(said) => {
+                println!("{said}");
+                return Ok(());
+            }
+            ReleaseAnswer::Refused(why) => bail!("nothing changed: {why}"),
+            ReleaseAnswer::Confirm(confirm) => {
+                println!("{}", confirm.text);
+                if !yes && !std::io::stdin().is_terminal() {
+                    bail!(
+                        "nothing changed: there is no terminal to ask on; run the same command \
+                         with --yes to confirm"
+                    );
+                }
+                if !confirmed(yes, "Resume it without the fix?")? {
+                    bail!("nothing changed: the release stays paused");
+                }
+                token = Some(confirm.token);
+            }
+        }
+    }
 }
 
 fn prepared_notes(command: NotesCommand) -> Result<()> {
@@ -317,10 +398,7 @@ async fn auto(args: AutoArgs) -> Result<()> {
         if matches!(args.setting, Some(AutoSetting::Show)) {
             bail!("show cannot change the settings");
         }
-        let by = By {
-            name: profile.name.clone(),
-            id: profile.identity()?.public().to_string(),
-        };
+        let by = owner(&profile)?;
         let typed = |role: &Role| {
             let stdin = std::io::stdin();
             let terminal = stdin.is_terminal() && std::io::stderr().is_terminal();
@@ -332,7 +410,7 @@ async fn auto(args: AutoArgs) -> Result<()> {
             )
         };
         let role = confirm_role(async || change.role(&profile, &repo).await, typed).await?;
-        change.save_with(role.as_ref(), &profile, &repo, &by, "the command line")?;
+        change.save_with(role.as_ref(), &profile, &repo, &by, FROM)?;
     }
     let shown = Shown::read(&profile, &repo)?;
     if args.json {

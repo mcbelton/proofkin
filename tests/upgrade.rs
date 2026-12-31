@@ -126,6 +126,8 @@ struct Release {
     sums: Option<Vec<u8>>,
     /// What its ATTESTATIONS.jsonl attests, if it has one.
     provenance: Option<Provenance>,
+    /// The profiles folder where v0.0.2 is noted as failed while it downloads.
+    fails_in: Option<PathBuf>,
 }
 
 /// Who an archive's attestation says built it, and the keys that sign it: by default REPO's
@@ -597,6 +599,7 @@ impl Release {
             symbols: None,
             sums: Some(sums),
             provenance: Some(Provenance::default()),
+            fails_in: None,
         }
     }
 
@@ -858,6 +861,9 @@ async fn answer(State(server): State<Arc<Server>>, uri: Uri, headers: HeaderMap)
         }
         "/ATTESTATIONS.jsonl" => {
             let release = &server.release;
+            if let Some(profiles) = &release.fails_in {
+                record_failure(profiles, [0, 0, 2]);
+            }
             release
                 .provenance
                 .as_ref()
@@ -1234,7 +1240,7 @@ impl PeerUpdater for FakePeerUpdater {
         let (note, _lock) = self
             .github
             .upgrade(&self.command.exe, PEER_CURRENT)
-            .install(version, try_new, read_installed_version)
+            .install(version, try_new, read_installed_version, || Ok(()))
             .await?;
         let restart = self.command.clone();
         let spawned = self.spawned.clone();
@@ -5681,6 +5687,33 @@ async fn simultaneous_upgrades_cannot_replace_each_others_verified_candidate() {
 }
 
 #[tokio::test]
+async fn going_back_replaces_only_the_version_that_failed() {
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default()).await;
+    let to = || "0.0.2".parse().unwrap();
+    let newer = b"proofkin 0.0.4";
+    fs::write(&exe, newer).unwrap();
+    let error = github
+        .upgrade(&exe, "0.0.3")
+        .go_back(to(), read_fake_version, read_installed_version)
+        .await
+        .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("is proofkin 0.0.4 now, not the v0.0.3 to go back from"),
+        "{error}"
+    );
+    assert_only_binary(&exe, newer);
+    fs::write(&exe, "proofkin 0.0.3").unwrap();
+    github
+        .upgrade(&exe, "0.0.3")
+        .go_back(to(), read_fake_version, read_installed_version)
+        .await
+        .unwrap();
+    assert_only_binary(&exe, NEW);
+}
+
+#[tokio::test]
 async fn a_staged_binary_left_by_an_interrupted_upgrade_is_replaced() {
     let (_dir, exe) = installed();
     fs::write(
@@ -5749,6 +5782,65 @@ async fn upgrading_through_a_symlink_replaces_its_target_not_the_link() {
         .await
         .unwrap();
     assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_only_binary(&exe, NEW);
+}
+
+/// Notes in the `profiles` folder that `version` failed after an automatic release deployed it.
+fn record_failure(profiles: &Path, version: [u64; 3]) {
+    let failed = json!({"version": version, "kind": "start", "why": "exit code: 1", "at_ms": 1});
+    let deploys = json!({ "failed": [failed] }).to_string();
+    fs::write(profiles.join(".deploys.json"), deploys).unwrap();
+}
+
+#[tokio::test]
+async fn a_version_that_fails_while_it_downloads_is_passed_over() {
+    let (_dir, exe) = installed();
+    for requested in [None, Some("0.0.2".parse().unwrap())] {
+        let profiles = tempfile::tempdir().unwrap();
+        let github = GitHub::start(Release {
+            fails_in: Some(profiles.path().to_owned()),
+            ..Release::default()
+        })
+        .await;
+        let upgrade = Upgrade {
+            profiles_root: Some(profiles.path()),
+            ..github.upgrade(&exe, "0.0.1")
+        };
+        let said = match (requested, upgrade.run(requested, unexpected_try).await) {
+            (None, Ok(said)) => said,
+            (Some(_), Err(error)) => error.to_string(),
+            (_, other) => panic!("unexpected {other:?}"),
+        };
+        assert!(said.contains("v0.0.2 isn't installed again"), "{said}");
+        assert_only_binary(&exe, OLD);
+    }
+}
+
+#[tokio::test]
+async fn a_version_that_failed_after_an_automatic_deploy_is_passed_over_with_the_reason() {
+    let (_dir, exe) = installed();
+    let profiles = tempfile::tempdir().unwrap();
+    let failed = |version| record_failure(profiles.path(), version);
+    let github = GitHub::start(Release::default()).await;
+    let upgrade = || Upgrade {
+        profiles_root: Some(profiles.path()),
+        ..github.upgrade(&exe, "0.0.1")
+    };
+
+    failed([0, 0, 2]);
+    let said = upgrade().run(None, unexpected_try).await.unwrap();
+    assert!(said.contains("v0.0.2 isn't installed again"), "{said}");
+    assert!(said.contains("v0.0.2 didn't start: exit code: 1"), "{said}");
+    assert!(said.contains("stays 0.0.1; nothing changed"), "{said}");
+    let named = Some("0.0.2".parse().unwrap());
+    let error = upgrade().run(named, unexpected_try).await.unwrap_err();
+    assert!(error.to_string().contains("didn't start: exit code: 1"));
+    assert_eq!(github.paths(), [LATEST, NAMED], "nothing is downloaded");
+    assert_only_binary(&exe, OLD);
+
+    // Only that version: one after it installs.
+    failed([0, 0, 1]);
+    upgrade().run(None, read_fake_version).await.unwrap();
     assert_only_binary(&exe, NEW);
 }
 

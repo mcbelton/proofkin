@@ -55,7 +55,7 @@ pub use proof::{Proof, ProofContext, branch_proof};
 pub use pull_requests::login_ok;
 pub(crate) use pull_requests::{
     BranchUpdate, CHECKS_FAILED, MergeRefusal, MergeStart, PlanMergeCheck, PullState, QueueState,
-    ReviewPull, UnattendedPull, UnattendedSeen, pull_head_author,
+    ReviewPull, UnattendedPull, UnattendedSeen, pull_head_author, update_pull_branch,
 };
 use pull_requests::{full_commit_id, safe_branch};
 pub(crate) use transient::{

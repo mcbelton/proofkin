@@ -11,6 +11,7 @@ use crate::evidence::EvidenceKind;
 use crate::github::Repo;
 use crate::llm::{Access, LlmTask, Provider};
 use crate::plan::{RunContext, Step, StepState};
+use crate::pulls::PullRequestAsk;
 use crate::release_publish::{Gate, protected};
 use crate::repo_account::{Cli, RepoRef, github_for};
 use crate::repo_lessons::release_flow::may_bump;
@@ -150,6 +151,12 @@ impl ReleaseBump {
             "automatic releases are off for this repository"
         );
         Ok(folder.clone())
+    }
+
+    /// Its pull request gets no model round when its CI fails: the release re-runs the failed
+    /// jobs and has main fixed (#4743), so no fix of CI is ever put on the bump's branch.
+    pub(crate) fn leaves_ci_to_the_release(&self, ask: &mut PullRequestAsk) {
+        ask.ci_off = true;
     }
 
     pub(crate) fn audit(

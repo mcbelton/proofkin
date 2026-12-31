@@ -10,15 +10,15 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
-use super::{
-    RESTART_EXIT, SERVICE_ENV, lock_supervisor, profile_args, read_settings, remove, settings_path,
-};
+use super::{RESTART_EXIT, lock_supervisor, profile_args, read_settings, remove, settings_path};
 use crate::Profile;
+use crate::upgrade::{PeerUpdater, ReleaseUpdater, deploys};
 
 const LOG_LIMIT: u64 = 10_000_000;
 const INSTANCE_POLL: Duration = Duration::from_secs(1);
 
-pub async fn run(name: &str) -> Result<()> {
+/// `api_base` is where releases come from, to go back to an earlier one (#4743).
+pub async fn run(name: &str, api_base: reqwest::Url) -> Result<()> {
     crate::profile::validate_name(name)?;
     // The sign-in entry's working directory identifies the profile even when the
     // scheduler didn't inherit the PROOFKIN_HOME used to install the entry.
@@ -40,6 +40,7 @@ pub async fn run(name: &str) -> Result<()> {
     // Keep the installed path, not a handle to the old image: an upgrade replaces
     // this file while the supervisor keeps running.
     let exe = std::env::current_exe().context("finding the installed Proofkin executable")?;
+    let updater = ReleaseUpdater::current(&profile, api_base)?;
     let home = super::agent_home(&profile)?;
     #[cfg(windows)]
     super::windows::configure_console()?;
@@ -55,7 +56,7 @@ pub async fn run(name: &str) -> Result<()> {
             .args(&settings.args)
             .current_dir(&settings.working_dir);
         Command::env(&mut child, "PROOFKIN_HOME", &home);
-        Command::env(&mut child, SERVICE_ENV, "1");
+        super::mark(&mut child);
         child
     };
     #[cfg(unix)]
@@ -70,6 +71,7 @@ pub async fn run(name: &str) -> Result<()> {
         Retry::default(),
         tokio::time::sleep,
         stop,
+        updater.as_ref().map(|updater| updater as &dyn PeerUpdater),
     )
     .await;
     // systemd ends what is left in the service's control group once this process has ended.
@@ -146,6 +148,8 @@ impl Retry {
     }
 }
 
+/// Runs the agent, starting it again when it stops on its own. A version that an automatic
+/// release deployed and that doesn't start goes back to the one before through `updater`.
 async fn supervise(
     profile: &Profile,
     command: impl Fn() -> Command,
@@ -153,9 +157,11 @@ async fn supervise(
     retry: Retry,
     mut sleep: impl AsyncFnMut(Duration),
     mut stop: watch::Receiver<bool>,
+    updater: Option<&dyn PeerUpdater>,
 ) -> Result<()> {
     let mut log = Log::open(&profile.dir, LOG_LIMIT)?;
     let mut delay = retry.initial;
+    let mut starts = 0;
     loop {
         // The agent still takes its own exclusive lock, closing the race with a
         // copy started by hand between this check and the child's startup.
@@ -170,17 +176,41 @@ async fn supervise(
         if let Some(path) = path {
             child.env("PATH", path);
         }
-        let result = run_child(child, &mut log, &mut stop).await;
+        let (result, too_slow) = tokio::select! {
+            result = run_child(child, &mut log, &mut stop) => (result, false),
+            () = deploys::overdue(profile), if updater.is_some() => {
+                (Err(anyhow::anyhow!(deploys::too_slow())), true)
+            }
+        };
         if *stop.borrow() {
             return result.map(drop);
         }
         delay = retry.after_run(delay, started.elapsed());
+        if too_slow {
+            starts = deploys::STARTS;
+        } else if started.elapsed() >= retry.reset_after {
+            starts = 0;
+        }
         let problem = match result {
             Ok(status) if status.success() => return Ok(()),
-            Ok(status) if status.code() == Some(i32::from(RESTART_EXIT)) => continue,
+            Ok(status) if status.code() == Some(i32::from(RESTART_EXIT)) => {
+                starts = 0;
+                continue;
+            }
             Ok(status) => status.to_string(),
             Err(error) => format!("{error:#}"),
         };
+        if let Some(updater) = updater {
+            match deploys::start_failed(profile, updater, &mut starts, &problem).await {
+                Ok(Some(back)) => {
+                    log.append(format!("{back}\n").as_bytes())?;
+                    (starts, delay) = (0, retry.initial);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => log.append(format!("{error:#}\n").as_bytes())?,
+            }
+        }
         log.append(
             format!(
                 "Agent stopped: {problem}. Restarting in {} s.\n",
@@ -380,7 +410,7 @@ mod tests {
         let never = watch::channel(false).1;
         tokio::time::timeout(
             Duration::from_secs(30),
-            supervise(&profile, command, None, retry, sleep, never),
+            supervise(&profile, command, None, retry, sleep, never, None),
         )
         .await
         .unwrap()
@@ -411,6 +441,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deployed_release_that_keeps_failing_to_start_goes_back_to_the_version_before() {
+        use crate::upgrade::deploys::tests::{Install, v};
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "agent").unwrap();
+        profile.save().unwrap();
+        let install = Install::of("1.2.4");
+        deploys::try_version(&profile, v("1.2.4"), v("1.2.3")).unwrap();
+        let runs = std::cell::RefCell::new(Vec::new());
+        let command = || {
+            let installed = install.installed.lock().unwrap().clone();
+            // Only the version before runs.
+            let code = i32::from(installed != "proofkin 1.2.3");
+            runs.borrow_mut().push(installed);
+            let mut agent = Command::new("node");
+            agent.args(["-e", &format!("process.exitCode = {code}")]);
+            agent
+        };
+        let sleep = async |_| ();
+        let never = watch::channel(false).1;
+        let retry = Retry::default();
+        let updater = Some(&install as &dyn PeerUpdater);
+        let supervising = supervise(&profile, command, None, retry, sleep, never, updater);
+        tokio::time::timeout(Duration::from_secs(60), supervising)
+            .await
+            .unwrap()
+            .unwrap();
+        let (new, old) = ("proofkin 1.2.4", "proofkin 1.2.3");
+        assert_eq!(*runs.borrow(), [new, new, new, old]);
+        assert!(deploys::refuse(&profile, v("1.2.4")).is_err());
+        let log = fs::read_to_string(profile.dir.join("service.log")).unwrap();
+        assert!(
+            log.contains("v1.2.3, the last version that ran, was installed again"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_stopped_supervisor_asks_its_agent_to_end_waits_for_it_and_starts_no_other() {
         let home = tempfile::tempdir().unwrap();
         let profile = Profile::open_in(home.path(), "agent").unwrap();
@@ -434,7 +502,8 @@ mod tests {
             ask.send(true).unwrap();
         };
         let sleep = tokio::time::sleep;
-        let supervising = supervise(&profile, command, None, Retry::default(), sleep, stop);
+        let retry = Retry::default();
+        let supervising = supervise(&profile, command, None, retry, sleep, stop, None);
         let both = async { tokio::join!(supervising, asking) };
         let (ended, ()) = tokio::time::timeout(Duration::from_secs(30), both)
             .await
@@ -478,6 +547,7 @@ mod tests {
                 Retry::default(),
                 tokio::time::sleep,
                 watch::channel(false).1,
+                None,
             ),
         )
         .await

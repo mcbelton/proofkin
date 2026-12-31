@@ -31,6 +31,7 @@ folder the worker shares. Use your own names.
 - [Moving a step to another peer](#moving-a-step-to-another-peer)
 - [Plan check messages](#plan-check-messages)
 - [A schedule that says "done · nothing proven"](#a-schedule-that-says-done--nothing-proven)
+- [A release that is paused or needs you](#a-release-that-is-paused-or-needs-you)
 - [After a deploy or upgrade](#after-a-deploy-or-upgrade)
 - [Reaching the web UI remotely](#reaching-the-web-ui-remotely)
 - [Install, sign-in and connection errors](#install-sign-in-and-connection-errors)
@@ -193,6 +194,7 @@ name or number that changes.
 | `review round (review rounds 1 of 3, CI fixes 0 of 2): applied what w1's round changed and hadn't committed before the step moved here; its checks run on them again`, or `…; its model goes on from them` | The pull request step moved here from w1 during a review round or CI fix (`CI fix (review rounds 0 of 3, CI fixes 1 of 2): applied …`). w1 handed on what the round changed and hadn't committed, and this peer applied it in the same round, on the same head. The round's checks run on it again, without the model when w1's model had finished (`review round (review rounds 1 of 3, CI fixes 0 of 2) · attempt 1 of 2: checking the work w1 handed on, without running the model again`); else the model goes on from it. | Wait. |
 | `review round (review rounds 1 of 3, CI fixes 0 of 2): couldn't apply what w1's round changed and hadn't committed (<why>), so the round starts over` | What w1 handed on doesn't apply here. | Wait: the round runs from the start, its model too. |
 | `timed out after 1800s` (a check's output) | The check ran for 30 minutes. A squad avoids a member whose last run of that check timed out. | See [A worker that can't build](#a-worker-that-cant-build). |
+| `held: release v<version> is merging its version bump (#<n>)` (a ready pull request's card) | An automatic release's bump is about to merge, so the boss merges no other pull request of that repository but the fix of an issue the release may wait for ([more](releases.md#when-the-bumps-checks-fail)). | Nothing: it goes on once the bump merged, or while the release is paused or in **Needs you**. To let it go first, run `proofkin release pause --repo <folder> --profile <name>`, then `release resume`. |
 | `Fix main first: leaving P0 issue <repo>#<n> (<title>) to <agent>, which took it first` (the feed) | Another of your agents took the `P0` issue: its take comment's hidden marker names it, and it acted on the issue within the last hour. This agent re-runs, comments and drafts nothing for it, and holds no merge until that agent finds the issue real ([more](fix-main-first.md#one-agent-per-issue)). | Nothing: that agent triages the issue and starts its plan. If it stops, this agent takes the issue over once it hasn't acted on it for an hour. |
 | `Fix main first: P0 issue <repo>#<n> (<title>), which <agent> acts on, is a real break of main, so this agent merges no other pull request of <repo> until it closes` (the feed) | The agent this one left the issue to found it real: its **Real** comment, or its take comment's refreshed marker, says so. This agent holds the repository's merges as that one does, but the fix's ([more](fix-main-first.md#the-merge-hold)). | Nothing: the held pull requests go on once the issue closes. To let one merge sooner, use **Merge anyway…** on its card. |
 | `Fix main first: <agent> took P0 issue <repo>#<n> (<title>) over, so this agent no longer acts on it` (the feed) | This agent didn't act on the issue for an hour (it was stopped, or Fix main first was off), so another of your agents took it over. Ending with `; plan <n>, which it started for the issue, goes on until you stop it`, this agent had started a plan for it. | Nothing, or stop that plan if the other agent's plan does the same work. |
@@ -2291,6 +2293,26 @@ couldn't read) still answers, so the step ends done.
   plan check warns while no claim and no `expect=` are there. Runs already saved stay
   `unverified`; the next run starts with the new plan.
 
+## A release that is paused or needs you
+
+[Automatic releases](releases.md#when-a-check-fails-paused-being-fixed) pause on a failed check
+and have it fixed, and hold in **Needs you** only what the boss may not repair. **Tasks →
+Releases** shows the release's card with what failed and what it waits for. Each case below
+says what to do.
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| **Paused: being fixed**, with an issue, plan or pull request and what the release waits for | A check failed twice (the boss re-ran it once), and the release waits for its fix: a `P0` issue that [Fix main first](fix-main-first.md#how-a-release-uses-it) plans, whose pull request may merge while a bump waits. The release goes on by itself once the fix is in: the bump's branch takes the new main, or main's checks pass on a commit with this version. | Nothing; follow the issue or plan the card links. If the issue has no plan, check that Fix main first is on for the boss ([the setting](fix-main-first.md#the-setting)). To go on before the fix is in, use **Resume** while there is no tag yet (`proofkin release resume --repo OWNER/REPO`): it asks first, naming what isn't fixed yet, and then runs the failed check again, never skipping one. |
+| **Paused**, saying it was paused by hand | You or someone paused it with **Pause** or `proofkin release pause`. A fix landing or main passing again doesn't end it. | **Resume** it, on the card or with `proofkin release resume --repo OWNER/REPO`. |
+| **Needs you** after two repairs of the same release, or after a fix that failed, with what was tried | The boss repaired this release twice and it failed again, or the fix for it failed. It starts no other repair. | Read what was tried on the card and in the audit log (`proofkin audit`). There is nothing to resume: the release goes on by itself once the failed check passes on GitHub (**Re-run failed jobs**), or once the issue of the failed fix is closed as completed. After two repairs and before the tag, you can also fix the cause on the default branch: bring the bump's branch up to date with it, or, once the bump merged, let the release take the newer commit. |
+| **Needs you** after a second version in a row failed at its tag's workflow | A version failed at its tag's release workflow and was fixed as the next patch version, and that one failed at its tag's workflow too. The boss doesn't go on by itself. Tags never move. | Find why the release workflow fails (its log, secrets and runners), correct that and re-run that tag's workflow on GitHub. The release goes on by itself once it passes. |
+| **Needs you** on assets, checksums or provenance | The boss never repairs these by itself. | Check what is missing or doesn't match on the release page and correct it, then turn automatic releases off and back on: `proofkin release auto off --repo OWNER/REPO`, then the same with `on`. |
+| An unfinished release, unpublished, with a note naming its successor | Its tag's workflow failed twice, and the tag stays where it is. The fix went out as the next patch version, which replaces it. Its card and the audit log name both. | Nothing: don't publish it or move its tag. The successor is the release. If the successor is the one that needs you, see above. |
+| A deploy that went back, with a `P0` issue | The new version didn't start or failed its check, so the boss went back to the last version that ran and won't install the new one again. | Read the `P0` issue, which Fix main first takes like any other. The version that ran keeps running; fix the cause the issue names. |
+
+A release that doesn't move after a restart is still paused, not lost: the boss keeps its state,
+its re-runs and its repairs, and goes on from them.
+
 ## After a deploy or upgrade
 
 - **The web UI's link changes when the agent restarts.** Tabs already signed in stay
@@ -2313,6 +2335,11 @@ couldn't read) still answers, so the step ends done.
   seconds, up to 3 times (**retry 1 of 3**). If the feed says **Stopped asking**, ask again
   once the other install has finished
   ([more](internet-p2p.md#shared-install-upgrades)).
+- **`v0.57.0 isn't installed again on this machine`.** An automatic release deployed that
+  version here, and it didn't start or failed its check, so the boss went back to the last
+  version that ran. The message has the reason. Wait for a later version, which installs
+  normally, and see
+  [When the new version doesn't work](releases.md#when-the-new-version-doesnt-work).
 - **A pull request step waits for the member that holds its branch.** When that member
   installs or restarts onto an upgrade, the step waits for it, and its card says so (`waiting
   for worker, which has the branch from step review, to finish its upgrade and come back`).

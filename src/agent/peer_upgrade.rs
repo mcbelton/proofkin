@@ -1053,6 +1053,31 @@ impl Agent {
         Ok(())
     }
 
+    /// Installs `to` again in place of `from`, which a release just deployed here and which
+    /// failed its check, and restarts onto it. When this agent is busy it does nothing: ask
+    /// again.
+    pub(crate) async fn go_back(&self, from: Version, to: Version) -> Result<()> {
+        let upgrades = &self.inner.upgrades;
+        let updater = upgrades
+            .updater
+            .as_deref()
+            .context("this build has no release updater")?;
+        let Ok(_active) = upgrades.active.clone().try_lock_owned() else {
+            return Ok(());
+        };
+        let Some(_exclusive) = upgrades.try_idle() else {
+            return Ok(());
+        };
+        if self.restarting() || self.restart_waits() || *self.inner.shutdown.borrow() {
+            return Ok(());
+        }
+        let Installed { restart, .. } = updater.go_back(from, to).await?;
+        restart().context("restarting the boss after going back")?;
+        upgrades.restarting.send_replace(true);
+        self.wait_stopped().await;
+        Ok(())
+    }
+
     /// Whether this peer has told us it allows upgrade requests from this agent.
     pub fn peer_can_upgrade(&self, peer: EndpointId) -> bool {
         self.inner
@@ -1292,7 +1317,7 @@ impl Inner {
     }
 
     /// Fails, saying why, when this agent's owner pinned it to an older release than `version`
-    /// (`proofkin plans upgrade-pin`).
+    /// (`proofkin plans upgrade-pin`), or `version` failed here after a release deployed it.
     fn check_pin(&self, version: Version) -> Result<()> {
         let Some(profile) = &self.upgrades.profile else {
             return Ok(());
@@ -1303,7 +1328,7 @@ impl Inner {
                 "this agent's owner pinned it to v{pin} or older, so it doesn't install v{version}"
             );
         }
-        Ok(())
+        crate::upgrade::deploys::refuse(profile, version)
     }
 
     fn request_peer_upgrade(self: &Arc<Self>, name_or_id: &str, now: bool) -> Result<()> {
@@ -2439,6 +2464,13 @@ impl Inner {
             let saved = profile.trust().unwrap_or_default();
             let config = profile.reload();
             let automatic = config.as_ref().is_ok_and(|p| p.config.upgrade_peers);
+            // No agent follows a version that may still go back.
+            let offers = version(&self.upgrades.version).is_none_or(|running| {
+                matches!(
+                    crate::upgrade::deploys::holds_requests(profile, running),
+                    Ok(false)
+                )
+            });
             if let Ok(saved) = &config {
                 *self.upgrades.drain_after.lock().unwrap() = saved.config.upgrade_drain();
                 *self.upgrades.round_drain_after.lock().unwrap() =
@@ -2481,6 +2513,7 @@ impl Inner {
                         peer.advertised_upgrade = allowed;
                     }
                     if automatic
+                        && offers
                         && live.get(id).is_some()
                         && saved.get(id).is_some()
                         && peer.can_upgrade
@@ -2492,7 +2525,9 @@ impl Inner {
             self.read_upgrade_commands(profile);
             // Notes a drain in the feed as soon as a request has waited long enough.
             self.upgrade_waits();
-            self.resume_upgrade_retries();
+            if offers {
+                self.resume_upgrade_retries();
+            }
         }
     }
 
@@ -2691,6 +2726,174 @@ mod tests {
         assert!(boss.try_work_in_progress().is_err());
         boss.shutdown().await;
         deploy.await.unwrap();
+    }
+
+    /// Release `latest`, whose binary runs.
+    struct Latest {
+        latest: Mutex<&'static str>,
+        log: mpsc::UnboundedSender<String>,
+    }
+
+    impl Latest {
+        fn installed(&self, what: String) -> Result<Installed> {
+            self.log.send(what)?;
+            let log = self.log.clone();
+            Ok(Installed {
+                note: None,
+                restart: Box::new(move || Ok(log.send("restart".into())?)),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PeerUpdater for Latest {
+        async fn latest_release(&self) -> Result<Version> {
+            self.latest.lock().unwrap().parse()
+        }
+
+        async fn install(&self, version: Version) -> Result<Installed> {
+            self.installed(format!("install {version}"))
+        }
+
+        async fn go_back(&self, from: Version, to: Version) -> Result<Installed> {
+            self.installed(format!("go back {from} to {to}"))
+        }
+    }
+
+    /// A boss on `version`, whose latest release is v1.2.4, with what its updater does.
+    async fn boss_on(
+        version: &str,
+        profile: &Profile,
+    ) -> (Agent, Arc<Latest>, mpsc::UnboundedReceiver<String>) {
+        let (log, events) = mpsc::unbounded_channel();
+        let updater = Arc::new(Latest {
+            latest: Mutex::new("1.2.4"),
+            log,
+        });
+        let mut config = AgentConfig::new("boss", SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.upgrade_profile = Some(profile.clone());
+        config.version = version.into();
+        config.updater = Some(updater.clone());
+        let (boss, _events) = Agent::bind(config).await.unwrap();
+        (boss, updater, events)
+    }
+
+    #[tokio::test]
+    async fn an_automatic_upgrade_passes_over_a_failed_version_and_installs_a_later_one() {
+        use crate::upgrade::deploys;
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let failed = "1.2.4".parse().unwrap();
+        deploys::fail(&profile, failed, deploys::Kind::Start, "exit code: 1").unwrap();
+        let (boss, updater, mut events) = boss_on("1.2.3", &profile).await;
+        let said = |boss: &Agent| {
+            let notes = boss.upgrade_activity().into_iter();
+            notes.map(|note| note.text).collect::<Vec<_>>().join("\n")
+        };
+
+        tokio::time::pause();
+        profile.set_install_releases(true).unwrap();
+        let passed_over = async {
+            while !said(&boss).contains("v1.2.4 isn't installed again") {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), passed_over)
+            .await
+            .expect("it says why it passes over the version");
+        assert!(
+            said(&boss).contains("v1.2.4 didn't start: exit code: 1"),
+            "{}",
+            said(&boss)
+        );
+        let four_hours = Duration::from_secs(4 * 3600);
+        let again = tokio::time::timeout(four_hours * 2, events.recv()).await;
+        assert!(again.is_err(), "it installed {again:?}");
+
+        *updater.latest.lock().unwrap() = "1.2.5";
+        let later = tokio::time::timeout(four_hours * 2, events.recv()).await;
+        assert_eq!(later.unwrap().unwrap(), "install 1.2.5");
+        tokio::time::resume();
+        boss.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_boss_asks_older_peers_by_itself_only_once_its_new_version_passed_its_check() {
+        use crate::upgrade::deploys;
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        profile.save().unwrap();
+        profile.set_upgrade_peers(true).unwrap();
+        let worker = SecretKey::generate().public();
+        let trusted = crate::TrustedPeer {
+            name: "worker".into(),
+            id: worker,
+            addrs: Default::default(),
+            can_delegate: false,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 0,
+            access: crate::Access::ReadOnly,
+            shares: Vec::new(),
+            m365: None,
+            own: false,
+            github: None,
+            agents: Vec::new(),
+        };
+        profile
+            .update_trust(|trust| {
+                trust.allow(trusted.clone());
+                Ok(())
+            })
+            .unwrap();
+        let [old, new] = ["1.2.3", "1.2.4"].map(|text| version(text).unwrap());
+        deploys::try_version(&profile, new, old).unwrap();
+        let (boss, _, _events) = boss_on("1.2.4", &profile).await;
+        boss.inner.trust.lock().unwrap().allow(trusted);
+        let mut sent = crate::agent::connections::tests::connected_peer(&boss, worker, 1);
+        {
+            let mut peers = boss.inner.peers.lock().unwrap();
+            let handle = peers.get_mut(&worker).unwrap();
+            handle.version = Some("1.2.3".into());
+            handle.can_upgrade = true;
+        }
+        tokio::time::pause();
+        let minute = Duration::from_secs(60);
+        let early = tokio::time::timeout(minute, next_ask(&mut sent)).await;
+        assert!(early.is_err(), "it may still go back to v1.2.3");
+        deploys::confirmed(&profile, new).unwrap();
+        let asked = tokio::time::timeout(minute, next_ask(&mut sent)).await;
+        assert!(asked.is_ok());
+        tokio::time::resume();
+        boss.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn going_back_waits_for_idle_and_restarts_onto_the_version_before() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let (boss, _, mut events) = boss_on("1.2.4", &profile).await;
+        let (from, to) = ("1.2.4".parse().unwrap(), "1.2.3".parse().unwrap());
+        let busy = boss.try_work_in_progress().unwrap();
+        boss.go_back(from, to).await.unwrap();
+        assert!(events.is_empty(), "a task still runs");
+        drop(busy);
+        let back = boss.go_back(from, to);
+        tokio::pin!(back);
+        assert!(futures_util::poll!(&mut back).is_pending());
+        assert!(boss.restarting());
+        assert_eq!(events.try_recv().unwrap(), "go back 1.2.4 to 1.2.3");
+        assert_eq!(events.try_recv().unwrap(), "restart");
+        assert!(boss.try_work_in_progress().is_err());
+        boss.shutdown().await;
+        back.await.unwrap();
     }
 
     struct ReleaseChecks(mpsc::UnboundedSender<Instant>);

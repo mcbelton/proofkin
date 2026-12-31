@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-REPAIR-BUMP-4743",
+      "area": "evidence",
+      "claim": "When a check of an automatic release's version bump pull request fails, the boss re-runs its failed jobs once. If they pass, the release goes on. If they fail again, it pauses the release for the fix of a P0 issue on main: the open one of the same failure that Fix main first plans, else one it opens. Once that issue is closed as completed, the bump's branch takes main and the release goes on; a branch that already had the fix goes on only once its failed check ran again and passed. No model round is asked for the bump's failed CI. Nor is one after the bump's plan was stopped and resumed. A cancelled check needs the owner instead.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_flake_of_the_bump_passes_on_its_one_re_run_and_the_release_goes_on",
+        "lib::repo_lessons::release_flow::a_second_failure_of_the_bump_pauses_the_release_for_the_p0_issue_it_opens",
+        "lib::repo_lessons::release_flow::only_an_open_issue_of_the_same_failure_that_fix_main_first_plans_is_used_again",
+        "lib::repo_lessons::release_flow::the_bump_goes_on_once_its_branch_has_mains_fix",
+        "lib::repo_lessons::release_flow::a_bump_that_already_has_the_fix_goes_on_only_once_its_failed_check_ran_again",
+        "pull_reviews::a_release_bump_whose_ci_fails_gets_no_model_round",
+        "lib::ui::plan_runs::a_resumed_release_bump_still_gets_no_model_round_for_its_ci",
+        "lib::repo_lessons::release_flow::a_cancelled_check_of_the_bump_needs_its_owner_and_holds_no_other_merge"
+      ]
+    },
+    {
+      "id": "RELEASE-REPAIR-LIMITS-4743",
+      "area": "evidence",
+      "claim": "A release needs its owner, with what was tried, when a third failure follows its two repairs, when a fix fails, or when Fix main first is off so that nothing plans the fix. A fix that arrives later still lets it go on. An issue that waits for another issue's plan hasn't failed when that plan ends: it gets one of its own.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_third_failure_of_one_release_asks_its_owner_with_what_was_tried",
+        "lib::repo_lessons::release_flow::a_failed_fix_asks_the_owner_and_a_later_fix_lets_the_release_go_on",
+        "lib::repo_lessons::release_flow::a_second_failure_asks_the_owner_when_nothing_plans_the_fix",
+        "lib::repo_lessons::release_flow::an_issue_that_joined_another_waits_for_a_plan_of_its_own_before_its_fix_counts_as_failed"
+      ]
+    },
+    {
+      "id": "RELEASE-REPAIR-PAUSES-RESTARTS-4743",
+      "area": "evidence",
+      "claim": "A restart between the failure and the fix repeats no re-run, issue or branch update. A pause by hand during a look starts no repair, and one made during a fix stays once the fix is in. A release its owner resumed before the fix goes on only when the failed check runs again and passes.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_restart_between_the_failure_and_the_fix_repeats_no_re_run_issue_or_update",
+        "lib::repo_lessons::release_flow::a_pause_by_hand_during_a_look_starts_no_repair",
+        "lib::repo_lessons::release_flow::a_pause_by_hand_outlasts_the_fix",
+        "lib::repo_lessons::release_flow::a_release_resumed_before_its_fix_goes_on_only_when_the_failed_check_passes"
+      ]
+    },
+    {
+      "id": "RELEASE-HOLDS-MERGES-4743",
+      "area": "evidence",
+      "claim": "While a release's version bump is about to merge, the boss merges no other pull request of that repository, and a held one's card says so. The bump itself and the fix of an issue that Fix main first took, or that the release waits for, aren't held. Other merges go on while the release is paused or needs its owner, including when the bump's plan ended with its pull request still open.",
+      "tests": [
+        "lib::repo_lessons::release_flow::other_merges_wait_for_the_bump_but_go_on_while_the_release_is_paused",
+        "lib::repo_lessons::release_flow::neither_the_release_nor_fix_main_first_holds_what_the_other_waits_for",
+        "lib::repo_lessons::release_flow::a_bump_whose_plan_ended_with_its_pull_request_open_needs_its_owner_and_holds_no_merge",
+        "pull_reviews::a_ready_pull_request_waits_while_a_release_merges_its_bump_and_merges_once_it_is_paused"
+      ]
+    }
+  ]
+}

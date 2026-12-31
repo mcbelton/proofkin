@@ -394,6 +394,26 @@ the model gets the other failures to fix and is told to leave the matching tests
 or the step asks a person if it has no CI fix left.
 This is separate from the merge hold, which starts only after the triage finds a real break.
 
+## How a release uses it
+
+The release flow ([Releases](releases.md#when-a-check-fails-paused-being-fixed)) uses Fix main
+first to have a failure fixed instead of only holding the release for a person. When the bump's
+pull request, main's checks on the merge commit or the tag's release workflow fail again after
+their one re-run, or a new version doesn't work once deployed, the boss opens a `P0` issue for
+the failure, or uses the open one for the same failure, and Fix main first takes it like any
+other: the [triage](#the-triage), the plan, the fix's pull request. The release's card names the
+issue, and the release goes on once the fix is in. A bump's pull request never gets a model
+round of its own.
+
+**Neither holds the other.** While a release is paused for a fix, that fix isn't held by the
+release: its pull request merges while the bump waits.
+
+**When merges of other items wait.** The [merge hold](#the-merge-hold) still holds other pull
+requests while a real break's issue is open. Apart from it, a release holds the merges of other
+items into main only while the bump's pull request is open or being brought up to date, not
+during the whole fix. When the fix is in, the bump's branch takes the new main and the release
+goes on.
+
 ## The merge hold
 
 While a real break's issue is open in a repository (a `P0` issue the triage found real: a
@@ -417,7 +437,12 @@ run on main.
   closes it when main passes), the boss's next look sees it, within 5 minutes, and the held
   pull requests go on in their order.
 
-With Fix main first off, nothing is held. All this is the same for a plan someone else started
+An [automatic release](releases.md#when-the-bumps-checks-fail) also holds the repository's
+other merges while its version bump is about to merge, but never the fix of an issue the boss
+took. If the bump's checks, or the required ones on its merge commit, fail twice, the release
+opens a `P0` issue, or uses the open one of the same failure, and waits for its fix here.
+
+With Fix main first off, no real break holds a merge. All this is the same for a plan someone else started
 on the issue (see [A plan that already works on the
 issue](#a-plan-that-already-works-on-the-issue-3851)).
 

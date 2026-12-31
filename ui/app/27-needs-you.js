@@ -146,7 +146,7 @@ function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], ba
     if (!r.hold || r.enabled === false) continue;
     items.push({
       key: `release:${r.folder}`, rank: 0, what: r.version ? `Release v${r.version}` : "Automatic release",
-      where: r.repo, why: r.hold, since_ms: r.held_ms,
+      where: r.repo, why: needsYouReleaseWhy(r), since_ms: r.held_ms,
       go: { kind: "release", id: r.folder },
     });
   }
@@ -396,38 +396,223 @@ function renderNeedsYou() {
   needsYouDrawStrip(items, total);
 }
 
-/** The live state and release-flows events carry every card, including releases with no hold. */
+/** The live state and release-flows events carry every card, including releases with no hold.
+ * When the focused Pause or Resume goes, the focus goes to the other one, else to the card. */
 function renderReleaseFlows(releases = []) {
   const panel = $("#release-flows");
   if (!panel || renderReleaseFlows.shown === releases) return;
   renderReleaseFlows.shown = releases;
   panel.hidden = !releases.length;
-  reconcileList($("#release-flow-list"), releases, {
+  const list = $("#release-flow-list");
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const folder = focused?.closest("[data-release]")?.dataset.release;
+  const day = stampDay();
+  reconcileList(list, releases, {
     key: (r) => r.folder,
-    ...keyedRows(releaseCard, (r) => JSON.stringify(r)),
+    ...keyedRows(releaseCard, (r) => JSON.stringify([r, releaseActing().get(r.folder), day])),
   });
+  if (!focused || list.contains(document.activeElement)) return;
+  const other = { pause: "resume", resume: "pause" }[focused.getAttribute("data-focus")];
+  releaseFocus(folder, other)?.focus({ preventScroll: true });
 }
 
-function releaseCard(r) {
-  const stage = {
+/** The control `name` (its data-focus) of folder `folder`'s release card, else the card. */
+function releaseFocus(folder, name) {
+  const card = [...$("#release-flow-list").children].find((row) => row.dataset.release === folder);
+  return (name && card?.querySelector(`[data-focus="${name}"]`)) || card;
+}
+
+function releaseStage(stage) {
+  return {
     trigger: "Waiting for the trigger", bump: "Version bump", merge: "Waiting for merge",
     checks: "Checks", ready: "Ready", publish: "Publishing", verify: "Checking the published release",
     deploy: "Upgrading the boss", restart: "Restarting the boss", deployed: "Released",
-  }[r.stage] ?? r.stage;
+  }[stage] ?? stage;
+}
+
+function releaseNamed(r) {
+  return r.version ? `release v${r.version} of ${r.repo}` : `the next release of ${r.repo}`;
+}
+
+/** Release `r`'s status in the closed set (ui/app/12-status.js), or null while it goes on. */
+function releaseStatus(r) {
+  if (r.paused_by_hand) return "paused";
+  // One being fixed is held too while the boss can't sign in to GitHub or may not release it.
+  if (r.hold || r.status === "needs_you") return "needs_you";
+  if (r.paused_for_fix) return "paused";
+  return r.check_again ? "waiting" : null;
+}
+
+/** What was tried for release `r`'s failure, oldest first, but what its hold says already. */
+function releaseTried(r) {
+  if (r.tried?.length) return r.tried.filter((what) => !r.hold?.includes(what));
+  return [
+    r.failed_jobs_rerun ? "The failed jobs were run again" : null,
+    r.repairs > 0 ? releaseRepairs(r) : null,
+  ].filter(Boolean);
+}
+
+function releaseRepairs(r) {
+  return `${r.repairs} ${r.repairs === 1 ? "repair" : "repairs"}`;
+}
+
+/** Why held release `r` needs its owner, as the Needs you strip says it. */
+function needsYouReleaseWhy(r) {
+  const tried = releaseTried(r);
+  return tried.length ? `${r.hold.replace(/\.$/, "")}. Tried so far: ${tried.join("; ")}` : r.hold;
+}
+
+function releaseFact(label, ...said) {
+  return el("p", { class: "small" }, el("strong", { text: label }), " ", ...said);
+}
+
+/** What fixes release `r`'s failure: a link to its issue or pull request, or a button that goes
+ * to its plan in Tasks. */
+function releaseFixer(r, by) {
+  if (!by) return "nothing yet";
+  if (by.kind === "plan") {
+    return el("button", {
+      type: "button", class: "btn link", "data-focus": "fixer", title: "Go to it",
+      onclick: () => needsYouGo({ kind: "plan", id: by.number }),
+    }, `plan ${by.number}`);
+  }
+  const pull = by.kind === "pull_request";
+  const href = /^https:\/\//i.test(by.url ?? "") ? by.url
+    : `https://github.com/${r.repo}/${pull ? "pull" : "issues"}/${by.number}`;
+  return externalLink(href, `${pull ? "pull request" : "issue"} #${by.number}`, undefined, { "data-focus": "fixer" });
+}
+
+/** The lines of release `r`'s card on why it doesn't go on, what goes on for it, and the
+ * release it replaces or that replaces it. */
+function releaseFacts(r) {
+  // One its owner stopped (#4742) goes on with neither a resume nor a fix.
   const stopped = r.enabled === false;
+  const { paused_by_hand: hand, paused_for_fix: fix, check_again: again } = stopped ? {} : r;
+  const tried = r.hold || fix || again ? releaseTried(r) : [];
+  const repairs = r.tried?.length && r.repairs > 0 ? ` (${releaseRepairs(r)})` : "";
+  return [
+    hand ? releaseFact("Paused by hand", `by ${hand.by} from ${hand.from} · ${stamp(hand.since_ms)}. `,
+      fix ? "Once the fix is in, it still waits for you to resume it." : "It goes on once you resume it.") : null,
+    fix ? releaseFact("Paused: being fixed", `· ${stamp(fix.since_ms)}.`,
+      hand ? null : " It goes on by itself once the fix is in.") : null,
+    fix ? releaseFact("What failed:", ...wholeWords(fix.what),
+      fix.stage !== r.stage ? ` (stage: ${releaseStage(fix.stage)})` : null) : null,
+    fix ? releaseFact("Being fixed by:", releaseFixer(r, fix.fixed_by)) : null,
+    fix ? releaseFact("Waits for:", ...wholeWords(fix.waits_for)) : null,
+    r.hold ? el("p", { class: "small warn-text", text: stopped ? r.hold : `On hold: ${r.hold}` }) : null,
+    again ? releaseFact(again.after_fix ? "Its fix is in:" : "Resumed without its fix:",
+      ...wholeWords(again.what.replace(/\.$/, "")),
+      ". The failed check must run again and pass before the release goes on.") : null,
+    tried.length ? releaseFact(`Tried so far${repairs}:`) : null,
+    tried.length ? el("ol", { class: "plain-list" }, ...tried.map((what) => el("li", {}, ...wholeWords(what)))) : null,
+    r.succeeded_by ? releaseFact("Unfinished:", `v${r.succeeded_by} takes its place.`) : null,
+    r.replaces ? releaseFact("Replaces", `v${r.replaces}, which wasn't finished.`) : null,
+  ];
+}
+
+function releaseCard(r) {
+  const stopped = r.enabled === false;
+  const status = stopped ? null : releaseStatus(r);
+  const acted = releaseActing().get(r.folder);
   return el("li", { class: "task", tabindex: "-1", "data-release": r.folder },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", text: r.version ? `${r.repo} · v${r.version}` : r.repo }),
-      r.hold && !stopped ? statusNode("needs_you") : null),
-    el("div", { class: "small" }, `${stage} · `, stopped ? (r.held_ms ? `stopped ${stamp(r.held_ms)}` : "automatic releases are off")
+      status ? statusNode(status) : null),
+    el("div", { class: "small" }, `${releaseStage(r.stage)} · `, stopped ? (r.held_ms ? `stopped ${stamp(r.held_ms)}` : "automatic releases are off")
       : el("span", { class: "elapsed", "data-start": r.entered_ms, "data-waiting": true },
         `${duration(Date.now() - r.entered_ms)} so far`)),
-    r.hold ? el("p", { class: "small warn-text", text: stopped ? r.hold : `On hold: ${r.hold}` }) : null,
+    ...releaseFacts(r),
     r.agents?.list.length ? releaseAgents(r.agents) : null,
-    r.plan_id ? el("button", {
-      type: "button", class: "btn small", "data-focus": "bump-plan",
-      onclick: () => needsYouGo({ kind: "plan", id: r.plan_id, run: r.run }),
-    }, `Bump plan ${r.plan_id}`) : null);
+    el("div", { class: "task-actions" },
+      r.plan_id ? el("button", {
+        type: "button", class: "btn small", "data-focus": "bump-plan",
+        onclick: () => needsYouGo({ kind: "plan", id: r.plan_id, run: r.run }),
+      }, `Bump plan ${r.plan_id}`) : null,
+      !stopped && r.pause_refused === null ? releaseButton(r, "pause") : null,
+      !stopped && r.resume_refused === null ? releaseButton(r, "resume") : null),
+    acted?.error && acted.of === releaseActed(r)
+      ? el("p", { class: "form-error", role: "alert", text: acted.error }) : null);
+}
+
+/** The Pause and Resume requests under way ({ going }) or that failed ({ error, of }), by the
+ * release's folder: kept here, as a live update can draw the card again meanwhile. */
+function releaseActing() {
+  return (releaseActing.map ??= new Map());
+}
+
+/** What of release `r` an error of its buttons is about: once it changed, the error goes. */
+function releaseActed(r) {
+  return JSON.stringify([r.version, r.stage, r.paused_by_hand, r.paused_for_fix]);
+}
+
+/** Release `r`'s button for `action`, "pause" or "resume". While either's request runs both are
+ * aria-disabled, and the pressed one says so. */
+function releaseButton(r, action) {
+  const going = releaseActing().get(r.folder)?.going;
+  const pause = action === "pause";
+  const said = going === action ? (pause ? "Pausing…" : "Resuming…") : pause ? "Pause" : "Resume";
+  return el("button", {
+    type: "button", class: "btn small", "data-icon": pause ? "pause" : "run", "data-focus": action,
+    "aria-label": `${said} ${releaseNamed(r)}`,
+    title: pause ? "The boss starts nothing more for it until you resume it" : "The release goes on from this stage",
+    ...(going === action ? drawnBusy(true) : { "aria-disabled": going ? "true" : null }),
+    onclick: () => (pause ? releaseAct(r, "pause") : releaseResume(r)),
+  }, said);
+}
+
+/** Resumes release `r`, whichever way it is paused. One whose fix isn't in asks first, in the
+ * agent's words, and asks again if what failed changed meanwhile. */
+async function releaseResume(r) {
+  if (releaseActing().get(r.folder)?.going) return;
+  let asked = false;
+  let confirm = r.resume_confirm;
+  do {
+    if (confirm && !(await confirmDialog({
+      title: `Resume ${releaseNamed(r)} without its fix?`,
+      body: asked ? `What failed changed since you were asked. ${confirm.text}` : confirm.text,
+      confirm: `Resume ${r.version ? `v${r.version}` : "the next release"} without its fix`,
+      irreversible: true,
+      focusFallback: () => releaseFocus(r.folder, "resume"),
+    }))) return;
+    asked = Boolean(confirm);
+    confirm = await releaseAct(r, "resume", confirm?.token);
+  } while (confirm);
+}
+
+/** Sends `action`, "pause" or "resume", for release `r`, with the `token` of what its owner
+ * confirmed, if any. Its card says why it failed. Resolves what the agent wants confirmed
+ * first, else null. */
+async function releaseAct(r, action, token) {
+  const acting = releaseActing();
+  if (acting.get(r.folder)?.going) return null;
+  const redraw = () => {
+    renderReleaseFlows.shown = null;
+    renderReleaseFlows(state.releases);
+  };
+  acting.set(r.folder, { going: action });
+  redraw();
+  const before = state.releases;
+  let failed = null;
+  try {
+    const done = await api(`/api/repos/${encodeURIComponent(r.folder)}/release/${action}`, {
+      method: "POST", ...(token ? { body: JSON.stringify({ confirm: token }) } : {}),
+    });
+    // A list that came meanwhile is newer than this answer.
+    if (done.release && state.releases === before) {
+      state.releases = before.map((x) => (x.folder === r.folder ? done.release : x));
+    }
+    if (done.message) toast(done.message);
+    return null;
+  } catch (err) {
+    if (err.body?.confirm) return err.body.confirm;
+    failed = err.message;
+    return null;
+  } finally {
+    acting.delete(r.folder);
+    const now = state.releases?.find((x) => x.folder === r.folder);
+    if (failed && now) acting.set(r.folder, { error: failed, of: releaseActed(now) });
+    redraw();
+  }
 }
 
 /** The other agents on the boss's machine: those still to upgrade to its last release, each with
