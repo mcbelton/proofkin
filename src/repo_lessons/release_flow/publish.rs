@@ -167,7 +167,7 @@ impl State {
             && saved.prepared.confirmed(api, gate).await.is_ok()
         {
             saved.tagged = true;
-            self.enter(Stage::Publish);
+            self.advance();
             return Ok(());
         }
         let branch = self.branch.as_deref().context("missing default branch")?;
@@ -221,10 +221,16 @@ impl State {
             }
         }
         notes.groups.retain(|g| !g.pull_requests.is_empty());
+        let version = format!("v{}", self.wanted()?);
+        let prepared = crate::release_notes::kept(gate.dir(), repo, &version)
+            .context("the notes prepared for this release")?;
         let request = Publish {
-            version: format!("v{}", self.wanted()?),
+            version,
             sha: Some(sha.to_owned()),
-            notes: notes.markdown(),
+            notes: match prepared {
+                Some(text) => crate::release_notes::completed(&text, &repo.slug, &notes.groups)?,
+                None => notes.markdown(),
+            },
             wait: WAIT,
             poll: release_publish::POLL,
         };
@@ -236,7 +242,7 @@ impl State {
             tagged: false,
             checked: None,
         });
-        self.enter(Stage::Publish);
+        self.advance();
         reserve(self)?;
         prepared.push(api, gate).await?;
         if let Some(publication) = &mut self.publication {
@@ -254,7 +260,7 @@ impl State {
         let publication = self.publication.as_mut().context("missing saved tag")?;
         if !publication.tagged && publication.prepared.absent(api, gate).await? {
             // The tag was never made. Check the commit again before another try.
-            self.enter(Stage::Checks);
+            self.go_back();
             return Ok(());
         }
         let tagged = publication.prepared.confirmed(api, gate).await?;
@@ -286,7 +292,7 @@ impl State {
         });
         let prepared = publication.prepared.clone();
         let tagged = prepared.confirmed(api, gate).await?;
-        self.enter(Stage::Verify);
+        self.advance();
         reserve(self)?;
         let publication = self.publication.as_ref().context("missing saved tag")?;
         tagged
@@ -386,8 +392,13 @@ impl State {
                 "{tag}'s attestation does not cover {name}"
             );
         }
-        self.enter(Stage::Deploy);
+        self.advance();
         Ok(())
+    }
+
+    /// Whether the boss runs the version, or a newer one, which has what this one released too.
+    pub(super) fn runs_on(&self, repo: &Repo, boss: &dyn Boss) -> Result<bool> {
+        Ok(boss.running(repo)? >= self.wanted()?)
     }
 
     pub(super) async fn deploy(
@@ -396,19 +407,19 @@ impl State {
         boss: &dyn Boss,
         mut reserve: impl FnMut(&State) -> Result<()> + Send,
     ) -> Result<()> {
-        let wanted = self.wanted()?;
-        let running = boss.running(repo)?;
-        if running == wanted {
+        if self.runs_on(repo, boss)? {
             self.enter(Stage::Deployed);
             return Ok(());
         }
+        let wanted = self.wanted()?;
+        let running = boss.running(repo)?;
         if self.stage == Stage::Restart
             && let Some(why) = &self.hold
         {
             bail!("{why}");
         }
         ensure!(
-            self.stage != Stage::Restart && running < wanted,
+            self.stage != Stage::Restart,
             "expected the boss to be running v{wanted}, but it runs v{running}; check the upgrade and restart"
         );
         let manifest = self
@@ -419,9 +430,237 @@ impl State {
             .manifest
             .clone();
         boss.upgrade(wanted, &manifest, &mut || {
-            self.enter(Stage::Restart);
+            self.advance();
             reserve(self)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::tracker::Reply;
+
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OBJECT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// GitHub with pages of merged pull requests, each `(number, title)`, the bump's last. It
+    /// fails to read the page `unread`.
+    #[derive(Default)]
+    struct Fake {
+        pages: Vec<Vec<(u64, &'static str)>>,
+        unread: Option<usize>,
+        writes: Mutex<Vec<String>>,
+    }
+
+    fn merge(number: u64) -> String {
+        if number == 17 {
+            SHA.into()
+        } else {
+            format!("merge{number}")
+        }
+    }
+
+    #[async_trait]
+    impl Api for Fake {
+        async fn graphql(&self, query: &str, vars: Value) -> Result<Reply> {
+            assert_eq!(
+                (&vars["owner"], &vars["name"]),
+                (&json!("example"), &json!("app"))
+            );
+            let repo = if query.starts_with("query ReleaseRepo(") {
+                json!({"nameWithOwner":"example/app","defaultBranchRef":{"name":"main"},
+                    "latestRelease":{"tagName":"v1.2.3","tagCommit":{
+                        "oid":"old","committedDate":"2026-01-01T00:00:00Z"}}})
+            } else if query.starts_with("query MergedPulls(") {
+                let page = vars["after"].as_str().map_or(0, |at| at.parse().unwrap());
+                ensure!(self.unread != Some(page), "GitHub is unavailable");
+                let nodes: Vec<Value> = self.pages[page]
+                    .iter()
+                    .map(|(number, title)| {
+                        json!({"number":number,"title":title,
+                            "mergedAt":format!("2026-01-02T00:00:{number:02}Z"),
+                            "mergeCommit":{"oid":merge(*number)}})
+                    })
+                    .collect();
+                let next = page + 1;
+                json!({"pullRequests":{"nodes":nodes,"pageInfo":{
+                    "hasNextPage":next < self.pages.len(),"endCursor":next.to_string()}}})
+            } else if query.contains("query ReleaseTarget(") {
+                json!({"id":"R_app","name":"app","nameWithOwner":"example/app","ref":null,
+                    "defaultBranchRef":{"name":"main","target":{"oid":SHA}}})
+            } else {
+                assert!(query.contains("query ReleaseCommit("), "{query}");
+                json!({"object":{"oid":SHA,"statusCheckRollup":{"state":"SUCCESS"}},"ux":null})
+            };
+            Ok(Reply {
+                data: json!({"repository":repo}),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[async_trait]
+    impl GitHub for Fake {
+        async fn rest(&self, method: &str, endpoint: &str, _: Option<Value>) -> Result<Value> {
+            let path = endpoint.strip_prefix("repos/example/app/").unwrap();
+            if method == "POST" {
+                self.writes.lock().unwrap().push(path.to_owned());
+                return Ok(json!({"sha":OBJECT}));
+            }
+            if path == format!("compare/{SHA}...main") {
+                return Ok(json!({"status":"identical"}));
+            }
+            assert!(path.starts_with(&format!("compare/old...{SHA}?")), "{path}");
+            // Once each, though a pull request may be on two pages. 59 merged after the bump: the
+            // next release has it.
+            let merged: BTreeSet<u64> = self.pages.iter().flatten().map(|(n, _)| *n).collect();
+            let commits: Vec<Value> = merged
+                .into_iter()
+                .filter(|number| *number != 59)
+                .map(|number| json!({"sha":merge(number)}))
+                .collect();
+            Ok(json!({"total_commits":commits.len(),"commits":commits}))
+        }
+
+        async fn download(&self, endpoint: &str) -> Result<Vec<u8>> {
+            panic!("unexpected download of {endpoint}")
+        }
+    }
+
+    struct Boss {
+        root: tempfile::TempDir,
+        profile: Profile,
+        repo: Repo,
+    }
+
+    impl Boss {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let profile = Profile::open_in(root.path(), "boss").unwrap();
+            profile.save().unwrap();
+            let repo = Repo {
+                name: "app".into(),
+                slug: "example/app".into(),
+                host: "github.com".into(),
+                branch: "main".into(),
+                path: root.path().join("app"),
+            };
+            Self {
+                root,
+                profile,
+                repo,
+            }
+        }
+
+        fn prepare(&self, version: &str, text: &str) {
+            let file = self.root.path().join("notes.md");
+            std::fs::write(&file, text).unwrap();
+            crate::release_notes::keep(&self.profile.dir, &self.repo, version, &file).unwrap();
+        }
+
+        /// The notes the release of v1.2.4 saves with its tag, to publish them.
+        async fn tag(&self, github: &Fake) -> Result<String> {
+            let mut state = State::waiting_for_trigger();
+            state.stage = Stage::Ready;
+            state.version = Some("1.2.4".into());
+            state.branch = Some("main".into());
+            state.since = Some("v1.2.3".into());
+            state.commit = Some(SHA.into());
+            state.pull_request = Some(PullRef {
+                number: 17,
+                url: String::new(),
+            });
+            let gate = Gate::of(&self.profile, &self.repo)?;
+            state.tag(github, &gate, &self.repo, |_| Ok(())).await?;
+            assert_eq!(*github.writes.lock().unwrap(), ["git/tags", "git/refs"]);
+            Ok(state.publication.unwrap().notes)
+        }
+    }
+
+    fn github(pages: &[&[(u64, &'static str)]]) -> Fake {
+        Fake {
+            pages: pages.iter().map(|page| page.to_vec()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_release_publishes_the_notes_prepared_for_exactly_its_version() {
+        let pulls: &[&[(u64, &str)]] = &[&[(8, "Fix"), (17, "Bump"), (59, "Later")]];
+        let boss = Boss::new();
+        let written = boss.tag(&github(pulls)).await.unwrap();
+        assert!(
+            written.starts_with("# Release notes for example/app since v1.2.3\n")
+                && written.contains("- `Fix` (#8)\n- `Bump` (#17)\n"),
+            "{written}"
+        );
+        boss.prepare("v1.2.5", "The next one's");
+        boss.prepare("v1.2.3", "The last one's");
+        assert_eq!(boss.tag(&github(pulls)).await.unwrap(), written);
+
+        let text = "# Faster\n\n<b>As written</b> by @me: #8, #17\n";
+        boss.prepare("v1.2.4", text);
+        assert_eq!(boss.tag(&github(pulls)).await.unwrap(), text);
+    }
+
+    #[tokio::test]
+    async fn prepared_notes_are_followed_once_by_each_merged_pull_request_they_do_not_name() {
+        let boss = Boss::new();
+        boss.prepare(
+            "v1.2.4",
+            "#8 and https://github.com/example/app/pull/9, not #123 or other/app#12",
+        );
+        let hostile = "`x`\n## Fake [y](https://evil.example) @team <img src=x>";
+        let github = github(&[
+            &[(17, "Bump"), (12, "Similar"), (59, "Later")],
+            &[(12, "Similar"), (10, hostile)],
+            &[(9, "By link"), (8, "By number"), (1, "First")],
+        ]);
+        assert_eq!(
+            boss.tag(&github).await.unwrap(),
+            "#8 and https://github.com/example/app/pull/9, not #123 or other/app#12\n\n\
+             ## Other merged pull requests\n\n\
+             - `First` ([#1](https://github.com/example/app/pull/1))\n\
+             - `` `x` ## Fake [y](https://evil.example) @team <img src=x> `` \
+             ([#10](https://github.com/example/app/pull/10))\n\
+             - `Similar` ([#12](https://github.com/example/app/pull/12))\n\
+             - `Bump` ([#17](https://github.com/example/app/pull/17))\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_notes_wait_untagged_while_the_merged_pull_requests_or_they_cannot_be_read() {
+        let boss = Boss::new();
+        boss.prepare("v1.2.4", "Notes");
+        let pages: &[&[(u64, &str)]] = &[&[(17, "Bump")], &[(8, "Fix")]];
+        let mut failing = github(pages);
+        failing.unread = Some(1);
+        let why = boss.tag(&failing).await.unwrap_err().to_string();
+        assert!(why.contains("GitHub is unavailable"), "{why}");
+        assert!(failing.writes.lock().unwrap().is_empty());
+
+        // More pages than are read.
+        let endless = Fake {
+            pages: vec![vec![(17, "Bump")]; 21],
+            ..Default::default()
+        };
+        let why = boss.tag(&endless).await.unwrap_err().to_string();
+        assert!(why.contains("incomplete release notes: only the"), "{why}");
+        assert!(endless.writes.lock().unwrap().is_empty());
+
+        // It isn't released with other notes than its owner's.
+        let kept = boss.profile.dir.join("release-notes").join("app.json");
+        std::fs::write(&kept, "{").unwrap();
+        let github = github(pages);
+        let why = boss.tag(&github).await.unwrap_err();
+        let why = format!("{why:#}");
+        assert!(why.contains("the notes prepared for this release"), "{why}");
+        assert!(github.writes.lock().unwrap().is_empty());
     }
 }

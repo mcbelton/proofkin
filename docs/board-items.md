@@ -192,13 +192,18 @@ also for one that failed before and that it tries again.
 
 With **wait for the release** on, a place isn't freed that way. Finished items keep their
 places until the whole set has ended, and the next set starts only once the
-[release flow](releases.md) (#3615) has deployed a release for that set. A set that ends
+[release flow](releases.md) (#3615) has deployed a release for that set. The set counts as
+released once, when the boss runs the new version or a newer one, and the status then names the last released
+set and its version. The [other agents on the boss's
+machine](releases.md#the-other-agents-on-the-machine) may upgrade later. A set that ends
 while a release is under way is part of it if all its runs ended before the version bump
 merged; otherwise it waits for the next one. This setting doesn't
 enable releases. With automatic releases on and **After a set** selected, a finished set
 can trigger a release if at least one pull request has merged since the last release. Other
 triggers keep their own conditions. If there's nothing to release, or releases are off or
-unavailable (including for `mcbelton/proofkin`), turn off the wait to let the next set start.
+unavailable (as for a protected repository, unless its owner
+[allowed its releases](releases.md#releasing-a-protected-repository)), turn off the wait to let
+the next set start.
 With the wait off, the run keeps its places full and doesn't look at releases.
 
 ### Prerequisites: blocked by
@@ -356,7 +361,8 @@ All backlog routes default to the linked tracker; add `?repo=acme%2Fapp` to sele
 The routes with an item use its issue number as `{number}`.
 
 - `GET /api/tracker/backlog` returns `repo`, `settings`, `current` (issue numbers),
-  `awaiting_release`, `needs_you` (issue numbers mapped to reasons), `next` (number, title
+  `awaiting_release`, `last_released` (the last released set's `version` and `items`, left out
+  before the first), `needs_you` (issue numbers mapped to reasons), `next` (number, title
   and `action`: `start` or `draft`) and `waiting`
   (number, title and `reason`). The reasons are `off`, `paused`, `blocked_by` (with
   `issues`), `person` (with `until_unix`, null if drafting is off), `approval`, `drafting`,

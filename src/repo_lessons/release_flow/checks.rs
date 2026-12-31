@@ -1,7 +1,16 @@
 //! GitHub workflow names are not necessarily the job names in branch protection.
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::repo_fit::{CheckSource, RequiredCheck};
+
+/// What a look at the required workflows found, when none failed.
+pub(super) enum Look {
+    Green,
+    /// Not all passed yet: the named workflows among them, each with how far it is.
+    Waits(Vec<String>),
+}
 
 async fn pages(hub: &dyn Hub, path: &str, key: &str) -> Result<Vec<Value>> {
     let mut all = Vec::new();
@@ -33,16 +42,46 @@ fn passed(run: &Value, name: &str, sha: &str, protection: bool) -> Result<bool> 
     Ok(true)
 }
 
+/// The workflow's file. GitHub adds `@<ref>` to some.
+fn file(run: &Value) -> &str {
+    let path = run["path"].as_str().unwrap_or("");
+    path.split_once('@').map_or(path, |(file, _)| file)
+}
+
+/// Whether `name` is the workflow's name, or its file's.
+fn is_of(run: &Value, name: &str) -> bool {
+    let path = file(run);
+    run["name"]
+        .as_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        || path == name
+        || path.rsplit('/').next() == Some(name)
+}
+
 fn workflow<'a>(runs: &'a [Value], name: &str) -> Option<&'a Value> {
     runs.iter()
-        .filter(|run| {
-            let path = run["path"].as_str().unwrap_or("").split('@').next();
-            run["name"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                || path.is_some_and(|p| p == name || p.rsplit('/').next() == Some(name))
-        })
+        .filter(|run| is_of(run, name))
         .max_by_key(|run| (run["id"].as_u64(), run["run_attempt"].as_u64()))
+}
+
+/// The latest attempt of the workflow the owner named `name`. Rerunning an older run makes that
+/// the latest one. Two workflows of the same name can't be told apart, so it answers one each.
+fn named<'a>(runs: &'a [Value], name: &str) -> Vec<&'a Value> {
+    let began = |run: &'a Value| {
+        (
+            run["run_started_at"].as_str(),
+            run["id"].as_u64(),
+            run["run_attempt"].as_u64(),
+        )
+    };
+    let mut latest: BTreeMap<&str, &Value> = BTreeMap::new();
+    for run in runs.iter().filter(|run| is_of(run, name)) {
+        let kept = latest.entry(file(run)).or_insert(run);
+        if began(run) > began(kept) {
+            *kept = run;
+        }
+    }
+    latest.into_values().collect()
 }
 
 /// None while the newest runs don't have the job.
@@ -89,7 +128,7 @@ pub(super) async fn green(
     repo: &Repo,
     settings: &Settings,
     state: &State,
-) -> Result<bool> {
+) -> Result<Look> {
     let sha = state.commit.as_deref().context("missing merge commit")?;
     let branch = state.branch.as_deref().context("missing default branch")?;
     let slug = &repo.slug;
@@ -109,12 +148,7 @@ pub(super) async fn green(
     });
     let mut green = true;
     let mut missing = Vec::new();
-    let mut check = |name: &str, passed: Option<bool>| {
-        green &= passed == Some(true);
-        if passed.is_none() {
-            missing.push(name.to_owned());
-        }
-    };
+    let mut waits = Vec::new();
     if settings.workflows.is_empty() {
         let rules = crate::repo_fit::github_rules(hub, slug, branch).await;
         ensure!(
@@ -141,16 +175,33 @@ pub(super) async fn green(
                 "Required check {} on commit {sha} is not a GitHub Actions workflow",
                 required.name
             );
-            check(&required.name, job_passed(&runs, &jobs, required, sha)?);
+            let passed = job_passed(&runs, &jobs, required, sha)?;
+            green &= passed == Some(true);
+            if passed.is_none() {
+                missing.push(required.name.clone());
+            }
         }
     } else {
+        let mut failed = Vec::new();
         for name in &settings.workflows {
-            let run = workflow(&runs, name);
-            check(
-                name,
-                run.map(|run| passed(run, name, sha, false)).transpose()?,
-            );
+            let latest = named(&runs, name);
+            if latest.is_empty() {
+                missing.push(name.clone());
+                waits.push(format!("{name} (no run yet)"));
+            }
+            for run in latest {
+                match passed(run, name, sha, false) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let status = run["status"].as_str().unwrap_or("unknown status");
+                        waits.push(format!("{name} ({})", status.replace('_', " ")));
+                    }
+                    Err(why) => failed.push(format!("{why:#}")),
+                }
+            }
         }
+        ensure!(failed.is_empty(), "{}", failed.join("; "));
+        green = waits.is_empty();
     }
     let waited = Duration::from_millis(now_ms().saturating_sub(state.entered_ms));
     ensure!(
@@ -160,5 +211,9 @@ pub(super) async fn green(
         missing.join(", "),
         WAIT.as_secs() / 60
     );
-    Ok(green)
+    Ok(if green {
+        Look::Green
+    } else {
+        Look::Waits(waits)
+    })
 }

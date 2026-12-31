@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-AGENTS-UPGRADED-ONCE-4742",
+      "area": "evidence",
+      "claim": "Once the boss runs the version it released, it asks each other agent on its machine that lets it to upgrade to that version. It saves each ask first, so a restart in between repeats no ask, tag, publication or upgrade of the boss. It doesn't ask an agent on another machine, or one whose owner doesn't let the boss upgrade it. An agent it follows stays listed while it is away. One that refused is asked again only after six hours. The release's status says how each upgrade stands.",
+      "tests": [
+        "lib::repo_lessons::release_flow::each_agent_of_the_machine_is_asked_once_also_when_the_boss_restarts_in_between",
+        "lib::repo_lessons::release_flow::an_agent_that_refused_or_could_not_be_asked_says_why_and_is_asked_again_later",
+        "lib::ui::release_flow::only_the_agents_of_the_boss_s_machine_that_allow_it_are_to_be_asked"
+      ]
+    },
+    {
+      "id": "RELEASE-AGENTS-PERMISSION-4742",
+      "area": "evidence",
+      "claim": "The boss reads its permission to release again before it asks each agent to upgrade. Once automatic releases are off, its account lost its role, GitHub gives another repository's id or the boss no longer runs the released version, it asks no further agent, and the status says why.",
+      "tests": [
+        "lib::repo_lessons::release_flow::no_agent_is_asked_once_the_permission_to_release_is_gone"
+      ]
+    },
+    {
+      "id": "RELEASE-SET-COUNTED-4742",
+      "area": "evidence",
+      "claim": "The backlog's set counts as released once, with the release's version,       when the boss runs that version or a newer one and not before, also when its owner finished a held or failed upgrade by hand. The next set then starts, also while the machine's other agents are busy, away or on hold. The release's card names each of those agents and why it waits, until it has upgraded.",
+      "tests": [
+              "lib::repo_lessons::release_flow::a_set_counts_as_released_also_once_the_boss_was_upgraded_by_hand_or_past_its_release",
+        "lib::repo_lessons::release_flow::a_completed_backlog_set_waits_through_publication_until_the_boss_runs_its_release",
+        "ui::release_cards_time_each_stage_and_needs_you_opens_the_held_release"
+      ]
+    },
+    {
+      "id": "RELEASE-PROTECTED-TO-THE-END-4742",
+      "area": "evidence",
+      "claim": "With its owner's permission, a protected repository's release goes through every stage, from the merged bump to the set counted as released and the machine's agents asked to upgrade. It waits for each named workflow on the merge commit and publishes the notes prepared for its version with each merged pull request they don't name, and the boss confirms the permission right before it tags, publishes and asks an agent.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_protected_release_goes_through_every_stage_and_is_confirmed_right_before_each_write"
+      ]
+    }
+  ]
+}

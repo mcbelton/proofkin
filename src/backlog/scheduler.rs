@@ -336,14 +336,15 @@ pub(crate) fn covered_set(profile: &Profile, repo: &Repo, merged_unix: u64) -> R
     Ok(if covered { set } else { Set::new() })
 }
 
-pub(crate) fn deployed(profile: &Profile, repo: &Repo, set: &Set) -> Result<()> {
+/// Counts `set` as released in `version`, once: later calls find another set, or none.
+pub(crate) fn deployed(profile: &Profile, repo: &Repo, set: &Set, version: &str) -> Result<()> {
     if set.is_empty() {
         return Ok(());
     }
     let key = format!("{}/{}", repo.host, repo.slug).to_ascii_lowercase();
     Backlogs::update_key(profile, key, |run| {
         if run.set() == *set && run.awaiting_release() {
-            run.released()?;
+            run.released(version)?;
         }
         Ok(())
     })

@@ -309,6 +309,13 @@ fn print_status(repo: &str, status: Status) {
     if status.awaiting_release {
         println!("Waiting for the set's release.");
     }
+    if let Some(last) = status.last_released {
+        println!(
+            "Last released set: {}, in v{}",
+            numbers(&last.items),
+            last.version
+        );
+    }
     for (number, why) in status.needs_you {
         println!("Needs you: #{number}: {why}");
     }

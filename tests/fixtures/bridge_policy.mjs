@@ -148,6 +148,9 @@ for (const ok of [
   'git commit -m "docs: explain release auto on --allow-protected"',
   'rg -n "proofkin release auto on --allow-protected" docs',
   'git commit -m "docs: explain proofkin release auto on --allow-protected"',
+  'rg -n "proofkin release notes set" docs',
+  "proofkin release notes --repo app --profile boss",
+  "proofkin release notes show --repo app --version v1.2.4",
 ]) {
   assert.equal(toolRefusal(ws, "full", "Bash", { command: ok }), null, ok);
 }
@@ -161,6 +164,10 @@ for (const bad of [
   'rg "$(proofkin release auto on --allow-protected)" docs',
   "git commit -m x\nproofkin release auto on --allow-protected",
   "git -c alias.x='!proofkin release auto on --allow-protected' x",
+  "proofkin release notes set --repo app --version v1.2.4 --file n.md",
+  "target\\debug\\proofkin.exe release notes clear --repo app",
+  `cargo run -- Release 'notes'  s"et" --repo app`,
+  "rg x; proofkin release notes clear --repo app",
 ]) {
   assert.match(toolRefusal(ws, "full", "Bash", { command: bad }), /only a boss's owner/, bad);
 }
