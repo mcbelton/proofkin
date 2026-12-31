@@ -236,7 +236,28 @@ function designer(text, extra = {}) {
   return page;
 }
 
+/// The answer a step must give (#4569) is written as typed, commas and all; a space is refused.
+async function expectCases() {
+  const page = designer("a @w:app One");
+  const set = async (value) => {
+    page.field("expect").value = value;
+    await fire(page.field("expect"), "change");
+    await tick();
+  };
+  page.handle.focusFirst();
+  await fire(document.activeElement, "keydown", { key: "Enter" });
+  await set("^OK,\\d$");
+  assert.equal(page.text, "a @w:app expect=^OK,\\d$ One");
+  assert.equal(page.field("expect").value, "^OK,\\d$");
+  await set("all done");
+  assert.match(page.box.querySelector('.pd-panel [data-error="expect"]').textContent, /no spaces/);
+  assert.equal(page.text, "a @w:app expect=^OK,\\d$ One");
+  await set("");
+  assert.equal(page.text, "a @w:app One");
+}
+
 async function editorCases() {
+  await expectCases();
   const text = lines("// Our plan.", "a @w:app One", "// b next", "b after a @w:app Two");
   const page = designer(text);
   const { box, node, field, button } = page;
@@ -257,7 +278,7 @@ async function editorCases() {
   assert.equal(box.querySelector(".pd-h").textContent, "Step a");
   assert.equal(button("delete").textContent, "Delete step a");
   // Each of its options has a field, labelled.
-  for (const key of ["name", "target", "using", "model", "effort", "verify", "timeout", "issue", "skill", "context", "task"]) {
+  for (const key of ["name", "target", "using", "model", "effort", "verify", "expect", "timeout", "issue", "skill", "context", "task"]) {
     const f = field(key);
     assert.ok(f, `a ${key} field`);
     assert.ok(box.querySelector(`.pd-panel label[for="${f.id}"]`), `${key} has a label`);

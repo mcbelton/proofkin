@@ -1883,9 +1883,56 @@ fn preflight_when(
     problems.extend(super::os_runs::warnings(plan, peers, squads, recipients));
     // Reviews told to change nothing whose checks can fail (#2531).
     problems.extend(super::review_fixes::plan_notes(plan));
+    problems.extend(whole_answer_patterns(plan));
+    if scheduling {
+        problems.extend(unjudged_schedule(plan));
+    }
     problems.extend(releases_shown);
     problems.extend(holder_notes);
     problems
+}
+
+/// The warning for `plan`, to run on a schedule, when nothing in it can fail a run whose model
+/// answered without doing its work (#4569): it has no claims and no step with `expect=`. None
+/// for a plan no model runs a step of, as none of its steps can have one.
+pub(crate) fn unjudged_schedule(plan: &Plan) -> Option<Problem> {
+    let judged = !plan.claims.is_empty() || plan.steps.iter().any(|s| s.expect.is_some());
+    if judged || !plan.steps.iter().any(Step::runs_model) {
+        return None;
+    }
+    Some(Problem {
+        step: None,
+        claim: None,
+        code: Some("unjudged-schedule"),
+        error: false,
+        info: false,
+        details: Vec::new(),
+        message: "nothing in this plan can tell a run that did its work from one that didn't: \
+                  add expect= to its step"
+            .to_owned(),
+        fixes: Vec::new(),
+    })
+}
+
+/// A warning for each step whose `expect=` has no `*`: only an answer of just those words
+/// matches it, which is seldom what is meant (#4569).
+fn whole_answer_patterns(plan: &Plan) -> impl Iterator<Item = Problem> {
+    plan.steps.iter().filter_map(|step| {
+        let pattern = step.expect.as_ref().filter(|p| !p.contains('*'))?;
+        Some(Problem {
+            step: Some(step.id.clone()),
+            claim: None,
+            code: Some("expect-whole-answer"),
+            error: false,
+            info: false,
+            details: Vec::new(),
+            message: format!(
+                "expect={pattern} must match the whole answer, not a word in it: a word anywhere \
+                 in the answer is expect=*word*"
+            ),
+            fixes: Vec::new(),
+        })
+    })
 }
 
 /// Warnings for steps that can run at once on one machine's agents, more of them than its
@@ -3580,7 +3627,10 @@ ship after build pr #any:app",
     #[test]
     fn a_schedule_waits_for_the_offline_peer_that_makes_its_pull_requests_branch() {
         let plan = |squad: &str| {
-            format!("review @w1:app pin=strict Review it\nship after review pr #{squad}:app")
+            format!(
+                "review @w1:app pin=strict expect=*fine* Review it\n\
+                 ship after review pr #{squad}:app"
+            )
         };
         let waits = |step: &str| {
             format!("W {step}: w1 isn't connected now: each run waits up to an hour for it.")
@@ -3598,6 +3648,52 @@ ship after build pr #any:app",
                     .to_owned()
             ]
         );
+    }
+
+    /// Issue #4569: a plan on a schedule without claims and `expect=` is warned that nothing in
+    /// it can tell whether a run did its work. One with either isn't, nor one that isn't
+    /// scheduled, nor one no model runs a step of, which can't have an `expect=`.
+    #[test]
+    fn only_a_schedule_with_no_claim_and_no_expect_is_warned_that_nothing_judges_its_runs() {
+        let warning = "W : nothing in this plan can tell a run that did its work from one that \
+                       didn't: add expect= to its step";
+        let warned = |text: &str, when: When| {
+            let found = checked_for_w1(text, None, when, |_, _| {});
+            assert!(!found.iter().any(|p| p.starts_with("E ")), "{found:?}");
+            let warnings = found.iter().filter(|p| p.contains("nothing in this plan"));
+            warnings.cloned().collect::<Vec<_>>()
+        };
+        let bare = "sync #pair:app Sync the calendars";
+        let two = format!("{bare}\nreport after sync #pair:app Say what changed");
+        assert_eq!(warned(bare, When::Scheduled), [warning]);
+        assert_eq!(warned(&two, When::Scheduled), [warning], "once a plan");
+        assert!(warned(bare, When::Now).is_empty(), "not scheduled");
+        for text in [
+            "claim: C-1 They are synced\nsync #pair:app claims=C-1 Sync the calendars",
+            "sync #pair:app expect=*synced* Sync the calendars",
+            &format!("{bare}\nreport after sync #pair:app expect=*reported* Say what changed"),
+            "ok approve @me Go on?",
+        ] {
+            assert!(warned(text, When::Scheduled).is_empty(), "{text}");
+        }
+    }
+
+    /// Issue #4569: an `expect=` without `*` is said to match only the whole answer, on its
+    /// step and in any plan. One with `*` isn't.
+    #[test]
+    fn an_expect_without_a_star_is_said_to_match_the_whole_answer_only() {
+        let whole = "W sync: expect=synced must match the whole answer, not a word in it: a word \
+                     anywhere in the answer is expect=*word*";
+        for when in [When::Now, When::Scheduled] {
+            let found = |pattern: &str| {
+                let text = format!("sync #pair:app expect={pattern} Sync the calendars");
+                checked_for_w1(&text, None, when, |_, _| {})
+            };
+            assert_eq!(found("synced"), [whole]);
+            for pattern in ["*synced*", "synced*", "*"] {
+                assert!(found(pattern).is_empty(), "{pattern}: {:?}", found(pattern));
+            }
+        }
     }
 
     /// What the allowlist says an offline peer may not have refuses a schedule: that peer

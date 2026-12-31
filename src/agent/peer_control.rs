@@ -1455,6 +1455,7 @@ impl Inner {
                 model_refused: None,
                 quota_refused: false,
                 timing: Vec::new(),
+                answer: None,
             }));
         }
         drop(kept);
@@ -1478,6 +1479,7 @@ impl Inner {
                     failed_sign_ins: None,
                     quota: None,
                     timing: None,
+                    answer: None,
                 });
             }
             let _ = self.events.send(Event::ApprovalClosed { id });

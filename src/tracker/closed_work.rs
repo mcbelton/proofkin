@@ -1393,6 +1393,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: machine_stop.map(str::to_owned),
+            judged: None,
         }
     }
 

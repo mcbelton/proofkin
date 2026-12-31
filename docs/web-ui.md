@@ -1283,7 +1283,17 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   to the old plan. If live updates are paused and the plan hasn't appeared yet, resume
   them to see it. A skipped slot stays visible beside the running plan. When the run ends,
   the card replaces **Show in Tasks** with the verdict and **Open run**, which opens that
-  run's saved evidence. **Pause** and **Resume** keep focus on the same button. **Delete**
+  run's saved evidence. A run with no claims whose steps all ended done shows **done ·
+  nothing proven** (`unverified` in `GET /api/schedules`, as
+  `last_status` and as the `status` of each entry of `recent_runs`): it is neither passed nor
+  failed, and a run whose claims were proven stays **Passed**. A run that a step's answer
+  failed (`expect=`, or a last line `NOT DONE: <why>`) shows **Failed**, with the model's
+  reason on the step's card. When the schedule's plan has no claims and no `expect=`, the
+  plan check warns when you save it: *nothing in this plan can tell a run that did its work
+  from one that didn't: add expect= to its step*. To fix it, **Edit** the schedule's plan and
+  add `expect=*word*` to the step, naming a word only a finished answer says, and tell the
+  step to answer with it ([more](plans.md#a-scheduled-run-that-proved-nothing)).
+  **Pause** and **Resume** keep focus on the same button. **Delete**
   moves focus to the next card (the previous one if you deleted the last), or to the
   **Schedules** heading when none remain. Times use your browser's format (for example,
   **9:00 AM**) in the agent's zone, named beside the times if yours differs.
