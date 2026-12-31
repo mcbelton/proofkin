@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "WORKERS-OUTPUT-HELD-OPEN-4663",
+      "area": "digital workers",
+      "claim": "The runtime of an owner's agent that has stopped, and stopped its digital workers, ends even while a process that a worker started runs on and keeps the worker's output open. On Windows, where a pipe is read by a blocking call that a runtime       waits for as it ends, it doesn't hang. A worker that quit with its output still open counts as running only while a replacement of it may run (issue #4663).",
+      "tests": [
+              "workers::an_owners_runtime_ends_though_a_process_its_worker_started_keeps_the_workers_output_open",
+              "lib::workers::a_worker_that_quit_is_waited_for_only_while_a_replacement_runs_it"
+      ]
+    },
+    {
+      "id": "WORKERS-STOP-LIMITS-4663",
+      "area": "digital workers",
+      "claim": "Stopping or restarting a digital worker gives up at a limit instead of waiting on, and says which worker and what it gave up on: its tasks and connection, its process or its profile's lock. After that, no second copy starts on a profile the first may still hold: the start or restart fails and says why, and the worker starts again once its lock is free. A digital worker stuck on its stop after going offline is ended,       and says what its stop gave up on. A stop dropped while it waited, as when the page that asked for it closes, doesn't keep the next one from ending the process (issue #4663).",
+      "tests": [
+              "lib::workers::a_stop_after_one_that_was_dropped_still_ends_the_workers_process",
+        "lib::workers::a_stop_that_gives_up_names_the_worker_and_on_what_and_no_second_copy_starts",
+        "lib::workers::a_restart_that_gives_up_names_the_worker_and_on_what_and_starts_nothing",
+        "lib::workers::a_digital_worker_stuck_going_offline_is_ended_and_says_what_its_stop_gave_up_on",
+        "workers::a_worker_whose_stop_gave_up_on_its_lock_starts_again_only_once_the_lock_is_free"
+      ]
+    },
+    {
+      "id": "WORKERS-TEST-ENDINGS-4663",
+      "area": "digital workers",
+      "claim": "Where a digital worker test stops its workers and agents at its end, an ending that never comes fails the test at a limit that outlasts a stop's own and is well below the one at which the test runner ends a test. The failure names whose ending it was, the call it waited for and what the stop said it gave up on (issue #4663).",
+      "tests": [
+        "workers::an_ending_held_open_fails_and_names_what_it_waited_for"
+      ]
+    }
+  ]
+}

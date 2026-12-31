@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::chat_actions::conflict;
 use super::runs::{AuditQuery, audit_of};
 use super::{ApiError, AppState, ControlBody, Shared, bad_request, cached, internal};
 use crate::agent::PeerInfo;
@@ -268,7 +268,11 @@ pub(super) async fn create(
         .map_err(refused)?;
     let name = created.worker.name.clone();
     s.allow_saved_peer(created.entry)?;
-    let started = spec.start_with_owner.then(|| sup.start(&name));
+    let started = if spec.start_with_owner {
+        Some(sup.start(&name).await)
+    } else {
+        None
+    };
     s.system(
         "info",
         format!(
@@ -294,7 +298,7 @@ pub(super) async fn start(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    supervisor(&s)?.start(&name).map_err(refused)?;
+    supervisor(&s)?.start(&name).await.map_err(refused)?;
     s.system("info", format!("Starting digital worker {name}"));
     Ok(Json(json!({ "started": name })))
 }
@@ -303,7 +307,8 @@ pub(super) async fn stop(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    if !supervisor(&s)?.stop(&name).await {
+    let stopped = supervisor(&s)?.stop(&name).await;
+    if !stopped.map_err(|why| conflict(format!("{why:#}")))? {
         return Err(bad_request(format!(
             "'{name}' isn't running, or wasn't started by this agent"
         )));
@@ -462,7 +467,7 @@ pub(super) async fn audit(
 
 /// Stops a worker this agent runs, deletes it (ending a factory agent's deployment on it),
 /// and takes it off the allowlist and out of the squads. Refused while it runs outside
-/// this agent, or when its process didn't end once stopped.
+/// this agent, or when its stop didn't finish.
 pub(super) async fn delete(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -470,15 +475,14 @@ pub(super) async fn delete(
     let sup = supervisor(&s)?;
     let me = s.info.profile.reload().map_err(internal)?;
     let worker = workers::worker_of(&me, &name).map_err(refused)?;
-    let conflict = |message: String| (StatusCode::CONFLICT, Json(json!({ "error": message })));
     if sup.process(&worker) == Process::Elsewhere {
         return Err(conflict(format!(
             "'{name}' is running outside this agent: stop it there (/quit or Ctrl+C), then delete it"
         )));
     }
-    if sup.stop(&name).await && worker.is_running() {
+    if let Err(why) = sup.stop(&name).await {
         return Err(conflict(format!(
-            "'{name}' was stopped, but its process didn't end, so it isn't deleted: try again in a moment"
+            "'{name}' isn't deleted, as its stop didn't finish: try again in a moment ({why:#})"
         )));
     }
     let ended = workers::delete(&me, &name).map_err(|e| conflict(format!("{e:#}")))?;

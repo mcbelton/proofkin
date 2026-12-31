@@ -1992,6 +1992,50 @@ pub(crate) fn end_process_trees(
     }
 }
 
+/// How long `taskkill` gets to end processes: a runtime that ends waits for the thread that
+/// waits for it.
+#[cfg(windows)]
+const TASKKILL_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a program that [`ends_within`] ended gets to be gone: Windows only starts to end it.
+#[cfg(any(windows, test))]
+const KILLED_WAIT: Duration = Duration::from_secs(2);
+
+/// Waits for `child` to end, and ends it with `kill` if it still runs after `within`. Returns
+/// whether it ended on its own. Fails when it still runs [`KILLED_WAIT`] after `kill`.
+#[cfg(any(windows, test))]
+fn ends_within(
+    child: &mut std::process::Child,
+    within: Duration,
+    kill: impl FnOnce(&mut std::process::Child) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let ended_by = |child: &mut std::process::Child, within| {
+        let deadline = Instant::now() + within;
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok::<_, std::io::Error>(true)
+    };
+    if ended_by(child, within)? {
+        return Ok(true);
+    }
+    kill(child)?;
+    if ended_by(child, KILLED_WAIT)? {
+        return Ok(false);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "it hadn't ended after {} s, and still ran {} s after it was ended",
+            within.as_secs(),
+            KILLED_WAIT.as_secs()
+        ),
+    ))
+}
+
 fn end_processes(pids: &[u32], owned_tree: bool) {
     #[cfg(windows)]
     for batch in pids.chunks(64) {
@@ -2003,11 +2047,20 @@ fn end_processes(pids: &[u32], owned_tree: bool) {
         for pid in batch {
             cmd.args(["/PID", &pid.to_string()]);
         }
-        let _ = cmd
+        let ended = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+            .and_then(|mut taskkill| ends_within(&mut taskkill, TASKKILL_WAIT, |it| it.kill()));
+        match ended {
+            Ok(true) => {}
+            Ok(false) => eprintln!(
+                "taskkill hadn't ended processes {batch:?} after {} s and was ended: they may still run",
+                TASKKILL_WAIT.as_secs()
+            ),
+            Err(error) => eprintln!("could not end processes {batch:?} with taskkill: {error}"),
+        }
     }
     #[cfg(unix)]
     for &pid in pids {
@@ -2444,6 +2497,49 @@ pub(crate) fn refused_prompt(task: &str, refused: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runs_a_minute() -> std::process::Child {
+        let mut command = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+        if cfg!(windows) {
+            command.args(["-n", "60", "127.0.0.1"]);
+        } else {
+            command.arg("60");
+        }
+        command.stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    /// The system may take its time to end a program: what waits for it goes on, and says so.
+    #[test]
+    fn a_program_that_outlasts_its_end_is_waited_for_only_so_long() {
+        let mut child = runs_a_minute();
+        let since = Instant::now();
+        let waited = ends_within(&mut child, Duration::from_millis(100), |_| Ok(()));
+        let took = since.elapsed();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let error = waited.unwrap_err().to_string();
+        assert!(
+            error.contains("still ran 2 s after it was ended"),
+            "{error}"
+        );
+        assert!(
+            took < Duration::from_secs(30),
+            "it was waited for: {took:?}"
+        );
+    }
+
+    #[test]
+    fn a_program_that_doesnt_end_in_time_is_ended() {
+        let mut child = runs_a_minute();
+        let since = Instant::now();
+        let within = Duration::from_millis(100);
+        assert!(!ends_within(&mut child, within, |it| it.kill()).unwrap());
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "it was waited for"
+        );
+        assert!(child.try_wait().unwrap().is_some(), "it still runs");
+    }
 
     /// Issue #2309: a fan-in's prompt says which side deleted each file git couldn't merge
     /// three ways and where the other's version is, without claiming markers in it; with
