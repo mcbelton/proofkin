@@ -168,6 +168,13 @@ listed as such, and doesn't count.
 | Keywords | `--keyword <word>`…, `--no-keywords` | Up to 30 words that name it, each at most 60 characters, for triage |
 | Work repository | `--work`, `--not-work` | Whether it is a work repository, which triage uses to tell your work's requests from the rest |
 
+`repo set` also takes `--merge owner|default` and `--delegate off|default`, which aren't Inbox
+settings: they keep the repository's merges and sign-offs with its owner, and work for a
+repository that isn't connected too (see
+[Keep merges and sign-offs with the owner](plans.md#keep-merges-and-sign-offs-with-the-owner)).
+`repo list` shows them after the Inbox settings, and `repo list --json` as `keeps`:
+`{"merge": "owner", "delegate": "default"}`, or null when they can't be read.
+
 `repo set` changes only what you give it. `--channel` and `--keyword` replace the whole list.
 A change that isn't valid changes nothing and says why.
 
@@ -2496,8 +2503,8 @@ The panel tells apart these cases ([#2621](https://github.com/mcbelton/proofkin/
 | `proofkin inbox delete <id>… --profile P`, or `proofkin inbox delete --state ignored\|done-elsewhere\|archived --profile P` | Deletes requests, or every request of the state, and prints how to undo it within 10 minutes. Audited by the requests' IDs |
 | `proofkin inbox undelete <id>… --profile P` | Undoes a delete within its 10 minutes: each request is back as it was. Audited by the requests' IDs |
 | `proofkin inbox digest [--daily on\|off] [--json] --profile P` | Says where the daily digest goes and where the last one went, and shows what it would hold now; `--daily` turns it on or off |
-| `proofkin inbox repo list [--json] --profile P` | Lists each connected repository's Inbox settings |
-| `proofkin inbox repo set <repo> [options] --profile P` | Changes a connected repository's Inbox settings (see [A repository's Inbox settings](#a-repositorys-inbox-settings)). `<repo>` is the repository as `repo list` shows it (`host/owner/repo`), or its URL |
+| `proofkin inbox repo list [--json] --profile P` | Lists each connected repository's Inbox settings, and whether its merges and sign-offs stay with its owner |
+| `proofkin inbox repo set <repo> [options] --profile P` | Changes a connected repository's Inbox settings (see [A repository's Inbox settings](#a-repositorys-inbox-settings)), or with `--merge owner\|default` and `--delegate off\|default` whether any repository's merges and sign-offs [stay with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner). `<repo>` is the repository as `repo list` shows it (`host/owner/repo`), or its URL |
 | `proofkin inbox action list [--json] --profile P` | Lists the handlers, each with its kind, what it covers, its actions and their policies, and the rest of its settings (see [Commands for handlers](#commands-for-handlers)). `--json` answers as `GET /api/inbox/actions` does |
 | `proofkin inbox action add <kind> [options] --profile P` | Adds a handler for the kind `<kind>`, with the settings of [Handlers](#handlers) |
 | `proofkin inbox action set <kind> [options] --profile P` | Changes a handler: only what you give it. Opting a repository in to approving on its own, or taking live a handler opted in somewhere, prints that your organization may require a human reviewer |

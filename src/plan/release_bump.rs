@@ -387,7 +387,8 @@ mod tests {
     use super::*;
     use crate::audit::{AuditLog, Outcome};
     use crate::evidence::{Evidence, GitCommit, sha256_hex};
-    use crate::plan::pull_requests::delegated_review;
+    use crate::owner_keeps::{DelegateKept, KeepsChange};
+    use crate::plan::pull_requests::{delegated_review, note_finished};
     use crate::plan::testing::{any_peer, boss_with};
     use crate::plan::{Plan, RunContext, ancestors};
     use crate::profile::Profile;
@@ -539,6 +540,7 @@ index 3456789..4567890 100644
         let mut evidence = Evidence::new(EvidenceKind::Task, "worker", key.public(), boss, 7);
         evidence.provider = Some(Provider::Codex);
         evidence.share = Some("app".into());
+        evidence.repo = Some("example/widgets".into());
         evidence.git = Some(GitCommit {
             branch: "release".into(),
             base: base.into(),
@@ -579,9 +581,15 @@ index 3456789..4567890 100644
                 release_bump: Some(self.clone()),
                 ..Default::default()
             };
-            let review =
-                delegated_review(&plan, &plan.steps[1], &ancestors(&plan, "ok"), &ctx, &[])
-                    .unwrap();
+            let review = delegated_review(
+                &plan,
+                &plan.steps[1],
+                &ancestors(&plan, "ok"),
+                &ctx,
+                &[],
+                &Default::default(),
+            )
+            .unwrap();
             let folder = self.ensure_enabled(profile, Some("app")).unwrap();
             let base = git(&folder.path, &["rev-parse", "HEAD^"]).await.unwrap();
             let steps = vec![("bump".into(), signed(agent.id(), base.trim(), patch))].into();
@@ -607,14 +615,138 @@ index 3456789..4567890 100644
     }
 
     #[tokio::test]
-    async fn only_the_release_runs_signoff_approves_and_audits_the_signed_bump() {
+    async fn a_repository_that_keeps_sign_offs_leaves_a_bump_to_its_owner() {
         let home = tempfile::tempdir().unwrap();
         let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let keep = KeepsChange {
+            delegate: Some(DelegateKept::Off),
+            ..Default::default()
+        };
+        crate::repo_settings::change_keeps(&profile, "github.com/example/widgets", keep).unwrap();
+        let agent = boss_with(WORKER).await;
+        let plan = Plan::parse("bump @worker:app Bump\nok after bump approve @me Check").unwrap();
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("release".into()),
+            release_bump: Some(bump()),
+            ..Default::default()
+        };
+        let review = delegated_review(
+            &plan,
+            &plan.steps[1],
+            &ancestors(&plan, "ok"),
+            &ctx,
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(review.release_bump.is_some());
+        let steps = vec![("bump".into(), signed(agent.id(), "base", PATCH))].into();
+        let ask = ApprovalAsk::default();
+        let pending = agent.ask_approval(
+            None,
+            agent.new_task_id(),
+            &ask,
+            false,
+            Some(steps),
+            Some(review),
+            None,
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let request = agent.approvals().pop().unwrap();
+        assert_eq!(
+            request.delegation_error.as_deref(),
+            Some(
+                "The owner signs off: repository github.com/example/widgets keeps sign-offs \
+                 with the owner."
+            )
+        );
+        agent.answer_approval(request.id, true, "").await.unwrap();
+        let answer = pending.await.unwrap();
+        assert!(answer.ok && !answer.evidence.unwrap().delegated);
+        let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+        assert!(audit.is_empty(), "the bump wasn't refused: {audit:?}");
+        agent.shutdown().await;
+    }
+
+    /// Issue #4620: a step beside the sign-off counts in the repository it ran in once it is
+    /// done, not in the one its folder is linked to now, here unknown as its peer is offline; the
+    /// waiting sign-off then finds by itself that nothing keeps it any more.
+    #[tokio::test]
+    async fn a_waiting_sign_off_goes_by_where_a_parallel_step_ran_once_it_is_done() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let keep = KeepsChange {
+            delegate: Some(DelegateKept::Off),
+            ..Default::default()
+        };
+        crate::repo_settings::change_keeps(&profile, "github.com/example/kept", keep).unwrap();
+        let agent = boss_with(WORKER).await;
+        let text = "a @worker:app Build\nside @offline:app Side\nok after a approve @me Check";
+        let plan = Plan::parse(text).unwrap();
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            ..Default::default()
+        };
+        let finished = crate::signoff::FinishedSteps::default();
+        let earlier = ancestors(&plan, "ok");
+        let review = delegated_review(&plan, &plan.steps[2], &earlier, &ctx, &[], &finished);
+        let done = signed(agent.id(), "base", PATCH);
+        let ask = ApprovalAsk::default();
+        let pending = agent.ask_approval(
+            None,
+            agent.new_task_id(),
+            &ask,
+            false,
+            Some(vec![("a".into(), done.clone())].into()),
+            review,
+            None,
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let why = || agent.approvals().pop().unwrap().delegation_error.unwrap();
+        assert!(why().contains("isn't known"), "{}", why());
+
+        let states = [("a".to_owned(), done.clone()), ("side".to_owned(), done)];
+        note_finished(&finished, &plan, &states.into());
+        let let_go = async {
+            while why() != "delegated sign-offs are off" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            answer = &mut pending => panic!("nobody answered: {}", answer.is_ok()),
+            said = tokio::time::timeout(Duration::from_secs(30), let_go) => said.unwrap(),
+        }
+        agent.shutdown().await;
+    }
+
+    /// Turns the automatic releases of `repo` on or off.
+    fn enable(profile: &Profile, repo: &crate::github::Repo, enabled: bool) {
+        crate::repo_lessons::release_auto::Change {
+            enabled: Some(enabled),
+            ..Default::default()
+        }
+        .save(
+            profile,
+            repo,
+            &crate::repo_lessons::By {
+                name: "owner".into(),
+                id: "id".into(),
+            },
+            "test",
+        )
+        .unwrap();
+    }
+
+    /// example/widgets, which releases by itself, linked to a clone in `home`; and its base.
+    async fn releasing(profile: &Profile, home: &std::path::Path) -> (crate::github::Repo, String) {
         let repo = crate::github::Repo {
             name: "app".into(),
             host: "github.com".into(),
             slug: "example/widgets".into(),
-            path: home.path().join("app"),
+            path: home.join("app"),
             branch: "main".into(),
         };
         crate::github::RepoStore {
@@ -622,24 +754,86 @@ index 3456789..4567890 100644
         }
         .save(&profile.repos_path())
         .unwrap();
-        let enable = |enabled| {
-            crate::repo_lessons::release_auto::Change {
-                enabled: Some(enabled),
-                ..Default::default()
-            }
-            .save(
-                &profile,
-                &repo,
-                &crate::repo_lessons::By {
-                    name: "owner".into(),
-                    id: "id".into(),
-                },
-                "test",
-            )
-            .unwrap();
-        };
-        enable(true);
+        enable(profile, &repo, true);
         let base = clone_with(&repo.path, &lock("]\n")).await;
+        (repo, base)
+    }
+
+    /// The check of a bump may fetch from its host: a setting made meanwhile still counts.
+    #[tokio::test]
+    async fn a_setting_made_while_a_bump_is_checked_leaves_it_to_its_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let (_, base) = releasing(&profile, home.path()).await;
+        let agent = boss_with(WORKER).await;
+        let plan = Plan::parse("bump @worker:app Bump\nok after bump approve @me Check").unwrap();
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("release".into()),
+            release_bump: Some(bump()),
+            ..Default::default()
+        };
+        let review = delegated_review(
+            &plan,
+            &plan.steps[1],
+            &ancestors(&plan, "ok"),
+            &ctx,
+            &[],
+            &Default::default(),
+        )
+        .unwrap();
+        let steps = vec![("bump".into(), signed(agent.id(), &base, PATCH))].into();
+        let ask = ApprovalAsk::default();
+        let pending = agent.ask_approval(
+            None,
+            agent.new_task_id(),
+            &ask,
+            false,
+            Some(steps),
+            Some(review),
+            None,
+        );
+        tokio::pin!(pending);
+        // It waits for git in the check, so the settings were read before it.
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let request = agent.approvals().pop().unwrap();
+        assert_eq!(request.delegation_error, None);
+        let keep = KeepsChange {
+            delegate: Some(DelegateKept::Off),
+            ..Default::default()
+        };
+        crate::repo_settings::change_keeps(&profile, "github.com/example/widgets", keep).unwrap();
+        let told = async {
+            loop {
+                let request = agent.approvals().pop().unwrap();
+                if let Some(why) = request.delegation_error {
+                    break why;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let why = tokio::select! {
+            answer = &mut pending => panic!("signed without its owner: {}", answer.is_ok()),
+            why = tokio::time::timeout(Duration::from_secs(30), told) => why.unwrap(),
+        };
+        assert_eq!(
+            why,
+            "The owner signs off: repository github.com/example/widgets keeps sign-offs with \
+             the owner."
+        );
+        agent.answer_approval(request.id, true, "").await.unwrap();
+        let answer = pending.await.unwrap();
+        assert!(answer.ok && !answer.evidence.unwrap().delegated);
+        let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+        assert_eq!(audit.len(), 1, "only the flow's own entry: {audit:?}");
+        agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_release_runs_signoff_approves_and_audits_the_signed_bump() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let (repo, base) = releasing(&profile, home.path()).await;
         let agent = boss_with(WORKER).await;
         let plan = Plan::parse("bump @worker:app Bump\nok after bump approve @me Check").unwrap();
         let mut ctx = RunContext {
@@ -648,7 +842,15 @@ index 3456789..4567890 100644
             ..Default::default()
         };
         let review = |ctx: &RunContext| {
-            delegated_review(&plan, &plan.steps[1], &ancestors(&plan, "ok"), ctx, &[]).unwrap()
+            delegated_review(
+                &plan,
+                &plan.steps[1],
+                &ancestors(&plan, "ok"),
+                ctx,
+                &[],
+                &Default::default(),
+            )
+            .unwrap()
         };
         assert!(review(&ctx).release_bump.is_none());
         ctx.release_bump = Some(ReleaseBump {
@@ -746,7 +948,7 @@ index 3456789..4567890 100644
             assert!(refused.approval_note.as_deref().unwrap().contains(why));
         }
         assert_eq!(AuditLog::read(&profile.audit_path(), 10).unwrap().len(), 6);
-        enable(false);
+        enable(&profile, &repo, false);
         assert!(
             bump()
                 .check(&agent, &steps(signed(agent.id(), &base, PATCH)), &profile)

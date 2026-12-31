@@ -134,6 +134,7 @@ impl Inner {
             bail!("a check run carries no work of its own");
         }
         let (ctx, share) = self.admit_task(id, task, run)?;
+        let repo = self.repo_now(&share);
         run.granted = Some(ctx.access);
         let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {
@@ -242,6 +243,7 @@ impl Inner {
             task_id,
         );
         evidence.share = Some(share.name.clone());
+        evidence.repo = repo;
         evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
         evidence.checks = results;
         evidence.e2e = reports;

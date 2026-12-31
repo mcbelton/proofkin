@@ -432,7 +432,12 @@ run on main.
   follows](#a-plan-that-already-works-on-the-issue-3851) for the issue, whatever its `Closes`
   names. And one its owner released with **Merge anyway**
   (`POST /api/pr/merge-anyway` with `{"pr": "12"}`): the feed and the audit log say so, and
-  only that pull request goes on. A new break holds it again.
+  only that pull request goes on. A new break holds it again. In a project or a repository that
+  [keeps merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner), it is the
+  only one of these the boss merges, as your own click, and
+  [only at the ready commit you saw](merge-rules.md#who-merges). There the request must name
+  that commit as `head`, and is refused (`409`) without it or once another is ready. Only the
+  owner may make it: anyone else is refused (`403`).
 - **Released.** Once the issue closes (the fix's pull request closes it, or the workflow
   closes it when main passes), the boss's next look sees it, within 5 minutes, and the held
   pull requests go on in their order.

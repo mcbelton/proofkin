@@ -3536,13 +3536,16 @@ pub(crate) trait MergeHost: Send + Sync {
     ) -> Result<Option<String>>;
 
     /// Merges `ready` (ID `id`) at its ready head, or adds it to its base branch's merge queue,
-    /// as the base branch's rules allow (#2496), once `may` says that it still may. A refusal, or
-    /// no answer, is a [`crate::github::MergeRefusal`].
+    /// as the base branch's rules allow (#2496). A refusal, or no answer, is a
+    /// [`crate::github::MergeRefusal`]. It asks `still_may`, then `may`, right before it does,
+    /// after all it reads first: [`crate::github::MergeStart::Kept`] when the first says no
+    /// (#4620), and the second's error when it refuses.
     async fn merge(
         &self,
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
+        still_may: crate::github::StillMay<'_>,
         may: &MayMerge<'_>,
     ) -> Result<crate::github::MergeStart>;
 
@@ -3552,6 +3555,12 @@ pub(crate) trait MergeHost: Send + Sync {
         _slug: &str,
         _ready: &ReadyPullRequest,
     ) -> Result<crate::github::QueueState> {
+        bail!("{} has no merge queue the boss follows", self.host_name())
+    }
+
+    /// Takes `ready` (ID `id`), which [`Self::merge`] added to its base branch's merge queue,
+    /// out of it (#4620). An error leaves it there.
+    async fn dequeue(&self, _slug: &str, _id: &str, _ready: &ReadyPullRequest) -> Result<()> {
         bail!("{} has no merge queue the boss follows", self.host_name())
     }
 
@@ -3774,9 +3783,10 @@ impl MergeHost for GithubCredentials {
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
+        still_may: crate::github::StillMay<'_>,
         may: &MayMerge<'_>,
     ) -> Result<crate::github::MergeStart> {
-        self.merge_plan_pull(slug, id, ready, may).await
+        self.merge_plan_pull(slug, id, ready, still_may, may).await
     }
 
     async fn merge_queue_state(
@@ -3785,6 +3795,10 @@ impl MergeHost for GithubCredentials {
         ready: &ReadyPullRequest,
     ) -> Result<crate::github::QueueState> {
         GithubCredentials::merge_queue_state(self, slug, ready).await
+    }
+
+    async fn dequeue(&self, slug: &str, id: &str, ready: &ReadyPullRequest) -> Result<()> {
+        self.dequeue_plan_pull(slug, id, ready).await
     }
 
     async fn changed_paths(

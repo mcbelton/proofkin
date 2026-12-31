@@ -1,17 +1,25 @@
 //! The model and reasoning effort plans are drafted at when a request names none (#4403), kept
 //! in the profile apart from the defaults its tasks run at ([`crate::models`]), whose policy
 //! (the allowed models and efforts) still applies.
+//!
+//! Also what a draft says when a project or a repository keeps its merges or its sign-offs with
+//! its owner (#4620): [`with_owner_keeps`] writes it, whatever the model wrote, and
+//! [`owner_keeps_section`] tells the model.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{TRY_LIMIT, provider_for};
+use super::{Available, TRY_LIMIT, provider_for, tidy};
 use crate::llm::Provider;
 use crate::models::{ModelChoice, check_effort, check_name, choice, fit_effort};
+use crate::owner_keeps::Settings;
+use crate::plan::{Plan, step_text_at};
 use crate::profile::Profile;
+use crate::project::StepRepo;
 
 /// The reasoning effort plans are drafted at until the owner saves another.
 pub const EFFORT: &str = "high";
@@ -122,4 +130,138 @@ impl DraftDefaults {
                 .unwrap_or_else(|| saved.saved_effort().to_owned()),
         )
     }
+}
+
+/// Drafted plan `text` with `merge=owner` on each pull request step whose merge a project's or
+/// a repository's setting keeps with the owner, in place of a `merge=hold`, and `delegate: off`
+/// when one keeps its sign-offs. A setting that can't be read keeps both, as the rule says
+/// ([`crate::owner_keeps`]). A repository that isn't known now adds neither, which would stay
+/// once its peer is back: the boss reads the settings again before it merges or signs.
+pub(super) fn with_owner_keeps(text: &str, available: &Available) -> String {
+    let Some(profile) = &available.profile else {
+        return text.to_owned();
+    };
+    let (peers, squads) = (&available.peers, &available.squads);
+    let plan = Plan::parse_lines(text).0;
+    let kept: BTreeSet<&str> = plan
+        .steps
+        .iter()
+        .filter(|step| step.pr && !step.merge_owner)
+        .filter(|step| {
+            Settings::of_merge(profile, &plan, step, peers, squads)
+                .of_known()
+                .merges_kept()
+                .is_some()
+        })
+        .map(|step| step.id.as_str())
+        .collect();
+    let sign_offs = !plan.steps.is_empty()
+        && !plan.delegate_off
+        && Settings::of_sign_offs(profile, &plan, &[], peers, Some(squads))
+            .of_known()
+            .sign_offs_kept()
+            .is_some();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    for (at, _) in tidy::blocks(&lines) {
+        let line = lines[at];
+        if kept.contains(line.split_whitespace().next().unwrap_or_default()) {
+            out[at] = with_merge_owner(line);
+        }
+    }
+    if sign_offs {
+        let first = lines
+            .iter()
+            .take_while(|line| {
+                let line = line.trim_start();
+                line.starts_with("//") || line.starts_with("project:")
+            })
+            .count();
+        out.insert(first, "delegate: off".to_owned());
+    }
+    tidy::rejoined(out.into_iter().map(Some), text)
+}
+
+/// Pull request step line `line`, which has no `merge=owner`, with it.
+fn with_merge_owner(line: &str) -> String {
+    let text_at = step_text_at(line);
+    let (options, text) = line.split_at(text_at.unwrap_or(line.len()));
+    let mut held = false;
+    let words = options.split_inclusive(char::is_whitespace).map(|word| {
+        if word.trim_end() == "merge=hold" {
+            held = true;
+            word.replace("hold", "owner")
+        } else {
+            word.to_owned()
+        }
+    });
+    let options: String = words.collect();
+    match (held, text_at) {
+        (true, _) => format!("{options}{text}"),
+        (false, Some(_)) => format!("{options}merge=owner {text}"),
+        (false, None) => format!("{} merge=owner", options.trim_end()),
+    }
+}
+
+/// What the drafting model is told of the settings that keep merges and sign-offs with the
+/// owner: that of `project`, the plan's, and those of the repositories its steps can work in,
+/// which are the project's only when it is in one. Empty when none keeps anything.
+pub(super) fn owner_keeps_section(project: Option<&str>, available: &Available) -> String {
+    let Some(profile) = &available.profile else {
+        return String::new();
+    };
+    let everywhere = Settings::read(profile, project, &[]);
+    let (merges, sign_offs) = (everywhere.merges_kept(), everywhere.sign_offs_kept());
+    let mut said = Vec::new();
+    if let Some(kept) = &merges {
+        said.push(format!(
+            "- Put `merge=owner` on every `pr` step. {}",
+            kept.why
+        ));
+    }
+    if let Some(kept) = &sign_offs {
+        said.push(format!("- Write the line `delegate: off`. {}", kept.why));
+    }
+    let within = project.and_then(|name| available.projects.get(name));
+    let mut repos: Vec<StepRepo> = Vec::new();
+    for share in available.peers.iter().flat_map(|peer| &peer.shares) {
+        let Some((host, slug)) = share.repo_parts() else {
+            continue;
+        };
+        let repo = StepRepo {
+            host: Some(host.to_owned()),
+            slug: slug.to_owned(),
+        };
+        if !repos.contains(&repo) && within.is_none_or(|project| project.rank(&repo).is_some()) {
+            repos.push(repo);
+        }
+    }
+    for repo in repos {
+        let settings = Settings::read(profile, project, &[Some(repo)]);
+        if merges.is_none()
+            && let Some(kept) = settings.merges_kept()
+        {
+            said.push(format!(
+                "- Put `merge=owner` on each `pr` step in this repository. {}",
+                kept.why
+            ));
+        }
+        if sign_offs.is_none()
+            && let Some(kept) = settings.sign_offs_kept()
+        {
+            said.push(format!(
+                "- Write the line `delegate: off` if a step works in this repository. {}",
+                kept.why
+            ));
+        }
+    }
+    if said.is_empty() {
+        return String::new();
+    }
+    format!(
+        "## Who merges and who signs off\n\nThese settings hold even when the goal doesn't \
+         mention them:\n\n{}\n\n`merge=owner` takes the place of `merge=hold`: a step has one \
+         `merge=`.\n\n",
+        said.join("\n")
+    )
 }

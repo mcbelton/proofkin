@@ -663,7 +663,9 @@ like `ask`:
   ask, as under `ask`: on a public repository anyone can comment, and lessons steer every later
   task. The fact a peer records says only whether a thread's authors were trusted, not who
   they were. Only the boss and your own peers' word counts: another person's peer judges a
-  thread by whom it trusts, so a lesson from a review round it ran asks you.
+  thread by whom it trusts, so a lesson from a review round it ran asks you. A repository that
+  [keeps merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner), or whose
+  setting can't be read, makes the boss ask too.
 - `ask` (the default): the boss asks you to approve the merge of the ready head.
 - `off`: you merge it, as before.
 
@@ -684,7 +686,9 @@ they wait for you. After a repair, the boss checks the new head before asking fo
 When the boss merges it, it does so only as the base branch's rules allow, as a plan's pull
 request ([merge rules](merge-rules.md)): where they require GitHub's merge queue, it adds the
 pull request to the queue, and it waits there as *in GitHub's merge queue* until the queue
-merges it.
+merges it. When the repository's setting starts to keep merges with you while it is there, the
+boss takes it out of the queue at its next look and asks you, unless you approved the merge of
+that commit. When it can't, it says once that the queue will still merge it.
 
 Set it for each linked repository with `proofkin repo lessons merge auto|ask|off --repo R`, or
 in the web UI (below). A change is audited, and an approval or a ready time kept under the

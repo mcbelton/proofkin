@@ -40,9 +40,10 @@ use super::placement::{
 use super::priority::RunLine;
 use super::prompts::{Earlier, NOT_DONE_NOTE, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
-    PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci, plan_checks,
-    pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_description, pr_sources, reviewers_for,
-    round_provider, round_signed_out, signed_out_members, signoff_steps, sources_rely_on_ci,
+    PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci, note_finished,
+    plan_checks, pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_description, pr_sources,
+    reviewers_for, round_provider, round_signed_out, signed_out_members, signoff_steps,
+    sources_rely_on_ci,
 };
 use super::release_bump::may_open;
 use super::releases;
@@ -1535,6 +1536,8 @@ pub(crate) async fn run_plan_reporting(
     // Which of the plan's sign-offs are approved, for the pull requests the boss watches
     // without their peers: each waits for those that hold its merge (#1510).
     let (approvals, approved) = tokio::sync::watch::channel(BTreeSet::new());
+    // Its finished steps, for the settings that keep its sign-offs with their owner (#4620).
+    let finished = crate::signoff::FinishedSteps::default();
     let mut running: JoinSet<StepEnd> = JoinSet::new();
     // Closing the pull requests the plan supersedes, once a pull request of its merged (#2529).
     let mut closing: JoinSet<()> = JoinSet::new();
@@ -1676,6 +1679,7 @@ pub(crate) async fn run_plan_reporting(
         }
     }
     'run: loop {
+        note_finished(&finished, plan, &states);
         ctx.retries.doing("moving steps", None);
         // Its plan's pauses and waits may have changed what its waiting steps' time goes to.
         ctx.ledger.tick();
@@ -2081,7 +2085,14 @@ pub(crate) async fn run_plan_reporting(
                         if sent.peer_id.is_none() {
                             let earlier = ancestors(plan, &step.id);
                             approval_steps = Some(signoff_steps(plan, &earlier, &states));
-                            review = delegated_review(plan, step, &earlier, ctx, sent_back_for);
+                            review = delegated_review(
+                                plan,
+                                step,
+                                &earlier,
+                                ctx,
+                                sent_back_for,
+                                &finished,
+                            );
                             if let Some(review) = &mut review {
                                 review.interrupted = *superseded;
                             }
@@ -2431,8 +2442,14 @@ pub(crate) async fn run_plan_reporting(
                             let approval_steps = approver
                                 .is_none()
                                 .then(|| signoff_steps(plan, &earlier, &states));
-                            let review =
-                                delegated_review(plan, step, &earlier, ctx, &sent_back_for);
+                            let review = delegated_review(
+                                plan,
+                                step,
+                                &earlier,
+                                ctx,
+                                &sent_back_for,
+                                &finished,
+                            );
                             let resend = approver.and_then(|id| {
                                 super::own_peer::send_check(plan, step, &name, id, ctx, &live)
                             });
@@ -3584,14 +3601,18 @@ pub(crate) async fn run_plan_reporting(
                                     .as_ref()
                                     .and_then(|profile| profile.reload().ok()?.github_user())
                                     .or_else(|| ctx.recipients.github.clone());
-                                // The peer says who merges it: this boss (as `Merges` does,
-                                // with `plan_merge auto`), unless the step leaves it to its owner.
-                                ask.boss_merges = !step.merge_owner
-                                    && ctx.owner_profile.as_ref().is_some_and(|profile| {
-                                        profile.reload().is_ok_and(|profile| {
-                                            profile.config.plan_merge
-                                                == crate::profile::PlanMerge::Auto
-                                        })
+                                // The peer says who merges it, by the settings as saved now
+                                // (#4620); `Merges` asks them again before it merges.
+                                ask.boss_merges =
+                                    ctx.owner_profile.as_ref().is_some_and(|profile| {
+                                        super::merges::boss_merges_on(
+                                            profile,
+                                            ctx,
+                                            plan,
+                                            step,
+                                            &peer,
+                                            task.share.as_deref(),
+                                        )
                                     });
                                 if let Some(bump) = &ctx.release_bump {
                                     bump.leaves_ci_to_the_release(&mut ask);
@@ -4623,6 +4644,9 @@ pub(crate) async fn run_plan_reporting(
                 let routed_step = routed(plan, original, &targets, &states);
                 let step = &*routed_step;
                 merges.stop(agent, ctx, &id);
+                if step.pr && result.as_ref().is_ok_and(|delivered| delivered.ok) {
+                    merges.landed(&id);
+                }
                 peer_reviewing.stop(&id);
                 peer_approving.stop(&id);
                 // Stopped by its owner: it starts again, alone, once resumed (#1035).

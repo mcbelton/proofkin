@@ -9,7 +9,11 @@ use proofkin::inbox::actions::{
 use proofkin::inbox::{
     self, ChannelRef, InboxRepos, RepoChange, Requests, State, WorkItems, digest, repos, view,
 };
-use proofkin::repo_account::RepoAccounts;
+use proofkin::owner_keeps::{KeepsChange, OwnerKeeps};
+use proofkin::repo_account::{RepoAccounts, RepoRef};
+use proofkin::repo_settings::{
+    RepoKeeps, UNREADABLE, change_keeps, change_repo, describe_keeps, same_repo,
+};
 use proofkin::settings_history::Origin;
 
 #[derive(Subcommand)]
@@ -709,7 +713,8 @@ fn dropped_action(given: &str) -> Result<Dropped, String> {
 
 #[derive(Subcommand)]
 pub(super) enum InboxRepoCommand {
-    /// List each connected repository's Inbox settings.
+    /// List each connected repository's Inbox settings, and whether merges and sign-offs stay
+    /// with the owner in it and in any other repository set so.
     List {
         /// Print them as JSON.
         #[arg(long)]
@@ -717,19 +722,24 @@ pub(super) enum InboxRepoCommand {
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Change a connected repository's Inbox settings: what you leave out stays as it is.
+    /// Change a connected repository's Inbox settings, or whether a repository's merges and
+    /// sign-offs stay with you: what you leave out stays as it is.
     #[command(after_help = "\
 examples:
+  proofkin inbox repo set github.com/contoso-labs/widgets --merge owner --delegate off --profile alice
   proofkin inbox repo set github.com/contoso-labs/widgets --on --description \"The widget service\" --profile alice
   proofkin inbox repo set github.com/contoso-labs/widgets --keyword widget --keyword gizmo --channel Widgets/General --profile alice
   proofkin inbox repo set https://dev.azure.com/fabrikam-dev/Gadgets/_git/app --boards fabrikam-dev/Gadgets --area-path \"Gadgets\\App\" --work --profile alice
   proofkin inbox repo set github.com/contoso-labs/widgets --off --profile alice
 Triage names only the repositories on for the Inbox. It knows each by its description, keywords,
 work items and Teams channels. The Inbox reads a channel once the stand-in has looked it up
-(proofkin standin channel add <team> <channel>).")]
+(proofkin standin channel add <team> <channel>).
+--merge and --delegate hold for every plan that works in the repository, in a project or not,
+and need no connected repository. `default` goes back to the boss's setting.")]
     Set {
         /// The connected repository: as `proofkin inbox repo list` shows it (host/slug), or
-        /// its URL.
+        /// its URL. With only --merge and --delegate, also a linked repository's folder or
+        /// any host/owner/repo.
         repo: String,
         /// Turn it on for the Inbox.
         #[arg(long, conflicts_with = "off")]
@@ -771,6 +781,8 @@ work items and Teams channels. The Inbox reads a channel once the stand-in has l
         /// It isn't a work repository.
         #[arg(long)]
         not_work: bool,
+        #[command(flatten)]
+        keeps: KeepsChange,
         #[command(flatten)]
         profile: ProfileArg,
     },
@@ -826,6 +838,18 @@ fn owners_profile(name: &str) -> Result<Profile> {
     let profile = Profile::open(name)?;
     inbox::owners_only(&profile)?;
     Ok(profile)
+}
+
+/// Adds to each of `repos`, as [`view::repos_json`] gives them, what it keeps with its owner as
+/// `keeps`: `{"merge", "delegate"}` with the options' values, or null when `kept` can't be read.
+fn add_keeps(repos: &mut serde_json::Value, kept: Option<&RepoKeeps>) {
+    for row in repos.as_array_mut().into_iter().flatten() {
+        let repo = serde_json::from_value::<RepoRef>(row.clone()).ok();
+        row["keeps"] = match kept.zip(repo) {
+            Some((kept, repo)) => kept.get(&repo).shown(),
+            None => serde_json::Value::Null,
+        };
+    }
 }
 
 /// The Teams channel `given` names: a channel's ID (`19:...`), `TEAM/CHANNEL`, or a channel's
@@ -1082,8 +1106,27 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
             let profile = owners_profile(&profile.name)?;
             let settings = InboxRepos::load(&profile)?;
             let accounts = RepoAccounts::load(&profile.dir)?;
+            let kept = RepoKeeps::load(&profile.dir);
+            // Those that only keep their merges or sign-offs with the owner.
+            let shown = |repo: &RepoRef| {
+                let inbox = settings.repos.iter().map(|settings| &settings.repo);
+                let connected = accounts.accounts.iter().map(|connected| &connected.repo);
+                inbox.chain(connected).any(|other| same_repo(other, repo))
+            };
+            let only_kept: Vec<(&RepoRef, OwnerKeeps)> = kept
+                .iter()
+                .flat_map(RepoKeeps::all)
+                .filter(|(repo, _)| !shown(repo))
+                .collect();
             if json {
-                let out = view::repos_json(&settings, &accounts);
+                let mut all = settings.clone();
+                all.repos.extend(
+                    only_kept
+                        .iter()
+                        .map(|(repo, _)| inbox::RepoSettings::new((*repo).clone())),
+                );
+                let mut out = view::repos_json(&all, &accounts);
+                add_keeps(&mut out, kept.as_ref().ok());
                 println!("{}", serde_json::to_string_pretty(&out)?);
                 return Ok(());
             }
@@ -1092,19 +1135,36 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                     "profile '{}' has no connected repository; connect one with: proofkin repo connect <url> --profile {}",
                     profile.name, profile.name
                 );
-                return Ok(());
+                if kept.is_err() {
+                    println!("{UNREADABLE}");
+                }
             }
+            let keeps = |repo: &RepoRef| match &kept {
+                Ok(kept) => kept.get(repo).describe(),
+                Err(_) => UNREADABLE.to_owned(),
+            };
             for connected in &accounts.accounts {
                 let shown = settings
                     .get(&connected.repo)
                     .cloned()
                     .unwrap_or_else(|| inbox::RepoSettings::new(connected.repo.clone()));
-                println!("{}", view::describe_repo(&shown, true));
+                println!(
+                    "{}; {}",
+                    view::describe_repo(&shown, true),
+                    keeps(&shown.repo)
+                );
             }
-            for kept in &settings.repos {
-                if accounts.get(&kept.repo).is_none() {
-                    println!("{}", view::describe_repo(kept, false));
+            for left in &settings.repos {
+                if accounts.get(&left.repo).is_none() {
+                    println!(
+                        "{}; {}",
+                        view::describe_repo(left, false),
+                        keeps(&left.repo)
+                    );
                 }
+            }
+            for (repo, keeps) in only_kept {
+                println!("{repo}: not connected; {}", keeps.describe());
             }
         }
         InboxCommand::Repo(InboxRepoCommand::Set {
@@ -1122,11 +1182,11 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
             own_work_items,
             work,
             not_work,
+            keeps,
             profile,
         }) => {
             let profile = owners_profile(&profile.name)?;
-            let accounts = RepoAccounts::load(&profile.dir)?;
-            let repo = repos::named(&accounts, &repo)?;
+            let name = repo;
             let work_items = match (boards, issues) {
                 (Some(boards), _) => {
                     let Some((organization, project)) = boards.trim().split_once('/') else {
@@ -1157,11 +1217,28 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                 },
                 work: (work || not_work).then_some(work),
             };
-            let set = repos::set(&profile, &repo, change)?;
+            if change == RepoChange::default() && !keeps.is_empty() {
+                let changed = change_keeps(&profile, &name, keeps)?;
+                println!(
+                    "profile '{}': {}: {}",
+                    profile.name,
+                    changed.repo,
+                    changed.keeps.describe()
+                );
+                if !changed.known {
+                    println!(
+                        "note: profile '{}' has no connected or linked repository {}: check its name",
+                        profile.name, changed.repo
+                    );
+                }
+                return Ok(());
+            }
+            let set = change_repo(&profile, &name, change, keeps)?;
             println!(
-                "profile '{}': {}",
+                "profile '{}': {}; {}",
                 profile.name,
-                view::describe_repo(&set, true)
+                view::describe_repo(&set, true),
+                describe_keeps(&profile, &set.repo)
             );
         }
         InboxCommand::Action(command) => run_inbox_action(command)?,

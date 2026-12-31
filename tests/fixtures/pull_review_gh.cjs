@@ -644,6 +644,11 @@ if (args.includes("repos/acme/app/pulls/7/update-branch")) {
     record({ op: "BossUpdateBranch", variables: { head: expected, base: main, gone: true } });
     refuse("Head ref does not exist");
   }
+  // With `state.pushBeforeUpdate`, someone pushes that commit as the boss asks (#4620).
+  if (state.pushBeforeUpdate && !prior.some((c) => c.op === "BossUpdateBranch")) {
+    execFileSync("git", ["--git-dir", state.origin, "update-ref", `refs/heads/${state.branch}`,
+      state.pushBeforeUpdate]);
+  }
   if (expected !== head()) {
     record({ op: "BossUpdateBranch", variables: { head: expected, base: main, moved: true } });
     refuse("expected head sha didn't match current head ref.");
@@ -1227,6 +1232,20 @@ if (boss && bossFailed < (state.bossFails?.[op] ?? 0)) {
   process.exit(1);
 }
 
+// A setting saved while the boss makes the call `state.onBossCall` names (#4620).
+if (boss && state.onBossCall?.op === op) {
+  const { path: saved, text } = state.onBossCall;
+  fs.writeFileSync(`${saved}.new`, text);
+  fs.renameSync(`${saved}.new`, saved);
+}
+// GitHub refuses the token of the boss's first call of `state.staleToken` (HTTP 401): Proofkin asks
+// gh for the token again, then would make the call once more.
+if (boss && state.staleToken === op && !prior.some((c) => c.op === `Boss${op}`)) {
+  record({ op: `Boss${op}`, variables });
+  fs.writeSync(2, "gh: Bad credentials (HTTP 401)" + String.fromCharCode(10));
+  process.exit(1);
+}
+
 switch (op) {
   case "OpenedFrom":
     assert.equal(variables.branch, state.branch);
@@ -1568,10 +1587,23 @@ switch (op) {
     record({ op: "Enqueued", variables: { head: variables.head } });
     data({ enqueuePullRequest: { mergeQueueEntry: { position: 1 } } });
     break;
+  // The boss takes #7 out of the queue (#4620), unless GitHub refuses: `state.dequeueRefusal`.
+  case "DequeuePullRequest":
+    assert.ok(boss);
+    assert.equal(variables.id, "PR_7");
+    if (state.dequeueRefusal) {
+      record({ op: "BossDequeuePullRequest", variables });
+      console.log(JSON.stringify({ data: null, errors: [{ message: state.dequeueRefusal }] }));
+      break;
+    }
+    record({ op: "Dequeued", variables: {} });
+    data({ dequeuePullRequest: { mergeQueueEntry: { position: 1 } } });
+    break;
   case "PlanPullQueue": {
     assert.ok(boss);
     assert.equal(variables.number, 7);
-    const enqueued = prior.some((c) => c.op === "Enqueued");
+    const moves = prior.filter((c) => ["Enqueued", "Dequeued"].includes(c.op));
+    const enqueued = moves.at(-1)?.op === "Enqueued";
     const mergesNow = enqueued && state.queueMerges === true && pullState(prior) === "OPEN";
     if (mergesNow) record({ op: "Merged", variables: { head: head(), queue: true } });
     const merged = mergesNow || pullState(prior) === "MERGED";

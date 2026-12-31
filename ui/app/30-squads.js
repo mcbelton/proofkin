@@ -734,8 +734,24 @@ function openProjectDialog(project = null, opener = $("#add-project-btn")) {
   $("#project-tracker-first").textContent = first
     ? `${first}, the first this project was given, while it is listed above, else the first repository`
     : "the first repository";
+  $("#project-keep-merges").checked = project?.keeps?.merge === "owner";
+  $("#project-keep-signoffs").checked = project?.keeps?.delegate === "off";
   $("#project-dialog").showModal();
   (project ? $("#project-repos") : name).focus();
+}
+
+/** What the project form changes of who merges and signs off (#4620), as `POST /api/projects`
+ * takes it: only what differs from the project it opened with, so that saving another field
+ * leaves what the command line set meanwhile. Null when nothing does. */
+function projectKeepsChange() {
+  const was = projectEditing?.keeps;
+  const merge = $("#project-keep-merges").checked ? "owner" : "default";
+  const delegate = $("#project-keep-signoffs").checked ? "off" : "default";
+  const change = {
+    ...(merge !== (was?.merge ?? "default") ? { merge } : {}),
+    ...(delegate !== (was?.delegate ?? "default") ? { delegate } : {}),
+  };
+  return Object.keys(change).length ? change : null;
 }
 
 /** The repositories the project form names, in order. */
@@ -773,12 +789,13 @@ async function submitProject(e) {
   const repos = projectFormRepos();
   const tracker = $("#project-tracker").value.trim();
   const first = projectFirst(projectEditing);
+  const keeps = projectKeepsChange();
   // The fields can change while it saves: a refusal is of what they said now.
   const typed = Object.fromEntries(["project-name", "project-repos", "project-tracker"].map((id) => [id, $(`#${id}`).value]));
   try {
     await busyButton(submit, "Saving…", () => api("/api/projects", {
       method: "POST",
-      body: JSON.stringify({ name, repos, ...(tracker ? { tracker } : first ? { first } : {}) }),
+      body: JSON.stringify({ name, repos, ...(tracker ? { tracker } : first ? { first } : {}), ...(keeps ? { keeps } : {}) }),
     }));
     $("#project-dialog").close();
     toast(`Project ${name} saved`);

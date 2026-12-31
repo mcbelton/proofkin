@@ -22,6 +22,9 @@
 //! learned from rounds that include a review thread someone other than the owner or a trusted
 //! peer wrote, cited or not, or that another person's peer reported, is treated as `ask`
 //! ([`Lesson::from_untrusted_review`], [`super::Trace::observe`]).
+//! So is each one of a repository whose setting keeps merges with its owner (#4620), or can't be
+//! read ([`crate::owner_keeps`]): one the boss added to GitHub's merge queue before that, it
+//! takes out first.
 //! A compaction always needs the owner's approval, even under `auto`. Only the exact
 //! compaction the boss validated and committed can pass its gate.
 //!
@@ -50,7 +53,8 @@ use super::{
     git_stdout, has_commit, lf_bytes, line, scope, takeover,
 };
 use crate::Profile;
-use crate::github::Repo;
+use crate::github::{MergeRefusal, MergeStart, Repo};
+use crate::project::StepRepo;
 use crate::worktree::Worktree;
 
 /// How long, in seconds, a lessons pull request stays ready before the boss merges it under
@@ -73,6 +77,8 @@ const CI_STARTING: &str = "waiting for GitHub checks to start";
 pub(super) const RECHECK: &str = "waiting for the boss to check GitHub again";
 const ASKING: &str = "ready: waiting for your approval";
 const APPROVED: &str = "approved: the boss checks it again before merging";
+/// Why the boss asks before it merges a lesson learned from someone its owner doesn't trust.
+const UNTRUSTED: &str = "a lesson's evidence includes a review thread by someone you don't trust";
 /// What a lessons pull request waits for during its grace period.
 const GRACING: &str = "ready: the boss merges it once it has been ready for an hour, unless \
                        you hold or close it";
@@ -283,6 +289,10 @@ pub struct Following {
     /// The head whose merge its owner approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<String>,
+    /// The head the boss last added to GitHub's merge queue, or asked GitHub to merge, which may
+    /// have added it there (#4620).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<String>,
     /// What the boss last told of it, so that it tells each once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told: Option<String>,
@@ -550,6 +560,9 @@ pub(super) async fn follow(
         ))?;
         return Ok(Followed::default());
     }
+    if let Some(stays) = follow.leave_queue().await? {
+        return Ok(stays);
+    }
     if mode == MergeMode::Off {
         follow.wait(OFF.into())?;
         return Ok(Followed::default());
@@ -763,10 +776,18 @@ impl Follow<'_> {
         let untrusted = lines
             .iter()
             .any(|(lesson, _)| pull.lessons[*lesson].from_untrusted_review());
-        let asks = mode == MergeMode::Ask || untrusted;
+        // Read right before it merges. Its owner's approval of this head is their own click, so
+        // it merges whatever the repository's setting.
+        let kept = self.kept();
+        let asks = mode == MergeMode::Ask || untrusted || kept.is_some();
         let why = if asks {
-            if pull.following.approved.as_deref() != Some(head.as_str()) {
-                return follow.ask(&head, mode == MergeMode::Auto, &passed);
+            if !self.approved(&head) {
+                let because = match kept {
+                    _ if mode != MergeMode::Auto => None,
+                    _ if untrusted => Some(UNTRUSTED.to_owned()),
+                    kept => kept,
+                };
+                return follow.ask(&head, because.as_deref(), &passed);
             }
             "its owner approved its merge"
         } else if now < since + GRACE {
@@ -775,7 +796,59 @@ impl Follow<'_> {
         } else {
             "it was ready for an hour"
         };
-        follow.merge(&id, &head, &lines, why).await
+        follow.merge(&id, &head, &lines, why, &passed).await
+    }
+
+    /// Why its repository's setting, as saved now, keeps its merge with its owner (#4620).
+    fn kept(&self) -> Option<String> {
+        let repo = StepRepo {
+            host: Some(self.repo.host.clone()),
+            slug: self.repo.slug.clone(),
+        };
+        crate::owner_keeps::keeps_merge_outside_plans(self.profile, repo)
+    }
+
+    /// Whether its owner approved its merge at `head`.
+    fn approved(&self, head: &str) -> bool {
+        self.pull.following.approved.as_deref() == Some(head)
+    }
+
+    /// Takes it out of GitHub's merge queue, where the boss added it before its repository's
+    /// setting kept its merge with its owner (#4620), unless they approved the head there. While
+    /// it can't, it tells its owner once that the queue will still merge it, and tries again at
+    /// the next look: what it did then. None when it follows the pull request on.
+    async fn leave_queue(&self) -> Result<Option<Followed>> {
+        let (repo, pull) = (self.repo, self.pull);
+        let Some(head) = &pull.following.queued else {
+            return Ok(None);
+        };
+        if self.approved(head) {
+            return Ok(None);
+        }
+        let Some(why) = self.kept() else {
+            return Ok(None);
+        };
+        let Err(error) = self.github.dequeue(repo, pull, head).await else {
+            self.following(|following| {
+                following.queued = None;
+                following.waiting = Some(RECHECK.into());
+            })?;
+            return Ok(None);
+        };
+        let failed = line(&format!("{error:#}"));
+        let stays = format!(
+            "in GitHub's merge queue already, which will merge it, though {why}: the boss \
+             couldn't take it out ({failed})"
+        );
+        self.wait(stays.clone())?;
+        let told = self.following(|following| following.tell(format!("in the queue {head}")))?;
+        if told != Some(true) {
+            return Ok(Some(Followed::default()));
+        }
+        Ok(Some(Followed::said(format!(
+            "Lessons pull request {} of {} is {stays}",
+            pull.url, repo.slug
+        ))))
     }
 
     /// What to tell its owner of its CI failing on its head, as `readiness` says, once per
@@ -1500,9 +1573,9 @@ impl Follow<'_> {
         })
     }
 
-    /// Asks its owner to approve its merge at `head`: told once. `untrusted`: it asks because
-    /// a lesson's evidence includes a review thread by someone the owner doesn't trust.
-    fn ask(&self, head: &str, untrusted: bool, passed: &[String]) -> Result<Followed> {
+    /// Asks its owner to approve its merge at `head`: told once, with why it asks though the
+    /// boss merges this repository's lessons pull requests (`because`).
+    fn ask(&self, head: &str, because: Option<&str>, passed: &[String]) -> Result<Followed> {
         let told = self.following(|following| {
             following.waiting = Some(if passed.is_empty() {
                 ASKING.into()
@@ -1519,36 +1592,62 @@ impl Follow<'_> {
             "Lessons pull request {} of {} is ready: approve its merge in the web UI",
             self.pull.url, self.repo.slug
         );
-        if untrusted {
-            said += " (a lesson's evidence includes a review thread by someone you don't trust)";
+        if let Some(because) = because {
+            said += &format!(" ({because})");
         }
         Ok(Followed::said(said))
     }
 
     /// Merges it at `head`, its node ID `id`, because of `why`, with its `lines`, and audits
-    /// it.
+    /// it. A setting that starts to keep its merge with its owner before GitHub is asked for it
+    /// has the boss ask them instead (#4620), with the checks that `passed`.
     async fn merge(
         &self,
         id: &str,
         head: &str,
         lines: &[(usize, String)],
         why: &str,
+        passed: &[String],
     ) -> Result<Followed> {
         let (repo, pull) = (self.repo, self.pull);
         self.ready_waiting("merging")?;
-        let merged = match self.github.merge(repo, pull, id, head).await {
-            Ok(merged) => merged,
+        let still_may = || self.approved(head) || self.kept().is_none();
+        // Recorded first: GitHub's merge queue may take it though the boss stops before it
+        // records the answer (#4620).
+        let before = self
+            .following(|following| following.queued.replace(head.to_owned()))?
+            .flatten();
+        let not_queued = || self.following(|following| following.queued = before.clone());
+        match self.github.merge(repo, pull, id, head, &still_may).await {
+            Ok(MergeStart::Merged) => {}
+            Ok(MergeStart::Queued) => {
+                // The base branch's rules require GitHub's merge queue, which merges it (#2496).
+                self.following(|following| {
+                    following.queued = Some(head.to_owned());
+                    following.waiting = Some("in GitHub's merge queue".into());
+                    following.asking = None;
+                })?;
+                return Ok(Followed::default());
+            }
+            Ok(MergeStart::Kept) => {
+                not_queued()?;
+                let Some(because) = self.kept() else {
+                    self.ready_waiting(RECHECK)?;
+                    return Ok(Followed::default());
+                };
+                return self.ask(head, Some(&because), passed);
+            }
             Err(error) => {
+                // Without a clear answer, the queue may have taken it.
+                let refused = error.downcast_ref::<MergeRefusal>();
+                if refused.is_some_and(|refused| refused.passes().is_none()) {
+                    not_queued()?;
+                }
                 self.ready_waiting(
                     "merge not confirmed: waiting for the boss to check GitHub again",
                 )?;
                 return Err(error).with_context(|| format!("merging {}", pull.url));
             }
-        };
-        if !merged {
-            // The base branch's rules require GitHub's merge queue, which merges it (#2496).
-            self.ready_waiting("in GitHub's merge queue")?;
-            return Ok(Followed::default());
         }
         let after = file_at(&repo.path, head, &pull.file)
             .await
@@ -2689,6 +2788,141 @@ mod tests {
         assert_eq!(
             said[0],
             format!("Merged lessons pull request {URL} of acme/app: it was ready for an hour")
+        );
+    }
+
+    /// Issue #4620: under auto, the boss doesn't merge the lessons pull request of a repository
+    /// that keeps merges with its owner: it asks them once, saying why, however long the pull
+    /// request is ready, and merges the head they approve.
+    #[tokio::test]
+    async fn under_auto_a_repository_that_keeps_merges_has_the_boss_ask_its_owner_first() {
+        use crate::owner_keeps::{KeepsChange, MergeKept};
+
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        let change = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: None,
+        };
+        crate::repo_settings::change_keeps(&g.profile, "github.com/acme/app", change).unwrap();
+        github.ready(31, "ready");
+        let said = tend(&g, &github, MergeMode::Auto, now + GRACE).await;
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app is ready: approve its merge in the web UI \
+                 (repository github.com/acme/app keeps merges with the owner)"
+            )]
+        );
+        assert!(
+            tend(&g, &github, MergeMode::Auto, now + 9 * GRACE)
+                .await
+                .is_empty()
+        );
+        assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
+
+        let asked = open_pull(&g).unwrap().following.asking.unwrap();
+        approve(&g.profile, &g.repo, &asked, &owner(), "the web UI").unwrap();
+        let said = tend(&g, &github, MergeMode::Auto, now + 9 * GRACE).await;
+        assert_eq!(
+            said[0],
+            format!("Merged lessons pull request {URL} of acme/app: its owner approved its merge")
+        );
+    }
+
+    /// Issue #4620: a lessons pull request's repository starts to keep merges with its owner
+    /// while the boss's merge reads GitHub: the boss asks them rather than merging. Started once
+    /// the pull request is in GitHub's merge queue, the boss takes it out and asks; while it
+    /// can't, it says once that the queue will still merge it. One its owner approved stays.
+    #[tokio::test]
+    async fn a_lessons_pull_request_isnt_merged_or_left_in_the_queue_once_its_repository_keeps_merges()
+     {
+        use crate::owner_keeps::{KeepsChange, MergeKept};
+
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        github.ready(31, "ready");
+        let owners = g.profile.clone();
+        let keeps = move |merge| {
+            let change = KeepsChange {
+                merge: Some(merge),
+                delegate: None,
+            };
+            crate::repo_settings::change_keeps(&owners, "github.com/acme/app", change).unwrap();
+        };
+        let asks = format!(
+            "Lessons pull request {URL} of acme/app is ready: approve its merge in the web UI \
+             (repository github.com/acme/app keeps merges with the owner)"
+        );
+        let asked_of_queue = || -> Vec<String> {
+            let calls = github.calls().into_iter();
+            calls
+                .filter(|call| {
+                    ["merged", "queued", "dequeued"]
+                        .iter()
+                        .any(|c| call.starts_with(c))
+                })
+                .collect()
+        };
+        assert!(tend(&g, &github, MergeMode::Auto, now).await.is_empty());
+
+        let meanwhile = keeps.clone();
+        *github.in_merge.lock().unwrap() = Some(Box::new(move || meanwhile(MergeKept::Owner)));
+        let said = tend(&g, &github, MergeMode::Auto, now + GRACE).await;
+        assert_eq!(said, std::slice::from_ref(&asks));
+        assert!(asked_of_queue().is_empty());
+        assert_eq!(open_pull(&g).unwrap().following.queued, None);
+
+        keeps(MergeKept::Default);
+        *github.queues.lock().unwrap() = true;
+        // The boss has recorded the head by the time it asks GitHub.
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (profile, repo, seen) = (g.profile.clone(), g.repo.clone(), recorded.clone());
+        *github.in_merge.lock().unwrap() = Some(Box::new(move || {
+            let pull = Store::read(&profile.dir, &repo).unwrap().pull;
+            *seen.lock().unwrap() = pull.unwrap().following.queued;
+        }));
+        assert!(
+            tend(&g, &github, MergeMode::Auto, now + 2 * GRACE)
+                .await
+                .is_empty()
+        );
+        assert_eq!(asked_of_queue(), ["queued #31"]);
+        let head = open_pull(&g).unwrap().following.queued;
+        assert!(head.is_some());
+        assert_eq!(*recorded.lock().unwrap(), head);
+
+        keeps(MergeKept::Owner);
+        *github.stuck.lock().unwrap() = Some("the queue is locked");
+        let said = tend(&g, &github, MergeMode::Auto, now + 2 * GRACE).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("which will merge it"), "{said:?}");
+        assert!(said[0].contains("the queue is locked"), "{said:?}");
+        assert!(
+            tend(&g, &github, MergeMode::Auto, now + 2 * GRACE)
+                .await
+                .is_empty()
+        );
+        assert_eq!(open_pull(&g).unwrap().following.queued, head);
+
+        *github.stuck.lock().unwrap() = None;
+        let said = tend(&g, &github, MergeMode::Auto, now + 2 * GRACE).await;
+        assert_eq!(said, [asks]);
+        assert_eq!(asked_of_queue(), ["queued #31", "dequeued #31"]);
+        assert_eq!(open_pull(&g).unwrap().following.queued, None);
+
+        approve(&g.profile, &g.repo, &head.unwrap(), &owner(), "the web UI").unwrap();
+        for _ in 0..2 {
+            let said = tend(&g, &github, MergeMode::Auto, now + 2 * GRACE).await;
+            assert!(said.is_empty(), "{said:?}");
+        }
+        assert_eq!(
+            asked_of_queue(),
+            ["queued #31", "dequeued #31", "queued #31", "queued #31"]
         );
     }
 

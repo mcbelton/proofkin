@@ -3,7 +3,8 @@
 // fake page of tests/fake-page.cjs. It takes one repository or more, each as owner/repo,
 // host/owner/repo or an Azure Repos URL, and a tracker as owner/repo, host/owner/repo or
 // ado:organization/project, and sends them as typed. What is missing or refused shows by its
-// field. Lead on a project then picks the folder linked to its repository on the host it names
+// field. Two checkboxes keep the project's merges and its sign-offs with its owner (#4620), and
+// only what they change is sent. Lead on a project then picks the folder linked to its repository on the host it names
 // (developPickProject, ui/develop.js).
 "use strict";
 const assert = require("node:assert/strict");
@@ -17,9 +18,12 @@ const ui = path.join(__dirname, "..", "ui");
 const index = fs.readFileSync(path.join(ui, "index.html"), "utf8");
 const AZURE = "https://dev.azure.com/acme/Shop%20App/_git/api";
 
-/** A form's reset, as the browser's: each field empty again. */
+/** A form's reset, as the browser's: each field empty again, and each checkbox not ticked. */
 Element.prototype.reset = function reset() {
-  for (const field of this.querySelectorAll("input, textarea")) field.value = "";
+  for (const field of this.querySelectorAll("input, textarea")) {
+    if (field.getAttribute("type") === "checkbox") field.checked = false;
+    else field.value = "";
+  }
 };
 
 const sent = [];
@@ -36,7 +40,9 @@ Object.assign(sandbox, {
   },
 });
 mount(index, "dialog", 'id="project-dialog"');
+sandbox.guardDialog($("#project-dialog"));
 $("#project-form").addEventListener("submit", sandbox.submitProject);
+$("#project-cancel").addEventListener("click", () => $("#project-dialog").close());
 const [name, repos, tracker] = ["name", "repos", "tracker"].map((field) => $(`#project-${field}`));
 const opener = new Element("button");
 body.append(opener);
@@ -211,6 +217,109 @@ async function changes() {
   assert.deepEqual(await save(), [{ name: "shop", repos: [api, web], tracker: "acme/tasks" }]);
 }
 
+/** What stays with the owner (#4620): a labelled checkbox for merges and one for sign-offs, in the
+ * form of a new project and of one being changed. */
+async function keeps() {
+  const [merges, signoffs] = ["merges", "signoffs"].map((id) => $(`#project-keep-${id}`));
+  // Each is the browser's own checkbox, which Tab reaches and Space ticks, named by its label,
+  // in a named group after the tracker, and its hint says how far it goes, what holds while it
+  // isn't ticked, and how to keep the rest of a repository.
+  const group = merges.closest("fieldset");
+  assert.equal(signoffs.closest("fieldset"), group);
+  assert.equal(group.querySelector("legend").textContent.trim(), "What stays with you (optional)");
+  for (const [box, label, what, option] of [
+    [merges, "You merge its pull requests", "merge", "--merge owner"],
+    [signoffs, "You answer its sign-offs", "sign-off", "--delegate off"],
+  ]) {
+    assert.equal(box.getAttribute("type"), "checkbox");
+    assert.equal(box.hasAttribute("tabindex") || box.disabled, false);
+    assert.equal(box.closest("label").textContent.trim(), label);
+    assert.equal($(`#${box.getAttribute("aria-describedby")}`).textContent,
+      `Ticked, the boss leaves every ${what} of this project's plans to you. Not ticked, the boss's setting applies. `
+        + `For everything in a repository, use proofkin inbox repo set owner/repo ${option}.`);
+  }
+  assert.deepEqual($("#project-form").querySelectorAll("input, textarea, button").map((n) => n.id),
+    ["project-name", "project-repos", "project-tracker", "project-keep-merges", "project-keep-signoffs",
+      "project-cancel", "project-submit"]);
+
+  /** Space on `box`, as the browser does it. */
+  const space = (box) => {
+    box.focus();
+    box.checked = !box.checked;
+    return fire(box, "input");
+  };
+  const shown = () => [merges.checked, signoffs.checked];
+  for (const [boxes, change] of [
+    [[], undefined],
+    [[merges], { merge: "owner" }],
+    [[signoffs], { delegate: "off" }],
+    [[merges, signoffs], { merge: "owner", delegate: "off" }],
+    [[merges, merges], undefined],
+  ]) {
+    sandbox.openProjectDialog(null, opener);
+    assert.deepEqual(shown(), [false, false], "a new project follows the boss's setting");
+    name.value = "shop";
+    repos.value = "acme/web";
+    for (const box of boxes) await space(box);
+    assert.deepEqual(await save(), [{ name: "shop", repos: ["acme/web"], ...(change ? { keeps: change } : {}) }]);
+    assert.equal(open(), false);
+  }
+
+  // Changed, the form shows what the project keeps, and sends only what the owner changed: the
+  // rest stays as it is saved, whatever the command line made of it since.
+  const kept = (merge, delegate) => ({
+    name: "shop", tracker: "acme/web", names_tracker: false, first: null,
+    repos: [{ repo: "acme/web", slug: "acme/web", host: null, folders: [] }], keeps: { merge, delegate },
+  });
+  for (const [was, ticked, boxes, change] of [
+    [kept("owner", "off"), [true, true], [], undefined],
+    [kept("owner", "default"), [true, false], [signoffs], { delegate: "off" }],
+    [kept("default", "off"), [false, true], [signoffs], { delegate: "default" }],
+    [kept("owner", "off"), [true, true], [merges, signoffs], { merge: "default", delegate: "default" }],
+  ]) {
+    sandbox.openProjectDialog(was, opener);
+    assert.deepEqual(shown(), ticked);
+    for (const box of boxes) await space(box);
+    assert.deepEqual((await save())[0].keeps, change);
+  }
+
+  // A failed save keeps what was ticked, and sends it again.
+  sandbox.openProjectDialog(kept("default", "default"), opener);
+  await space(merges);
+  answer = refuse(null, "the disk is full");
+  await save();
+  assert.equal($("#project-error").textContent, "the disk is full");
+  assert.deepEqual(shown(), [true, false]);
+  answer = async () => ({});
+  assert.deepEqual((await save())[0].keeps, { merge: "owner" });
+
+  // Escape and Cancel ask before they drop a ticked box; kept, the focus is back on it.
+  const asked = [];
+  let discard = false;
+  sandbox.confirmDialog = async ({ title }) => {
+    asked.push(title);
+    return discard;
+  };
+  sent.length = 0;
+  sandbox.openProjectDialog(kept("default", "default"), opener);
+  await space(signoffs);
+  await fire(signoffs, "keydown", { key: "Escape" });
+  await new Promise(setImmediate);
+  assert.deepEqual(asked, ["Discard your changes?"]);
+  assert.ok(open());
+  assert.equal(document.activeElement, signoffs);
+  discard = true;
+  await fire($("#project-cancel"), "click");
+  await new Promise(setImmediate);
+  assert.equal(asked.length, 2);
+  assert.equal(open(), false);
+  assert.deepEqual(sent, []);
+  sandbox.openProjectDialog(null, opener);
+  assert.deepEqual(shown(), [false, false], "the next project starts afresh");
+  await fire(name, "keydown", { key: "Escape" });
+  assert.equal(open(), false, "with nothing changed, Escape closes it at once");
+}
+
 /** Lead on a project: the folder linked to its repository, on the host it names. */
 function lead() {
   const select = (id, values) => {
@@ -271,8 +380,9 @@ function lead() {
   await forms();
   await errors();
   await changes();
+  await keeps();
   lead();
-  console.log("ok: the project form's repositories, trackers and errors, and Lead's folder");
+  console.log("ok: the project form's repositories, trackers, errors and what stays with the owner, and Lead's folder");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

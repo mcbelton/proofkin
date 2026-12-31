@@ -21,6 +21,7 @@ use crate::agent::{PauseSource, PeerInfo, PeerPaused};
 use crate::device::Management;
 use crate::knowledge::{KnowledgeBase, check_topics, union_labels};
 use crate::llm::Provider;
+use crate::owner_keeps::Settings;
 use crate::shares::ShareInfo;
 use crate::skills::Skills;
 use crate::workiq::content::Audience;
@@ -1919,6 +1920,7 @@ fn preflight_when(
     if scheduling {
         problems.extend(unjudged_schedule(plan));
     }
+    problems.extend(owner_keeps_notes(plan, peers, squads, recipients));
     problems.extend(releases_shown);
     problems.extend(holder_notes);
     problems
@@ -1965,6 +1967,47 @@ fn whole_answer_patterns(plan: &Plan) -> impl Iterator<Item = Problem> {
             fixes: Vec::new(),
         })
     })
+}
+
+/// Says of each pull request step and each of the owner's sign-offs when the setting of the
+/// plan's project or of a repository keeps it with the owner (#4620), whether or not the plan
+/// says so too: a note, as the setting holds anyway. A setting that can't be read is a warning.
+fn owner_keeps_notes(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    recipients: &Recipients,
+) -> Vec<Problem> {
+    let Some(owner) = recipients.owner.as_deref() else {
+        return Vec::new();
+    };
+    let signs_off =
+        |step: &Step| step.approve && matches!(&step.target, Target::Peer(name) if name == "me");
+    let sign_offs = if plan.steps.iter().any(signs_off) {
+        Settings::of_sign_offs(owner, plan, &[], peers, Some(squads)).sign_offs_kept()
+    } else {
+        None
+    };
+    let note = |step: &Step| {
+        let kept = if step.pr {
+            Settings::of_merge(owner, plan, step, peers, squads).merges_kept()?
+        } else if signs_off(step) {
+            sign_offs.clone()?
+        } else {
+            return None;
+        };
+        Some(Problem {
+            step: Some(step.id.clone()),
+            claim: None,
+            code: Some("owner-keeps"),
+            error: false,
+            info: !kept.unread,
+            details: Vec::new(),
+            message: kept.why,
+            fixes: Vec::new(),
+        })
+    };
+    plan.steps.iter().filter_map(note).collect()
 }
 
 /// Warnings for steps that can run at once on one machine's agents, more of them than its
@@ -2261,11 +2304,15 @@ mod tests {
     use super::*;
     use crate::knowledge::with_mark;
     use crate::llm::Access;
+    use crate::owner_keeps::tests::{change, free_boss, set_project, set_repo, setting};
+    use crate::owner_keeps::{DelegateKept, MergeKept};
     use crate::plan::testing::{
         any_peer, checked_peers, machine_with, missing_pnpm, rust_toolchain, told_machine,
         worktree_peers,
     };
     use crate::plan::{NamedIssue, Squad};
+    use crate::profile::{PlanMerge, Profile};
+    use crate::repo_settings::RepoKeeps;
     use crate::shares::ShareInfo;
     use crate::trust::TrustStore;
 
@@ -2658,6 +2705,7 @@ mod tests {
             name: name.into(),
             access,
             repo: None,
+            links_read: true,
             checks: checks.iter().map(|c| (*c).to_owned()).collect(),
             worktrees,
             cargo_lock: false,
@@ -4203,6 +4251,7 @@ ship after build pr #any:app",
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
                 repo: None,
+                links_read: true,
                 checks: Vec::new(),
                 worktrees: false,
                 cargo_lock: false,
@@ -4305,6 +4354,7 @@ ship after build pr #any:app",
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
                 repo: None,
+                links_read: true,
                 checks: Vec::new(),
                 worktrees: false,
                 cargo_lock: false,
@@ -4459,6 +4509,7 @@ ship after build pr #any:app",
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
                 repo: None,
+                links_read: true,
                 checks: Vec::new(),
                 worktrees: false,
                 cargo_lock: false,
@@ -5119,5 +5170,169 @@ ship after build pr #any:app",
         assert_eq!(found[0].message, refused_change(".gitmodules", why));
         let read = checked_on_w("work @w:app Fix src/main.rs. Read first: .gitmodules.");
         assert!(read.is_empty(), "{read:?}");
+    }
+
+    /// A pull request in acme/web and one in acme/app, with a sign-off of the owner's.
+    const TWO_PULLS: &str = "web @w:web Show the orders\n\
+                             ok after web approve @me Fine?\n\
+                             ship-web after ok pr @w:web\n\
+                             app @w:app List the orders\n\
+                             ship-app after app pr @w:app\n";
+
+    /// What the plan check says of who merges and who signs off in `owner`'s plan `text`, as
+    /// [`said`] has it. Worker w shares folder web of acme/web, app of acme/app and docs of no
+    /// repository. The plan checks out.
+    fn kept_with_owner(owner: &Profile, text: &str) -> Vec<(String, bool, String)> {
+        let mut peer = any_peer("w", vec![Provider::Copilot], &["web", "app", "docs"]);
+        for share in &mut peer.shares {
+            share.pull_requests = true;
+            share.links_read = true;
+        }
+        peer.shares[0].repo = Some("acme/web".into());
+        peer.shares[1].repo = Some("acme/app".into());
+        let recipients = Recipients {
+            owner: Some(owner.clone().into()),
+            ..Default::default()
+        };
+        let kb = KnowledgeBase::new(owner.dir.join("kb"));
+        let skills = Skills::new(owner.dir.join("skills"));
+        let plan = Plan::parse(text).unwrap();
+        let squads = SquadStore::default();
+        let found = preflight(&plan, &[peer], &squads, &kb, &skills, &recipients);
+        assert!(found.iter().all(|p| !p.error), "{found:?}");
+        found
+            .into_iter()
+            .filter(|p| p.code == Some("owner-keeps"))
+            .map(|p| (p.step.unwrap(), p.info, p.message))
+            .collect()
+    }
+
+    /// `message` on `step`, as a note or else as a warning.
+    fn said(step: &str, note: bool, message: &str) -> (String, bool, String) {
+        (step.to_owned(), note, message.to_owned())
+    }
+
+    /// #4620: a project's setting keeps each of its plan's merges and sign-offs with the owner,
+    /// and the plan check says so with the rule's reason, also of a plan that says it itself.
+    #[test]
+    fn the_plan_check_says_a_projects_setting_keeps_merges_and_sign_offs_with_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = free_boss(dir.path());
+        set_project(&owner, setting(true));
+        let merges = "The owner merges: project shop keeps merges with the owner.";
+        let signs_off = "The owner signs off: project shop keeps sign-offs with the owner.";
+        let kept = [
+            said("ok", true, signs_off),
+            said("ship-web", true, merges),
+            said("ship-app", true, merges),
+        ];
+        let without = format!("project: shop\n{TWO_PULLS}");
+        assert_eq!(kept_with_owner(&owner, &without), kept);
+        let with = without
+            .replace("project: shop\n", "project: shop\ndelegate: off\n")
+            .replace("pr @w:web", "pr @w:web merge=owner")
+            .replace("pr @w:app", "pr @w:app merge=owner");
+        assert_eq!(kept_with_owner(&owner, &with), kept);
+
+        set_project(&owner, change(MergeKept::Owner, DelegateKept::Default));
+        assert_eq!(kept_with_owner(&owner, &without), kept[1..]);
+        set_project(&owner, change(MergeKept::Default, DelegateKept::Off));
+        assert_eq!(kept_with_owner(&owner, &without), kept[..1]);
+    }
+
+    /// #4620: a repository's setting holds in a plan of no project, for the pull requests in
+    /// that repository only and for the sign-offs of a plan with work in it.
+    #[test]
+    fn the_plan_check_says_a_repositorys_setting_keeps_its_merges_with_the_owner_in_no_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = free_boss(dir.path());
+        set_repo(&owner, setting(true));
+        let web = "repository github.com/acme/web keeps";
+        assert_eq!(
+            kept_with_owner(&owner, TWO_PULLS),
+            [
+                said(
+                    "ok",
+                    true,
+                    &format!("The owner signs off: {web} sign-offs with the owner.")
+                ),
+                said(
+                    "ship-web",
+                    true,
+                    &format!("The owner merges: {web} merges with the owner.")
+                ),
+            ]
+        );
+        let elsewhere = "app @w:app List the orders\nok after app approve @me Fine?\n\
+                         ship after ok pr @w:app\ndocs @w:docs Say so\nput after docs pr @w:docs";
+        assert_eq!(kept_with_owner(&owner, elsewhere), []);
+    }
+
+    /// #4620: with no setting of a project or a repository the plan check says nothing of it,
+    /// whatever the boss's own setting and the plan say.
+    #[test]
+    fn the_plan_check_says_nothing_of_who_merges_without_a_projects_or_repositorys_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = free_boss(dir.path());
+        set_project(&owner, setting(false));
+        let in_shop = format!("project: shop\n{TWO_PULLS}");
+        let own_words = format!("delegate: off\n{TWO_PULLS}");
+        for owner_by_default in [false, true] {
+            if owner_by_default {
+                owner.set_plan_merge(PlanMerge::Owner).unwrap();
+                owner.set_delegate_signoffs(false).unwrap();
+            }
+            for text in [TWO_PULLS, in_shop.as_str(), own_words.as_str()] {
+                assert_eq!(kept_with_owner(&owner, text), []);
+            }
+        }
+    }
+
+    /// #4620: a setting that can't be read is a warning that says so and that the owner merges
+    /// and signs off: a damaged file, a project that is no longer there, and a repository that
+    /// isn't known while its peer is away. The plan still checks out.
+    #[test]
+    fn the_plan_check_warns_that_the_owner_merges_when_a_setting_cant_be_read() {
+        let both = |why: &str| {
+            [
+                said("ok", false, &format!("The owner signs off: {why}.")),
+                said("ship-web", false, &format!("The owner merges: {why}.")),
+                said("ship-app", false, &format!("The owner merges: {why}.")),
+            ]
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let owner = free_boss(dir.path());
+        let in_shop = format!("project: shop\n{TWO_PULLS}");
+        assert_eq!(
+            kept_with_owner(&owner, &in_shop),
+            both("project shop's setting couldn't be read, as there is no such project")
+        );
+        std::fs::write(owner.projects_path(), "{").unwrap();
+        assert_eq!(
+            kept_with_owner(&owner, &in_shop),
+            both("project shop's setting couldn't be read")
+        );
+        assert_eq!(kept_with_owner(&owner, TWO_PULLS), []);
+        std::fs::write(RepoKeeps::path(&owner.dir), "{").unwrap();
+        assert_eq!(
+            kept_with_owner(&owner, TWO_PULLS),
+            both("the repositories' settings couldn't be read")
+        );
+
+        std::fs::remove_file(RepoKeeps::path(&owner.dir)).unwrap();
+        set_repo(&owner, setting(true));
+        let plan = Plan::parse("work @away:web Do it\nship after work pr @away:web").unwrap();
+        let recipients = Recipients {
+            owner: Some(owner.into()),
+            ..Default::default()
+        };
+        let found = owner_keeps_notes(&plan, &[], &SquadStore::default(), &recipients);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(!found[0].info && !found[0].error, "{found:?}");
+        assert_eq!(
+            found[0].message,
+            "The owner merges: the repository's setting couldn't be read, as it isn't known which \
+             repository this is."
+        );
     }
 }

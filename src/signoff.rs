@@ -20,7 +20,7 @@ use crate::llm::{
     Access, Executor, ExecutorConfig, LlmTask, Provider, Ran, SdkExecutor, TaskContext, Usage,
 };
 use crate::models::{EFFORTS, fit_effort};
-use crate::plan::{StepState, cut_text};
+use crate::plan::{Plan, Step, StepState, cut_text};
 use crate::profile::Profile;
 use crate::protocol::DeclinedReview;
 use crate::pulls::reviews::{DeclineAnswer, NoAnswers, ReviewThread, decline_answers};
@@ -62,8 +62,17 @@ const DECLINE_DECISIONS: &str = "The owner decided these, each on its date and w
     asks for what one rules out doesn't hold. Don't quote them in a reason: the reasons are \
     posted on GitHub.";
 
+/// A run's finished steps, which it keeps current while its sign-offs wait.
+pub(crate) type FinishedSteps = std::sync::Arc<std::sync::Mutex<ApprovalSteps>>;
+
 pub(crate) struct Review {
     pub(crate) profile: Profile,
+    /// The plan and its sign-off step, to ask who signs it off (see [`crate::owner_keeps`]).
+    pub(crate) plan: Plan,
+    pub(crate) step: Step,
+    /// The run's finished steps as of now, also those the sign-off doesn't cover, for the
+    /// repositories they ran in.
+    pub(crate) finished: FinishedSteps,
     pub(crate) release_bump: Option<crate::plan::ReleaseBump>,
     pub(crate) origin: String,
     pub(crate) criteria: String,
@@ -1350,8 +1359,12 @@ mod tests {
             decided.line()
         );
 
+        let plan = signoff_plan();
         let review = Review {
             profile: profile.clone(),
+            step: plan.steps[0].clone(),
+            plan,
+            finished: FinishedSteps::default(),
             release_bump: None,
             origin: "step build of run test".into(),
             criteria: "Review it".into(),
@@ -1391,6 +1404,10 @@ mod tests {
         assert!(at < asked.find(task).unwrap(), "{asked}");
     }
 
+    fn signoff_plan() -> Plan {
+        Plan::parse("ok approve @me Review it").unwrap()
+    }
+
     #[derive(Default)]
     struct SlowReviewer(AtomicUsize);
 
@@ -1424,8 +1441,12 @@ mod tests {
             host: "github.com".into(),
         });
         profile.save().unwrap();
+        let plan = signoff_plan();
         let review = Review {
             profile: profile.clone(),
+            step: plan.steps[0].clone(),
+            plan,
+            finished: FinishedSteps::default(),
             release_bump: None,
             origin: "step ok of run test".into(),
             criteria: "Review it".into(),
@@ -1530,8 +1551,12 @@ mod tests {
             host: "github.com".into(),
         });
         profile.save().unwrap();
+        let plan = signoff_plan();
         let review = Review {
             profile: profile.clone(),
+            step: plan.steps[0].clone(),
+            plan,
+            finished: FinishedSteps::default(),
             release_bump: None,
             origin: "Delegated sign-off ok of run test".into(),
             criteria: "Run the 200-run loops on Linux and Windows.".into(),
