@@ -632,6 +632,8 @@ pub(crate) struct KeptReply {
     pub(crate) resolve: bool,
     pub(crate) replied: bool,
     pub(crate) resolved: bool,
+    /// Whether the peer that opened the thread checks the fix, and resolves it itself (#4770).
+    pub(crate) checked: bool,
     /// Whether someone answered the round's reply, or resolved the thread, before the round
     /// resolved it: the round then leaves the thread as they left it.
     pub(crate) answered: bool,
@@ -645,7 +647,7 @@ pub(crate) struct KeptReply {
 impl KeptReply {
     /// Whether the round still resolves the thread once it replied.
     pub(crate) fn resolves(&self) -> bool {
-        self.resolve && !self.resolved && !self.answered
+        self.resolve && !self.resolved && !self.answered && !self.checked
     }
 }
 

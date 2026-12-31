@@ -89,9 +89,9 @@ pub struct Entry {
     /// passes to one before it, it may be tested with others again (#3041).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone_turn: bool,
-    /// Held while its repository's main is failing (#1879), or while a release merges its
-    /// version bump (#4743): it keeps its place, and the pull requests after it take their
-    /// turns, until it is released.
+    /// Held while its repository's main is failing (#1879), while a release merges its version
+    /// bump (#4743), or while it waits for a worker's review (#4770): it keeps its place, and
+    /// the pull requests after it take their turns, until it is released.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
     /// What it waits for besides its turn, if anything (#3041); see [`Waits`].

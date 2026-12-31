@@ -81,6 +81,7 @@ pub(crate) use offers::{OfferListStatus, OfferListing};
 pub use pause::{PauseSource, PeerPaused};
 pub use peer_control::describe_status as describe_control_status;
 pub(crate) use peer_control::{LimitsRefused, LimitsUnanswered};
+pub use peer_reviews::{CanReview, CantReview, JudgedOffers, OfferReply, ReviewStanding};
 pub(crate) use peer_upgrade::waited_text;
 pub use peer_upgrade::{
     HeldBy, RESTARTING, RestartWait, Restarting, RunSection, UpgradeActivity, UpgradeDrain,
@@ -981,6 +982,9 @@ struct PeerHandle {
     lessons_compactions: Option<lessons_repairs::Compactions>,
     /// What this agent last told it of them.
     told_lessons_compactions: Option<lessons_repairs::Compactions>,
+    /// What it last said of the reviews this agent offers it (#4770); none until it does, and
+    /// from older peers.
+    review_standings: Option<Vec<ReviewStanding>>,
     context_conn: Option<Connection>,
     /// This agent's tasks it held as it connected, as its hello says (#2260); none from older
     /// peers.
@@ -1372,9 +1376,50 @@ struct PullAsks {
     acted: AtomicBool,
     /// The events its requester's forward hears for it (#2803).
     relay: pull_requests::Relay,
+    /// The reviews its requester says a peer posted with the pull request author's account
+    /// (#4770).
+    peer_reviews: Mutex<Vec<crate::pulls::peer_review::PostedReview>>,
+    /// The peers its requester says check the fixes of their own findings (#4770).
+    fix_checkers: Mutex<Vec<crate::pulls::peer_review::FixChecker>>,
 }
 
+/// The most reviews by peers with its author's account that a pull request step keeps.
+const MAX_PEER_REVIEWS: usize = 200;
+
 impl PullAsks {
+    /// Takes in what its requester recorded of its reviewers' reviews: a new one is looked at
+    /// now. One it was told before stays, as a requester that restarted may not know it.
+    fn hear_peer_reviews(&self, reviews: Vec<crate::pulls::peer_review::PostedReview>) {
+        let mut known = self.peer_reviews.lock().unwrap();
+        let before = known.len();
+        for review in reviews {
+            if known.len() < MAX_PEER_REVIEWS && !known.contains(&review) {
+                known.push(review);
+            }
+        }
+        if known.len() > before {
+            self.wake.notify_one();
+        }
+    }
+
+    fn peer_reviews(&self) -> Vec<crate::pulls::peer_review::PostedReview> {
+        self.peer_reviews.lock().unwrap().clone()
+    }
+
+    /// Takes in which peers check the fixes of their own findings, as its requester says now: a
+    /// change is looked at now.
+    fn hear_fix_checkers(&self, checkers: Vec<crate::pulls::peer_review::FixChecker>) {
+        let mut known = self.fix_checkers.lock().unwrap();
+        if *known != checkers {
+            *known = checkers;
+            self.wake.notify_one();
+        }
+    }
+
+    fn fix_checkers(&self) -> Vec<crate::pulls::peer_review::FixChecker> {
+        self.fix_checkers.lock().unwrap().clone()
+    }
+
     /// Takes in Retry or Run CI again for the step's next look. False when the step already
     /// has this ask and hasn't answered it: the boss repeats it until it does.
     fn ask(&self, ask: crate::pulls::reviews::Ask, offer: Option<u64>) -> bool {
@@ -2950,6 +2995,28 @@ impl Agent {
                 task_id: evidence.task_id,
             });
         }
+    }
+
+    /// Tells the connected peer named `peer` which reviews of the pull request it follows as
+    /// task `task_id` were posted with its author's account by a peer this agent asked (#4770),
+    /// and which peers check the fixes of their findings. False if it isn't connected.
+    pub(crate) fn say_peer_reviews(
+        &self,
+        peer: &str,
+        task_id: u64,
+        reviews: Vec<crate::pulls::peer_review::PostedReview>,
+        checkers: Vec<crate::pulls::peer_review::FixChecker>,
+    ) -> bool {
+        let peers = self.inner.peers.lock().unwrap();
+        let said = Message::PullPeerReviews {
+            task_id,
+            reviews,
+            checkers,
+        };
+        peers
+            .values()
+            .find(|handle| handle.name == peer)
+            .is_some_and(|handle| handle.tx.send(said).is_ok())
     }
 
     pub(crate) fn keep_awake(&self) -> Option<&crate::keep_awake::Keeper> {

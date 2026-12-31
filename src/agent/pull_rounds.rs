@@ -68,6 +68,8 @@ pub(super) struct ReviewWatch<'a> {
     /// The accounts whose comments the round acts on, as its owner's settings say now.
     pub(super) acts_on: &'a (dyn Fn() -> Vec<String> + Send + Sync),
     pub(super) skipped: Vec<&'a ReviewThread>,
+    /// What the step's requester says of it, the reviews it recorded among that.
+    pub(super) asks: Option<std::sync::Arc<PullAsks>>,
 }
 
 impl ReviewWatch<'_> {
@@ -83,6 +85,9 @@ impl ReviewWatch<'_> {
         })
         .await?
         .context("the pull request's review threads are no longer available")?;
+        if let Some(asks) = &self.asks {
+            reviews.note_peer_reviews(&asks.peer_reviews());
+        }
         reviews.hold_others(&(self.acts_on)());
         // A candidate left out as already tried isn't a new thread.
         reviews.candidates.retain(|now| {

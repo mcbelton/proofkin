@@ -212,6 +212,8 @@ account can meet a two-person review rule though no person read the change.
   agent:<role>        this agent's model working as one of its agent roles
   copilot-review      GitHub's Copilot code review, requested with your account
 --model names the model (default: the profile's). off stops reviewing for the peers named.
+With on, a running agent asks each peer --for names whether it can use these reviews, for a
+few seconds at most, and the command prints what it says, with the step that is missing.
 examples:
   proofkin share reviews app on --for boss --profile alice
   proofkin share reviews acme/app on --for boss,carol --engine agent:security --model claude-opus-5.5 --profile alice
@@ -752,6 +754,34 @@ pub(super) async fn run_share(command: ShareCommand) -> Result<()> {
                         policy.per_hour()
                     );
                 }
+            }
+            if profile.is_running() {
+                // Turned off, there is nothing for them to use.
+                let mut asked: Vec<String> = Vec::new();
+                for name in requesters.iter().map(|name| name.trim()) {
+                    if on && !asked.iter().any(|a| a == name) {
+                        asked.push(name.to_owned());
+                    }
+                }
+                match Agent::request_running_shares(&profile, repo.trim(), &asked).await {
+                    Ok(replies) => {
+                        println!("The running agent took the change and told its connected peers.");
+                        for (name, reply) in &replies {
+                            if trust.get_by_name(name).is_none() {
+                                println!("  {name} isn't on this profile's allowlist.");
+                            } else if signed_in {
+                                // Signed out it offers none, as said below.
+                                println!("  {}", reply.in_words(name));
+                            }
+                        }
+                    }
+                    Err(error) => println!(
+                        "The running agent didn't confirm that it took the change ({error:#}). \
+                         The change is saved: restart the agent if its peers don't see it."
+                    ),
+                }
+            } else {
+                println!("No agent runs with this profile: the change applies at its next start.");
             }
             if on && !signed_in {
                 println!(

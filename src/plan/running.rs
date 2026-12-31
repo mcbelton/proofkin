@@ -4401,15 +4401,19 @@ pub(crate) async fn run_plan_reporting(
                 on_update(&id, &states[&id], None);
             }
         }
+        // Those that wait for a worker's review of their heads (#4770) have it asked for.
+        for id in peer_reviewing.look(agent, ctx, plan, &mut states) {
+            on_update(&id, &states[&id], None);
+        }
         if !ctx.resume.pulls.is_empty() {
             merges::send_approved(&approvals, plan, &states);
         }
         // Each running step's card says how much of its timeout it has used (#1629), as its
         // clock goes. A ready pull request's clock leaves out the time every merge is held
-        // (#2607).
+        // (#2607), and its own wait for a worker's review (#4770).
         let frozen = clocks.values().any(StepClock::ready) && merges.frozen(ctx);
         for (id, clock) in clocks.iter() {
-            clock.freeze(frozen);
+            clock.freeze(frozen || merges.waits_for_review(id));
             let Some(StepState::Running {
                 progress: Some(progress),
                 ..
@@ -4457,7 +4461,8 @@ pub(crate) async fn run_plan_reporting(
                 () = tokio::time::sleep(ctx.clock_look.unwrap_or(CLOCK_LOOK)), if ticking => Woke::Changed,
                 () = tokio::time::sleep(ROUND_DRAIN_LOOK), if pulls_running => Woke::Changed,
                 // Queued pull requests watch for their turn.
-                () = tokio::time::sleep(merge_queue::POLL), if merges.polls() => Woke::Changed,
+                () = tokio::time::sleep(merge_queue::POLL),
+                    if merges.polls() || peer_reviewing.polls() => Woke::Changed,
                 joined = running.join_next(), if !running.is_empty() => Woke::Ended(joined),
                 attempt = merges.jobs.join_next(), if !merges.jobs.is_empty() => {
                     Woke::Merged(attempt)
@@ -5234,6 +5239,11 @@ pub(crate) async fn run_plan_reporting(
                 if let Some(Ok(job)) = job
                     && let Some(id) = peer_reviewing.complete(agent, ctx, &mut states, job)
                 {
+                    if let Some(StepState::Running { peer, .. }) = states.get(&id)
+                        && let Some(&task) = task_ids.get(&id)
+                    {
+                        peer_reviewing.tell(agent, &id, peer, task);
+                    }
                     on_update(&id, &states[&id], None);
                 }
             }
@@ -5362,6 +5372,9 @@ pub(crate) async fn run_plan_reporting(
                     merges.show_note(&id, &mut progress);
                     if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
                         peer_reviewing.observe(agent, ctx, plan, &states, step, &mut progress);
+                        if let Some(&task) = task_ids.get(&id) {
+                            peer_reviewing.tell(agent, &id, peer, task);
+                        }
                         peer_approving.observe(agent, ctx, plan, &states, step, &mut progress);
                     }
                     // Where its owner moves it once this attempt or round ends (#1600).

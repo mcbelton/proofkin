@@ -5,8 +5,9 @@
 // tracker. Change sets either through /api/repo-accounts (src/ui/repo_settings.rs): an account
 // must reach the repository again, as Connect checks it, and a tracker must pass the privacy
 // guard, as `proofkin tracker link <tracker> --repo` checks it. Each refusal shows in the
-// dialog, in the agent's words, and changes nothing.
-const repoSettings = { info: null, error: null, account: null, tracker: null };
+// dialog, in the agent's words, and changes nothing. The Merging card shows, from the same read,
+// whether each repository's merges wait for a worker's review of the head (#4770), with Change.
+const repoSettings = { info: null, error: null, account: null, tracker: null, review: null };
 
 /** Reads the repositories, their accounts and their trackers, and draws both cards. A read that
  * fails says so in the cards, not in a toast: the rest of Settings still works. */
@@ -30,6 +31,7 @@ function showRepoAccounts(info) {
   if (before && after && JSON.stringify(before.repos) !== JSON.stringify(after.repos)) inboxReposStale();
   renderRepoAccounts();
   renderRepoTrackers();
+  renderRepoReviews();
   renderGithubEvents();
 }
 
@@ -422,8 +424,104 @@ function repoTrackerFix(kind) {
   return submitRepoTracker(null);
 }
 
-/** Back to the Change button that opened dialog `which` (`account` or `tracker`), drawn again
- * by now: found by its label. */
+/** Whether `row`'s merges wait for a worker's review of the head, in words. */
+function repoReviewNow(row) {
+  if (!row.merge_after_peer_review) return "Off: merges don't wait for a worker's review";
+  const minutes = row.peer_review_limit_minutes ?? 60;
+  return `On: a merge waits up to ${minutes} ${minutes === 1 ? "minute" : "minutes"} for a worker's review of the head`;
+}
+
+/** The Merging card's Worker reviews (#4770): for each repository linked on GitHub, whether its
+ * merges wait for a worker's review of the head, with Change. Hidden while no repository reports
+ * the setting, as with an older agent. The focus stays on the Change it was on. */
+function renderRepoReviews() {
+  const box = $("#repo-reviews");
+  if (!box) return;
+  const rows = (repoSettings.info?.repos ?? []).filter((row) => row.folder && typeof row.merge_after_peer_review === "boolean");
+  box.hidden = !rows.length;
+  if (!rows.length) {
+    box.replaceChildren();
+    return;
+  }
+  const focused = box.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
+  box.replaceChildren(
+    el("h4", { class: "merge-holds-h", id: "repo-reviews-h", text: "Worker reviews before merging" }),
+    el("p", { class: "muted small", id: "repo-reviews-hint", text: "Off by default, for each repository. On: the boss merges a pull request only after a worker reviewed its head, which is its latest commit. The Peers card's Details say which peers can review each repository's pull requests." }),
+    el("ul", { class: "repo-settings-rows", role: "list", "aria-labelledby": "repo-reviews-h", "aria-describedby": "repo-reviews-hint" }, ...rows.map((row) =>
+      el("li", { class: "repo-settings-row", "data-repo": row.repo },
+        repoSettingsName(row), " ",
+        el("span", { class: "small repo-settings-now", text: repoReviewNow(row) }), " ",
+        el("button", {
+          type: "button", class: "btn small", "data-change": "review", "aria-label": `Change worker reviews of ${row.repo}`,
+          onclick: (e) => openRepoReviewDialog(row, e.currentTarget),
+        }, "Change")))));
+  if (focused) {
+    [...box.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === focused)?.focus({ preventScroll: true });
+  }
+}
+
+/** Change whether `row`'s merges wait for a worker's review of the head, and for how long. */
+function openRepoReviewDialog(row, opener) {
+  prepareDialog("#repo-review-dialog");
+  repoSettings.review = { row, opener };
+  drawFormProblems($("#repo-review-form"), []);
+  $("#repo-review-error").textContent = "";
+  $("#repo-review-h").textContent = `Change worker reviews of ${row.repo}`;
+  $("#repo-review-on").checked = row.merge_after_peer_review;
+  $("#repo-review-limit").value = String(row.peer_review_limit_minutes ?? 60);
+  repoReviewToggled();
+  $("#repo-review-dialog").showModal();
+  $("#repo-review-on").focus();
+}
+
+/** The limit shows only while the setting is on. */
+function repoReviewToggled() {
+  $("#repo-review-limit-field").hidden = !$("#repo-review-on").checked;
+}
+
+function repoReviewProblems() {
+  if (!$("#repo-review-on").checked) return [];
+  const minutes = Number($("#repo-review-limit").value);
+  return Number.isSafeInteger(minutes) && minutes >= 1 ? []
+    : [{ field: "repo-review-limit", text: "enter a whole number, 1 or more." }];
+}
+
+async function submitRepoReview(e) {
+  e.preventDefault();
+  const open = repoSettings.review;
+  const button = $("#repo-review-submit");
+  if (!open || buttonBusy(button)) return;
+  const error = $("#repo-review-error");
+  error.textContent = "";
+  if (!formReady($("#repo-review-form"), repoReviewProblems)) return;
+  const on = $("#repo-review-on").checked;
+  // Off, the limit is hidden: the one the repository has is kept, whatever was typed.
+  const minutes = on ? Number($("#repo-review-limit").value) : open.row.peer_review_limit_minutes ?? 60;
+  try {
+    const saved = await busyButton(button, "Saving…", () => api(`/api/repos/${encodeURIComponent(open.row.folder)}/merge-after-review`, {
+      method: "PUT",
+      body: JSON.stringify({ merge_after_peer_review: on, peer_review_limit_minutes: minutes }),
+    }));
+    repoReviewSaved(open.row.repo, saved);
+    $("#repo-review-dialog").close();
+    toast(on ? `${open.row.repo}'s merges wait for a worker's review` : `${open.row.repo}'s merges don't wait for a worker's review`);
+  } catch (err) {
+    error.textContent = err.message;
+  }
+}
+
+/** Shows at once what the agent `saved` for repository `repo`: the repositories it reads again
+ * after a change come later, as an event. */
+function repoReviewSaved(repo, saved) {
+  // The answer of a read that began before the change would show the old setting again.
+  loadRepoAccounts.asks = (loadRepoAccounts.asks || 0) + 1;
+  const row = (repoSettings.info?.repos ?? []).find((r) => r.repo === repo);
+  if (row) Object.assign(row, saved);
+  renderRepoReviews();
+}
+
+/** Back to the Change button that opened dialog `which` (`account`, `tracker` or `review`),
+ * drawn again by now: found by its label. */
 function repoSettingsClosed(which) {
   const open = repoSettings[which];
   repoSettings[which] = null;
@@ -448,6 +546,12 @@ function initRepoAccounts() {
     $("#repo-tracker-off-fix").addEventListener("click", () => repoTrackerFix("off"));
     $("#repo-tracker-cancel").addEventListener("click", () => $("#repo-tracker-dialog").close());
     $("#repo-tracker-dialog").addEventListener("close", () => repoSettingsClosed("tracker"));
+  });
+  onDialogReady("#repo-review-dialog", () => {
+    $("#repo-review-form").addEventListener("submit", submitRepoReview);
+    $("#repo-review-on").addEventListener("change", repoReviewToggled);
+    $("#repo-review-cancel").addEventListener("click", () => $("#repo-review-dialog").close());
+    $("#repo-review-dialog").addEventListener("close", () => repoSettingsClosed("review"));
   });
 }
 

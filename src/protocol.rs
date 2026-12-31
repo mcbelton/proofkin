@@ -440,6 +440,17 @@ pub enum Message {
         /// The failure it is about, as [`RoundSignIn::at`] says: a later one still waits.
         at: u64,
     },
+    /// The reviews that peers the boss asked posted with the account that opened this pull
+    /// request step's pull request (#4770), as the boss recorded them: the step's rounds act on
+    /// their comments as on another reviewer's. Also the peers that check the fixes of their own
+    /// findings, whose threads its rounds leave to them. Sent again now and then, each time all
+    /// of them. Older peers ignore it.
+    PullPeerReviews {
+        task_id: u64,
+        reviews: Vec<crate::pulls::peer_review::PostedReview>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checkers: Vec<crate::pulls::peer_review::FixChecker>,
+    },
     /// Ask this pull request step, whose CI didn't start on its head, to start it again now
     /// with an empty commit of the head's tree (#1367). Older peers ignore it.
     PullRunCi {
@@ -631,6 +642,14 @@ pub enum Message {
         #[serde(default)]
         reviews: Vec<crate::pulls::peer_review::ReviewerInfo>,
     },
+    /// Whether the sender uses each review the receiver last offered it (its hello's or its
+    /// `reviews`), or the step that is missing (#4770): sent for each such message, and when a
+    /// check of the receiver's GitHub account changed something. It is only about the
+    /// receiver's own offers. Older peers ignore it, and never send it.
+    ReviewStandings {
+        #[serde(default)]
+        standings: Vec<crate::agent::ReviewStanding>,
+    },
     /// Asks the receiver to review a pull request with its own GitHub account (#1127);
     /// answered with `review_answer`.
     ReviewRequest {
@@ -641,6 +660,10 @@ pub enum Message {
     ReviewAnswer {
         request_id: u64,
         answer: Box<crate::pulls::peer_review::ReviewAnswer>,
+    },
+    /// The sender took a `review_request` and reviews now (#4770). Older bosses ignore it.
+    ReviewTaken {
+        request_id: u64,
     },
     /// Asks the receiver to approve a pull request's head with its own GitHub account, under
     /// its owner's approve mode (#1128); answered with `approve_answer`.
@@ -2201,6 +2224,10 @@ pub struct Progress {
     /// Older agents don't say. Boxed, as `usual`, to keep [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<Box<RoundSignIn>>,
+    /// For a pull request step that waits: the checks of fixes it waits for (#4770), which the
+    /// boss asks those peers for. Older agents don't say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fix_checks: Vec<crate::pulls::peer_review::FixCheck>,
 }
 
 /// How a pull request step's round found its model provider's sign-in (see

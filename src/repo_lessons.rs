@@ -74,6 +74,7 @@ use crate::{Access, Executor, ExecutorConfig, Profile, Provider, SdkExecutor, Ta
 
 mod compaction;
 mod merge;
+pub mod merge_review;
 mod proposals;
 mod proven;
 pub mod release_auto;
@@ -2166,6 +2167,10 @@ struct Store {
     /// [`crate::repo_deps`]): off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     deps: bool,
+    /// Whether its pull requests merge only after a worker reviewed the head (#4770): off by
+    /// default.
+    #[serde(skip_serializing_if = "merge_review::Settings::is_default")]
+    merge_review: merge_review::Settings,
     #[serde(skip_serializing_if = "release_auto::Settings::is_default")]
     release_auto: release_auto::Settings,
     /// Its owner let the boss release it although it is protected (#4742).

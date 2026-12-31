@@ -147,7 +147,10 @@ const args = process.argv.slice(2);
 const log = path.join(__dirname, "calls.jsonl");
 const state = JSON.parse(readShared(path.join(__dirname, "state.json")));
 const boss = process["env"].GH_TOKEN === "boss-token";
-const threads = boss ? state.bossThreads ?? state.threads : state.threads;
+const threads = [...(boss ? state.bossThreads ?? state.threads : state.threads) ?? []];
+// The peer that reviews #7 with its own account or the author's (#4770), by its token. Its calls
+// are recorded as `Reviewer<operation>` with its login.
+const reviewer = { "writer-token": "writer", "authors-token": "worker" }[process["env"].GH_TOKEN];
 // #7's merges are recorded without a number; other pull requests' with theirs. Only the boss
 // reads `state.bossState` (#2805): its owner merged or closed #7, and the step's agent hasn't
 // seen it yet. `state.updateBranchGone`, when it is a state, is what the boss reads once
@@ -223,7 +226,8 @@ const record = (call) => appendShared(log, JSON.stringify({ ...call, host }));
 // Pull requests on more than one host (#4424): `state.peerPulls` gives, by host, the one a boss
 // has peers review and approve there, and the token of the account that reaches it. Every call is
 // recorded with its host before it is answered, also one that a host without a pull request, or
-// another account's token, refuses.
+// another account's token, refuses. Its `author` (else `worker`) opened it: with
+// `authorToken`, a reviewer signs in as that account too (#4770), and only comments.
 if (state.peerPulls && args[0] === "api") answerForPeers();
 function answerForPeers() {
   const refuse = (why) => {
@@ -236,17 +240,36 @@ function answerForPeers() {
   };
   const graphql = args[1] === "graphql";
   const body = args.includes("--input") ? JSON.parse(fs.readFileSync(0, "utf8")) : undefined;
+  const diff = args.includes("Accept: application/vnd.github.diff");
   const op = graphql ? /(?:query|mutation) (\w+)/.exec(body.query)?.[1]
-    : `${args[args.indexOf("--method") + 1]} ${args[args.indexOf("--method") + 2]}`;
+    : diff ? "GET diff"
+      : `${args[args.indexOf("--method") + 1]} ${args[args.indexOf("--method") + 2]}`;
   record({ op, variables: graphql ? body.variables : body });
   const pull = state.peerPulls[host];
   if (!pull) refuse("Not Found (HTTP 404)");
-  if (process["env"].GH_TOKEN !== pull.token) refuse("Bad credentials (HTTP 401)");
-  const { number, head, owner } = pull;
+  const token = process["env"].GH_TOKEN;
+  const byAuthor = pull.authorToken !== undefined && token === pull.authorToken;
+  if (token !== pull.token && !byAuthor) refuse("Bad credentials (HTTP 401)");
+  const { number, head, owner, author = "worker" } = pull;
   if (op === `GET repos/acme/app/pulls/${number}`) {
-    answer({ number, state: "open", head: { sha: head }, base: { ref: "main" } });
+    answer({ number, state: "open", title: "Signed work", body: "", user: { login: author },
+      head: { sha: head, ref: state.branch }, base: { ref: "main" } });
   }
-  if (op === `POST repos/acme/app/pulls/${number}/requested_reviewers`) answer({ number });
+  if (op === `POST repos/acme/app/pulls/${number}/requested_reviewers`) {
+    if (body.reviewers?.includes(author)) {
+      refuse("Review cannot be requested from pull request author. (HTTP 422)");
+    }
+    answer({ number });
+  }
+  if (diff) {
+    fs.writeSync(1, "diff --git a/README.md b/README.md\n+valid signed work\n");
+    process.exit(0);
+  }
+  if (op === `POST repos/acme/app/pulls/${number}/reviews`) {
+    if (!byAuthor) refuse("only the author's account posts a review here (HTTP 403)");
+    if (body.event !== "COMMENT") refuse("Can not review your own pull request (HTTP 422)");
+    answer({ html_url: `https://${host}/acme/app/pull/${number}#pullrequestreview-31` });
+  }
   if (!graphql) refuse("Not Found (HTTP 404)");
   assert.equal(`${body.variables.owner}/${body.variables.name}`, "acme/app");
   if (op === "CodeOwners") {
@@ -269,7 +292,7 @@ function answerForPeers() {
     },
     PullRequestApprovals: {
       reviewDecision: "REVIEW_REQUIRED",
-      author: { login: "worker" },
+      author: { login: author },
       commits: { nodes: [{ commit: lastCommit }] },
       latestOpinionatedReviews: { nodes: [] },
       reviewRequests: { nodes: [] },
@@ -281,6 +304,20 @@ function answerForPeers() {
 // What GitHub reports once the step read how main's tests went, while it judges a failure.
 if (state.afterMainReport && prior.some((call) => call.op === "MainReport")) {
   Object.assign(state, state.afterMainReport);
+}
+// The threads its reviews' comments opened, `fix` first, unless `state.hideReviews`, which is
+// "worker" to hide them only from the step's worker. Each review's number follows the last one's,
+// from 31 on.
+const reviewUrl = (at) => `https://github.com/acme/app/pull/7#pullrequestreview-${31 + at}`;
+if (state.hideReviews === "worker" ? boss || reviewer : !state.hideReviews) {
+  prior.filter((call) => call.op === "ReviewerReview").forEach(({ variables: review }, at) => {
+    (review.comments ?? []).forEach((finding, i) => threads.push({
+      id: at + i === 0 ? "fix" : `fix-${at}-${i}`, isResolved: false, isOutdated: false,
+      path: finding.path, line: finding.line,
+      comments: [{ id: `review-${at}-${i}`, author: { login: review.login, __typename: "User" },
+        body: finding.body, diffHunk: "@@ -1 +1 @@", pullRequestReview: { url: reviewUrl(at) } }],
+    }));
+  });
 }
 // Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead: a list
 // gives it for each re-run in turn.
@@ -303,8 +340,8 @@ if (state.externalRerun && prior.filter((call) => call.op === state.externalReru
 const jobReruns = prior.filter((call) => call.op === "BossRerunJob").length;
 if (jobReruns && state.jobRerun) Object.assign(state, state.jobRerun);
 const user = (login) => ({ login, __typename: "User" });
-const replyOps = ["ReplyToReviewThread", "BossReplyToReviewThread"];
-const resolveOps = ["ResolveReviewThread", "BossResolveReviewThread"];
+const replyOps = ["ReplyToReviewThread", "BossReplyToReviewThread", "ReviewerReplyToReviewThread"];
+const resolveOps = ["ResolveReviewThread", "BossResolveReviewThread", "ReviewerResolveReviewThread"];
 const unresolveOps = ["UnresolveReviewThread", "BossUnresolveReviewThread"];
 const replyMarker = "<!-- proofkin-review-reply -->";
 const statusFor = (commit) => prior.findLast((c) =>
@@ -613,6 +650,55 @@ if (args.includes("repos/acme/app/issues/7/labels")) {
   assert.deepEqual(rest, {});
   record({ op: "AddLabels", variables: { number: 7, labels } });
   console.log(JSON.stringify(labels.map((name, i) => ({ id: i + 1, name, color: "ededed" }))));
+  process.exit(0);
+}
+// The reviewer reads #7, its diff and what changed in it since a head, and posts its reviews.
+if (reviewer && args[1] !== "graphql") {
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const at = args.find((arg) => arg.startsWith("repos/acme/app/"));
+  const diff = args.includes("Accept: application/vnd.github.diff");
+  const since = /^repos[/]acme[/]app[/]compare[/]([0-9a-f]{40})[.][.][.]([0-9a-f]{40})$/.exec(at);
+  if (diff) {
+    assert.ok(since || at === "repos/acme/app/pulls/7", at);
+    const range = since ? `${since[1]}...${since[2]}` : `main...${state.branch}`;
+    record({ op: since ? "ReviewerCompare" : "ReviewerDiff", variables: { range } });
+    fs.writeSync(1, execFileSync("git", ["--git-dir", state.origin, "diff", range]));
+  } else if (at === "repos/acme/app/pulls/7") {
+    assert.equal(args[args.indexOf("--method") + 1], "GET");
+    console.log(JSON.stringify({ number: 7, node_id: "PR_7", state: "open", title: "Signed work",
+      body: "", user: { login: "worker" }, head: { sha: head(), ref: state.branch },
+      base: { ref: target } }));
+  } else {
+    assert.equal(at, "repos/acme/app/pulls/7/reviews");
+    assert.equal(args[args.indexOf("--method") + 1], "POST");
+    const review = JSON.parse(fs.readFileSync(0, "utf8"));
+    assert.equal(review.commit_id, head());
+    if (reviewer === "worker" && review.event !== "COMMENT") {
+      fs.writeSync(2, "gh: Can not request changes on your own pull request (HTTP 422)");
+      process.exit(1);
+    }
+    const earlier = prior.filter((call) => call.op === "ReviewerReview").length;
+    record({ op: "ReviewerReview", variables: { ...review, login: reviewer } });
+    console.log(JSON.stringify({ html_url: reviewUrl(earlier) }));
+  }
+  process.exit(0);
+}
+// The boss asks GitHub to show the review it asks a peer for.
+if (boss && args.includes("repos/acme/app/pulls/7/requested_reviewers")) {
+  assert.equal(args[args.indexOf("--method") + 1], "POST");
+  record({ op: "BossRequestReviews", variables: JSON.parse(fs.readFileSync(0, "utf8")) });
+  console.log("{}");
+  process.exit(0);
+}
+// #7 as the boss reads it before it has peers review it, and again after a round's push: the
+// worker's account opened it.
+if (args.includes("repos/acme/app/pulls/7") && args.includes("--method")) {
+  assert.ok(boss, "only the boss reads the pull request for its peers' reviews");
+  assert.equal(args[args.indexOf("--method") + 1], "GET");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  record({ op: "BossPullRequest", variables: { head: head() } });
+  console.log(JSON.stringify({ number: 7, state: "open", user: { login: "worker" },
+    head: { sha: head(), ref: state.branch }, base: { ref: target } }));
   process.exit(0);
 }
 if (args.includes("repos/acme/app/pulls/7") && args.includes("Accept: application/vnd.github.diff")) {
@@ -1138,7 +1224,8 @@ if (args[1] !== "graphql") {
 const { query, variables } = JSON.parse(fs.readFileSync(0, "utf8"));
 const op = query.split(/\s+/)[1].split("(")[0];
 const data = (body) => {
-  record({ op: boss ? `Boss${op}` : op, variables });
+  record(reviewer ? { op: `Reviewer${op}`, variables: { ...variables, login: reviewer } }
+    : { op: boss ? `Boss${op}` : op, variables });
   console.log(JSON.stringify({ data: body }));
 };
 const page = (nodes, size = 2, after = variables.after) => {
@@ -1170,7 +1257,7 @@ const comments = (thread) => {
   const own = prior.flatMap((c, at) =>
     replyOps.includes(c.op) && c.variables.id === thread.id ? [{ c, at }] : []);
   const replies = own.map(({ c }, i) => ({ id: `${thread.id}-own-${i}`,
-      author: user(c.op === "BossReplyToReviewThread" ? "Boss" : "Worker"),
+      author: user(c.variables.login ?? (c.op === "BossReplyToReviewThread" ? "Boss" : "Worker")),
       body: c.variables.body, diffHunk: "" }));
   // `thread.bossComment` comes right after the reply that first resolved the thread, or after
   // its comments when the test set it resolved (#3363): the boss sees it at once, the step's
@@ -1474,7 +1561,7 @@ switch (op) {
     const earlier = prior.filter((c) => replyOps.includes(c.op) && c.variables.id === variables.id);
     assert.ok(query.includes("addPullRequestReviewThreadReply"));
     assert.ok(known(variables.id));
-    if (boss && variables.body.startsWith("The boss disagrees: ")) {
+    if (reviewer || boss && variables.body.startsWith("The boss disagrees: ")) {
       assert.ok(!variables.body.includes(replyMarker));
     } else if (boss && state.ownerNotes?.includes(variables.body)) {
       // The owner's own words in a bot's thread, as they are (#4455).

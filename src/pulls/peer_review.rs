@@ -10,8 +10,12 @@
 //! ([`choose_reviewers`]), sends it a review request ([`ReviewAsk`]) and has GitHub request
 //! that login's review; the reviewer reviews the exact head, posts the review as a comment per
 //! finding with COMMENT or REQUEST_CHANGES (never APPROVE) and answers ([`ReviewAnswer`]).
+//!
+//! One that signs in with the pull request author's own account (#4770) isn't requested on
+//! GitHub, which takes neither a request nor a verdict from the author: it comments, saying
+//! which agent did, and the boss records the review as a reviewer's ([`PostedReview`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -22,12 +26,17 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::github::{GithubCredentials, Repo, valid_repo_slug};
+use crate::gh_auth::GhCli;
+use crate::github::{AccountToken, GithubCredentials, Repo, valid_repo_slug};
 use crate::llm::{Access, Executor, LlmTask, TaskContext};
 use crate::shares::{DATA_SHARE, ShareStore};
 use crate::skills::Skills;
 use crate::tracker::GhApi;
 use crate::worktree::Worktree;
+
+use super::review_lines::ShownLines;
+use super::review_records::{ReviewRecord, ReviewRecords, Side};
+use super::reviews::{FixedThread, reviewer_reply, reviewer_resolve, threads_to_check};
 
 /// The skill a model reviews with when its owner names no engine.
 pub const DEFAULT_SKILL: &str = "code-review";
@@ -212,6 +221,10 @@ pub struct ReviewerInfo {
     /// (#1209), so the boss asks it only when no other peer can approve.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub comment_only: bool,
+    /// It says when it takes a request (`review_taken`, #4770). Older agents don't: a request to
+    /// one counts as taken when it is asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub says_taken: bool,
 }
 
 impl ReviewerInfo {
@@ -268,6 +281,10 @@ pub struct ReviewAsk {
     /// The head commit to review; the review is refused if the pull request moved on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The head this peer reviewed before (#4770): it reviews what changed since then, and checks
+    /// the fixes of its own findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// The code owners of those paths.
@@ -332,8 +349,13 @@ pub struct ReviewAnswer {
     /// The GitHub login it posted as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
+    /// Why it failed or was refused, or which of its own threads it couldn't write on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether it checks the fixes of its findings on a later head and resolves its own threads
+    /// (#4770). GitHub's Copilot code review and older agents don't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_fixes: bool,
 }
 
 impl ReviewAnswer {
@@ -361,6 +383,9 @@ impl ReviewAnswer {
 #[serde(rename_all = "snake_case")]
 pub enum PeerReviewState {
     Reviewing,
+    /// It reviewed an earlier head and isn't connected: the check of the new head waits for it
+    /// (#4770).
+    Away,
     Commented,
     ChangesRequested,
     CopilotRequested,
@@ -565,6 +590,7 @@ impl ShareStore {
                 engine: resolved.offer.engine.to_string(),
                 model: resolved.offer.model,
                 login: login.to_owned(),
+                says_taken: true,
             });
         }
         infos
@@ -640,6 +666,11 @@ pub trait ReviewHub: Send + Sync {
     async fn rest(&self, method: &str, endpoint: &str, body: Option<Value>) -> Result<Value>;
     /// Pull request `number`'s diff.
     async fn diff(&self, slug: &str, number: u64) -> Result<String>;
+    /// The diff from commit `since` to `head`.
+    async fn compare(&self, slug: &str, since: &str, head: &str) -> Result<String> {
+        let _ = (slug, since, head);
+        bail!("this account can't compare two commits")
+    }
     /// Asks Copilot code review; GitHub's HTTP status.
     async fn copilot(&self, slug: &str, number: u64) -> Result<u16>;
     /// A GraphQL query's `data`; an error fails with GitHub's message.
@@ -674,6 +705,10 @@ impl ReviewHub for AccountHub {
         self.creds.pull_request_diff(slug, number).await
     }
 
+    async fn compare(&self, slug: &str, since: &str, head: &str) -> Result<String> {
+        self.creds.compare_diff(slug, since, head).await
+    }
+
     async fn copilot(&self, slug: &str, number: u64) -> Result<u16> {
         super::copilot::request(&self.creds, slug, number).await
     }
@@ -691,6 +726,42 @@ struct Verdict {
     event: String,
     body: String,
     findings: Vec<Finding>,
+    /// What it says of each of its own threads it was given (#4770).
+    fixes: Vec<FixVerdict>,
+}
+
+/// Whether one of the reviewer's findings is fixed on the head.
+#[derive(Debug, Deserialize)]
+struct FixVerdict {
+    /// Its thread's number in the prompt, from 1.
+    thread: usize,
+    fixed: bool,
+    #[serde(default)]
+    missing: String,
+}
+
+impl Verdict {
+    /// Its verdict on each of `count` threads, in their order.
+    fn fixes(&self, count: usize) -> Result<Vec<&FixVerdict>> {
+        let verdicts = (1..=count)
+            .map(|number| {
+                let mut of = self.fixes.iter().filter(|fix| fix.thread == number);
+                let (Some(fix), None) = (of.next(), of.next()) else {
+                    bail!("the model's review doesn't say once whether thread {number} is fixed");
+                };
+                ensure!(
+                    fix.fixed || !fix.missing.trim().is_empty(),
+                    "the model's review doesn't say what thread {number} still misses"
+                );
+                Ok(fix)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            verdicts.len() == self.fixes.len(),
+            "the model's review names a thread it wasn't given"
+        );
+        Ok(verdicts)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -707,8 +778,16 @@ whatever the instructions above say about approving. Answer with one JSON object
 else:\n{\"event\": \"comment\" or \"request_changes\", \"body\": \"the review's summary, in \
 Markdown\", \"findings\": [{\"path\": \"a changed file\", \"line\": its line number in the new \
 version, \"start_line\": the first line, for a range (optional), \"body\": \"the problem and \
-what to do about it\"}]}\nRequest changes only for problems that must be fixed before merging. \
-Each finding is on a line the diff adds or shows.";
+what to do about it\"}]}\nRequest changes only for problems that must be fixed before merging, \
+and give each of them as a finding: only a finding opens a review thread, which the author's \
+agent answers. Each finding is on a line the diff adds or shows.";
+
+/// What [`ANSWER_FORMAT`] is followed by when the reviewer checks fixes (#4770).
+const FIXES_FORMAT: &str = "Your earlier findings, each a numbered thread below, were answered as \
+fixed. Check each on the current head: read the code, don't take the answer's word for it. Add to \
+the JSON object \"fixes\": [{\"thread\": its number, \"fixed\": true or false, \"missing\": \
+\"what is still missing, when it isn't fixed\"}], with one entry for each thread. Don't repeat \
+those findings in \"findings\".";
 
 fn parse_verdict(output: &str) -> Result<Verdict> {
     let fenced = output
@@ -743,19 +822,31 @@ fn path_ok(path: &str) -> bool {
         && !path.split('/').any(|part| part.is_empty() || part == "..")
 }
 
-fn comment(finding: &Finding) -> Value {
+/// `finding` as a review comment on a line that `shown` has, which says what line it is about
+/// when that is another one; where it is, when `shown` has none.
+fn comment(finding: &Finding, shown: &ShownLines) -> Value {
+    let place = shown.place(&finding.path, finding.start_line, finding.line);
+    let about = match &place {
+        Some(place) if place.path != finding.path => {
+            format!("About `{}` line {}: ", finding.path, finding.line)
+        }
+        Some(place) if place.line != finding.line => format!("About line {}: ", finding.line),
+        _ => String::new(),
+    };
+    let (path, start, line) = match place {
+        Some(place) => (place.path, place.start, place.line),
+        None => (finding.path.as_str(), finding.start_line, finding.line),
+    };
+    let text = format!("{about}{}", finding.body.trim());
     // The model's words: through the outbound filter (#2711), after the cut.
-    let body = crate::outbound::filtered(&clip(finding.body.trim(), MAX_COMMENT_CHARS));
+    let body = crate::outbound::filtered(&clip(&text, MAX_COMMENT_CHARS));
     let mut comment = json!({
-        "path": finding.path,
-        "line": finding.line,
+        "path": path,
+        "line": line,
         "side": "RIGHT",
         "body": body,
     });
-    if let Some(start) = finding
-        .start_line
-        .filter(|start| *start > 0 && *start < finding.line)
-    {
+    if let Some(start) = start.filter(|start| *start > 0 && *start < line) {
         comment["start_line"] = json!(start);
         comment["start_side"] = json!("RIGHT");
     }
@@ -777,6 +868,77 @@ fn findings_text(findings: &[&Finding]) -> String {
         .join("\n")
 }
 
+/// A review the boss recorded: one a peer it asked posted with the pull request author's own
+/// account (#4770). It tells that review's comments from the author's other ones, Proofkin's
+/// replies among them, which the login can't, nor a line in them that anyone can write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostedReview {
+    /// The review's ID on GitHub.
+    pub id: u64,
+    /// The account that posted it.
+    pub login: String,
+}
+
+/// A peer that checks the fixes of its own findings (#4770), as the boss tells the step's worker:
+/// a round leaves the threads it opened to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixChecker {
+    pub peer: String,
+    /// Its reviews, by which its threads are known.
+    pub reviews: Vec<PostedReview>,
+    /// The heads it owes no check: it reviewed them, or it won't.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ended: Vec<String>,
+}
+
+impl FixChecker {
+    /// Whether it still has to check the fixes on `head`.
+    pub(crate) fn owes(&self, head: &str) -> bool {
+        !self.ended.iter().any(|of| of.eq_ignore_ascii_case(head))
+    }
+}
+
+impl PostedReview {
+    /// The review of the pull request at `pull` that `answer` says `login` posted, if it links
+    /// one there.
+    pub(crate) fn of(pull: &str, login: &str, answer: &ReviewAnswer) -> Option<Self> {
+        let (page, id) = answer.url.as_deref()?.split_once("#pullrequestreview-")?;
+        if !page.eq_ignore_ascii_case(pull) {
+            return None;
+        }
+        Some(Self {
+            id: id.parse().ok()?,
+            login: login.to_owned(),
+        })
+    }
+}
+
+/// A check of fixes a pull request step waits for (#4770).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixCheck {
+    /// The peer that opened the threads.
+    pub peer: String,
+    /// The head it is to check them on.
+    pub head: String,
+}
+
+/// Who posts a review.
+#[derive(Clone, Copy)]
+struct Poster<'a> {
+    /// The agent's name.
+    agent: &'a str,
+    /// Whether it signs in with the account that opened the pull request.
+    author: bool,
+}
+
+/// The line that says agent `name` wrote a review, not its account's owner.
+fn agent_line(name: &str) -> String {
+    format!(
+        "Reviewed by the Proofkin agent `{}`, which uses the pull request author's account.",
+        name.replace('`', "")
+    )
+}
+
 /// A review posted.
 #[derive(Debug)]
 struct Posted {
@@ -787,25 +949,41 @@ struct Posted {
 }
 
 /// Posts `verdict` on pull request `number`'s `head` as one review with a comment per finding
-/// (each a review thread), COMMENT or REQUEST_CHANGES, never APPROVE. Where GitHub refuses
-/// requesting changes (the account's own pull request) it comments instead, and where it
-/// refuses the comments (lines outside the diff) it lists them in the review's body. The body
-/// and each comment, the model's words, go through the outbound filter (#2711, see
-/// [`crate::outbound::filtered`]) as they are posted, the body with the findings it lists.
+/// (each a review thread), COMMENT or REQUEST_CHANGES, never APPROVE. On the account's own pull
+/// request, where GitHub refuses requesting changes, it only comments, and a line says which
+/// agent did (#4770). Each comment goes on a line that `shown` has, the pull request's diff, and a
+/// request for changes with no finding opens a thread with its body, as only threads are answered
+/// and hold the merge. Where GitHub refuses the comments all the same it lists them in the
+/// review's body. The body and each comment, the model's words, go through the outbound filter
+/// (#2711, see [`crate::outbound::filtered`]) as they are posted, the body with the findings it
+/// lists.
 async fn post_review(
     hub: &dyn ReviewHub,
     slug: &str,
     number: u64,
     head: &str,
     verdict: &Verdict,
+    shown: &ShownLines,
+    mut by: Poster<'_>,
 ) -> Result<Posted> {
-    let findings: Vec<&Finding> = verdict
+    let mut findings: Vec<&Finding> = verdict
         .findings
         .iter()
         .filter(|f| path_ok(&f.path) && f.line > 0 && !f.body.trim().is_empty())
         .take(MAX_FINDINGS)
         .collect();
     let changes = verdict.event.trim().eq_ignore_ascii_case("request_changes");
+    // One that finds a fix incomplete says what is missing in that thread.
+    let alone = changes && findings.is_empty() && verdict.fixes.iter().all(|fix| fix.fixed);
+    let summary = (shown.place("", None, 0))
+        .filter(|_| alone && !verdict.body.trim().is_empty())
+        .map(|first| Finding {
+            path: first.path.to_owned(),
+            line: first.line,
+            start_line: None,
+            body: verdict.body.clone(),
+        });
+    findings.extend(&summary);
     let mut body = clip(verdict.body.trim(), MAX_BODY_CHARS);
     if body.is_empty() {
         body = if findings.is_empty() {
@@ -814,18 +992,24 @@ async fn post_review(
             "Findings are in the comments.".to_owned()
         };
     }
-    let comments: Vec<Value> = findings.iter().map(|f| comment(f)).collect();
+    let comments: Vec<Value> = findings.iter().map(|f| comment(f, shown)).collect();
     let endpoint = format!("repos/{slug}/pulls/{number}/reviews");
-    let mut event = if changes {
-        "REQUEST_CHANGES"
-    } else {
-        "COMMENT"
-    };
     let mut with_comments = !comments.is_empty();
     let mut last_error = None;
     for _ in 0..3 {
-        let filtered = crate::outbound::filtered(&body);
-        let mut payload = json!({ "commit_id": head, "event": event, "body": filtered });
+        let mut said = crate::outbound::filtered(&body);
+        let event = if changes && !by.author {
+            "REQUEST_CHANGES"
+        } else {
+            "COMMENT"
+        };
+        if by.author {
+            if changes {
+                said = format!("**Changes requested.**\n\n{said}");
+            }
+            said = format!("{said}\n\n{}", agent_line(by.agent));
+        }
+        let mut payload = json!({ "commit_id": head, "event": event, "body": said });
         if with_comments {
             payload["comments"] = Value::Array(comments.clone());
         }
@@ -840,8 +1024,7 @@ async fn post_review(
             Err(error) => {
                 let text = format!("{error:#}");
                 if event == "REQUEST_CHANGES" && text.contains("own pull request") {
-                    event = "COMMENT";
-                    body = format!("**Changes requested.**\n\n{body}");
+                    by.author = true;
                 } else if with_comments {
                     with_comments = false;
                     body = format!("{body}\n\n{}", findings_text(&findings));
@@ -855,9 +1038,42 @@ async fn post_review(
     Err(last_error.unwrap_or_else(|| anyhow!("couldn't post the review")))
 }
 
+/// What a reviewer writes in its own thread whose fix is incomplete.
+fn missing_reply(missing: &str, by: Poster<'_>) -> String {
+    let missing = clip(missing.trim(), MAX_COMMENT_CHARS);
+    let mut body = crate::outbound::filtered(&format!("Not fixed yet: {missing}"));
+    if by.author {
+        body = format!("{body}\n\n{}", agent_line(by.agent));
+    }
+    body
+}
+
+/// What the diff `since` changes in the files `whole`, the pull request's own diff, changes: the
+/// base branch merged into it brings others' files too. Empty when it changes none of them.
+fn of_the_pull(since: &str, whole: &str) -> String {
+    let headers: HashSet<&str> = (whole.lines())
+        .filter(|line| line.starts_with("diff --git "))
+        .collect();
+    let mut keep = false;
+    let mut kept = String::new();
+    for line in since.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            keep = headers.contains(line.trim_end());
+        }
+        if keep {
+            kept.push_str(line);
+        }
+    }
+    kept
+}
+
 /// What a review needs of the pull request as GitHub has it now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PullHead {
+    /// Its GraphQL ID; empty when GitHub names none.
+    pub id: String,
+    /// The login that opened it; empty when GitHub names none.
+    pub author: String,
     pub head: String,
     pub head_ref: String,
     pub title: String,
@@ -884,6 +1100,8 @@ pub(crate) async fn check_pull(hub: &dyn ReviewHub, ask: &ReviewAsk) -> Result<P
         .await?;
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     let pull = PullHead {
+        id: text(&pr["node_id"]),
+        author: text(&pr["user"]["login"]),
         head: text(&pr["head"]["sha"]),
         head_ref: text(&pr["head"]["ref"]),
         title: text(&pr["title"]),
@@ -917,12 +1135,16 @@ pub(crate) struct Reviewing<'a> {
     pub skills: &'a Skills,
     /// The GitHub login it posts as.
     pub login: &'a str,
+    /// This agent's name, which a review of a pull request that login opened gives (#4770).
+    pub agent: &'a str,
     /// Where the model reads: a checkout of the head, or an empty folder.
     pub workspace: &'a Path,
     /// What the folder's checks said of the head.
     pub checks: Option<String>,
     /// The peer it reviews for (see [`TaskContext::requester`]).
     pub requester: Option<EndpointId>,
+    /// The reviews of the pull request it posted for that peer, oldest first (#4770).
+    pub before: Vec<ReviewRecord>,
 }
 
 impl Reviewing<'_> {
@@ -991,8 +1213,18 @@ impl Reviewing<'_> {
             .into_iter()
             .next()
             .context("this agent has no model provider")?;
-        let diff = self.hub.diff(&ask.repo, ask.number).await?;
-        let prompt = self.prompt(&instructions, ask, pull, &diff);
+        let own: Vec<PostedReview> = (self.before.iter())
+            .filter_map(ReviewRecord::posted)
+            .collect();
+        let threads = if own.is_empty() {
+            Vec::new()
+        } else {
+            threads_to_check(self.hub, &pull.id, &own)
+                .await
+                .context("reading its own review threads")?
+        };
+        let diff = self.diff(ask, pull).await?;
+        let prompt = self.prompt(&instructions, ask, pull, &diff, &threads);
         let mut task = LlmTask::new(provider, prompt);
         task.model = model.clone();
         task.title = Some(format!("Review of {}#{}", ask.repo, ask.number));
@@ -1002,7 +1234,21 @@ impl Reviewing<'_> {
         ctx.requester = self.requester;
         let ran = executor.execute(&task, &ctx).await?;
         let verdict = parse_verdict(&ran.output)?;
-        let posted = post_review(self.hub, &ask.repo, ask.number, &pull.head, &verdict).await?;
+        let fixes = verdict.fixes(threads.len())?;
+        let by = Poster {
+            agent: self.agent,
+            author: pull.author.eq_ignore_ascii_case(self.login),
+        };
+        let error = if threads.is_empty() {
+            None
+        } else {
+            self.answer_threads(ask, pull, &own, &threads, &fixes, by)
+                .await
+                .err()
+                .map(|error| format!("its own threads: {error:#}"))
+        };
+        let (repo, number, head) = (&ask.repo, ask.number, &pull.head);
+        let posted = post_review(self.hub, repo, number, head, &verdict, &diff.shown, by).await?;
         Ok(ReviewAnswer {
             outcome: if posted.changes {
                 ReviewOutcome::ChangesRequested
@@ -1013,24 +1259,125 @@ impl Reviewing<'_> {
             findings: posted.findings,
             engine: offer.engine.to_string(),
             model: ran.model.or(model),
+            checks_fixes: true,
+            error,
             ..ReviewAnswer::default()
         })
     }
 
+    /// The diff to review: what changed since the head `ask` says this agent reviewed, when it
+    /// did, or else the whole pull request's.
+    async fn diff(&self, ask: &ReviewAsk, pull: &PullHead) -> Result<ReviewDiff> {
+        let whole = self.hub.diff(&ask.repo, ask.number).await?;
+        let shown = ShownLines::of(&whole);
+        let reviewed = |head: &&String| {
+            !head.eq_ignore_ascii_case(&pull.head) && self.before.iter().any(|old| old.is_of(head))
+        };
+        let Some(since) = ask.since.as_ref().filter(reviewed) else {
+            return Ok(ReviewDiff {
+                note: String::new(),
+                text: whole,
+                shown,
+            });
+        };
+        let head = &pull.head;
+        Ok(match self.hub.compare(&ask.repo, since, head).await {
+            Ok(changes) => ReviewDiff {
+                note: format!(
+                    "You reviewed it at {since}, and its head is now {head}. The diff is what \
+                     changed in it between the two: review that, not the rest again.\n\n"
+                ),
+                text: match of_the_pull(&changes, &whole) {
+                    text if text.is_empty() => "Nothing of the pull request changed.".to_owned(),
+                    text => text,
+                },
+                shown,
+            },
+            // A head that a force push took off the branch, say: the review is still worth it.
+            Err(error) => {
+                eprintln!(
+                    "could not compare {since} with {head} of {}: {}",
+                    ask.url,
+                    crate::redact::redact(&format!("{error:#}")).0
+                );
+                ReviewDiff {
+                    note: format!(
+                        "You reviewed it at {since}, and its head is now {head}. GitHub couldn't \
+                         compare the two, so the diff is the whole pull request's.\n\n"
+                    ),
+                    text: whole,
+                    shown,
+                }
+            }
+        })
+    }
+
+    /// Resolves each of `threads`, which the reviews in `own` opened, that `fixes` says is fixed,
+    /// and replies in the others with what is missing. Those that changed while the model read
+    /// are left as they are, all of them when the pull request moved on.
+    async fn answer_threads(
+        &self,
+        ask: &ReviewAsk,
+        pull: &PullHead,
+        own: &[PostedReview],
+        threads: &[FixedThread],
+        fixes: &[&FixVerdict],
+        by: Poster<'_>,
+    ) -> Result<()> {
+        let head = ReviewAsk {
+            head: Some(pull.head.clone()),
+            ..ask.clone()
+        };
+        check_pull(self.hub, &head).await?;
+        let now = threads_to_check(self.hub, &pull.id, own).await?;
+        let mut failed = Vec::new();
+        for (thread, fix) in threads.iter().zip(fixes) {
+            let same = |now: &FixedThread| now.id == thread.id && now.reply == thread.reply;
+            if !now.iter().any(same) {
+                continue;
+            }
+            // A reply would count as a new comment on a resolved thread, so it only resolves it.
+            let done = if fix.fixed {
+                reviewer_resolve(self.hub, &thread.id).await
+            } else {
+                reviewer_reply(self.hub, &thread.id, &missing_reply(&fix.missing, by)).await
+            };
+            if let Err(error) = done {
+                failed.push(format!("{}: {error:#}", thread.location));
+            }
+        }
+        ensure!(failed.is_empty(), "{}", failed.join("; "));
+        Ok(())
+    }
+
     /// The model's prompt: the engine's instructions and the answer's format, then the pull
-    /// request's texts, diff and checks as untrusted content.
-    fn prompt(&self, instructions: &str, ask: &ReviewAsk, pull: &PullHead, diff: &str) -> String {
+    /// request's texts, diff and checks, and the threads whose fix it checks, as untrusted
+    /// content.
+    fn prompt(
+        &self,
+        instructions: &str,
+        ask: &ReviewAsk,
+        pull: &PullHead,
+        diff: &ReviewDiff,
+        threads: &[FixedThread],
+    ) -> String {
         use crate::boundary::wrap_limited;
+        let fixes = if threads.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{FIXES_FORMAT}")
+        };
         let mut prompt = format!(
             "Review a GitHub pull request for a teammate's agent, following these \
-             instructions.\n{}\n\n## Your answer\n{ANSWER_FORMAT}\n\n## The pull request\n\
-             {} (#{} of {}, into {}, head {})\n\n",
+             instructions.\n{}\n\n## Your answer\n{ANSWER_FORMAT}{fixes}\n\n## The pull \
+             request\n{} (#{} of {}, into {}, head {})\n\n{}",
             instructions.trim(),
             ask.url,
             ask.number,
             ask.repo,
             ask.base,
-            pull.head
+            pull.head,
+            diff.note
         );
         let mut add = |source: &str, body: &str, max: usize| {
             prompt.push_str(&wrap_limited(source, body, max));
@@ -1057,9 +1404,22 @@ impl Reviewing<'_> {
         if let Some(checks) = &self.checks {
             add("the folder's checks on the head", checks, MAX_TEXT_CHARS);
         }
-        add("diff", diff, MAX_DIFF_CHARS);
+        for (at, thread) in threads.iter().enumerate() {
+            let source = format!("your review thread {}", at + 1);
+            let text = format!("At {}. {}", thread.location, thread.text);
+            add(&source, &text, MAX_TEXT_CHARS);
+        }
+        add("diff", &diff.text, MAX_DIFF_CHARS);
         prompt.trim_end().to_owned()
     }
+}
+
+/// The diff a review reads, and what the prompt says of it.
+struct ReviewDiff {
+    note: String,
+    text: String,
+    /// The lines the pull request's whole diff shows, where its comments go.
+    shown: ShownLines,
 }
 
 /// What reviews pull requests for peers on this agent (see [`ProfileReviewer`]).
@@ -1092,11 +1452,30 @@ fn scratch_dir(reviews: &Path, host: &str, slug: &str, number: u64) -> PathBuf {
 pub struct ProfileReviewer {
     profile: crate::Profile,
     executor: Option<Arc<dyn Executor>>,
+    gh: GhCli,
 }
 
 impl ProfileReviewer {
     pub fn new(profile: crate::Profile, executor: Option<Arc<dyn Executor>>) -> Self {
-        Self { profile, executor }
+        Self {
+            profile,
+            executor,
+            gh: GhCli::new(),
+        }
+    }
+
+    /// With its account's tokens from `gh`, for a test whose reviewer has a sign-in of its own:
+    /// agents of one process that ask the same gh for one account share its answer.
+    pub fn with_gh(mut self, gh: GhCli) -> Self {
+        self.gh = gh;
+        self
+    }
+
+    fn credentials(&self, profile: &crate::Profile) -> Result<GithubCredentials> {
+        Ok(GithubCredentials {
+            token: AccountToken::Gh(self.gh.clone()),
+            ..profile.github()?
+        })
     }
 
     async fn checkout(
@@ -1120,7 +1499,7 @@ impl ProfileReviewer {
 
     async fn try_review(&self, offer: &ResolvedOffer, ask: &ReviewAsk) -> Result<ReviewAnswer> {
         let profile = self.profile.reload()?;
-        let creds = profile.github()?;
+        let creds = self.credentials(&profile)?;
         ensure!(
             creds.host.eq_ignore_ascii_case(&ask.host),
             "this agent's GitHub account is on {}, not {}",
@@ -1129,12 +1508,20 @@ impl ProfileReviewer {
         );
         let hub = AccountHub::new(creds.clone());
         let pull = check_pull(&hub, ask).await?;
+        let records = ReviewRecords::of(&profile);
+        let mut before = records.of_pull(Side::Given, &ask.url)?;
+        before.retain(|record| Some(record.peer) == offer.requester);
+        let copilot = offer.offer.engine == ReviewEngine::CopilotReview;
+        // Its answer was lost, or the boss restarted: one head gets one review.
+        if let Some(record) = before.iter().rfind(|record| record.is_of(&pull.head))
+            && !copilot
+        {
+            return Ok(record.answer.clone());
+        }
         let skills = profile.skills();
         let mut worktree = None;
         let mut checks = None;
-        if offer.offer.engine != ReviewEngine::CopilotReview
-            && let Some(repo) = &offer.repo
-        {
+        if !copilot && let Some(repo) = &offer.repo {
             let root = profile.worktrees_dir().join(&repo.name);
             match Self::checkout(&creds, repo, &pull, &root).await {
                 Ok(tree) => {
@@ -1163,11 +1550,31 @@ impl ProfileReviewer {
             executor: self.executor.as_deref(),
             skills: &skills,
             login: &creds.user,
+            agent: &profile.name,
             workspace: &workspace,
             checks,
             requester: offer.requester,
+            before,
         };
         let answer = reviewing.review_head(&offer.offer, ask, &pull).await;
+        if let Some(peer) = offer.requester {
+            let record = ReviewRecord {
+                pull: ask.url.clone(),
+                peer,
+                name: String::new(),
+                offer: None,
+                by_author: false,
+                answer: answer.clone(),
+            };
+            // The review is on GitHub: losing its record only makes a later one read it all.
+            if let Err(error) = records.add(Side::Given, record) {
+                eprintln!(
+                    "could not remember the review of {}: {}",
+                    ask.url,
+                    crate::redact::redact(&format!("{error:#}")).0
+                );
+            }
+        }
         if worktree.is_none() {
             let _ = std::fs::remove_dir_all(&scratch);
         }
@@ -1207,7 +1614,7 @@ impl PeerReviewer for ProfileReviewer {
     }
 
     fn hub(&self, host: &str) -> Result<Arc<dyn ReviewHub>> {
-        let creds = self.profile.reload()?.github()?;
+        let creds = self.credentials(&self.profile.reload()?)?;
         ensure!(
             creds.host.eq_ignore_ascii_case(host),
             "this agent's GitHub account is on {}, not {host}",
@@ -1280,6 +1687,7 @@ mod tests {
             number: 7,
             base: "main".into(),
             head: Some("abc123".into()),
+            since: None,
             paths: names(&["src/lib.rs"]),
             owners: names(&["alice"]),
             evidence: Some("checks test passed; signed by worker".into()),
@@ -1290,6 +1698,8 @@ mod tests {
 
     fn pull() -> PullHead {
         PullHead {
+            id: "PR_7".into(),
+            author: "worker".into(),
             head: "abc123".into(),
             head_ref: "p2p/fix".into(),
             title: "Fix the parser".into(),
@@ -1393,6 +1803,12 @@ mod tests {
             Ok(Ran::new(&self.output, task.model.clone()))
         }
     }
+
+    /// A reviewer whose account didn't open the pull request, as far as it knows.
+    const BY: Poster<'_> = Poster {
+        agent: "devbox",
+        author: false,
+    };
 
     const FINDINGS: &str = r#"Here is my review:
 {"event": "request_changes", "body": "The parser panics on empty input.",
@@ -1511,8 +1927,9 @@ mod tests {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["engine", "host", "login", "repo"]);
+        assert_eq!(keys, ["engine", "host", "login", "repo", "says_taken"]);
         assert_eq!(info["login"], "belton");
+        assert_eq!(info["says_taken"], true);
         let text = hello.to_string();
         assert!(!text.contains("token") && !text.contains("gho_"), "{text}");
     }
@@ -1592,6 +2009,7 @@ mod tests {
                 engine: "skill:code-review".into(),
                 model: Some("gpt-5".into()),
                 login: Some("belton".into()),
+                checks_fixes: true,
                 error: None,
             }),
         };
@@ -1610,8 +2028,9 @@ mod tests {
     #[tokio::test]
     async fn review_is_posted_with_threads_never_approve() {
         let hub = FakeHub::default();
+        let shown = ShownLines::default();
         let verdict = parse_verdict(FINDINGS).unwrap();
-        let posted = post_review(&hub, "acme/app", 7, "abc123", &verdict)
+        let posted = post_review(&hub, "acme/app", 7, "abc123", &verdict, &shown, BY)
             .await
             .unwrap();
         assert!(posted.changes);
@@ -1629,7 +2048,7 @@ mod tests {
 
         let approve = parse_verdict(r#"{"event": "APPROVE", "body": "LGTM"}"#).unwrap();
         let hub = FakeHub::default();
-        let posted = post_review(&hub, "acme/app", 7, "abc123", &approve)
+        let posted = post_review(&hub, "acme/app", 7, "abc123", &approve, &shown, BY)
             .await
             .unwrap();
         assert!(!posted.changes);
@@ -1642,7 +2061,7 @@ mod tests {
             "Can not request changes on your own pull request".into(),
             "Line could not be resolved".into(),
         ];
-        let posted = post_review(&hub, "acme/app", 7, "abc123", &verdict)
+        let posted = post_review(&hub, "acme/app", 7, "abc123", &verdict, &shown, BY)
             .await
             .unwrap();
         assert!(posted.changes);
@@ -1654,6 +2073,187 @@ mod tests {
         assert!(body.starts_with("**Changes requested.**"), "{body}");
         assert!(body.contains("`src/lib.rs` line 12"), "{body}");
         assert!(posts.iter().all(|p| p["event"] != "APPROVE"));
+    }
+
+    /// Issue #4770: GitHub refuses a review with a comment on a line the pull request's diff
+    /// doesn't show, so a finding there goes on the nearest line it does, saying which it is
+    /// about, and a request for changes with no finding on the first: each opens a thread, which
+    /// a round answers and which holds the merge. One that says in a thread what its fix misses
+    /// opens no other.
+    #[tokio::test]
+    async fn a_finding_off_the_diff_and_a_request_for_changes_without_one_open_threads() {
+        let shown = ShownLines::of(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n\
+             @@ -10,2 +10,3 @@\n fn a() {\n+    b();\n }\n",
+        );
+        let comments = async |answer: &str| {
+            let hub = FakeHub::default();
+            let verdict = parse_verdict(answer).unwrap();
+            let posted = post_review(&hub, "acme/app", 7, "abc123", &verdict, &shown, BY)
+                .await
+                .unwrap();
+            let posts = hub.posts();
+            assert_eq!(posts.len(), 1);
+            let comments = posts[0]["comments"].as_array().cloned().unwrap_or_default();
+            assert_eq!(posted.findings, comments.len());
+            comments
+                .iter()
+                .map(|c| {
+                    assert_eq!(c["path"], "src/lib.rs");
+                    let body = c["body"].as_str().unwrap().to_owned();
+                    (c["start_line"].as_u64(), c["line"].as_u64().unwrap(), body)
+                })
+                .collect::<Vec<_>>()
+        };
+        let findings = r#"{"event": "comment", "body": "Look.", "findings": [
+            {"path": "src/lib.rs", "line": 12, "start_line": 10, "body": "Here."},
+            {"path": "src/lib.rs", "line": 90, "start_line": 80, "body": "Far."},
+            {"path": "src/other.rs", "line": 5, "body": "Elsewhere."}]}"#;
+        assert_eq!(
+            comments(findings).await,
+            [
+                (Some(10), 12, "Here.".to_owned()),
+                (None, 12, "About line 90: Far.".to_owned()),
+                (
+                    None,
+                    10,
+                    "About `src/other.rs` line 5: Elsewhere.".to_owned()
+                ),
+            ]
+        );
+        let requested = r#"{"event": "request_changes", "body": "It panics on empty input."}"#;
+        assert_eq!(
+            comments(requested).await,
+            [(None, 10, "It panics on empty input.".to_owned())]
+        );
+        for no_thread in [
+            r#"{"event": "comment", "body": "Fine."}"#,
+            r#"{"event": "request_changes", "body": "Not yet.",
+                "fixes": [{"thread": 1, "fixed": false, "missing": "The empty input."}]}"#,
+        ] {
+            assert!(comments(no_thread).await.is_empty(), "{no_thread}");
+        }
+    }
+
+    /// Issue #4770: a reviewer with the account that opened the pull request only comments, from
+    /// the first try, and says which agent did, also when it asks for changes. Another account
+    /// requests them, and says nothing of its agent.
+    #[tokio::test]
+    async fn a_reviewer_with_the_authors_account_comments_and_says_which_agent_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = Skills::new(dir.path().join("skills"));
+        let review = async |author: &str| {
+            let hub = FakeHub::default();
+            let model = FakeModel::new(FINDINGS);
+            let reviewing = Reviewing {
+                hub: &hub,
+                executor: Some(&model),
+                skills: &skills,
+                login: "belton",
+                agent: "devbox",
+                workspace: dir.path(),
+                checks: None,
+                requester: None,
+                before: Vec::new(),
+            };
+            let offer = ReviewOffer {
+                repo: "acme/app".into(),
+                requesters: names(&["boss"]),
+                engine: ReviewEngine::default(),
+                model: None,
+                approve: BTreeMap::new(),
+            };
+            let pull = PullHead {
+                author: author.into(),
+                ..pull()
+            };
+            let answer = reviewing.review_head(&offer, &ask(), &pull).await;
+            assert_eq!(answer.outcome, ReviewOutcome::ChangesRequested);
+            let posts = hub.posts();
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0]["comments"].as_array().unwrap().len(), 1);
+            posts[0].clone()
+        };
+        let own = review("Belton").await;
+        assert_eq!(own["event"], "COMMENT");
+        assert_eq!(
+            own["body"],
+            "**Changes requested.**\n\nThe parser panics on empty input.\n\nReviewed by the \
+             Proofkin agent `devbox`, which uses the pull request author's account."
+        );
+        let other = review("worker").await;
+        assert_eq!(other["event"], "REQUEST_CHANGES");
+        assert_eq!(other["body"], "The parser panics on empty input.");
+    }
+
+    /// Issue #4770: the boss records only a review that the answer links on its own pull request.
+    #[test]
+    fn a_review_is_recorded_only_from_its_link_on_the_pull_request() {
+        let pull = ask().url;
+        let of = |url: Option<String>| {
+            let answer = ReviewAnswer {
+                url,
+                ..ReviewAnswer::default()
+            };
+            PostedReview::of(&pull, "belton", &answer).map(|review| review.id)
+        };
+        assert_eq!(of(Some(format!("{pull}#pullrequestreview-12"))), Some(12));
+        for other in ["", "7#pullrequestreview-12", "#pullrequestreview-12x"] {
+            assert_eq!(of(Some(format!("{pull}{other}"))), None, "{other:?}");
+        }
+        assert_eq!(of(None), None);
+    }
+
+    /// Issue #4770: a review that checks fixes says of each thread it was given, once, whether it
+    /// is fixed, and what is missing when it isn't. Otherwise it settles none of them.
+    #[test]
+    fn a_review_that_checks_fixes_needs_one_verdict_for_each_thread() {
+        let fixes = |fixes: &str| {
+            let verdict = parse_verdict(&format!(r#"{{"event": "comment", "fixes": [{fixes}]}}"#));
+            verdict?.fixes(2).map(|fixes| {
+                fixes
+                    .iter()
+                    .map(|fix| (fix.fixed, fix.missing.clone()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let second = r#"{"thread": 2, "fixed": true}"#;
+        let missing = r#"{"thread": 1, "fixed": false, "missing": "The empty input."}"#;
+        assert_eq!(
+            fixes(&format!("{second}, {missing}")).unwrap(),
+            [
+                (false, "The empty input.".to_owned()),
+                (true, String::new())
+            ]
+        );
+        for (given, why) in [
+            (second.to_owned(), "whether thread 1 is fixed"),
+            (
+                format!("{missing}, {second}, {second}"),
+                "whether thread 2 is fixed",
+            ),
+            (
+                format!(r#"{{"thread": 1, "fixed": false}}, {second}"#),
+                "what thread 1 still misses",
+            ),
+            (
+                format!(r#"{missing}, {second}, {{"thread": 3, "fixed": true}}"#),
+                "a thread it wasn't given",
+            ),
+        ] {
+            let error = format!("{:#}", fixes(&given).unwrap_err());
+            assert!(error.contains(why), "{given}: {error}");
+        }
+    }
+
+    /// Issue #4770: what changed since the reviewed head leaves out the files the base branch
+    /// merged into it brought, which the pull request doesn't change.
+    #[test]
+    fn a_review_of_what_changed_leaves_out_other_files_the_base_brought() {
+        let ours = "diff --git a/src/lib.rs b/src/lib.rs\n+fn parse() {}\n";
+        let base = "diff --git a/src/other.rs b/src/other.rs\n+fn other() {}\n";
+        assert_eq!(of_the_pull(&format!("{base}{ours}"), ours), ours);
+        assert_eq!(of_the_pull(base, ours), "");
     }
 
     /// #2711: a review's body and its findings are the model's words, posted with the reviewer's
@@ -1668,7 +2268,8 @@ mod tests {
         )
         .unwrap();
         let hub = FakeHub::default();
-        post_review(&hub, "acme/app", 7, "abc123", &verdict)
+        let shown = ShownLines::default();
+        post_review(&hub, "acme/app", 7, "abc123", &verdict, &shown, BY)
             .await
             .unwrap();
         let posts = hub.posts();
@@ -1685,7 +2286,7 @@ mod tests {
 
         let hub = FakeHub::default();
         *hub.refusals.lock().unwrap() = vec!["Line could not be resolved".into()];
-        post_review(&hub, "acme/app", 7, "abc123", &verdict)
+        post_review(&hub, "acme/app", 7, "abc123", &verdict, &shown, BY)
             .await
             .unwrap();
         assert_eq!(
@@ -1708,9 +2309,11 @@ mod tests {
             executor: Some(&model),
             skills: &skills,
             login: "belton",
+            agent: "devbox",
             workspace: dir.path(),
             checks: Some("test: passed in 3s".into()),
             requester,
+            before: Vec::new(),
         };
         let offer = ReviewOffer {
             repo: "acme/app".into(),
@@ -1775,9 +2378,11 @@ mod tests {
             executor: Some(&model),
             skills: &skills,
             login: "belton",
+            agent: "devbox",
             workspace: dir.path(),
             checks: None,
             requester: None,
+            before: Vec::new(),
         };
         let offer = ReviewOffer {
             repo: "acme/app".into(),
@@ -1813,9 +2418,11 @@ mod tests {
             executor: None,
             skills: &skills,
             login: "belton",
+            agent: "devbox",
             workspace: dir.path(),
             checks: None,
             requester: None,
+            before: Vec::new(),
         };
         let offer = ReviewOffer {
             repo: "acme/app".into(),

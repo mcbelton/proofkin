@@ -1,7 +1,8 @@
 //! The web UI's API for Settings' repositories (#2197, see [`crate::repo_settings`]):
 //!
 //! - `GET /api/repo-accounts`: the owner's accounts per host (`hosts`), each with the
-//!   repositories mapped to it; each repository's one account and its tracker (`repos`); each
+//!   repositories mapped to it; each repository's one account and its tracker (`repos`), and for
+//!   one linked on GitHub, whether its merges wait for a worker's review, as below; each
 //!   tracker with its repositories (`trackers`); the profile's GitHub account (`default`),
 //!   the default for linking new repositories on its host; and each repository's GitHub event
 //!   subscription (`events`, #2522), listening or looking and why. Changes nothing.
@@ -15,6 +16,10 @@
 //! - `GET` and `PUT /api/repos/{name}/release-auto`: read or change a linked repository's
 //!   automatic release settings. Omitted fields stay as they were. Only the owner changes a
 //!   protected repository's, but anyone signed in may turn its releases off.
+//! - `GET` and `PUT /api/repos/{name}/merge-after-review`: read or change whether a linked
+//!   repository's pull requests merge only after a worker reviewed the head
+//!   (`merge_after_peer_review`), and for how many minutes a merge waits for that review
+//!   (`peer_review_limit_minutes`, #4770). Omitted fields stay as they were.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +34,7 @@ use super::{ApiError, AppState, bad_request, factory, internal, repo_skill, sess
 use crate::profile::Profile;
 use crate::repo_account::{Cli, OsCredentialStore, RepoAccount, az_signed_in};
 use crate::repo_lessons::{By, release_auto};
+use crate::repo_settings::{MergeAfterReview, MergeAfterReviewChange};
 
 pub(super) async fn release_auto(
     State(s): State<AppState>,
@@ -71,6 +77,36 @@ pub(super) async fn change_release_auto(
     release_auto::Shown::read(&profile, &repo)
         .map(Json)
         .map_err(internal)
+}
+
+pub(super) async fn merge_after_review(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<MergeAfterReview>, ApiError> {
+    let profile = s.profile_now();
+    let repo = repo_skill::linked(&profile, &name)?;
+    MergeAfterReview::read(&profile, &repo)
+        .map(Json)
+        .map_err(internal)
+}
+
+pub(super) async fn change_merge_after_review(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    body: Result<Json<MergeAfterReviewChange>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<MergeAfterReview>, ApiError> {
+    let Json(change) = body.map_err(|e| bad_request(e.body_text()))?;
+    let profile = s.profile_now();
+    let repo = repo_skill::linked(&profile, &name)?;
+    let by = By {
+        name: factory::owner(&s),
+        id: s.agent.id().to_string(),
+    };
+    let saved = change
+        .save(&profile, &repo, &by, "the web UI")
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.repo_accounts.changed();
+    Ok(Json(saved))
 }
 
 /// Share the snapshot so a read only copies a pointer under the cache's lock.

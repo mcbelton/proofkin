@@ -865,6 +865,7 @@ function peerCard(p, boss) {
   const upgradeWait = peerUpgradeWaitText(p);
   const modelRefused = peerModelRefused(p);
   const signInFailed = peerSignInFailed(p);
+  const reviewBlocked = (p.review_offers ?? []).some((o) => !o.usable);
   const away = usualAbsencesWords(peerUsualAbsences(p.id));
   // Compact: its name and what it's doing, then its version and status. What it is, its
   // machine, its footprint, hints and actions open with Details.
@@ -892,6 +893,11 @@ function peerCard(p, boss) {
           class: "warn-text peer-sign-in-failed",
           title: "Details give the command that signs in again there",
           text: ` · ${signInFailed}`,
+        }) : null,
+        reviewBlocked ? el("span", {
+          class: "warn-text peer-review-blocked",
+          title: "Details say which repositories, and what is missing",
+          text: " · can't review some pull requests yet",
         }) : null,
         peerOwnerNode(p),
         upgradeWait ? el("span", {
@@ -925,6 +931,7 @@ function peerCard(p, boss) {
         peerGithubWarnings(p),
         peerModelWarnings(p),
         peerSignInWarnings(p),
+        peerReviewOffers(p),
         peerHousekeeping(p),
         p.upgrade_status && !upgradeWait ? el("span", { class: "peer-about", text: p.upgrade_status === "waiting"
           ? "Upgrading when idle" : "Installing upgrade" }) : null,
@@ -2764,6 +2771,19 @@ function peerReviewsBadge(p) {
     title: `Reviews pull requests for this agent: ${lines.join("; ")}`,
     text: "reviews PRs",
   });
+}
+
+/** Each repository whose pull requests peer `p` offers to review (#4770), one a line: that it
+ * reviews them, or that it can't yet and what is missing, in the agent's words. Null when it
+ * offers none, or for an older agent, which doesn't say. */
+function peerReviewOffers(p) {
+  if (!p.review_offers?.length) return null;
+  return el("ul", { class: "peer-review-offers small", role: "list", "aria-label": `Pull requests ${p.name} reviews` },
+    p.review_offers.map((o) => el("li", {
+      class: o.usable ? "muted" : "warn-text",
+      text: o.usable ? `Reviews pull requests of ${o.repo}`
+        : `Can't review pull requests of ${o.repo} yet${o.missing ? `: ${o.missing}` : ""}`,
+    })));
 }
 
 /** A peer that approves pull requests for this agent (#1128): "approves PRs" when it

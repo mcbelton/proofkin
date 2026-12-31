@@ -232,6 +232,7 @@ pub(crate) mod tests {
             engine: "skill:code-review".into(),
             model: Some("claude-opus-5.5".into()),
             login: Some("ada-bot".into()),
+            checks_fixes: false,
             error: (outcome == ReviewOutcome::Failed).then(|| "the model timed out".into()),
         }
     }

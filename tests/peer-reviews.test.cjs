@@ -7,7 +7,8 @@
 //   reviewing (claude-opus-5.5, code-review), 3 min", then what it posted with a link to its
 //   review, a re-review's round, or why it couldn't.
 // badge: the Peers card badges a peer that reviews pull requests for this agent, with what it
-//   reviews, how and as whom in its title.
+//   reviews, how and as whom in its title. Its Details say for each repository it offers to
+//   review (#4770) that it does, or that it can't yet and what is missing, as text.
 // audit: the reviewing peer's audit log shows each review it did, in words, with its link.
 "use strict";
 const assert = require("node:assert/strict");
@@ -89,6 +90,12 @@ function cardCases() {
   assert.equal(line.attrs.title, `Since at ${reviewing.since_ms}`, "its start, through stamp()");
   assert.equal(lines(step([{ ...reviewing, since_ms: NOW - 20000 }]))[0].textContent,
     "belton-devbox reviewing (claude-opus-5.5, code-review), under a minute");
+
+  // It went away before it checked a later head (#4770): the step waits for it, which isn't a failure.
+  const [away] = lines(step([{ ...reviewing, state: "away", round: 1 }]));
+  assert.equal(away.textContent,
+    "waiting for belton-devbox, which isn't connected, to check what changed since its review · re-review 1");
+  assert.ok(!classes(away).includes("warn-text"));
 
   // Done: what it posted, how many comments, and a link to its review; a re-review says its round.
   const url = "https://github.com/ada/app/pull/7#pullrequestreview-11";
@@ -179,6 +186,36 @@ async function badgeCases() {
   assert.equal(badge.getAttribute("title"), "Reviews pull requests for this agent: ada/app (claude-opus-5.5, " +
     "code-review) as @belton, runs its checks; ada/site (Copilot code review) as @belton");
   assert.equal(card("builder").querySelector(".peer-reviews"), null, "a peer that doesn't review has none");
+
+  // An older agent's state has no review_offers (#4770), and a peer may offer none: no line.
+  const offers = (name) => card(name).querySelectorAll(".peer-details .peer-review-offers li");
+  const blocked = (name) => card(name).querySelector(".peer-meta .peer-review-blocked");
+  assert.equal(offers("belton-devbox").length, 0);
+  assert.equal(blocked("belton-devbox"), null);
+  state.peers[1].review_offers = [];
+  vm.runInContext("renderPeers()", sandbox);
+  assert.equal(card("builder").querySelector(".peer-review-offers"), null);
+
+  // Each repository: reviewed, or not yet and why. What the peer names stays text.
+  const missing = "builder hasn't proven its GitHub account: run <b>proofkin peers verify</b> there.";
+  state.peers[1].review_offers = [
+    { repo: "ada/app", usable: true, missing: null },
+    { repo: "ada/<img src=x>", usable: false, missing },
+  ];
+  vm.runInContext("renderPeers()", sandbox);
+  assert.deepEqual(offers("builder").map((n) => n.textContent), [
+    "Reviews pull requests of ada/app",
+    `Can't review pull requests of ada/<img src=x> yet: ${missing}`,
+  ]);
+  assert.deepEqual(offers("builder").map((n) => n.className.includes("warn-text")), [false, true]);
+  assert.equal(card("builder").querySelectorAll("img, b").length, 0, "a peer's text is never markup");
+  assert.equal(blocked("builder").textContent, " · can't review some pull requests yet", "said without opening Details");
+
+  // Once nothing is missing, the card says so without a reload.
+  state.peers[1].review_offers = [{ repo: "ada/app", usable: true, missing: null }];
+  vm.runInContext("renderPeers()", sandbox);
+  assert.equal(offers("builder").length, 1);
+  assert.equal(blocked("builder"), null);
   console.log("ok: the Peers card badges a peer that reviews pull requests, with what and as whom");
 }
 

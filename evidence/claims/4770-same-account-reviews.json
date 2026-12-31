@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-SAME-ACCOUNT-4770",
+      "area": "pull-requests",
+      "claim": "A peer reviewer that signs in to GitHub with the account that opened the pull request is asked itself, with no review request on GitHub, and posts its review as a comment with a line that names its agent, also when it finds changes are needed. That review never counts as an approval, and its owner is asked for none. A reviewer with another account still requests changes as GitHub's event, and its review is requested on GitHub. Another person's peer with no proven account isn't asked, and the step's card says why and what to do.",
+      "tests": [
+        "pull_reviews::an_own_worker_with_the_authors_account_reviews_by_comments_and_approves_nothing",
+        "pull_reviews::another_persons_peer_with_no_proven_account_isnt_asked_and_the_card_says_why",
+        "lib::pulls::peer_review::a_reviewer_with_the_authors_account_comments_and_says_which_agent_did"
+      ]
+    },
+    {
+      "id": "PEER-REVIEW-RECORD-4770",
+      "area": "security",
+      "claim": "A step's review rounds tell the threads of a review posted with the pull request author's account from the author's own replies by the boss's record of that review: its ID, from the link the peer answered with on that pull request, and its account. The boss gives the record to the step's worker. A comment with the same login and the same text in a review the boss has no record of is still taken as Proofkin's own reply, so no line anyone can write makes a round act on it.",
+      "tests": [
+        "pull_reviews::the_bosss_record_of_a_review_tells_its_threads_from_the_workers_own_replies",
+        "lib::pulls::peer_review::a_review_is_recorded_only_from_its_link_on_the_pull_request",
+        "lib::pulls::reviews::rounds_act_on_a_recorded_review_by_the_authors_account_and_on_nothing_that_copies_it"
+      ]
+    },
+    {
+      "id": "PEER-REVIEW-THREADS-4770",
+      "area": "pull-requests",
+      "claim": "Each problem a peer's review finds opens a review thread, which the step's rounds answer and which holds the merge, also where the reviewer signs in with the pull request author's account and can request no changes on GitHub. GitHub refuses a whole review for a comment on a line the pull request's diff doesn't show, so a finding on one goes on the nearest line shown and says which line it is about, and a request for changes with no finding opens a thread with the review's summary.",
+      "tests": [
+        "lib::pulls::peer_review::a_finding_off_the_diff_and_a_request_for_changes_without_one_open_threads",
+        "lib::pulls::review_lines::a_comment_goes_on_the_nearest_line_the_diff_shows"
+      ]
+    }
+  ]
+}

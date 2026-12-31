@@ -378,7 +378,7 @@ fn header_names(line: &str) -> Vec<String> {
 }
 
 /// A path git quoted (`"..."`, with C escapes), as it is, and what follows its closing quote.
-fn unquote(quoted: &str) -> (String, &str) {
+pub(crate) fn unquote(quoted: &str) -> (String, &str) {
     let mut bytes = Vec::new();
     let mut chars = quoted.char_indices().skip(1);
     while let Some((at, c)) = chars.next() {

@@ -2052,6 +2052,7 @@ async fn run_connection(
         told_lessons_tended: Default::default(),
         lessons_compactions: None,
         told_lessons_compactions: None,
+        review_standings: None,
         context_conn: chat_context.then(|| conn.clone()),
         held: tasks.clone(),
         tx: tx.clone(),
@@ -2073,6 +2074,8 @@ async fn run_connection(
     inner.name_kept_steps(peer_id, &tx);
     // It proves its GitHub account again on every connection.
     inner.challenge_account(peer_id, conn_id, &tx, None);
+    // What it makes of the reviews the hello offers (#4770).
+    inner.answer_reviews(&peer_id);
     // And asks GitHub again about its folders whose check failed for a moment: the network
     // may be back (#1600).
     inner.peer_connected.send_replace(Some(Instant::now()));
@@ -2464,6 +2467,18 @@ async fn run_connection(
                         asks.sign_in_works(at);
                     }
                 }
+                Message::PullPeerReviews {
+                    task_id,
+                    reviews,
+                    checkers,
+                } => {
+                    if let Some((_, _, asks)) =
+                        inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
+                    {
+                        asks.hear_peer_reviews(reviews);
+                        asks.hear_fix_checkers(checkers);
+                    }
+                }
                 Message::PullRunCi { task_id, offer } => {
                     if let Some((_, signal, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
@@ -2811,6 +2826,16 @@ async fn run_connection(
                         handle.reviews = reviews;
                         let _ = inner.events.send(Event::PeerShares { id: peer_id });
                     }
+                    // Also for the same offers again: its owner may ask what became of them.
+                    inner.answer_reviews(&peer_id);
+                }
+                Message::ReviewStandings { standings } => {
+                    let standings = peer_reviews::clean_standings(standings);
+                    if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
+                        && handle.conn_id == conn_id
+                    {
+                        handle.review_standings = Some(standings);
+                    }
                 }
                 Message::LessonsTended { repos, left } => {
                     inner.hear_lessons_tended(peer_id, conn_id, repos, left);
@@ -2821,7 +2846,11 @@ async fn run_connection(
                 Message::ReviewRequest { request_id, ask } => {
                     let (inner, tx) = (inner.clone(), tx.clone());
                     tokio::spawn(async move {
-                        let answer = inner.review_for(peer_id, *ask).await;
+                        let took = tx.clone();
+                        let taken = Box::new(move || {
+                            let _ = took.send(Message::ReviewTaken { request_id });
+                        });
+                        let answer = inner.review_for(peer_id, *ask, taken).await;
                         let _ = tx.send(Message::ReviewAnswer {
                             request_id,
                             answer: Box::new(answer),
@@ -2835,6 +2864,15 @@ async fn run_connection(
                         && let Some(wait) = waits.remove(&request_id)
                     {
                         let _ = wait.reply.send(*answer);
+                    }
+                }
+                Message::ReviewTaken { request_id } => {
+                    // Only the peer it was asked of takes it.
+                    let taken = (inner.review_waits.lock().unwrap().get_mut(&request_id))
+                        .filter(|w| w.peer == peer_id)
+                        .and_then(|w| w.taken.take());
+                    if let Some(taken) = taken {
+                        taken();
                     }
                 }
                 Message::ApproveRequest { request_id, ask } => {
@@ -3160,6 +3198,7 @@ pub(super) mod tests {
                 told_lessons_tended: Default::default(),
                 lessons_compactions: None,
                 told_lessons_compactions: None,
+                review_standings: None,
                 context_conn: None,
                 held: None,
                 tx,

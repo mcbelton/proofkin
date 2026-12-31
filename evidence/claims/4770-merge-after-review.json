@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "MERGE-AFTER-REVIEW-4770",
+      "area": "pull-requests",
+      "claim": "With a linked repository's setting to merge only after a worker reviewed the head on, the boss doesn't merge a plan's ready pull request, and doesn't call it its owner's to merge, before a peer's review of the current head is in. The card names the peer it waits for, or says why no peer can review, for each peer that `reviewers=` names in the plan check's words, and the wait and its start survive a restart of the boss. A review of an earlier head doesn't count: each new head needs its own, which the boss asks for past the rounds' limit too. An unresolved review thread still holds the merge, and once the review is in and its threads are resolved, the boss merges that head once. With the setting off, a merge doesn't wait for a review.",
+      "tests": [
+        "pull_reviews::a_merge_waits_for_a_workers_review_of_the_head_also_after_a_restart",
+        "pull_reviews::a_pull_request_its_owner_merges_is_theirs_only_after_the_workers_review",
+        "pull_reviews::the_boss_merges_once_the_review_is_in_and_its_threads_are_resolved",
+        "pull_reviews::a_new_head_needs_a_new_review_and_starts_the_limit_again",
+        "pull_reviews::without_the_setting_a_merge_doesnt_wait_for_a_review",
+        "lib::plan::peer_reviews::a_head_that_needs_a_review_is_asked_about_past_the_rounds_limit",
+        "lib::plan::peer_reviews::the_card_says_what_each_named_peer_misses_when_none_offers_a_review"
+      ]
+    },
+    {
+      "id": "MERGE-AFTER-REVIEW-LIMIT-4770",
+      "area": "pull-requests",
+      "claim": "The wait for a worker's review ends at the repository's limit, 60 minutes unless it sets another. The limit counts from when the reviewer takes the request, not from when the boss asked, starts again for each new head, and counts from the ask while no peer can take the request. At the limit the boss goes on without the review and the card says so and why. It ends only that wait: an open thread from someone with write access holds the merge past it until it is resolved.",
+      "tests": [
+        "pull_reviews::the_review_limit_counts_from_when_the_reviewer_takes_the_request",
+        "pull_reviews::the_review_limit_counts_from_the_ask_while_no_reviewer_can_take_it",
+        "pull_reviews::a_new_head_needs_a_new_review_and_starts_the_limit_again",
+        "pull_reviews::a_repository_sets_how_long_its_merges_wait_for_a_review",
+        "pull_reviews::an_open_thread_holds_the_merge_after_the_review_limit"
+      ]
+    },
+    {
+      "id": "PEER-REVIEW-RECONNECT-4770",
+      "area": "pull-requests",
+      "claim": "A peer whose connection is replaced or drops while it reviews a head is asked for that head again once it is connected, and the boss gets the review it was running, not a second one: its answer isn't lost with the old connection, which would keep a merge that waits for it waiting until its limit. The limit still counts from when the peer first took the request.",
+      "tests": [
+        "lib::agent::peer_reviews::a_review_answered_after_the_connection_dropped_still_reaches_the_boss"
+      ]
+    },
+    {
+      "id": "MERGE-AFTER-REVIEW-SETTING-4770",
+      "area": "pull-requests",
+      "claim": "Merging only after a worker reviewed the head is off, with a limit of 60 minutes, for each linked repository until its owner changes either with `proofkin repo merge-after-review`, the web UI's API or Settings' Merging card. They read and set the same settings of that repository alone, one for all the folders linked to it, keep the one that isn't given, and refuse a limit of 0. The card reads them with the repositories, for each one linked on GitHub, and says what it saved at once.",
+      "tests": [
+        "ui::merging_after_a_review_round_trips_between_the_web_ui_and_the_cli",
+        "lib::repo_settings::a_repository_linked_as_several_folders_has_one_setting_to_merge_after_a_review",
+        "ui::settings_shows_each_hosts_accounts_with_their_repositories_and_change_refuses_one_without_access"
+      ]
+    }
+  ]
+}

@@ -115,6 +115,7 @@ mod remakes;
 mod restarts;
 pub mod retry_now;
 mod review_fixes;
+mod review_wait;
 mod rework;
 pub mod role_times;
 mod round_moves;
@@ -145,7 +146,7 @@ pub use controls::{
 pub(crate) use escalation::Escalations;
 pub use escalation::{Escalation, StepModel};
 pub use estimate::{Estimate, StepEstimate, estimate};
-pub(crate) use fan_in::applied;
+pub(crate) use fan_in::{applied, unquote as unquote_git_path};
 pub(crate) use finished_runs::shipped_by;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub(crate) use holder_waits::{gave_up_on_holder, holds_branch};
@@ -1406,6 +1407,9 @@ pub struct Recipients {
     /// [`preflight`]). Without it, that is checked as each step is sent. On the heap: a plan run
     /// has several of these in its stack frame, which a test thread's 2 MiB stack must fit.
     pub owner: Option<Arc<crate::profile::Profile>>,
+    /// What the agent makes of its connected peers' offers to review pull requests, for the plan
+    /// check (#4770). None when no agent runs.
+    pub judged_offers: Option<Arc<crate::agent::JudgedOffers>>,
 }
 
 impl Recipients {
@@ -1425,13 +1429,17 @@ impl Recipients {
             runs_dir: None,
             work: Default::default(),
             owner: None,
+            judged_offers: None,
         }
     }
 
     /// `agent`'s allowlist now and `profile`'s digital workers. If the workers can't be
     /// read, none counts as one: the check gets stricter, not looser.
     pub fn of(agent: &Agent, profile: &crate::profile::Profile) -> Self {
-        Self::with_trust(agent.trusted(), profile)
+        Self {
+            judged_offers: Some(Arc::new(agent.judged_offers())),
+            ..Self::with_trust(agent.trusted(), profile)
+        }
     }
 
     /// [`Recipients::of`] with allowlist `trust`, for when no agent runs (the CLI).
@@ -1448,6 +1456,7 @@ impl Recipients {
             runs_dir: Some(profile.runs_dir()),
             work: crate::work_guard::WorkAccounts::or_strict(profile),
             owner: Some(Arc::new(profile.clone())),
+            judged_offers: None,
         }
     }
 

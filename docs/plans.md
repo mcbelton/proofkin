@@ -1604,6 +1604,11 @@ do under them, and the pull requests held one by one.
 - **Held pull requests**: each pull request held one by one, linked, with its plan and step,
   who held it and when, and **Release…**. With none held it says to use **Hold merge** on a
   step's card in Tasks.
+- **Worker reviews before merging** (#4770): for each linked GitHub repository, whether its
+  merges wait for
+  [a worker's review of the head](pull-request-steps.md#merge-only-after-a-workers-review), off
+  by default. **Change** turns it on or off and sets how long a merge waits, 60 minutes to start
+  with.
 - **Lessons pull requests** (#2462): each linked repository's open
   [development lessons](skills.md#the-boss-merges-lessons) pull request, linked, with who
   merges it (`auto`, `ask` or `off`), why it waits and when the boss looks again. **Check now**

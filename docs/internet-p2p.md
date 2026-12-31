@@ -543,7 +543,7 @@ with `/ticket`.
 | `proofkin peers id --profile P` | Show P's endpoint id and ticket |
 | `proofkin peers allow <ticket-or-id> --profile P [--name N] [--other-person\|--no-other-person] [--own\|--not-own] [--delegate [--access LEVEL [--allow-shell]] [--share data,FOLDER]] [--tasks-per-hour N] [--m365 LABELS\|off [--m365-tools]] [--github LOGIN\|--no-github] [--agents NAMES\|--no-agents]` | Allowlist a peer (re-run to change its rights). `--other-person` marks it as another person's machine, which gets [least privilege by default](#another-persons-peers) and needs `--allow-shell` for `--access full`; `--no-other-person` marks it as one of yours; without either the mark is kept. `--own` marks it as [one of your own](#your-own-peers), `--not-own` takes that mark back. `--tasks-per-hour` is its [hourly limit](#hourly-limit): 60 by default for one marked as your own, 5 for another person's, 20 otherwise. A running agent takes the change from the peer's next task, or the command says it waits for the agent's restart. `--m365 General,Public,unlabeled` lets it receive Microsoft 365 content with those labels, `--m365-tools` lets its tasks use your Work IQ (read only), `--m365 off` removes the grant; without `--m365` a grant is kept. `--github` sets the login its owner says it has: it is shown, and flagged when it disagrees with the account the peer proves ([Proven GitHub accounts](#proven-github-accounts)); [pull request steps](pull-request-steps.md) ask the proven account to review. Without it a login set before is kept |
 | `proofkin share add <name> <folder> --profile P [--access LEVEL] [--worktrees] [--tasks N] [--check NAME=COMMAND ...]`, `share list`, `share tasks <name> <N or any>`, `share checks <name> --ci NAMES`, `share checks <name> --detect [--try] [--yes]`, `share checks <name> --try`, `share remove <name>` | Folders peers' tasks may use ([Shared folders](security-model.md#shared-folders)), with optional per-task git worktrees, task limits and checks ([EDD with agents](evidence-driven-development.md)), the checks their pull requests' CI also runs, the checks their files propose, and trying checks once on the default branch ([Proposed checks](evidence-driven-development.md#proposed-checks-and-try-checks)) |
-| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](pull-request-steps.md)). `--approve` also approves them, by asking you or automatically on conditions; off by default. `--comment-only` posts the automatic decisions as comments, never approvals; `--confirm-person` confirms `auto` for another person's agent |
+| `proofkin share reviews <folder\|owner/repo> on\|off --for boss[,carol] [--engine skill:code-review\|skill:<custom>\|agent:<role>\|copilot-review] [--model M] [--approve off\|ask\|auto [--never-approve GLOBS] [--max-lines N] [--per-hour N] [--comment-only] [--confirm-person LOGINS]] --profile P` | Review those peers' pull requests on that repository with your own GitHub account; off by default ([peers that review](pull-request-steps.md)). It says whether the running agent took the change and told its connected peers, or that it applies at the next start, and for each peer named whether it can use these reviews or the step that is missing. `--approve` also approves them, by asking you or automatically on conditions; off by default. `--comment-only` posts the automatic decisions as comments, never approvals; `--confirm-person` confirms `auto` for another person's agent |
 | `proofkin share approve-auto [allowed\|forbidden] --profile P` | Allow or forbid this profile's automatic approvals (`--approve auto`), or show whether they are allowed and what forbids them. `forbidden` turns every `auto` into `ask`. An enterprise forbids them with `PROOFKIN_APPROVE_AUTO=forbidden` or a managed settings file ([peers that approve](pull-request-steps.md)) |
 | `proofkin peers list --profile P` | List allowlisted peers and their rights, who paused them (owner pauses are live), the GitHub account each proved and when (a typed login that disagrees is flagged), why one is paused until it proves its account again, explicit another-person marks, and ignored peer IDs |
 | `proofkin peers control <name> on\|off [--availability] [--limits] --profile P` | Let this peer set P's availability and change its limits within P's ranges, or withdraw that permission (off by default); `--availability` or `--limits` grants only that |
@@ -736,7 +736,8 @@ that doctor reads only the running agent's, and
 
 A peer's name is your alias for its key, and a GitHub login typed for it is only what its
 owner says. So peers **prove** which GitHub account (host and login) their owner signs in
-with, and only proven accounts are used.
+with, and only proven accounts are used, but for
+[reviews by your own peers](#reviews-by-your-own-peers).
 
 ```powershell
 proofkin github signing-key --add --profile alice   # once: register alice's agent's signing key
@@ -761,13 +762,29 @@ proofkin peers verify bob --profile alice           # check bob's account now
 - **Shown apart.** `peers list`, the web UI's **Allowlist** and `/api/state` (`proven`:
   host, login and `proven_ms`) show the proven account apart from the typed one. A typed
   login that disagrees is flagged (`github_flagged`) and not used.
-- **Only proven accounts are used.** Pull request steps ask a peer to review, for its
-  sign-offs or `reviewers=`, only with the account it proved (at your own account's host
-  when you're signed in to GitHub); the plan check says who hasn't proven one. A peer that
-  reviews or approves pull requests for you
+- **Only proven accounts are used.** Pull request steps ask a peer to approve, or another
+  person's peer to review, for its sign-offs or `reviewers=`, only with the account it proved
+  (at your own account's host when you're signed in to GitHub); the plan check says who
+  hasn't proven one. A peer that reviews or approves pull requests for you
   ([peers that review](pull-request-steps.md)) does so
   only as the account it proved at the repository's host: an offer made as another login
-  isn't used, nor shown on its card.
+  isn't used. The step's card says why, for a peer the boss would have asked to review.
+- <a id="reviews-by-your-own-peers"></a>**Reviews by your own peers.** For reviews only, a peer that your own records say is yours
+  needs no proof to review as one of your own GitHub accounts on the pull request's host: a
+  digital worker you run, or a peer you marked with `proofkin peers own NAME on`. Your accounts
+  are the one your profile signs in with, those `proofkin peers mine` lists, and those `gh`
+  signed in that you [connected](repository-accounts.md) a repository to. With any other account
+  it proves it first. So does another person's peer, even when it names your account. Approvals
+  always take a proven account. In `/api/state`, each peer's `review_offers` lists the
+  repositories it offers to review as `{repo, usable, missing}`: `missing` says why your agent
+  doesn't use the offer and the step to take, and is empty when `usable` is true. The peer is
+  told the same of its own offer, but never about your accounts or your other peers. So only
+  your own peers hear that you have no account on the repository's host, or that a work
+  repository stays off their machine. (Claims
+  `PEER-REVIEW-OWN-ACCOUNT-4770` and `PEER-REVIEW-STANDING-4770` in
+  [evidence/claims/4770-own-worker-reviews.json](../evidence/claims/4770-own-worker-reviews.json),
+  and `PEER-REVIEW-STANDING-SAID-4770` in
+  [evidence/claims/4770-review-standing-said.json](../evidence/claims/4770-review-standing-said.json).)
 - **Your own accounts.** A peer that proves the GitHub account your profile signs in with, or
   one `proofkin peers mine` lists as yours, is [your own](#your-own-peers) unless you marked
   it as another person's (`owners_own` in `/api/state`, **yours** on the allowlist).

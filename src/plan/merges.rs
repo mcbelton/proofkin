@@ -14,6 +14,7 @@ use super::merge_queue::{
 };
 use super::owner_merge::{MergeAsk, MergeRule, Ruling, in_proofkin, protected_change};
 use super::release_bump::{may_queue, permitted};
+use super::review_wait::{self, Gate};
 use super::{
     HoldTold, Journal, Plan, RunCancellation, RunContext, RunPauses, SentStep, SentWork, Step,
     StepState,
@@ -25,8 +26,9 @@ use crate::audit::{
 use crate::check_history::CheckHistory;
 use crate::evidence::{Evidence, EvidenceKind, sha256_hex};
 use crate::github::{
-    BatchBuild, BranchUpdate, LabeledChecks, MergeRefusal, MergeStart, PlanMergeCheck, PullState,
-    QueueState, Repeat, UnattendedPull, UnattendedSeen, rate_limit, retry_transient,
+    BatchBuild, BranchUpdate, LabeledChecks, MergeRefusal, MergeStart, OpenReviewThread,
+    PlanMergeCheck, PullState, QueueState, Repeat, UnattendedPull, UnattendedSeen, rate_limit,
+    retry_transient,
 };
 use crate::llm::{Access, LlmTask};
 use crate::owner_keeps::{Settings, Who, who_signs_off};
@@ -59,6 +61,8 @@ const UPDATE_CI_WAIT: Duration = Duration::from_secs(60 * 60);
 /// while its host makes it wait, as when it computes its mergeability again once the base moved
 /// (#3115).
 const HOST_WAIT_GRACE: Duration = Duration::from_secs(2 * 60);
+/// How long the plan goes by what it last found of a ready head's wait for a worker's review.
+const REVIEW_LOOK: Duration = Duration::from_secs(1);
 /// How often a plan marks its queued pull requests seen (see [`merge_queue::STALE`]).
 const SEEN_EVERY: Duration = Duration::from_secs(30);
 /// The note a ready head keeps while the boss works on its merge: a restart finds it.
@@ -95,6 +99,8 @@ pub(super) struct Merges {
     /// (#4620): the plan looks every [`merge_queue::POLL`] until it merges, as another break of
     /// main meanwhile ends that.
     anyway_waiting: bool,
+    /// A ready pull request waits for a worker's review (#4770).
+    review_waiting: bool,
     /// Whether every merge was held (#1125) as the plan last looked: the clock of a step whose
     /// pull request is ready then leaves that time out of its timeout (#2607).
     frozen: bool,
@@ -180,6 +186,55 @@ struct Pull {
     /// Its ready head's review threads as the boss read them right before it merged (#3363):
     /// a comment came on one after a round resolved it, or the boss couldn't read them.
     threads: Option<ThreadsHeld>,
+    /// Whether its ready head waits for a worker's review (#4770), as the plan last looked.
+    review: Option<ReviewLook>,
+}
+
+struct ReviewLook {
+    head: String,
+    gate: Gate,
+    at: Instant,
+}
+
+impl Pull {
+    /// Looks again whether the head `ready` names waits for a worker's review: whether that
+    /// changed what its card says.
+    fn look_at_review(&mut self, profile: &Profile, ready: &ReadyPullRequest) -> bool {
+        let of_head = (self.review.as_ref()).filter(|look| look.head == ready.head);
+        if of_head.is_some_and(|look| look.at.elapsed() < REVIEW_LOOK) {
+            return false;
+        }
+        let gate = review_wait::gate(
+            profile,
+            &pull_ref(ready),
+            &ready.head,
+            merge_queue::now_ms(),
+        );
+        let same = of_head.is_some_and(|look| look.gate == gate);
+        self.review = Some(ReviewLook {
+            head: ready.head.clone(),
+            gate,
+            at: Instant::now(),
+        });
+        !same
+    }
+
+    fn review_of(&self, head: &str) -> Option<&Gate> {
+        (self.review.as_ref())
+            .filter(|look| look.head == head)
+            .map(|look| &look.gate)
+    }
+
+    fn waits_for_review(&self, head: &str) -> bool {
+        self.review_of(head).is_some_and(Gate::waits)
+    }
+}
+
+fn pull_ref(ready: &ReadyPullRequest) -> PullRef {
+    PullRef {
+        number: ready.number,
+        url: ready.url.clone(),
+    }
 }
 
 impl Pull {
@@ -205,11 +260,29 @@ struct ThreadsHold {
     /// Threads the next round can take, even if the boss couldn't reopen another one.
     opened: BTreeSet<String>,
     reopen_failed: bool,
+    /// A writer's thread is open that the step's worker may not know of yet, as a review the
+    /// merge waited for just came (#4770): the boss checks the head again on a later pass.
+    unseen: bool,
     note: String,
     read_error: Option<String>,
 }
 
 impl ThreadsHold {
+    /// A hold for the open thread the merge's checks found (see [`Self::unseen`]).
+    fn unseen(error: &anyhow::Error) -> Self {
+        Self {
+            pull: String::new(),
+            opened: BTreeSet::new(),
+            reopen_failed: false,
+            unseen: true,
+            note: format!(
+                "the boss didn't merge: {}; it checks again on a later pass",
+                waiting_reason(error)
+            ),
+            read_error: None,
+        }
+    }
+
     fn note(&self) -> &String {
         self.read_error.as_ref().unwrap_or(&self.note)
     }
@@ -225,7 +298,7 @@ impl ThreadsHold {
 
     /// How long its ready head waits before the boss reads its review threads again.
     fn reread(&self) -> Duration {
-        if self.read_error.is_some() || self.reopen_failed {
+        if self.read_error.is_some() || self.reopen_failed || self.unseen {
             THREADS_REREAD
         } else {
             THREADS_REOPENED_REREAD
@@ -907,6 +980,7 @@ impl Merges {
                     github_shown: None,
                     github_left_at: None,
                     threads: None,
+                    review: None,
                 },
             );
         }
@@ -1025,11 +1099,21 @@ impl Merges {
             || self.main_waiting
             || self.kept_waiting
             || self.anyway_waiting
+            || self.review_waiting
             || self.queued()
             || self.recording()
             || self.in_github_queue()
             || (self.pulls.keys()).any(|step| self.queue.on_github(step).is_some())
             || self.rereads_threads()
+    }
+
+    /// Whether step `step`'s ready pull request waits for a worker's review (#4770): its
+    /// step's timeout leaves that wait out.
+    pub(super) fn waits_for_review(&self, step: &str) -> bool {
+        self.pulls
+            .get(step)
+            .and_then(|pull| pull.review.as_ref())
+            .is_some_and(|look| look.gate.waits())
     }
 
     /// Whether the boss held a ready head's merge for its review threads (#3363): it reads
@@ -1268,6 +1352,7 @@ impl Merges {
         self.frozen_waiting = false;
         self.main_waiting = false;
         self.kept_waiting = false;
+        self.review_waiting = false;
         // A project's pull requests merge in its order (#1158): what each repository's
         // pull requests wait for is looked at once one is ready.
         let project = self
@@ -1394,6 +1479,17 @@ impl Merges {
                 });
                 continue;
             }
+            // The wait of its head for a worker's review starts as it is ready, held or not
+            // (#4770).
+            match ready(progress) {
+                Some(ready) => {
+                    if pull.look_at_review(profile, ready) {
+                        changed.push(step.id.clone());
+                    }
+                    self.review_waiting |= pull.waits_for_review(&ready.head);
+                }
+                None => pull.review = None,
+            }
             // A held merge (#1125): the step keeps its pull request ready, and reviews of
             // declines go on above; the boss doesn't merge it. It leaves its merge queue, and
             // joins again at the end once released.
@@ -1468,7 +1564,9 @@ impl Merges {
             // read its review threads: it reads them again a little later (#3363). Either way,
             // it reads them again in a while: a person may have resolved the thread meanwhile.
             if let Some(held) = pull.threads.as_ref().filter(|held| held.head == ready.head) {
-                if !held.hold.opened.is_empty() && pull.queued.take().is_some() {
+                if (held.hold.unseen || !held.hold.opened.is_empty())
+                    && pull.queued.take().is_some()
+                {
                     self.queue.leave(&[step.id.as_str()]);
                     changed.push(step.id.clone());
                 }
@@ -1638,6 +1736,9 @@ impl Merges {
                 pull.release_hold = release;
                 changed.push(step.id.clone());
             }
+            // So does one that waits for a worker's review of its head (#4770): those after it
+            // take their turns meanwhile.
+            let held = held || pull.waits_for_review(&ready.head);
             let run = self.queue.run.as_str();
             let asks = MergeAsk::of(plan, step, &ctx.pauses);
             let entry = queue_entry(agent, &pull.sent, ready, run, &step.id, ctx.release)
@@ -1906,10 +2007,13 @@ impl Merges {
             .ruling
             .as_ref()
             .map(|ruling| Box::new(ruling.decision.clone()));
-        // A ready pull request the boss doesn't merge is its owner's to merge (#2620).
-        progress.merge_owner = ready(progress).is_some() && !pull.boss_merges();
+        // A ready pull request the boss doesn't merge is its owner's to merge (#2620). It isn't
+        // yet while it waits for a worker's review of its head (#4770).
+        progress.merge_owner = ready(progress)
+            .is_some_and(|ready| !pull.waits_for_review(&ready.head))
+            && !pull.boss_merges();
         progress.merge_signoff =
-            ready(progress).is_some() && !progress.merge_owner && !pull.signoffs.is_empty();
+            ready(progress).is_some() && pull.boss_merges() && !pull.signoffs.is_empty();
         // The `.proofkin/` change of the ready head its owner may approve with Merge as owner,
         // or approved (#3040).
         progress.owner_merge = pull
@@ -2001,12 +2105,17 @@ impl Merges {
             .as_ref()
             .filter(|held| ready(progress).is_some_and(|ready| ready.head == held.head))
             .map(|held| held.hold.note());
+        // It went on without a worker's review of the ready head (#4770).
+        let review_wait = ready(progress)
+            .and_then(|ready| pull.review_of(&ready.head)?.went_on())
+            .map(str::to_owned);
         let warnings: Vec<String> = [
             review_note,
             rerun_note,
             labeled_note,
             unread_note,
             threads_note,
+            review_wait.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -3100,9 +3209,13 @@ fn merge_held_words(
 /// Restore the peer's words on release without dropping the link or later progress notes.
 fn show_ready_note(pull: &mut Pull, progress: &mut Progress) {
     let shown = pull.ready_shown.take();
-    let Some(at) = ready(progress).and_then(|ready| ready_note(&progress.text, ready)) else {
+    let Some(ready) = ready(progress) else {
         return;
     };
+    let Some(at) = ready_note(&progress.text, ready) else {
+        return;
+    };
+    let review = pull.review_of(&ready.head).and_then(Gate::wait_words);
     let mut note = progress.text[at.clone()].to_owned();
     // The text as its card showed it: the folder's agent's note goes back first.
     if let Some((words, before)) = shown
@@ -3119,6 +3232,8 @@ fn show_ready_note(pull: &mut Pull, progress: &mut Progress) {
         ))
     } else if pull.boss_merges() && !pull.signoffs.is_empty() {
         Some(signoffs_words(&pull.signoffs))
+    } else if let Some(review) = review {
+        Some(review_words(review))
     } else {
         let told = told_boss_merges(&pull.sent);
         let hold = pull
@@ -3141,6 +3256,11 @@ fn show_ready_note(pull: &mut Pull, progress: &mut Progress) {
         .text
         .replace_range(at, words.as_deref().unwrap_or(&note));
     pull.ready_shown = words.map(|words| (words, note));
+}
+
+/// What a card says of a pull request that is ready but for a worker's review of its head.
+fn review_words(wait: &str) -> String {
+    format!("ready but for a review; {wait}")
 }
 
 /// Whether the boss would merge the pull request that `step` opens in folder `share` of `peer`,
@@ -3486,6 +3606,13 @@ async fn try_merge(
     match ended(creds.as_ref(), &slug, ready).await {
         Some(PullEnd::Merged) => Ok(MergeOutcome::Merged),
         Some(PullEnd::Closed) => Ok(MergeOutcome::Closed),
+        // The review the merge waited for opened a thread its worker hasn't seen yet: the step
+        // takes it as any other, and its merge isn't left to its owner (#4770).
+        None if error.is::<OpenReviewThread>()
+            && review_wait::is_on(&profile, &pull_ref(ready)) =>
+        {
+            Ok(MergeOutcome::Threads(ThreadsHold::unseen(&error)))
+        }
         None => Err(error),
     }
 }
@@ -4333,14 +4460,18 @@ impl MergeFor<'_> {
     }
 
     /// Whether its repository's main started failing (#1879, see [`main_failing`]), or a release's
-    /// version bump started merging (#4743), while the boss checked it, so the plan holds it.
+    /// version bump started merging (#4743), while the boss checked it, so the plan holds it; or
+    /// it waits for a worker's review of its head, as its repository's owner turned that on
+    /// meanwhile (#4770).
     fn held(&self) -> Result<bool> {
         let current = self.profile.reload()?;
         let (through, issues) = (&self.through, &self.task.issues);
+        let (pull, now) = (pull_ref(self.ready), merge_queue::now_ms());
         Ok(through.held_by(&current, self.slug, issues).is_some()
             || through
                 .release(&current, self.slug, self.ready.number, issues)
-                .is_some())
+                .is_some()
+            || review_wait::gate(&current, &pull, &self.ready.head, now).waits())
     }
 
     /// Reads the review threads of pull request `id` right before its merge (#3363): one with a
@@ -4354,6 +4485,7 @@ impl MergeFor<'_> {
             pull: id.to_owned(),
             opened: BTreeSet::new(),
             reopen_failed: false,
+            unseen: false,
             note: String::new(),
             read_error: None,
         };
@@ -5331,7 +5463,8 @@ impl UnattendedQueue {
     }
 
     /// Joins its repository's queue at the end, or keeps its place there and marks it seen;
-    /// `held` while its repository's main is failing (#1879) or a release's bump merges (#4743).
+    /// `held` while its repository's main is failing (#1879), a release's bump merges (#4743) or
+    /// it waits for a worker's review (#4770).
     fn join(&mut self, held: bool) {
         let entry = Entry::new(
             &self.host,
@@ -5689,6 +5822,13 @@ pub(super) async fn watch_without_peer(
         }
         // Under the strict merge queue it merges in its turn, on the latest base (#3115).
         let strict = ruling.boss_may && matches!(checked, Ok((.., PlanMergeQueue::Strict)));
+        // Whether its ready head waits for a worker's review, or went on without one (#4770).
+        let review = match &checked {
+            Ok((_, UnattendedPull::Ready { ready, .. }, ..)) => {
+                review_wait::gate(profile, pr, &ready.head, merge_queue::now_ms())
+            }
+            _ => Gate::Off,
+        };
         // It keeps its place in the queue only while it waits there, and leaves it otherwise.
         let mut keep_place = false;
         // It waits for its turn: the queue is looked at often, to take it once it comes.
@@ -5712,6 +5852,10 @@ pub(super) async fn watch_without_peer(
                            owner: bool,
                            held: Option<u64>,
                            place: Option<String>| {
+            let text = match review.went_on() {
+                Some(note) => format!("{text}; {note}"),
+                None => text,
+            };
             let queue_words = place
                 .or_else(|| stays.clone())
                 .or_else(|| held.map(crate::fix_main::hold::held_words));
@@ -5819,6 +5963,16 @@ pub(super) async fn watch_without_peer(
                         failing,
                         None,
                     );
+                } else if let Some(words) = review
+                    .wait_words()
+                    .filter(|_| !ruling.boss_may || holding.is_empty())
+                {
+                    // It keeps its place, and those after it take their turns (#4770).
+                    if strict && queue.joined {
+                        queue.join(true);
+                        keep_place = true;
+                    }
+                    waiting(review_words(words), Waiting::Merge, None, false, None, None);
                 } else if !ruling.boss_may {
                     // Its card still offers Merge anyway while main is failing, which has the
                     // boss merge it when only its project's or its repository's setting keeps it.
@@ -6718,6 +6872,7 @@ mod tests {
                 owner_merge: None,
                 threads: None,
                 ruling: None,
+                review: None,
             };
             merges.pulls.insert((*step).to_owned(), pull);
         }

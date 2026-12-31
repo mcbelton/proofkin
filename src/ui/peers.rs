@@ -20,6 +20,27 @@ pub(super) fn sign_in_warnings(peer: &crate::agent::PeerInfo) -> Vec<Value> {
         .collect()
 }
 
+/// Each repository whose pull requests the peer `id` offers to review for this agent, and
+/// whether it can (#4770): `missing` says why not and the step to take, and is empty when
+/// `usable` is true.
+pub(super) fn review_offers(
+    judged: &crate::agent::JudgedOffers,
+    id: &iroh::EndpointId,
+) -> Vec<Value> {
+    judged
+        .of(id)
+        .iter()
+        .map(|judged| match judged {
+            Ok(can) => json!({ "repo": can.offer.repo, "usable": true, "missing": "" }),
+            Err(cant) => json!({
+                "repo": cant.offer.as_ref().map(|offer| &offer.repo),
+                "usable": false,
+                "missing": cant.sentence(),
+            }),
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 pub(super) struct AllowBody {
     ticket: String,
@@ -717,4 +738,90 @@ pub(super) async fn remove_peer(
     s.system("info", format!("Removed {name} from the allowlist"));
     s.broadcast_peers();
     Ok(Json(json!({ "removed": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::account_proof::OwnersRecords;
+    use crate::agent::JudgedOffers;
+    use crate::test_peers::TestPeers;
+    use crate::trust::GithubAccount;
+
+    fn offer(login: &str) -> Value {
+        json!({
+            "host": "github.com", "repo": "acme/app", "engine": "copilot-review", "login": login,
+        })
+    }
+
+    /// Issue #4770: `/api/state` has, with each peer, the reviews it offers, and for each
+    /// whether the agent uses it or the step that is missing.
+    #[tokio::test]
+    async fn each_peers_state_says_of_its_review_offers_whether_they_are_used_or_whats_missing() {
+        let [worker, carol] = [(); 2].map(|()| iroh::SecretKey::generate().public());
+        let records = OwnersRecords {
+            accounts: vec![GithubAccount::parse("ada-bot").unwrap()],
+            workers: vec![worker],
+        };
+        let offers = [(worker, "worker", "ada-bot"), (carol, "carol", "carol-gh")]
+            .map(|(id, name, login)| {
+                let offer = serde_json::from_value(offer(login)).unwrap();
+                (id, name.to_owned(), vec![offer])
+            })
+            .to_vec();
+        let entries = json!([
+            { "name": "worker", "id": worker, "own": true },
+            { "name": "carol", "id": carol },
+        ]);
+        let trust: TrustStore = serde_json::from_value(json!({ "peers": entries })).unwrap();
+        let judged = JudgedOffers::for_test("boss", &trust, records, offers);
+        assert_eq!(
+            json!(review_offers(&judged, &worker)),
+            json!([{ "repo": "acme/app", "usable": true, "missing": "" }])
+        );
+        assert_eq!(
+            json!(review_offers(&judged, &carol)),
+            json!([{
+                "repo": "acme/app", "usable": false,
+                "missing": "carol hasn't proven it signs in to GitHub as github.com/carol-gh; on \
+                            carol's machine, run for its profile: proofkin github signing-key \
+                            --add; then here: proofkin peers verify carol",
+            }])
+        );
+
+        // The agent's own state has them, and an empty list for a peer that offers none.
+        let boss = crate::ui::images::tests::boss().await;
+        let s = &boss.server.shared;
+        let stand_ins: TestPeers = serde_json::from_value(json!({ "peers": [
+            { "name": "worker", "hello": { "reviews": [offer("ada-bot")] } },
+            { "name": "idle" },
+        ] }))
+        .unwrap();
+        stand_ins.allow(&s.info.profile).unwrap();
+        for peer in stand_ins.trusted().unwrap() {
+            s.agent.allow(peer);
+        }
+        stand_ins.connect(&s.agent).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while s.agent.peers().len() != 2 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("both stand-ins connected");
+        let listed = s.peers_json(&s.peer_listing(&s.saved_trust()));
+        let of = |name: &str| {
+            let peers = listed["peers"].as_array().or(listed.as_array()).unwrap();
+            let peer = peers.iter().find(|p| p["name"] == name).unwrap();
+            peer["review_offers"].clone()
+        };
+        assert_eq!(
+            of("worker"),
+            json!([{ "repo": "acme/app", "usable": true, "missing": "" }])
+        );
+        assert_eq!(of("idle"), json!([]));
+        boss.agent.shutdown().await;
+    }
 }

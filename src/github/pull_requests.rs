@@ -550,13 +550,23 @@ impl GithubCredentials {
     }
 
     pub(crate) async fn pull_request_diff(&self, slug: &str, number: u64) -> Result<String> {
+        self.diff_of(&format!("repos/{slug}/pulls/{number}")).await
+    }
+
+    /// What changed in `slug` from commit `since` to `head`, as a diff.
+    pub(crate) async fn compare_diff(&self, slug: &str, since: &str, head: &str) -> Result<String> {
+        self.diff_of(&format!("repos/{slug}/compare/{since}...{head}"))
+            .await
+    }
+
+    async fn diff_of(&self, endpoint: &str) -> Result<String> {
         let args = [
             "api",
             "--hostname",
             &self.host,
             "--header",
             "Accept: application/vnd.github.diff",
-            &format!("repos/{slug}/pulls/{number}"),
+            endpoint,
         ];
         let out = RAW_API
             .read(&args, |args| async move {
@@ -881,7 +891,7 @@ impl GithubCredentials {
             .context("GitHub didn't identify the pull request")?;
         if reviews::has_open_thread(self, slug, id, writer_only).await? {
             if writer_only {
-                bail!("a review thread from someone with write access is unresolved");
+                return Err(OpenReviewThread.into());
             }
             bail!("an open review thread needs to be resolved");
         }
@@ -1610,6 +1620,18 @@ struct PlanPullInfo {
 
 /// What [`GithubCredentials::merge_plan_pull`] says when GitHub didn't answer in time.
 const MERGE_NO_ANSWER: &str = "GitHub didn't answer the merge request in 60 seconds";
+
+/// A review thread someone with write access opened is unresolved, so the boss doesn't merge.
+#[derive(Debug)]
+pub(crate) struct OpenReviewThread;
+
+impl std::fmt::Display for OpenReviewThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a review thread from someone with write access is unresolved")
+    }
+}
+
+impl std::error::Error for OpenReviewThread {}
 
 /// GitHub refused the boss's merge request, or didn't answer it (#1132): what it said.
 #[derive(Debug)]

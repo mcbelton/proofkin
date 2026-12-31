@@ -22,6 +22,7 @@ use crate::device::Management;
 use crate::knowledge::{KnowledgeBase, check_topics, union_labels};
 use crate::llm::Provider;
 use crate::owner_keeps::Settings;
+use crate::repo_account::RepoHost;
 use crate::shares::ShareInfo;
 use crate::skills::Skills;
 use crate::workiq::content::Audience;
@@ -1054,6 +1055,120 @@ fn work_issues(
         .collect()
 }
 
+/// The one GitHub repository (host and slug) pull request step `step` opens its pull request
+/// in, as the connected peers it may go to say of its folder; none when they don't agree.
+fn pull_request_repo<'a>(
+    step: &Step,
+    peers: &'a [PeerInfo],
+    squads: &SquadStore,
+) -> Option<(&'a str, &'a str)> {
+    let folder = step.share.as_deref()?;
+    let may: Vec<&PeerInfo> = match &step.target {
+        Target::Peer(name) => peers.iter().filter(|p| &p.name == name).collect(),
+        Target::Squad(name) => squads.online(name, peers)?,
+        Target::Workiq => return None,
+    };
+    let mut repos = may
+        .into_iter()
+        .filter_map(|peer| peer.shares.iter().find(|s| s.name == folder)?.repo_parts())
+        .filter(|(host, _)| RepoHost::of_host(host) != RepoHost::AzureRepos);
+    let (host, slug) = repos.next()?;
+    repos
+        .all(|(h, s)| h.eq_ignore_ascii_case(host) && s.eq_ignore_ascii_case(slug))
+        .then_some((host, slug))
+}
+
+/// What the plan check says of the peers that would review a step's pull request.
+#[derive(Default)]
+struct PeerReviewProblems {
+    warnings: Vec<String>,
+    /// What is only worth knowing: GitHub still asks these peers' accounts.
+    notes: Vec<String>,
+    /// The peers `reviewers=` names whose accounts need no other warning.
+    said: Vec<String>,
+}
+
+/// What is missing for peers to review pull request step `step`'s pull request in repository
+/// `host`/`slug` (#4770), as [`crate::agent::Agent::can_review`] says it: for each peer its
+/// `reviewers=` names that can't, and for those that offer to when none of them can.
+fn peer_review_problems(
+    step: &Step,
+    (host, slug): (&str, &str),
+    squads: &SquadStore,
+    recipients: &Recipients,
+) -> PeerReviewProblems {
+    let mut found = PeerReviewProblems::default();
+    let Some(judged) = &recipients.judged_offers else {
+        return found;
+    };
+    let mut named: Vec<&str> = Vec::new();
+    let mut reviewed = false;
+    for name in step.reviewers.iter().flatten() {
+        let Some(peer) = recipients.trust.get_by_name(name) else {
+            continue;
+        };
+        named.push(name);
+        let cant = match judged.can_review(&peer.id, name, host, slug) {
+            Ok(_) => {
+                reviewed = true;
+                found.said.push(name.clone());
+                continue;
+            }
+            Err(cant) => cant,
+        };
+        let why = cant.sentence();
+        match recipients.peer_login(&peer.id) {
+            Some(login) if cant.offer.is_none() => found.notes.push(format!(
+                "reviewers= names {name}, whose agent can't review the pull request: {why}. \
+                 GitHub still asks {login} to review it"
+            )),
+            _ => found.warnings.push(format!(
+                "reviewers= names {name}, but it can't review the pull request: {why}"
+            )),
+        }
+        // One that is connected and offers nothing may still prove an account for GitHub to ask.
+        if cant.offer.is_some() || !judged.connected(&peer.id) {
+            found.said.push(name.clone());
+        }
+    }
+    let asked = |peer: &str| match &step.reviewers {
+        None => true,
+        Some(names) => names
+            .iter()
+            .filter_map(|name| name.strip_prefix('#'))
+            .any(|squad| {
+                squad == ANY_SQUAD
+                    || squads
+                        .get(squad)
+                        .is_some_and(|s| s.members.iter().any(|member| member == peer))
+            }),
+    };
+    let mut refused: Vec<(String, String)> = Vec::new();
+    for (name, offer) in judged.at(host, slug) {
+        if !asked(name) {
+            continue;
+        }
+        match offer {
+            Ok(_) => reviewed = true,
+            Err(cant) if !named.contains(&name) => {
+                refused.push((name.to_owned(), cant.sentence()));
+            }
+            Err(_) => {}
+        }
+    }
+    if !reviewed && !refused.is_empty() {
+        refused.sort();
+        let (names, whys): (Vec<String>, Vec<String>) = refused.into_iter().unzip();
+        found.warnings.push(format!(
+            "no peer can review the pull request, though {} offer{} to review {slug}'s: {}",
+            names.join(", "),
+            if names.len() == 1 { "s" } else { "" },
+            whys[..whys.len().min(3)].join(". ")
+        ));
+    }
+    found
+}
+
 fn preflight_when(
     plan: &Plan,
     peers: &[PeerInfo],
@@ -1173,6 +1288,8 @@ fn preflight_when(
     let mut m365_refused: Vec<(String, String, EndpointId, super::M365Refusal)> = Vec::new();
     // What each pinned step's release is (#3048): shown after the problems.
     let mut releases_shown: Vec<Problem> = Vec::new();
+    // The peers `reviewers=` names that GitHub asks, though their agents can't review (#4770).
+    let mut review_notes: Vec<Problem> = Vec::new();
     let mut report = |step: Option<&Step>, error: bool, message: String| {
         problems.push(Problem {
             step: step.map(|s| s.id.clone()),
@@ -1375,9 +1492,25 @@ fn preflight_when(
             );
         }
         if step.pr {
-            for (error, message) in reviewer_problems(plan, step, recipients) {
+            let reviews = pull_request_repo(step, peers, squads)
+                .map(|repo| peer_review_problems(step, repo, squads, recipients))
+                .unwrap_or_default();
+            for (error, message) in reviewer_problems(plan, step, recipients, &reviews.said) {
                 report(Some(step), error, message);
             }
+            for message in reviews.warnings {
+                report(Some(step), false, message);
+            }
+            review_notes.extend(reviews.notes.into_iter().map(|message| Problem {
+                step: Some(step.id.clone()),
+                claim: None,
+                code: None,
+                error: false,
+                info: true,
+                details: Vec::new(),
+                message,
+                fixes: Vec::new(),
+            }));
         }
         if let (Some(base), Some(dir)) = (&step.base, &recipients.runs_dir)
             && let Err(e) = base_patch(dir, base)
@@ -1902,6 +2035,7 @@ fn preflight_when(
         problems.extend(unjudged_schedule(plan));
     }
     problems.extend(owner_keeps_notes(plan, peers, squads, recipients));
+    problems.extend(review_notes);
     problems.extend(releases_shown);
     problems.extend(holder_notes);
     problems
@@ -5314,6 +5448,138 @@ ship after build pr #any:app",
             found[0].message,
             "The owner merges: the repository's setting couldn't be read, as it isn't known which \
              repository this is."
+        );
+    }
+
+    /// Issue #4770: the plan check says which peers can't review a pull request step's pull
+    /// request and the step that is missing: of each its `reviewers=` names, and of those that
+    /// offer when none of them can. The owner's own worker needs no proof, and a check without
+    /// an agent, which knows no offers, says nothing of them.
+    #[test]
+    fn the_plan_check_says_which_peers_cant_review_a_steps_pull_request_and_what_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let mut peers = worktree_peers(&["w", "worker", "carol", "dave", "erin"]);
+        for peer in &mut peers {
+            peer.shares[0].repo = Some("github.com/acme/app".into());
+        }
+        let away = iroh::SecretKey::generate().public();
+        let mut trust = TrustStore::default();
+        let known = peers.iter().map(|p| (p.name.as_str(), p.id));
+        for (name, id) in known.chain([("away", away)]) {
+            trust.allow(crate::trust::TrustedPeer {
+                name: name.into(),
+                id,
+                addrs: Default::default(),
+                can_delegate: false,
+                can_upgrade: false,
+                can_control: false,
+                paused: false,
+                tasks_per_hour: 5,
+                access: Access::ReadOnly,
+                shares: Vec::new(),
+                m365: None,
+                own: name == "worker",
+                github: None,
+                agents: Vec::new(),
+            });
+        }
+        let id = |name: &str| peers.iter().find(|p| p.name == name).unwrap().id;
+        // Erin proved her account, so GitHub can ask her, but her agent offers no reviews.
+        let erin = crate::trust::GithubAccount::parse("erin-gh").unwrap();
+        trust.prove(&id("erin"), &erin, 1);
+        let judged = |offering: &[&str]| {
+            let offers = peers.iter().map(|peer| {
+                let offer = crate::pulls::peer_review::ReviewerInfo {
+                    host: "github.com".into(),
+                    repo: "acme/app".into(),
+                    engine: "copilot-review".into(),
+                    model: None,
+                    login: format!("{}-gh", peer.name),
+                    checks: false,
+                    approve: None,
+                    comment_only: false,
+                    says_taken: false,
+                };
+                let offers = offering.contains(&peer.name.as_str()).then_some(offer);
+                (peer.id, peer.name.clone(), offers.into_iter().collect())
+            });
+            let records = crate::account_proof::OwnersRecords {
+                accounts: vec![crate::trust::GithubAccount::parse("worker-gh").unwrap()],
+                workers: vec![id("worker")],
+            };
+            let offers = offers.collect();
+            crate::agent::JudgedOffers::for_test("boss", &trust, records, offers)
+        };
+        let check = |reviewers: &str, offering: Option<&[&str]>| -> Vec<Problem> {
+            let text = format!("a @w:app Fix it\np after a pr @w:app {reviewers}");
+            let mut recipients = Recipients::new(trust.clone(), Vec::new());
+            recipients.judged_offers = offering.map(|o| std::sync::Arc::new(judged(o)));
+            let plan = Plan::parse(&text).unwrap();
+            let squads = SquadStore::default();
+            preflight(&plan, &peers, &squads, &kb, &skills, &recipients)
+                .into_iter()
+                .filter(|p| {
+                    p.message.contains("reviewers= names")
+                        || p.message.contains("review the pull request")
+                })
+                .inspect(|p| assert!(!p.error && p.step.as_deref() == Some("p"), "{p:?}"))
+                .collect()
+        };
+        let all: &[&str] = &["worker", "carol", "dave"];
+
+        // Another person's peer without a proven account, and one that isn't connected.
+        let found = check("reviewers=carol", Some(all));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(!found[0].info);
+        assert_eq!(
+            found[0].message,
+            "reviewers= names carol, but it can't review the pull request: carol hasn't proven it \
+             signs in to GitHub as github.com/carol-gh; on carol's machine, run for its profile: \
+             proofkin github signing-key --add; then here: proofkin peers verify carol"
+        );
+        let found = check("reviewers=away", Some(all));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0].message,
+            "reviewers= names away, but it can't review the pull request: away isn't connected; \
+             start away's agent, so that it connects"
+        );
+        // GitHub still asks the account erin proved, which the note says.
+        let found = check("reviewers=erin", Some(all));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].info, "{found:?}");
+        for part in [
+            "erin doesn't offer to review github.com/acme/app's pull requests",
+            "proofkin share reviews acme/app on --for boss",
+            "GitHub still asks erin-gh to review it",
+        ] {
+            assert!(found[0].message.contains(part), "{part}: {found:?}");
+        }
+
+        // The owner's own worker reviews without a proof, whether or not it is named.
+        for reviewers in ["reviewers=worker", ""] {
+            let found = check(reviewers, Some(all));
+            assert!(found.is_empty(), "{reviewers}: {found:?}");
+        }
+        // No peer that offers can.
+        let found = check("", Some(&["carol", "dave"]));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let said = &found[0].message;
+        assert!(
+            said.starts_with(
+                "no peer can review the pull request, though carol, dave offer to review \
+                 acme/app's: carol hasn't proven it"
+            ) && said.contains("dave hasn't proven it"),
+            "{said}"
+        );
+        assert!(check("", Some(&[])).is_empty());
+        assert!(check("", None).is_empty());
+        let unknown = check("reviewers=carol", None);
+        assert!(
+            unknown.iter().all(|p| !p.message.contains("can't review")),
+            "{unknown:?}"
         );
     }
 }

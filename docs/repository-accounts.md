@@ -222,7 +222,10 @@ The web UI uses these endpoints:
 
 - `GET /api/repo-accounts` returns `hosts` (each host's `accounts`: `kind`, `login`,
   `signed_in`, `default` and `repos`), `repos` (each repository's `account`, `by_default` and
-  `tracker`), `trackers`, `default`, the profile's GitHub account, and `events`, each
+  `tracker`, and for one linked on GitHub, `merge_after_peer_review` and
+  `peer_review_limit_minutes`, whether its merges
+  [wait for a worker's review](pull-request-steps.md#merge-only-after-a-workers-review) and how
+  long), `trackers`, `default`, the profile's GitHub account, and `events`, each
   subscribed repository's GitHub events (`repo`, `state` `listening` with `since` and `heard`,
   or `looking` with `why`, `says`, `detail` and `fix`). It returns the last snapshot without
   waiting for the account checks. `state_at_ms` says when it was read and `state_refreshing`

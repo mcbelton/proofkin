@@ -1551,7 +1551,8 @@ impl Shared {
         let check_runs = self.agent.check_run_peers();
         let repo_links = self.agent.repo_link_peers();
         let upgrade_waits = self.agent.upgrade_waits();
-        let reviewing = self.agent.review_peers();
+        let judged = self.agent.judged_offers();
+        let reviewing = judged.usable();
         // What each peer's work keeps on disk and its last cleanup (#1614).
         let housekeeping = self.agent.peer_housekeeping();
         // The names the owner shows peers by, and those their owners are read by (#1890).
@@ -1710,6 +1711,8 @@ impl Shared {
                 });
                 // The providers whose sign-in failed there (#4476).
                 peer["sign_in_warnings"] = json!(peers::sign_in_warnings(p));
+                // Whether it can review what it offers to, or the step that is missing (#4770).
+                peer["review_offers"] = json!(peers::review_offers(&judged, &p.id));
                 // Pinned steps still wait during a restart or retry, after the request ends.
                 let waiting = self.agent.steps_waiting_for_upgrade(&p.name);
                 if !waiting.is_empty() {
@@ -3373,6 +3376,10 @@ async fn start_inner(
         .route(
             "/api/repos/{name}/release-auto",
             get(repo_settings::release_auto).put(repo_settings::change_release_auto),
+        )
+        .route(
+            "/api/repos/{name}/merge-after-review",
+            get(repo_settings::merge_after_review).put(repo_settings::change_merge_after_review),
         )
         .route("/api/repos/{name}/release", get(release_flow::get))
         .route("/api/repos/{name}/release/pause", post(release_flow::pause))

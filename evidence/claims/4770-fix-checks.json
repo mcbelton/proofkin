@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-FIX-CHECK-4770",
+      "area": "pull-requests",
+      "claim": "After a round answers a peer reviewer's finding as fixed and pushes, the round leaves the thread open and the boss asks the peer that opened it to check the fix on the new head. The peer resolves its own thread when the fix is right, or replies in it with what is still missing, which the next round answers; its model has to say of each thread, once, which of the two it is. A reviewer with the pull request author's account does the same, and its reply names its agent. The peer isn't given a person's thread and doesn't resolve it. The check is also the peer's review of that head, which a boss that runs the plan again asks for a second time neither of the peer nor on GitHub, and it is asked for past the rounds' limit on re-reviews. While the peer isn't connected, its thread stays open, the card says whom the step waits for, and the peer is asked once it is back. Meanwhile the boss asks the pull request's other reviewers for the checks they owe.",
+      "tests": [
+        "lib::plan::peer_reviews::a_reviewer_that_is_away_holds_up_no_other_reviewers_checks",
+        "pull_reviews::a_right_fix_is_checked_once_and_resolved_by_the_reviewer_that_asked_for_it",
+        "pull_reviews::an_incomplete_fix_gets_a_reply_that_the_next_round_answers",
+        "pull_reviews::a_reviewer_with_the_authors_account_checks_the_fixes_of_its_findings",
+        "pull_reviews::while_the_reviewer_is_away_its_thread_stays_open_and_the_card_waits_for_it",
+        "lib::pulls::peer_review::a_review_that_checks_fixes_needs_one_verdict_for_each_thread",
+        "lib::plan::peer_reviews::a_head_that_needs_a_review_is_asked_about_past_the_rounds_limit"
+      ]
+    },
+    {
+      "id": "PEER-REVIEW-SINCE-4770",
+      "area": "pull-requests",
+      "claim": "A peer that reviewed a pull request reviews a later head for what changed since the head it reviewed: the request names both heads, and the model gets the diff between them, without files that only the base branch changed, not the whole pull request again.",
+      "tests": [
+        "pull_reviews::a_later_head_is_reviewed_for_what_changed_since_the_reviewed_one",
+        "lib::pulls::peer_review::a_review_of_what_changed_leaves_out_other_files_the_base_brought"
+      ]
+    }
+  ]
+}

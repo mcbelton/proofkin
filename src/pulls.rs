@@ -49,6 +49,8 @@ pub mod peer_approve;
 pub mod peer_review;
 pub(crate) mod reruns;
 pub mod retry;
+mod review_lines;
+pub(crate) mod review_records;
 pub(crate) mod reviews;
 pub(crate) mod round_model;
 pub use ci::{CiLog, FailedCheck, LogWait};

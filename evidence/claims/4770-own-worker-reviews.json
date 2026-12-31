@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-OWN-ACCOUNT-4770",
+      "area": "security",
+      "claim": "For pull request reviews, the boss takes the GitHub account a peer says it signs in with as known, without a proof, only when its own records say the peer is its owner's (a digital worker they run, or a peer they marked as their own, and not one marked as another person's) and the account is one of the owner's own on the pull request's host: the one their profile signs in with, one listed with proofkin peers mine, or one gh signed in that they connected a repository to. The owner's own peer with any other account still has to prove it, and so does another person's peer, also when it names one of the owner's accounts. A peer paused for its account reviews nothing: one paused after the boss picked it isn't asked again.",
+      "tests": [
+        "lib::account_proof::an_own_worker_reviews_with_the_owners_account_without_a_proof",
+        "lib::account_proof::a_peer_marked_as_own_reviews_with_the_owners_account_without_a_proof",
+        "lib::account_proof::an_own_peer_with_a_foreign_account_has_to_prove_it",
+        "lib::account_proof::another_persons_peer_without_a_proof_cant_review",
+        "lib::account_proof::another_persons_peer_that_names_the_owners_account_has_to_prove_it",
+        "lib::agent::peer_accounts::the_owners_records_name_their_accounts_and_the_workers_they_run",
+        "lib::plan::peer_reviews::a_reviewer_paused_since_it_was_picked_isnt_asked_for_another_head"
+      ]
+    },
+    {
+      "id": "PEER-REVIEW-STANDING-4770",
+      "area": "pull-requests",
+      "claim": "One function says whether a peer can review a repository's pull requests for the boss, or the reason and the step that is missing, and choosing a reviewer uses it; an offer that can't be used is kept with that answer. It covers the peer's account, whether the boss has an account on the repository's host, and whether a work repository's pull requests may go to the peer's machine. An account taken as the owner's without a proof serves reviews only: the boss asks such a peer for no approval until it proves the account.",
+      "tests": [
+        "lib::agent::peer_reviews::an_own_workers_unproven_account_serves_reviews_only_and_other_offers_say_whats_missing",
+        "lib::agent::peer_reviews::an_offer_the_bosss_accounts_or_the_peers_machine_keep_off_says_so"
+      ]
+    }
+  ]
+}
