@@ -1413,7 +1413,11 @@ impl Workspace {
     /// path with spaces ([`Self::quoted_programs`]), nor the backslashes that escape a separator
     /// in a quoted string ([`escapes_separator`]) of a search's regex
     /// ([`patterns::likely_regexes`]): the search may read any other argument as a file, and
-    /// another command may run the string.
+    /// another command may run the string. Nor, on Windows, is a quoted line end
+    /// ([`patterns::quoted_line_end`]) that names nothing at the drive's root, a drive that isn't
+    /// there (Python's `as f:`), PowerShell's range operator ([`patterns::range_operator`]), or an
+    /// escape in a script handed to Python or Node ([`patterns::script_escape`]) that names
+    /// nothing there.
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
@@ -1473,6 +1477,7 @@ impl Workspace {
             .filter(|(at, _)| !regexes.iter().any(|regex| regex.contains(at)))
             .filter(|(at, _)| !programs.iter().any(|program| program.contains(at)))
             .filter(|&(at, t)| !escapes_separator(&strings, text, at, t))
+            .filter(|&(at, t)| !(cfg!(windows) && self.only_looks_like_a_path(text, at, t)))
             .map(|(_, t)| t)
             .filter(|t| !t.starts_with('-'))
             .filter(|t| !(cfg!(windows) && (t.starts_with('/') || self.names_nothing(t))))
@@ -1515,6 +1520,19 @@ impl Workspace {
             }
         }
         found
+    }
+
+    /// Whether `word`, at `at` in the shell command `text`, is one that Windows would read as a
+    /// path outside the workspace, but that can lead to nothing there (see
+    /// [`Self::check_command`]).
+    fn only_looks_like_a_path(&self, text: &str, at: usize, word: &str) -> bool {
+        let span = at..at + word.len();
+        let missing = |path: &Path| matches!(path.try_exists(), Ok(false));
+        patterns::range_operator(text, &span, &quoted_strings(text))
+            || (patterns::python_name(text, &span) && missing(Path::new(&format!("{word}\\"))))
+            || (patterns::quoted_line_end(text, &span) && missing(&self.root.join(word)))
+            || (patterns::script_escape(text, &span)
+                && (word.chars().all(|c| c == '\\') || missing(&self.root.join(word))))
     }
 
     /// Whether `word`, a word of a shell command, is a regex ([`patterns::regex_word`]) that
@@ -2579,6 +2597,101 @@ pub(crate) mod tests {
             r"Select-String '\(x\..\Windows\win.ini' (gci) -Pattern x",
             r#"echo "$(Get-ChildItem \)""#,
             r#"echo "$(echo "a"; Get-ChildItem \|Select-Object Name; echo "b")""#,
+        ] {
+            let why = w.check_command(bad).unwrap_or_default();
+            assert!(why.contains("is outside the workspace"), "{bad}: {why}");
+        }
+    }
+
+    /// #4822: words that the scan took for paths outside the workspace in 1 of 13 of the workers'
+    /// commands: a script's line ends, `as f:`, and PowerShell's range operator.
+    #[cfg(windows)]
+    #[test]
+    fn line_ends_absent_drives_and_ranges_in_a_command_are_no_paths() {
+        let (_ws, _outside, w) = setup();
+        let absent = ('a'..='z')
+            .find(|drive| !Path::new(&format!("{drive}:\\")).exists())
+            .expect("a letter without a drive");
+        let python = format!(
+            "@'\nimport io\nwith io.open(path, \"w\", newline=\"\") as {absent}:\n    \
+             {absent}.write(s.replace(\"\\r\\n\", \"\\n\"))\n'@ | python -"
+        );
+        for ok in [
+            python.as_str(),
+            "@'\ns = s.replace(\"use a;\\n\", \"use a;\\nuse b;\\n\").replace('\\\\', '')\n'@ | python -",
+            "$s = 1; @'\r\nconsole.log(\"a;\\nfn\", \"\\\\\")\r\n'@ | node -",
+            r#"python -c "nl = '\r\n' if '\r\n' in s else '\n'""#,
+            r"python -c 'print(1)'; $s.Replace('\r\n', '\n')",
+            r#"node -e "s.split('\n').join('\r\n\r\n').replace('\t', '')""#,
+            r#"python -c "crlf=b'\r\n' in raw; t=('\n'.join(l) + '\n') if '\r\n' in s else ''""#,
+            r"$text -split $nl; $nl = '\r\n'",
+            r"$l = Get-Content src\main.rs; $l[($a-1)..($b-1)]",
+            r"$x.Lines[($a)..($b)]; echo ($l[($a)..($b)])",
+            r"foreach ($n in $s) { ($n - 12)..($n + 45) | Where-Object { $_ -le $l.Count } }",
+            r"(Get-Content $f)[($a-1)..($b-1)]",
+            r#"function s($f,$a,$b){ "== $f $a"; (gc $f)[($a-1)..($b-1)] }; "$s"; $s[($a)..($b)]"#,
+            r#"echo '"'; $l[($a)..($b)]"#,
+            r"(($a)..($b)) | ForEach-Object { $_ }",
+        ] {
+            assert_eq!(w.check_command(ok), None, "{ok} should run");
+        }
+        let drive = format!("New-PSDrive {absent} FileSystem $env:windir; Get-ChildItem {absent}:");
+        assert!(w.check_command(&drive).is_some(), "{drive}");
+        for bad in [
+            r"Get-Content \r\n",
+            r"Get-Content \n",
+            r"Get-Content '\n'",
+            r"Get-Content '\r\n\x.txt'",
+            r"Get-Content '\r\n",
+            r"Get-Content '\r\..\Windows\win.ini'",
+            r"Set-Content '\n' x",
+            r"mkdir '\t'",
+            r"Set-Content -Path:'\n' x",
+            r#"cmd /c dir /s /b "\t""#,
+            // `cmd` joins a quoted part to what follows it.
+            r#"cmd /c 'cd "\t"emp & cd'"#,
+            r#"cmd /c 'type ="\t"emp\secret.txt'"#,
+            r#"cmd /c 'type ="\t"'emp\secret.txt"#,
+            r#"cmd /c 'type ="\t".emp\secret.txt'"#,
+            r#"cmd /c 'cd ="\t"^emp & cd'"#,
+            r#"cmd /c 'dir =\r"esources"'"#,
+            // A script whose words may be paths: it names one there, or another program runs it.
+            "@'\nopen(r'\\Windows\\win.ini')\n'@ | python -",
+            "@'\nopen(r'\\n\\..\\Windows\\win.ini')\n'@ | python -",
+            "@'\nimport os; os.listdir('..')\n'@ | python -",
+            "@'\ntype \\nuse\n'@ | cmd",
+            "@'\ntype \\nuse\n'@ | iex",
+            "@'\nx\n'@ | python -; type \\nuse",
+            r"cd C:",
+            r"cd ..",
+            r"cd (Get-Location)..('')",
+            r"cd ($x)..($y)",
+            r"cd ('')..('')",
+            r"Get-ChildItem ('(')..('x')",
+            r"[IO.File]::ReadAllText(($x)../secret)",
+            r"$l[($a)..]; cd ..",
+            r"$l[($a)../($b)]",
+            // An argument of its own, where an expression could stand too.
+            r"cmd /c dir [($x)..($x)]",
+            r"cmd /c dir a[($x)..($x)]",
+            r"cmd /c dir a][($x)..($x)]",
+            r"cmd /c dir $l [($x)..($x)]",
+            r"cmd /c dir foo$l[($x)..($x)]",
+            r"cmd /c dir $l$l[($x)..($x)]",
+            r"cmd /c dir a=$l[($x)..($x)]",
+            r"cmd /c dir $l..x[($x)..($x)]",
+            r"cmd /c dir a$(1)[($x)..($x)]",
+            r#"iex "cmd /c dir $l[(1)..(1)]""#,
+            r#"echo "a"; iex "cmd /c dir $l[(1)..(1)]""#,
+            r#"echo '"'; iex "cmd /c dir $l[(1)..(1)]""#,
+            r#"echo "$(1)"; iex "cmd /c dir $l[(1)..(1)]""#,
+            r#"powershell -NoProfile -Command "cmd /c dir $l[(1)..(1)]""#,
+            r"cmd /c cd `;($x)..($x) '&' cd",
+            r"cmd /c cd `{($x)..($x) '&' cd",
+            r"cmd /c cd `(($x)..($x) '&' cd",
+            "cmd /c cd `\n($x)..($x) '&' type secret.txt",
+            "cmd /c dir .,\n($x)..($x)",
+            "cmd /c dir ., # note\n($x)..($x)",
         ] {
             let why = w.check_command(bad).unwrap_or_default();
             assert!(why.contains("is outside the workspace"), "{bad}: {why}");
