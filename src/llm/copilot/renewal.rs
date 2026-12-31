@@ -362,7 +362,7 @@ mod tests {
     use crate::gh_auth::GhCli;
     use crate::gh_auth::expiring_gh::ExpiringGh;
     use crate::llm::copilot::fake_cli::{FAILS_AT_LENGTH, FakeCli, GitHub, HOLDS, SEES, SEES_TOO};
-    use crate::llm::policy::temp_folder;
+    use crate::llm::policy::{PRIVATE_OUTPUTS, temp_folder};
     use crate::llm::{Access, Executor};
 
     const HOST: &str = "github.com";
@@ -591,9 +591,10 @@ mod tests {
         assert_eq!(agent.github.asked().len(), 1);
     }
 
-    /// Issue #4836: a step's session saves long outputs in the same private folder in the Copilot
-    /// home when it is created and when it is resumed. A script that its model runs can put a link
-    /// in place of its temp folder meanwhile, and nothing is written where the link leads.
+    /// Issue #4836: a step's session saves long outputs in the same private folder when it is
+    /// created and when it is resumed, and its shell's sandbox grants it both times. A script that
+    /// its model runs can put a link in place of its temp folder meanwhile, and nothing is written
+    /// where the link leads.
     #[tokio::test]
     async fn a_steps_session_saves_no_long_output_through_a_link_its_model_makes() {
         use crate::llm::policy::tests::link_dir;
@@ -617,11 +618,16 @@ mod tests {
             let methods: Vec<_> = saves.iter().map(|saves| saves.method.as_str()).collect();
             assert_eq!(methods, ["session.create", "session.resume"], "{access}");
             let folder = saves[0].folder.clone().unwrap();
-            let all = agent.source.home.join("proofkin-outputs");
+            let all = agent.source.home.join(PRIVATE_OUTPUTS);
             assert_eq!(folder.parent(), Some(all.as_path()), "{access}");
             for saves in &saves {
                 assert_eq!(saves.folder.as_ref(), Some(&folder), "{access}");
                 assert!(saves.made, "{access}");
+                let reads = &saves.sandbox["userPolicy"]["filesystem"]["readonlyPaths"];
+                let granted = reads
+                    .as_array()
+                    .is_some_and(|reads| reads.contains(&json!(folder)));
+                assert_eq!(granted, access == Access::Full, "{reads}");
             }
             let told = agent.github.told.lock().unwrap().clone();
             assert_eq!(told.len(), 1, "{access}");
@@ -637,9 +643,9 @@ mod tests {
 
     /// Issue #4836: a session that may only read its workspace leaves nothing there, neither
     /// created, nor resumed, nor started again as its first one is gone. It saves a long output
-    /// in the same private folder in the Copilot home all along, which its model may read, and
-    /// which goes with the run. If the folder can't be made, no file is saved, and its model is
-    /// told that the output was cut.
+    /// in the same private folder all along, which its model may read, and which goes with the
+    /// run. If the folder can't be made, no file is saved, and its model is told that the output
+    /// was cut.
     #[tokio::test]
     async fn a_read_only_session_leaves_nothing_in_its_workspace_created_or_resumed() {
         const CREATED: &str = "session.create";
@@ -647,7 +653,7 @@ mod tests {
         for (lost, blocked) in [(false, false), (true, false), (false, true)] {
             let agent = Agent::new(Some(HOUR), true).await;
             std::fs::write(agent.folder().join("notes.txt"), "the owner's").unwrap();
-            let all = agent.source.home.join("proofkin-outputs");
+            let all = agent.source.home.join(PRIVATE_OUTPUTS);
             if blocked {
                 std::fs::create_dir_all(&agent.source.home).unwrap();
                 std::fs::write(&all, "in the way").unwrap();

@@ -1,12 +1,12 @@
 //! Outputs too long for a session's model (#4836): the CLI saves them in a private folder of the
-//! session's own, out of reach of the model's shell, or, where it has none, they are cut.
+//! session's own, which the model's shell may read but not write, or, where it has none, they are
+//! cut.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 
 use crate::housekeeping::LiveSession;
-use crate::llm::policy::PRIVATE_OUTPUTS;
 use crate::profile::Profile;
 
 /// A session's own folder for its long outputs, removed when dropped.
@@ -17,18 +17,24 @@ pub(super) struct PrivateOutputs {
 }
 
 impl PrivateOutputs {
-    /// Makes one in the Copilot home `home`, for a session that reads `workspace`, and removes
-    /// those that a process which ended early left there. It is never in `workspace`, nor in one
-    /// of the folders `shared`, which other sessions read.
-    pub(super) fn make(home: &Path, workspace: &Path, shared: &[PathBuf]) -> Result<Self> {
-        let mut read = vec![
+    /// Makes one in `all`, for a session that reads `workspace`, and marks it as in use in the
+    /// Copilot home `home`. Removes those that a process which ended early left there. It is
+    /// never in `workspace`, nor in one of the folders `closed`: those that other sessions read,
+    /// and those that the session's own shell can't.
+    pub(super) fn make(
+        home: &Path,
+        all: &Path,
+        workspace: &Path,
+        closed: &[PathBuf],
+    ) -> Result<Self> {
+        let mut refused = vec![
             std::fs::canonicalize(workspace)
                 .with_context(|| format!("opening {}", workspace.display()))?,
         ];
-        for folder in shared {
+        for folder in closed {
             match std::fs::canonicalize(folder) {
-                Ok(folder) => read.push(folder),
-                // A shared folder that is gone holds nothing.
+                Ok(folder) => refused.push(folder),
+                // A folder that is gone holds nothing.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(error).with_context(|| format!("opening {}", folder.display()));
@@ -39,29 +45,38 @@ impl PrivateOutputs {
             let real = std::fs::canonicalize(folder)
                 .with_context(|| format!("opening {}", folder.display()))?;
             ensure!(
-                !read.iter().any(|read| real.starts_with(read)),
-                "{} is in the folder the session reads or in a shared one",
+                !refused.iter().any(|refused| real.starts_with(refused)),
+                "{} is in the folder the session reads, a shared one or one its shell can't read",
                 folder.display()
             );
             Ok(())
         };
-        let home = std::path::absolute(home).context("finding the Copilot home")?;
-        std::fs::create_dir_all(&home).with_context(|| format!("making {}", home.display()))?;
-        outside(&home)?;
-        let all = home.join(PRIVATE_OUTPUTS);
-        match make_owner_only(&all) {
-            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
-                return Err(error).with_context(|| format!("making {}", all.display()));
-            }
-            _ => outside(&all)?,
+        let all = std::path::absolute(all).context("finding the folder for long outputs")?;
+        // Before anything is made, so that nothing is left in a folder it may not be in.
+        if let Some(there) = all.ancestors().find(|folder| folder.exists()) {
+            outside(there)?;
         }
-        // A link could lead into a folder that is shared, or read by another session.
-        let found = std::fs::symlink_metadata(&all)
-            .with_context(|| format!("opening {}", all.display()))?;
-        ensure!(found.is_dir(), "{} is a link or a file", all.display());
-        remove_left_over(&home, &all);
+        let parent = all
+            .parent()
+            .context("the folder for long outputs is a drive")?;
+        if let Some(base) = parent.parent() {
+            std::fs::create_dir_all(base).with_context(|| format!("making {}", base.display()))?;
+        }
+        for folder in [parent, &all] {
+            match make_owner_only(folder) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error).with_context(|| format!("making {}", folder.display()));
+                }
+                _ => outside(folder)?,
+            }
+            // A link could lead into a folder that is shared, or read by another session.
+            let found = std::fs::symlink_metadata(folder)
+                .with_context(|| format!("opening {}", folder.display()))?;
+            ensure!(found.is_dir(), "{} is a link or a file", folder.display());
+        }
+        remove_left_over(home, &all);
         let name = format!("outputs-{}", uuid::Uuid::new_v4().simple());
-        let live = LiveSession::hold(&home, &name)?;
+        let live = LiveSession::hold(home, &name)?;
         let folder = all.join(name);
         make_owner_only(&folder).with_context(|| format!("making {}", folder.display()))?;
         Ok(Self {
@@ -86,7 +101,7 @@ impl Drop for PrivateOutputs {
 pub(super) fn shared_folders(profile: &Profile) -> Result<Vec<PathBuf>> {
     let mut stores = vec![profile.shares()?];
     if let Some(root) = profile.dir.parent() {
-        for name in Profile::list_in(root) {
+        for name in Profile::read_list_in(root)? {
             if name != profile.name {
                 stores.push(Profile::open_in(root, &name)?.shares()?);
             }
@@ -96,7 +111,7 @@ pub(super) fn shared_folders(profile: &Profile) -> Result<Vec<PathBuf>> {
     Ok(shares.map(|share| share.path).collect())
 }
 
-/// Makes the folder `dir`, for its owner only (0700 on Unix; elsewhere as the profile it is in).
+/// Makes the folder `dir`, for its owner only (0700 on Unix; elsewhere as the folder it is in).
 fn make_owner_only(dir: &Path) -> std::io::Result<()> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();

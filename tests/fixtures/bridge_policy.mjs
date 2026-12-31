@@ -69,6 +69,21 @@ assert.equal(pathRefusal(ws, ".git/config"), null);
 assert.match(pathRefusal(ws, ".git/hooks/pre-commit", true), /could run code/);
 assert.match(pathRefusal(ws, ".vscode/tasks.json", true), /could run code/);
 
+// #4836: the long outputs that Copilot sessions save beside the profiles are no Claude session's
+// to read: not with its file tools in a workspace that holds them, nor in its shell.
+const saved = join(ws, ".proofkin-outputs", "me", "outputs-1");
+mkdirSync(saved, { recursive: true });
+writeFileSync(join(saved, "saved.txt"), "");
+for (const path of [".proofkin-outputs", ".Proofkin-Outputs/me", join(saved, "saved.txt")]) {
+  assert.match(pathRefusal(ws, path), /credentials/, path);
+}
+const homeVar = process.platform === "win32" ? "USERPROFILE" : "HOME";
+const ownHome = process.env[homeVar];
+process.env[homeVar] = ws;
+assert.ok(claudeSandbox("full").filesystem.denyRead.includes(join(ws, ".proofkin-outputs")));
+if (ownHome === undefined) delete process.env[homeVar];
+else process.env[homeVar] = ownHome;
+
 // #2300: a repository's .proofkin/ (its plan conventions and skills) is readable; a file there
 // may be written only when the task's step names it as one it changes, and a credential file
 // there never. Proofkin's profile folders stay refused by their own paths, in any case.

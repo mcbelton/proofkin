@@ -28,7 +28,8 @@ use tokio::time::Instant;
 use super::activity::{CallTimeout, ModelSilent, PROBE_LIMIT};
 use super::images::{ImageFile, ImageFiles};
 use super::policy::{
-    BuildTools, RustToolchain, SAVED_OUTPUT, Workspace, home_secret_paths, patch_paths, temp_folder,
+    BuildTools, PRIVATE_OUTPUTS, RustToolchain, SAVED_OUTPUT, Workspace, home_secret_paths,
+    patch_paths, temp_folder,
 };
 use super::{Access, ActivityReporter, LlmTask, Provider, Ran, Usage};
 use crate::mcp::McpServer;
@@ -248,13 +249,15 @@ impl SandboxSupport {
 /// and Node.js's folder ([`BuildTools`]); no folder those variables name elsewhere.
 /// The MCP servers a task may use (its folder owner's, and the one that runs the task's
 /// checks) run outside it, with the owner's rights, as at the other access levels and as the
-/// checks after the model do.
-pub(crate) fn sandbox_config(deny_secrets: bool) -> SandboxConfig {
+/// checks after the model do. They may also read, not write, `outputs`, the session's own folder
+/// for long outputs, if it has one.
+pub(crate) fn sandbox_config(deny_secrets: bool, outputs: Option<&Path>) -> SandboxConfig {
     sandbox_policy(
         deny_secrets,
         home_secret_paths(),
         &RustToolchain::from_env(),
         &BuildTools::from_env(),
+        outputs,
     )
 }
 
@@ -270,16 +273,24 @@ fn denied_paths(secrets: Vec<PathBuf>, rust: &RustToolchain) -> Vec<PathBuf> {
 /// Cargo's credential files, whether or not the backend can deny paths. Of the build tools it
 /// grants read-only, which lets a command read and run but never write, the folders of
 /// [`BuildTools::readable`]: those of the developer prompt's MSVC environment (#1524) in Visual
-/// Studio or Windows Kits, the `INCLUDE` folders and `cl.exe`'s among them. It grants no write
-/// anywhere beyond the workspace: the model's temp folder is in it ([`temp_folder`]).
+/// Studio or Windows Kits, the `INCLUDE` folders and `cl.exe`'s among them. So it does the
+/// session's own folder for long `outputs` (#4836), as named and with its links followed. It
+/// grants no write anywhere beyond the workspace: the model's temp folder is in it
+/// ([`temp_folder`]).
 fn sandbox_policy(
     deny_secrets: bool,
     secrets: Vec<PathBuf>,
     rust: &RustToolchain,
     tools: &BuildTools,
+    outputs: Option<&Path>,
 ) -> SandboxConfig {
     let denied = denied_paths(secrets, rust);
-    let readable = rust.readable_with(&denied, tools.readable(&denied));
+    let mut reads = tools.readable(&denied);
+    if let Some(outputs) = outputs {
+        reads.extend(super::policy::named_and_real(outputs));
+        reads.dedup();
+    }
+    let readable = rust.readable_with(&denied, reads);
     let mut filesystem = serde_json::Map::new();
     if !readable.is_empty() {
         filesystem.insert("readonlyPaths".to_owned(), json!(readable));
@@ -593,22 +604,36 @@ impl CopilotBackend {
         super::images::takes(Provider::Copilot, model, listed.as_slice())
     }
 
-    /// The private folder for the long outputs of a session in `workspace`. It is never in the
-    /// workspace, even one of the task's own: the CLI writes there outside the sandbox, and a
-    /// script the model runs could put a link in the folder's place. None for a chat question,
-    /// whose model has no tool to read a file with; nor if it can't be made, or would be in a
-    /// folder shared now. Without one, long outputs are cut.
-    fn private_outputs(&self, question_only: bool, workspace: &Path) -> Option<PrivateOutputs> {
+    /// The private folder for the long outputs of a session in `workspace` at `access`. It is
+    /// never in the workspace, even one of the task's own: the CLI writes there outside the
+    /// sandbox, and a script the model runs could put a link in the folder's place. None for a
+    /// chat question, whose model has no tool to read a file with; nor if it can't be made, or
+    /// would be in a folder shared now or, at `full`, in one that the sandbox denies the shell.
+    /// Without one, long outputs are cut.
+    fn private_outputs(
+        &self,
+        question_only: bool,
+        access: Access,
+        workspace: &Path,
+    ) -> Option<PrivateOutputs> {
         if question_only {
             return None;
         }
         let home = self.home.as_deref()?;
-        let shared = match &self.profile {
-            Some(profile) => shared_folders(profile).context("reading the shared folders"),
-            None => Ok(Vec::new()),
+        let (all, closed) = match &self.profile {
+            Some(profile) => (
+                profile.outputs_folder(),
+                shared_folders(profile).context("reading the shared folders"),
+            ),
+            None => (home.join(PRIVATE_OUTPUTS), Ok(Vec::new())),
         };
-        shared
-            .and_then(|shared| PrivateOutputs::make(home, workspace, &shared))
+        closed
+            .and_then(|mut closed| {
+                if access == Access::Full {
+                    closed.extend(home_secret_paths());
+                }
+                PrivateOutputs::make(home, &all, workspace, &closed)
+            })
             .inspect_err(|error| {
                 eprintln!(
                     "  copilot: cutting a session's long outputs, as they can't be saved: {error:#}"
@@ -700,7 +725,8 @@ impl CopilotBackend {
                 )
             }
         };
-        let private = private.or_else(|| self.private_outputs(task.question_only, workspace));
+        let private =
+            private.or_else(|| self.private_outputs(task.question_only, access, workspace));
         let outputs = private.as_ref().map(|private| private.folder().to_owned());
         if let Some(private) = &private {
             policy.workspace = policy.workspace.with_outputs(private.folder());
@@ -1086,7 +1112,7 @@ fn session_window(kind: &str, sub_agent: bool, data: &Value) -> Option<u64> {
 /// the model's own). It is offered the built-in tools of its access (none for a chat question)
 /// and the allowed tools of its MCP servers, and the policy decides every permission request.
 /// Shell commands at full access run in the OS sandbox (`deny_paths`: one that denies the
-/// credential stores).
+/// credential stores), where they may read the workspace's own folder for long outputs.
 fn session_options(
     task: &LlmTask,
     dir: &Path,
@@ -1102,7 +1128,8 @@ fn session_options(
         tools.extend(available_tools(access).into_iter().map(String::from));
     }
     tools.extend(mcp_tool_allowlist(mcp));
-    let sandbox = (access == Access::Full).then(|| sandbox_config(deny_paths));
+    let sandbox =
+        (access == Access::Full).then(|| sandbox_config(deny_paths, policy.workspace.outputs()));
     let patches = !task.question_only && available_tools(access).contains(&PATCH_TOOL);
     let temp = policy.temp.clone();
     let handler: Arc<dyn PermissionHandler> = policy.clone();
@@ -2274,7 +2301,7 @@ mod tests {
         assert_eq!(full.tools.available_tools, Some(tools));
         assert!(full.permissions.on_request.is_some());
         let sandbox = serde_json::to_value(&full.permissions.sandbox).unwrap();
-        let offline = serde_json::to_value(sandbox_config(true)).unwrap();
+        let offline = serde_json::to_value(sandbox_config(true, None)).unwrap();
         assert_eq!(sandbox, offline);
         // A shared repository's own hooks (.github/hooks/) never run; the task's own do.
         assert_eq!(full.hooks.enable_repository_hooks, Some(false));
@@ -3238,7 +3265,7 @@ mod tests {
         assert_eq!(line.failure.exit_code, Some(1));
         let last: Vec<String> = (19_971..=20_000).map(|n| format!("line {n}")).collect();
         assert_eq!(line.failure.output, Some(last.join("\n")));
-        let all = home.path().join("proofkin-outputs");
+        let all = home.path().join(PRIVATE_OUTPUTS);
         assert!(told.saved.unwrap().starts_with(&all));
         assert_eq!(names(&all), [""; 0]);
     }
@@ -3255,6 +3282,11 @@ mod tests {
         assert_eq!(line.ok, Some(false));
         assert_eq!(line.failure.exit_code, Some(1));
         assert_eq!(line.failure.output, None);
+    }
+
+    /// A session's private folder, on a CLI whose Copilot home is `home` and of no profile.
+    fn private_in(home: &Path, workspace: &Path) -> PrivateOutputs {
+        PrivateOutputs::make(home, &home.join(PRIVATE_OUTPUTS), workspace, &[]).unwrap()
     }
 
     /// Runs a command with a long output on `fake` in `workspace`, for a chat question if it is a
@@ -3297,7 +3329,7 @@ mod tests {
         let note = format!("Saved to: {}\n", told.saved.unwrap().display());
         assert!(told.output.contains(&note), "{}", told.output);
 
-        let made = || PrivateOutputs::make(home.path(), workspace.path(), &[]).unwrap();
+        let made = || private_in(home.path(), workspace.path());
         let (one, other) = (made(), made());
         let (file, _) = fake_cli::saved_output(one.folder(), "error[E0425]");
         let read = json!({ "kind": "read", "path": file.path() });
@@ -3315,7 +3347,7 @@ mod tests {
     async fn a_read_only_sessions_private_folder_goes_however_the_session_ends() {
         let workspace = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let all = home.path().join("proofkin-outputs");
+        let all = home.path().join(PRIVATE_OUTPUTS);
         let cli = || {
             let fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
             fake.in_home(home.path().to_owned())
@@ -3409,7 +3441,7 @@ mod tests {
             let (first, first_saved) = start().await;
             let (second, second_saved) = start().await;
             assert_ne!(first_saved.parent(), second_saved.parent());
-            let all = home.path().join("proofkin-outputs");
+            let all = home.path().join(PRIVATE_OUTPUTS);
             for saved in [&first_saved, &second_saved] {
                 assert!(saved.is_file() && saved.starts_with(&all), "{saved:?}");
                 let ws = Workspace::new(workspace.path()).unwrap();
@@ -3457,7 +3489,7 @@ mod tests {
     fn a_private_folder_left_behind_goes_with_the_next_one_and_a_running_ones_stays() {
         let workspace = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let make = || PrivateOutputs::make(home.path(), workspace.path(), &[]).unwrap();
+        let make = || private_in(home.path(), workspace.path());
         let running = make();
         let left = running.folder().with_file_name("outputs-left");
         std::fs::create_dir(&left).unwrap();
@@ -3489,7 +3521,7 @@ mod tests {
                 _ => elsewhere.path().join("home"),
             };
             std::fs::create_dir(&home).unwrap();
-            let all = home.join("proofkin-outputs");
+            let all = home.join(PRIVATE_OUTPUTS);
             match case {
                 "file" => std::fs::write(&all, "in the way").unwrap(),
                 "link" => link_dir(workspace.path(), &all),
@@ -3534,18 +3566,13 @@ mod tests {
             profile.save().unwrap();
             profile
         });
-        let home = desk.home(Provider::Copilot).unwrap();
-        let told = async || {
-            let fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
-            let mut fake = fake.in_home(home.clone());
-            fake.backend = fake.backend.of_profile(desk.clone());
-            runs_at_length(&fake, workspace.path(), false).await
-        };
+        let outputs = desk.outputs_folder();
+        std::fs::create_dir_all(&outputs).unwrap();
+        let told = async || runs_of_profile(&desk, workspace.path()).await;
         for (sharer, folder, saves) in [
-            (&desk, desk.dir.as_path(), false),
-            (&desk, home.as_path(), false),
-            (&desk, machine.path(), false),
-            (&lab, profiles.as_path(), false),
+            (&desk, outputs.as_path(), false),
+            (&desk, outputs.parent().unwrap(), false),
+            (&lab, machine.path(), false),
             (&lab, elsewhere.path(), true),
         ] {
             sharer
@@ -3556,7 +3583,7 @@ mod tests {
             assert_eq!(told.saved.is_some(), saves, "{case}");
             let cut = told.output.contains("[Proofkin cut this output: ");
             assert_eq!(cut, !saves, "{case}");
-            assert_eq!(home.join("proofkin-outputs").exists(), saves, "{case}");
+            assert_eq!(names(&outputs), [""; 0], "{case}");
             sharer
                 .update_shares(|shares| shares.remove("docs"))
                 .unwrap();
@@ -3565,13 +3592,118 @@ mod tests {
         assert_eq!(told().await.saved, None);
     }
 
+    /// [`runs_at_length`] for a task in `workspace`, on a CLI of `profile`.
+    async fn runs_of_profile(profile: &Profile, workspace: &Path) -> fake_cli::Told {
+        let fake = fake_cli::FakeCli::start(workspace.to_owned(), false, Vec::new());
+        let mut fake = fake.in_home(profile.home(Provider::Copilot).unwrap());
+        fake.backend = fake.backend.of_profile(profile.clone());
+        runs_at_length(&fake, workspace, false).await
+    }
+
+    /// Issue #4836: a session saves no output where a profile beside its own could be missed, and
+    /// so what it shares: where the profiles can't be listed, or it can't be told whether one is
+    /// there.
+    #[tokio::test]
+    async fn a_session_saves_no_output_where_a_profile_beside_its_own_cant_be_seen() {
+        use crate::llm::policy::tests::link_dir;
+        let machine = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profiles = machine.path().join("profiles");
+        let desk = Profile::open_in(&profiles, "desk").unwrap();
+        desk.save().unwrap();
+        let saves = async || {
+            let told = runs_of_profile(&desk, workspace.path()).await;
+            told.saved.is_some()
+        };
+        // What is beside it but no profile hides none.
+        std::fs::write(profiles.join("notes.txt"), "").unwrap();
+        std::fs::create_dir(profiles.join("lab")).unwrap();
+        assert!(saves().await);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode| {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&profiles, mode).unwrap();
+            };
+            set(0o300);
+            // Root lists it all the same.
+            let hidden = std::fs::read_dir(&profiles).is_err();
+            let saved = saves().await;
+            set(0o700);
+            assert_eq!(saved, !hidden);
+        }
+
+        // A link to itself.
+        let marker = profiles.join("lab").join("profile.json");
+        link_dir(&marker, &marker);
+        assert!(!saves().await);
+    }
+
+    /// Issue #4836: a step's shell may read its session's own folder for long outputs in the
+    /// sandbox, as its request to the CLI says: that folder only, for reading only, and no path
+    /// that the sandbox denies holds it. In a denied one, the profile, it is neither granted nor
+    /// made.
+    #[tokio::test]
+    async fn a_steps_sandbox_grants_its_private_folder_and_denies_no_path_that_holds_it() {
+        let machine = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profiles = machine.path().join("profiles");
+        let desk = Profile::open_in(&profiles, "desk").unwrap();
+        desk.save().unwrap();
+        let home = desk.home(Provider::Copilot).unwrap();
+        let github = fake_cli::GitHub::default();
+        let fake = fake_cli::FakeCli::signed_in(workspace.path().to_owned(), "token", &github);
+        let mut fake = fake.in_home(home.clone());
+        fake.backend = fake.backend.of_profile(desk.clone());
+        fake.backend.sandbox = SandboxSupport::Supported { denied_paths: true };
+        let task = LlmTask::new(Provider::Copilot, fake_cli::FAILS_AT_LENGTH);
+        let (access, dir, mcp) = (Access::Full, workspace.path(), BTreeMap::new());
+        let ran = (fake.backend).run(&task, access, dir, &mcp, &[], None, None, None);
+        assert_eq!(ran.await.unwrap().output, "done");
+
+        let saves = github.saves().remove(0);
+        let folder = saves.folder.unwrap();
+        assert_eq!(folder.parent(), Some(desk.outputs_folder().as_path()));
+        let told = github.told.lock().unwrap().pop().unwrap();
+        assert_eq!(told.saved.unwrap().parent(), Some(folder.as_path()));
+
+        let outputs = |config: &Value, key: &str| {
+            let mut paths = policy_paths(config, key);
+            paths.retain(|path| path.iter().any(|name| name == PRIVATE_OUTPUTS));
+            paths
+        };
+        let reads = outputs(&saves.sandbox, "readonlyPaths");
+        assert!(reads.contains(&folder), "{reads:?}");
+        // The machine's temp folder may have another name, which is granted too.
+        let own = |path: &PathBuf| path.file_name() == folder.file_name();
+        assert!(reads.iter().all(own), "{reads:?}");
+        assert!(outputs(&saves.sandbox, "readwritePaths").is_empty());
+        let denied = policy_paths(&saves.sandbox, "deniedPaths");
+        assert!(!denied.is_empty());
+        let holds = denied.iter().find(|path| folder.starts_with(path));
+        assert_eq!(holds, None);
+
+        let private = desk.dir.join(PRIVATE_OUTPUTS);
+        for (folder, granted) in [(&folder, true), (&private, false)] {
+            let (rust, tools) = (RustToolchain::default(), BuildTools::default());
+            let config = sandbox_policy(true, vec![profiles.clone()], &rust, &tools, Some(folder));
+            let config = serde_json::to_value(config).unwrap();
+            let reads = outputs(&config, "readonlyPaths");
+            assert_eq!(reads.contains(folder), granted, "{reads:?}");
+        }
+        assert!(PrivateOutputs::make(&home, &private, workspace.path(), &[profiles]).is_err());
+        assert!(!private.exists());
+    }
+
     /// Issue #4836: a step's model may read an output saved in its session's private folder. One
     /// in the machine's temp folder stays refused.
     #[test]
     fn a_steps_model_may_read_its_saved_output_but_none_in_the_machines_temp() {
         let (dir, ws) = workspace();
         let home = tempfile::tempdir().unwrap();
-        let private = PrivateOutputs::make(home.path(), dir.path(), &[]).unwrap();
+        let private = private_in(home.path(), dir.path());
         let ws = ws.with_outputs(private.folder());
         let (own, _) = fake_cli::saved_output(private.folder(), "error[E0425]");
         let (machines, _) = saved_output("error[E0425]");
@@ -4017,7 +4149,7 @@ mod tests {
 
     #[test]
     fn shell_runs_in_an_offline_sandbox_without_bypass() {
-        let config = serde_json::to_value(sandbox_config(true)).unwrap();
+        let config = serde_json::to_value(sandbox_config(true, None)).unwrap();
         assert_eq!(config["enabled"], true);
         assert_eq!(config["allowBypass"], false);
         assert_eq!(
@@ -4027,7 +4159,7 @@ mod tests {
         assert_eq!(config["userPolicy"]["network"]["allowOutbound"], false);
         assert_eq!(config["userPolicy"]["network"]["allowLocalNetwork"], false);
         assert!(config["userPolicy"]["filesystem"]["deniedPaths"].is_array());
-        let without = serde_json::to_value(sandbox_config(false)).unwrap();
+        let without = serde_json::to_value(sandbox_config(false, None)).unwrap();
         assert!(
             policy_paths(&without, "deniedPaths").is_empty(),
             "older Windows backends refuse any command under a policy with denied paths"
@@ -4075,6 +4207,7 @@ mod tests {
                 vec![ssh.clone()],
                 rust,
                 &BuildTools::default(),
+                None,
             );
             serde_json::to_value(config).unwrap()
         };
@@ -4178,7 +4311,7 @@ mod tests {
             }
             let rust = RustToolchain::locate(var, None, Some(home.path()));
             let tools = BuildTools::default();
-            let config = sandbox_policy(true, vec![ssh.clone()], &rust, &tools);
+            let config = sandbox_policy(true, vec![ssh.clone()], &rust, &tools, None);
             let config = serde_json::to_value(config).unwrap();
             let [registry_src, checkouts] = sources.clone();
             assert_eq!(
@@ -4285,7 +4418,7 @@ mod tests {
             ..BuildTools::default()
         };
         for deny_secrets in [true, false] {
-            let config = sandbox_policy(deny_secrets, vec![ssh.clone()], &rust, &build);
+            let config = sandbox_policy(deny_secrets, vec![ssh.clone()], &rust, &build, None);
             let config = serde_json::to_value(config).unwrap();
             assert!(policy_paths(&config, "readwritePaths").is_empty());
             assert_eq!(
@@ -4430,7 +4563,7 @@ mod tests {
         let ssh = root.path().join("home").join(".ssh");
         let token = um.join(".azure");
         let rust = RustToolchain::default();
-        let config = sandbox_policy(true, vec![ssh.clone(), token.clone()], &rust, &tools);
+        let config = sandbox_policy(true, vec![ssh.clone(), token.clone()], &rust, &tools, None);
         let config = serde_json::to_value(config).unwrap();
         let readable = [linker_bin.clone(), vc_lib, ucrt, sdk_bin, vc, node.clone()];
         assert_eq!(policy_paths(&config, "readonlyPaths"), readable);
@@ -4439,11 +4572,11 @@ mod tests {
             policy_paths(&config, "readwritePaths").is_empty(),
             "no write grant: the temp folder is in the workspace"
         );
-        let config = sandbox_policy(false, vec![ssh], &rust, &tools);
+        let config = sandbox_policy(false, vec![ssh], &rust, &tools, None);
         let config = serde_json::to_value(config).unwrap();
         assert!(policy_paths(&config, "readonlyPaths").contains(&um));
         assert!(policy_paths(&config, "deniedPaths").is_empty());
-        let config = sandbox_policy(true, Vec::new(), &rust, &BuildTools::default());
+        let config = sandbox_policy(true, Vec::new(), &rust, &BuildTools::default(), None);
         let config = serde_json::to_value(config).unwrap();
         assert!(policy_paths(&config, "readonlyPaths").is_empty());
 
@@ -4595,7 +4728,7 @@ mod tests {
         let ssh = root.path().join("home").join(".ssh");
         let rust = RustToolchain::default();
         for deny_secrets in [true, false] {
-            let config = sandbox_policy(deny_secrets, vec![ssh.clone()], &rust, &tools);
+            let config = sandbox_policy(deny_secrets, vec![ssh.clone()], &rust, &tools, None);
             let config = serde_json::to_value(config).unwrap();
             assert_eq!(
                 policy_paths(&config, "readonlyPaths"),
@@ -4619,7 +4752,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let msvc = FakeMsvc::new(root.path());
         let granted = |tools: &BuildTools| {
-            let config = sandbox_policy(true, Vec::new(), &RustToolchain::default(), tools);
+            let config = sandbox_policy(true, Vec::new(), &RustToolchain::default(), tools, None);
             policy_paths(&serde_json::to_value(config).unwrap(), "readonlyPaths")
         };
         let tools = BuildTools::locate(Some(msvc.found()), None);

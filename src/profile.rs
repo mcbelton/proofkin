@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::llm::Provider;
+use crate::llm::policy::PRIVATE_OUTPUTS;
 use crate::pulls::peer_approve::{AutoApprove, AutoPolicy};
 
 /// Set for every process a model runs or that runs for one, its checks too: what only the
@@ -1277,6 +1278,39 @@ impl Profile {
             .collect();
         names.sort();
         names
+    }
+
+    /// [`Self::list_in`], but it fails where that would leave out a profile it can't see: where
+    /// the folder can't be listed, or whether a profile is in it can't be told. A folder that is
+    /// gone has none.
+    pub(crate) fn read_list_in(root: &Path) -> Result<Vec<String>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let listing = || format!("listing {}", root.display());
+        let entries = match std::fs::read_dir(root) {
+            Err(error) if error.kind() == NotFound => return Ok(Vec::new()),
+            entries => entries.with_context(listing)?,
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(listing)?;
+            let mut is_profile = false;
+            for marker in ["profile.json", "peers.json"] {
+                let marker = entry.path().join(marker);
+                match std::fs::metadata(&marker) {
+                    Ok(found) => is_profile |= found.is_file(),
+                    Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {}
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("looking for {}", marker.display()));
+                    }
+                }
+            }
+            if is_profile {
+                names.extend(entry.file_name().into_string().ok());
+            }
+        }
+        names.sort();
+        Ok(names)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -3140,6 +3174,14 @@ impl Profile {
         self.outside_folder("data").join(&self.name)
     }
 
+    /// The folder of this profile's Copilot sessions' private folders for long outputs
+    /// ([`PRIVATE_OUTPUTS`]): `~/.proofkin-outputs/<profile>`, or
+    /// `$PROOFKIN_HOME/.proofkin-outputs/<profile>`. It isn't in the profile, which a model's
+    /// shell can't read.
+    pub(crate) fn outputs_folder(&self) -> PathBuf {
+        self.outside_base().join(PRIVATE_OUTPUTS).join(&self.name)
+    }
+
     /// Folder `.proofkin-<kind>` next to the profiles folder, or `.p2p<kind>` where an
     /// install from before the rename has one (and no new one).
     fn outside_folder(&self, kind: &str) -> PathBuf {
@@ -3206,6 +3248,13 @@ impl Profile {
         if self.dir.exists() {
             std::fs::remove_dir_all(&self.dir)
                 .with_context(|| format!("deleting {}", self.dir.display()))?;
+        }
+        // What a crash left there. Not through a link, where no session saves any.
+        let outputs = self.outputs_folder();
+        let real = |dir: &Path| std::fs::symlink_metadata(dir).is_ok_and(|found| found.is_dir());
+        if outputs.parent().is_some_and(real) && real(&outputs) {
+            std::fs::remove_dir_all(&outputs)
+                .with_context(|| format!("deleting {}", outputs.display()))?;
         }
         Ok(())
     }
@@ -4152,6 +4201,35 @@ mod tests {
         drop(lock);
         profile.clone().delete().unwrap();
         assert!(!profile.dir.exists());
+    }
+
+    /// Issue #4836: a profile's sessions save long outputs beside the profiles, not in one. What
+    /// a crash left there goes when the profile is deleted, but nothing that a link leads to.
+    #[test]
+    fn a_profiles_saved_outputs_are_beside_the_profiles_and_go_when_it_is_deleted() {
+        let (machine, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let profiles = machine.path().join("profiles");
+        let [desk, lab] = ["desk", "lab"].map(|name| {
+            let profile = Profile::open_in(&profiles, name).unwrap();
+            profile.save().unwrap();
+            profile
+        });
+        let all = machine.path().join(".proofkin-outputs");
+        assert_eq!(desk.outputs_folder(), all.join("desk"));
+        let left = |all: &Path, name: &str| {
+            let folder = all.join(name).join("outputs-left");
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let (desks, labs) = (left(&all, "desk"), left(&all, "lab"));
+        desk.delete().unwrap();
+        assert!(!desks.exists() && labs.exists());
+
+        let others = left(elsewhere.path(), "lab");
+        std::fs::remove_dir_all(&all).unwrap();
+        crate::llm::policy::tests::link_dir(elsewhere.path(), &all);
+        lab.delete().unwrap();
+        assert!(others.exists());
     }
 
     /// On Unix a process that ended is listed until its parent reaps it.

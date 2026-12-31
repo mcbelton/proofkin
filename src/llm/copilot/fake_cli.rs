@@ -98,6 +98,8 @@ pub(crate) struct Saves {
     pub(crate) folder: Option<PathBuf>,
     /// Whether the folder was there when the request came.
     pub(crate) made: bool,
+    /// The sandbox of the session's shell; null if it has none.
+    pub(crate) sandbox: Value,
 }
 
 /// GitHub, as the signed-in fake CLIs of one agent see it, with what they share: the sessions
@@ -272,6 +274,7 @@ impl GitHub {
                         method: method.to_owned(),
                         made: folder.as_ref().is_some_and(|folder| folder.is_dir()),
                         folder,
+                        sandbox: params["permissions"]["sandbox"].clone(),
                     });
                     let effort = &params["inference"]["reasoningEffort"];
                     if seen.refuses_efforts && !effort.is_null() {
