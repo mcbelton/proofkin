@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "UNRELATED-CI-DECISION-4664",
+      "area": "pull-requests",
+      "claim": "Proofkin can decide whether a pull request's CI failure looks unrelated to its change (issue #4664; UNRELATED-CI-RERUN-4664 acts on it). It does only when, for every failed test of every failed job, the log names the test, the test passed on main's latest finished run of the same workflow, the change doesn't edit the test's own file, and either the test timed out or the change edits none of the files its file and crate module depend on, nor what affects every test. Anything in doubt goes to the model with the reason: a compile error, a failed job that names no test, an unreadable or cut log, changed files not read whole, a dependency that can't be worked out, or related and unrelated failures together.",
+      "tests": [
+        "lib::pulls::ci::unrelated::a_timed_out_test_looks_unrelated_to_a_change_of_only_ui_files",
+        "lib::pulls::ci::unrelated::a_timed_out_test_whose_own_file_the_change_edits_goes_to_the_model",
+        "lib::pulls::ci::unrelated::only_a_test_every_line_says_timed_out_counts_as_timed_out",
+        "lib::pulls::ci::unrelated::a_failed_test_looks_unrelated_to_files_it_does_not_depend_on",
+        "lib::pulls::ci::unrelated::a_change_of_anything_a_failed_test_depends_on_goes_to_the_model",
+        "lib::pulls::ci::unrelated::a_change_in_a_folder_a_failed_test_reads_by_a_variable_or_a_glob_goes_to_the_model",
+        "lib::pulls::ci::unrelated::a_dependency_that_cannot_be_worked_out_goes_to_the_model_unless_the_test_timed_out",
+        "lib::pulls::ci::unrelated::a_test_that_did_not_pass_on_mains_latest_run_goes_to_the_model",
+        "lib::pulls::ci::unrelated_rerun::a_job_on_macos_is_not_judged_by_mains_results_on_linux",
+        "lib::pulls::ci::unrelated::a_log_that_does_not_account_for_the_whole_failure_goes_to_the_model",
+        "lib::pulls::ci::unrelated::a_change_whose_files_could_not_be_read_whole_goes_to_the_model",
+        "lib::pulls::ci::unrelated::a_failed_test_whose_file_cannot_be_told_goes_to_the_model",
+        "lib::pulls::ci::unrelated::related_and_unrelated_failures_together_go_to_the_model_with_both_named"
+      ]
+    }
+  ]
+}

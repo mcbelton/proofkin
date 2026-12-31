@@ -4,16 +4,19 @@
 //! applies that in its round on the same head and runs the round's checks on it, rather than
 //! starting the round over. A round whose try the machine stopped as its model timed out
 //! hands its work on the same way, to the round's next try here (#1677). So does one whose
-//! model provider's sign-in failed here (#4476), until its requester moves the step.
+//! model provider's sign-in failed here (#4476), until its requester moves the step. So does
+//! one stopped at a time limit (#4664).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
 
 use super::{Inner, PullAsks};
+use crate::awake::counted;
 use crate::llm::Provider;
 use crate::llm::policy::Workspace;
 use crate::protocol::RoundSignIn;
@@ -71,6 +74,7 @@ impl PullAsks {
         continued: usize,
     ) -> Arc<Handover> {
         let left = Arc::new(Handover::default());
+        self.limited.store(false, Ordering::SeqCst);
         *self.round.lock().unwrap() = Some(RoundHere {
             head: head.to_owned(),
             check: check.map(str::to_owned),
@@ -346,10 +350,81 @@ impl PullAsks {
     }
 }
 
-/// Rounds a failed sign-in stopped here, whose step then left (#4476), by the step's requester
-/// and its pull request's address: what each had changed and hadn't committed, and since when
-/// it is kept.
+/// Rounds a failed sign-in (#4476) or a time limit (#4664) stopped here, whose step then left,
+/// by the step's requester and its pull request's address: what each had changed and hadn't
+/// committed, and since when it is kept.
 pub(super) type RoundsLeft = HashMap<(EndpointId, String), (Instant, MovedRound)>;
+
+/// What a pull request step's requester said last is left of its `timeout=`
+/// ([`crate::protocol::Message::PullTimeLeft`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StepTime {
+    left: Duration,
+    /// What more there is while a round merges the base branch in.
+    merging: Duration,
+    at: tokio::time::Instant,
+}
+
+/// The most of its step's time a round stopped before its end leaves, to keep its edits and
+/// report them: at most half of what is left.
+const TIME_TO_KEEP: Duration = Duration::from_secs(120);
+
+/// For how long what the requester said last goes on running down: it says it again well
+/// before, so past that it is away, and counts no time either.
+const TIME_HEARD: Duration = Duration::from_secs(30);
+
+impl Inner {
+    /// Takes in what `key`'s requester says is left of its step's `timeout=` (#4664).
+    pub(super) fn hear_time_left(&self, key: (EndpointId, u64), secs: u64, merging_secs: u64) {
+        if let Some(task) = self.served.lock().unwrap().running.get_mut(&key) {
+            task.time_left = Some(StepTime {
+                left: Duration::from_secs(secs),
+                merging: Duration::from_secs(merging_secs),
+                at: tokio::time::Instant::now(),
+            });
+        }
+    }
+
+    /// What is left of step `task_id`'s `timeout=`: none without one, or when its requester
+    /// didn't say, as one on an older release doesn't.
+    fn step_left(&self, id: &EndpointId, task_id: u64) -> Option<Duration> {
+        let merges = self
+            .pull_asks(id, task_id)
+            .is_some_and(|asks| asks.merging.load(Ordering::SeqCst));
+        let time = self
+            .served
+            .lock()
+            .unwrap()
+            .running
+            .get(&(*id, task_id))?
+            .time_left?;
+        let more = if merges { time.merging } else { Duration::ZERO };
+        Some((time.left + more).saturating_sub(time.at.elapsed().min(TIME_HEARD)))
+    }
+
+    /// Waits until step `task_id`'s `timeout=` is about to end the round that starts now, with
+    /// enough of it left to keep the round's edits and report them (#4664): forever for a step
+    /// without one. How long that took, in awake time.
+    pub(super) async fn near_timeout(&self, id: &EndpointId, task_id: u64) -> Duration {
+        let mut kept = None;
+        let mut ran = Duration::ZERO;
+        loop {
+            let asked = match self.step_left(id, task_id) {
+                Some(left) => {
+                    let keep = *kept.get_or_insert(TIME_TO_KEEP.min(left / 2));
+                    if left <= keep {
+                        return ran;
+                    }
+                    (left - keep).clamp(Duration::from_millis(10), Duration::from_secs(1))
+                }
+                None => Duration::from_secs(1),
+            };
+            let start = tokio::time::Instant::now();
+            tokio::time::sleep(asked).await;
+            ran += counted(asked, start.elapsed());
+        }
+    }
+}
 
 /// How long a round is kept in [`RoundsLeft`], and in the profile ([`SavedRounds`]).
 const KEEP_LEFT: Duration = Duration::from_secs(24 * 3600);
@@ -397,11 +472,11 @@ impl SavedRounds {
 }
 
 impl Inner {
-    /// What step `task_id`'s round, waiting here for a sign-in that failed, hands on as the
-    /// step stops (#4476) stays here too: its requester may never hear of it, and work too
-    /// large to hand on goes nowhere, even when its round hadn't started again. `moved` is what
-    /// it hands on. The step goes on with it if it comes back without it (see
-    /// [`Self::round_left`]), also once this agent restarted.
+    /// What step `task_id`'s round, waiting here for a sign-in that failed (#4476) or for its
+    /// next try after a time limit (#4664), hands on as the step stops stays here too: its
+    /// requester may never hear of it, and work too large to hand on goes nowhere, even when
+    /// its round hadn't started again. `moved` is what it hands on. The step goes on with it if
+    /// it comes back without it (see [`Self::round_left`]), also once this agent restarted.
     pub(super) fn keep_round_left(
         &self,
         id: &EndpointId,
@@ -418,7 +493,8 @@ impl Inner {
         let too_large = asks
             .untaken()
             .filter(|round| round.patch.len() > MAX_PATCH_BYTES);
-        if !asks.sign_in_over() && too_large.is_none() {
+        let limited = asks.limited.swap(false, Ordering::SeqCst);
+        if !asks.sign_in_over() && !limited && too_large.is_none() {
             return;
         }
         let round = moved

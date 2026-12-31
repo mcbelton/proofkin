@@ -739,6 +739,25 @@ pub(crate) async fn failed_run_jobs(
         .collect())
 }
 
+/// The jobs of the latest attempt of `run`, each with its id, name and conclusion: all of them,
+/// or an error.
+pub(crate) async fn run_jobs(
+    creds: &crate::github::GithubCredentials,
+    repo: &str,
+    run: u64,
+) -> Result<Vec<(u64, String, Option<String>)>> {
+    let (jobs, total) = Github::new(creds.clone()).jobs(repo, run).await?;
+    anyhow::ensure!(
+        jobs.len() as u64 >= total,
+        "GitHub listed only {} of the {total} jobs of run {run}",
+        jobs.len()
+    );
+    Ok(jobs
+        .into_iter()
+        .map(|j| (j.id, j.name, j.conclusion))
+        .collect())
+}
+
 /// The jobs an issue's text says GitHub cancelled after they ran past its time limit (#3120):
 /// each line that says [`PAST_TIME_LIMIT`] and that a line saying whether GitHub kept its log
 /// follows (`GitHub kept its log: yes` or `no`). The job is the last plain name in backticks

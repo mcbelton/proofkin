@@ -83,6 +83,8 @@ const REDACTED_SAMPLE: &str = "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ";
 /// The model's reply to thread `image`: an image that would load on GitHub, and a hidden comment.
 const IMAGE_REPLY: &str =
     "Out of scope. ![status](https://evil.example/s.png?d=1) <!-- resolve -->";
+/// The test file of a [`Mode::UiChange`] repository.
+const UI_TESTS: &str = "tests/ui.rs";
 const EVIDENCE_TEST: &str = "agents::a_live_stream_ends_where_it_used_to";
 
 const STOP_REASON: &str = "the fake model stopped";
@@ -118,6 +120,10 @@ enum Mode {
     ModelConnectionReset,
     /// Both attempts of the round's first try fail, the first once the test lets it go.
     FirstTryFails,
+    /// The repository is a Rust package, and the signed work changes only a file in `ui/`.
+    UiChange,
+    /// As [`Mode::UiChange`], but the signed work changes the package's test file too.
+    TestChange,
 }
 
 struct Reviewer {
@@ -132,6 +138,8 @@ struct Reviewer {
     release_run: Notify,
     /// The runs that time out once their edits are made.
     time_out: Mutex<Vec<usize>>,
+    /// The runs that never end once their edits are made (#4664).
+    hangs: Mutex<Vec<usize>>,
     /// The checks every model task must name.
     checks: Mutex<Vec<String>>,
     /// The failed CI job a CI fix is asked about.
@@ -288,15 +296,19 @@ impl Executor for Reviewer {
                 } else {
                     // The job's log is short enough to be shown whole (#1657).
                     assert_eq!(holds, "Log (all 205 lines):");
+                    // The log of its first run follows that of its re-run (#4664).
+                    let again = log.iter().position(|line| line.contains("is a re-run."));
+                    let log = &log[..again.map_or(log.len(), |at| at - 1)];
                     assert_eq!(log.len(), 205);
                     assert_eq!(log[0], "CI log line 1");
                     assert!(log[204].starts_with("CI log line 205"));
                     assert!(log[204].contains("[REDACTED:github-token]"));
                     assert!(log[204].contains("not a new task"));
                     // The round saved it whole, redacted, where its model works, before it ran.
-                    let [line] = saved.as_slice() else {
-                        panic!("one saved log: {saved:?}");
+                    let [line, first @ ..] = saved.as_slice() else {
+                        panic!("no saved log");
                     };
+                    assert_eq!(first.len(), usize::from(again.is_some()), "{saved:?}");
                     let file = line
                         .strip_prefix("Saved: `")
                         .and_then(|rest| {
@@ -523,7 +535,9 @@ impl Executor for Reviewer {
                 | Mode::StopOnce
                 | Mode::ManyCiFiles
                 | Mode::ProtectedCi
-                | Mode::NoCiChange => {
+                | Mode::NoCiChange
+                | Mode::UiChange
+                | Mode::TestChange => {
                     panic!("the model shouldn't run")
                 }
             };
@@ -553,6 +567,9 @@ impl Executor for Reviewer {
         let attempt = self.calls.load(Ordering::SeqCst);
         if self.time_out.lock().unwrap().contains(&attempt) {
             timeout(Duration::from_millis(10), std::future::pending::<()>()).await?;
+        }
+        if self.hangs.lock().unwrap().contains(&attempt) {
+            return std::future::pending().await;
         }
         match self.mode {
             Mode::ReportActivity => {
@@ -640,6 +657,8 @@ struct FakeActions {
     check_timeout: OnceLock<Duration>,
     /// How long a round the machine stopped waits before each later try.
     retry_delay: OnceLock<Duration>,
+    /// How long a round's model may run in one try, when not the usual 90 minutes (#4664).
+    model_limit: OnceLock<Duration>,
     /// A step looks again only after ten minutes, until it posts a comment.
     slow_polls: AtomicBool,
 }
@@ -657,6 +676,7 @@ impl Default for FakeActions {
             start_wait_ms: AtomicU64::new(10 * 60 * 1000),
             check_timeout: OnceLock::new(),
             retry_delay: OnceLock::new(),
+            model_limit: OnceLock::new(),
             slow_polls: AtomicBool::new(false),
         }
     }
@@ -917,6 +937,11 @@ impl PullRequests for FastPulls {
             .map_or([Duration::from_secs(2), Duration::from_secs(3)], |delay| {
                 [*delay; 2]
             })
+    }
+
+    fn maintenance_model_limit(&self) -> Duration {
+        let limit = self.5.model_limit.get().copied();
+        limit.unwrap_or_else(|| self.0.maintenance_model_limit())
     }
 
     fn maintenance_check_timeout(&self) -> Duration {
@@ -1202,6 +1227,21 @@ impl Fixture {
             fs::write(clone.join("result.cjs"), "module.exports = 'broken';").unwrap();
             git(&clone, &["add", "round.test.cjs", "result.cjs"]);
         }
+        let package = matches!(mode, Mode::UiChange | Mode::TestChange);
+        if package {
+            for (file, text) in [
+                ("README.md", "valid base\n"),
+                ("Cargo.toml", "[package]\nname = \"app\"\n"),
+                ("src/lib.rs", "pub fn start() {}\n"),
+                (UI_TESTS, "#[test]\nfn page_loads() {}\n"),
+                ("ui/app.js", "start();\n"),
+            ] {
+                let path = clone.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+                git(&clone, &["add", "--", file]);
+            }
+        }
         git(
             &clone,
             &[
@@ -1219,7 +1259,15 @@ impl Fixture {
         let wt = Worktree::create(&clone, &root.join("worktrees"), BRANCH)
             .await
             .unwrap();
-        fs::write(wt.path.join("README.md"), "valid signed work\n").unwrap();
+        if package {
+            fs::write(wt.path.join("ui/app.js"), "start(1);\n").unwrap();
+        } else {
+            fs::write(wt.path.join("README.md"), "valid signed work\n").unwrap();
+        }
+        if mode == Mode::TestChange {
+            let text = "#[test]\nfn page_loads() { assert!(true); }\n";
+            fs::write(wt.path.join(UI_TESTS), text).unwrap();
+        }
         if mode == Mode::ProtectedCi {
             fs::create_dir_all(wt.path.join(".proofkin")).unwrap();
             fs::write(wt.path.join(POLICY_FILE), "signed conventions\n").unwrap();
@@ -1292,6 +1340,7 @@ impl Fixture {
             ci_output: OnceLock::new(),
             release_run: Notify::new(),
             time_out: Mutex::default(),
+            hangs: Mutex::default(),
             checks: Mutex::new(vec![signed_check.to_owned()]),
             job: Mutex::new(JOB.to_owned()),
             saw_main: Mutex::default(),
@@ -11163,6 +11212,340 @@ fn a_moved_review_round_does_not_get_new_continuations() {
     );
 }
 
+/// What a card says first of a round its own time limit stopped, before how long it ran (#4664).
+const AT_LIMIT: &str = "the round reached its time limit after ";
+/// What it says of one stopped just before its step's `timeout=`.
+const NEAR_TIMEOUT: &str = "the round neared the end of its step's time limit after ";
+/// What the first try of a [`Mode::ReviewUpdates`] round changes, as its card names it.
+const REVIEW_KEPT: &str =
+    ", having changed `README.md`, `other.txt`; the next try goes on from its 2 changed files";
+
+/// The seconds card `text` says a round ran before a limit stopped it (`reached`), and what
+/// the card says after them.
+fn stopped_after<'a>(text: &'a str, reached: &str) -> (u64, &'a str) {
+    let (_, said) = text.split_once(reached).unwrap_or_else(|| panic!("{text}"));
+    let (ran, rest) = said.split_once(' ').unwrap();
+    let rest = rest
+        .strip_prefix("second")
+        .unwrap_or_else(|| panic!("{text}"));
+    (ran.parse().unwrap(), rest.strip_prefix('s').unwrap_or(rest))
+}
+
+impl Fixture {
+    /// The pull request step's task as the worker takes it over from peer `first`, with the
+    /// round that peer handed on, if any.
+    fn taken_over(&self, round: Option<Box<proofkin::pulls::MovedRound>>) -> LlmTask {
+        let mut task = self.pull_task();
+        task.pull_request.as_mut().unwrap().takeover = Some(Box::new(PullTakeover {
+            pull: PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+            },
+            signed: self.signed_work.clone(),
+            from: "first".into(),
+            why: "moved by you".into(),
+            round,
+            workers: Vec::new(),
+        }));
+        task
+    }
+}
+
+/// #4664: a review round's model runs past the round's time limit. The round ends there: its
+/// card and the boss's feed say how long it ran and which files it had changed, and its next
+/// try goes on from those edits and pushes them. Its thread isn't marked as tried by the first.
+#[test]
+fn a_review_round_past_its_time_limit_ends_and_its_next_try_goes_on_from_its_edits() {
+    with_fake_gh(
+        "a_review_round_past_its_time_limit_ends_and_its_next_try_goes_on_from_its_edits",
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            f.actions.model_limit.set(Duration::from_secs(5)).unwrap();
+            *f.reviewer.hangs.lock().unwrap() = vec![1];
+            // The second run finishes as soon as its edits are made.
+            f.reviewer.release_run.notify_one();
+            let run = f.start();
+            let (at, stopped) = f.says_after(0, AT_LIMIT).await;
+            let (ran, rest) = stopped_after(&stopped.text, AT_LIMIT);
+            assert!(ran >= 5, "{}", stopped.text);
+            assert_eq!(rest, REVIEW_KEPT);
+            assert!(stopped.text.starts_with("review round "), "{stopped:?}");
+            let (_, waits) = f.says_after(at, "trying again at ").await;
+            let (waited, rest) = stopped_after(&waits.text, AT_LIMIT);
+            assert_eq!(waited, ran);
+            // The card ends with the pull request's link.
+            assert!(rest.starts_with(REVIEW_KEPT), "{}", waits.text);
+            assert_eq!(waits.waiting, Some(Waiting::Retry));
+            assert!(f.summaries().is_empty(), "a stopped try posts nothing");
+
+            let text = f.review_push(&["fix-initial"], &f.signed).await;
+            // Both tries' edits: the second's are on top of what the first left.
+            assert_eq!(text.matches("fix").count(), 2, "{text}");
+            f.says_after(at, "applied what its last try changed").await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            let body = f.summaries()[0]["body"].as_str().unwrap().to_owned();
+            assert!(body.contains(AT_LIMIT), "{body}");
+            f.finish(run, true).await;
+            let feed = pull_notices(&mut f);
+            assert!(
+                feed.iter()
+                    .any(|said| said.contains(AT_LIMIT) && said.contains(REVIEW_KEPT)),
+                "{feed:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4664: a CI fix whose model runs past the limit in each of its tries stops as often as one
+/// its machine stops, three times. Then the step needs a person, told of the limit.
+#[test]
+fn a_ci_fix_that_keeps_reaching_its_time_limit_needs_a_person_after_three_tries() {
+    with_fake_gh(
+        "a_ci_fix_that_keeps_reaching_its_time_limit_needs_a_person_after_three_tries",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            f.actions.model_limit.set(Duration::from_secs(3)).unwrap();
+            f.actions.retry_delay.set(Duration::from_secs(1)).unwrap();
+            *f.reviewer.hangs.lock().unwrap() = vec![1, 2, 3];
+            f.fail_ci_here();
+            let run = f.start();
+            let (_, stopped) = f.says_after(0, AT_LIMIT).await;
+            let (_, rest) = stopped_after(&stopped.text, AT_LIMIT);
+            assert_eq!(
+                rest,
+                ", having changed `README.md`; the next try goes on from its 1 changed file"
+            );
+            assert!(stopped.text.starts_with("CI fix "), "{stopped:?}");
+            let asks = || {
+                let seen = f.seen.lock().unwrap();
+                let mut asks = seen.iter().filter(|p| p.waiting == Some(Waiting::Person));
+                asks.next().cloned()
+            };
+            wait_for("the step to need a person", || asks().is_some()).await;
+            let card = asks().unwrap();
+            assert!(card.text.contains("CI needs a person: "), "{card:?}");
+            let report = card.last_round.as_deref().unwrap();
+            assert!(report.contains(AT_LIMIT), "{report}");
+            assert!(report.contains("having changed `README.md`"), "{report}");
+            f.wait_polls(2).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 3);
+            assert_eq!(f.head(), f.signed, "nothing was pushed");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4664: a conflict round has the same limit, and its card names the file it had resolved. It
+/// keeps nothing, as one its machine stops, so its next try resolves the conflict again.
+#[test]
+fn a_conflict_round_past_its_time_limit_ends_and_its_next_try_resolves_the_conflict() {
+    with_fake_gh(
+        "a_conflict_round_past_its_time_limit_ends_and_its_next_try_resolves_the_conflict",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RoundChecks, Vec::new()).await;
+            f.actions.model_limit.set(Duration::from_secs(5)).unwrap();
+            *f.reviewer.hangs.lock().unwrap() = vec![1];
+            let main = f.advance_main("README.md", "main moved\n");
+            f.state["conflict"] = json!({"head": f.signed, "base": main});
+            let run = f.start();
+            let (_, stopped) = f.says_after(0, AT_LIMIT).await;
+            let (ran, rest) = stopped_after(&stopped.text, AT_LIMIT);
+            assert!(ran >= 5, "{}", stopped.text);
+            assert_eq!(
+                rest,
+                ", having changed `README.md`; the next try starts over"
+            );
+            wait_for("the conflict update", || f.head() != f.signed).await;
+            let merged = f.head();
+            let origin = &f.reviewer.origin;
+            assert_eq!(
+                bare_git(origin, &["show", "-s", "--format=%P", &merged]),
+                format!("{} {main}", f.signed)
+            );
+            assert_eq!(
+                bare_git(origin, &["show", &format!("{merged}:README.md")]),
+                "valid merged"
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4664: a step moves while its review round waits to go on after its limit. The round's edits
+/// go along, and the peer that takes it over has the same limit: it stops there too, with the
+/// edits of both, and its own next try finishes the round.
+#[test]
+fn a_moved_round_has_the_same_time_limit_and_keeps_the_edits_it_came_with() {
+    with_fake_gh(
+        "a_moved_round_has_the_same_time_limit_and_keeps_the_edits_it_came_with",
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            f.actions.model_limit.set(Duration::from_secs(5)).unwrap();
+            f.actions.retry_delay.set(Duration::from_secs(6)).unwrap();
+            *f.reviewer.hangs.lock().unwrap() = vec![1, 2];
+            f.reviewer.release_run.notify_one();
+            f.state["state"] = json!("OPEN");
+            f.save();
+            let (stop, stopped) = oneshot::channel();
+            let wait = f.boss.send_task(f.worker.id(), f.pull_task(), None);
+            let run = f.follow(wait.unwrap().handing_over(stopped));
+            let (at, _) = f.says_after(0, AT_LIMIT).await;
+            f.says_after(at, "trying again at ").await;
+            stop.send(()).unwrap();
+            let (moved, _) = timeout(TEST_WAIT, run).await.unwrap().unwrap();
+            let round = moved.round.expect("it hands its round on");
+            assert!(round.patch.contains("first edit"), "{}", round.patch);
+
+            let before = f.updates();
+            let run = f.send(f.taken_over(Some(round)));
+            let (at, _) = f
+                .says_after(before, "applied what first's round changed")
+                .await;
+            let (_, stopped) = f.says_after(at, AT_LIMIT).await;
+            assert_eq!(stopped_after(&stopped.text, AT_LIMIT).1, REVIEW_KEPT);
+            let text = f.review_push(&["fix-initial"], &f.signed).await;
+            assert_eq!(text.matches("fix").count(), 3, "{text}");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 3);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4664: a plan's step has less of its `timeout=` left than its review round may run. The
+/// round ends well before the timeout, with its edits kept and said on the card, and its next
+/// try goes on from them.
+#[test]
+fn a_round_with_less_than_its_limit_left_of_its_steps_timeout_ends_early_with_its_edits_kept() {
+    with_fake_gh(
+        "a_round_with_less_than_its_limit_left_of_its_steps_timeout_ends_early_with_its_edits_kept",
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            *f.reviewer.hangs.lock().unwrap() = vec![1];
+            f.reviewer.release_run.notify_one();
+            f.state["state"] = json!("OPEN");
+            f.save();
+            let run = f.run_merge_plan(
+                &[
+                    "track: off",
+                    "impl @worker:app Signed work",
+                    "ship after impl pr @worker:app ci=off timeout=90s",
+                ],
+                RunContext {
+                    run_id: Some("boss-merge-test".into()),
+                    ..RunContext::default()
+                },
+            );
+            run.says(NEAR_TIMEOUT).await;
+            let said = {
+                let updates = run.updates.lock().unwrap();
+                let mut said = updates.iter().filter(|p| p.text.contains(NEAR_TIMEOUT));
+                said.next().unwrap().text.clone()
+            };
+            let (ran, rest) = stopped_after(&said, NEAR_TIMEOUT);
+            assert!(ran < 90, "{said}");
+            assert_eq!(rest, REVIEW_KEPT);
+            let text = f.review_push(&["fix-initial"], &f.signed).await;
+            assert_eq!(text.matches("fix").count(), 2, "{text}");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            f.state["state"] = json!("MERGED");
+            f.save();
+            let ended = run.finish().await;
+            assert!(matches!(ended, StepState::Done { .. }), "{ended:?}");
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4664: the step ends, as its timeout ends it, once its round stopped just before. The worker
+/// keeps the round's edits, so when the step comes back without them, resumed with a longer
+/// timeout, its round goes on from them.
+#[test]
+fn a_step_that_comes_back_after_its_timeout_goes_on_from_the_edits_its_round_kept() {
+    with_fake_gh(
+        "a_step_that_comes_back_after_its_timeout_goes_on_from_the_edits_its_round_kept",
+        async |gh| {
+            const LEFT: Duration = Duration::from_secs(30);
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            f.actions.retry_delay.set(Duration::from_secs(60)).unwrap();
+            *f.reviewer.hangs.lock().unwrap() = vec![1];
+            f.reviewer.release_run.notify_one();
+            f.state["state"] = json!("OPEN");
+            f.save();
+            // The step's time runs down from when its round's model works.
+            let (reviewer, began) = (f.reviewer.clone(), OnceLock::new());
+            let left = move || {
+                let left = if reviewer.calls.load(Ordering::SeqCst) == 0 {
+                    LEFT * 2
+                } else {
+                    let began = began.get_or_init(std::time::Instant::now);
+                    LEFT.saturating_sub(began.elapsed())
+                };
+                Some((left, Duration::ZERO))
+            };
+            let (stop, stopped) = oneshot::channel();
+            let wait = f.boss.send_task(f.worker.id(), f.pull_task(), None);
+            let run = f.follow(wait.unwrap().ending_within(left).handing_over(stopped));
+            let (at, card) = f.says_after(0, NEAR_TIMEOUT).await;
+            let (ran, rest) = stopped_after(&card.text, NEAR_TIMEOUT);
+            assert!(ran < 90, "{}", card.text);
+            assert_eq!(rest, REVIEW_KEPT);
+            f.says_after(at, "trying again at ").await;
+            stop.send(()).unwrap();
+            timeout(TEST_WAIT, run).await.unwrap().unwrap();
+
+            let before = f.updates();
+            let run = f.send(f.taken_over(None));
+            f.says_after(before, "applied what worker's round changed")
+                .await;
+            let text = f.review_push(&["fix-initial"], &f.signed).await;
+            assert_eq!(text.matches("fix").count(), 2, "{text}");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4664: a round that finishes within its limit, in a step with time left, pushes what its one
+/// run changed, and its card says nothing of a limit.
+#[test]
+fn a_round_that_finishes_within_its_time_limit_pushes_its_work_in_one_try() {
+    with_fake_gh(
+        "a_round_that_finishes_within_its_time_limit_pushes_its_work_in_one_try",
+        async |gh| {
+            let threads = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewUpdates, threads).await;
+            f.actions.model_limit.set(TEST_WAIT).unwrap();
+            f.state["state"] = json!("OPEN");
+            f.save();
+            let left = || Some((Duration::from_secs(3600), Duration::ZERO));
+            let wait = f.boss.send_task(f.worker.id(), f.pull_task(), None);
+            let run = f.follow(wait.unwrap().ending_within(left));
+            f.update_review(1, |_| {}).await;
+            let text = f.review_push(&["fix-initial"], &f.signed).await;
+            assert_eq!(text.matches("fix").count(), 1, "{text}");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            let progress = f.finish(run, true).await;
+            assert!(
+                progress
+                    .iter()
+                    .all(|p| !p.text.contains("time limit") && !p.text.contains("trying again")),
+                "{progress:?}"
+            );
+            f.shutdown().await;
+        },
+    );
+}
+
 impl Fixture {
     /// Makes each of the worker's calls of GraphQL operation `op` fail, the GitHub CLI saying
     /// `said`, or with none, go through again (#1588).
@@ -17306,6 +17689,380 @@ fn after_a_restart_a_ci_fix_still_leaves_the_flakes_its_rerun_saved_alone() {
             assert!(prompt.contains("Leave these known flaky tests alone"));
             assert!(prompt.contains("`agents::reconnects` (#3604)"));
             assert!(f.ci_comments()[0].contains("its re-run failed too"));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// How the `test` job's log names a test that timed out.
+const PAGE_TIMED_OUT: &str = "TIMEOUT [ 300.012s] (7/9) app::ui page_loads";
+const PAGE_LOADS: &str = "`ui::page_loads` (timed out)";
+
+impl Fixture {
+    /// The `test` check of a [`Mode::UiChange`] repository failed as job 713 on `ui::page_loads`,
+    /// which timed out. Main's latest finished run says that test went as `on_main`.
+    fn time_out_page(&mut self, on_main: &str) {
+        self.fail_ci_named("test");
+        self.state["checkLogs"] = json!({ "713": self.page_log("the first run") });
+        self.state["runs"] = json!([
+            main_push(499, 9, &self.reviewer.initial, Some("failure")),
+            main_push(500, 9, &self.reviewer.initial, Some("success")),
+        ]);
+        self.state["mainReports"] = json!({ "500": {
+            "meta": { "platform": "Linux-6.8" },
+            "claims": [{ "id": "UI", "evidence": [
+                { "kind": "test", "id": "ui::page_loads", "status": on_main },
+            ] }],
+            "orphan_tests": [], "failed_tests": [],
+        } });
+    }
+
+    /// The log of a job in which `ui::page_loads` timed out, which says it is of `run`.
+    fn page_log(&self, run: &str) -> String {
+        let log = self.state["jobLog"].as_str().unwrap();
+        log.replace("CI log line 100", PAGE_TIMED_OUT)
+            .replace(
+                "CI log line 101",
+                "##[error]Process completed with exit code 1.",
+            )
+            .replace("CI log line 102", &format!("CI log line 102 of {run}"))
+    }
+
+    /// What GitHub reports once job 714 re-ran the failed job, with this `conclusion`: none
+    /// while it runs.
+    fn page_rerun(&self, conclusion: Option<&str>) -> Value {
+        let passed = conclusion == Some("SUCCESS");
+        json!({
+            "checks": [actions_check("test", 42, 714, true, conclusion)],
+            "checkLogs": {
+                "713": self.page_log("the first run"), "714": self.page_log("the re-run"),
+            },
+            "runStatus": if conclusion.is_some() { "completed" } else { "in_progress" },
+            "ciRollup": if passed { "SUCCESS" } else { "PENDING" },
+            "mergeStateStatus": if passed { "CLEAN" } else { "BLOCKED" },
+        })
+    }
+
+    /// The text of the only comment on the unrelated failures, as the step last edited it.
+    fn unrelated_comment(&self) -> String {
+        let posted = self.calls("PostComment");
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        let edits = self.calls("EditComment");
+        let body = &edits.last().unwrap_or(&posted[0])["body"];
+        body.as_str().unwrap().to_owned()
+    }
+
+    /// The failed jobs weren't re-run: a CI fix started, and the step's card had said `why`.
+    async fn goes_straight_to_the_ci_fix(mut self, why: &str) {
+        let run = self.start();
+        wait_for("the CI fix", || !self.ci_comments().is_empty()).await;
+        let progress = self.finish(run, true).await;
+        assert!(self.calls("RerunFailedJobs").is_empty());
+        assert!(self.calls("PostComment").is_empty());
+        assert_eq!(self.reviewer.calls.load(Ordering::SeqCst), 1);
+        let why = format!("not re-running the failed jobs first: {why}");
+        assert!(
+            progress.iter().any(|p| p.text.contains(&why)),
+            "{why}: {progress:?}"
+        );
+        self.shutdown().await;
+    }
+
+    /// The re-run of the unrelated failure failed too: the first CI fix got both logs, and the
+    /// jobs weren't re-run again.
+    async fn fixes_with_both_logs(&self) {
+        wait_for("the CI fix after the re-run", || {
+            !self.ci_comments().is_empty()
+        })
+        .await;
+        assert_eq!(self.calls("RerunFailedJobs").len(), 1);
+        assert_eq!(self.reviewer.calls.load(Ordering::SeqCst), 1);
+        {
+            let logs = self.reviewer.ci_logs.lock().unwrap();
+            let (again, first) = logs[0].split_once("is a re-run.").unwrap();
+            assert!(again.contains("CI log line 102 of the re-run"));
+            assert!(!again.contains("of the first run"));
+            assert!(first.contains("CI log line 102 of the first run"));
+        }
+        let prompt = self.reviewer.ci_prompts.lock().unwrap()[0].clone();
+        assert!(
+            prompt.contains("Saved: `.proofkin-tmp/ci/test-first-run.log`"),
+            "{prompt}"
+        );
+        assert!(self.ci_comments()[0].contains("its re-run failed too"));
+        assert!(self.unrelated_comment().contains("It failed again"));
+    }
+}
+
+fn job_url(job: u64) -> String {
+    let check = actions_check("test", 42, job, true, None);
+    check["detailsUrl"].as_str().unwrap().to_owned()
+}
+
+/// Issue #4664: a test main passes timed out on a pull request that changes only `ui/`.
+#[test]
+fn an_unrelated_failure_that_passes_its_rerun_uses_no_model_and_names_the_flaky_test() {
+    with_fake_gh(
+        "an_unrelated_failure_that_passes_its_rerun_uses_no_model_and_names_the_flaky_test",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("pass");
+            f.state["rerun"] = f.page_rerun(None);
+            let run = f.start();
+            let (_, card) = f.says_after(0, "re-ran `test`").await;
+            assert_eq!(card.waiting, Some(Waiting::Github));
+            let note = card.rerun.as_deref().unwrap();
+            assert!(note.contains("look unrelated to this pull request's change"));
+            assert!(note.contains(PAGE_LOADS), "{note}");
+            f.wait_polls(3).await;
+            assert!(f.ready_comments().is_empty(), "it waits for the re-run");
+            assert!(
+                f.unrelated_comment()
+                    .starts_with("Re-running `test` once on")
+            );
+
+            f.state["rerun"] = f.page_rerun(Some("SUCCESS"));
+            f.save();
+            wait_for("the passing re-run", || !f.ready_comments().is_empty()).await;
+            f.wait_polls(2).await;
+            let progress = f.finish(run, true).await;
+            assert_eq!(
+                f.calls("RerunFailedJobs"),
+                [json!({"id": 42, "head": f.signed})]
+            );
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            assert!(progress.iter().all(|p| p.pull_round.is_none()));
+
+            let runs = [713, 714].map(job_url);
+            let names_all = |text: &str| {
+                text.contains("`ui::page_loads`") && runs.iter().all(|url| text.contains(url))
+            };
+            assert!(
+                progress.iter().any(|p| {
+                    p.text.contains("review rounds 0 of 3, CI fixes 0 of 2")
+                        && p.rerun.as_deref().is_some_and(names_all)
+                }),
+                "{progress:?}"
+            );
+            let comment = f.unrelated_comment();
+            assert!(comment.starts_with("Flaky tests on"), "{comment}");
+            assert!(names_all(&comment), "{comment}");
+            assert_eq!(f.calls("EditComment").len(), 1);
+            let mut notices = pull_notices(&mut f);
+            notices.retain(|notice| notice.contains("ui::page_loads"));
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(names_all(&notices[0]), "{notices:?}");
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn an_unrelated_failure_that_fails_again_reaches_the_ci_fix_with_the_logs_of_both_runs() {
+    with_fake_gh(
+        "an_unrelated_failure_that_fails_again_reaches_the_ci_fix_with_the_logs_of_both_runs",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("pass");
+            f.state["rerun"] = f.page_rerun(Some("FAILURE"));
+            let run = f.start();
+            f.fixes_with_both_logs().await;
+            let progress = f.finish(run, true).await;
+            assert!(progress.iter().any(|p| p.text.starts_with(FIRST_CI)));
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn a_failed_test_the_pull_request_changes_goes_straight_to_the_ci_fix() {
+    with_fake_gh(
+        "a_failed_test_the_pull_request_changes_goes_straight_to_the_ci_fix",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::TestChange, Vec::new()).await;
+            f.time_out_page("pass");
+            f.goes_straight_to_the_ci_fix("the pull request changes `tests/ui.rs`")
+                .await;
+        },
+    );
+}
+
+#[test]
+fn a_failed_test_main_fails_too_goes_straight_to_the_ci_fix() {
+    with_fake_gh(
+        "a_failed_test_main_fails_too_goes_straight_to_the_ci_fix",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("failed");
+            f.goes_straight_to_the_ci_fix(
+                "`ui::page_loads` didn't pass on main's latest finished run",
+            )
+            .await;
+        },
+    );
+}
+
+/// After the restart the re-run fails just as before: it would look unrelated again.
+#[test]
+fn after_a_restart_an_unrelated_failure_is_neither_rerun_nor_commented_on_again() {
+    with_fake_gh(
+        "after_a_restart_an_unrelated_failure_is_neither_rerun_nor_commented_on_again",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("pass");
+            f.state["rerun"] = f.page_rerun(None);
+            let run = f.start();
+            f.says_after(0, "re-ran `test`").await;
+            f.finish(run, false).await;
+
+            f.worker.shutdown().await;
+            f.restart_worker().await;
+            let run = f.start();
+            f.wait_polls(3).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            f.state["rerun"] = f.page_rerun(Some("FAILURE"));
+            f.save();
+            f.fixes_with_both_logs().await;
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A step whose agent restarted once it re-ran the failed job. `account`, not the agent's own,
+/// posted the comment that saves the re-run, and has `permission` on the repository.
+async fn restarted_after_a_rerun_by(gh: &Path, account: &str, permission: &str) -> Fixture {
+    let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+    f.time_out_page("pass");
+    f.state["rerun"] = f.page_rerun(None);
+    let run = f.start();
+    f.says_after(0, "re-ran `test`").await;
+    f.finish(run, false).await;
+    f.worker.shutdown().await;
+    f.restart_worker().await;
+    f.state["rerunSavedBy"] = json!(account);
+    f.state["permissions"][account] = json!(permission);
+    f.state["rerun"] = f.page_rerun(Some("FAILURE"));
+    f.save();
+    f
+}
+
+/// A step that moved to a peer with another GitHub account finds the re-run its first peer saved.
+#[test]
+fn a_rerun_saved_by_another_account_that_can_write_is_not_asked_for_again() {
+    with_fake_gh(
+        "a_rerun_saved_by_another_account_that_can_write_is_not_asked_for_again",
+        async |gh| {
+            let mut f = restarted_after_a_rerun_by(gh, "ada", "write").await;
+            let run = f.start();
+            f.fixes_with_both_logs().await;
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Anyone can copy the comment that saves a re-run.
+#[test]
+fn a_rerun_saved_by_an_account_that_cannot_write_does_not_count() {
+    with_fake_gh(
+        "a_rerun_saved_by_an_account_that_cannot_write_does_not_count",
+        async |gh| {
+            let mut f = restarted_after_a_rerun_by(gh, "mallory", "read").await;
+            let run = f.start();
+            wait_for("a re-run of its own", || {
+                f.calls("RerunFailedJobs").len() == 2
+            })
+            .await;
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The CI fix after a failed re-run has the round's time limit too, and its next try still gets
+/// both logs.
+#[test]
+fn a_ci_fix_after_a_failed_rerun_past_its_time_limit_goes_on_with_its_edits_and_both_logs() {
+    with_fake_gh(
+        "a_ci_fix_after_a_failed_rerun_past_its_time_limit_goes_on_with_its_edits_and_both_logs",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.actions.model_limit.set(Duration::from_secs(5)).unwrap();
+            f.actions.retry_delay.set(Duration::from_secs(1)).unwrap();
+            *f.reviewer.hangs.lock().unwrap() = vec![1];
+            f.time_out_page("pass");
+            f.state["rerun"] = f.page_rerun(Some("FAILURE"));
+            let run = f.start();
+            let (at, stopped) = f.says_after(0, AT_LIMIT).await;
+            assert_eq!(
+                stopped_after(&stopped.text, AT_LIMIT).1,
+                ", having changed `README.md`; the next try goes on from its 1 changed file"
+            );
+            f.says_after(at, "applied what its last try changed").await;
+            wait_for("the CI fix", || !f.ci_comments().is_empty()).await;
+            f.finish(run, true).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            {
+                let logs = f.reviewer.ci_logs.lock().unwrap();
+                assert_eq!(logs.len(), 2);
+                for log in logs.iter() {
+                    let (again, first) = log.split_once("is a re-run.").unwrap();
+                    assert!(again.contains("CI log line 102 of the re-run"));
+                    assert!(first.contains("CI log line 102 of the first run"));
+                }
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn an_unrelated_failure_github_does_not_rerun_goes_to_the_ci_fix() {
+    with_fake_gh(
+        "an_unrelated_failure_github_does_not_rerun_goes_to_the_ci_fix",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("pass");
+            f.state["rerunForbidden"] = json!(true);
+            let run = f.start();
+            wait_for("the CI fix", || !f.ci_comments().is_empty()).await;
+            f.finish(run, true).await;
+            assert_eq!(f.calls("RerunForbidden").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert!(!f.ci_comments()[0].contains("re-run failed"));
+            assert!(f.unrelated_comment().contains("GitHub didn't re-run it"));
+            f.shutdown().await;
+        },
+    );
+}
+
+#[test]
+fn the_rerun_of_a_job_github_stopped_leaves_the_one_of_an_unrelated_failure() {
+    with_fake_gh(
+        "the_rerun_of_a_job_github_stopped_leaves_the_one_of_an_unrelated_failure",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("pass");
+            f.state["checkLogs"] = json!({ "713": GITHUB_SERVER_ERROR_LOG });
+            let mut passed = f.page_rerun(Some("SUCCESS"));
+            passed["checks"] = json!([actions_check("test", 42, 715, true, Some("SUCCESS"))]);
+            f.state["rerun"] = json!([f.page_rerun(Some("FAILURE")), passed]);
+            let run = f.start();
+            wait_for("the second re-run to pass", || {
+                !f.ready_comments().is_empty()
+            })
+            .await;
+            f.finish(run, true).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 2);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            let comment = f.unrelated_comment();
+            for url in [714, 715].map(job_url) {
+                assert!(comment.contains(&url), "{comment}");
+            }
             f.shutdown().await;
         },
     );

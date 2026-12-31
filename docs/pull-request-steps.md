@@ -1139,7 +1139,8 @@ ship after ok pr @alice:shop
   keeps waiting. New comments that leave nothing to push say so instead, as above.
   It reads the failed job's own log as soon as that job ends, even while other jobs of its
   run still go, and can send a test failure to the model at once unless it waits for a
-  known flake's re-run or main's fix. While the log can't be read
+  known flake's re-run, the re-run of [a failure that looks unrelated](#unrelated-failures) or
+  main's fix. While the log can't be read
   yet because the job's run is still in progress, the round waits as long as the run's other
   jobs run, bounded by the workflow's timeout, not for a fixed 10 minutes
   (issue #2968, [when the failed job's run is still going](ci-fix-logs.md#when-the-failed-jobs-run-is-still-going)).
@@ -1282,6 +1283,32 @@ ship after ok pr @alice:shop
   job, or the re-run fails, the usual CI fix uses the latest logs. Its prompt names the
   known flakes seen on this head and tells the model not to change, skip or delete them,
   add retries or raise their timeouts, and its `failing-tests` check leaves them out.
+- <a id="unrelated-failures"></a>**A failure that looks unrelated to the change**
+  ([#4664](https://github.com/mcbelton/proofkin/issues/4664)). Before the first CI fix on a
+  head, the step decides, without a model, whether its failed GitHub Actions jobs failed only on
+  tests that look unrelated to the pull request. That needs all of this for every failed test:
+  - the job's whole log names it, and nothing else failed there, such as a build;
+  - it passed on main's latest finished run of the same workflow;
+  - the pull request doesn't change the test's own file;
+  - it timed out, or the pull request changes nothing the test's file and module depend on.
+
+  For example, `ui::page_loads` passes on main and times out on a pull request that changes only
+  `ui/app.js`. Once the workflow completes, the step re-runs its failed jobs once per head,
+  without a model or a CI fix, and waits as for any running checks. It first posts a pull
+  request comment that says so, which it edits with the result. The comment also saves the
+  re-run, so a restarted step doesn't ask for another or comment again. Nor does a step that
+  moved to a peer with another GitHub account, if the comment's author can write to the
+  repository. The card says
+  ``re-ran `test`: it failed only on tests that look unrelated to this pull request's change: `ui::page_loads` (timed out)``.
+  - **It passes**: the step goes on to merge. The card, the comment and the feed name the flaky
+    tests and link the failed and the passing run.
+  - **It fails again**: the CI fix starts, with the logs of both runs.
+  - **GitHub doesn't re-run it**: the CI fix starts as without this rule.
+
+  Anything in doubt goes to the CI fix at once, and the card says why, e.g. "not re-running the
+  failed jobs first: the pull request changes `tests/ui.rs`, the file of `ui::page_loads`". The
+  re-run of a job GitHub stopped doesn't use this one up. A head with no CI fix left doesn't get
+  this re-run.
 - **The model a round runs on** (#2269). A CI fix or review round picks its model and
   reasoning effort by what it is about, among the models the folder's agent offers: a fix of
   the claims alone, where only CI's claims gate failed, runs on the smallest capable model at
@@ -1554,6 +1581,26 @@ ship after ok pr @alice:shop
   waits and hands its work on the same way (#4360). A run that changed nothing, and a conflict
   update, start over
   ([more](troubleshooting.md#when-a-rounds-model-times-out)).
+- <a id="round-time-limit"></a>**A round's model has a time limit of its own: 90 minutes in one
+  try** (#4664), over all of the try's attempts. It is the same for review rounds, CI fixes and
+  conflict updates, and for a round that moved to another peer, and there is no setting for it.
+  Only the time the model runs counts: not the wait for a task or check slot, a pause, the
+  machine's sleep, or the round's checks after the model.
+  - At the limit the round's try ends. The step's card and the plan's feed say how long it ran
+    and which files it had changed:
+    ``review round (review rounds 1 of 3, CI fixes 0 of 2) · the round reached its time limit after 90 minutes, having changed `src/a.rs`, `src/b.rs`; the next try goes on from its 2 changed files``,
+    or `…, having changed nothing; the next try starts over`. They name up to ten files, then
+    say how many more.
+  - The try counts as one its machine stopped: the round is tried again after 10 minutes, then
+    after 30 more, and after three such tries the step asks a person. A review round or CI fix
+    keeps its edits, and its next try goes on from them. A conflict update starts over.
+  - The step's own `timeout=` still ends a round earlier. With less than the limit left of it,
+    the round ends up to 2 minutes before the timeout would (with under 4 minutes left, at half
+    of what is left), so that it can keep its edits and say what they are: `the round neared the
+    end of its step's time limit after 35 minutes, having changed …`. If the timeout then
+    cancels the step, its error repeats that. The worker keeps the edits for up to a day, and
+    the step goes on from them if it comes back there. A worker on an older release doesn't end
+    a round before the timeout.
 - A review round or CI fix calls GitHub again when a call fails for a moment (#1588): a TLS
   handshake timeout, a connection reset or refused, a timeout, a host name that doesn't
   resolve, HTTP 502, 503 or 504, or a secondary rate limit. It tries up to three more

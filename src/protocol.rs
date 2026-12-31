@@ -400,6 +400,16 @@ pub enum Message {
         task_id: u64,
         paused: bool,
     },
+    /// What is left of this pull request step's `timeout=` (#4664), said again while it runs:
+    /// a round that would run past it ends before it, keeping its edits. Older peers ignore it.
+    PullTimeLeft {
+        task_id: u64,
+        secs: u64,
+        /// What more a round has while it merges the base branch in, whose time doesn't count
+        /// yet (#1943).
+        #[serde(default)]
+        merging_secs: u64,
+    },
     /// Ask this pull request step to merge its base branch in now, though GitHub reports no
     /// conflict: the boss's merge queue merges a head only once it contains the latest base.
     PullUpdate {

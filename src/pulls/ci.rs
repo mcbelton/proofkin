@@ -33,6 +33,8 @@ pub(crate) mod excerpt;
 mod flakes;
 pub(crate) mod rust;
 mod setup_step;
+mod unrelated;
+mod unrelated_rerun;
 mod waiting;
 
 pub(crate) use artifacts::{named_zip, zip_text};
@@ -40,6 +42,7 @@ pub(crate) use comments::CiComments;
 pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
 pub(crate) use flakes::same_attempts;
 pub(crate) use flakes::{FlakeRerun, FlakeReruns, KnownFlakes, SavedFlakes};
+pub(crate) use unrelated_rerun::{Looked, worth_judging};
 pub use waiting::LogWait;
 
 const CHECKS: &str = "(
@@ -919,6 +922,11 @@ pub(crate) enum Rerun {
 }
 
 impl CiRerun {
+    /// Whether it re-ran known flakes, which leaves other failures of them to a CI fix.
+    pub(crate) fn of_known_flakes(&self) -> bool {
+        self.flake
+    }
+
     /// The step's card note: "re-ran `changes`: it failed for GitHub's reasons (Server Error)",
     /// or "`test`: Tests (part 2 of 5) timed out after 50 minutes, so it runs once more".
     pub(crate) fn note(&self, job: &str) -> String {
@@ -939,7 +947,7 @@ impl CiRerun {
 }
 
 /// What a CI-fix round read about a failed check, and which source it came from.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CiLog {
     /// From the job's toolchain setup, often outside the failing steps or the excerpt.
     pub rustc: Option<String>,
@@ -966,6 +974,9 @@ pub struct CiLog {
     /// evidence report said every test passed, or its log said the gate stopped at the claims'
     /// ids (see [`ClaimsFix`]).
     pub(crate) claims: Option<ClaimsFailure>,
+    /// The log of the job's first run, when this one is of the re-run of a failure that looked
+    /// unrelated to the change (#4664): a CI fix gets both.
+    first_run: Option<Box<CiLog>>,
 }
 
 /// What a CI-fix round read of a failed check that has no log it can read: what GitHub keeps
@@ -1019,6 +1030,7 @@ impl CiLog {
             artifacts: artifacts::Artifacts::default(),
             kept: None,
             claims,
+            first_run: None,
         }
     }
 
@@ -1040,6 +1052,7 @@ impl CiLog {
             artifacts: artifacts::Artifacts::default(),
             kept: None,
             claims: None,
+            first_run: None,
         }
     }
 
@@ -1055,6 +1068,7 @@ impl CiLog {
             artifacts: artifacts::Artifacts::default(),
             kept: None,
             claims: None,
+            first_run: None,
         }
     }
 
@@ -1072,6 +1086,13 @@ impl CiLog {
             self.github_failure = github_failure_of(log, rerun);
         }
         self
+    }
+
+    /// The whole logs a round saves of it, each with whether it is of the job's first run.
+    fn wholes(&self) -> impl Iterator<Item = (&str, bool)> {
+        let first = self.first_run.as_ref().and_then(|log| log.whole.as_deref());
+        let own = self.whole.as_deref().map(|log| (log, false));
+        own.into_iter().chain(first.map(|log| (log, true)))
     }
 
     fn failure_log(&self) -> &str {
@@ -1114,6 +1135,7 @@ impl CiLog {
                 names_failure,
             }),
             claims: None,
+            first_run: None,
         }
     }
 
@@ -1153,7 +1175,8 @@ impl CiLog {
 /// names, in `checkout`, where the round runs its model, for the model to search (issue
 /// #1657): each as `.proofkin-tmp/ci/<check>.log`, named by [`file_name`] (with a number when
 /// another check's log has that name), once it has cleared that folder of an earlier round's
-/// files. Then the text files it read of the first check's run's artifacts, each in
+/// files, and the log of its first run, if it has one, as `<check>-first-run.log` (#4664).
+/// Then the text files it read of the first check's run's artifacts, each in
 /// `.proofkin-tmp/ci/artifacts/<artifact>/` (see [`artifacts::Artifacts::save`]). The files it
 /// saved of each check, for the round's prompt to name: none of a check whose job's log
 /// wasn't available. The checkout's files are the pull request's, so a temp folder there that
@@ -1175,7 +1198,7 @@ pub(crate) async fn save_logs(
         );
     }
     if has_temp_files(checkout).await? {
-        if logs.iter().any(|(_, log)| log.whole.is_some()) {
+        if logs.iter().any(|(_, log)| log.wholes().next().is_some()) {
             bail!(
                 "the pull request has files in {TEMP_DIR}/, so CI's log isn't saved there, \
                  where the fix's commit would take it"
@@ -1192,31 +1215,33 @@ pub(crate) async fn save_logs(
     let mut taken = std::collections::HashSet::new();
     let mut all = Vec::new();
     for (at, (check, log)) in logs.iter().enumerate() {
-        let Some(whole) = &log.whole else {
-            all.push(Vec::new());
-            continue;
-        };
-        tokio::fs::create_dir_all(&folder)
-            .await
-            .with_context(|| format!("creating {}", folder.display()))?;
-        let stem = file_name(check);
-        let mut name = format!("{stem}.log");
-        // As a file system that ignores case sees the names.
-        let mut n = 1;
-        while !taken.insert(name.to_ascii_lowercase()) {
-            n += 1;
-            name = format!("{stem}-{n}.log");
+        let mut saved = Vec::new();
+        for (whole, first_run) in log.wholes() {
+            tokio::fs::create_dir_all(&folder)
+                .await
+                .with_context(|| format!("creating {}", folder.display()))?;
+            let mut stem = file_name(check);
+            if first_run {
+                stem.push_str("-first-run");
+            }
+            let mut name = format!("{stem}.log");
+            // As a file system that ignores case sees the names.
+            let mut n = 1;
+            while !taken.insert(name.to_ascii_lowercase()) {
+                n += 1;
+                name = format!("{stem}-{n}.log");
+            }
+            let path = folder.join(&name);
+            tokio::fs::write(&path, whole)
+                .await
+                .with_context(|| format!("saving CI's log as {}", path.display()))?;
+            saved.push(SavedFile {
+                path: format!("{TEMP_DIR}/{CI_FOLDER}/{name}"),
+                lines: whole.lines().count(),
+                artifact: None,
+            });
         }
-        let path = folder.join(&name);
-        tokio::fs::write(&path, whole)
-            .await
-            .with_context(|| format!("saving CI's log as {}", path.display()))?;
-        let mut saved = vec![SavedFile {
-            path: format!("{TEMP_DIR}/{CI_FOLDER}/{name}"),
-            lines: whole.lines().count(),
-            artifact: None,
-        }];
-        if at == 0 {
+        if at == 0 && log.whole.is_some() {
             saved.extend(log.artifacts.save(&folder).await?);
         }
         all.push(saved);
@@ -1309,6 +1334,43 @@ async fn gh_output(
             }
         })
         .await
+}
+
+/// What `read` gives of the folder it downloads the `evidence-report…` artifacts of run `run`
+/// of repository `target` into with `creds`, one for each job that ran the claims gate: none
+/// when GitHub gives none.
+async fn with_evidence_reports<T>(
+    creds: &GithubCredentials,
+    target: &str,
+    run: &str,
+    read: impl AsyncFnOnce(&Path) -> Option<T>,
+) -> Option<T> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "proofkin-claims-{run}-{}-{nanos}",
+        std::process::id()
+    ));
+    let path = dir.to_string_lossy().into_owned();
+    let args = [
+        "run",
+        "download",
+        run,
+        "--repo",
+        target,
+        "--pattern",
+        "evidence-report*",
+        "--dir",
+        &path,
+    ];
+    let out = gh_output(creds, &args, "the evidence reports download").await;
+    let found = match out {
+        Ok(out) if out.status.success() => read(&dir).await,
+        _ => None,
+    };
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    found
 }
 
 #[derive(Deserialize)]
@@ -2132,32 +2194,10 @@ impl FailedCheck {
         run: &str,
         closing: evidence::Closing,
     ) -> Option<ClaimsFailure> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "proofkin-claims-{run}-{}-{nanos}",
-            std::process::id()
-        ));
-        let path = dir.to_string_lossy().into_owned();
-        let args = [
-            "run",
-            "download",
-            run,
-            "--repo",
-            target,
-            "--pattern",
-            "evidence-report*",
-            "--dir",
-            &path,
-        ];
-        let out = gh_output(creds, &args, "the evidence reports download").await;
-        let found = match out {
-            Ok(out) if out.status.success() => evidence::read_reports(&dir, closing).await,
-            _ => None,
-        };
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        found
+        with_evidence_reports(creds, target, run, async |dir| {
+            evidence::read_reports(dir, closing).await
+        })
+        .await
     }
 
     /// The CI fix's prompt for the failed job's (or Azure Pipelines build's) `log`, with the
@@ -2195,10 +2235,13 @@ impl FailedCheck {
         // The saved files' names come from the check's and the artifacts': they go with them,
         // as data.
         let mut files = String::new();
+        let mut wholes = log.wholes();
         for file in saved {
             let lines = excerpt::counted(file.lines, "line");
+            let first = file.artifact.is_none() && wholes.next().is_some_and(|(_, first)| first);
             let of = match (&file.artifact, log.kept) {
                 (Some(artifact), _) => format!("a file of artifact `{artifact}`"),
+                _ if first => format!("the whole log of the {what}'s first run"),
                 (None, Some(_)) => format!("what GitHub keeps of the {what}"),
                 (None, None) => format!("the {what}'s whole log"),
             };
@@ -2208,13 +2251,21 @@ impl FailedCheck {
         for skipped in log.artifacts.skipped() {
             writeln!(files, "Skipped {skipped}").expect("writing to a String");
         }
+        let first = log.first_run.as_ref().map_or_else(String::new, |first| {
+            let gap = if text.ends_with('\n') { "\n" } else { "\n\n" };
+            format!(
+                "{gap}The {what} above is a re-run. Its first run, on the same commit, failed \
+                 too. {}:\n{}",
+                first.holds, first.text
+            )
+        });
         let content = crate::boundary::wrap(
             source,
             &format!(
                 "Failed {what}: {name}
 {files}
 {holds}:
-{text}"
+{text}{first}"
             ),
         );
         let folder = format!("`{TEMP_DIR}/{CI_FOLDER}/`");

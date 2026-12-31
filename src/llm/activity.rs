@@ -449,6 +449,13 @@ impl ActivityReporter {
             .is_some_and(|at| at.elapsed() < window)
     }
 
+    /// Whether a check the model asked for waits for a slot now, not running yet (#4664).
+    pub(crate) fn waits_for_check(&self) -> bool {
+        let state = self.state.borrow();
+        let mut asked = state.calls.values().filter_map(|c| c.phases.as_deref());
+        asked.any(|path| crate::checks_mcp::phase(path).is_some_and(|phase| phase.waiting))
+    }
+
     /// The attempt's activity as it is reported now.
     pub(crate) fn summary(&self) -> Activity {
         let state = self.state.borrow();

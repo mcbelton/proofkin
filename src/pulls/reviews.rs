@@ -89,6 +89,9 @@ pub struct ReviewThreads {
     reruns: Vec<super::reruns::Saved>,
     /// The re-runs of jobs that failed only on known flakes, saved in its comments too (#3617).
     flakes: Vec<super::ci::SavedFlakes>,
+    /// The re-runs of failures that looked unrelated to the change (#4664), oldest first, each
+    /// with the ID of the comment that saves it.
+    unrelated: Vec<(super::reruns::UnrelatedRerun, u64)>,
     /// The GitHub account the threads were read with: the step's own.
     viewer: String,
     /// Every unresolved thread, whoever wrote it, as a conversation the base branch's rules
@@ -1130,6 +1133,16 @@ struct CommitId {
 struct ConversationComment {
     author: Option<Author>,
     body: String,
+    #[serde(default)]
+    url: String,
+}
+
+impl ConversationComment {
+    /// The ID GitHub's REST API edits it by, from its link.
+    fn number(&self) -> Option<u64> {
+        let (_, id) = self.url.rsplit_once("#issuecomment-")?;
+        id.parse().ok()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1218,7 +1231,7 @@ const PR_COMMENTS: &str = "query ReviewRoundComments($id: ID!, $after: String) {
     node(id: $id) { ... on PullRequest {
         comments(first: 100, after: $after) {
             pageInfo { hasNextPage endCursor }
-            nodes { author { login __typename } body }
+            nodes { author { login __typename } body url }
         }
     } }
 }";
@@ -1621,11 +1634,21 @@ pub(super) async fn read_threads(
         loop {
             let comments: Page<ConversationComment> =
                 page(&api, id, cursor.as_deref(), PR_COMMENTS, "comments").await?;
-            for comment in comments.nodes.iter().filter(|comment| {
-                comment.author.as_ref().is_some_and(|author| {
-                    author.kind == "User" && author.login.eq_ignore_ascii_case(&creds.user)
-                })
-            }) {
+            for comment in &comments.nodes {
+                let Some(author) = &comment.author else {
+                    continue;
+                };
+                let own = author.is_user(&creds.user);
+                // A step that moved here may have saved its one re-run by another account.
+                if let Some(saved) = super::reruns::UnrelatedRerun::from_comment(&comment.body)
+                    && let Some(id) = comment.number()
+                    && (own || author.can_write(slug, creds, &mut checked).await?)
+                {
+                    reviews.unrelated.push((saved, id));
+                }
+                if !own {
+                    continue;
+                }
                 if let Some(round) = ReviewRound::from_comment(&comment.body) {
                     reviews.rounds.push(round);
                 }
@@ -2227,6 +2250,18 @@ impl MaintenanceRounds {
                     .or_insert(rerun);
             }
         }
+        for (saved, comment) in snapshot.unrelated.iter().rev() {
+            self.flakes
+                .entry(saved.head.clone())
+                .or_default()
+                .unrelated
+                .restore(saved, *comment);
+            for (job, rerun) in saved.reran() {
+                self.ci_reruns
+                    .entry((saved.head.clone(), job))
+                    .or_insert(rerun);
+            }
+        }
         self.loaded = true;
     }
 
@@ -2705,6 +2740,11 @@ impl MaintenanceRounds {
     pub(crate) fn record_ci_rerun(&mut self, head: &str, job: &str, rerun: super::ci::CiRerun) {
         self.ci_reruns
             .insert((head.to_owned(), job.to_owned()), rerun);
+    }
+
+    /// GitHub never started the re-run of `job` on `head`: its failure is the one to fix.
+    pub(crate) fn forget_ci_rerun(&mut self, head: &str, job: &str) {
+        self.ci_reruns.remove(&(head.to_owned(), job.to_owned()));
     }
 
     /// Budget available on this head, including a review push's own fix. A person's

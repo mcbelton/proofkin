@@ -42,6 +42,7 @@ use tokio::time::Instant;
 
 use crate::awake::{Clocks, TICK, counted};
 use crate::protocol::{Activity, Phase, Progress, TimeoutUse, Waiting};
+use crate::pulls::maintenance::{AT_LIMIT, NEAR_TIMEOUT};
 
 use super::parsing::{MAX_TIMEOUT, parse_timeout, timeout_text};
 
@@ -119,6 +120,9 @@ struct Clock {
     /// the total of ([`Activity::sleep_count`], #4360).
     slept: u64,
     sleep_count: Option<u32>,
+    /// What its member said when a time limit stopped its pull request's last round (#4664):
+    /// none once a round's model works again.
+    round_stop: Option<String>,
     /// What the time since that activity was, in order: only that can have been the peer
     /// asleep. `gone`: the part until the peer was last back, whose end is when it woke.
     gone: Vec<(Time, Duration)>,
@@ -496,6 +500,15 @@ impl StepClock {
             clock.gone.extend(since);
         }
         clock.heard(progress, again);
+        let stop = [AT_LIMIT, NEAR_TIMEOUT]
+            .iter()
+            .find_map(|words| progress.text.find(words));
+        if let Some(at) = stop {
+            let said = crate::runs::one_line(&progress.text[at..]);
+            clock.round_stop = Some(super::cut_text(&said, 2000));
+        } else if progress.attempt.is_some() {
+            clock.round_stop = None;
+        }
         clock.merging = false;
         clock.checking = false;
         clock.ready = progress.phase == Phase::PullRequest
@@ -572,6 +585,33 @@ impl StepClock {
             text,
             merging_counts: self.merging_counts(&clock),
         }))
+    }
+
+    /// What is left of its timeout now, and of the time it may merge its base branch in without
+    /// that counting (#4664): none without a timeout.
+    pub(super) fn time_left(&self) -> Option<(Duration, Duration)> {
+        let limit = Duration::from_secs(self.limit?);
+        let clock = self.state.lock().unwrap();
+        // The tick going on isn't in its times yet.
+        let tick = clock
+            .as_of
+            .filter(|_| !clock.held())
+            .map_or(Duration::ZERO, |at| counted(TICK, at.elapsed()));
+        let (mut ran, mut merged) = (clock.ran, clock.merged);
+        if clock.merging && !self.merging_counts(&clock) {
+            merged += tick;
+        } else if clock.runs || clock.merging {
+            ran += tick;
+        }
+        Some((limit.saturating_sub(ran), limit.saturating_sub(merged)))
+    }
+
+    /// What its member said when a time limit stopped its pull request's last round (#4664), to
+    /// go with why its timeout cancelled it.
+    pub(super) fn round_stop(&self) -> Option<String> {
+        let said = self.state.lock().unwrap().round_stop.clone()?;
+        let said = said.strip_prefix("the round ").unwrap_or(&said);
+        Some(format!("Its last round {said}"))
     }
 
     /// Why its timeout of `limit` seconds cancelled it: how long it ran and had waited.
@@ -1017,6 +1057,42 @@ mod tests {
         ] {
             assert_eq!(TimedOut::of_error(other), None, "{other}");
         }
+    }
+
+    /// Issue #4664: a step's clock says what is left of its timeout, for its member to end a
+    /// round before it. Once a limit stopped the round, what the member said goes with the
+    /// cancellation, also while the round waits for its next try, until a round's model works
+    /// again.
+    #[test]
+    fn a_steps_clock_says_what_is_left_and_what_the_limit_that_stopped_its_round_said() {
+        assert_eq!(StepClock::at_member(None).time_left(), None);
+        let clock = StepClock::at_member(Some(3600));
+        let works = Progress {
+            attempt: Some(1),
+            attempts: Some(2),
+            ..Progress::new(Phase::Running, "review round · attempt 1 of 2")
+        };
+        clock.saw(&works);
+        clock.tally(minutes(16), true);
+        assert_eq!(clock.time_left(), Some((minutes(44), minutes(60))));
+        assert_eq!(clock.round_stop(), None);
+
+        let said = "the round neared the end of its step's time limit after 40 minutes, having \
+                    changed `src/a.rs`; the next try goes on from its 1 changed file";
+        let expected = format!("Its last {}", said.strip_prefix("the ").unwrap());
+        let stopped = Progress::new(Phase::Running, format!("review round · {said}"));
+        clock.saw(&stopped);
+        assert_eq!(clock.round_stop(), Some(expected.clone()));
+        clock.saw(&Progress {
+            waiting: Some(Waiting::Retry),
+            ..Progress::new(
+                Phase::PullRequest,
+                format!("trying again at 14:05 UTC: {said}"),
+            )
+        });
+        assert_eq!(clock.round_stop(), Some(expected));
+        clock.saw(&works);
+        assert_eq!(clock.round_stop(), None);
     }
 
     /// A member running a step's task whose model works for `before`, then resolves the

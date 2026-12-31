@@ -1629,6 +1629,7 @@ mod tests {
             conflicts: None,
             log: None,
             reporter: Default::default(),
+            time_left: None,
         };
         worker
             .inner
