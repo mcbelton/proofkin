@@ -277,6 +277,10 @@ impl Agent {
     }
 
     fn refresh_peer_pauses(&self, profile: &Profile) -> Result<()> {
+        // Without the file, the peers and accounts this agent has stay.
+        if !profile.trust_path().is_file() {
+            return Ok(());
+        }
         let mut trust = self.inner.trust.lock().unwrap();
         let saved = profile.trust()?;
         // The owner's own GitHub accounts (`proofkin peers mine`) apply at once too.

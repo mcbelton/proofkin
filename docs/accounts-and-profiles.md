@@ -792,7 +792,9 @@ What a digital worker is, and what it does:
   role is given to the model with every task the worker runs.
 - `worker create` allowlists the owner on the worker (tasks in its data folder, and in the
   `--folder` ones, which the worker shares as the owner does: same path, most access and
-  checks) and the worker on the owner (chat only). Widen either with `peers allow`.
+  checks) and the worker on the owner (chat only). Widen either with `peers allow`. The owner's
+  running agent lets the worker in within seconds, and the command says whether it does; if it
+  doesn't confirm it, restart it.
 - **Its folders follow yours** ([#4327](https://github.com/mcbelton/proofkin/issues/4327)). When
   you change a folder you share, with a command or in the web UI, each of your workers that
   shares it under the same name and at the same path changes too:
@@ -976,8 +978,10 @@ What a digital worker is, and what it does:
     were when it was built. What you change, delete or make private since doesn't change them.
 - **Deleting** a worker (`worker remove`, `profile delete`, or **Delete** in the web UI,
   which stops it first) deletes its key, allowlist, folder settings and audit log, and
-  takes it off its owner's allowlist and out of its squads (a squad left empty goes). Its
-  data folder stays. Stopping a worker waits (up to 5 seconds) until its process has let
+  takes it off its owner's allowlist and out of its squads (a squad left empty goes), also
+  those the owner's running agent uses. The commands say whether that agent does; if it doesn't
+  confirm it, restart it. The worker's data folder stays. Stopping a worker waits (up to
+  5 seconds) until its process has let
   go of its profile, so the web UI deletes a running worker in one go; one whose process
   didn't end isn't deleted, and the web UI says so. A worker running outside its owner's
   agent isn't deleted until it stops. A factory agent's deployment on it ends (the agent

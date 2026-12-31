@@ -1079,7 +1079,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 }
             }
             "/squads" => {
-                let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+                let squads = agent.squads(&profile);
                 let online: Vec<String> = agent.peers().into_iter().map(|p| p.name).collect();
                 let with_state = |m: &String| {
                     let state = if online.contains(m) {
@@ -1122,7 +1122,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                     .with_context(|| format!("reading plan file {file:?}"));
                 let kb = profile.knowledge();
                 let skills = profile.skills();
-                let squads_now = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+                let squads_now = agent.squads(&profile);
                 let recipients = proofkin::plan::Recipients::of(&agent, &profile);
                 // A peer reconnecting (e.g. both agents dialed at once) is waited for.
                 agent.settle_peers().await;
@@ -1227,7 +1227,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 continue;
                             }
                         };
-                        let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+                        let squads = agent.squads(&profile);
                         let agent = agent.clone();
                         let retries = retries.clone();
                         let runs_dir = profile.runs_dir();
@@ -1519,7 +1519,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                 }
             },
             "/delegate" => {
-                let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+                let squads = agent.squads(&profile);
                 match parse_task(rest)
                     .and_then(|(task, peer)| pick_peer(&agent, &squads, &task, peer))
                 {

@@ -551,19 +551,19 @@ with `/ticket`.
 | `proofkin peers offline <name> [--now] --profile P` | Put a controlled peer on standby or stop a digital worker; finish accepted work first unless `--now` |
 | `proofkin peers online <name> --profile P` | Bring a controlled peer back from standby or pause, or start a digital worker |
 | `proofkin peers resume <name> --profile P` | Let P send new work to that peer again if its owner hasn't paused it |
-| `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore |
+| `proofkin peers ignore <id> --profile P` | Refuse that full endpoint ID without a notice; `peers allow` clears the ignore. A running agent closes its connections within seconds ([Changes beside a running agent](#changes-beside-a-running-agent)) |
 | `proofkin peers upgrades <name> on\|off --profile P` | Allow or refuse upgrade requests from this peer (off by default) |
-| `proofkin peers own <name-or-id> on\|off --profile P` | Mark that peer as one of your own machines or agents, or take the mark back ([Your own peers](#your-own-peers)): your own peers get your linked repositories' folders without a GitHub check, also one a check suspended ([Linked repositories follow GitHub's permissions](security-model.md#linked-repositories-follow-githubs-permissions)), and your MCP servers, Microsoft 365 grants and automatic approvals without being named or confirmed; on also takes back a mark that it is another person's. The web UI's **Change…** sets it at once |
-| `proofkin peers machine-readings <name> on\|off --profile P` | Share this machine's processor, memory and disk readings and their last hour with another person's peer, or stop (off by default; your own peers always get them). Without them it gets only free task slots and whether there's room ([Another person's peers](#another-persons-peers)). A running agent uses it after it restarts; the web UI's **Change…** sets it at once |
+| `proofkin peers own <name-or-id> on\|off --profile P` | Mark that peer as one of your own machines or agents, or take the mark back ([Your own peers](#your-own-peers)): your own peers get your linked repositories' folders without a GitHub check, also one a check suspended ([Linked repositories follow GitHub's permissions](security-model.md#linked-repositories-follow-githubs-permissions)), and your MCP servers, Microsoft 365 grants and automatic approvals without being named or confirmed; on also takes back a mark that it is another person's. A running agent uses it within seconds, as after the web UI's **Change…**, and the command says so: if no agent runs, it applies at the next start, and if the running one doesn't confirm it, once you restart it |
+| `proofkin peers machine-readings <name> on\|off --profile P` | Share this machine's processor, memory and disk readings and their last hour with another person's peer, or stop (off by default; your own peers always get them). Without them it gets only free task slots and whether there's room ([Another person's peers](#another-persons-peers)). A running agent uses it within seconds, as after the web UI's **Change…** ([Changes beside a running agent](#changes-beside-a-running-agent)) |
 | `proofkin peers upgrade <name> --profile P` | Ask a connected older peer to install this agent's exact version |
-| `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) the GitHub login an allowlisted peer's owner says it has, without changing its rights. It is only shown: pull request steps ask the account the peer proves |
+| `proofkin peers github <name-or-id> <login>\|--off --profile P` | Set (or forget) the GitHub login an allowlisted peer's owner says it has, without changing its rights. It is only shown: pull request steps ask the account the peer proves. A running agent uses it within seconds ([Changes beside a running agent](#changes-beside-a-running-agent)) |
 | `proofkin peers verify <name-or-id> --profile P` | Check that peer's GitHub account now through the running agent: a connected peer proves it again; for one that isn't connected, GitHub is asked whether it still finds the account it proved |
 | `proofkin peers mine [--add ACCOUNT] [--remove ACCOUNT] --profile P` | List or change your own GitHub accounts (`LOGIN` on github.com or `HOST/LOGIN`; a personal and an enterprise one, say): a peer that proves one of them is your own machine |
 | `proofkin github signing-key [--add] --profile P` | Show the SSH signing key P's agent proves its GitHub account with (made on first use); `--add` registers it to the account as a signing key (needs `proofkin github grant admin:ssh_signing_key`) |
 | `proofkin peers usage --profile P` | Show what each peer's tasks used of P's model accounts today, this month and in the last 7 days (tasks, tokens, premium requests, cost and time), with its caps ([usage and caps](#peer-usage)) |
 | `proofkin peers caps <name-or-id> [--tasks-per-day N] [--tasks-per-month N] [--tokens-per-day N] [--tokens-per-month N] [--requests-per-day N] [--requests-per-month N] [--off] --profile P` | Show a peer's caps, set them (they replace its caps; 0 refuses all its tasks) or remove them with `--off`. A running agent applies them to the peer's next task; past a cap, its new tasks are refused and you are told |
-| `proofkin peers remove <name-or-id> --profile P` | Remove a peer |
-| `proofkin peers revoke <name-or-id> --profile P` | Drop a peer at once and tell it: its key is ignored from then on, its connections close, and its owner's feed says P dropped it |
+| `proofkin peers remove <name-or-id> --profile P` | Remove a peer. A running agent closes its connections within seconds, and the tasks it gave the peer stop ([Changes beside a running agent](#changes-beside-a-running-agent)) |
+| `proofkin peers revoke <name-or-id> --profile P` | Drop a peer at once and tell it: its key is ignored from then on, its connections close, and its owner's feed says P dropped it. If the running agent doesn't answer, the command says to restart it |
 | `proofkin peers rotate-key [--grace 24h] --profile P` | Replace P's identity key: each allowlisted peer moves its trust, with its grants, to the new key, and the old key works there until the grace period ends ([Rotating and revoking keys](#rotating-and-revoking-keys)) |
 | `proofkin peers recovery-key --out FILE --profile P` | Make P's recovery key, once, when you set P up; keep the file offline |
 | `proofkin peers revoke-key --recovery-key FILE [--profile P] <ticket-or-id>...` | Revoke the key that recovery key recovers on each named peer, from any machine with the file; `--profile` reaches them through P's own relays and lookup |
@@ -571,6 +571,20 @@ with `/ticket`.
 | `proofkin invite --list --profile P` | Show invite names, status, and expiry, not their codes |
 | `proofkin invite --revoke NAME --profile P` | Take back an invite without removing a peer that already joined |
 | `proofkin join <CODE> [--profile NAME] [--yes] [--start]` | Review a machine invite, set up a worker, and optionally start it |
+
+### Changes beside a running agent
+
+`peers own`, `machine-readings`, `github`, `ignore` and `remove` change P's saved
+allowlist, and then leave P's running agent a request that names the peer. The agent reads the
+peer's saved entry and uses it, so its next save keeps the change
+([#4420](https://github.com/mcbelton/proofkin/issues/4420)). So does `peers allow`, in its own
+words. Each of the others says what came of it:
+
+- *The running agent uses it now*: nothing is left to do.
+- *No agent is running*: the change applies when the agent next starts.
+- *The running agent didn't confirm that it uses the change*: it is saved, but the agent may
+  still use what it had. Restart it. An agent from before this does so for a peer you removed or
+  ignored, so restart it before you count on that.
 
 **LAN or VPN without internet services:** `--network local --listen <IP:PORT>` uses direct
 IP connections only (no relays, no DNS lookup); exchange tickets from running agents
@@ -964,8 +978,8 @@ now, and the machines' notes, like `proofkin machines`, say *machine readings no
 this agent: it sends only its free slots and whether it has room*. To share them with one
 such peer, tick **Share this machine's readings with it** when you add or change it in the
 Allowlist (it applies at once). Or run
-`proofkin peers machine-readings carol on --profile P`, which a running agent uses after it
-restarts; `off` stops. `peers list` says *gets this machine's readings* on such a peer, and
+`proofkin peers machine-readings carol on --profile P`, which a running agent uses within
+seconds; `off` stops. `peers list` says *gets this machine's readings* on such a peer, and
 its **Details** on the Allowlist say **Gets this machine's readings**. Allowing the peer
 again, or a key rotation,
 keeps the choice; removing the peer forgets it. Your machine limits go with the readings:

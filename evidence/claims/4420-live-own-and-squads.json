@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "OWN-SQUADS-LIVE-4420",
+      "area": "squads",
+      "claim": "proofkin peers own on and off, squad create and squad remove reach the running agent of the same profile through its peer-control-requests inbox, as peers allow does: its state, plan check, placement and topic sharing use the change once the command says so. A save by the running agent afterwards keeps the change, the command keeps what the agent saved, and changes both make at the same time are all kept.",
+      "tests": [
+        "ui::peers_own_reaches_the_running_boss_and_its_next_save_keeps_it",
+        "ui::squads_of_the_cli_reach_the_running_boss_and_its_next_save_keeps_them",
+        "ui::changes_by_the_cli_and_the_web_ui_at_the_same_time_are_all_kept"
+      ]
+    },
+    {
+      "id": "OWN-SQUADS-FILES-4420",
+      "area": "squads",
+      "claim": "A missing, half-written or invalid peers.json or squads.json never clears the running agent's peers or squads: it keeps those it has, a squad change fails and leaves an invalid file as it is, and a squad created by the command line where the file is missing is saved with the squads the agent has.",
+      "tests": ["ui::missing_and_invalid_files_never_clear_the_running_boss"]
+    },
+    {
+      "id": "OWN-SQUADS-ANSWER-4420",
+      "area": "squads",
+      "claim": "peers own, squad create and squad remove say the running agent uses the change only when it confirmed so; with no agent running they say it applies at the next start, and when the running agent doesn't confirm it, that a restart applies it.",
+      "tests": [
+        "ui::the_cli_says_when_no_running_agent_took_its_change",
+        "ui::peers_own_reaches_the_running_boss_and_its_next_save_keeps_it",
+        "ui::squads_of_the_cli_reach_the_running_boss_and_its_next_save_keeps_them"
+      ]
+    },
+    {
+      "id": "OWN-SQUADS-OWNER-ONLY-4420",
+      "area": "security",
+      "claim": "A request in the running agent's inbox names whose allowlist entry changed or that squads did, never the values: the agent reads those from the owner's saved files. A peer with every grant sets neither own nor a squad by a task, a control request or files in a folder shared with it, nor does a forged inbox request that carries them.",
+      "tests": ["ui::no_peers_request_sets_own_or_a_squad_on_the_running_boss"]
+    }
+  ]
+}

@@ -55,6 +55,7 @@ mod quota;
 mod refusals;
 mod repo_connects;
 mod repo_links;
+mod saved_changes;
 mod slots;
 mod tasks;
 mod upgrade_holds;
@@ -1433,6 +1434,9 @@ struct Inner {
     service: bool,
     endpoint: Endpoint,
     trust: Mutex<TrustStore>,
+    /// See [`Agent::trust_edit`].
+    trust_edits: Mutex<()>,
+    squads: saved_changes::Squads,
     refusals: Mutex<HashMap<EndpointId, Refusals>>,
     peers: Mutex<HashMap<EndpointId, PeerHandle>>,
     /// Peers being dialed, until the connection's handshake ends (see [`Dialing`]).
@@ -1774,6 +1778,8 @@ impl Agent {
             service: config.service,
             endpoint,
             trust: Mutex::new(config.trust),
+            trust_edits: Mutex::default(),
+            squads: saved_changes::Squads::saved_at(config.squads_path.as_deref()),
             refusals: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             dialing: Mutex::new(HashSet::new()),
@@ -2525,7 +2531,11 @@ impl Agent {
             Some(peer) => peer.addr.clone(),
             None => addr,
         };
-        self.ignore_peer(id);
+        {
+            // Not between another change's save and its use here.
+            let _edit = self.trust_edit();
+            self.ignore_peer(id);
+        }
         crate::keys::ask(&self.inner.endpoint, addr, &crate::keys::Request::Dropped)
             .await?
             .into_result()
@@ -3116,9 +3126,14 @@ impl Inner {
         match access.upgrade(&trust, &shares, &repos).await {
             Ok(upgraded) => {
                 {
+                    let _edit = self.trust_edits.lock().unwrap();
                     let mut trust = self.trust.lock().unwrap();
+                    // As saved now: the owner may have taken a mark back since.
+                    let saved = access.trust_now(&trust);
                     for id in &upgraded.own {
-                        trust.set_own(id, true);
+                        if saved.get(id).is_some_and(|peer| peer.own) {
+                            trust.set_own(id, true);
+                        }
                     }
                 }
                 // Peers that connected meanwhile learn what the checks left them: a folder
@@ -3517,6 +3532,7 @@ impl Inner {
         origin: &crate::settings_history::Origin,
         change: impl Fn(&mut TrustStore) -> Result<T>,
     ) -> Result<T> {
+        let _edit = self.trust_edits.lock().unwrap();
         let saved = self.key_profile.as_ref().map(|profile| {
             profile
                 .update_trust_from(origin, &change)
@@ -3734,13 +3750,10 @@ impl Inner {
 
     /// The owner's squads, for MCP offers that name a `#squad` (none without a squads file).
     fn squads(&self) -> crate::plan::SquadStore {
-        let Some(path) = self.squads_path.as_deref() else {
-            return crate::plan::SquadStore::default();
-        };
-        crate::plan::SquadStore::load(path).unwrap_or_else(|err| {
-            eprintln!("could not read the squads MCP offers name: {err:#}");
-            crate::plan::SquadStore::default()
-        })
+        self.squads_path
+            .as_deref()
+            .map(|path| self.squads_at(path))
+            .unwrap_or_default()
     }
 
     /// The GitHub login typed for peer `id`, which is only shown, if it is another person's

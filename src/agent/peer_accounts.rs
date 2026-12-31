@@ -340,6 +340,7 @@ impl Inner {
         };
         let settled = match profile {
             Some(profile) if changes => {
+                let _edit = self.trust_edits.lock().unwrap();
                 match profile.update_trust(|trust| Ok(settle(trust, &peer, checked, now))) {
                     Ok((settled, saved)) => {
                         self.trust.lock().unwrap().adopt(&saved, &peer);

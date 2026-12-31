@@ -379,10 +379,11 @@ team or the organization's base permission too):
 is one of my own machines or agents** in the peer's **Change…** (`own` in
 `PUT /api/trust/<id>`), marks it as yours: it gets your linked repositories' folders without a
 GitHub check, also one a check suspended, and is no longer marked as another person's. `off`
-(or unticking it) takes the mark back, and its folders are checked again. The web UI's switch
-applies at once and offers the peer its folders again; a running agent checks the peer's next
-task with the CLI's mark at once, and the peer sees a folder it gets back once it reconnects or
-the agent restarts.
+(or unticking it) takes the mark back, and its folders are checked again. Either way a running
+agent uses the mark within seconds, in plan checks, placement, topic sharing and the peer's next
+task, and tells a connected peer its folders. The command leaves the running agent a request in
+the profile's folder that names the peer only: the mark itself is read from your saved allowlist,
+so nothing a peer sends can set it, nor a squad (`proofkin squad create` works the same way).
 
 **Upgrading a fleet set up before v0.55.1.** Before v0.55.1 no peer was marked as yours, so
 v0.55.1 checked the boss a worker joined like another person's peer: with no proven GitHub

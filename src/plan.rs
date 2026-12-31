@@ -208,20 +208,42 @@ pub struct SquadStore {
 
 impl SquadStore {
     pub fn load(path: &Path) -> Result<Self> {
+        Ok(Self::read(path)?.unwrap_or_default())
+    }
+
+    /// The squads saved at `path`; None when there is no such file.
+    pub fn read(path: &Path) -> Result<Option<Self>> {
         if !path.is_file() {
-            return Ok(Self::default());
+            return Ok(None);
         }
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        serde_json::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("parsing {}", path.display()))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        crate::store::write_atomic(path, &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Loads, changes and saves the squads under their file's lock, so the command line and a
+    /// running agent don't undo each other's changes (#4420). Without the file, `missing` is
+    /// what is changed; one that can't be read is left as it is, with an error. A change that
+    /// changes nothing writes nothing. Returns the result and the squads as saved.
+    pub fn update<T>(
+        path: &Path,
+        missing: impl FnOnce() -> Self,
+        change: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, Self)> {
+        let _lock = crate::store::FileLock::acquire(path)?;
+        let saved = Self::read(path)?;
+        let mut squads = saved.clone().unwrap_or_else(missing);
+        let out = change(&mut squads)?;
+        if squads != saved.unwrap_or_default() {
+            squads.save(path)?;
         }
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)
-            .with_context(|| format!("writing {}", path.display()))
+        Ok((out, squads))
     }
 
     /// Whether `name` may name a new squad: a valid name, and not the built-in `any`.

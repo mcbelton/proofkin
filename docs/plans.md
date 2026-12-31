@@ -12,6 +12,11 @@ proofkin squad list --profile boss
 proofkin squad remove qa --profile boss
 ```
 
+`squad create` and `squad remove` reach the profile's running agent within seconds, as a squad
+saved in the web UI does: its page, plan checks, placement and topic sharing use the change. The
+command says so. If no agent runs, the change applies at its next start; if the running agent
+doesn't confirm it (one from before this did), restart it to apply it.
+
 A plan is a text file with one step per line (`//` starts a comment):
 
 ```text

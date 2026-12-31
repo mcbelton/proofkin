@@ -489,7 +489,7 @@ impl TeamRunner {
 
     fn kit(&self, agent: &Agent) -> Kit {
         Kit {
-            squads: SquadStore::load(&self.profile.squads_path()).unwrap_or_default(),
+            squads: agent.squads(&self.profile),
             kb: self.profile.knowledge(),
             skills: self.profile.skills(),
             recipients: self.recipients(agent),
@@ -504,7 +504,7 @@ impl TeamRunner {
     /// The peers of other people that `plan` runs on, with the profile's squads now (see
     /// [`Recipients::others_peers`]).
     pub fn others_peers(&self, agent: &Agent, plan: &Plan) -> Vec<String> {
-        let squads = SquadStore::load(&self.profile.squads_path()).unwrap_or_default();
+        let squads = agent.squads(&self.profile);
         self.recipients(agent).others_peers(&plan.steps, &squads)
     }
 
@@ -518,7 +518,7 @@ impl TeamRunner {
         request: &TeamRequest,
         requester: EndpointId,
     ) -> String {
-        let squads = SquadStore::load(&self.profile.squads_path()).unwrap_or_default();
+        let squads = agent.squads(&self.profile);
         let skills = self.profile.skills().list();
         plan_prompt(task, request, requester, &agent.peers(), &squads, &skills)
     }
