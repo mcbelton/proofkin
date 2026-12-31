@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "UI-CARD-TAB-BROWSER-4825",
+      "area": "ui",
+      "claim": "In a real browser, Tab and Shift+Tab go through a plan's card in Tasks (issue #4825) that has more steps than fit, in the order they run and to each step's Move…. Each stop is scrolled into view, with its focus ring clear of the card's edges and of what fades there. The focused step's own lines reach the steps it is joined to and no other. Enter on Move… opens the Move dialog, Escape gives the focus back, and Enter on a step shows that step.",
+      "live": [
+        {
+          "check": "e2e/tests/plan-card.spec.mjs Tab goes through*",
+          "needs": "PROOFKIN_UX_CHECK"
+        }
+      ]
+    }
+  ]
+}

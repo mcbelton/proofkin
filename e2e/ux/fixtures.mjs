@@ -115,10 +115,9 @@ function cardPlanTasks(now) {
   }));
 }
 
-/** Adds CARD_PLAN to the tasks `page` reads of its agent, and loads the page again, as it is open
- * already. What the page reads later is only what changed, which leaves the plan as it is. */
-export async function serveCardPlan(page) {
-  const tasks = cardPlanTasks(Date.now());
+/** Adds `tasks` to those `page` reads of its agent from its next load on. What the page reads later
+ * is only what changed, which leaves them as they are. */
+export async function serveTasks(page, tasks) {
   await page.route((url) => url.pathname === "/api/state", async (route) => {
     const response = await route.fetch();
     if (response.status() !== 200) return route.fulfill({ response });
@@ -127,6 +126,12 @@ export async function serveCardPlan(page) {
     for (const list of ["tasks", "items"]) if (Array.isArray(json[list])) json[list] = [...json[list], ...tasks];
     return route.fulfill({ response, json });
   });
+}
+
+/** Adds CARD_PLAN to the tasks `page` reads of its agent, and loads the page again, as it is open
+ * already. */
+export async function serveCardPlan(page) {
+  await serveTasks(page, cardPlanTasks(Date.now()));
   await page.reload();
   await expect(page.locator("#me-name")).toHaveText("boss");
 }

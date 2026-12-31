@@ -11,7 +11,7 @@
     {
       "id": "UI-CARD-KEYBOARD-4825",
       "area": "ui",
-      "claim": "Tab goes through the steps of a plan's card in Tasks (issue #4825) in the order they run, and to each step's actions. A focused chip has a focus ring that the card's edges leave clear when it is scrolled into view, and brings out its own lines as pointing at it does.",
+      "claim": "Tab goes through the steps of a plan's card in Tasks (issue #4825) in the order they run, and to each step's actions. Each step it comes to is scrolled wholly into view, also where the browser would leave it partly out, with a focus ring that the card's edges leave clear, and brings out its own lines as pointing at it does. An update that makes the card again leaves it where the person scrolled it since, and a press of the pointer scrolls nothing.",
       "tests": [
         "ui::tab_goes_through_a_plans_card_in_the_order_its_steps_run"
       ]

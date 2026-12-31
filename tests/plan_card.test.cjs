@@ -125,7 +125,9 @@ function narrowForm() {
 /// Tasks on the whole page, laid out as the row of ui/app.css lays out chips, or as its list where
 /// the card is narrow: `width` is each card's width, until `resize` gives them another, and every
 /// card is 200 px under the one before in a view 900 px tall. `tasks` is the agent's. Of what it
-/// gives, `tall` holds a chip's height by plan and step ("7:build"), 28 px where it has none;
+/// gives, `tall` and `wide` hold a chip's height and width by plan and step ("7:build"), 28 px and
+/// as wide as its name where they have none; `under` has the steps whose Move… is under the chip,
+/// not beside it;
 /// `frame()` is a frame of the browser's: it tells the page's observers what got another size,
 /// what came into view and what left it; `log` has each size read and each write of a drawing or
 /// a scroll.
@@ -136,16 +138,31 @@ async function linesPage(tasks, { width = 700, runLinks = [] } = {}) {
   const narrow = narrowForm();
   const isList = () => width <= narrow.max && narrow.css(".plan-graph")["flex-direction"] === "column";
   const [across, along] = row.gap.split(" ").map(parseFloat).reverse();
-  const tall = new Map();
+  const [tall, wide] = [new Map(), new Map()];
+  const under = new Set();
   const log = [];
   const view = { top: 0 };
 
   const graphs = () => document.querySelectorAll("#task-list .plan-graph");
   const planOf = (graph) => graph.closest(".plan-group").getAttribute("data-plan");
-  const partSize = (graph, part) => ({
-    width: 60 + 8 * part.dataset.step.length,
-    height: tall.get(`${planOf(graph)}:${part.dataset.step}`) ?? 28,
-  });
+  /// The size of a step, with its Move… if it has one: `chip` is then the chip's own box in it.
+  const partSize = (graph, part) => {
+    const key = `${planOf(graph)}:${part.dataset.step}`;
+    const own = { width: wide.get(key) ?? 60 + 8 * part.dataset.step.length, height: tall.get(key) ?? 28 };
+    const button = part.querySelector(".chip-move");
+    if (!button) return own;
+    const [w, h, gap] = [56, 28, parseFloat(cssOf(".step-chip-move").gap)];
+    if (isList()) own.width = width - 8 - gap - w;
+    if (under.has(key)) {
+      return { width: Math.max(own.width, w), height: own.height + gap + h, chip: { left: 0, top: 0, ...own } };
+    }
+    const height = Math.max(own.height, h);
+    return { width: own.width + gap + w, height, chip: { left: 0, top: (height - own.height) / 2, ...own } };
+  };
+  const place = (at, part, { chip, ...size }, left, top) => {
+    at.set(part, { left, top, ...size });
+    if (chip) at.set(part.querySelector(".step-chip"), { ...chip, left: left + chip.left, top: top + chip.top });
+  };
   /// Where the columns and chips of `graph` are in it, and how wide they are together.
   const placed = (graph) => {
     const at = new Map();
@@ -154,9 +171,9 @@ async function linesPage(tasks, { width = 700, runLinks = [] } = {}) {
       for (const col of graph.children) {
         const from = y;
         for (const part of col.querySelectorAll("[data-step]")) {
-          const { height } = partSize(graph, part);
-          at.set(part, { left: x, top: y, width: width - 8, height });
-          y += height + 8;
+          const size = { ...partSize(graph, part), width: width - 8 };
+          place(at, part, size, x, y);
+          y += size.height + 8;
         }
         at.set(col, { left: x, top: from, width: width - 8, height: y - 8 - from });
       }
@@ -164,17 +181,17 @@ async function linesPage(tasks, { width = 700, runLinks = [] } = {}) {
     }
     for (const col of graph.children) {
       const parts = col.querySelectorAll("[data-step]").map((part) => [part, partSize(graph, part)]);
-      const wide = Math.max(...parts.map(([, size]) => size.width));
-      if (row["flex-wrap"] !== "nowrap" && x > 4 && x + wide > width - 4) [x, y] = [4, bottom + along];
+      const colWide = Math.max(...parts.map(([, size]) => size.width));
+      if (row["flex-wrap"] !== "nowrap" && x > 4 && x + colWide > width - 4) [x, y] = [4, bottom + along];
       let top = y;
       for (const [part, size] of parts) {
-        at.set(part, { left: x, top, ...size });
+        place(at, part, size, x, top);
         top += size.height + 8;
       }
-      at.set(col, { left: x, top: y, width: wide, height: top - 8 - y });
+      at.set(col, { left: x, top: y, width: colWide, height: top - 8 - y });
       bottom = Math.max(bottom, top - 8);
-      right = Math.max(right, x + wide);
-      x += wide + across;
+      right = Math.max(right, x + colWide);
+      x += colWide + across;
     }
     return { at, wide: right + 4 };
   };
@@ -282,18 +299,37 @@ async function linesPage(tasks, { width = 700, runLinks = [] } = {}) {
     for (const g of lost) g.dispatchEvent(new whole.Event("scroll"));
     frame();
   };
-  /// Moves the focus to `node` as Tab does: the browser scrolls the card as little as shows the
-  /// step clear of the room that ui/app.css keeps at its edges.
-  const focus = (node) => {
-    const was = document.activeElement;
-    const g = node.closest(".plan-graph");
+  /// Scrolls the card as little as shows its step `part` clear of the room that ui/app.css keeps at
+  /// its edges.
+  const scrollTo = (part) => {
+    const g = part.closest(".plan-graph");
     const edge = parseFloat(row["scroll-padding-inline"]);
-    const box = placed(g).at.get(node.closest("[data-step]"));
+    const box = placed(g).at.get(part);
     const left = g._scrollLeft ?? 0;
-    node.focus();
     if (box.left < left + edge) g.scrollLeft = box.left - edge;
     else if (box.left + box.width > left + width - edge) g.scrollLeft = box.left + box.width - width + edge;
     if ((g._scrollLeft ?? 0) !== left) g.dispatchEvent(new whole.Event("scroll"));
+  };
+  Element.prototype.scrollIntoView = function scrollIntoView({ inline } = {}) {
+    if (inline === "nearest" && this.closest(".plan-graph")) scrollTo(this);
+  };
+  const { matches } = Element.prototype;
+  let byKeys = true;
+  Element.prototype.matches = function matchesFocus(selector) {
+    if (selector === ":focus-visible") return byKeys && this === document.activeElement;
+    return matches.call(this, selector);
+  };
+  /// Moves the focus to `node` as Tab does, or the pointer (`keys` false). As Chromium does, it
+  /// scrolls the card for Tab only while less than 32 px of the step show.
+  const focus = (node, { keys = true } = {}) => {
+    const was = document.activeElement === document.body ? null : document.activeElement;
+    const part = node.closest("[data-step]");
+    const g = node.closest(".plan-graph");
+    const box = placed(g).at.get(part);
+    const left = g._scrollLeft ?? 0;
+    byKeys = keys;
+    node.focus();
+    if (keys && Math.min(box.left + box.width, left + width) - Math.max(box.left, left) < 32) scrollTo(part);
     const send = (type, target, relatedTarget) => target.dispatchEvent(Object.assign(new whole.Event(type), { relatedTarget }));
     if (was?.closest(".plan-graph")) send("focusout", was, node);
     send("focusin", node, was);
@@ -315,7 +351,7 @@ async function linesPage(tasks, { width = 700, runLinks = [] } = {}) {
   frame();
   const graph = (plan) => graphs().find((g) => planOf(g) === String(plan));
   return {
-    ...whole, drawings, focus, frame, graph, graphs, inView, log, resize, sizes, tall, view, views,
+    ...whole, drawings, focus, frame, graph, graphs, inView, log, resize, sizes, tall, under, view, views, wide,
     settled: () => assert.deepEqual(whole.pageErrors.map(String), []),
     /// The agent says `task` changed.
     async update(task) {
@@ -324,13 +360,15 @@ async function linesPage(tasks, { width = 700, runLinks = [] } = {}) {
       frame();
     },
     chip: (plan, step) => graph(plan).querySelector(`[data-step="${step}"]`),
-    /// The box of each chip of plan `plan`, as its drawing sees it: from its first column's corner.
+    /// The box of each step of plan `plan`, as its drawing sees it: from its first column's corner,
+    /// with its chip's own box as `chip` if it has a Move… too.
     boxes(plan) {
       const { at } = placed(graph(plan));
       const corner = at.get(graph(plan).children[0]);
+      const boxOf = (node) => ({ ...at.get(node), left: at.get(node).left - corner.left, top: at.get(node).top - corner.top });
       return new Map(graph(plan).querySelectorAll("[data-step]").map((part) => {
-        const box = at.get(part);
-        return [part.dataset.step, { ...box, left: box.left - corner.left, top: box.top - corner.top }];
+        const chip = part.querySelector(".step-chip");
+        return [part.dataset.step, chip ? { ...boxOf(part), chip: boxOf(chip) } : boxOf(part)];
       }));
     },
     drawing: (plan) => graph(plan).querySelector("svg.plan-lines"),
@@ -361,8 +399,9 @@ function strokes(d) {
 /// The steps that path data `d` joins, as "from>to": those a pen can go between, forward along
 /// its lines, from a chip's right side to another's left. It goes on into a line that leaves its
 /// own the way it goes, not into one that crosses it.
-function joined(d, boxes) {
+function joined(d, steps) {
   const all = strokes(d);
+  const boxes = [...steps].map(([name, box]) => [name, box.chip ?? box]);
   const between = (v, a, b) => v >= Math.min(a, b) && v <= Math.max(a, b);
   const on = (p, from, to) => between(p.x, from.x, to.x) && between(p.y, from.y, to.y);
   const beside = (p, x, box) => Math.abs(p.x - x) < 0.01 && p.y > box.top && p.y < box.top + box.height;
@@ -388,13 +427,16 @@ function joined(d, boxes) {
   return [...found].sort();
 }
 
-/// Checks that no line of the drawing `svg` goes across a chip.
+/// Checks that no line of the drawing `svg` goes across a chip or its Move…, but for a chip's own
+/// lines, which go behind its own from the chip's side.
 function crossesNone(svg, boxes) {
   const lines = svg.querySelectorAll("path").flatMap((p) => strokes(p.getAttribute("d")));
   assert.ok(lines.length > 0);
   for (const { from, to, by } of lines) {
     for (const [a, b] of by ? [[from, by], [by, to]] : [[from, to]]) {
       for (const [name, box] of boxes) {
+        const { left, top, width, height } = box.chip ?? box;
+        if (a.y === b.y && a.y === top + height / 2 && Math.min(a.x, b.x) >= left + width) continue;
         const over = Math.max(a.x, b.x) > box.left + 0.5 && Math.min(a.x, b.x) < box.left + box.width - 0.5
           && Math.max(a.y, b.y) > box.top + 0.5 && Math.min(a.y, b.y) < box.top + box.height - 0.5;
         assert.ok(!over, `the line ${JSON.stringify([a, b])} goes across ${name}`);
@@ -531,7 +573,19 @@ const cases = {
     on.tall.delete("7:far");
     on.frame();
     assert.deepEqual(check("one line again"), before);
-    return "a chip that grows to three lines moves its lines, and none goes across a chip";
+
+    // A step's lines join its chip, whose middle isn't the step's while its Move… is under it.
+    on.under.add("7:near").add("7:far");
+    on.frame();
+    const under = check("Move… under two chips").flatMap(strokes);
+    for (const step of ["near", "far"]) {
+      const { height, chip } = on.boxes(7).get(step);
+      const middle = chip.top + chip.height / 2;
+      assert.notEqual(middle, chip.top + height / 2);
+      assert.ok(under.some((l) => l.to.x === chip.left && l.to.y === middle), `into ${step}`);
+      assert.ok(under.some((l) => l.from.x === chip.left + chip.width && l.from.y === middle), `out of ${step}`);
+    }
+    return "a chip that grows to three lines moves its lines, which join the chip itself, and none goes across a chip";
   },
 
   async point() {
@@ -659,18 +713,20 @@ const cases = {
 
   async keyboard() {
     const steps = { ...FAN, pack: ["waiting", "ship"], check: ["waiting", "pack"], tell: ["waiting", "check"] };
-    const on = await linesPage(planTasks(7, steps), { width: 500 });
-    const graph = () => on.graph(7);
-    const stops = () => graph().querySelectorAll("button, a, [tabindex]").filter((n) => n.getAttribute("tabindex") !== "-1");
+    const nine = Array.from({ length: 9 }, (_, i) => `step${i + 1}`);
+    const chain = Object.fromEntries(nine.map((name, i) => [name, [i < 8 ? "done" : "running", ...(i ? [nine[i - 1]] : [])]]));
+    const on = await linesPage([...planTasks(7, steps), ...planTasks(8, chain)], { width: 500 });
+    const graph = (plan = 7) => on.graph(plan);
+    const stops = (plan = 7) => graph(plan).querySelectorAll("button, a, [tabindex]").filter((n) => n.getAttribute("tabindex") !== "-1");
     const stepOf = (node) => node.closest("[data-step]").getAttribute("data-step");
     const every = Object.values(joins(on.drawing(7), on.boxes(7))).flat();
     /// Checks that `step` is in view with its ring, 4 px around it, clear of the card's edges and
     /// of the 24 px that fade where there is more.
-    const clear = (step) => {
-      const [box, card] = [on.chip(7, step).getBoundingClientRect(), graph().getBoundingClientRect()];
-      const room = (more) => (graph().classList.contains(more) ? 28 : 4);
+    const clear = (step, plan = 7) => {
+      const [box, card] = [on.chip(plan, step).getBoundingClientRect(), graph(plan).getBoundingClientRect()];
+      const room = (more) => (graph(plan).classList.contains(more) ? 28 : 4);
       assert.ok(box.left - card.left >= room("more-left") && card.right - box.right >= room("more-right"),
-        `${step} is ${box.left - card.left} px from the left and ${card.right - box.right} px from the right: ${graph().className}`);
+        `${step} is ${box.left - card.left} px from the left and ${card.right - box.right} px from the right: ${graph(plan).className}`);
     };
     const reached = [];
     for (const stop of stops()) {
@@ -695,6 +751,44 @@ const cases = {
     assert.equal(stepOf(on.document.activeElement), "tell");
     assert.equal(graph().scrollLeft, at);
     clear("tell");
+
+    // A step before it gets wider, as when its review shows: the one with the focus stays in view.
+    on.wide.set("7:build", 300);
+    on.frame();
+    clear("tell");
+    // One after the focused step does: the card stays where the person scrolled it.
+    on.focus(stops()[0]);
+    graph().scrollLeft = 200;
+    graph().dispatchEvent(new on.Event("scroll"));
+    on.wide.set("7:tell", 200);
+    on.frame();
+    assert.equal(graph().scrollLeft, 200);
+    on.focus(stops().at(-1));
+
+    // The person scrolls away from the step with the focus: an update that makes the card again
+    // gives the focus back, from no other element, and leaves the card there.
+    graph().scrollLeft = 0;
+    graph().dispatchEvent(new on.Event("scroll"));
+    const was = graph();
+    await on.update({ ...planTasks(7, steps)[0], status: "running", progress: { text: "Reading the code", since_ms: 5 } });
+    assert.ok(graph() !== was && on.document.activeElement === stops().at(-1), "made again, with the focus");
+    stops().at(-1).dispatchEvent(Object.assign(new on.Event("focusin"), { relatedTarget: null }));
+    assert.equal(graph().scrollLeft, 0);
+
+    // Wide chips, there and back: Chromium leaves one where it is once 32 px of it show.
+    for (const name of nine) on.wide.set(`8:${name}`, 247);
+    for (const wide of [897, 717]) {
+      on.resize(wide);
+      for (const stop of [...stops(8), ...stops(8).reverse()]) {
+        on.focus(stop);
+        clear(stepOf(stop), 8);
+      }
+    }
+    // A press of the pointer moves nothing from under it.
+    const at8 = graph(8).scrollLeft;
+    const cut = stops(8).find((n) => on.chip(8, stepOf(n)).getBoundingClientRect().right > graph(8).getBoundingClientRect().right);
+    on.focus(cut, { keys: false });
+    assert.equal(graph(8).scrollLeft, at8);
 
     // A chip shows its step, and its Move… asks where to. Each is a button, so Enter and Space
     // press it.
@@ -751,6 +845,13 @@ const cases = {
       [`s${i}`, [i < 3 ? "done" : i < 5 ? "running" : "waiting", ...(i > 2 ? [`s${i - 3}`, `s${i - 2}`] : [])]]));
     const plans = Array.from({ length: 50 }, (_, i) => planTasks(i + 1, steps));
     const on = await linesPage(plans.flat());
+    // The page as it opens, its lines drawn, keeps the performance check's limit on elements.
+    on.frame();
+    assert.ok(on.graphs().some((g) => g.querySelector("svg.plan-lines")));
+    const { limit } = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "e2e", "perf", "budgets.json"), "utf8"))
+      .budgets.find((b) => b.id === "elements");
+    const elements = on.document.getElementsByTagName("*").length;
+    assert.ok(elements <= limit, `${elements} elements, of at most ${limit}`);
     // Show more draws the group's next cards, watched as the first are.
     for (let more; (more = on.$("#task-list .window-more:not([hidden])"));) more.click();
     await on.settle();

@@ -192,8 +192,9 @@ and gives:
 
 `planLayout.cardLines(graph, boxes)` takes what `cardGraph` gave and each chip's box by step name
 (a `Map` or an object): `{ left, top, width, height }` in CSS pixels, all measured from one
-corner, such as the drawing's. A box is all that a line must not cross, so where a chip has a
-**Move…** button beside it, give the box of both. It gives:
+corner, such as the drawing's. A box is all that other steps' lines must not cross, so where a chip
+has a **Move…** button beside or under it, give the box of both, with the chip's own box in it as
+`chip`: the step's lines leave and enter the chip, and pass behind the button. It gives:
 
 - `connections`: the links in the same order, each with its `points`, `[{ x, y, r }]`: straight
   lines across and down, `r` the radius of the corner there (0 at the ends). `points` is `null`

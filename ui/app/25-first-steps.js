@@ -3738,9 +3738,9 @@ function taskCardsPrune(tasks, plans) {
 /** What the cards' lines go by: `byPlan`, for each plan's card, its `graph` (planLayout.cardGraph)
  * and what that was read from (`says`); the list element `made` last for it and the one `watched`
  * now; whether that is in view (`seen`); its drawing (`svg`) with the sizes and the `lines` it is
- * of; how wide the card is (`room`), whether it is so narrow that ui/app.css makes its steps a
- * `list`, without lines, and how far its row is scrolled (`left`). `pointed` and `focused` are the
- * chip under the pointer and the one with the focus, { of, step } each. */
+ * of; its steps' `boxes`; how wide the card is (`room`), whether it is so narrow that ui/app.css
+ * makes its steps a `list`, without lines, and how far its row is scrolled (`left`). `pointed` and
+ * `focused` are the chip under the pointer and the one with the focus, { of, step } each. */
 function planLines() {
   planLines.state ??= { byPlan: new Map(), pointed: null, focused: null, view: null, sizes: null, asked: false };
   return planLines.state;
@@ -3874,10 +3874,13 @@ function planLinesSeen(entries) {
 
 /** Draws the lines of `cards` whose steps, their states or their sizes changed, and scrolls each
  * card to a step that started, else to where it was. The step with the focus stays in view: none
- * that starts scrolls it away, and a card that got another width shows it. A list has no lines, and
- * keeps its row's scroll for when it is one again. Every size is read before any is changed. */
+ * that starts scrolls it away, and it is shown again once the card got another width or its own
+ * place in the row changed, as when a step before it grew. A list has no lines, and keeps its row's
+ * scroll for when it is one again. Every size is read before any is changed. */
 function planLinesDraw(cards) {
   const half = (v) => Math.round(v * 2) / 2;
+  const boxOf = (box, from) => (
+    { left: half(box.left - from.left), top: half(box.top - from.top), width: half(box.width), height: half(box.height) });
   const read = [];
   for (const of of cards) {
     const [corner] = of.watched.children;
@@ -3887,10 +3890,11 @@ function planLinesDraw(cards) {
     const boxes = new Map();
     for (const part of of.watched.querySelectorAll("[data-step]")) {
       const id = part.getAttribute("data-step");
-      const box = part.getBoundingClientRect();
-      if (!boxes.has(id)) {
-        boxes.set(id, { left: half(box.left - from.left), top: half(box.top - from.top), width: half(box.width), height: half(box.height) });
-      }
+      if (boxes.has(id)) continue;
+      const box = boxOf(part.getBoundingClientRect(), from);
+      // Beside its Move…, or over it, the chip has a box of its own, which its lines join.
+      const chip = part.querySelector(".step-chip");
+      boxes.set(id, chip ? { ...box, chip: boxOf(chip.getBoundingClientRect(), from) } : box);
     }
     const left = of.watched.scrollLeft;
     const start = from.left - of.watched.getBoundingClientRect().left + left;
@@ -3899,6 +3903,8 @@ function planLinesDraw(cards) {
   for (const { of, corner, boxes, left, start, room } of read) {
     const sizes = JSON.stringify([...boxes]);
     const fresh = of.drawn !== of.says || of.sizes !== sizes;
+    const before = of.boxes;
+    of.boxes = boxes;
     if (fresh) {
       const all = [...boxes.values()];
       Object.assign(of, {
@@ -3918,7 +3924,11 @@ function planLinesDraw(cards) {
       continue;
     }
     const focused = document.activeElement?.closest?.("[data-step]");
-    if (focused && of.watched.contains(focused)) of.reveal = resized ? focused.getAttribute("data-step") : null;
+    if (focused && of.watched.contains(focused)) {
+      const id = focused.getAttribute("data-step");
+      const [was, is] = [before?.get(id), boxes.get(id)];
+      of.reveal = resized || was?.left !== is?.left || was?.width !== is?.width ? id : null;
+    }
     // The row's end has the room its start has.
     of.most = Math.max(0, start + of.width + start - room);
     let to = Math.min(of.left, of.most);
@@ -3962,12 +3972,17 @@ function planLinesPaint(of, fresh) {
     .map(([name, d]) => svgNode("path", { class: `plan-line ${name}`, d })));
 }
 
-/** The pointer or the focus came to a chip or left it. */
+/** The pointer or the focus came to a chip or left it. A step that the keyboard comes to is scrolled
+ * wholly into view: Chromium leaves one where it is once 32 px of it show. Not when the focus comes
+ * from no other element, as when a card made again has it back: the person may have scrolled since. */
 function planLinesPoint(e) {
   const own = planLines();
   const by = e.type.startsWith("pointer") ? "pointed" : "focused";
   const part = (e.type.endsWith("out") ? e.relatedTarget : e.target)?.closest?.("[data-step]");
   const of = part?.closest(".plan-graph")?.planLines ?? null;
+  if (of && e.type === "focusin" && e.relatedTarget && e.target.matches(":focus-visible")) {
+    part.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
   const step = of && part.getAttribute("data-step");
   const was = own[by];
   if ((was?.of ?? null) === of && (was?.step ?? null) === step) return;

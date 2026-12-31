@@ -822,7 +822,7 @@ const planLayout = (() => {
         const rule = free.find((r) => !r.first.to.includes(r.to)) ?? free[0];
         if (rule) {
           const { to, then } = rule;
-          const by = Math.min(LINES.port, (to.bottom - to.top) / 4);
+          const by = Math.min(LINES.port, to.tall / 4);
           to.in += mean(then.from.map((n) => n.out)) < to.in ? -by : by;
           to.moved = true;
           return null;
@@ -859,19 +859,26 @@ const planLayout = (() => {
     for (const net of order) net.x = (left + right) / 2 + (net.lane - (lanes - 1) / 2) * apart;
   }
 
+  const isBox = (b) => [b?.left, b?.top, b?.width, b?.height].every(Number.isFinite) && b.width > 0 && b.height > 0;
+
   /// The chips of card `graph` that `boxes` has a size for, by step name, and the columns they
-  /// make: each its chips top to bottom, where it starts and ends, and the lines that pass it.
+  /// make: each its chips top to bottom, where it starts and ends, and the lines that pass it. A
+  /// chip's sides are its whole box's; lines leave it at `end` and enter it at `start`, where it
+  /// is `tall` high.
   function readChips(graph, boxes) {
     const chips = new Map();
     const columns = [];
     for (const names of graph.columns) {
       const own = [];
       for (const id of names) {
-        const { left, top, width, height } = choiceOf(boxes, id) ?? {};
-        if (![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) continue;
-        const middle = top + height / 2;
+        const box = choiceOf(boxes, id);
+        if (!isBox(box)) continue;
+        const { left, top, width, height } = box;
+        const joins = isBox(box.chip) ? box.chip : box;
+        const middle = joins.top + joins.height / 2;
         const chip = {
           chip: true, col: columns.length, left, right: left + width, top, bottom: top + height, in: middle, out: middle,
+          start: joins.left, end: joins.left + joins.width, tall: joins.height,
         };
         chips.set(id, chip);
         own.push(chip);
@@ -921,7 +928,8 @@ const planLayout = (() => {
   }
 
   /// The lines between the chips of card `graph` (cardGraph's). `boxes` (a Map or an object, by
-  /// step name) has each chip's { left, top, width, height } in CSS pixels, all from one corner.
+  /// step name) has each chip's { left, top, width, height } in CSS pixels, all from one corner,
+  /// with the box its lines join as `chip` where that is only a part of it.
   /// A line leaves a chip's right side, turns in the gaps between columns and enters the next
   /// chip's left side; past a column it goes between its chips, or over or under them. Lines
   /// from one step or to one step share their way. What it gives is in docs/plan-layout.md.
@@ -966,12 +974,12 @@ const planLayout = (() => {
     const connections = graph.links.map((l, k) => {
       const way = ways[k];
       if (!way) return { ...l, points: null };
-      const points = [[way[0].right, way[0].out]];
+      const points = [[way[0].end, way[0].out]];
       for (let i = 0; i + 1 < way.length; i += 1) {
         const { x } = netOf.get(way[i]);
         if (x !== null) points.push([x, way[i].out], [x, way[i + 1].in]);
       }
-      points.push([way.at(-1).left, way.at(-1).in]);
+      points.push([way.at(-1).start, way.at(-1).in]);
       return { ...l, points: rounded(simplify(points), corner) };
     });
     const ys = [
