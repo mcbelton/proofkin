@@ -158,6 +158,7 @@ fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
         note: None,
         pull: None,
         built_on: None,
+        repo: None,
     };
     plan_ends(alice, web, n, state);
 }

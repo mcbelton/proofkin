@@ -477,7 +477,7 @@ pub(super) fn rejoin(
             let report = clock.clone().reporting(report);
             match stop {
                 Some((Some(pauses), hand_over)) => {
-                    pausing_rounds(delegation, pauses, step, report, hand_over)
+                    pausing_rounds(delegation, pauses, step, clock, report, hand_over)
                 }
                 Some((None, stop)) => Box::pin(delegation.stopping(stop).finish(report)),
                 None => Box::pin(delegation.finish(report)),
@@ -603,17 +603,23 @@ pub(super) async fn within_pauses<T>(
 /// A pull request step's delegated work, whose peer makes no round and doesn't merge while
 /// the plan or the step is paused (see [`crate::agent::Delegation::pause_with`]), and is told
 /// to stop it, handing on a round in progress, once `hand_over` fires (see
-/// [`crate::agent::Delegation::stopping`]).
+/// [`crate::agent::Delegation::stopping`]). Its peer hears what is left of its timeout on
+/// `clock`, so that a round there ends before it with its edits kept (#4664).
 pub(super) fn pausing_rounds(
     delegation: crate::agent::Delegation,
     pauses: &RunPauses,
     step: &str,
+    clock: &StepClock,
     progress: impl FnMut(Progress) + Send + 'static,
     hand_over: tokio::sync::mpsc::UnboundedReceiver<bool>,
 ) -> Work {
     let (held, forward) = pauses.hold_flag(step);
     delegation.record_review_decisions(pauses);
-    let delegation = delegation.pause_with(held).stopping(hand_over);
+    let clock = clock.clone();
+    let delegation = delegation
+        .pause_with(held)
+        .ending_within(move || clock.time_left())
+        .stopping(hand_over);
     Box::pin(async move {
         tokio::select! {
             result = delegation.finish(progress) => result,
@@ -1152,6 +1158,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let w = |name: &str| Target::Peer(name.into());
         let mut states = BTreeMap::new();

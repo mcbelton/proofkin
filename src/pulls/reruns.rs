@@ -11,6 +11,9 @@
 //! workflows one each. Once GitHub reports the re-run, it counts as any check run does. A
 //! re-run cancelled again, a job GitHub refused to re-run and a check that isn't a GitHub
 //! Actions job wait for a person.
+//!
+//! The re-run of a head's failed jobs whose failures look unrelated to the change is saved the
+//! same way ([`UnrelatedRerun`]).
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -77,6 +80,184 @@ impl Saved {
             check.short(),
             BASE64URL_NOPAD.encode(&json)
         )
+    }
+}
+
+/// How the last line of the comment that saves an [`UnrelatedRerun`] starts.
+const UNRELATED_MARKER: &str = "<!-- proofkin-unrelated-rerun: ";
+
+/// How many tests a card or the feed names of a re-run; its comment names them all.
+const NOTED_TESTS: usize = 10;
+
+/// The one re-run of a head's failed jobs whose failures look unrelated to the pull request's
+/// change (#4664). Its step saves it in the last line of a comment before it asks GitHub, and
+/// edits that comment with what came of it, so a restart neither re-runs the head again nor
+/// comments twice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnrelatedRerun {
+    pub(crate) head: String,
+    pub(crate) jobs: Vec<UnrelatedJob>,
+    pub(crate) tests: Vec<UnrelatedFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outcome: Option<Outcome>,
+}
+
+/// A failed job of an [`UnrelatedRerun`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnrelatedJob {
+    /// The check's name as shown, and the hash of the one GitHub gives it.
+    pub(crate) check: String,
+    pub(crate) name_hash: String,
+    pub(crate) run: NonZeroU64,
+    pub(crate) job: NonZeroU64,
+    /// The attempt of the run it failed in.
+    pub(crate) attempt: u64,
+    /// The job that re-ran it and passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) again: Option<NonZeroU64>,
+}
+
+/// A test that failed in job `job` of an [`UnrelatedRerun`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnrelatedFailure {
+    pub(crate) id: String,
+    pub(crate) timed_out: bool,
+    pub(crate) job: NonZeroU64,
+}
+
+/// What came of an [`UnrelatedRerun`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    /// GitHub didn't re-run the jobs.
+    NotStarted,
+    Passed,
+    Failed,
+}
+
+impl UnrelatedRerun {
+    /// The re-run the step's comment `body` saves, in its last line.
+    pub(crate) fn from_comment(body: &str) -> Option<Self> {
+        let encoded = body
+            .lines()
+            .last()?
+            .strip_prefix(UNRELATED_MARKER)?
+            .strip_suffix(" -->")?;
+        let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
+        let saved: Self = serde_json::from_slice(&bytes).ok()?;
+        let hex = |text: &str| text.bytes().all(|b| b.is_ascii_hexdigit());
+        let commit = matches!(saved.head.len(), 40 | 64) && hex(&saved.head);
+        let jobs = !saved.jobs.is_empty()
+            && saved.jobs.iter().all(|job| {
+                !job.check.trim().is_empty()
+                    && !job.check.contains(|c: char| c.is_control() || c == '`')
+                    && job.name_hash.len() == 64
+                    && hex(&job.name_hash)
+            });
+        let tests = !saved.tests.is_empty()
+            && saved.tests.iter().all(|test| {
+                crate::fix_main::test_id(&test.id) && saved.jobs.iter().any(|j| j.job == test.job)
+            });
+        (commit && jobs && tests).then_some(saved)
+    }
+
+    /// The step's comment on the pull request, of repository `slug` on `host`: what it re-ran
+    /// and what came of it, which it saves in its last line.
+    pub(crate) fn comment(&self, host: &str, slug: &str) -> String {
+        let head = self.head.get(..7).unwrap_or(&self.head);
+        let names: Vec<String> = self.jobs.iter().map(|j| format!("`{}`", j.check)).collect();
+        let names = names.join(", ");
+        let unrelated = "only on tests that look unrelated to this pull request's change and \
+                         that main passes";
+        let text = match self.outcome {
+            None => format!(
+                "Re-running {names} once on `{head}`: it failed {unrelated}. This uses no CI fix."
+            ),
+            Some(Outcome::Passed) => format!(
+                "Flaky tests on `{head}`: each failed, then passed when its job ran again on the \
+                 same commit. This used no CI fix."
+            ),
+            Some(Outcome::Failed) => format!(
+                "Re-ran {names} once on `{head}`: it had failed {unrelated}. It failed again, so \
+                 a CI fix looks at the logs of both runs."
+            ),
+            Some(Outcome::NotStarted) => format!(
+                "{names} failed on `{head}` {unrelated}, but GitHub didn't re-run it, so a CI \
+                 fix looks at it."
+            ),
+        };
+        let tests: Vec<String> = self
+            .tests
+            .iter()
+            .map(|test| self.line(test, host, slug))
+            .collect();
+        let json = serde_json::to_vec(self).expect("a re-run serializes");
+        format!(
+            "{text}\n\n{}\n\n{UNRELATED_MARKER}{} -->",
+            tests.join("\n"),
+            BASE64URL_NOPAD.encode(&json)
+        )
+    }
+
+    /// The comment's line of `test`, with a link to each of its runs.
+    fn line(&self, test: &UnrelatedFailure, host: &str, slug: &str) -> String {
+        let how = if test.timed_out {
+            "timed out"
+        } else {
+            "failed"
+        };
+        let mut line = format!("- `{}` {how}", test.id);
+        if let Some(job) = self.jobs.iter().find(|j| j.job == test.job) {
+            line = format!(
+                "{line} in [`{}`]({})",
+                job.check,
+                job.url(host, slug, job.job)
+            );
+            if let Some(again) = job.again {
+                let passed = job.url(host, slug, again);
+                line = format!("{line} and passed in [its re-run]({passed})");
+            }
+        }
+        line
+    }
+
+    /// What the step's card and the feed say of each job that passed when it ran again: both
+    /// runs before the tests, since a long line is cut.
+    pub(crate) fn flaky_notes(&self, host: &str, slug: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        for job in &self.jobs {
+            let Some(again) = job.again else { continue };
+            let tests: Vec<_> = self.tests.iter().filter(|t| t.job == job.job).collect();
+            if tests.is_empty() {
+                continue;
+            }
+            let mut names: Vec<String> = tests
+                .iter()
+                .take(NOTED_TESTS)
+                .map(|test| {
+                    let how = if test.timed_out { " (timed out)" } else { "" };
+                    format!("`{}`{how}", test.id)
+                })
+                .collect();
+            if tests.len() > NOTED_TESTS {
+                names.push(format!("{} more", tests.len() - NOTED_TESTS));
+            }
+            notes.push(format!(
+                "`{}` passed when it ran again, so no CI fix was used (failed run {} and passing \
+                 run {} of the same commit); flaky: {}",
+                job.check,
+                job.url(host, slug, job.job),
+                job.url(host, slug, again),
+                names.join(", ")
+            ));
+        }
+        notes
+    }
+}
+
+impl UnrelatedJob {
+    fn url(&self, host: &str, slug: &str, job: NonZeroU64) -> String {
+        format!("https://{host}/{slug}/actions/runs/{}/job/{job}", self.run)
     }
 }
 
@@ -489,5 +670,62 @@ mod tests {
             ..direct
         };
         assert_eq!(reruns.next(&unknown, false, true), rerun(51, 950));
+    }
+
+    /// Issue #4664: the comment of a head's re-run of failures that look unrelated names each
+    /// test with its failed and its passing run once it passed, and saves the re-run in its last
+    /// line, which a restarted step reads back. A record whose head isn't a commit, whose test
+    /// isn't a test id, or whose job's name would leave its code span saves nothing.
+    #[test]
+    fn an_unrelated_re_runs_comment_names_the_flaky_tests_and_saves_the_re_run() {
+        let mut rerun = UnrelatedRerun {
+            head: HEAD.to_owned(),
+            jobs: vec![UnrelatedJob {
+                check: "test".to_owned(),
+                name_hash: "b".repeat(64),
+                run: id(42),
+                job: id(713),
+                attempt: 1,
+                again: None,
+            }],
+            tests: vec![UnrelatedFailure {
+                id: "ui::page_loads".to_owned(),
+                timed_out: true,
+                job: id(713),
+            }],
+            outcome: None,
+        };
+        let failed = "https://github.com/acme/app/actions/runs/42/job/713";
+        let passed = "https://github.com/acme/app/actions/runs/42/job/714";
+        let comment = |rerun: &UnrelatedRerun| rerun.comment("github.com", "acme/app");
+        let body = comment(&rerun);
+        let line = format!("- `ui::page_loads` timed out in [`test`]({failed})\n");
+        assert!(body.contains(&line), "{body}");
+        assert_eq!(UnrelatedRerun::from_comment(&body), Some(rerun.clone()));
+        assert_eq!(UnrelatedRerun::from_comment(&format!("{body}\nmore")), None);
+
+        rerun.outcome = Some(Outcome::Passed);
+        rerun.jobs[0].again = Some(id(714));
+        let body = comment(&rerun);
+        assert!(body.starts_with("Flaky tests on `d38eed2`"), "{body}");
+        let both = format!("({failed}) and passed in [its re-run]({passed})");
+        assert!(body.contains(&both), "{body}");
+        assert_eq!(UnrelatedRerun::from_comment(&body), Some(rerun.clone()));
+        let notes = rerun.flaky_notes("github.com", "acme/app");
+        assert_eq!(notes.len(), 1);
+        for part in ["`ui::page_loads` (timed out)", failed, passed] {
+            assert!(notes[0].contains(part), "{notes:?}");
+        }
+
+        let refused = |change: &dyn Fn(&mut UnrelatedRerun)| {
+            let mut changed = rerun.clone();
+            change(&mut changed);
+            assert_eq!(UnrelatedRerun::from_comment(&comment(&changed)), None);
+        };
+        refused(&|rerun| "main".clone_into(&mut rerun.head));
+        refused(&|rerun| "a` @team".clone_into(&mut rerun.tests[0].id));
+        refused(&|rerun| rerun.tests[0].job = id(9));
+        refused(&|rerun| "a` @team".clone_into(&mut rerun.jobs[0].check));
+        refused(&|rerun| rerun.jobs.clear());
     }
 }

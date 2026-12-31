@@ -26,10 +26,12 @@ use proofkin::plan::{
     NamedWorkItem, Plan, RunContext, SquadStore, StepState, merge_queue, run_plan_with,
 };
 use proofkin::profile::{CopilotAuth, PlanMerge};
+use proofkin::project::StepRepo;
 use proofkin::pulls::merge_rules::MergeRules;
 use proofkin::pulls::{
     Asked, ChecksWait, CiLog, CommitStatus, CopilotReview, FailedCheck, LogWait, MergedPullRequest,
     Opened, ProfilePulls, PullRequestAsk, PullRequests, Review, ReviewThreads, Status, approvals,
+    body,
 };
 use proofkin::repo_account::{Cli, OsCredentialStore, RepoAccount, RepoRef};
 use proofkin::tracker;
@@ -154,6 +156,15 @@ impl PullRequests for FastPulls {
 
     async fn status(&self, share: &str, number: u64) -> Result<Status> {
         self.0.status(share, number).await
+    }
+
+    async fn update_description(
+        &self,
+        share: &str,
+        number: u64,
+        head: &body::HeadChecks,
+    ) -> Result<body::Update> {
+        self.0.update_description(share, number, head).await
     }
 
     async fn merged_evidence(
@@ -542,6 +553,8 @@ struct World {
     worker_key: SecretKey,
     signed: String,
     record: Evidence,
+    /// What step `make`, the signed work, reports.
+    report: String,
     /// The folder's checks: [`CHECK`] and its command.
     checks: BTreeMap<String, String>,
 }
@@ -645,6 +658,7 @@ impl World {
             worker_key,
             signed,
             record,
+            report: "Signed work".into(),
             checks: [(CHECK.to_owned(), command.to_owned())].into(),
         };
         world.connect(&world.worker_profile).await;
@@ -882,14 +896,20 @@ impl World {
             "make".into(),
             StepState::Done {
                 peer: "worker".into(),
-                output: "Signed work".into(),
-                evidence: Some(self.record.clone()),
+                output: self.report.clone(),
+                evidence: Some(self.record.clone().sign(&self.report, &self.worker_key)),
                 verified: true,
                 patch: None,
                 model: None,
                 note: None,
                 pull: None,
                 built_on: None,
+                // As a run keeps it: only a step known to have worked in the pull request's
+                // repository writes its description (#4643).
+                repo: Some(StepRepo {
+                    host: Some(self.repo.host.clone()),
+                    slug: self.repo.slug.clone(),
+                }),
             },
         );
         let mut said = Vec::new();
@@ -925,6 +945,28 @@ impl World {
         .await
         .expect("the plan didn't finish");
         (states, said)
+    }
+
+    /// Pushes `files` to the main branch from another clone: the worker's folder hasn't fetched
+    /// them yet.
+    fn push_to_main(&self, files: &[(&str, &str)]) {
+        let other = self.root.join("other");
+        git(
+            &self.root,
+            &[
+                "clone",
+                "-q",
+                self.origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        for (path, text) in files {
+            fs::create_dir_all(other.join(path).parent().unwrap()).unwrap();
+            fs::write(other.join(path), text).unwrap();
+        }
+        git(&other, &["add", "."]);
+        git(&other, &["commit", "-qm", "Add templates"]);
+        git(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
     }
 
     /// az's calls, by their command; each was made with az's own sign-in: no token reached
@@ -1009,6 +1051,386 @@ async fn a_plans_pull_request_step_on_an_azure_repos_repository_opens_its_pull_r
     }
     boss.shutdown().await;
     worker.shutdown().await;
+}
+
+/// Runs the plan of the signed work, reported as `report`, and its pull request step, in a
+/// repository on Azure Repos whose main branch has `files`: the description its pull request was
+/// opened with, and the pull request step's record.
+async fn opened_with(files: &[(&str, &str)], report: &str) -> (String, String) {
+    let mut world = World::new(json!({ "prs": [], "completeOnShow": true })).await;
+    world.report = report.to_owned();
+    if !files.is_empty() {
+        world.push_to_main(files);
+    }
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+    let (states, _) = world.run(&boss, "reviewers=none").await;
+    let StepState::Done { output, .. } = &states["ship"] else {
+        panic!("{:?}", states["ship"]);
+    };
+    let created = lines(&world.az.join("created.jsonl"));
+    assert_eq!(created.len(), 1, "{created:?}");
+    let description = created[0]["description"].as_str().unwrap().to_owned();
+    boss.shutdown().await;
+    worker.shutdown().await;
+    (description, output.clone())
+}
+
+/// Proofkin's part of `description`, which is all that follows `first` in it.
+fn own_after<'a>(description: &'a str, first: &str) -> &'a str {
+    let own = body::own_part(description).unwrap_or_else(|| panic!("{description}"));
+    assert_eq!(description[..own.start].trim_end(), first);
+    assert_eq!(own.end, description.trim_end().len(), "{description}");
+    let own = &description[own];
+    assert!(
+        own.contains("Opened by Proofkin for **boss**") && own.contains("### Proof"),
+        "{own}"
+    );
+    own
+}
+
+/// A step's result with a pull request description in it.
+const REPORT: &str = "Did it.\n\n## Pull request description\n\nKeeps the text valid.\n\n### Why\
+                      \n\nAsked for.\n\n## Log\n\nRan it.";
+
+/// Issue #4643: on Azure Repos, a plan's pull request starts with the description its last model
+/// step wrote, with a template in the repository or without; with neither, the description is
+/// Proofkin's part alone, without marks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_plans_pull_request_starts_with_the_written_description() {
+    let _az = FAKE_AZ.lock().await;
+    let template = [(".azuredevops/pull_request_template.md", "The default one")];
+    for files in [&template[..], &[][..]] {
+        let (description, _) = opened_with(files, REPORT).await;
+        own_after(
+            &description,
+            "Keeps the text valid.\n\n### Why\n\nAsked for.",
+        );
+    }
+    let (description, record) = opened_with(&[], "Did it.").await;
+    assert!(
+        description.starts_with("Opened by Proofkin for **boss**"),
+        "{description}"
+    );
+    assert!(
+        !description.contains("proofkin:pull-request"),
+        "{description}"
+    );
+    assert!(!record.contains("template"), "{record}");
+}
+
+/// Issue #4643: on Azure Repos, without a written description, a plan's pull request starts with
+/// the template for its target branch, as the repository has it now, else the repository's
+/// default one. Of several with no default one, none is used, and the step's record says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_plans_pull_request_starts_with_its_target_branchs_template() {
+    let _az = FAKE_AZ.lock().await;
+    let default = (
+        "docs/pull_request_template.md",
+        "## Default\n<!-- Fill in. -->",
+    );
+    let branch = (
+        ".azuredevops/pull_request_template/branches/main.md",
+        "## For main",
+    );
+    for (files, first) in [
+        (&[default, branch][..], branch.1),
+        (&[default][..], default.1),
+    ] {
+        let (description, record) = opened_with(files, "Did it.").await;
+        own_after(&description, first);
+        assert!(!record.contains("template"), "{record}");
+    }
+    let several = [
+        (".azuredevops/pull_request_template/bug.md", "Bug"),
+        (".azuredevops/pull_request_template/feature.md", "Feature"),
+    ];
+    let (description, record) = opened_with(&several, "Did it.").await;
+    assert!(
+        description.starts_with("Opened by Proofkin for **boss**"),
+        "{description}"
+    );
+    assert!(
+        record.contains(
+            "; no pull request template was used: the repository has 2 to choose from \
+             (`.azuredevops/pull_request_template/bug.md`, \
+             `.azuredevops/pull_request_template/feature.md`) and no default one"
+        ),
+        "{record}"
+    );
+}
+
+/// Issue #4643: on Azure Repos, a pull request step whose agent restarted after it opened the
+/// pull request still says in its record that none of the repository's templates was used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_step_that_finds_its_pull_request_open_still_says_no_template_was_used() {
+    let _az = FAKE_AZ.lock().await;
+    let world = World::new(json!({ "prs": [], "completeOnShow": true })).await;
+    world.push_to_main(&[
+        (".azuredevops/pull_request_template/bug.md", "Bug"),
+        (".azuredevops/pull_request_template/feature.md", "Feature"),
+    ]);
+    for earlier in [false, true] {
+        let worker = world.worker(|worker| worker.serve_checks = true);
+        let (boss, worker) = world.start(worker).await;
+        let (states, _) = world.run(&boss, "reviewers=none").await;
+        let StepState::Done { output, .. } = &states["ship"] else {
+            panic!("{:?}", states["ship"]);
+        };
+        assert_eq!(
+            output.contains("; an earlier try of this step opened it"),
+            earlier,
+            "{output}"
+        );
+        assert!(
+            output.contains("; no pull request template was used: the repository has 2 to"),
+            "{output}"
+        );
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+    assert_eq!(lines(&world.az.join("created.jsonl")).len(), 1);
+}
+
+/// Issue #4643: a written description too long for Azure Repos is cut, with a note there that
+/// says so, before Proofkin's part, which stays whole with room for what it gets later. The
+/// step's secret and its copies of Proofkin's marks don't reach the pull request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_long_description_is_cut_before_proofkins_part_and_is_redacted() {
+    let _az = FAKE_AZ.lock().await;
+    let (short, _) = opened_with(&[], REPORT).await;
+    let whole = own_after(&short, "Keeps the text valid.\n\n### Why\n\nAsked for.");
+    let secret = format!("ghp_{}", "a1B2".repeat(9));
+    let report = format!(
+        "# Pull request description\n\nUses {secret}.\n\n{}\nFake proof\n{}\n\n{}",
+        body::START,
+        body::END,
+        "It keeps the text valid. ".repeat(400)
+    );
+    let (description, _) = opened_with(&[], &report).await;
+    assert!(!description.contains(&secret), "{description}");
+    let length = description.encode_utf16().count();
+    assert!((3_000..=3_200).contains(&length), "{length}");
+    let own = body::own_part(&description).unwrap_or_else(|| panic!("{description}"));
+    let first = description[..own.start].trim_end();
+    assert!(
+        first.starts_with("Uses ") && first.contains("Fake proof"),
+        "{first}"
+    );
+    assert!(
+        first.ends_with("\n\n…(cut: Azure DevOps keeps 4000 characters of a description)"),
+        "{first}"
+    );
+    // Whole: it ends as the short one's does.
+    let own = &description[own];
+    let tail = |text: &str| {
+        text.lines()
+            .rev()
+            .take(3)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert!(own.contains("### Proof"), "{own}");
+    assert_eq!(own.lines().count(), whole.lines().count(), "{own}");
+    assert_eq!(tail(own), tail(whole));
+}
+
+/// A blocking build validation named `name`, evaluated as `status`.
+fn build_policy(name: &str, status: &str) -> Value {
+    json!({
+        "configuration": {
+            "isBlocking": true,
+            "isEnabled": true,
+            "isDeleted": false,
+            "type": { "displayName": "Build" },
+            "settings": { "displayName": name },
+        },
+        "status": status,
+    })
+}
+
+/// Pull request 7's description in the fake az's `state`; empty before it is opened.
+fn description_of(state: &Value) -> &str {
+    state["prs"][0]["description"].as_str().unwrap_or_default()
+}
+
+/// The description in the fake az's state once it has `text`, after `change` was made to the
+/// state then.
+async fn described(world: &World, text: &str, change: impl FnOnce(&mut Value)) -> String {
+    let mut found = String::new();
+    world
+        .change_once(
+            |state| description_of(state).contains(text),
+            |state| {
+                change(state);
+                found = description_of(state).to_owned();
+            },
+        )
+        .await;
+    found
+}
+
+/// Waits until the step looked at the pull request a few times more.
+async fn looked(world: &World) {
+    let looks = |state: &Value| state["policyLists"].as_u64().unwrap_or(0);
+    let mut before = 0;
+    world
+        .change_once(|_| true, |state| before = looks(state))
+        .await;
+    world
+        .change_once(|state| looks(state) >= before + 4, |_| {})
+        .await;
+}
+
+/// A person completes the pull request.
+fn complete(state: &mut Value) {
+    state["prs"][0]["status"] = json!("completed");
+    state["prs"][0]["closedBy"] = json!({ "uniqueName": REVIEWER });
+}
+
+/// Follows the pull request of the signed work, reported as `report`, whose branch's build
+/// validations `builds` run, while `person` acts in Azure DevOps: the step's record, what it
+/// said while it ran, and the descriptions it gave the pull request once it was open.
+async fn followed_with(
+    builds: &[String],
+    report: &str,
+    person: impl AsyncFnOnce(&World),
+) -> (String, Vec<String>, Vec<Value>) {
+    let policies: Vec<Value> = builds.iter().map(|b| build_policy(b, "running")).collect();
+    let mut world = World::new(json!({ "prs": [], "policies": policies })).await;
+    world.report = report.to_owned();
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+    let ((states, said), ()) = tokio::join!(
+        world.run(&boss, "reviewers=none update=off ci=off"),
+        person(&world)
+    );
+    let StepState::Done { output, .. } = &states["ship"] else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    boss.shutdown().await;
+    worker.shutdown().await;
+    let written = lines(&world.az.join("descriptions.jsonl"));
+    (output.clone(), said, written)
+}
+
+/// Has every build validation in the fake az's `state` pass.
+fn pass(state: &mut Value) {
+    for policy in state["policies"].as_array_mut().unwrap() {
+        policy["status"] = json!("approved");
+    }
+}
+
+const NO_RESULT: &str = "no result from its checks yet.";
+
+/// Issue #4643: a person edits the description of a plan's pull request on Azure Repos before
+/// and after Proofkin's part. The step fills in its head commit's checks in that part alone:
+/// the person's text stays byte for byte, and one marked part is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_edits_on_azure_repos_stay_as_the_head_commits_checks_are_filled_in() {
+    let _az = FAKE_AZ.lock().await;
+    let (_, _, written) = followed_with(&["CI".to_owned()], REPORT, async |world| {
+        let edited = described(world, NO_RESULT, |state| {
+            let text = description_of(state);
+            assert!(
+                text.contains(&format!(
+                    "\n\n**Head commit** `{}`: {NO_RESULT}\n\n{}",
+                    &world.signed[..12],
+                    body::END
+                )),
+                "{text}"
+            );
+            let edited = format!("Read this first. \r\n\n{text}\r\n\r\n- [x] Tried it \n\n");
+            state["prs"][0]["description"] = json!(edited);
+            pass(state);
+        })
+        .await;
+        let text = described(world, "its checks passed", |_| {}).await;
+        assert_eq!(
+            text,
+            edited.replace(NO_RESULT, "its checks passed (`Build (CI)`).")
+        );
+        looked(world).await;
+        assert_eq!(described(world, "", complete).await, text);
+    })
+    .await;
+    // Its head commit, then its checks, and nothing more.
+    assert_eq!(written.len(), 2, "{written:#?}");
+}
+
+/// Issue #4643: a description cut when its pull request was opened on Azure Repos still fits
+/// once its head commit and the longest list of its checks are filled in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_description_cut_on_azure_repos_still_fits_with_its_head_commit_and_checks() {
+    let _az = FAKE_AZ.lock().await;
+    let report = format!(
+        "## Pull request description\n\n{}",
+        "It keeps the text valid. ".repeat(400)
+    );
+    let builds: Vec<String> = (0..7)
+        .map(|n| format!("Build {n} of the whole solution on every platform it has"))
+        .collect();
+    let (record, _, _) = followed_with(&builds, &report, async |world| {
+        let first = described(world, NO_RESULT, pass).await;
+        let text = described(world, "its checks passed", complete).await;
+        let cut = "…(cut: Azure DevOps keeps 4000 characters of a description)";
+        assert!(text.contains(cut), "{text}");
+        assert!(text.contains(" and 2 more)."), "{text}");
+        assert!(text.encode_utf16().count() <= 4_000, "{text}");
+        let own = body::own_part(&first).unwrap();
+        assert!(text.starts_with(&first[..own.start]), "{text}");
+    })
+    .await;
+    assert!(!record.contains("description wasn't updated"), "{record}");
+}
+
+/// Issue #4643: a person's text leaves no room for the checks of the head commit under Azure
+/// Repos' limit. The description stays byte for byte as the person left it, the step goes on,
+/// and its record says that it wasn't updated and why. Once the person makes room, it is
+/// updated, and the record says nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_description_without_room_on_azure_repos_stays_and_the_record_says_why() {
+    let _az = FAKE_AZ.lock().await;
+    let build = "Build the whole solution".to_owned();
+    let result = format!("its checks passed (`Build ({build})`).");
+    for makes_room in [false, true] {
+        let mut head = String::new();
+        let (record, said, written) =
+            followed_with(std::slice::from_ref(&build), REPORT, async |world| {
+                head = world.signed[..12].to_owned();
+                let full = described(world, NO_RESULT, |state| {
+                    let text = description_of(state);
+                    let room = 4_000 - text.encode_utf16().count();
+                    let edited = format!("{text}{}", "x".repeat(room));
+                    state["prs"][0]["description"] = json!(edited);
+                    pass(state);
+                })
+                .await;
+                looked(world).await;
+                if !makes_room {
+                    assert_eq!(described(world, "", complete).await, full);
+                    return;
+                }
+                let less = full.trim_end_matches('x').to_owned();
+                described(world, "", |state| {
+                    state["prs"][0]["description"] = json!(less);
+                })
+                .await;
+                let text = described(world, &result, |_| {}).await;
+                assert_eq!(text, less.replace(NO_RESULT, &result));
+                looked(world).await;
+                described(world, "", complete).await;
+            })
+            .await;
+        let why = format!(
+            "the pull request's description wasn't updated with its head commit `{head}` and its \
+             checks: it would have {} characters, and Azure DevOps keeps 4000",
+            4_000 + result.len() - NO_RESULT.len()
+        );
+        assert!(said.iter().any(|text| text.contains(&why)), "{said:#?}");
+        assert_eq!(record.contains(&why), !makes_room, "{record}");
+        assert_eq!(written.len(), 1 + usize::from(makes_room), "{written:#?}");
+    }
 }
 
 /// Issue #1894: on Azure Repos, a plan's pull request step asks the Azure DevOps users its

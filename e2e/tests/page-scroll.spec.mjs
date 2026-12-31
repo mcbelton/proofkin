@@ -563,7 +563,9 @@ test.describe("behind a modal dialog", () => {
           return { selector, left, top, width: wide };
         }),
       }));
-      await opener.scrollIntoViewIfNeeded();
+      // The list is drawn again as the page's first reads and its peers' updates come in, and
+      // scrollIntoViewIfNeeded fails on a button replaced meanwhile: then the new one is tried.
+      await expect(() => opener.scrollIntoViewIfNeeded({ timeout: 5_000 })).toPass({ timeout: 15_000 });
       await settled(page);
       expect(await page.evaluate(() => document.scrollingElement.scrollHeight > window.innerHeight), "the page scrolls").toBe(scrolls);
       const before = await layout();

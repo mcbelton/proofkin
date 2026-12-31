@@ -137,6 +137,9 @@ pub(crate) fn end_of(text: &str, most: usize) -> Range<usize> {
     cut..text.len()
 }
 
+/// How the note [`redact_with_note`] adds ends.
+pub(crate) const NOTE_END: &str = " from this result before it left the machine._";
+
 /// `text` redacted, with a note saying so when anything was removed.
 pub fn redact_with_note(text: &str, who: &str) -> String {
     let (clean, count) = redact(text);
@@ -144,7 +147,7 @@ pub fn redact_with_note(text: &str, who: &str) -> String {
         return clean;
     }
     format!(
-        "{clean}\n\n_{who} redacted {count} secret{} from this result before it left the machine._",
+        "{clean}\n\n_{who} redacted {count} secret{}{NOTE_END}",
         if count == 1 { "" } else { "s" }
     )
 }

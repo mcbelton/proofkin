@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "PR-ROUND-TIME-LIMIT-4664",
+      "area": "pull-requests",
+      "claim": "The model of a pull request step's review, CI or conflict round runs for at most 90 minutes in one try, also after the step moved to another peer. At the limit the try ends, and the card and the feed say how long it ran and which files it had changed. The next try of a review round or CI fix goes on from those edits; a conflict round's next try starts over. The time the model waits, as for a check slot, doesn't count. A round that finishes within the limit is as before (issue #4664).",
+      "tests": [
+        "pull_reviews::a_review_round_past_its_time_limit_ends_and_its_next_try_goes_on_from_its_edits",
+        "pull_reviews::a_ci_fix_after_a_failed_rerun_past_its_time_limit_goes_on_with_its_edits_and_both_logs",
+        "pull_reviews::a_conflict_round_past_its_time_limit_ends_and_its_next_try_resolves_the_conflict",
+        "pull_reviews::a_moved_round_has_the_same_time_limit_and_keeps_the_edits_it_came_with",
+        "pull_reviews::a_round_that_finishes_within_its_time_limit_pushes_its_work_in_one_try",
+        "lib::pulls::maintenance::a_rounds_time_limit_counts_its_models_runs_but_not_their_waits"
+      ]
+    },
+    {
+      "id": "PR-ROUND-TIME-LIMIT-ENDS-4664",
+      "area": "pull-requests",
+      "claim": "A try stopped at a time limit counts and waits as one its machine stopped: after three such tries the step needs a person, told of the limit, so a round that keeps reaching its limit comes to an end (issue #4664).",
+      "tests": [
+        "pull_reviews::a_ci_fix_that_keeps_reaching_its_time_limit_needs_a_person_after_three_tries",
+        "lib::pulls::maintenance::tries_stopped_at_a_time_limit_wait_and_count_as_machine_stops_do"
+      ]
+    },
+    {
+      "id": "PR-ROUND-STEP-TIMEOUT-KEEPS-EDITS-4664",
+      "area": "pull-requests",
+      "claim": "A round with less than its limit left of its step's timeout= ends before that timeout, with its edits kept and its card saying how long it ran and what it had changed. The step's next try goes on from them, and so does the step when it comes back to that peer after its timeout ended it. A cancellation by the timeout repeats what the stopped round said (issue #4664).",
+      "tests": [
+        "pull_reviews::a_round_with_less_than_its_limit_left_of_its_steps_timeout_ends_early_with_its_edits_kept",
+        "pull_reviews::a_step_that_comes_back_after_its_timeout_goes_on_from_the_edits_its_round_kept",
+        "lib::plan::step_clock::a_steps_clock_says_what_is_left_and_what_the_limit_that_stopped_its_round_said"
+      ]
+    }
+  ]
+}

@@ -724,6 +724,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         (id.to_owned(), state)
     }
@@ -1459,6 +1460,7 @@ mod tests {
                     note,
                     pull,
                     built_on,
+                    repo: None,
                 },
                 other => panic!("not done: {other:?}"),
             }

@@ -282,6 +282,17 @@ impl CancelOnDrop {
         })
     }
 
+    /// Tells the peer what is left of this pull request step's timeout, if it has one (#4664).
+    fn send_pull_time_left(&self, left: &TimeLeft) {
+        if let Some((left, merging)) = left() {
+            self.send_to_peer(Message::PullTimeLeft {
+                task_id: self.task_id,
+                secs: left.as_secs(),
+                merging_secs: merging.as_secs(),
+            });
+        }
+    }
+
     fn send_to_peer(&self, message: Message) -> bool {
         self.inner
             .peers
@@ -459,6 +470,8 @@ pub struct Delegation {
     pub(super) reply: oneshot::Receiver<Result<Delivered, String>>,
     pub(super) progress: mpsc::UnboundedReceiver<Progress>,
     pause: Option<watch::Receiver<bool>>,
+    /// What is left of its step's timeout (see [`Delegation::ending_within`]).
+    time_left: Option<TimeLeft>,
     /// Tells it to stop, and whether to start again on the same peer (see
     /// [`Delegation::stopping`]).
     hand_over: Option<StopAsked>,
@@ -471,9 +484,16 @@ pub struct Delegation {
 /// peer.
 type StopAsked = BoxStream<'static, bool>;
 
+/// What is left of a step's timeout now, and what more while it merges its base branch in: none
+/// for a step without one.
+type TimeLeft = Box<dyn Fn() -> Option<(Duration, Duration)> + Send + Sync>;
+
 /// How often a paused pull request step tells its peer again that it is paused (or, once
 /// resumed, that it isn't), for a peer that reconnected or restarted meanwhile.
 const PULL_PAUSE_RESEND: Duration = Duration::from_secs(10);
+
+/// How often a pull request step with a timeout tells its peer what is left of it (#4664).
+pub(super) const PULL_TIME_EVERY: Duration = Duration::from_secs(10);
 
 /// How long a pull request step stopped to move waits for its peer's answer, which hands on a
 /// review or CI-fix round in progress (#1600), before it moves without it.
@@ -490,6 +510,18 @@ impl Delegation {
     #[must_use]
     pub fn pause_with(mut self, paused: watch::Receiver<bool>) -> Self {
         self.pause = Some(paused);
+        self
+    }
+
+    /// A pull request step whose peer is told, while it runs, what `left` says is left of its
+    /// timeout, and what more while a round merges the base branch in: a round there ends
+    /// before that, keeping what it changed (#4664).
+    #[must_use]
+    pub fn ending_within(
+        mut self,
+        left: impl Fn() -> Option<(Duration, Duration)> + Send + Sync + 'static,
+    ) -> Self {
+        self.time_left = Some(Box::new(left));
         self
     }
 
@@ -606,6 +638,8 @@ impl Delegation {
         let mut pause = self.pause.take();
         let mut paused_ever = false;
         let mut resend = tokio::time::interval(PULL_PAUSE_RESEND);
+        let time_left = self.time_left.take();
+        let mut tell_time = tokio::time::interval(PULL_TIME_EVERY);
         let mut hand_over = self.hand_over.take();
         let mut stopping = false;
         let mut handing: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -694,6 +728,11 @@ impl Delegation {
                     paused_ever |= paused;
                     if paused_ever {
                         self.guard.send_pull_pause(paused);
+                    }
+                }
+                _ = tell_time.tick(), if time_left.is_some() && !stopping => {
+                    if let Some(left) = &time_left {
+                        self.guard.send_pull_time_left(left);
                     }
                 }
                 () = EventRelay::woken(relay.as_ref()) => {
@@ -1036,6 +1075,7 @@ impl Agent {
             reply: rx,
             progress,
             pause: None,
+            time_left: None,
             hand_over: None,
             logs: false,
         })
@@ -1111,6 +1151,7 @@ impl Agent {
             reply: rx,
             progress,
             pause: None,
+            time_left: None,
             hand_over: None,
             logs: false,
         };

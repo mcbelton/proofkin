@@ -11,8 +11,9 @@
     {
       "id": "INBOX-ASSIGNED-WORK-FOLLOW-THROUGH-TIME-BOUND",
       "area": "inbox",
-      "claim": "A plan the assigned-work handler started for an Azure Boards work item (#2193) is followed through with the fake az and the repository's account: the work item's state and category, then the Azure Repos pull request whose description names the plan's run, found with az repos pr list and reported on the work item once open. A follow-through needs no Work IQ. When its pull request doesn't merge within its time bound, its first look past the bound reads nothing and gives up, posting a note on the work item in Proofkin's own words with the AI label, that the owner takes it from here, by the handler's comment policy there, and hands the request over to the owner, who then holds it.",
+      "claim": "A plan the assigned-work handler started for an Azure Boards work item (#2193) is followed through with the fake az and the repository's account: the work item's state and category, then the Azure Repos pull request whose description names the plan's run, found with az repos pr list and reported on the work item once open, also when a template before that part takes all the list gives of the description (issue #4643): a cut description from a task's branch is read whole, unless its pull request is from before the run. A follow-through needs no Work IQ. When its pull request doesn't merge within its time bound, its first look past the bound reads nothing and gives up, posting a note on the work item in Proofkin's own words with the AI label, that the owner takes it from here, by the handler's comment policy there, and hands the request over to the owner, who then holds it.",
       "tests": [
+        "lib::inbox::actions::follows::read::a_cut_description_is_read_whole_only_when_it_may_be_the_runs",
         "lib::inbox::actions::following_through::a_plan_for_a_work_item_gives_up_at_its_time_bound_with_a_note_on_it"
       ]
     },

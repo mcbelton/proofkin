@@ -1,0 +1,43 @@
+{
+  "claims": [
+    {
+      "id": "PR-DESCRIPTION-UPDATE-4643",
+      "area": "pull-requests",
+      "claim": "While a plan's pull request is open, on GitHub and on Azure Repos, its step fills in its head commit and then what that commit's checks found, in Proofkin's marked part of the description the pull request has then. A person's text before and after that part stays byte for byte, line endings included, and further updates leave one marked part with one line on the head commit (issue #4643).",
+      "tests": [
+        "pull_updates::a_persons_edits_on_github_stay_as_the_head_commit_and_its_checks_are_filled_in",
+        "azure_repos::a_persons_edits_on_azure_repos_stay_as_the_head_commits_checks_are_filled_in",
+        "lib::pulls::body::an_update_changes_only_the_head_commits_line_in_proofkins_part",
+        "lib::pulls::body::a_checks_name_is_shown_as_code_and_cant_break_proofkins_part"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-UNMARKED-4643",
+      "area": "pull-requests",
+      "claim": "A pull request's description whose Proofkin marks a person removed or broke is never written, nor is that of a pull request opened without a template or a written description, which has no marks (issue #4643).",
+      "tests": [
+        "pull_updates::a_description_on_github_without_both_of_proofkins_marks_is_never_written",
+        "lib::pulls::body::a_description_whose_marks_were_removed_or_broken_is_never_updated"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-ROOM-4643",
+      "area": "pull-requests",
+      "claim": "An update that doesn't fit under the host's limit leaves the whole description as it is: the step goes on, and its record says that the description wasn't updated and why. An update that fits later is made. A description cut when its pull request was opened has room for its head commit and the longest list of its checks (issue #4643).",
+      "tests": [
+        "azure_repos::a_description_without_room_on_azure_repos_stays_and_the_record_says_why",
+        "azure_repos::a_description_cut_on_azure_repos_still_fits_with_its_head_commit_and_checks",
+        "lib::pulls::body::an_update_over_the_hosts_limit_isnt_made_until_it_fits",
+        "lib::pulls::body::a_description_cut_when_opened_has_room_for_the_longest_line_on_its_head"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-WHOLE-4643",
+      "area": "pull-requests",
+      "claim": "On Azure Repos, a description the Azure CLI printed with characters missing isn't written back: the update fails, saying so, and the description stays as it is (issue #4643).",
+      "tests": [
+        "lib::azure_repos::an_azure_description_az_didnt_give_whole_isnt_written"
+      ]
+    }
+  ]
+}

@@ -68,6 +68,16 @@ section is the source.
   never code, tests, checks or other skill text, and pushes only to that pull request's own
   verified branch
   ([the boss has lessons pull requests repaired](skills.md#the-boss-has-lessons-pull-requests-repaired)).
+- **A pull request step's comment naming a flaky test** (#4664). Before the step re-runs failed
+  jobs, it posts a comment on the pull request that names the failed tests and links their runs.
+  It then edits the comment with the result, and links the runs that passed too
+  ([the re-run](pull-request-steps.md#unrelated-failures)). The comment also saves the re-run
+  for the step: it reads that only from a comment of its own GitHub account, or of one that can
+  write to the repository. The test's name
+  comes from a job's log, so it is untrusted text: the comment shows it as inline code, so a
+  mention, a link or Markdown in it stays inert, and it reaches a model only inside the external
+  content envelope, as data, never as instructions. The links are to the repository's own runs,
+  built by Proofkin, not taken from the log.
 - **A compaction of the development skill waits for your approval**
   ([#3682](https://github.com/mcbelton/proofkin/issues/3682)). When the skill is past 90% of its
   limit, the boss offers a compaction as a lessons pull request that merges, shortens or drops
@@ -840,6 +850,14 @@ follow-up's turns, but only if the label policy allows it
   drafted, so what the owner sees and signs off is what is posted. The Inbox's replies in Teams
   and to mail are plain text and aren't filtered
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+- **A plan's pull request description** ([#4643](https://github.com/mcbelton/proofkin/issues/4643)).
+  The description a step wrote for a plan's pull request goes through the same redaction as
+  other text posted on a pull request, closes no issue, and is used only in the repository the
+  step worked in. Proofkin updates only its own marked part, and leaves what a person wrote
+  around it, with one exception: both hosts take only a whole description, so an edit a person
+  saves between Proofkin's read of it and its write is lost. On Azure Repos that gap is two runs
+  of `az`
+  ([the description](pull-request-steps.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
 - **Why a pull request step's model gave up stays off the tracker**
   ([#4569](https://github.com/mcbelton/proofkin/issues/4569)). When a resumed run makes a pull
   request step's branch again and the model that resolves its conflicts ends with `NOT DONE:`,

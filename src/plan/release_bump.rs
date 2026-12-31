@@ -558,6 +558,7 @@ index 3456789..4567890 100644
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     }
 

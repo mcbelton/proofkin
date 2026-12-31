@@ -2539,6 +2539,7 @@ fn reviewed(boss: &Agent, key: &SecretKey, kept: bool) -> StepState {
         note: None,
         pull: None,
         built_on: None,
+        repo: None,
     }
 }
 

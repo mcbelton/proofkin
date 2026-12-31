@@ -60,7 +60,7 @@ const PATH_CHARS: usize = 150;
 
 /// What a CI-fix round read of a failed run's artifacts (see [`read`]): the files it saves for
 /// its model, and what it skipped.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Artifacts {
     /// Each artifact it downloaded, with the files it saves of it.
     downloaded: Vec<Artifact>,
@@ -73,7 +73,7 @@ pub(crate) struct Artifacts {
 }
 
 /// An artifact a round downloaded, and the files it saves of it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Artifact {
     /// Its name, as the prompt shows it (see [`plain`]).
     name: String,

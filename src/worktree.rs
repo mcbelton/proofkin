@@ -40,6 +40,10 @@ pub(crate) const PR_UPDATES_REF: &str = "proofkin-pr-updates";
 // head (#2898), which leaves no commit to read back after a restart.
 pub(crate) const CI_QUEUED_REF: &str = "proofkin-ci-queued";
 
+// Local bookkeeping too: what a PR step's record says of the description its pull request was
+// opened with (#4643), on the step's signed commit, for a try that finds it open already.
+pub(crate) const PR_DESCRIPTIONS_REF: &str = "proofkin-pr-descriptions";
+
 type GitLock = Mutex<()>;
 
 /// Worktree creation and notes share a lock only when they use the same Git directory.
@@ -2596,6 +2600,16 @@ impl Worktree {
     /// [`Worktree::hand_on`] would hand it on: build and tool caches stay out. Its own index
     /// stays as it is.
     pub async fn left_files(&self) -> Result<Vec<String>> {
+        self.files_since(&self.base).await
+    }
+
+    /// The files what is left in the worktree changes since `merge`, with its conflicts still
+    /// marked, was checked out in it: what its base brought in isn't the model's.
+    pub(crate) async fn resolved_files(&self, merge: &PendingMerge) -> Result<Vec<String>> {
+        self.files_since(&merge.tree).await
+    }
+
+    async fn files_since(&self, since: &str) -> Result<Vec<String>> {
         let index = self.copy_index().await?;
         index.git(&["add", "-A"]).await?;
         unstage_caches(&self.path, &self.hooks, Some(&index.path), None)?;
@@ -2607,7 +2621,7 @@ impl Worktree {
                 "--cached",
                 "--name-only",
                 "-z",
-                &self.base,
+                since,
                 "--",
             ])
             .await?;

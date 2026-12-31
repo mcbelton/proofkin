@@ -1275,6 +1275,9 @@ struct ServedTask {
     /// What the machine's sleeps count in while it runs (#4360): its current attempt's, or one
     /// of its own while no attempt runs.
     reporter: crate::llm::ActivityReporter,
+    /// What its requester said last is left of its step's `timeout=` (#4664), for a pull request
+    /// step's round to end before it.
+    time_left: Option<moved_rounds::StepTime>,
 }
 
 impl ServedTask {
@@ -1340,6 +1343,9 @@ struct PullAsks {
     /// The review or CI-fix round it runs now, which hands on its work if its requester stops
     /// the step to move it meanwhile (#1600).
     round: Mutex<Option<moved_rounds::RoundHere>>,
+    /// That round's last try stopped at a time limit and kept its edits (#4664): they stay here
+    /// if the step ends before its next try takes them.
+    limited: AtomicBool,
     /// The round the peer the step moved from was in, handed on with the takeover, and that
     /// peer's name (#1600): this step's round on the same head goes on with it.
     handed: Mutex<Option<(String, crate::pulls::MovedRound)>>,

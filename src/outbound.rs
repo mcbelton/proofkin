@@ -219,7 +219,7 @@ fn applied(text: &str, shift: usize, edits: &[(Range<usize>, String)]) -> String
 
 /// What the parser reads `text` with: CommonMark, with GitHub's tables, task lists,
 /// strikethrough and footnotes.
-fn options() -> Options {
+pub(crate) fn options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
@@ -471,7 +471,7 @@ pub fn host_of(address: &str) -> Option<String> {
 
 /// `text` with the HTML character references an address may hide its scheme or host behind
 /// decoded: numeric ones, and `&amp;`, `&colon;`, `&sol;`, `&period;` and `&bsol;`.
-fn decoded(text: &str) -> String {
+pub(crate) fn decoded(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
@@ -638,14 +638,14 @@ fn left_open(block: &str) -> Option<&'static str> {
 }
 
 /// An HTML tag, as a browser reads one.
-struct Element {
+pub(crate) struct Element {
     /// Its name, in lower case.
-    name: String,
-    closing: bool,
+    pub(crate) name: String,
+    pub(crate) closing: bool,
     /// Its attributes, each name in lower case, and its value.
-    attributes: Vec<(String, String)>,
+    pub(crate) attributes: Vec<(String, String)>,
     /// Where it ends, after its `>`; none when nothing closes it.
-    end: Option<usize>,
+    pub(crate) end: Option<usize>,
 }
 
 impl Element {
@@ -675,7 +675,7 @@ impl Element {
 
 /// The HTML tag at the start of `text`, which starts with `<`, as a browser reads it: its
 /// name, then its attributes, until its `>`; none when what follows `<` isn't a tag's name.
-fn element_at(text: &str) -> Option<Element> {
+pub(crate) fn element_at(text: &str) -> Option<Element> {
     let bytes = text.as_bytes();
     let space = |b: u8| b.is_ascii_whitespace();
     let mut i = 1;

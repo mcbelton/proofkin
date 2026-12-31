@@ -2971,6 +2971,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let states = ["fix", "ship", "live"].map(|step| (step.to_owned(), done.clone()));
         let states = BTreeMap::from(states);
@@ -3373,6 +3374,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let mut run = RunRecord::new(
             "boss",
@@ -3424,6 +3426,7 @@ mod tests {
             merge_attempts: Default::default(),
             reviewed_declines: Default::default(),
             built_on: None,
+            repo: None,
             work: SentWork::Task {
                 task: Box::new(LlmTask::new(Provider::Copilot, "Build the ui")),
                 origin: None,

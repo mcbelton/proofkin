@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PR-ROUND-CHECKS-NEAR-TIMEOUT-4664",
+      "area": "pull-requests",
+      "claim": "A pull request round near the end of its step's timeout= isn't ended while its checks run after its model, as that time doesn't count toward the timeout (issue #4664). The wait for the timeout goes on once its model works again. While the round merges its base branch in, its checks' time counts as merging, so it can end then too.",
+      "tests": [
+        "lib::agent::pull_rounds::a_round_near_its_timeout_is_not_ended_while_its_checks_run"
+      ]
+    }
+  ]
+}

@@ -418,6 +418,14 @@ impl ActivityReporter {
     /// Waits until the sessions of the runs that were dropped stopped, for [`STOP_WAIT`] at
     /// most. A wait that is dropped leaves the rest to the next one.
     pub(crate) async fn stopped(&self) {
+        if !self.stopped_within(STOP_WAIT).await {
+            self.stops.lock().unwrap().clear();
+        }
+    }
+
+    /// [`Self::stopped`] for `limit` at most, when that is shorter: it leaves the sessions that
+    /// didn't stop by then to the next wait. Whether all did.
+    pub(crate) async fn stopped_within(&self, limit: Duration) -> bool {
         let stopped = std::future::poll_fn(|cx| {
             let mut stops = self.stops.lock().unwrap();
             stops.retain_mut(|stop| Pin::new(stop).poll(cx).is_pending());
@@ -427,10 +435,12 @@ impl ActivityReporter {
                 Poll::Pending
             }
         });
-        if crate::awake::timeout(STOP_WAIT, stopped).await.is_none() {
-            self.stops.lock().unwrap().clear();
+        let limit = limit.min(STOP_WAIT);
+        let all = crate::awake::timeout(limit, stopped).await.is_some();
+        if !all {
             eprintln!("  a model session didn't confirm that it stopped");
         }
+        all
     }
 
     pub(crate) fn handoff(&self) -> (Vec<ActivityCheck>, Vec<String>) {
@@ -447,6 +457,13 @@ impl ActivityReporter {
             .borrow()
             .last_event
             .is_some_and(|at| at.elapsed() < window)
+    }
+
+    /// Whether a check the model asked for waits for a slot now, not running yet (#4664).
+    pub(crate) fn waits_for_check(&self) -> bool {
+        let state = self.state.borrow();
+        let mut asked = state.calls.values().filter_map(|c| c.phases.as_deref());
+        asked.any(|path| crate::checks_mcp::phase(path).is_some_and(|phase| phase.waiting))
     }
 
     /// The attempt's activity as it is reported now.

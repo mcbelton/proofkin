@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "ROUND-LIMIT-STUCK-SESSION-4664",
+      "area": "pull-requests",
+      "claim": "A review round or CI fix that a time limit stops keeps its edits from that moment on (issue #4664): they stay with its agent even if its step ends while the round still waits for its model's session to stop. Near its step's `timeout=`, that wait and the listing of the changed files take only part of the time the step has left, so a session that doesn't stop never costs the round its edits or its report.",
+      "tests": [
+        "lib::agent::pull_rounds::a_session_that_does_not_stop_never_costs_a_round_near_its_timeout_its_edits"
+      ]
+    },
+    {
+      "id": "UNRELATED-CI-UNKNOWN-READS-4664",
+      "area": "pull-requests",
+      "claim": "When Proofkin judges whether a failed test looks unrelated to a pull request's change (issue #4664, UNRELATED-CI-DECISION-4664), it doesn't guess what it can't follow in the test's source: a program it runs other than the crate's own binary, a file-reading function, `fs` or `Command` brought in under another name, or a file-reading function that a glob import may give. Module files that declare themselves, or whose declarations multiply past a limit, end there instead of using up the worker, and what they leave out counts as unknown. Such a failure goes to the model, unless the test timed out.",
+      "tests": [
+        "lib::pulls::ci::unrelated::a_dependency_that_cannot_be_worked_out_goes_to_the_model_unless_the_test_timed_out",
+        "lib::pulls::ci::unrelated::the_crates_own_binary_and_a_function_of_the_same_name_can_be_followed",
+        "lib::pulls::ci::unrelated::modules_in_themselves_or_too_many_end_and_go_to_the_model_unless_the_test_timed_out"
+      ]
+    },
+    {
+      "id": "UNRELATED-CI-TIMEOUT-4664",
+      "area": "pull-requests",
+      "claim": "When Proofkin judges whether a test that timed out looks unrelated to a pull request's change (issue #4664, UNRELATED-CI-DECISION-4664), a changed file of another crate in the repository, such as a vendored one, sends it to the model, also when something else the test depends on can't be told. A changed file that the crate's code only mentions doesn't: a path in a string that no file-reading function is given, or one joined to a folder that can't be told, outside the test's own file. Files that the code opens, embeds outside `ui/` or names from the package's own folder still count.",
+      "tests": [
+        "lib::pulls::ci::unrelated::a_timed_out_test_goes_to_the_model_when_the_change_edits_another_crate",
+        "lib::pulls::ci::unrelated::a_timed_out_test_does_not_depend_on_a_file_the_crate_only_mentions",
+        "lib::pulls::ci::unrelated::a_timed_out_test_that_reads_a_changed_ui_file_itself_goes_to_the_model"
+      ]
+    }
+  ]
+}

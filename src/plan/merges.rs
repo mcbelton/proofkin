@@ -5698,6 +5698,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let plan = Plan::parse(text).unwrap();
         let states = BTreeMap::from([("ship".to_owned(), ship)]);
@@ -5832,6 +5833,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         };
         let mut states: BTreeMap<String, StepState> = plan
@@ -5920,6 +5922,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         states.insert("along".into(), approval);
         send_approved(&approvals, &plan, &states);
@@ -5956,6 +5959,7 @@ mod tests {
                 merge_attempts: BTreeMap::new(),
                 reviewed_declines: BTreeMap::new(),
                 built_on: None,
+                repo: None,
                 work: SentWork::PullWatch,
             };
             let pull = Pull {
