@@ -440,11 +440,8 @@ pub(crate) fn refusal(
                     .find_map(|t| workspace.check_command(t))
                     .or_else(|| {
                         let listed = listed_paths(req);
-                        text.iter().find_map(|t| {
-                            listed
-                                .iter()
-                                .find_map(|path| workspace.check_listed_path(t, path))
-                        })
+                        text.iter()
+                            .find_map(|t| workspace.check_listed_paths(t, &listed))
                     })
                     .or_else(|| {
                         strings(req, "resolvedWorkingDirectory")
@@ -593,7 +590,9 @@ impl TempShell {
 /// or one in a path the CLI lists that is it once the variable has its value
 /// (`$env:SystemDrive\Users\me\AppData\Local\Temp`). A path in the model's temp folder
 /// (`$env:TEMP\docs.diff`) is judged as the command names it, not as the CLI resolves it, in the
-/// system temp folder, unless the command may set the variable itself (#4822).
+/// system temp folder, unless the command may set the variable itself (#4822). A path that the CLI
+/// lists for an assignment of one of the prefix's variables (`$env:TEMP=$d`) is none: the command
+/// has the value as a word of its own.
 fn as_sent(req: &Value, temp: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<Value> {
     let text = req.get("fullCommandText")?.as_str()?;
     let temp = temp.to_str()?;
@@ -612,10 +611,36 @@ fn as_sent(req: &Value, temp: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> O
     if !crate::llm::policy::sets_temp(command) {
         values.extend(listed.iter().filter_map(|path| expanded(path, &own)));
     }
+    // The CLI resolves the variable in an assignment too: `C:\Users\me\AppData\Local\Temp=$d`.
+    let assigned: Vec<String> = match listed.iter().any(|path| assigns(shell, path)) {
+        true => shell
+            .variables()
+            .iter()
+            .filter_map(|name| {
+                Some(
+                    env(name)?
+                        .to_str()?
+                        .trim_end_matches(['\\', '/'])
+                        .to_owned(),
+                )
+            })
+            .collect(),
+        false => Vec::new(),
+    };
+    let assignment = |named: &str| {
+        assigns(shell, named)
+            || assigned.iter().any(|value| {
+                named
+                    .strip_prefix(value.as_str())
+                    .is_some_and(|rest| rest.trim_start_matches(['\\', '/']).starts_with('='))
+            })
+    };
     let brought = |named: &str| {
         let path = Path::new(named);
         let is_in = |list: &[PathBuf]| list.iter().any(|value| same_path(path, value));
-        shell.words().contains(&named) || (is_in(&values) && !is_in(&also_named))
+        shell.words().contains(&named)
+            || assignment(named)
+            || (is_in(&values) && !is_in(&also_named))
     };
     let mut sent = req.clone();
     sent["fullCommandText"] = Value::String(command.to_owned());
@@ -638,6 +663,17 @@ static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\$\{?(?:env:)?([a-z_][a-z0-9_]*)\}?|%([a-z_][a-z0-9_]*)%")
         .expect("valid regex")
 });
+
+/// Whether `listed`, a path the CLI lists for a command, is an assignment of a variable that the
+/// prefix of `shell` sets: `$env:TEMP=$d`, `TMPDIR=$d`.
+fn assigns(shell: TempShell, listed: &str) -> bool {
+    static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:\$\{?env:)?([a-z_][a-z0-9_]*)\}?=").expect("valid regex")
+    });
+    ASSIGNED
+        .captures(listed)
+        .is_some_and(|found| shell.sets(&found[1]))
+}
 
 /// The names of the environment variables the shell command `text` names ([`VARIABLE`]).
 fn named_variables(text: &str) -> impl Iterator<Item = &str> {
@@ -1226,6 +1262,80 @@ mod tests {
         let cat = format!("cat {out}");
         let above = Path::new(system).join("..").join("..").join("docs.diff");
         assert!(ask(&policy, &cat, &out, &above).is_some(), "{cat}");
+
+        // An assignment of the prefix's variables is no path, though the CLI lists it as one and
+        // resolves the variable in it.
+        let plain = crate::work_folders::plain(Path::new(temp));
+        let plain = plain.to_str().unwrap();
+        let folder = format!("$d='{plain}'; ");
+        let assignments: &[(String, &[&str])] = &match cfg!(windows) {
+            true => [
+                (
+                    format!("{folder}$env:TMP=$d; $env:TEMP=$d; git diff"),
+                    &["$env:TMP=$d", "$env:TEMP=$d"][..],
+                ),
+                (
+                    "$env:TEMP=\"$PWD\\.proofkin-tmp\"; git diff".into(),
+                    &["$env:TEMP=$PWD\\.proofkin-tmp"],
+                ),
+                (
+                    format!("{folder}$env:TMP=$env:TEMP=$d; git diff"),
+                    &["$env:TMP=$env:TEMP=$d"],
+                ),
+                (
+                    "cmd /c \"set TEMP=%CD%\\.proofkin-tmp&& git diff\"".into(),
+                    &["TEMP=%CD%\\.proofkin-tmp"],
+                ),
+            ],
+            false => [
+                (
+                    format!("d='{plain}'; export TMPDIR=$d; git diff"),
+                    &["TMPDIR=$d"][..],
+                ),
+                (
+                    format!("d='{plain}'; export TMP=$d TEMP=$d; git diff"),
+                    &["TMP=$d", "TEMP=$d"],
+                ),
+                (
+                    "export TMPDIR=\"$PWD/.proofkin-tmp\"; git diff".into(),
+                    &["TMPDIR=$PWD/.proofkin-tmp"],
+                ),
+                (
+                    "TMPDIR=.proofkin-tmp git diff".into(),
+                    &["TMPDIR=.proofkin-tmp"],
+                ),
+            ],
+        };
+        let assigning = |command: &str, named: &[&str]| {
+            let resolved = |named: &str| {
+                named
+                    .replace("$env:TMP", system)
+                    .replace("$env:TEMP", system)
+            };
+            let paths: Vec<String> = named.iter().map(|named| resolved(named)).collect();
+            let all: Vec<&str> = named
+                .iter()
+                .copied()
+                .chain(paths.iter().map(String::as_str))
+                .collect();
+            let mut req = cli_request(&hooks, tool, command, &prefix, &all);
+            req["resolvedPaths"] = json!({ system: system });
+            for (named, path) in named.iter().zip(&paths) {
+                req["resolvedPaths"][*named] = json!(path);
+            }
+            policy.request_refusal(Some(&Shell), &req, &cli_test_env)
+        };
+        for (command, named) in assignments {
+            assert_eq!(assigning(command, named), None, "{command}");
+        }
+        let (public, named) = match cfg!(windows) {
+            true => (
+                "$env:TEMP='C:\\Users\\Public'; Get-ChildItem $env:TEMP",
+                "$env:TEMP=C:\\Users\\Public",
+            ),
+            false => ("export TMPDIR=/etc; ls $TMPDIR", "TMPDIR=/etc"),
+        };
+        assert!(assigning(public, &[named]).is_some(), "{public}");
 
         // The CLI resolves from the session's folder, the workspace.
         let request = |command: &str, named: &str| {

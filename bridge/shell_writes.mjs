@@ -29,13 +29,41 @@ const GIT_READERS = ["status", "diff", "add", "log", "show", "grep", "ls-files",
 // PowerShell's options of PRINTERS after which every quoted argument is still printed.
 const PRINT_OPTIONS = ["-nonewline", "-noenumerate", "-foregroundcolor", "-backgroundcolor"];
 
-const TEMP = /^(?:\$env:(?:temp|tmp)|%(?:temp|tmp)%|\$(?:tmpdir|temp|tmp))([/\\][^\n]*)?$/i;
+// The commands that change the shell's folder.
+export const CHANGERS = ["cd", "chdir", "pushd", "popd", "push-location", "pop-location", "set-location", "sl"];
 
-/** What comes after the step's own temp folder in `word`, if it starts with one of its variables. */
-export function inTemp(word) {
-  const found = TEMP.exec(word);
+/**
+ * Whether the command `name`, in lowercase, with `args` surely leaves every folder that is there where
+ * it is and as it is: it only reads, prints, writes a file, makes a folder or goes into one.
+ */
+export function keepsFolders(name, args) {
+  // It may make a command's name another's: `Set-Content function:cd ...`.
+  if (args.some((arg) => /(?:^|[:\\])(?:function|alias):/i.test(arg))) return false;
+  // A link may take the place of a folder that isn't there yet.
+  if (name === "new-item" || name === "ni") {
+    return args.some((arg, i) => /^-(?:item)?type$/i.test(arg) && args[i + 1]?.toLowerCase() === "directory");
+  }
+  if (name === "git") return GIT_READERS.includes(args.find((arg) => arg !== "--no-pager"));
+  if (name === "rg") return !args.some((arg) => arg.startsWith("--pre"));
+  return [
+    PRINTERS, POSIX_PRINTERS, WRITERS, TAKERS, POSIX_TAKERS, READERS, POSIX_READERS, CHANGERS,
+    ["mkdir", "md", "export"],
+  ].some((names) => names.includes(name));
+}
+
+// The variables that hold the task's own temp folder. A POSIX shell reads their names by case, and
+// Claude's sandbox sets only TMPDIR: TEMP and TMP may be this machine's or not set at all.
+const TEMP = /^(?:\$env:(?:temp|tmp)|%(?:temp|tmp)%)([/\\][^\n]*)?$/i;
+const POSIX_TEMP = /^\$TMPDIR([/\\][^\n]*)?$/;
+
+/** What comes after the task's own temp folder in `word`, if it starts with one of its variables. */
+export function inTemp(word, ps) {
+  const found = (ps ? TEMP : POSIX_TEMP).exec(word);
   return found ? found[1] ?? "" : null;
 }
+
+/** Whether the command `name`, in lowercase, prints its arguments. */
+export const prints = (name) => PRINTERS.includes(name) || POSIX_PRINTERS.includes(name);
 
 /** Thrown where a command may be read otherwise than its shell does, or may run something. */
 const UNSURE = new Error("unsure");
@@ -473,7 +501,7 @@ function assignable(variable) {
  */
 function placed(word, ps) {
   if (ps && word.text.toLowerCase() === "$null") return true;
-  const rest = inTemp(word.text);
+  const rest = inTemp(word.text, ps);
   const plain = rest === null ? word.plain : !/[$*?[`]/.test(rest);
   return plain && !(ps && [...(rest ?? word.text).matchAll(/:/g)].some((m) => m.index !== 1));
 }

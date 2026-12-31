@@ -18,6 +18,8 @@ const ALIASERS = ["set-alias", "sal", "new-alias", "nal"];
 const BLOCK_RUNNERS = ["%", "?", "foreach-object", "where-object", "foreach", "where", "else", "try", "finally", "do"];
 // What ends a part of a command that runs as a command of its own, or a redirection's target.
 const BOUNDARIES = ";|&(){}<>\n\r";
+// What a POSIX shell takes before a command's name.
+const BEFORE_COMMANDS = ["!", "builtin", "command", "do", "elif", "else", "if", "then", "time", "until", "while"];
 // Curly quotes, which PowerShell reads as quotes too.
 export const CURLY_QUOTES = /[\u2018-\u201F]/;
 
@@ -220,15 +222,17 @@ export function rangeOperator(text, span, strings) {
  * The commands of the shell command `text` that surely run, one after the other, each with its
  * `words` without their quotes and where it ends: those in no group or block, that nothing before
  * them may skip and nothing after them puts in a shell of their own. Up to the first thing that this
- * may read otherwise than the shell.
+ * may read otherwise than the shell. `kept`: whether nothing before it may rename, remove or replace
+ * a folder, which `keeps(name, args)` says of a command.
  */
-export function plainCommands(text, ps) {
+export function plainCommands(text, ps, keeps) {
   const unread = ["#", "<<", "--%"].map((it) => text.indexOf(it));
   unread.push(text.search(CURLY_QUOTES));
   const limit = Math.min(text.length, ...unread.filter((at) => at !== -1));
   const segments = split(text, ps);
   const found = [];
   let depth = 0;
+  let kept = true;
   for (let i = 0; i < segments.length; i += 1) {
     const segment = segments[i];
     if (segment.opener === "(" || segment.opener === "{") depth += 1;
@@ -242,10 +246,34 @@ export function plainCommands(text, ps) {
     const line = (opener) => opener === null || opener === undefined || ";\n\r".includes(opener);
     const ends = line(next?.opener) || ("&|".includes(next.opener) && doubled);
     if (depth === 0 && line(segment.opener) && ends && !segment.opaque) {
-      found.push({ words: segment.args.map((arg) => arg.text), end: last.span.end });
+      found.push({ words: segment.args.map((arg) => arg.text), end: last.span.end, kept });
     }
+    kept &&= keepsFolders(segment, text, ps, keeps);
   }
   return found;
+}
+
+/**
+ * Whether `segment` surely leaves every folder that is there where it is: a redirection's target,
+ * values or assignments of them, or a command that `keeps` knows, its output perhaps assigned.
+ */
+function keepsFolders(segment, text, ps, keeps) {
+  if (segment.redirect) return true;
+  // A POSIX shell looks for a `cd`'s folder in those of CDPATH first.
+  if (segment.opaque || segment.args.some((arg) => /^cdpath\+?=/i.test(arg.text))) return false;
+  const raw = (arg) => text.slice(arg.span.start, arg.span.end);
+  // PowerShell's variables and types' properties (`[Text.Encoding]::UTF8`), and assignments.
+  const named = (arg) => /^(?:\$(?:env:)?\w+|\[[\w.]+\]::\w+)$/.test(raw(arg));
+  const assigned = ps
+    ? /^(?:\$(?:env:)?\w+|\[[\w.]+\]::\w+)=(?:['"]|\d+$|(?:\$(?:env:)?\w+|\[[\w.]+\]::\w+)$)/
+    : /^[A-Za-z_]\w*=/;
+  // A type's method may do anything: `[IO.Directory]::Move(...)`.
+  const value = (arg) => text[arg.span.end] !== "("
+    && (assigned.test(raw(arg)) || (ps && segment.opener !== "&" && (/['"0-9]/.test(arg.lead) || named(arg))));
+  let { args } = segment;
+  while (ps && args[1]?.text === "=" && named(args[0])) args = args.slice(2);
+  if (args.every(value)) return true;
+  return !/['"\\/]/.test(raw(args[0])) && keeps(command(args[0]), args.slice(1).map((arg) => arg.text));
 }
 
 /** The arguments of the shell command `text` that are written with quotes: `[span, text]` each. */
@@ -257,16 +285,56 @@ export function quotedArguments(text, ps) {
 }
 
 /**
+ * The quoted arguments of the shell command `text` with a blank in them that read as one path, or the
+ * value of an option that does: `[span, path]` each. Not those of a command that `prints(name)` says
+ * only prints them, nor code or a sentence.
+ */
+export function quotedPaths(text, ps, prints) {
+  return split(text, ps)
+    .filter(({ args, redirect }) => redirect || !(args.length > 0 && prints(command(args[0]))))
+    .flatMap(({ args }) => args)
+    .filter((arg) => /['"]/.test(text.slice(arg.span.start, arg.span.end)))
+    .map((arg) => [arg.span, arg.text.startsWith("-") ? arg.text.slice(arg.text.indexOf("=") + 1) : arg.text])
+    .filter(([, path]) => /\p{White_Space}/u.test(path)
+      && !/[;{}|<>'"\n\r]|\p{White_Space}\.\.[/\\]|\.\.\p{White_Space}/u.test(path));
+}
+
+/**
+ * Where the shell command `text` goes to the home folder by a `cd` that names no folder: `cd`, `cd --`,
+ * `command cd -P`. In PowerShell the other names of `Set-Location` do the same. Not after a pipe, which
+ * hands it one or puts it in a shell of its own.
+ */
+export function bareChanges(text, ps) {
+  const names = ps ? ["cd", "chdir", "sl", "set-location"] : ["cd"];
+  const segments = split(text, ps);
+  const found = [];
+  segments.forEach(({ args, opener, redirect }, i) => {
+    const before = segments[i - 1];
+    const piped = opener === "|" && !(before?.args.length === 0 && before.opener === "|");
+    if (redirect || piped || opener === ")" || opener === "}") return;
+    const at = args.findIndex((arg) => ps || !has(BEFORE_COMMANDS, arg.text));
+    if (at === -1) return;
+    const name = ps ? command(args[at]) : args[at].text.replaceAll("\\", "");
+    const next = segments[i + 1];
+    // The stream of a redirection: `cd 2>/dev/null`.
+    const stream = (arg) => next?.redirect && arg.span.end === next.at && /^[0-9]$/.test(arg.text);
+    const bare = args.slice(at + 1).every((arg) => /^-./.test(arg.text) || stream(arg));
+    if (has(names, name) && bare && !continues(segments, i)) found.push(args[at].span.start);
+  });
+  return found;
+}
+
+/**
  * The parts of the shell command `text` and their arguments, with `'` and `"` quoting as PowerShell
- * and POSIX shells read them. A part has what opened it (`opener`, null at the start), whether it
- * may be no command of its own (`opaque`), whether it is a redirection's target (`redirect`) and its
+ * and POSIX shells read them. A part has what opened it (`opener`, null at the start) and where that
+ * is (`at`), whether it may be no command of its own (`opaque`), whether it is a redirection's target (`redirect`) and its
  * `args`. An argument has its `span`, its `text` without quotes, the first character it is written
  * with (`lead`), whether an unquoted comma follows it (`listed`), whether a shell may split it
  * otherwise (`unsure`), whether it may expand it into other words (`expands`), and whether it may
  * make it other arguments or an option (`moves`).
  */
 function split(text, ps) {
-  const segments = [{ opener: null, opaque: false, redirect: false, args: [] }];
+  const segments = [{ opener: null, at: 0, opaque: false, redirect: false, args: [] }];
   // For each `{` still open, whether the parts in it are opaque.
   const braces = [];
   let arg = null;
@@ -306,7 +374,7 @@ function split(text, ps) {
     if (boundary) {
       const redirect = "<>".includes(c) || ("&|".includes(c) && at > 0 && "<>".includes(text[at - 1]));
       const opaque = opensOpaque(text, at, c, segment, braces, ps);
-      segments.push({ opener: c, opaque, redirect, args: [] });
+      segments.push({ opener: c, at, opaque, redirect, args: [] });
     }
   }
   if (arg) {

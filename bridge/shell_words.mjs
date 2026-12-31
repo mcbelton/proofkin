@@ -101,7 +101,7 @@ function couldBe(pattern, name) {
  * and `..` are resolved: its first name there as Windows reads a name or, if `wild`, a name with a
  * wildcard that could match it (as leads_into_profiles in src/llm/policy.rs).
  */
-function leadsIntoProfiles(rest, wild) {
+export function leadsIntoProfiles(rest, wild) {
   let depth = 0;
   for (const name of rest.split(/[/\\]/)) {
     if (name === "" || name === ".") continue;

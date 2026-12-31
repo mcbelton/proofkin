@@ -350,5 +350,187 @@
     "shell": "bash",
     "there": ["x", "workspace/src/a/plan/x"],
     "host": "sandboxed"
+  },
+  {
+    "why": "a script only written whose regex starts with an escaped dollar sign",
+    "command": "@'\ns.replace(/\\$next/g, '')\n'@ | Set-Content src\\x.js",
+    "shell": "powershell",
+    "there": ["workspace/src/a.js"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "a script only written whose regex is a line end",
+    "command": "@'\ns.replace(/\\n/g, ' ')\n'@ | Set-Content src\\x.js",
+    "shell": "powershell",
+    "there": ["workspace/src/a.js"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "a script only written whose regex is a whole word",
+    "command": "@'\nconst own = /\\bown\\b/.test(s);\n'@ | Set-Content src\\x.js",
+    "shell": "powershell",
+    "there": ["workspace/src/a.js"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "a script only written whose regex is a path with its slashes escaped",
+    "command": "@'\nconst api = /\\/api\\/v1/.test(s);\n'@ | Set-Content src\\x.js",
+    "shell": "powershell",
+    "there": ["workspace/src/a.js"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "a .. from the folder of a cd that only reads, prints and assignments come before",
+    "command": "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $null = New-Item -ItemType Directory -Force -Path 'out'; $env:CI = '1'; git --no-pager status; cd e2e; node ..\\tools\\check.js; cd ..",
+    "shell": "powershell",
+    "there": ["workspace/e2e/a.js", "workspace/tools/check.js"],
+    "host": "any"
+  },
+  {
+    "why": "a .. from the folder of a cd that only reads and assignments come before, in bash",
+    "command": "mkdir -p out; export CI=1; n=2; git status; cd e2e && node ../tools/check.js; cd ..",
+    "shell": "bash",
+    "there": ["workspace/e2e/a.js", "workspace/tools/check.js"],
+    "host": "any"
+  },
+  {
+    "why": "a .NET method that reads a file of the workspace after a cd",
+    "command": "cd ui; [IO.File]::ReadAllText('app.js')",
+    "shell": "powershell",
+    "there": ["workspace/ui/app.js"],
+    "host": "any"
+  },
+  {
+    "why": "escapes and a name that no name at the drive's root starts with, as arguments",
+    "command": "Write-Output \\s+ \\d+ '\\n' '\\nothing-by-this-name'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a pattern with a variable in quotes that sed takes",
+    "command": "sed '/$x/d' notes.txt",
+    "shell": "bash",
+    "there": ["workspace/notes.txt"],
+    "host": "any"
+  },
+  {
+    "why": "a cd glued to letters whose lowercase is longer",
+    "command": "cd\\İİİ",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a regex with alternatives after -match, in a block that counts lines",
+    "command": "$i=0; Get-Content tests\\pull_reviews.rs | ForEach-Object { $i++; if ($i -lt 2600 -and $_ -match '^    (async )?(pub )?(async )?fn (start|send|finish|new|save|head)\\b|^const TEST_WAIT|^fn thread\\(') { \"$i $_\" } }",
+    "shell": "powershell",
+    "there": ["workspace/tests/pull_reviews.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a regex with alternatives after -match, in a loop's condition",
+    "command": "foreach($l in $c){ if($l -match '^(async )?function (a|b)\\b') { $l } }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a division in Python",
+    "command": "python3 -c \"print(10 / 3)\"",
+    "shell": "any",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a whole division in Python",
+    "command": "python3 -c \"print(10 // 3)\"",
+    "shell": "any",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a division in JavaScript",
+    "command": "node -e \"console.log(total / 3)\"",
+    "shell": "any",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "divisions in a script a here-document hands to Python",
+    "command": "python3 - <<'EOF'\nn = 4\nx = sum(a) / n\nprint((x + 1) / n, x / n)\nEOF",
+    "shell": "bash",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable the command sets",
+    "command": "d=build; ls $d{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a loop's variable",
+    "command": "for d in a b; do ls $d{rooted}/outside; done",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a PowerShell variable the command sets",
+    "command": "$d = 'build'; ls $d{rooted}\\outside",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after the shell's own folder",
+    "command": "ls $PWD{rooted}/outside",
+    "shell": "any",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a ** over files, with a .proofkin that has no profiles",
+    "command": "shopt -s globstar dotglob; ls **/*.rs; wc -l **/*",
+    "shell": "bash",
+    "there": ["workspace/src/a.rs", "workspace/.proofkin/plan-conventions.md"],
+    "host": "any"
+  },
+  {
+    "why": "a quoted path with a blank from the folder a cd went into",
+    "command": "cd ui; cat \"../my notes.txt\"",
+    "shell": "any",
+    "there": ["workspace/ui/x", "workspace/my notes.txt"],
+    "host": "any"
+  },
+  {
+    "why": "a cd that is an argument",
+    "command": "git log --grep='cd' -- a; rg cd src; man cd; type cd",
+    "shell": "bash",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a file URL in the workspace",
+    "command": "curl file:{rooted}/workspace/a.txt",
+    "shell": "bash",
+    "there": ["workspace/a.txt"],
+    "host": "any"
+  },
+  {
+    "why": "a ~ that starts no word",
+    "command": "git diff HEAD~1 -- src",
+    "shell": "any",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a .. after a cd that an export of another variable leaves alone",
+    "command": "export X=1; cd ui; cat ../notes.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/x", "workspace/notes.txt"],
+    "host": "any"
   }
 ]

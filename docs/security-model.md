@@ -1285,8 +1285,8 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   `%TMP%` and `$TMPDIR` as this folder ([the rule](#when-a-shell-command-is-refused)), while
   a command that names the machine's temp folder by its full path is refused (issue #1507).
   The model sees each command with this setting in front, as if it had written it, so a
-  full-access task's instructions tell it that the folder is Proofkin's: not to delete it,
-  and not to report it as its change (issue #1533). A command that deletes it anyway doesn't
+  full-access task's instructions tell it that the folder is Proofkin's: not to set the
+  variables itself, not to delete the folder, and not to report it as its change (issue #1533). A command that deletes it anyway doesn't
   break the next one, which makes it again before the model's own part runs. A task's
   [images](web-ui.md#attachments-in-a-message) are written there too, owner-only, and go with its run.
 - **Long outputs of Copilot's tools** (issue #4836): when a tool's output is longer than
@@ -1340,13 +1340,14 @@ refuses one that plainly names a place outside the workspace, early and with a r
 Some words are refused whether or not something is there:
 
 - the home folder and its variables (`~`, `$HOME`, `$env:USERPROFILE`, `%APPDATA%`,
-  `[Environment]::GetFolderPath(...)`, ...);
+  `[Environment]::GetFolderPath(...)`, ...), another account's (`~root/x` in a POSIX shell), and
+  a `cd` or `Set-Location` without a folder, which may go there;
 - a credential file;
 - a `.proofkin` folder other than the workspace's own, and `.proofkin/profiles` (below);
 - an argument whose `..` leads out of the workspace, also after a variable, which may hold the
   workspace itself (`$PWD\..\x`);
-- a path on another machine (`\\server\share\x`, or `/dev/tcp/host/80` in a POSIX shell) or of a
-  device (`\\?\C:\x`), and one that Proofkin can't look up.
+- a path on another machine (`\\server\share\x`, `file://server/share/x`, or `/dev/tcp/host/80` in
+  a POSIX shell) or of a device (`\\?\C:\x`), and one that Proofkin can't look up.
 
 The rest follows these rules:
 
@@ -1356,17 +1357,29 @@ The rest follows these rules:
   (`$l[($a-1)..($b-1)]`), a regex's `\|` and the `f:` of `with open(path) as f:` run. A variable
   in a path may be any name, so `C:\Users\$name\x` is refused if anything is in `C:\Users`. What
   a POSIX shell makes of a list in braces (`.{.,x}/y`), a variable's default (`${x:-..}/y`) or
-  numbered characters (`$'\x2e\x2e/y'`) counts as the word it gives.
+  numbered characters (`$'\x2e\x2e/y'`) counts as the word it gives. A variable at a word's start
+  that the command doesn't set may be empty, so `$x/etc/passwd` counts as `/etc/passwd` too. A
+  file URL (`file:///etc/passwd`, `file:/etc/%70asswd`) counts as the path it names.
 - **A relative path counts from the folder the command is in.** After `cd`, `Push-Location` or
   `Set-Location` to a plain folder of the workspace, `..` counts from there. Where Proofkin
   can't follow the command, the path counts from the workspace's root and from each folder
-  the command names, and must stay in the workspace from all of them.
+  the command names, and must stay in the workspace from all of them. So it does after a
+  command that may have moved the folder first (`mv ui u2; cd ui`) or changed what `cd` does
+  (an alias, a function, `CDPATH`). A .NET method such as
+  `[IO.File]::ReadAllText(...)` doesn't follow a `cd`, so the workspace's root counts for a
+  command that uses one, too.
+- **A name right under a root is refused if a name there starts with it**, as an argument:
+  the shell may put the rest after it (`'C:\Us' + 'ers\x'`).
+- **A command that names too many places is refused**: Proofkin looks each place up once, and
+  at most 10,000 of them.
 - **`$env:TEMP`, `$env:TMP`, `%TEMP%`, `%TMP%` and `$TMPDIR` are the task's own temp folder**,
-  `.proofkin-tmp` in the workspace, unless the command may set the variable itself.
+  `.proofkin-tmp` in the workspace, unless the command may set the variable itself. `$tmp`, or
+  `$TEMP` in PowerShell, is a variable like any other.
 - **The words of a script aren't arguments.** In a here-string or here-document handed to
   Python or Node, and in a quoted string of several words, a `..` that leads out follows the
-  first rule. Text handed to a shell (`iex`, `cmd /c`, `bash`, `powershell -Command`) is read
-  as commands.
+  first rule, and a `/` between two values is a division. A quoted string that is one path with
+  a blank in it (`"../a/my file.txt"`) is an argument. Text handed to a shell (`iex`, `cmd /c`,
+  `bash`, `powershell -Command`) is read as commands.
 - **Text that a command only puts in a file or prints isn't its words**, such as what
   `Set-Content` or `cat > notes.md <<'EOF'` writes. It is refused only for the home folder,
   a credential file, `.proofkin/profiles`, or a full path to something outside the workspace
@@ -1391,8 +1404,9 @@ shell may build the path before the folder (`%HOMEDRIVE%%HOMEPATH%\.proofkin`,
 own too, may have no other word that leads into `profiles` (`cd .proofkin; type profiles\...`).
 That counts in any letter case, with either slash, and as Windows also reads the name
 (`.proofkin.`, `.proofkin::$INDEX_ALLOCATION`, `PROOFK~1`). A name with a wildcard (`.proofk?n`,
-`p*`) counts if it matches such a folder that is there, or if Proofkin can't tell where it
-leads. Name the workspace's `.proofkin/` from its top, not by its absolute path.
+`p*`) counts if it matches such a folder that is there, a link too, or if Proofkin can't tell
+where it leads, and so does a `**` that a POSIX shell may take into every folder. Name the
+workspace's `.proofkin/` from its top, not by its absolute path.
 
 The rules for written text and for URLs need a sandbox that surely denies paths: for Copilot
 one that reports `denied_paths`, for Claude always. Elsewhere only this check stands between
@@ -1409,6 +1423,8 @@ commands test both. What the bridge can't know, it refuses:
   `cd $TMPDIR` the bridge can't follow the command either;
 - on Windows, where Claude's shell is Git Bash, that shell's own folders (`/`, `/etc`, `/tmp`,
   ...). `/c/...` is drive C.
+
+On Windows the tables' rows for a POSIX shell are checked in the bridge as Git Bash's commands too.
 
 A refusal says what to do instead: name files in the workspace, use `.proofkin-tmp` as the
 temp folder, and remember the network is off.

@@ -1,7 +1,8 @@
 // The Claude bridge's check of shell commands against the tables that the Rust policy is checked
 // with (`ShellRow` in src/llm/policy.rs): every row of shell_commands_run.json runs, and every row of
 // shell_commands_refused.json is refused for its reason, so the two checks can't drift apart
-// (#4822). Prints each row that fails, by its `why`.
+// (#4822). On Windows, where Claude's shell is Git Bash, a second pass judges the `bash` and `any`
+// rows as that shell's commands. Prints each row that fails, by its pass and its `why`.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +14,15 @@ const { commandRefusal } = await import("../../bridge/index.mjs");
 
 const WINDOWS = process.platform === "win32";
 const HOSTS = { sandboxed: [true], unsandboxed: [false], any: [true, false] };
+/** The passes over the tables here: which rows each judges, and as which shell's commands. */
+const PASSES = WINDOWS
+  ? [{ name: "PowerShell", shell: "powershell" }, { name: "Git Bash", shell: "bash" }]
+  : [{ name: "POSIX shell", shell: "bash" }];
+/** Refused rows about the root `/` in a script's text: in Git Bash it is no drive's root. */
+const NOT_IN_GIT_BASH = new Set([
+  "the root in a command that a script runs",
+  "the root after an option in a command that a script runs",
+]);
 const table = (name) => JSON.parse(readFileSync(fileURLToPath(new URL(name, import.meta.url)), "utf8"));
 
 /** The highest letter from `d` to `z` that no drive of this machine has. */
@@ -23,16 +33,24 @@ function absentDrive() {
 
 const absent = absentDrive();
 
-/** What the check says of `row`, in a folder of its own, for each host the row is about. */
-function verdicts(row) {
+/** `path` of Windows as Git Bash writes it: `/c/x`. */
+const inGitBash = (path) => `/${path[0].toLowerCase()}${path.slice(2).replaceAll("\\", "/")}`;
+
+/**
+ * What the check says of `row` as a command of `shell`, in a folder of its own, for each host the
+ * row is about.
+ */
+function verdicts(row, shell) {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), "bridge-shell-")));
   const root = parse(base).root;
+  const temp = tmpdir().replace(/[/\\]+$/, "");
+  const gitBash = WINDOWS && shell === "bash";
   const values = {
-    base,
-    rooted: WINDOWS ? base.slice(root.length - 1) : base,
+    base: gitBash ? inGitBash(base) : base,
+    rooted: gitBash ? inGitBash(base) : WINDOWS ? base.slice(root.length - 1) : base,
     letter: WINDOWS ? base[0].toLowerCase() : "c",
     absent,
-    temp: tmpdir().replace(/[/\\]+$/, ""),
+    temp: gitBash ? inGitBash(temp) : temp,
   };
   const filled = (text) => text.replace(/\{(base|rooted|letter|absent|temp)\}/g, (_, name) => values[name]);
   const home = process.env.PROOFKIN_HOME;
@@ -52,7 +70,7 @@ function verdicts(row) {
     return HOSTS[row.host].map((sandboxed) => ({
       command,
       sandboxed,
-      reason: commandRefusal(join(base, "workspace"), command, { sandboxed }),
+      reason: commandRefusal(join(base, "workspace"), command, { sandboxed, powershell: shell === "powershell" }),
     }));
   } finally {
     if (home === undefined) delete process.env.PROOFKIN_HOME;
@@ -62,28 +80,51 @@ function verdicts(row) {
 }
 
 const failed = [];
-const checked = { run: 0, refused: 0 };
-for (const kind of ["run", "refused"]) {
-  for (const row of table(`shell_commands_${kind}.json`)) {
+const tables = { run: table("shell_commands_run.json"), refused: table("shell_commands_refused.json") };
+for (const [kind, rows] of Object.entries(tables)) {
+  for (const row of rows) {
     assert.ok(["powershell", "bash", "any"].includes(row.shell), `${row.why}: unknown shell ${row.shell}`);
     assert.equal(kind === "refused", typeof row.says === "string", `${row.why}: only a refused row says why`);
-    if (row.shell === (WINDOWS ? "bash" : "powershell")) continue;
-    checked[kind] += 1;
-    for (const { command, sandboxed, reason } of verdicts(row)) {
-      const passed = kind === "run" ? reason === null : reason?.includes(row.says);
-      if (passed) continue;
-      failed.push([
-        `${kind} row "${row.why}" (${sandboxed ? "sandboxed" : "unsandboxed"})`,
-        `  command: ${JSON.stringify(command)}`,
-        `  wanted:  ${kind === "run" ? "it runs" : `refused, saying "${row.says}"`}`,
-        `  got:     ${reason ?? "it runs"}`,
-      ].join("\n"));
-    }
   }
 }
-assert.ok(checked.run > 0 && checked.refused > 0, "each table has rows for this system's shell");
+for (const why of NOT_IN_GIT_BASH) {
+  assert.ok(tables.refused.some((row) => row.why === why), `no refused row "${why}"`);
+}
+const counts = PASSES.map(({ name, shell }) => {
+  const checked = { run: 0, refused: 0 };
+  for (const [kind, rows] of Object.entries(tables)) {
+    for (const row of rows) {
+      if (row.shell !== "any" && row.shell !== shell) continue;
+      if (name === "Git Bash" && NOT_IN_GIT_BASH.has(row.why)) continue;
+      checked[kind] += 1;
+      for (const { command, sandboxed, reason } of verdicts(row, shell)) {
+        const passed = kind === "run" ? reason === null : reason?.includes(row.says);
+        if (passed) continue;
+        failed.push([
+          `${name}: ${kind} row "${row.why}" (${sandboxed ? "sandboxed" : "unsandboxed"})`,
+          `  command: ${JSON.stringify(command)}`,
+          `  wanted:  ${kind === "run" ? "it runs" : `refused, saying "${row.says}"`}`,
+          `  got:     ${reason ?? "it runs"}`,
+        ].join("\n"));
+      }
+    }
+  }
+  assert.ok(checked.run > 0 && checked.refused > 0, `each table has rows for ${name}`);
+  return `${name}: ${checked.run} run, ${checked.refused} refused`;
+});
+
+// A long text in a command that may be in any folder: each place is looked up once, up to a limit.
+for (const [words, wanted] of [[1_000, null], [20_000, "names too many places"]]) {
+  const script = Array.from({ length: words }, (_, n) => `(word${n}) { word${n} }\n`).join("");
+  const body = WINDOWS ? `@'\n${script}'@ | Set-Content a.txt` : `cat > a.txt <<'EOF'\n${script}EOF\n`;
+  const [{ reason }] = verdicts({
+    why: "a long text", command: `cd $dir; ls src ui; ${body}`, there: ["workspace/src/a", "workspace/ui/a"],
+    host: "unsandboxed",
+  }, WINDOWS ? "powershell" : "bash");
+  assert.ok(wanted ? reason?.includes(wanted) : reason === null, `a text of ${words} words: ${reason}`);
+}
 if (failed.length > 0) {
   console.error(`${failed.length} row(s) of the shell tables fail in the bridge:\n${failed.join("\n")}`);
   process.exit(1);
 }
-console.log(`bridge shell tables: ${checked.run} run, ${checked.refused} refused`);
+console.log(`bridge shell tables: ${counts.join("; ")}`);

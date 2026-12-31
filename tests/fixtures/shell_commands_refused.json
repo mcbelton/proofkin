@@ -705,5 +705,366 @@
     "there": ["outside/secret.txt"],
     "host": "any",
     "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. from the folder of a cd that may no longer be there",
+    "command": "Rename-Item ui u2; cd ui; Get-Content ..\\secret.txt",
+    "shell": "powershell",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "..\\secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. from the folder of a cd that a .NET method may have moved",
+    "command": "[IO.Directory]::Move('ui', 'u2'); cd ui; Get-Content ..\\secret.txt",
+    "shell": "powershell",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "..\\secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. from the folder of a cd that may no longer be there, in bash",
+    "command": "mv ui u2; cd ui; cat ../secret.txt",
+    "shell": "bash",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. that a .NET method reads from the shell's first folder, which a cd doesn't change",
+    "command": "cd ui; [IO.File]::ReadAllText('..\\secret.txt')",
+    "shell": "powershell",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "..\\secret.txt is outside the workspace"
+  },
+  {
+    "why": "a path in two parts, the first the start of a name at the drive's root",
+    "command": "Get-Content ('C:\\Us' + 'ers\\Public\\notes.txt')",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "C:\\Us is outside the workspace"
+  },
+  {
+    "why": "a path in two parts that -join puts together",
+    "command": "Get-Content ('C:\\Us', 'ers\\Public\\notes.txt' -join '')",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "C:\\Us is outside the workspace"
+  },
+  {
+    "why": "a path whose start a variable holds",
+    "command": "p=/et; cat ${p}c/passwd",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "/et is outside the workspace"
+  },
+  {
+    "why": "a path with an escape in text that dash runs",
+    "command": "dash -c 'cat /e\\tc/passwd'",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a wildcard at the root in text that npx hands a shell",
+    "command": "npx -c \"cp -r /et* copy\"",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a wildcard at the drive's root in text that npx hands a shell",
+    "command": "npx -yc \"type \\Us*\"",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a cd glued to a .. and a letter whose lowercase is shorter",
+    "command": "cd..\\ẞ",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "another account's home folder",
+    "command": "cat ~root/x",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "a file URL that names this machine",
+    "command": "curl file://localhost/{rooted}/outside/secret.txt",
+    "shell": "any",
+    "there": ["outside/secret.txt"],
+    "host": "sandboxed",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file URL with a letter as its number",
+    "command": "curl file:///{base}/%6futside/secret.txt",
+    "shell": "any",
+    "there": ["outside/secret.txt"],
+    "host": "sandboxed",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file URL with one slash",
+    "command": "curl file:{rooted}/outside/secret.txt",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file URL with one slash and a drive",
+    "command": "curl file:/{base}/outside/secret.txt",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file URL on another machine",
+    "command": "curl file://server/share/x",
+    "shell": "any",
+    "there": [],
+    "host": "sandboxed",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd that an alias with quotes in its name changed",
+    "command": "shopt -s expand_aliases\nalias c'd'=false\ncd ui; cat ../notes.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/x", "workspace/notes.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd that a function: item changed",
+    "command": "Set-Content function:cd 'x'; cd ui; cat ..\\notes.txt",
+    "shell": "powershell",
+    "there": ["workspace/ui/x", "workspace/notes.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd that CDPATH may lead elsewhere",
+    "command": "CDPATH=lib; cd ui; cat ../notes.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/x", "workspace/lib/ui/y"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd that an exported CDPATH may lead elsewhere",
+    "command": "export CDPATH=lib; cd ui; cat ../notes.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/x", "workspace/lib/ui/y"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a cd without a folder",
+    "command": "cd; cat notes.txt",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "a cd with only an option",
+    "command": "cd -P && cat notes.txt",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "a cd with only a --",
+    "command": "cd --\ncat notes.txt",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "a cd without a folder after a word before commands",
+    "command": "command cd 2>/dev/null; cat notes.txt",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "a cd without a folder in text a shell runs",
+    "command": "bash -c \"cd; cat notes.txt\"",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "a Set-Location without a folder",
+    "command": "Set-Location; cat notes.txt",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "a .. after a cd into a folder that a command removed",
+    "command": "rm -rf ui; cd ui; cat ../notes.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/x", "workspace/notes.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a quoted path with a blank in its name",
+    "command": "cat \"../missing/dir/file name.txt\"",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a quoted path with a blank after an option",
+    "command": "cat --file='../missing/dir/file name.txt'",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a quoted path with a blank before its ..",
+    "command": "cat \"my dir/../../missing/x\"",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a ** that goes into every folder, before profiles",
+    "command": "shopt -s globstar dotglob; cat **/profiles/me/x",
+    "shell": "bash",
+    "there": ["workspace/src/.proofkin/profiles/me/x"],
+    "host": "any",
+    "says": "Proofkin's profiles"
+  },
+  {
+    "why": "a ** that goes into every folder, before a wildcard",
+    "command": "shopt -s globstar dotglob; cat **/p*/me/x",
+    "shell": "bash",
+    "there": ["workspace/src/.proofkin/profiles/me/x"],
+    "host": "any",
+    "says": "Proofkin's profiles"
+  },
+  {
+    "why": "a ** before a wildcard with a dot",
+    "command": "cat **/.p*/profiles/me/x",
+    "shell": "bash",
+    "there": ["workspace/a/b/.proofkin/profiles/me/x"],
+    "host": "any",
+    "says": "Proofkin's profiles"
+  },
+  {
+    "why": "wildcards for the names of a .proofkin that is a link",
+    "command": "cat .proofk?n/p*/me/x",
+    "shell": "any",
+    "there": ["workspace/store/profiles/me/x"],
+    "links": { "workspace/.proofkin": "workspace/store" },
+    "host": "any",
+    "says": "Proofkin's profiles"
+  },
+  {
+    "why": "a path after a variable nothing sets",
+    "command": "cat $EMPTY{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable in braces nothing sets",
+    "command": "cat ${EMPTY}{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable set to nothing",
+    "command": "x=; cat \"$x{rooted}/outside/x\"",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a PowerShell variable nothing sets",
+    "command": "cat $empty{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after an environment variable nothing sets",
+    "command": "cat $env:EMPTY{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a $tmp that isn't the temp folder's variable",
+    "command": "cat $tmp{rooted}/outside/x",
+    "shell": "any",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a $tmp that isn't the temp folder's variable",
+    "command": "cat $tmp/../x",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the root in a command that a script runs",
+    "command": "python3 -c \"os.system('ls / x')\"",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the root after an option in a command that a script runs",
+    "command": "python3 -c \"os.system('ls -a / x')\"",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the root in text a shell runs",
+    "command": "bash -c \"ls / x\"",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
   }
 ]

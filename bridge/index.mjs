@@ -239,11 +239,12 @@ export function commandRefusal(
   const patterns = spans(whole, powershell);
   const home = commandWords(whole)
     .some(([at, word]) => word === "~" && !patterns.some((it) => it.start <= at && at < it.end));
-  if (home || HOME_REFS.some((r) => lower.includes(r))) {
+  const skipped = spans(read, powershell);
+  if (home || HOME_REFS.some((r) => lower.includes(r)) || places.goesHome(skipped)) {
     return "shell commands may not reference the home folder: name files in the workspace "
       + "(your temp folder is .proofkin-tmp)";
   }
-  const reason = places.refusal(found, spans(read, powershell));
+  const reason = places.refusal(found, skipped);
   if (reason) return reason;
   for (const { start, end } of written) {
     const why = Places.written(root, whole.slice(start, end), powershell, folders).writtenRefusal();

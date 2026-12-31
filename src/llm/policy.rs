@@ -1555,30 +1555,37 @@ impl Workspace {
         let home = command_words(whole)
             .iter()
             .any(|(at, word)| *word == "~" && !no_paths.iter().any(|span| span.contains(at)));
-        if home || HOME_REFS.iter().any(|r| lower.contains(r)) {
+        let skipped = skipped(text);
+        if home || HOME_REFS.iter().any(|r| lower.contains(r)) || places.goes_home(&skipped) {
             return Some(HOME_REFUSAL.into());
         }
-        places.refusal(&spans, &skipped(text)).or_else(|| {
+        places.refusal(&spans, &skipped).or_else(|| {
             written
                 .iter()
                 .find_map(|span| Places::written(self, &whole[span.clone()]))
         })
     }
 
-    /// Why the shell command `text` is refused for `path`, which the Copilot CLI lists as one it
-    /// may read or write, or `None`: as [`Self::check_command`] judges its words.
-    pub(crate) fn check_listed_path(&self, text: &str, path: &str) -> Option<String> {
+    /// Why the shell command `text` is refused for one of `paths`, which the Copilot CLI lists as
+    /// those it may read or write, or `None`: as [`Self::check_command`] judges its words.
+    pub(crate) fn check_listed_paths(&self, text: &str, paths: &[String]) -> Option<String> {
+        if paths.is_empty() {
+            return None;
+        }
         let text = &*shell_places::without_temp_braces(text);
-        let path = &*shell_places::without_temp_braces(path);
         let written = self.only_written(text);
         let whole = text;
         let text = &*shell_writes::blanked(whole, &written);
-        let in_written = |span: &std::ops::Range<usize>| whole[span.clone()].contains(path);
-        if !path.is_empty() && !text.contains(path) && written.iter().any(in_written) {
-            return Places::written(self, path);
-        }
         let words: Vec<&str> = command_words(text).iter().map(|&(_, t)| t).collect();
-        Places::new(self, text).listed(path, &words)
+        let places = Places::new(self, text);
+        paths.iter().find_map(|path| {
+            let path = &*shell_places::without_temp_braces(path);
+            let in_written = |span: &std::ops::Range<usize>| whole[span.clone()].contains(path);
+            if !path.is_empty() && !text.contains(path) && written.iter().any(in_written) {
+                return Places::written(self, path);
+            }
+            places.listed(path, &words)
+        })
     }
 
     /// Where in `text`, a shell command, a quoted word (`'…'` or `"…"`) names a program of

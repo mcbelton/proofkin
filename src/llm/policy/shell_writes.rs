@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use super::patterns::CURLY_QUOTES;
-use super::shell_places::in_temp;
+use super::shell_places::{CHANGERS, in_temp};
 
 /// The commands that print their arguments.
 const PRINTERS: &[&str] = &["echo", "write", "write-output", "write-host"];
@@ -85,6 +85,53 @@ const GIT_READERS: &[&str] = &[
     "ls-files",
     "rev-parse",
 ];
+
+/// Whether the command `name`, in lowercase, with `args` surely leaves every folder that is there
+/// where it is and as it is: it only reads, prints, writes a file, makes a folder or goes into one.
+pub(super) fn keeps_folders(name: &str, args: &[&str]) -> bool {
+    // It may make a command's name another's: `Set-Content function:cd ...`.
+    let defines = |arg: &&str| {
+        let lower = arg.to_lowercase();
+        ["function:", "alias:"].iter().any(|drive| {
+            lower
+                .match_indices(drive)
+                .any(|(at, _)| at == 0 || lower[..at].ends_with([':', '\\']))
+        })
+    };
+    if args.iter().any(defines) {
+        return false;
+    }
+    match name {
+        // A link may take the place of a folder that isn't there yet.
+        "new-item" | "ni" => args.windows(2).any(|pair| {
+            matches!(pair[0].to_lowercase().as_str(), "-itemtype" | "-type")
+                && pair[1].eq_ignore_ascii_case("directory")
+        }),
+        "git" => args
+            .iter()
+            .find(|arg| **arg != "--no-pager")
+            .is_some_and(|sub| GIT_READERS.contains(sub)),
+        "rg" => !args.iter().any(|arg| arg.starts_with("--pre")),
+        "mkdir" | "md" | "export" => true,
+        _ => [
+            PRINTERS,
+            POSIX_PRINTERS,
+            WRITERS,
+            TAKERS,
+            POSIX_TAKERS,
+            READERS,
+            POSIX_READERS,
+            CHANGERS,
+        ]
+        .iter()
+        .any(|names| names.contains(&name)),
+    }
+}
+
+/// Whether the command `name`, in lowercase, prints its arguments.
+pub(super) fn prints(name: &str) -> bool {
+    PRINTERS.contains(&name) || POSIX_PRINTERS.contains(&name)
+}
 
 #[derive(Debug, PartialEq)]
 enum Token {
@@ -878,7 +925,7 @@ fn placed(word: &Word, powershell: bool) -> bool {
     if powershell && text.eq_ignore_ascii_case("$null") {
         return true;
     }
-    let (plain, path) = match in_temp(text) {
+    let (plain, path) = match in_temp(text, powershell) {
         Some(rest) => (!rest.contains(['$', '*', '?', '[', '`']), rest),
         None => (word.plain, text),
     };

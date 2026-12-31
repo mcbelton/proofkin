@@ -9,18 +9,23 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import { basename, dirname, join, parse, sep } from "node:path";
 import { PROFILES_DIR, REPOSITORY_DIR, TEMP_DIR, inProfile, namesFrom, real, sensitive, within } from "./paths.mjs";
-import { likelyRegexes, plainCommands, quotedArguments, rangeOperator, CURLY_QUOTES } from "./shell_patterns.mjs";
-import { commandWords, namesProfiles, wildcardMatches } from "./shell_words.mjs";
-import { inTemp } from "./shell_writes.mjs";
+import {
+  bareChanges, likelyRegexes, plainCommands, quotedArguments, quotedPaths, rangeOperator, CURLY_QUOTES,
+} from "./shell_patterns.mjs";
+import { commandWords, leadsIntoProfiles, namesProfiles, wildcardMatches } from "./shell_words.mjs";
+import { CHANGERS, inTemp, keepsFolders, prints } from "./shell_writes.mjs";
 
 const WINDOWS = process.platform === "win32";
 
-// The commands that change the shell's folder.
-const CHANGERS = ["cd", "chdir", "pushd", "popd", "push-location", "pop-location", "set-location", "sl"];
 // What changes a script's folder, or may make a changer something else, wherever a word has it.
 const HIDDEN_CHANGERS = ["chdir", "currentdirectory", "cdpath"];
 // The programs and commands that run text they are given as commands.
-const SHELLS = ["cmd", "powershell", "pwsh", "bash", "sh", "zsh", "wsl", "iex", "invoke-expression", "eval"];
+const SHELLS = [
+  "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh", "wsl",
+  "iex", "invoke-expression", "eval",
+];
+// The programs that hand a shell the text after `-c` or `--call`, and only then.
+const CALLERS = ["npx", "npm"];
 // What a word that hands text to a shell holds in PowerShell.
 const SHELL_NAMES = ["comspec", "scriptblock", "invokescript"];
 // The commands that make a drive, whose letter then leads where the command says.
@@ -46,6 +51,20 @@ const MOST_LINKS = 40;
 const MOST_FOLDERS = 64;
 // How many of the words that a list in braces makes are read.
 const MOST_LISTS = 256;
+// How many places one command may have looked up: a script's words may each count from many folders.
+const MOST_LOOKUPS = 10_000;
+const TOO_MANY = "this command names too many places for Proofkin to look each one up: write a long "
+  + "text with your file tools, or split the command";
+
+// What uses a path in PowerShell's own process, whose folder `cd` doesn't change: a type's method
+// (`[IO.File]::ReadAllText`, `$file::Exists`) or a new object. The name of a plain type is in the
+// first group.
+const DOTNET = /(?:\[([\w.]+)\]|\]|\$\w+)\s*::|\bnew-object\b/gi;
+// The types of .NET that take no path.
+const NO_PATHS = [
+  "console", "text.encoding", "environment", "math", "string", "int", "char", "convert", "datetime",
+  "guid", "regex",
+];
 
 // A variable or a command of its own in a name, as PowerShell and a POSIX shell write one.
 const VARIABLE = /\$[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}?$^@*#!{(-]/u;
@@ -70,11 +89,30 @@ const onlySlashes = (word) => (WINDOWS ? /^[/\\]*$/ : /^\/*$/).test(word);
 const withoutSlashes = (word) => word.replace(WINDOWS ? /^[/\\]+|[/\\]+$/g : /^\/+|\/+$/g, "");
 const wild = (name) => /[*?]/.test(name) || (name.includes("[") && name.includes("]"));
 
-/** If `word` is a URL, whether it is a file's, and what follows its scheme, as a path. */
+/**
+ * If `word` is a URL, whether it is a file's (`file`), the path that one names, its `%2e` and the like
+ * read, and whether it is on another machine (`machine`): `file://server/x`, not `file://localhost/x`
+ * nor `file:/x`.
+ */
 function url(word) {
-  const found = /^([A-Za-z0-9+\-.]{2,}):\/\/([^]*)$/.exec(word);
-  if (!found) return null;
-  return { file: found[1].toLowerCase() === "file", path: WINDOWS ? found[2].replace(/^\/+/, "") : found[2] };
+  const [, rest] = /^file:(\/[^]*)$/i.exec(word) ?? [];
+  if (rest === undefined) return /^[A-Za-z0-9+\-.]{2,}:\/\//.test(word) ? { file: false } : null;
+  const read = (path) => {
+    const text = path.replace(/(?:%[0-9A-Fa-f]{2})+/g, (hex) => Buffer.from(hex.replaceAll("%", ""), "hex").toString());
+    return WINDOWS && /^[/\\][A-Za-z]:/.test(text) ? text.slice(1) : text;
+  };
+  if (!rest.startsWith("//")) return { file: true, path: read(rest), machine: false };
+  const after = rest.slice(2);
+  const end = after.search(SLASH);
+  const host = end === -1 ? after : after.slice(0, end);
+  if (host === "" || host.toLowerCase() === "localhost") {
+    return { file: true, path: read(after.slice(host.length)), machine: false };
+  }
+  // What the shell makes a path of, and a path written without its first slash.
+  if (/^[$%.]/.test(host) || (WINDOWS && /^[A-Za-z]:$/.test(host))) {
+    return { file: true, path: host.startsWith("%") ? after : read(after), machine: false };
+  }
+  return { file: true, path: read(rest), machine: true };
 }
 
 /**
@@ -188,6 +226,13 @@ function seen(dir, name) {
 /** The names in the folder `dir`: none if it is no folder. */
 const entries = (dir) => looked(() => readdirSync(dir), []);
 
+/**
+ * What is known of the places a command names: where each leads, its path with links resolved, the
+ * places that names with wildcards lead to and the names in each folder; and how many were looked up.
+ */
+const newLookups = () => (
+  { count: 0, walks: new Map(), resolved: new Map(), matches: new Map(), lists: new Map(), below: new Map() });
+
 /** The letters of this machine's drives, in capitals, or null if Windows doesn't say. */
 function drives() {
   const fsutil = join(process.env.SystemRoot || "C:\\Windows", "System32", "fsutil.exe");
@@ -224,12 +269,88 @@ function made(word) {
   return words;
 }
 
+/**
+ * Whether the `/` or `//` at `span` in `text`, code in a string or a script, divides two values rather
+ * than names the root: `print(10 / 3)`, `x = total / n`. Not in a command of its own (`ls / x`).
+ */
+function divides(text, { start, end }) {
+  if (!/^\/\/?$/.test(text.slice(start, end)) || !/^[ \t]+[\w($]/.test(text.slice(end))) return false;
+  const line = text.slice(text.lastIndexOf("\n", start) + 1, start);
+  return /(?:[)\]]|(?:^|[^\w.$/\\-])[0-9][\w.]*|\breturn[ \t]+[\w$.]+|(?:[=,+*[]|-[ \t]|[\w=+*/,(][ \t]*\()[ \t]*[A-Za-z_$][\w$.]*)[ \t]+$/
+    .test(line);
+}
+
+/**
+ * Whether the shell command `text` surely gives the variable `name` (`x`, `env:x`) a value that isn't
+ * empty: `x=build`, `$x = 'build'`, `for x in ...`.
+ */
+function given(text, name, ps) {
+  if (name.toLowerCase() === "pwd") return true;
+  const flags = ps ? "gi" : "g";
+  if (new RegExp(`\\b(?:unset|read)\\b[^;\\n]*\\b${name}\\b`, flags).test(text)) return false;
+  if (new RegExp(`\\bfor(?:each)?[ \\t]*\\(?[ \\t]*\\$?${name}[ \\t]+in\\b`, flags).test(text)) return true;
+  const sets = new RegExp(ps ? `\\$${name}[ \\t]*=[ \\t]*([^\\s;|&]*)` : `(?:^|[^\\w$])${name}=([^\\s;|&]*)`, flags);
+  const values = [...text.matchAll(sets)].map((m) => m[1]);
+  return values.length > 0 && values.every((value) => {
+    const said = value.replace(/['"]/g, "").replace(/\$(?:PWD\b|\{PWD\})/g, "/").replace(/\$[\w:]+|\$\{\w+\}/g, "");
+    return said !== "" && !/[`(]/.test(said) && (!ps || /^['"$0-9]/.test(value));
+  });
+}
+
 /** The words of `text` as a shell may name a command: letters, digits, `-`, `_` and `$`. */
 const named = (text) => [...text.matchAll(/[A-Za-z0-9\-_$]+/g)];
 /** `text` in lowercase, as a shell reads its names: without the escapes it drops from one. */
 const unescaped = (text) => text.toLowerCase().replace(/[`^]/g, "");
-/** How often `c` is in `text`. */
-const count = (text, c) => text.split(c).length - 1;
+
+/** Whether the PowerShell command `text` may use a path from the folder of its process (DOTNET). */
+const usesDotnet = (text) => [...text.matchAll(DOTNET)]
+  .some(([, name]) => name === undefined || !NO_PATHS.includes(name.toLowerCase().replace(/^system\./, "")));
+
+/**
+ * Whether `text`, in lowercase and without its escapes, hands a shell text to run by the option of one
+ * of CALLERS: `npx -yc "..."`, `npm exec --call "..."`.
+ */
+function callsShell(text) {
+  return text.split(/[;\n|&]/).some((command) => {
+    const words = named(command).map((m) => m[0]);
+    const at = words.findIndex((word) => CALLERS.includes(word));
+    return at !== -1 && words.slice(at + 1).some((word) => word.startsWith("--cal")
+      || (word.length <= 4 && /^-(?!-).*c/.test(word)));
+  });
+}
+
+/**
+ * From where on in `text` a word is in a block, in parentheses or in what a statement assigns, so that
+ * what it says may be used only later, and from where on it isn't.
+ */
+function heldFrom(text) {
+  const found = [{ at: 0, held: false }];
+  let braces = 0;
+  let parens = 0;
+  let assigned = false;
+  for (const { 0: c, index } of text.matchAll(/[{}()=;\n]/g)) {
+    if (c === "{") braces += 1;
+    else if (c === "}") braces -= 1;
+    else if (c === "(") parens += 1;
+    else if (c === ")") parens -= 1;
+    else assigned = c === "=";
+    const held = braces > 0 || parens > 0 || assigned;
+    if (found.at(-1).held !== held) found.push({ at: index + 1, held });
+  }
+  return found;
+}
+
+/** The last of `list`, in the order of `at`, that starts at or before `at`. */
+function lastBefore(list, at) {
+  let from = 0;
+  let to = list.length;
+  while (to - from > 1) {
+    const middle = (from + to) >> 1;
+    if (list[middle].at <= at) from = middle;
+    else to = middle;
+  }
+  return from;
+}
 
 /**
  * Where `text`, a PowerShell command, surely has the inside of a quoted string. It stops at the first
@@ -315,6 +436,7 @@ export class Places {
     outside = unescaped(outside + text.slice(from));
     // `x.sh` is a script's name, `cmd.exe` a shell's.
     this.runsText = SHELL_NAMES.some((name) => outside.includes(name))
+      || callsShell(outside)
       || named(outside).some(({ 0: word, index }) => (
         SHELLS.includes(word) && !(word.endsWith("sh") && outside[index - 1] === ".")));
     const names = named(this.runsText ? unescaped(text) : outside).map((m) => m[0]);
@@ -331,6 +453,9 @@ export class Places {
       || names.includes("mount")
       || (names.includes("net") && names.includes("use"));
     this.setsTemp = TEMP_SET.test(text);
+    this.dotnet = ps && usesDotnet(text);
+    this.held = heldFrom(text);
+    this.lookups = newLookups();
     const changers = names.filter((name) => CHANGERS.includes(name)).length;
     const lower = text.toLowerCase();
     const hidden = HIDDEN_CHANGERS.some((name) => lower.includes(name) && !names.includes(name));
@@ -348,6 +473,7 @@ export class Places {
       root, text, ps, gitBash: WINDOWS && !ps, profiles: folders,
       bodies: [{ start: 0, end: text.length }], literal: [{ start: 0, end: text.length }],
       strings: [], regexes: [], runsText: false, makesDrives: false, setsTemp: true,
+      dotnet: false, held: [{ at: 0, held: false }], lookups: newLookups(),
       moves: [{ at: 0, folder: root }], folders: null,
     });
   }
@@ -359,7 +485,8 @@ export class Places {
    */
   writtenRefusal() {
     const words = commandWords(this.text).map(([at, word]) => [{ start: at, end: at + word.length }, word]);
-    return first([...words, ...this.wholeWords()], ([span, word]) => this.writtenWord(span, word));
+    return first([...words, ...this.wholeWords()], ([span, word]) => this.writtenWord(span, word))
+      ?? this.tooMany();
   }
 
   writtenWord(span, word) {
@@ -371,8 +498,10 @@ export class Places {
     if (link && !link.file) return null;
     const path = link ? link.path : word;
     const { kind, rest } = this.start(path);
+    // Windows reads `/\` as `\\` too, but in a script it starts a regex (`/\n/g`).
+    const machine = kind === "network" && (!WINDOWS || path.startsWith("\\\\") || path.startsWith("//"));
     const full = kind === "drive" || (kind === "root" && !WINDOWS)
-      || (kind === "network" && this.namesMachine(span.start, rest))
+      || (machine && this.namesMachine(span.start, rest))
       || (kind === "elsewhere" && namesOf([], rest).length > 1);
     if (full) return this.judge(span, path, "text", this.after(span.end));
     return sensitive(path.split(/[/\\]/).filter(Boolean)) ? `${word} may contain credentials` : null;
@@ -380,6 +509,23 @@ export class Places {
 
   start(word) {
     return start(word, this.gitBash);
+  }
+
+  /**
+   * Whether the command names the home folder in a way of its own: by a `cd` without a folder, also in
+   * text it hands a POSIX shell, or by an account's name (`~root/x`). A word in one of `skipped` is
+   * no path.
+   */
+  goesHome(skipped) {
+    if (bareChanges(this.text, this.ps).some((at) => !this.inScript(at))) return true;
+    if (this.ps) return false;
+    const handed = () => quotedArguments(this.text, this.ps)
+      .some(([, inner]) => /[;&|\n]/.test(inner) && bareChanges(inner, this.ps).length > 0);
+    return (this.runsText && handed()) || commandWords(this.text).some(([at, word]) => (
+      /^~[A-Za-z_][\w.-]*(?:\/|$)/.test(word)
+      && !this.inScript(at)
+      && (this.runsText || !/['"]/.test(this.text[at - 1] ?? ""))
+      && !skipped.some((it) => it.start <= at && at < it.end)));
   }
 
   /** The character at `at`, or undefined past the end. */
@@ -444,39 +590,117 @@ export class Places {
     return at;
   }
 
-  /** Where the full path `path` leads, links followed: from the workspace on if it is in it. */
-  walked(path, links = { followed: 0 }) {
-    const names = namesIn(path);
-    if (within(path, this.root)) {
-      return this.walk(this.root, names.slice(namesIn(this.root).length).join("/"), links);
+  /**
+   * What the lookup `kind` has for `path`, or what `look` finds there, so that each place is looked up
+   * once. Doubts past MOST_LOOKUPS of them, as `tooMany` then says.
+   */
+  once(kind, path, look) {
+    const seen = this.lookups[kind];
+    let found = seen.get(path);
+    if (!found) {
+      if (this.lookups.count >= MOST_LOOKUPS) {
+        this.lookups.count = MOST_LOOKUPS + 1;
+        throw new Doubt(TOO_MANY);
+      }
+      this.lookups.count += 1;
+      try {
+        found = { value: look() };
+      } catch (error) {
+        if (!(error instanceof Doubt)) throw error;
+        found = { error };
+      }
+      seen.set(path, found);
     }
-    return this.walk(rootOf(path), names.join("/"), links);
+    if (found.error) throw found.error;
+    return found.value;
   }
 
-  /** Every place that `names` lead to from `from`, their wildcards read as a shell reads them. */
+  /** Why the command is refused if it names more places than this looks up, or null. */
+  tooMany() {
+    return this.lookups.count > MOST_LOOKUPS ? TOO_MANY : null;
+  }
+
+  /** Where the full path `path` leads (`found`), and past how many links: from the workspace on in it. */
+  walked(path) {
+    return this.once("walks", path, () => {
+      const links = { followed: 0 };
+      const names = namesIn(path);
+      const found = within(path, this.root)
+        ? this.walk(this.root, names.slice(namesIn(this.root).length).join("/"), links)
+        : this.walk(rootOf(path), names.join("/"), links);
+      return { found, links: links.followed };
+    });
+  }
+
+  /** The full path `path` once links are resolved: where nothing is there, its name in its folder's. */
+  real(path) {
+    const missing = () => {
+      try {
+        return this.walked(path).found === null;
+      } catch (error) {
+        if (error instanceof Doubt) return false;
+        throw error;
+      }
+    };
+    if (dirname(path) !== path && missing()) return join(this.real(dirname(path)), basename(path));
+    return this.once("resolved", path, () => real(path));
+  }
+
+  /**
+   * Every place that `names` lead to from `from`, their wildcards read as a shell reads them: each with
+   * the last `name` it was found by, which a link may have beside its target's.
+   */
   matching(from, names) {
+    return this.once("matches", joined(from, names), () => this.matched(from, names));
+  }
+
+  matched(from, names) {
     let left = MOST_NAMES;
-    let found = [from];
+    let found = [{ place: from, name: basename(from) }];
     for (const name of names) {
       const next = [];
-      const add = (place) => {
-        if (place !== null) next.push(place);
+      const add = (dir, entry) => {
+        const place = this.step(dir, entry, { followed: 0 });
+        if (place !== null) next.push({ place, name: entry });
       };
       const pattern = name.toLowerCase();
-      for (const dir of found) {
-        add(this.step(dir, name, { followed: 0 }));
+      for (const { place: dir } of found) {
+        add(dir, name);
         if (!wild(name)) continue;
         for (const entry of entries(dir)) {
           if (left === 0) throw new Doubt("its wildcard has too much to match");
           left -= 1;
-          if (entry !== name && wildcardMatches(pattern, entry.toLowerCase())) {
-            add(this.step(dir, entry, { followed: 0 }));
-          }
+          if (entry !== name && wildcardMatches(pattern, entry.toLowerCase())) add(dir, entry);
         }
       }
       found = next;
     }
     return found;
+  }
+
+  /**
+   * Whether a `.proofkin` folder with profiles in it is anywhere below the places `names` lead to from
+   * `from`, as a `**` after them may find it. No link is followed, and one of that name counts.
+   */
+  below(from, names) {
+    return this.once("below", joined(from, names), () => {
+      let left = MOST_NAMES;
+      const folders = this.matched(from, names).map(({ place }) => place);
+      while (folders.length > 0) {
+        const folder = folders.pop();
+        for (const entry of looked(() => readdirSync(folder, { withFileTypes: true }), [])) {
+          if (left === 0) throw new Doubt("its wildcard has too much to match");
+          left -= 1;
+          const path = join(folder, entry.name);
+          if (entry.name.toLowerCase() === REPOSITORY_DIR) {
+            const profiles = () => entries(path).some((name) => name.toLowerCase() === PROFILES_DIR);
+            if (entry.isSymbolicLink() || profiles()) return true;
+          }
+          if (entry.isDirectory()) folders.push(path);
+        }
+      }
+      return false;
+    });
   }
 
   /**
@@ -488,14 +712,34 @@ export class Places {
     return this.matching(root, names.length > 1 ? names.slice(0, -1) : names).length > 0;
   }
 
+  /** Whether a name in `root` starts with `start`. */
+  hasName(root, start) {
+    const names = this.once("lists", root, () => entries(root).map((name) => name.toLowerCase()));
+    return names.some((name) => name.startsWith(start.toLowerCase()));
+  }
+
+  /**
+   * Whether a name in `root` starts with `name`, the only one of the word `path`, and may be what the
+   * command makes of it: one that goes on with `next`, where the scan ended the word (`C:\Program` of
+   * `C:\Program Files`), or any for an argument (`joinable`), which the shell may join to what comes
+   * next (`'C:\Us' + 'ers'`, `p=/et; cat ${p}c`). Not an escape such as `\n`.
+   */
+  goesOn(root, name, path, joinable, next) {
+    const escape = WINDOWS && isSlash(path[0]) && [...name].length === 1;
+    if (joinable && !escape && !isSlash(path.at(-1)) && this.hasName(root, name)) return true;
+    return next !== undefined && " (){},;=&'`".includes(next) && this.hasName(root, `${name}${next}`);
+  }
+
   /**
    * The folder the command is in from the start and after each command that surely changes it, to a
-   * folder that is there and in the workspace. Null if one goes where this can't tell.
+   * folder that is there and in the workspace. Null if one goes where this can't tell: also into a
+   * folder that a command before it may have put elsewhere or made a link (`mv ui u2; cd ui`). The
+   * workspace's root stays.
    */
   follow() {
     const moves = [{ at: 0, folder: this.root }];
     const pushed = [];
-    for (const { words, end } of plainCommands(this.text, this.ps)) {
+    for (const { words, end, kept } of plainCommands(this.text, this.ps, keepsFolders)) {
       if (words.length === 0) return null;
       const name = words[0].toLowerCase();
       const args = words.slice(1);
@@ -510,7 +754,7 @@ export class Places {
       } else if (args.length === 2 && ["-path", "-literalpath"].includes(args[0].toLowerCase())) {
         folder = this.folder(here, args[1]);
       }
-      if (!folder) return null;
+      if (!folder || (!kept && folder !== this.root)) return null;
       if (name === "pushd" || name === "push-location") pushed.push(here);
       moves.push({ at: end, folder });
     }
@@ -528,25 +772,28 @@ export class Places {
     else if (kind === "drive") place = joined(`${drive}:\\`, namesOf([], rest));
     else return null;
     if (kind === "drive" && !this.local(place)) return null;
-    const links = { followed: 0 };
     try {
-      const found = this.walked(place, links);
-      if (found === null || links.followed > 0 || !statSync(found).isDirectory()) return null;
+      const { found, links } = this.walked(place);
+      if (found === null || links > 0 || !statSync(found).isDirectory()) return null;
+      return namesFrom(this.root, this.real(place)) ? place : null;
     } catch {
       return null;
     }
-    return namesFrom(this.root, real(place)) ? place : null;
   }
 
   /** The workspace's root and every folder the command names, from there or from another one. */
   namedFolders() {
     const folders = [this.root];
+    // How many of the folders each word was read from, as one may lead to more from a later one.
+    const read = new Map();
     for (const [, word] of commandWords(this.text)) {
-      for (const here of [...folders]) {
-        if (folders.length >= MOST_FOLDERS) return folders;
-        const folder = this.folder(here, word);
+      const known = folders.length;
+      for (let n = read.get(word) ?? 0; n < known; n += 1) {
+        if (folders.length >= MOST_FOLDERS || this.tooMany()) return folders;
+        const folder = this.folder(folders[n], word);
         if (folder && !folders.includes(folder)) folders.push(folder);
       }
+      read.set(word, known);
     }
     return folders;
   }
@@ -554,18 +801,22 @@ export class Places {
   /** The folders the word at `at` may count from. */
   from(at, used) {
     if (!this.moves) return this.folders;
-    let now = this.moves.length - 1;
-    while (now > 0 && this.moves[now].at > at) now -= 1;
+    if (this.moves.length === 1) return [this.root];
+    const now = lastBefore(this.moves, at);
     const later = this.moves.slice(now).map(({ folder }) => folder);
-    if (later.length === 1) return later;
-    const before = this.text.slice(0, at);
-    const statement = Math.max(before.lastIndexOf(";"), before.lastIndexOf("\n")) + 1;
     // What a block, a string or a variable holds may be used only later.
-    const held = used === "text"
-      || count(before, "{") > count(before, "}")
-      || count(before, "(") > count(before, ")")
-      || before.includes("=", statement);
-    return held ? later : later.slice(0, 1);
+    const held = used === "text" || this.held[lastBefore(this.held, at)].held;
+    const folders = held ? later : later.slice(0, 1);
+    if (this.dotnet && !this.changesFolder(at) && !folders.includes(this.root)) folders.push(this.root);
+    return folders;
+  }
+
+  /** Whether the word at `at` is one that a command changes the shell's folder to. */
+  changesFolder(at) {
+    const before = this.text.slice(0, at);
+    const statement = /[^;\n&|]*$/.exec(before)[0];
+    const name = named(statement)[0]?.[0];
+    return !statement.includes("(") && name !== undefined && CHANGERS.includes(name.toLowerCase());
   }
 
   /** How the command uses what is at `span`. */
@@ -588,7 +839,7 @@ export class Places {
    * task's, and `judge` refuses a `..` out of it, as no one can tell where that leads.
    */
   expanded(word) {
-    const rest = this.setsTemp ? null : inTemp(word);
+    const rest = this.setsTemp ? null : inTemp(word, this.ps);
     return rest === null ? word : join(this.root, TEMP_DIR) + rest;
   }
 
@@ -647,6 +898,24 @@ export class Places {
   }
 
   /**
+   * Whether something is where `path`, an argument at `span`, leads if the variables it starts with
+   * have no value: `$x/etc/passwd` is then `/etc/passwd`. Not one that the command gives a value.
+   */
+  unset(span, path) {
+    const found = (this.ps ? /^((?:\$(?:env:)?\w+)+)([/\\][^]*)$/i : /^((?:\$\w+)+)([/\\][^]*)$/).exec(path);
+    if (!found || !isSlash(found[2][0]) || onlySlashes(found[2]) || !this.expands(span)) return false;
+    const names = found[1].split("$").slice(1);
+    if (names.some((name) => given(this.text, name, this.ps))) return false;
+    try {
+      return this.starts(span.start, "argument", found[2])?.some(({ root, names: from }) => (
+        !within(joined(root, from), this.root) && this.search(root, from))) ?? true;
+    } catch (error) {
+      if (error instanceof Doubt) return true;
+      throw error;
+    }
+  }
+
+  /**
    * `names`, those of the word `path` at `span`, as far as the command says them: up to one that the
    * shell puts something in, which may be any name that starts as it does. That is a variable, one of
    * `cmd` (`%x%`), or a POSIX shell's braces (`/et{c,x}`). `next` comes after the word.
@@ -681,14 +950,23 @@ export class Places {
     const colon = word.indexOf(":");
     const onDrive = this.start(word).kind.startsWith("drive");
     const path = colon === -1 || onDrive ? word : word.slice(colon + 1);
+    // A `**` finds folders at any depth where a POSIX shell's option says so, or in one that always
+    // does, but none that starts with a dot unless a name after it does or another option says so.
+    const deep = !this.ps
+      && (/globstar|\b(?:zsh|ksh|fish)\b/i.test(this.text) || /[/\\]\.[^/\\]*[*?[]/.test(path));
     try {
       for (const { root, names } of this.starts(at, "text", path) ?? []) {
         for (let end = 1; end <= names.length; end += 1) {
           if (!wild(names[end - 1])) continue;
-          for (const place of this.matching(root, names.slice(0, end))) {
-            const name = basename(place).toLowerCase();
-            found.proofkin ||= name === REPOSITORY_DIR;
-            found.profiles ||= name === PROFILES_DIR;
+          if (deep && names[end - 1] === "**" && names.slice(end).some((name, i, rest) => (
+            leadsIntoProfiles(rest.slice(i).join("/").toLowerCase(), true)))
+            && this.below(root, names.slice(0, end - 1))) {
+            return all;
+          }
+          for (const { place, name } of this.matching(root, names.slice(0, end))) {
+            const either = [name.toLowerCase(), basename(place).toLowerCase()];
+            found.proofkin ||= either.includes(REPOSITORY_DIR);
+            found.profiles ||= either.includes(PROFILES_DIR);
           }
         }
       }
@@ -745,7 +1023,22 @@ export class Places {
       ?? first(
         this.wholeWords().filter(([span]) => !skips(span.start, span.end)),
         ([span, word]) => this.judge(span, word, "text"),
-      );
+      )
+      ?? first(
+        this.quotedPaths().filter(([span]) => !skips(span.start, span.end)),
+        ([span, path]) => this.judge(span, path, "argument"),
+      )
+      ?? this.tooMany();
+  }
+
+  /**
+   * The quoted arguments with a blank in them whose `..` leads out of the folder they count from:
+   * `"../my files/x"`. The scan has only their words, in a string that holds more.
+   */
+  quotedPaths() {
+    return quotedPaths(this.text, this.ps, prints)
+      .filter(([span, path]) => ["here", "drive-folder"].includes(this.start(path).kind)
+        && leavesItsFolder(path) && !this.inScript(span.start));
   }
 
   /** Why the word at `at` is refused for where it leads. */
@@ -761,8 +1054,9 @@ export class Places {
     const next = this.after(span.end);
     const link = url(word);
     // The sandbox keeps the network off, not files.
+    if (link?.machine) return this.outside(word);
     if (link) return link.file ? this.judge(span, link.path, "argument", next) : null;
-    if (onlySlashes(word) && used === "argument" && this.glued(at)) return null;
+    if (onlySlashes(word) && (used === "argument" ? this.glued(at) : divides(this.text, span))) return null;
     if (WINDOWS && used === "argument") {
       // `cd..` and `cd\` need no space.
       const glued = /^(?:cd|chdir)(?=[\\/]|\.\.)/i.exec(word);
@@ -814,11 +1108,13 @@ export class Places {
       : /(?:\\[^]|[^\p{White_Space};|&()<>,={}])+/gu;
     for (const m of text.matchAll(runs)) {
       const span = { start: m.index, end: m.index + m[0].length };
-      if (/['"`^]/.test(m[0])) {
-        found.push([span, m[0].replace(/['"`^]/g, "")]);
-      } else if (!this.ps && m[0].includes("\\") && this.used(span) === "argument") {
-        // Outside quotes a POSIX shell drops an escape (`/e\tc`) and the line end after it.
-        found.push([span, m[0].replace(/\\\n?/g, "")]);
+      const quoted = /['"`^]/.test(m[0]);
+      const word = m[0].replace(/['"`^]/g, "");
+      if (quoted) found.push([span, word]);
+      // Outside quotes, or in text that a shell runs, a POSIX shell drops an escape (`/e\tc`) and the
+      // line end after it.
+      if (!this.ps && word.includes("\\") && (this.runsText || !quoted) && this.used(span) === "argument") {
+        found.push([span, word.replace(/\\\n?/g, "")]);
       }
     }
     if (!this.ps) {
@@ -857,8 +1153,9 @@ export class Places {
   judge(span, word, used, next) {
     const at = span.start;
     let path = this.expanded(word);
-    if (path !== word && leavesItsFolder(inTemp(word))) return this.outside(word);
+    if (path !== word && leavesItsFolder(inTemp(word, this.ps))) return this.outside(word);
     path = this.led(span, path);
+    if (used === "argument" && this.unset(span, path)) return this.outside(word);
     let { kind, rest } = this.start(path);
     if (kind === "network" && used === "text" && !this.namesMachine(at, rest)) {
       path = path.slice(path.length - rest.length - 1);
@@ -866,40 +1163,52 @@ export class Places {
     }
     const only = withoutSlashes(path);
     const anyName = wild(only) || /^\.+$/.test(only) || path.startsWith("\\$");
-    // `\w*`, `\..` or `\$x` in a regex, `/*` in code.
-    if (used === "text" && kind === "root" && anyName && !SLASH.test(only)) return null;
+    const code = path.startsWith("\\") || /^[*?[.]/.test(only);
+    // `\w*`, `\..` or `\$x` in a regex, `/*` in code. Not `/et*`.
+    if (used === "text" && kind === "root" && anyName && code && !SLASH.test(only)) return null;
     if (WINDOWS && path.startsWith("\\??\\")) return this.outside(word);
+    // From a root, a variable after what the scan ended is a name in the folder that leads to.
+    const fromRoot = kind === "root" || kind === "nowhere";
+    const joins = fromRoot && [used, this.used(span)].includes("argument") && this.glued(at);
+    const joinable = used === "argument" && !joins;
+    if (kind === "nowhere" && joinable && !isSlash(path.at(-1))) {
+      // The start of a name in Git Bash's root, which the shell may join to the rest.
+      const [name, ...more] = namesOf([], path);
+      if (more.length === 0 && GIT_BASH_ROOT.some((it) => it.startsWith(name.toLowerCase()))) {
+        return this.outside(word);
+      }
+    }
     const starts = this.starts(at, used, path);
     if (!starts) return this.outside(word);
     const climbs = kind === "root"
       ? leavesItsFolder(path)
       : (kind === "here" || kind === "drive-folder") && path.split(SLASH).includes("..");
     const last = path.split(SLASH).at(-1);
-    // From a root, a variable after what the scan ended is a name in the folder that leads to.
-    const joins = kind === "root" && [used, this.used(span)].includes("argument") && this.glued(at);
     return first(starts, ({ root, names }) => {
       try {
         const known = joins ? names : this.known(span, path, used, next, names);
-        return this.placed(word, used, next, { root, names, known, climbs, last });
+        return this.placed(word, used, next, { root, names, known, climbs, last, path, joinable });
       } catch (error) {
         if (!(error instanceof Doubt)) throw error;
+        if (error.error === TOO_MANY) return TOO_MANY;
         return error.error === null ? this.outside(word) : this.unknown(word, error.error);
       }
     });
   }
 
   /** Why `word` is refused for one of the places it may lead to, whose names are surely `known`. */
-  placed(word, used, next, { root, names, known, climbs, last }) {
+  placed(word, used, next, { root, names, known, climbs, last, path, joinable }) {
     const place = joined(root, names);
     this.walked(place);
-    const resolved = real(place);
+    const resolved = this.real(place);
     const secret = `${word} may contain credentials`;
     const profile = inProfile(this.root, resolved, this.profiles);
     const own = namesFrom(this.root, resolved);
     if (own) return profile || sensitive(own) || sensitive([last]) ? secret : null;
     // A link in the workspace that leads out is there.
     if (within(place, this.root) || (climbs && used === "argument")) return this.outside(word);
-    if (this.search(root, known) || (known.length === 1 && goesOn(root, known[0], next))) {
+    if (this.search(root, known)
+      || (known.length === 1 && this.goesOn(root, known[0], path, joinable, next))) {
       return this.outside(word);
     }
     return profile || sensitive(names) ? secret : null;
@@ -936,14 +1245,4 @@ function first(items, why) {
     if (reason) return reason;
   }
   return null;
-}
-
-/**
- * Whether a name in `root` starts with `name` and goes on with `next`, where the scan ended the word:
- * `C:\Program` of `C:\Program Files`.
- */
-function goesOn(root, name, next) {
-  if (next === undefined || !" (){},;=&'`".includes(next)) return false;
-  const longer = `${name}${next}`.toLowerCase();
-  return entries(root).some((it) => it.toLowerCase().startsWith(longer));
 }

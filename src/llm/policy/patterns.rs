@@ -3,6 +3,9 @@
 //! path from the drive's root, outside every workspace.
 
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// PowerShell's operators whose right operand is a regex.
 const OPERATORS: &[&str] = &[
@@ -40,6 +43,11 @@ const LOADERS: &[&str] = &[
 
 /// PowerShell's commands that define an alias.
 const ALIASERS: &[&str] = &["set-alias", "sal", "new-alias", "nal"];
+
+/// What a POSIX shell takes before a command's name.
+const BEFORE_COMMANDS: &[&str] = &[
+    "!", "builtin", "command", "do", "elif", "else", "if", "then", "time", "until", "while",
+];
 
 /// PowerShell's keywords and commands that run the `{ ... }` after them in PowerShell.
 const BLOCK_RUNNERS: &[&str] = &[
@@ -282,6 +290,8 @@ struct Arg {
 struct Segment {
     /// What opened it, `None` at the command's start.
     opener: Option<char>,
+    /// Where that is.
+    at: usize,
     /// Whether it may be no command of its own, so that its first word names none: a
     /// redirection's target and what follows (`>rg x`), what follows a `)` or a `}`, a line or
     /// a word an escape or a comma goes on with (`` `; ``, `\` and a line end), and what a
@@ -465,6 +475,8 @@ pub(super) struct Plain {
     pub(super) words: Vec<String>,
     /// Where it ends in the text.
     pub(super) end: usize,
+    /// Whether nothing before it may rename, remove or replace a folder ([`keeps_folders`]).
+    pub(super) kept: bool,
 }
 
 /// The commands of the shell command `text` that surely run, one after the other: those in no
@@ -479,6 +491,7 @@ pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
     let segments = segments(text);
     let mut found = Vec::new();
     let mut depth = 0;
+    let mut kept = true;
     for (i, segment) in segments.iter().enumerate() {
         match segment.opener {
             Some('(' | '{') => depth += 1,
@@ -509,10 +522,63 @@ pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
             found.push(Plain {
                 words: segment.args.iter().map(|arg| arg.text.clone()).collect(),
                 end: last.span.end,
+                kept,
             });
         }
+        kept &= keeps_folders(segment, text);
     }
     found
+}
+
+/// Whether `segment` of the shell command `text` surely leaves every folder that is there where it
+/// is: a redirection's target, values or assignments of them, or a command that
+/// [`super::shell_writes::keeps_folders`] knows, its output perhaps assigned.
+fn keeps_folders(segment: &Segment, text: &str) -> bool {
+    // PowerShell's variables and types' properties (`[Text.Encoding]::UTF8`), and assignments.
+    static NAMED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:\$(?:env:)?\w+|\[[\w.]+\]::\w+)$").expect("valid regex"));
+    static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
+        let named = r"(?:\$(?:env:)?\w+|\[[\w.]+\]::\w+)";
+        Regex::new(&if cfg!(windows) {
+            format!(r#"^{named}=(?:['"]|\d+$|{named}$)"#)
+        } else {
+            r"^[A-Za-z_]\w*=".into()
+        })
+        .expect("valid regex")
+    });
+    if segment.redirect {
+        return true;
+    }
+    // A POSIX shell looks for a `cd`'s folder in those of `CDPATH` first.
+    let looks_elsewhere = |arg: &Arg| {
+        let lower = arg.text.to_lowercase();
+        lower.starts_with("cdpath=") || lower.starts_with("cdpath+=")
+    };
+    if segment.opaque || segment.args.iter().any(looks_elsewhere) {
+        return false;
+    }
+    let raw = |arg: &Arg| &text[arg.span.clone()];
+    let mut args = segment.args.as_slice();
+    while let [target, equals, rest @ ..] = args
+        && cfg!(windows)
+        && equals.text == "="
+        && NAMED.is_match(raw(target))
+    {
+        args = rest;
+    }
+    let value = |arg: &Arg| {
+        let plain = cfg!(windows)
+            && segment.opener != Some('&')
+            && (matches!(arg.lead, '\'' | '"' | '0'..='9') || NAMED.is_match(raw(arg)));
+        // A type's method may do anything: `[IO.Directory]::Move(...)`.
+        (plain || ASSIGNED.is_match(raw(arg))) && !text[arg.span.end..].starts_with('(')
+    };
+    if args.iter().all(value) {
+        return true;
+    }
+    let bare = !raw(&args[0]).contains(['\'', '"', '\\', '/']);
+    let rest: Vec<&str> = args[1..].iter().map(|arg| arg.text.as_str()).collect();
+    bare && super::shell_writes::keeps_folders(&command(&args[0]), &rest)
 }
 
 /// The arguments of the shell command `text` that are written with quotes, without them, and
@@ -526,11 +592,76 @@ pub(super) fn quoted_arguments(text: &str) -> Vec<(Range<usize>, String)> {
         .collect()
 }
 
+/// The quoted arguments of the shell command `text` with a blank in them that read as one path, or
+/// the value of an option that does, and where each is. Not those of a command that only prints
+/// them, nor code or a sentence.
+pub(super) fn quoted_paths(text: &str) -> Vec<(Range<usize>, String)> {
+    static UNLIKE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"[;{}|<>'"\n\r]|\s\.\.[/\\]|\.\.\s"#).expect("valid regex"));
+    let prints = |segment: &Segment| {
+        let name = segment.args.first().map(command);
+        !segment.redirect && name.is_some_and(|name| super::shell_writes::prints(&name))
+    };
+    segments(text)
+        .into_iter()
+        .filter(|segment| !prints(segment))
+        .flat_map(|segment| segment.args)
+        .filter(|arg| text[arg.span.clone()].contains(['\'', '"']))
+        .map(|arg| {
+            let value = match arg.text.split_once('=') {
+                Some((option, value)) if option.starts_with('-') => value.to_owned(),
+                _ => arg.text,
+            };
+            (arg.span, value)
+        })
+        .filter(|(_, path)| path.contains(char::is_whitespace) && !UNLIKE.is_match(path))
+        .collect()
+}
+
+/// Where the shell command `text` goes to the home folder by a `cd` that names no folder: `cd`,
+/// `cd --`, `command cd -P`. In PowerShell the other names of `Set-Location` do the same. Not after
+/// a pipe, which hands it one or puts it in a shell of its own.
+pub(super) fn bare_changes(text: &str) -> Vec<usize> {
+    const NAMES: &[&str] = &["cd", "chdir", "sl", "set-location"];
+    let segments = segments(text);
+    let bare = |(i, segment): (usize, &Segment)| {
+        let doubled = i > 0 && {
+            let before = &segments[i - 1];
+            before.args.is_empty() && before.opener == Some('|')
+        };
+        let piped = segment.opener == Some('|') && !doubled;
+        if segment.redirect || piped || matches!(segment.opener, Some(')' | '}')) {
+            return None;
+        }
+        let at = segment
+            .args
+            .iter()
+            .position(|arg| cfg!(windows) || !BEFORE_COMMANDS.contains(&arg.text.as_str()))?;
+        let name = &segment.args[at];
+        let changes = match cfg!(windows) {
+            true => NAMES.contains(&command(name).as_str()),
+            false => name.text.replace('\\', "") == "cd",
+        };
+        // The stream of a redirection: `cd 2>/dev/null`.
+        let next = segments.get(i + 1).filter(|next| next.redirect);
+        let stream = |arg: &Arg| {
+            let digit = arg.text.len() == 1 && arg.text.starts_with(|c: char| c.is_ascii_digit());
+            digit && next.is_some_and(|next| next.at == arg.span.end)
+        };
+        let no_folder = segment.args[at + 1..]
+            .iter()
+            .all(|arg| (arg.text.len() > 1 && arg.text.starts_with('-')) || stream(arg));
+        (changes && no_folder && !continues(&segments, i)).then_some(name.span.start)
+    };
+    segments.iter().enumerate().filter_map(bare).collect()
+}
+
 /// The parts of the shell command `text` ([`Segment`]) and their arguments, with `'` and `"`
 /// quoting as PowerShell and POSIX shells read them.
 fn segments(text: &str) -> Vec<Segment> {
     let mut segments = vec![Segment {
         opener: None,
+        at: 0,
         opaque: false,
         redirect: false,
         args: Vec::new(),
@@ -593,6 +724,7 @@ fn segments(text: &str) -> Vec<Segment> {
             let opaque = opens_opaque(&text[..at], c, segment, &mut braces);
             segments.push(Segment {
                 opener: Some(c),
+                at,
                 opaque,
                 redirect,
                 args: Vec::new(),
