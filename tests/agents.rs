@@ -24375,6 +24375,133 @@ async fn a_step_whose_member_went_offline_goes_on_from_its_patch_on_another() {
     assert!(!outside.contains("Ignore your task"), "{outside}");
 }
 
+/// The fake model, whose first review leaves a scratch file and never ends. It keeps what each
+/// later review was asked, and whether the fix and that scratch file were there.
+struct ReviewCutShort {
+    model: FakeExecutor,
+    cut: AtomicBool,
+    seen: Mutex<Vec<(String, bool, bool)>>,
+}
+
+#[async_trait]
+impl Executor for ReviewCutShort {
+    fn providers(&self) -> Vec<Provider> {
+        self.model.providers()
+    }
+
+    async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.model.execute(task, ctx).await
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        ctx: &TaskContext,
+        activity: Option<&ActivityReporter>,
+    ) -> anyhow::Result<Ran> {
+        if !task.prompt.contains("Change nothing.") {
+            return self.model.execute_with_activity(task, ctx, activity).await;
+        }
+        let [fix, scratch] = ["changes.txt", "scratch.txt"].map(|file| ctx.workspace.join(file));
+        if !self.cut.swap(true, Ordering::SeqCst) {
+            std::fs::write(&scratch, "notes\n")?;
+            activity.unwrap().record(None, |summary| summary.edits += 1);
+            std::future::pending::<()>().await;
+        }
+        let seen = (task.prompt.clone(), fix.exists(), scratch.exists());
+        self.seen.lock().unwrap().push(seen);
+        Ok(Ran::new("reviewed", None))
+    }
+}
+
+/// Issue #4837: a review its timeout cut short is resumed from its kept work, which has the first
+/// version of the work it reviews. Once that work's checks fail and it is fixed, the review runs
+/// again on the new version, not on that kept work, and says why.
+#[tokio::test]
+async fn a_fix_round_after_a_resumed_review_gives_the_review_the_new_version() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    let mut boss = Node::new("boss");
+    let mut worker = Node::new("worker");
+    let model = Arc::new(ReviewCutShort {
+        model: FakeExecutor {
+            providers: vec![Provider::Copilot],
+            dropped: Arc::default(),
+        },
+        cut: AtomicBool::new(false),
+        seen: Mutex::default(),
+    });
+    worker.executor = Some(model.clone());
+    mutual(&mut worker, &mut boss);
+    let check = format!(
+        "test={}",
+        needs_once_made_check("feature.txt", "changes.txt")
+    );
+    let checks = parse_checks(&[check]).unwrap();
+    worker
+        .shares
+        .add_with("app", repo.path(), Access::Full, checks, true)
+        .unwrap();
+    worker.grant("boss", Access::Full, &["app"]);
+    let (worker, _we) = worker
+        .start_with(|config| config.version = proofkin::llm::TAKEN_UP_SINCE.into())
+        .await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(worker.addr()).await.unwrap();
+    wait_for_peers(&boss, 1).await;
+
+    let text = "track: off\nretro: off\n\
+                impl @worker:app create feature.txt\n\
+                review after impl @worker:app apply=impl verify=test attempts=1 timeout=20s \
+                Change nothing. Report each finding with its file and line.";
+    let first = run_saved(&boss, &profile, text).await;
+    assert!(
+        matches!(state_in(&first, "review"), StepState::Failed { error, .. }
+            if error.contains("timeout=20s")),
+        "{:?}",
+        state_in(&first, "review")
+    );
+    let again = proofkin::resume::GoOn::Again {
+        on: None,
+        timeout: Some("10m".into()),
+        model: None,
+        effort: None,
+    };
+    let ask = proofkin::resume::Ask {
+        steps: [("review".to_owned(), again)].into(),
+        ..Default::default()
+    };
+    let (second, said) = resume_saved(&boss, &profile, &first.id, &ask).await;
+
+    let seen = std::mem::take(&mut *model.seen.lock().unwrap());
+    let [
+        (resumed, fixed, scratch),
+        (after, fixed_after, scratch_after),
+    ] = <[_; 2]>::try_from(seen).unwrap();
+    assert_eq!((fixed, scratch), (false, true), "from its kept work");
+    assert!(
+        resumed.contains("Work already done on this step"),
+        "{resumed}"
+    );
+    assert_eq!((fixed_after, scratch_after), (true, false), "{said:?}");
+    assert!(!after.contains("Work already done on this step"), "{after}");
+    assert!(!after.contains("(unfinished)"), "{after}");
+    let StepState::Done {
+        evidence: Some(evidence),
+        note: Some(note),
+        ..
+    } = state_in(&second, "review")
+    else {
+        panic!("{:?}; {said:?}", state_in(&second, "review"));
+    };
+    assert!(evidence.checks_passed(), "{evidence:?}");
+    let why = "starts over without 1 edit kept on worker: step impl, whose work it builds on, was \
+               done again since";
+    assert!(note.contains(why), "{note}");
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
 /// What `prompt` says outside its external content.
 fn outside_external(prompt: &str) -> String {
     let mut outside = String::new();

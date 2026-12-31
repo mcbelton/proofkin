@@ -153,6 +153,9 @@ assert.strictEqual(resumeKeptText(work("patch")), "Goes on from 87 edits kept on
 assert.strictEqual(resumeKeptText(work("over", { reason: "belton-devbox is offline." })),
   "Starts over, without the 87 edits kept on belton-devbox: belton-devbox is offline");
 assert.strictEqual(resumeKeptText(work("over")), "Starts over, without the 87 edits kept on belton-devbox");
+// Only away, that member may be back as the step starts.
+assert.strictEqual(resumeKeptText(work("over", { unless_back: true, reason: "belton-devbox isn't connected" })),
+  "Goes on from 87 edits kept on belton-devbox if belton-devbox is back in time. If not, it starts over: belton-devbox isn't connected");
 // Only the files its edits changed are known.
 assert.strictEqual(resumeKeptText(work("member", { edits: 0 })), "Goes on from the work kept on belton-devbox");
 assert.strictEqual(resumeKeptText(work("over", { edits: 0 })), "Starts over, without the work kept on belton-devbox");
@@ -211,10 +214,13 @@ async function keptWork() {
   const stopped = (id, kept_work, more = {}) => ({
     step: id, peer: "w1", on: "@w1:app", movable: false, places: [], send_back: [], runs_if_sent_back: [], kept_work, ...more,
   });
-  // As GET /api/runs/ID/resume-preview has them: kept work on the step's row of `steps` only.
+  // As GET /api/runs/ID/resume-preview has them: kept work, and the steps whose work it builds on,
+  // on the step's row of `steps` only.
   const show = (...failed) => open(
-    failed.map((f) => ({ step: f.step, status: "failed", after: [], ...(f.kept_work ? { kept_work: f.kept_work } : {}) })),
-    failed.map(({ kept_work: _, ...f }) => f),
+    failed.map(({ step: id, kept_work, apply }) => ({
+      step: id, status: "failed", after: [], ...(kept_work ? { kept_work } : {}), ...(apply ? { apply } : {}),
+    })),
+    failed.map(({ kept_work: _, apply: _a, ...f }) => f),
   );
   const kept = (id) => fieldset(id).querySelector(".resume-kept");
 
@@ -268,6 +274,26 @@ async function keptWork() {
   assert.ok(!over("build").disabled);
   assert.deepStrictEqual(await resume(), { steps: {}, start_over: ["build"] });
 
+  // So does another step that builds on the work done again, and each says so while it is.
+  await show(stopped("build", work("member"), { send_back: ["impl"], runs_if_sent_back: ["impl", "build"] }),
+    stopped("docs", work("patch"), { apply: ["impl"] }), stopped("lint", work("member"), { apply: ["design"] }));
+  const goes = "Goes on from 87 edits kept on belton-devbox";
+  const starts = "Starts over, without the 87 edits kept on belton-devbox";
+  await pick(over("docs"));
+  await how("send_back");
+  assert.strictEqual(kept("build").textContent, `${starts}: the work it found problems in is done again first.`);
+  assert.strictEqual(kept("docs").textContent, `${starts}: step impl, whose work it builds on, runs again.`);
+  assert.strictEqual(kept("lint").textContent, `${goes}.`);
+  assert.deepStrictEqual(["build", "docs", "lint"].map((id) => over(id).disabled), [true, true, false]);
+  assert.deepStrictEqual(await resume(), { steps: { build: { how: "send_back" } } });
+  await show(stopped("build", work("member"), { send_back: ["impl"], runs_if_sent_back: ["impl", "build"] }),
+    stopped("docs", work("patch"), { apply: ["impl"] }));
+  await how("send_back");
+  await how("again");
+  assert.strictEqual(kept("build").textContent, `${goes}.`);
+  assert.strictEqual(kept("docs").textContent, `${goes}, handed on as a patch.`);
+  assert.ok(!over("docs").disabled);
+
   // Sent to another place, a step may not get that work there: the dialog doesn't say it does.
   await show(stopped("build", work("member"), { movable: true, places: ["@fast:app"] }));
   const on = (value) => {
@@ -285,6 +311,14 @@ async function keptWork() {
   assert.strictEqual(kept("build").textContent, "Starts over, without the 87 edits kept on belton-devbox.");
   await pick(over("build"), false);
   assert.strictEqual(kept("build").textContent, "Goes on from 87 edits kept on belton-devbox.");
+
+  // A step whose member is only away goes on from its work if that is back in time: it may start
+  // over all the same.
+  await show(stopped("build", work("over", { unless_back: true, reason: "belton-devbox isn't connected" })));
+  assert.match(kept("build").textContent, /^Goes on from 87 edits kept on belton-devbox if belton-devbox is back in time\./);
+  await pick(over("build"));
+  assert.strictEqual(kept("build").textContent, "Starts over, without the 87 edits kept on belton-devbox.");
+  assert.deepStrictEqual(await resume(), { steps: {}, start_over: ["build"] });
 
   // A step that never got to run in this run may have work from the one before it.
   await open([{ step: "design", status: "failed", after: [] }, { step: "build", status: "skipped", after: ["design"], kept_work: work("member") }],

@@ -335,7 +335,8 @@ boss. A resume queued for the run no longer runs the step once the run stops, an
 if it named only that step. The boss refuses other steps and says why:
 
 - `it didn't time out`: for example its checks failed. Resume the run once it stops.
-- `it made no progress before its timeout cancelled it`: there is no work to go on from.
+- `it made no progress before its timeout cancelled it, or its member kept none of it: there is no
+  kept work to go on from`: resume the run once it stops.
 - `its run already ended`: resume the run instead.
 
 On the card, **Try again now, with twice the time** does it, next to **Try again when the run

@@ -1665,6 +1665,7 @@ pub(crate) async fn run_plan_reporting(
     let retries = ctx.retries.now();
     for (id, retried) in retries.retried.clone() {
         if !states.get(&id).is_some_and(StepState::finished)
+            && retried.work.progressed()
             && !retries.as_patch(&id)
             && let Some(original) = plan.steps.iter().find(|step| step.id == id)
         {
@@ -2135,6 +2136,11 @@ pub(crate) async fn run_plan_reporting(
                         });
                     // The ledger goes on with the same work as it was (#2267).
                     let sent_task = sent.task_id;
+                    // Its timeout still tells what it made from what it started from (#4837).
+                    let started = match &sent.work {
+                        SentWork::Task { task, .. } => Started::of(task),
+                        _ => Started::default(),
+                    };
                     let (peer_name, work) = rejoin(
                         agent,
                         sent,
@@ -2142,6 +2148,7 @@ pub(crate) async fn run_plan_reporting(
                         &progress_tx,
                         &ctx.retro,
                         &ctx.ledger,
+                        &ctx.retries,
                         &step.id,
                         approval_steps,
                         review,
@@ -2199,7 +2206,7 @@ pub(crate) async fn run_plan_reporting(
                         work
                     };
                     clocks.insert(id.clone(), clock.clone());
-                    let taking = Taking::of(agent, ctx, step, rejoined, Started::default());
+                    let taking = Taking::of(agent, ctx, step, rejoined, started);
                     let work = within_pauses(clock, ctx.pauses.clone(), id.clone(), !step.pr, work);
                     let work = taking_left(taking, work);
                     let agent = agent.clone();
@@ -3449,11 +3456,17 @@ pub(crate) async fn run_plan_reporting(
                         }
                         task.patch = kept.patch.clone().or(task.patch.take());
                     }
-                    // Tried again now (#2962), or resumed on the member that kept it (#4837): it
-                    // goes on from the work its timeout cut short. Another member is given that
-                    // work as a patch, if there is one.
+                    // Tried again now (#2962), or resumed (#4837): it goes on from the work its
+                    // timeout cut short, given to it as a patch if there is one, unless what it
+                    // builds on was done again since, as for what a review found.
                     let mut taken_up = None;
-                    if rework.is_none() && patch_from.as_deref() != Some(step.id.as_str()) {
+                    let from_own = patch_from.as_deref() == Some(step.id.as_str());
+                    if rework.is_some() || from_own {
+                        ctx.retries.given(&step.id, from_own);
+                    } else {
+                        if let Some(from) = &started_from {
+                            ctx.retries.starts_from(step, from);
+                        }
                         let refusal = || left_work::refusal(&peer, step);
                         taken_up = ctx.retries.placed(&step.id, &peer.name, runs_dir, refusal);
                         goes_on |= taken_up.is_some();
@@ -3461,6 +3474,7 @@ pub(crate) async fn run_plan_reporting(
                     if rework.is_none()
                         && !ctx.retries.now().as_patch(&step.id)
                         && let Some(retried) = ctx.retries.of(&step.id)
+                        && retried.work.progressed()
                     {
                         task.prompt = format!("{}\n\n{}", task.prompt, retried.prompt());
                         goes_on = true;
@@ -5239,7 +5253,9 @@ pub(crate) async fn run_plan_reporting(
                     && let Some(timed_out) = super::TimedOut::of_error(error)
                 {
                     let left = ctx.retries.take_left(&id);
-                    if did.is_some() || left.made {
+                    // Its branch is told of, too, when it has only the work it was given.
+                    let committed = left.patch.is_some() || left.no_patch.is_some();
+                    if did.is_some() || committed {
                         let did = did.unwrap_or_default();
                         let made = left.made || did.progressed();
                         let work = CutWork {
@@ -5250,6 +5266,7 @@ pub(crate) async fn run_plan_reporting(
                             task_id,
                             cut_at: Some(timed_out.timeout),
                             share: Some(left_work::folder_of(original).to_owned()),
+                            input: built_on.get(&id).filter(|on| !on.is_empty()).cloned(),
                             ..did
                         };
                         ctx.retries.cut(&id, work);
@@ -5307,10 +5324,6 @@ pub(crate) async fn run_plan_reporting(
                     .is_some_and(|fact| fact.trusted)
                     && reported_by_own(agent, ctx, states.get(&id));
                 ctx.lessons.observe(&id, &mut progress, own);
-                // One taken up again after a restart says here that it started over (#4837).
-                if let Some(why) = &progress.patch_refused {
-                    ctx.retries.patch_refused(&id, why);
-                }
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
                 }

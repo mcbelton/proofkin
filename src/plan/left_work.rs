@@ -90,7 +90,7 @@ fn changes_hash(patch: &str) -> String {
 }
 
 /// The earlier work a step's task started from, which the patch of its unfinished work holds
-/// too. By default it isn't known, as of a task taken up again after a restart.
+/// too. By default it isn't known.
 #[derive(Debug, Default)]
 pub(super) struct Started(Option<Vec<String>>);
 
@@ -109,11 +109,10 @@ impl Started {
         self.0.as_ref().is_some_and(new) && !has_conflicts(patch)
     }
 
-    /// Whether it started from no earlier work.
-    fn is_empty(&self) -> bool {
-        let nothing = changes_hash("");
-        let none = |from: &Vec<String>| from.iter().all(|hash| *hash == nothing);
-        self.0.as_ref().is_some_and(none)
+    /// Whether a patch over [`MAX_PATCH_BYTES`], of a task that started so, has work of its own:
+    /// the earlier work was handed on within that limit, so there is more than that.
+    fn adds_when_too_large(&self) -> bool {
+        self.0.is_some()
     }
 }
 
@@ -182,7 +181,7 @@ impl Taking {
                 }
             }
             LeftWork::TooLarge => {
-                left.made = self.started.is_empty();
+                left.made = self.started.adds_when_too_large();
                 left.no_patch = Some(format!(
                     "the patch of that work is over the {} MB limit",
                     MAX_PATCH_BYTES / 1_000_000
@@ -253,7 +252,7 @@ mod tests {
     fn unfinished_work_that_is_only_what_the_task_started_from_is_none() {
         let mut task = LlmTask::new(Provider::Copilot, "Build it");
         let nothing = Started::of(&task);
-        assert!(nothing.adds(&adding("new", 1)) && nothing.is_empty());
+        assert!(nothing.adds(&adding("new", 1)) && nothing.adds_when_too_large());
         assert!(!nothing.adds(""));
 
         task.patch = Some(adding("earlier", 1));
@@ -266,10 +265,10 @@ mod tests {
         for inherited in ["earlier", "cut short"] {
             assert!(!started.adds(&adding(inherited, 9)), "{inherited}");
         }
-        assert!(started.adds(&adding("new", 1)) && !started.is_empty());
+        assert!(started.adds(&adding("new", 1)) && started.adds_when_too_large());
         assert!(!started.adds(&adding("<<<<<<< ours", 1)));
 
         let unknown = Started::default();
-        assert!(!unknown.adds(&adding("new", 1)) && !unknown.is_empty());
+        assert!(!unknown.adds(&adding("new", 1)) && !unknown.adds_when_too_large());
     }
 }

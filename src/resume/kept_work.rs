@@ -240,9 +240,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::Agent;
-    use crate::llm::TAKEN_UP_SINCE;
+    use crate::llm::{LlmTask, Provider, TAKEN_UP_SINCE};
     use crate::plan::testing::{boss_with, join, stand_in};
-    use crate::plan::{self, CutWork, Found, GoesOn, How, Plan, Rework, StepState};
+    use crate::plan::{
+        self, CutWork, Found, GoesOn, How, Plan, Rework, RunContext, SquadStore, StepState,
+    };
     use crate::profile::Profile;
     use crate::resume::automatic::Retrier;
     use crate::resume::{self, Ask, Automatic, ReadyResume, queued};
@@ -256,6 +258,10 @@ mod tests {
     const READS: &str = r#"{ "progress": { "phase": "running", "text": "Reading", "activity":
         { "tool_calls": 4, "edits": 0, "files": [], "idle_secs": 0 } } }"#;
     const DONE: &str = r#"{ "result": { "output": "built" } }"#;
+
+    /// The patch of a new file.
+    const NEW_FILE: &str = "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n\
+                            +++ b/n.txt\n@@ -0,0 +1 @@\n+new\n";
 
     /// Stand-in `name`, busy with `running` tasks, which answers steps a and b with `a` and `b`.
     fn member(name: &str, running: usize, a: &str, b: &str) -> String {
@@ -378,6 +384,7 @@ mod tests {
                 How::Member
             },
             reason: over.map(Into::into),
+            unless_back: false,
         }
     }
 
@@ -695,11 +702,9 @@ mod tests {
     /// the stop with shows that work, which the step then goes on from.
     #[tokio::test]
     async fn a_step_that_reported_no_edits_goes_on_from_the_patch_its_member_handed_on() {
-        const PATCH: &str = "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n\
-                             +++ b/n.txt\n@@ -0,0 +1 @@\n+new\n";
         let home = tempfile::tempdir().unwrap();
         let profile = profile(home.path());
-        let patch = json!({ "patch": PATCH });
+        let patch = json!({ "patch": NEW_FILE });
         let w1 = handing(&member("w1", 0, READS, DONE), TAKEN_UP_SINCE, patch);
         let w2 = handing(&member("w2", 0, DONE, DONE), TAKEN_UP_SINCE, json!({}));
         let agent = boss(&[w1, w2]).await;
@@ -713,9 +718,89 @@ mod tests {
         let ready = resume::start(&agent, &profile, &first.id, &ask).unwrap();
         let (second, _) = finish(&agent, ready).await;
         let given = last(&agent, "a").taken_up.map(|taken| taken.patch);
-        assert_eq!(given.as_deref(), Some(PATCH));
+        assert_eq!(given.as_deref(), Some(NEW_FILE));
         let kept = step(&second, "a").kept_work.clone().unwrap();
         assert_eq!(kept.how, How::Patch);
+        agent.shutdown().await;
+    }
+
+    /// Issue #4837: the member that kept a step's work is given its patch too, so its next commit
+    /// has that work whatever its model does first, and the next resume goes on from both.
+    #[tokio::test]
+    async fn a_step_resumed_on_the_member_that_kept_its_work_is_given_its_patch() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile(home.path());
+        let patch = json!({ "patch": NEW_FILE });
+        let w = handing(&member("w", 0, EDITS, DONE), TAKEN_UP_SINCE, patch);
+        let agent = boss(&[w]).await;
+        let text = plan_of("a @w:app timeout=1s Build it");
+        let first = plan::start(&agent, &profile, &text).unwrap();
+        let first = first.run(&agent, |_, _| {}).await;
+        let task = step(&first, "a").cut_work.as_ref().unwrap().task_id;
+
+        let ready = resume::start(&agent, &profile, &first.id, &Ask::default()).unwrap();
+        let (second, _) = finish(&agent, ready).await;
+        let sent = last(&agent, "a");
+        assert!(names_branch(&sent, task.unwrap()), "{}", sent.prompt);
+        assert!(sent.prompt.contains("in your workspace already"));
+        let given = sent.taken_up.map(|taken| (taken.member, taken.patch));
+        assert_eq!(given, Some(("w".into(), NEW_FILE.into())));
+        let a = step(&second, "a");
+        assert_eq!(a.kept_work, Some(goes_on(3, "w", None)));
+        assert_eq!(a.cut_work.as_ref().unwrap().beside, []);
+        agent.shutdown().await;
+    }
+
+    /// Issue #4837: a boss that restarted between a step's edits and its timeout may hear of no
+    /// edit after that. The patch its member hands on shows them all the same, unless it has only
+    /// the work the step's task started from: its branch is told of then, too. One over the limit
+    /// shows them whatever the task started from, as that was within it.
+    #[tokio::test]
+    async fn work_done_before_the_boss_restarted_is_kept_at_the_timeout() {
+        let handed = |name: &str, cancelled: Value| {
+            handing(&member(name, 0, READS, DONE), TAKEN_UP_SINCE, cancelled)
+        };
+        let small = handed("w", json!({ "patch": NEW_FILE }));
+        let large = handed("large", json!({ "patch_too_large": true }));
+        let agent = boss(&[small, large]).await;
+        let over = Err("the patch of that work is over the 4 MB limit".to_owned());
+        for (name, task_id, started_from, kept) in [
+            ("w", 900_007, None, Some(Ok(NEW_FILE.to_owned()))),
+            ("w", 900_008, Some(NEW_FILE), None),
+            ("large", 900_009, Some(NEW_FILE), Some(over)),
+        ] {
+            let plan = Plan::parse(&format!("a @{name}:app timeout=1s Build it")).unwrap();
+            let peer = agent.peers().into_iter().find(|peer| peer.name == name);
+            let home = tempfile::tempdir().unwrap();
+            let mut task = LlmTask::new(Provider::Copilot, "Build it").in_share("app");
+            task.patch = started_from.map(Into::into);
+            let origin = json!({ "run": "run-1", "step": "a" });
+            let sent = json!({
+                "peer": name,
+                "peer_id": peer.unwrap().id,
+                "task_id": task_id,
+                "kind": "task",
+                "task": task,
+                "origin": origin,
+            });
+            let mut ctx = RunContext {
+                run_id: Some("run-1".into()),
+                ..RunContext::default()
+            };
+            ctx.recipients.runs_dir = Some(home.path().to_path_buf());
+            let sent = serde_json::from_value(sent).unwrap();
+            ctx.resume.sent.insert("a".into(), sent);
+            let squads = SquadStore::default();
+            let run = plan::run_plan_with(&agent, &squads, &plan, &ctx, |_, _| {});
+            let states = tokio::time::timeout(Duration::from_secs(60), run).await;
+            assert!(matches!(states.unwrap()["a"], StepState::Failed { .. }));
+
+            let retries = ctx.retries.now();
+            let work = retries.kept("a");
+            assert_eq!(work.map(|work| work.patch_in(Some(home.path()))), kept);
+            let told: Vec<_> = retries.cuts().map(|(_, work)| work.task_id).collect();
+            assert_eq!(told, [Some(task_id)]);
+        }
         agent.shutdown().await;
     }
 
@@ -867,7 +952,14 @@ mod tests {
         let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
         let why = "w1 isn't connected, and there is no patch of that work";
         let said = ready.retries.now().goes_on["a"].clone();
-        assert_eq!(said, goes_on(5, "w1", Some(why)));
+        let unless_back = GoesOn {
+            unless_back: true,
+            ..goes_on(5, "w1", Some(why))
+        };
+        assert_eq!(
+            said, unless_back,
+            "the dialog offers to start over all the same"
+        );
         let back = stand_in(&kept);
         let ((second, cards), ()) = tokio::join!(finish(&agent, ready), join(&agent, &back));
         let task = last(&agent, "a");

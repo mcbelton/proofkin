@@ -305,6 +305,11 @@ fn git_command(dir: &Path, hooks: &Path, args: &[&str]) -> std::process::Command
 
 /// What git printed, or its error.
 fn git_output(args: &[&str], out: std::io::Result<std::process::Output>) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(args, out)?).into_owned())
+}
+
+/// [`git_output`], as git printed it.
+fn git_bytes(args: &[&str], out: std::io::Result<std::process::Output>) -> Result<Vec<u8>> {
     let out = out.context("running git (is it installed and on PATH?)")?;
     if !out.status.success() {
         bail!(
@@ -313,7 +318,7 @@ fn git_output(args: &[&str], out: std::io::Result<std::process::Output>) -> Resu
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 async fn git(dir: &Path, hooks: &Path, args: &[&str]) -> Result<String> {
@@ -2203,20 +2208,29 @@ impl Worktree {
 
     /// Applies `patch` as [`Self::apply_for_step`] does, before anything else changed in the
     /// worktree, but whole or not at all: when it is refused, doesn't apply or would leave
-    /// conflicts, every file it changes is put back as the worktree's commit has it (#4837).
-    pub(crate) async fn apply_whole(&self, patch: &str, made_by: &[String]) -> Result<()> {
+    /// conflicts, every file it changes is put back as the worktree's commit has it (#4837), and
+    /// the inner result says why. It fails when they can't be put back: no task may go on in the
+    /// worktree then, and what is left in it isn't kept as a task's unfinished work.
+    pub(crate) async fn apply_whole(
+        &mut self,
+        patch: &str,
+        made_by: &[String],
+    ) -> Result<Result<()>> {
         let error = match self.apply_for_step(patch, made_by).await {
-            Ok(applied) if applied.conflicts.is_empty() => return Ok(()),
+            Ok(applied) if applied.conflicts.is_empty() => return Ok(Ok(())),
             Ok(applied) => anyhow::anyhow!(
                 "it conflicts with the repository as it is now in {}",
                 conflicts_named(&applied.conflicts)
             ),
             Err(error) => error,
         };
-        self.undo_patch(patch)
-            .await
-            .context("putting back the files a patch that doesn't apply changed")?;
-        Err(error)
+        if let Err(undoing) = self.undo_patch(patch).await {
+            self.unfinished = None;
+            return Err(undoing.context(format!(
+                "couldn't put back the files changed by a patch that doesn't apply ({error:#})"
+            )));
+        }
+        Ok(Err(error))
     }
 
     async fn undo_patch(&self, patch: &str) -> Result<()> {
@@ -3386,10 +3400,13 @@ fn left_patch(path: &Path, hooks: &Path, base: &str) -> Result<Option<String>> {
     Ok((!patch.is_empty()).then_some(patch))
 }
 
-/// What worktree `path`'s commit changes since `base`, as a binary patch: None if nothing. It
-/// blocks.
+/// What worktree `path`'s commit changes since `base`, as a binary patch: None if nothing. One
+/// that isn't UTF-8, such as a Latin-1 file's, is refused: sent as text, it would change that
+/// file. It blocks.
 fn commit_patch(path: &Path, hooks: &Path, base: &str) -> Result<Option<String>> {
-    let patch = git_blocking(path, hooks, &["diff", "--binary", base, "HEAD"])?;
+    let args = ["diff", "--binary", base, "HEAD"];
+    let patch = git_bytes(&args, git_command(path, hooks, &args).output())?;
+    let patch = String::from_utf8(patch).context("its patch isn't UTF-8, so it isn't handed on")?;
     Ok((!patch.is_empty()).then_some(patch))
 }
 
@@ -5368,13 +5385,13 @@ pub(crate) mod tests {
         write_file(repo.path(), "a.txt", "ours\n");
         commit_all(repo.path(), &hooks, "ours").await;
 
-        let wt = make("p2p/boss/next").await.unwrap();
+        let mut wt = make("p2p/boss/next").await.unwrap();
         for (patch, why) in [
             (conflicts.as_str(), "it conflicts with the repository"),
             (&refused, ".proofkin/skills/own.md"),
             ("not a patch", ""),
         ] {
-            let error = wt.apply_whole(patch, &[]).await.unwrap_err();
+            let error = wt.apply_whole(patch, &[]).await.unwrap().unwrap_err();
             assert!(format!("{error:#}").contains(why), "{error:#}");
             let status = ["status", "--porcelain", "--ignored"];
             let status = git(&wt.path, &wt.hooks, &status).await.unwrap();
@@ -5383,8 +5400,58 @@ pub(crate) mod tests {
             assert_eq!(text, "ours\n");
         }
         let made_by = [".proofkin/skills/own.md".to_owned()];
-        wt.apply_whole(&refused, &made_by).await.unwrap();
+        wt.apply_whole(&refused, &made_by).await.unwrap().unwrap();
         assert!(wt.path.join("sub/new.txt").is_file());
+    }
+
+    /// Issue #4837: when what a patch that doesn't apply changed can't be put back, that is an
+    /// error of its own, which stops the task, and what is left isn't committed as its work.
+    #[tokio::test]
+    async fn a_whole_patch_that_cant_be_undone_fails_and_leaves_nothing_on_the_branch() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let mut wt = Worktree::create(repo.path(), root.path(), "p2p/boss/7-1")
+            .await
+            .unwrap();
+        wt.keep_unfinished("half".into());
+        let (base, hooks) = (wt.base.clone(), wt.hooks.clone());
+        // Another git holds the index, so the files can't be put back.
+        let lock = ["rev-parse", "--git-path", "index.lock"];
+        let lock = git(&wt.path, &hooks, &lock).await.unwrap();
+        let lock = wt.path.join(lock.trim());
+        std::fs::write(&lock, "").unwrap();
+        let error = wt.apply_whole("not a patch", &[]).await.unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with("couldn't put back the files"),
+            "{error:#}"
+        );
+        std::fs::remove_file(&lock).unwrap();
+        write_file(&wt.path, "left.txt", "theirs\n");
+        drop(wt);
+        let tip = git(repo.path(), &hooks, &["rev-parse", "p2p/boss/7-1"]).await;
+        assert_eq!(tip.unwrap().trim(), base);
+    }
+
+    /// Issue #4837: work whose patch isn't UTF-8 stays on its branch, and isn't handed on with
+    /// other bytes than it has.
+    #[tokio::test]
+    async fn a_kept_commit_whose_patch_isnt_utf8_isnt_handed_on() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let mut wt = Worktree::create(repo.path(), root.path(), "p2p/boss/7-1")
+            .await
+            .unwrap();
+        wt.keep_unfinished("half".into());
+        let to = Arc::new(Handover::of_kept_commit());
+        wt.hand_on(to.clone());
+        std::fs::write(wt.path.join("latin.txt"), b"caf\xe9\n").unwrap();
+        to.ask();
+        let hooks = wt.hooks.clone();
+        drop(wt);
+        assert_eq!((to.take(), to.committed_nothing()), (None, false));
+        let args = ["show", "--name-only", "--format=", "p2p/boss/7-1"];
+        let kept = git(repo.path(), &hooks, &args).await.unwrap();
+        assert_eq!(kept.trim(), "latin.txt");
     }
 
     #[tokio::test]

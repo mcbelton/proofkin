@@ -212,11 +212,11 @@ pub struct LlmTask {
     /// placement doesn't send them such a step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_in: Option<FanIn>,
-    /// The work an earlier attempt of the step left on another member when its timeout cut it
-    /// short (#4837). The worker applies it in place of [`LlmTask::patch`], which it holds, and
-    /// its model goes on from it; or, when it doesn't apply whole, starts as it would without it
-    /// and says why ([`crate::protocol::Progress::patch_refused`]). Workers before
-    /// [`TAKEN_UP_SINCE`] ignore it, so they aren't sent one.
+    /// The work an earlier attempt of the step left on its member, this one or another, when its
+    /// timeout cut it short (#4837). The worker applies it in place of [`LlmTask::patch`], which
+    /// it holds, and its model goes on from it; or, when it doesn't apply whole, starts as it
+    /// would without it and says why ([`crate::protocol::Progress::patch_refused`]). Workers
+    /// before [`TAKEN_UP_SINCE`] ignore it, so they aren't sent one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_up: Option<Box<TakenUp>>,
     /// A fan-in step's join (`apply=a,b`, #2974): each attempt after one whose checks failed
@@ -336,11 +336,11 @@ pub const FAN_IN_SINCE: &str = "0.56.17";
 /// read-only, whatever their requester may do in its folder.
 pub const READ_ONLY_SINCE: &str = "0.56.26";
 
-/// The first release whose workers go on from the work an earlier attempt left on another
-/// member ([`LlmTask::taken_up`]).
+/// The first release whose workers go on from the patch of the work an earlier attempt left
+/// ([`LlmTask::taken_up`]).
 pub const TAKEN_UP_SINCE: &str = "0.56.46";
 
-/// The work an earlier attempt of a step left on another member ([`LlmTask::taken_up`]).
+/// The work an earlier attempt of a step left, as a patch ([`LlmTask::taken_up`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakenUp {
     /// The member that made it, for the step's prompt.

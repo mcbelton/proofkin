@@ -40,24 +40,32 @@ pub(super) struct RoundHere {
     stopped: Option<String>,
 }
 
-/// Applies the work another peer handed on as `patch` in `wt`, where it may hold only the
-/// `.proofkin/` files `may_change` names, as [`Worktree::apply_for_step`] does: a moved round's
-/// (#1600), which may leave conflicts for its model, or with `whole` a step's whose time ran out
-/// (#4837), which leaves nothing in `wt` unless all of it applies. Else why it doesn't, in one
-/// redacted line.
-pub(super) async fn apply_handed(
+/// Applies the work another peer handed on of a moved round (#1600) as `patch` in `wt`, where it
+/// may hold only the `.proofkin/` files `may_change` names, as [`Worktree::apply_for_step`] does:
+/// it may leave conflicts for the round's model. Else why it doesn't, in one redacted line.
+async fn apply_handed(
     wt: &Worktree,
     patch: &str,
     may_change: &[String],
-    whole: bool,
 ) -> Result<Applied, String> {
-    let applied = if whole {
-        let applied = wt.apply_whole(patch, may_change).await;
-        applied.map(|()| Applied::default())
-    } else {
-        wt.apply_for_step(patch, may_change).await
-    };
-    applied.map_err(|error| crate::runs::one_line(&crate::redact::redact(&format!("{error:#}")).0))
+    let applied = wt.apply_for_step(patch, may_change).await;
+    applied.map_err(|error| why_not_applied(&error))
+}
+
+/// Applies the work of a step whose time ran out (#4837) as [`apply_handed`] does, but leaves
+/// nothing in `wt` unless all of it applies. It fails when `wt` can't be put back as it was
+/// (see [`Worktree::apply_whole`]).
+pub(super) async fn apply_handed_whole(
+    wt: &mut Worktree,
+    patch: &str,
+    may_change: &[String],
+) -> anyhow::Result<Result<(), String>> {
+    let applied = wt.apply_whole(patch, may_change).await?;
+    Ok(applied.map_err(|error| why_not_applied(&error)))
+}
+
+fn why_not_applied(error: &anyhow::Error) -> String {
+    crate::runs::one_line(&crate::redact::redact(&format!("{error:#}")).0)
 }
 
 /// What a round's model answered, the model and its provider (none: the round's own).
@@ -701,7 +709,7 @@ impl Inner {
             .and_then(|workspace| self.round_files(id, task_id, &workspace, pull_changes, allow))
             .map(|(files, _)| files)
             .unwrap_or_default();
-        let applied = match apply_handed(wt, &moved.patch, &files, false).await {
+        let applied = match apply_handed(wt, &moved.patch, &files).await {
             Ok(applied) => applied,
             Err(why) => {
                 let note = format!(

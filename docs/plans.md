@@ -1246,7 +1246,11 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   stopped, the run keeps a note of the unfinished work the peer kept on the task's
   branch. A step that runs again goes on from the newest such work, not from nothing, and its
   prompt says so as **Try again now** does. It goes to the member that kept the work, while that
-  one is online and may take the step, on the branch that has it. If it isn't, or the step now
+  one is online and may take the step. The boss gives it the patch of that work too, if it has
+  one that member can take, so that whatever the step does next has the earlier work in it;
+  without one, its prompt names the branch that has the work, and if the step times out again,
+  both branches are kept, as the newer work may lack the earlier one's. If that member isn't
+  online, or the step now
   runs on another peer, the boss hands the work on as a patch (*goes on from 87 edits kept on
   belton-devbox, given to it as a patch*). The boss takes the patch from the commit the first
   member kept, as it answers the stop, and keeps it in `runs/<id>/unfinished/` in its profile
@@ -1256,12 +1260,15 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   from its branch there if that member is back and gets the step when it starts. The step starts
   over, and its card says why, when there is no such patch (its member went away before it
   answered, or runs an older
-  Proofkin), when it is over 4 MB, holds unresolved conflicts or doesn't apply there, when the new
+  Proofkin), when it is over 4 MB, isn't UTF-8 text (such as a new Latin-1 file),
+  holds unresolved conflicts or doesn't apply there, when the new
   peer runs Proofkin before 0.56.46 or doesn't share the folder for editing with `--worktrees`,
   when the step now runs in another folder, when a step whose work it applies runs again or it
   sends its work back, or when an automatic resume moves a fan-in that ran out of time to the plan's code model. Work
   that is out of date since a step it applies runs again, or since it is sent back, is dropped for
-  good: no later resume goes on from it. A fan-in's
+  good: no later resume goes on from it. The same holds within a run: once a fix round, or a try
+  again, gives a step whose work it applies a new version, the step starts over on that version
+  and says why. A fan-in's
   work and work that may hold Microsoft 365 content, also from the member's memory, are never
   handed on. When the member said as it stopped that it committed none of what it edited (the
   step may not change those files, say), the step goes on from an earlier attempt's kept work,
@@ -1271,12 +1278,15 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   work, or from the earlier work when that attempt did nothing. The card, the **Resume…** dialog and
   `proofkin runs resume` say what it goes on from (*Goes on from 87 edits kept on belton-devbox*).
   In the dialog each step that goes on from kept work has its own **Start over instead**, off by
-  default, which ignores that step's kept work only. `proofkin runs resume --start-over STEP` does the same (repeat
+  default, which ignores that step's kept work only. A step that would start over only because its
+  member is away has it too: the dialog says that it goes on from its work if that member is back
+  in time. While you choose **Send its work back**, each step that starts over because of it says
+  so and why. `proofkin runs resume --start-over STEP` does the same (repeat
   it for more), and `POST /api/runs/{id}/resume` takes `start_over`, a list of step ids such as
   `["build"]`. A step that the resume doesn't run again is refused. The run's `run.json` keeps what
   each step went on from, as `kept_work`: its `edits`, the `member` that kept them, `how` (`member`,
-  `patch` when another peer was given the work, or `over` when it started over) and the `reason` it
-  started over. `proofkin runs resume` prints a line for each such step as it starts (*step build:
+  `patch` when another peer was given the work, or `over` when it started over), the `reason` it
+  started over and, while that is only as its member is away, `unless_back: true`. `proofkin runs resume` prints a line for each such step as it starts (*step build:
   Goes on from 87 edits kept on belton-devbox*, the same with "handed on as a patch", or *step
   build: Starts over:* and why).
 - **A new timeout**: a step that runs again can run with another timeout than the plan
@@ -1360,7 +1370,8 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   why it can't be resumed (`refused`). In `steps`, each step with kept work has `kept_work`,
   as [its card](plan-view-data.md#each-step) has once the run is resumed: what it would go on
   from if the run were resumed now, each step where it ran. The resume decides it again when
-  it starts.
+  it starts. Such a step also has `apply`, the steps whose work it applies, if there are any: it
+  starts over if one of them runs again, as when that work is sent back.
   If `placements_pending` is true,
   `GET /api/runs/{id}/resume-preview/placements` lists the other peers and folders each
   step can use as `{"failed": [{"step": "review", "places": ["@fast:app"]}]}`.
@@ -1399,7 +1410,8 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
     keeps the step running again (or waiting) and the steps behind it waiting. A resume queued
     for the run no longer runs that step once the run stops; one that named only that step is
     cancelled. A step that failed for another reason, such as a check that found a problem, or
-    one that timed out with nothing done, doesn't offer it, and the action refuses it with the
+    one that timed out with nothing done or whose member kept none of it, doesn't offer it,
+    and the action refuses it with the
     reason, which the card shows; use **Try again when the run stops** or resume it by hand for
     those. The boss answers **Try again now** within a few seconds (#4431); where the run's
     files already decide the refusal, it refuses at once, as above. When the run hasn't taken
@@ -1430,7 +1442,8 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   it. It updates when a step ends, a resume is queued or
   cancelled, or automatic resumes are turned on or off, and goes once the run ends. A step
   its timeout cancelled after it made progress also has `now: true` (#2962): **Try again
-  now** is offered for it (see below). Other failed steps have no `now`.
+  now** is offered for it (see below). Other failed steps have no `now`. A step with kept work,
+  however it failed, has `kept: true` (#4837): a resume queued for it can start it over instead.
 - While a run goes on, `POST /api/runs/{id}/steps/{step}/retry-now` tries its failed step
   again now, in the run (#2962): the step runs again from the work its member kept, with
   twice the timeout that cancelled it, and the steps skipped behind it wait again. It
@@ -1443,7 +1456,7 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   it (or `never taken`), the answer and, when the run took more than 10 seconds to take it,
   what the run was doing.
   It is refused with an `error` that says why and a `reason`: `not_timed_out` or
-  `no_progress` (400) for a step that failed another way or made no progress first,
+  `no_progress` (400) for a step that failed another way or that has no kept work to go on from,
   `run_ended` (409) once the run has stopped, or stops before it takes the step (resume it
   then), and 404 for a run there isn't.
 - `GET /api/state` lists the automatic resumes still pending (`auto_resumes`: the `run`,

@@ -55,9 +55,10 @@ function resumeLastRunText(f) {
 }
 
 /** What the dialog and a step's card say of the unfinished work a timeout cut short (#4837), from
- * the step's `kept_work`: { edits, member, how, reason }. By `how`, the step goes on from it on the
- * member that kept it ("member") or from a patch of it ("patch"), or starts over ("over"), with
- * why. Null without any. */
+ * the step's `kept_work`: { edits, member, how, reason, unless_back }. By `how`, the step goes on
+ * from it on the member that kept it ("member") or from a patch of it ("patch"), or starts over
+ * ("over"), with why: with `unless_back`, only if that member is still away as it starts. Null
+ * without any. */
 function resumeKeptText(kept) {
   if (!kept) return null;
   const work = resumeKeptWork(kept);
@@ -66,6 +67,7 @@ function resumeKeptText(kept) {
     case "patch": return `Goes on from ${work}, handed on as a patch`;
     case "over": {
       const why = (kept.reason ?? "").trim().replace(/\.$/, "");
+      if (kept.unless_back) return `Goes on from ${work} if ${kept.member} is back in time. If not, it starts over${why ? `: ${why}` : ""}`;
       return `Starts over, without ${kept.edits ? "the " : ""}${work}${why ? `: ${why}` : ""}`;
     }
     default: return null;
@@ -79,29 +81,52 @@ function resumeKeptWork(kept) {
   return `${kept.edits} edit${kept.edits === 1 ? "" : "s"} kept on ${kept.member}`;
 }
 
+/** Whether a step starts over without `kept`, its kept work, whatever is chosen: not one that goes
+ * on from it if the member that kept it is back in time. */
+function resumeKeptIsLost(kept) {
+  return kept.how === "over" && !kept.unless_back;
+}
+
 /** What the dialog says under step `s` (of resumeKeptSteps) with `choice`: what it goes on from
  * where it ran, or without which it starts over, once that is chosen. Sent to another place, only
  * its start tells whether it can. */
 function resumeKeptHint(s, choice) {
-  if (choice.over && s.kept.how !== "over") return `${resumeKeptText({ ...s.kept, how: "over", reason: null })}.`;
-  if (!choice.on || s.kept.how === "over") return `${resumeKeptText(s.kept)}.`;
+  const lost = resumeKeptIsLost(s.kept);
+  if (choice.over && !lost) return `${resumeKeptText({ ...s.kept, how: "over", reason: null, unless_back: false })}.`;
+  if (!choice.on || lost) return `${resumeKeptText(s.kept)}.`;
   return `On ${choice.on}, it goes on from ${resumeKeptWork(s.kept)} if it can. If not, it starts over and its card says why.`;
 }
 
 /** The steps of `preview` that run again and have kept work (#4837), in plan order, each
- * { step, status, kept }. */
-function resumeKeptSteps(preview) {
-  return preview.steps.filter((s) => preview.runs.includes(s.step))
-    .map((s) => ({ step: s.step, status: s.status, kept: s.kept_work ?? null }))
-    .filter((s) => resumeKeptText(s.kept));
+ * { step, status, kept }: `kept` as the agent says it, or starting over for the reason the work
+ * `choices` send back has it. */
+function resumeKeptSteps(preview, choices = {}) {
+  const sent = resumeSentBack(preview, choices);
+  return preview.steps.filter((s) => preview.runs.includes(s.step) && resumeKeptText(s.kept_work))
+    .map((s) => {
+      const reason = resumeKeptIsLost(s.kept_work) ? null : resumeKeptOutdated(s, sent);
+      const kept = reason ? { ...s.kept_work, how: "over", reason, unless_back: false } : s.kept_work;
+      return { step: s.step, status: s.status, kept };
+    });
+}
+
+/** Why step `s` (of `preview.steps`), which has kept work, starts over once the failed steps
+ * `sent` send their work back, as src/resume/kept_work.rs decides it: a step whose work it builds
+ * on (`apply`) runs again, or its own work or the work it found problems in is done again. Null if
+ * it goes on from it all the same. */
+function resumeKeptOutdated(s, sent) {
+  const source = (s.apply ?? []).find((id) => sent.some((f) => f.runs_if_sent_back.includes(id)));
+  if (source) return `step ${source}, whose work it builds on, runs again`;
+  if (sent.some((f) => f.step === s.step)) return "the work it found problems in is done again first";
+  const again = sent.find((f) => f.send_back.includes(s.step));
+  return again ? `it is done again, told what ${again.step} found` : null;
 }
 
 /** The steps whose kept work `choices` leave aside: Start over instead is chosen for them, and
- * they aren't sending their work back, which has them start over anyway. */
+ * the work sent back doesn't have them start over anyway. */
 function resumeStartOver(preview, choices) {
-  const sent = resumeSentBack(preview, choices).map((f) => f.step);
-  return resumeKeptSteps(preview)
-    .filter((s) => s.kept.how !== "over" && resumeChoice(choices, s.step).over && !sent.includes(s.step))
+  return resumeKeptSteps(preview, choices)
+    .filter((s) => !resumeKeptIsLost(s.kept) && resumeChoice(choices, s.step).over)
     .map((s) => s.step);
 }
 
@@ -374,10 +399,10 @@ function resumeQueueSendsBack(s) {
   return Boolean(s.retry?.send_back?.length);
 }
 
-/** Whether failed step `s` has unfinished work its timeout cut short, which the resume goes on
- * from (#4837): the step can be tried again now then, too. */
+/** Whether failed step `s` has unfinished work a timeout cut short, which the resume goes on from
+ * (#4837): so does one that failed otherwise since, though it can't be tried again now. */
 function resumeQueueHasKept(s) {
-  return s.retry?.now === true;
+  return s.retry?.kept === true;
 }
 
 /** How failed step `s` goes on when the run stops (#2961), from `choices` (by step):
@@ -739,7 +764,7 @@ function renderQueueSteps() {
       el("span", { text: "Start over instead" })),
     el("span", {
       class: "muted small", id: "resume-queue-over-hint",
-      text: "Otherwise it goes on from the work its timeout cut short, if it can.",
+      text: "Otherwise it goes on from the work a timeout cut short, if it can.",
     }),
   ] : [];
   const legend = el("legend", { text: `Step ${s.step} ${s.status === "cancelled" ? "was cancelled" : "failed"}` });
@@ -845,7 +870,7 @@ function resumeKeptFields(s) {
   const hint = resumeKeptHint(s, resumeChoice(resumeDialog.choices, s.step));
   return [
     el("p", { class: "muted small resume-kept", id: `${id}-hint`, text: hint }),
-    s.kept.how === "over" ? null : el("label", { class: "check" },
+    resumeKeptIsLost(s.kept) ? null : el("label", { class: "check" },
       el("input", {
         type: "checkbox", id, "data-step": s.step, "aria-label": `Start over instead: step ${s.step}`,
         "aria-describedby": `${id}-hint`,
@@ -854,12 +879,16 @@ function resumeKeptFields(s) {
   ];
 }
 
-/** What the dialog says step `step` goes on from, as its choice is now, if it has kept work. */
-function redrawResumeKeptHint(step) {
-  const hint = document.getElementById(`resume-over-${step}-hint`);
-  if (!hint) return;
-  const s = resumeKeptSteps(resumeDialog.preview).find((x) => x.step === step);
-  hint.textContent = resumeKeptHint(s, resumeChoice(resumeDialog.choices, step));
+/** What the dialog says each step with kept work goes on from, as the choices are now, with its
+ * Start over instead held while the work sent back has it start over anyway. */
+function redrawResumeKept() {
+  const { preview, choices } = resumeDialog;
+  for (const s of resumeKeptSteps(preview, choices)) {
+    const hint = document.getElementById(`resume-over-${s.step}-hint`);
+    if (hint) hint.textContent = resumeKeptHint(s, resumeChoice(choices, s.step));
+    const over = document.getElementById(`resume-over-${s.step}`);
+    if (over) over.disabled = resumeKeptIsLost(s.kept);
+  }
 }
 
 /** Each failed step's choice: Run it again, on where it ran or another place the plan check
@@ -1035,7 +1064,7 @@ function onResumeChoice(e) {
   }
   if (e.target.id === `resume-over-${step}`) {
     resumeDialog.choices[step] = { ...resumeChoice(resumeDialog.choices, step), over: e.target.checked };
-    redrawResumeKeptHint(step);
+    redrawResumeKept();
     return;
   }
   const choice = resumeChoice(resumeDialog.choices, step);
@@ -1045,9 +1074,9 @@ function onResumeChoice(e) {
   else return;
   resumeDialog.choices[step] = choice;
   if (setting !== "effort") redrawResumeModels(step, setting === "on");
-  if (setting === "on") redrawResumeKeptHint(step);
+  redrawResumeKept();
   if (setting === "model" && e.target.value === OTHER_MODEL) document.getElementById(`resume-named-model-${step}`).focus();
-  for (const id of [`resume-on-${step}`, `resume-timeout-${step}`, `resume-over-${step}`]) {
+  for (const id of [`resume-on-${step}`, `resume-timeout-${step}`]) {
     const field = document.getElementById(id);
     if (field) field.disabled = choice.how === "send_back";
   }

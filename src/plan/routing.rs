@@ -17,8 +17,8 @@ use super::placement::{
 use super::pull_requests::pr_branch_sources;
 use super::step_clock::{StepClock, TimedOut};
 use super::{
-    KeptWork, Plan, Recipients, RunContext, SentStep, SentWork, SquadStore, Step, StepRoute,
-    StepState, Target,
+    KeptWork, Plan, Recipients, RunContext, RunRetries, SentStep, SentWork, SquadStore, Step,
+    StepRoute, StepState, Target,
 };
 use crate::agent::{Agent, ApprovalSteps, Delivered, PeerGone, PeerInfo, PeerPaused, SendCheck};
 use crate::check_history::CheckHistory;
@@ -439,7 +439,8 @@ pub(super) async fn unless_moved(
 /// pauses and hands on a round in progress, as [`pausing_rounds`] says; another's waits for its
 /// peer to stop it before it starts again there (#4360). Its task's peer tells `clock` when the
 /// task runs
-/// there (see [`StepClock::at_member`]), and the run's `ledger` what it does. `resend` tells
+/// there (see [`StepClock::at_member`]), the run's `ledger` what it does, and its `retries`,
+/// before its result, that it started over (see [`RunRetries::hearing`]). `resend` tells
 /// whether it may still be sent to that peer (see [`super::own_peer::send_check`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rejoin(
@@ -449,6 +450,7 @@ pub(super) fn rejoin(
     progress: &tokio::sync::mpsc::UnboundedSender<(String, Progress)>,
     retro: &crate::retro::Trace,
     ledger: &crate::run_ledger::Ledger,
+    retries: &RunRetries,
     step: &str,
     approval_steps: Option<ApprovalSteps>,
     review: Option<crate::signoff::Review>,
@@ -476,6 +478,7 @@ pub(super) fn rejoin(
             // Its attempts' activity logs are kept as they come, with its peer (#2783).
             let report = ledger.activity().keeping(step, &sent.peer, report);
             let report = clock.clone().reporting(report);
+            let report = retries.clone().hearing(step.to_owned(), report);
             match stop {
                 Some((Some(pauses), hand_over)) => {
                     pausing_rounds(delegation, pauses, step, clock, report, hand_over)
@@ -1125,6 +1128,67 @@ mod tests {
         }
         let named = Plan::parse("work @worker do it").unwrap();
         assert!(step_move(&named.steps[0], &stopped, false).is_none());
+    }
+
+    /// Issue #4837: a task taken up again after a restart says with its progress that it started
+    /// over. The run's retries hear that from the report itself, so its result, which may come
+    /// before the run takes the report in, finds it said.
+    #[tokio::test]
+    async fn a_rejoined_task_says_that_it_started_over_before_its_result() {
+        use crate::plan::testing::boss_with;
+        use crate::plan::{CutWork, How, Retries};
+        let refusing = r#"{ "name": "w", "trust": { "own": true },
+            "hello": { "capabilities": ["copilot"],
+                       "shares": [{ "name": "app", "access": "workspace-write" }] },
+            "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 2 }],
+            "steps": { "a": { "progress": { "phase": "running", "text": "Starting over",
+                                            "patch_refused": "it conflicts" } } } }"#;
+        let agent = boss_with(refusing).await;
+        let plan = Plan::parse("a @w:app timeout=1h Build it").unwrap();
+        let mut resumed = Retries::default();
+        let work = CutWork {
+            peer: "gone".into(),
+            task_id: Some(7),
+            edits: 1,
+            ..CutWork::default()
+        };
+        resumed.take_up(&plan.steps[0], work);
+        let retries = RunRetries::new(resumed);
+        let sent = serde_json::from_value(serde_json::json!({
+            "peer": "w",
+            "peer_id": agent.peers()[0].id,
+            "task_id": 900_010,
+            "kind": "task",
+            "task": LlmTask::new(crate::llm::Provider::Copilot, "Build it").in_share("app"),
+            "origin": { "run": "run-1", "step": "a" },
+        }))
+        .unwrap();
+        // The run takes in no report yet.
+        let (progress, _waiting) = tokio::sync::mpsc::unbounded_channel();
+        let (_, work) = rejoin(
+            &agent,
+            sent,
+            None,
+            &progress,
+            &crate::retro::Trace::default(),
+            &crate::run_ledger::Ledger::default(),
+            &retries,
+            "a",
+            None,
+            None,
+            None,
+            &StepClock::at_member(None),
+        );
+        let work = tokio::spawn(work);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while retries.now().goes_on["a"].how != How::Over {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the retries hear it");
+        work.abort();
+        agent.shutdown().await;
     }
 
     /// Issue #2266: a squad step that waited long on office's machine moves only to a member on

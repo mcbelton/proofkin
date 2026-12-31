@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::AuditLog;
 use crate::evidence::{Evidence, EvidenceKind};
+use crate::plan::retry_now::CutWork;
 use crate::plan::{Plan, Retries, StepState};
 use crate::profile::Profile;
 use crate::runs::RunRecord;
@@ -208,20 +209,27 @@ struct CutTask {
     task_id: u64,
     /// It made progress, so its branch has work that replaces an earlier attempt's.
     progressed: bool,
+    /// The tasks whose work its own may lack, by the peer that kept each: it replaces none.
+    beside: Vec<(Option<EndpointId>, u64)>,
 }
 
 impl CutTask {
     /// The tasks of `retries`, a step's oldest first, at the peers whose endpoint ids by name
     /// are `ids`. One whose task isn't known names no branch.
     fn all(retries: &Retries, ids: &BTreeMap<String, String>) -> Vec<Self> {
+        let worker = |work: &CutWork| ids.get(&work.peer).and_then(|id| id.parse().ok());
         retries
             .cuts()
             .filter_map(|(step, work)| {
+                let beside = work.beside.iter();
                 Some(Self {
                     step: step.to_owned(),
-                    worker: ids.get(&work.peer).and_then(|id| id.parse().ok()),
+                    worker: worker(work),
                     task_id: work.task_id?,
                     progressed: work.progressed(),
+                    beside: beside
+                        .filter_map(|b| Some((worker(b), b.task_id?)))
+                        .collect(),
                 })
             })
             .collect()
@@ -440,7 +448,10 @@ pub(crate) fn words(
             let Some(worker) = task.worker else {
                 continue;
             };
-            let replaces = |later: &CutTask| later.step == task.step && later.progressed;
+            let replaces = |later: &CutTask| {
+                let beside = later.beside.contains(&(task.worker, task.task_id));
+                later.step == task.step && later.progressed && !beside
+            };
             let of_later_runs = chain[1..].iter().filter_map(|id| cut.get(id.as_str()));
             let mut later = tasks[at + 1..].iter().chain(of_later_runs.flatten());
             let passed = chain.iter().find(|id| passed_in(id, &task.step));
@@ -557,7 +568,7 @@ pub(crate) mod tests {
     use crate::audit::AuditEntry;
     use crate::evidence::GitCommit;
     use crate::llm::{Access, LlmTask, Provider};
-    use crate::plan::retry_now::{CutWork, Retried};
+    use crate::plan::retry_now::Retried;
     use crate::runs::index::RunIndex;
     use crate::tracker::{IssueRef, TrackedRun};
 
@@ -1005,6 +1016,7 @@ pub(crate) mod tests {
                     timeout: 120,
                     work,
                     as_patch: false,
+                    given: true,
                     taken_back: Vec::new(),
                 };
                 retries.retried("fix", again);
@@ -1134,6 +1146,11 @@ pub(crate) mod tests {
         first.save(runs).unwrap();
         assert_eq!(need(1), Need::Replaced);
         assert_eq!(need(2), UNFINISHED);
+        assert_eq!(
+            need(3),
+            Need::Replaced,
+            "it has nothing the kept work lacks"
+        );
 
         for (id, earlier, tasks, wanted) in [
             ("r2", "r1", [(4, 0)], UNFINISHED),
@@ -1146,6 +1163,39 @@ pub(crate) mod tests {
         }
         assert_eq!(need(1), Need::Replaced);
         assert_eq!(need(5), UNFINISHED);
+    }
+
+    /// Issue #4837: newer kept work that may not hold the work kept before it, as its attempt was
+    /// only told that branch, doesn't replace it: a resume may go on from either.
+    #[test]
+    fn unfinished_work_newer_work_may_lack_is_still_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, (boss, worker)) = (dir.path(), ids());
+        let work = |task_id| CutWork {
+            peer: "worker".into(),
+            task_id: Some(task_id),
+            edits: 1,
+            ..CutWork::default()
+        };
+        let retries = crate::plan::RunRetries::default();
+        retries.retried(
+            "fix",
+            Retried {
+                cut_at: 60,
+                timeout: 120,
+                work: work(1),
+                as_patch: false,
+                given: false,
+                taken_back: Vec::new(),
+            },
+        );
+        retries.cut("fix", work(2));
+        let broke = [("fix", failed())];
+        let run = timed_out("r1", (boss, worker), &broke, retries.now());
+        run.save(runs).unwrap();
+        for task_id in [1, 2] {
+            assert_eq!(word(runs, &[], boss, worker, task_id).need, UNFINISHED);
+        }
     }
 
     /// Issue #4837: a run whose plan no longer parses can't be resumed, nor can one resumed

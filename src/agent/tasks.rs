@@ -1850,22 +1850,18 @@ impl Inner {
         // made) is merged onto the worktree's commit, its conflicts left for the model. It may
         // change the files in `.proofkin/` the steps that made it name, as the plan allowed
         // them to (#2795); from an older requester, those the task's step names.
-        // Handed the work of an attempt cut short elsewhere, which holds that earlier work, it
+        // Handed the work of an attempt cut short before, which holds that earlier work, it
         // goes on from it, or starts as it would without it and says why (#4837). That work is
         // external content, so the skills it changes aren't the task's: those are read first.
         let skills_before = (task.taken_up.is_some() && crate::repository_skills::goes_with(task))
             .then(|| crate::repository_skills::load(&ctx.workspace));
-        let took_up = match (&task.taken_up, &worktree) {
+        let took_up = match (&task.taken_up, &mut worktree) {
             (Some(taken), Some(wt)) => {
-                let (note, took_up) = match moved_rounds::apply_handed(
-                    wt,
-                    &taken.patch,
-                    &taken.changes,
-                    true,
-                )
-                .await
-                {
-                    Ok(_) => (
+                // A folder that has some of it still, though it doesn't apply, runs no model.
+                let applied =
+                    moved_rounds::apply_handed_whole(wt, &taken.patch, &taken.changes).await?;
+                let (note, took_up) = match applied {
+                    Ok(()) => (
                         format!(
                             "goes on from the work {} kept, handed on here",
                             taken.member
@@ -1877,10 +1873,16 @@ impl Inner {
                         if let Some(served) = served.running.get_mut(&(*id, task_id)) {
                             served.patch_refused = Some(why.as_str().into());
                         }
-                        let note = format!(
-                            "starts over without {}'s work: its patch doesn't apply here: {why}",
-                            taken.member
-                        );
+                        // Here its branch may still have that work, as its prompt says.
+                        let note = if taken.member == self.name {
+                            format!("the patch of the work it kept doesn't apply here: {why}")
+                        } else {
+                            format!(
+                                "starts over without {}'s work: its patch doesn't apply here: \
+                                 {why}",
+                                taken.member
+                            )
+                        };
                         (note, None)
                     }
                 };

@@ -163,7 +163,9 @@ resume of it goes on, and once it ended, while it may be resumed. It goes
 
 - **The step passed**, when tried again in its run or in a run that resumed it.
 - **Newer kept work replaced it:** a later attempt was stopped too, after it made edits, so a
-  resume goes on from that one's branch.
+  resume goes on from that one's branch. If that attempt was only told of the earlier branch, not
+  given its work, its own may lack that work: then both stay. The branch of an attempt that added
+  nothing to the earlier work it was given goes too, as that earlier work is still kept.
 - **The run can't be resumed any more:** its saved plan can't be read or no longer has the step.
 
 The worker learns it from the boss in the same way as for a done step. The boss also tells it,

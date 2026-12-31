@@ -203,7 +203,7 @@ async function offerCases() {
 
   // A step with work its timeout cut short (#4837) goes on from it, unless it is to start over.
   const openKept = async (more = {}) => {
-    plan(retry("offer", { now: true, ...more }));
+    plan(retry("offer", { now: true, kept: true, ...more }));
     await fire(buttons().find((b) => b.textContent === "Try again when the run stops"), "click");
     return $("#resume-queue-over");
   };
@@ -227,6 +227,10 @@ async function offerCases() {
   await tick($("#resume-failed").querySelector('input[value="send_back"]'));
   assert.ok(over.disabled);
   assert.deepEqual(await queue(), { steps: { close: { how: "send_back" } } });
+  // Resumed from it, a step whose checks failed since has it still, though it can't be tried
+  // again now.
+  await tick(await openKept({ now: undefined, time_factor: 1, timeout_secs: undefined, send_back: undefined }));
+  assert.deepEqual(await queue(), { steps: { close: { how: "again" } }, start_over: ["close"] });
 
   // The agent refuses: its words show in the dialog, which stays open with the choices made.
   plan(retry("offer"));

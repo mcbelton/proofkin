@@ -20,7 +20,7 @@
     {
       "id": "RETRY-NOW-HANDS-ON-4837",
       "area": "plans",
-      "claim": "A step tried again now on another member than the one that kept its work is given the patch of that work, if there is one that member can take (issue #4837). On the member that kept it, it goes on from its branch. If the patch doesn't apply, the step starts over and says so.",
+      "claim": "A step tried again now on another member than the one that kept its work is given the patch of that work, if there is one that member can take (issue #4837). The member that kept it is given it too, and goes on from its branch if it can't take it. If the patch doesn't apply on another member, the step starts over and says so.",
       "tests": [
         "lib::plan::retry_now::a_step_tried_again_now_away_from_its_kept_work_is_given_its_patch_again"
       ]

@@ -2289,18 +2289,18 @@ const TAKEN_UP_CHARS: usize = 20_000;
 
 /// The prompt for a task that goes on from the work an earlier attempt of its step left on
 /// `member` when its time ran out (#4837), which is applied in its folder: `changes` is what
-/// git says it changed (`diff --stat`), `patch` its diff. Both are another member's, so they are
-/// in the prompt as external content, redacted.
+/// git says it changed (`diff --stat`), `patch` its diff. Both are that attempt's, so they are in
+/// the prompt as external content, redacted.
 pub fn taken_up_prompt(task: &str, member: &str, changes: &str, patch: &str) -> String {
     let task = task
         .strip_prefix(crate::boundary::DIRECTIVE)
         .unwrap_or(task);
     let redacted = |text: &str| crate::redact::redact(text).0;
     crate::boundary::guard(&format!(
-        "## Work already done on this step\n\nAn earlier attempt at this task ran out of time on \
-         another member. What it changed is applied in your folder, uncommitted. It may be \
-         incomplete or wrong: check it, then go on from it and finish the task, rather than \
-         starting over.\n\n{}\n\n{}\n\n---\n{task}",
+        "## Work already done on this step\n\nAn earlier attempt at this task ran out of time. \
+         What it changed is applied in your folder, uncommitted. It may be incomplete or wrong: \
+         check it, then go on from it and finish the task, rather than starting \
+         over.\n\n{}\n\n{}\n\n---\n{task}",
         crate::boundary::wrap(&format!("files changed on {member}"), &redacted(changes)),
         crate::boundary::wrap_limited(
             &format!("diff from {member}"),

@@ -2838,7 +2838,8 @@ mod tests {
 
     /// Issue #4837: before a run is resumed, the preview says what each step with kept work goes
     /// on from, and once it is, so does the step's card. `start_over` in the request has the one
-    /// of two steps it names start over, and a step that kept no work says nothing.
+    /// of two steps it names start over, and a step that kept no work says nothing. One whose
+    /// member is away starts over unless that member is back, until it is sent to another.
     #[tokio::test]
     async fn a_resumes_preview_and_cards_say_what_each_step_goes_on_from() {
         let text = "a @w:app timeout=1h Build it\nb @w:app timeout=1h Test it\n\
@@ -2859,11 +2860,16 @@ mod tests {
             "edits": 5, "member": "gone", "how": "over",
             "reason": "gone isn't connected, and there is no patch of that work",
         });
+        let mut unless_back = away.clone();
+        unless_back["unless_back"] = json!(true);
         let (status, preview) = boss.get("/api/runs/run-1/resume-preview").await;
         assert_eq!(status, 200, "{preview}");
         let rows = preview["steps"].as_array().unwrap();
         let said: Vec<_> = rows.iter().map(|row| row.get("kept_work")).collect();
-        assert_eq!(said, [Some(&on_w(87)), Some(&on_w(1)), Some(&away), None]);
+        assert_eq!(
+            said,
+            [Some(&on_w(87)), Some(&on_w(1)), Some(&unless_back), None]
+        );
 
         let ask = json!({ "start_over": ["b"] });
         let (status, started) = boss.post("/api/runs/run-1/resume", ask).await;
@@ -2874,11 +2880,15 @@ mod tests {
         let cards = [
             ("a", on_w(87)),
             ("b", over),
-            ("c", away),
+            ("c", away.clone()),
             ("d", Value::Null),
         ];
         for (step, want) in &cards {
-            let said = card_kept_work(&boss, &started["steps"][step]).await;
+            let mut said = card_kept_work(&boss, &started["steps"][step]).await;
+            // It may not be sent to another member yet.
+            if *step == "c" && said == unless_back {
+                said = away.clone();
+            }
             assert_eq!(&said, want, "{step} as it starts");
         }
         let next = resumed_run(s).await;
@@ -2892,6 +2902,23 @@ mod tests {
             sent.last().unwrap().prompt.contains("earlier attempt")
         };
         assert_eq!(["a", "b", "c", "d"].map(told), [true, false, false, false]);
+        boss.agent.shutdown().await;
+    }
+
+    /// Issue #4837: the preview says whose work a step with kept work builds on, so the dialog can
+    /// tell that it starts over once its owner sends that work back. No other step's row does.
+    #[tokio::test]
+    async fn a_resumes_preview_says_whose_work_a_step_with_kept_work_builds_on() {
+        let text = "a @w:app timeout=1h Build it\nb after a @w:app apply=a timeout=1h Test it\n\
+                    c after a @w:app apply=a timeout=1h Check it";
+        let (boss, run) = timed_out([BUILT, BUILT], text, &[("b", "w", 3)]).await;
+        run.save(&boss.server.shared.info.profile.runs_dir())
+            .unwrap();
+        let (status, preview) = boss.get("/api/runs/run-1/resume-preview").await;
+        assert_eq!(status, 200, "{preview}");
+        let rows = preview["steps"].as_array().unwrap();
+        let said: Vec<_> = rows.iter().map(|row| row.get("apply")).collect();
+        assert_eq!(said, [None, Some(&json!(["a"])), None]);
         boss.agent.shutdown().await;
     }
 
