@@ -760,13 +760,16 @@ proofkin peers verify bob --profile alice           # check bob's account now
 - **Checked again.** A peer proves its account again on every reconnect and every day while
   connected; for a peer that isn't connected, GitHub is asked every day whether it still
   finds the account. When GitHub no longer finds the account, reports it suspended, or the
-  proof fails (or a peer that proved an account sends none), the peer is **paused until it
+  proof fails (or a peer that proved an account sends none, or one by a key that isn't
+  registered on GitHub), the peer is **paused until it
   proves its account again**: it gets no tasks, shared folders, Microsoft 365 content,
   factory agents, reviews, approvals, control or upgrades, though it can still connect and
   chat. The reason goes to the feed and the audit log. Its grants are kept: **Change…** and
   `peers allow` still edit them, and it gets them back when it proves its account again
-  (`peers resume` can't end this pause). A peer whose owner set up no signing key proves no
-  account, and nothing changes for it; nor does it when GitHub can't be reached.
+  (`peers resume` can't end this pause). A peer whose owner set up no signing key, or made one
+  and never registered it, proves no account, and nothing changes for it
+  ([#4823](https://github.com/mcbelton/proofkin/issues/4823)); nor does it when GitHub can't be
+  reached.
 
 The claim `PEER-ACCOUNT-PROOF-1204` in
 [evidence/claims/1204-peer-accounts.json](../evidence/claims/1204-peer-accounts.json) names the
