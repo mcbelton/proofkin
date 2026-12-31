@@ -12122,6 +12122,64 @@ fn a_failed_steps_card_says_why_as_plain_text() {
     plan_card_case("failed");
 }
 
+/// Issue #4825: a plan's card draws one line from each step to each that waits for it, of a
+/// fan-out, a fan-in and a step on its own, and none that others imply, one path a state, behind
+/// the chips and hidden from screen readers; so do a team run, a resumed run and its resume.
+#[test]
+fn a_plans_card_joins_each_step_to_those_that_wait_for_it_and_no_other() {
+    plan_card_case("lines");
+}
+
+/// Issue #4825: nine columns in a 700 px card stay in one row, scrolled to the running step; an
+/// update leaves the card where the person scrolled it, and a step that starts comes into view.
+#[test]
+fn a_wide_plans_card_is_one_row_scrolled_to_the_step_that_runs() {
+    plan_card_case("row");
+}
+
+/// Issue #4825: a chip that grows to three lines moves its card's lines, and none crosses a chip.
+#[test]
+fn a_chip_that_grows_moves_its_cards_lines_and_none_crosses_a_chip() {
+    plan_card_case("grows");
+}
+
+/// Issue #4825: a chip pointed at or focused brings out its own lines, the rest dimmed in one
+/// path more, and keeps the focus and them as its card is made again.
+#[test]
+fn a_chip_pointed_at_or_focused_brings_out_its_own_lines() {
+    plan_card_case("point");
+}
+
+/// Issue #4825: of 50 plans of 12 steps only the cards in view are measured and drawn, an update
+/// that changes no step, state or size draws nothing, and cards that go are observed no more.
+#[test]
+fn only_plan_cards_in_view_draw_lines_and_an_unchanged_update_draws_none() {
+    plan_card_case("many");
+}
+
+/// Issue #4825: at 390 px a plan's card lists its steps in the order they run, each with the steps
+/// it waits for in visible words, with no drawing and nothing to scroll sideways; its pane made
+/// wider and narrower again changes the form, keeps the focus and leaves no old drawing.
+#[test]
+fn a_narrow_plans_card_lists_its_steps_with_what_each_waits_for() {
+    plan_card_case("narrow");
+}
+
+/// Issue #4825: by keyboard only, Tab goes through a plan's steps in the order they run; each
+/// chip shows its focus ring clear of the card's edges and brings out its lines, and its actions
+/// follow it.
+#[test]
+fn tab_goes_through_a_plans_card_in_the_order_its_steps_run() {
+    plan_card_case("keyboard");
+}
+
+/// Issue #4825: a chip's name says the steps it waits for, those its lines come from and none
+/// they imply, and a step that waits for none says nothing about it.
+#[test]
+fn a_plans_chip_says_the_steps_it_waits_for_to_a_screen_reader() {
+    plan_card_case("words");
+}
+
 /// Runs one part of tests/fix_main_cards.test.cjs (#1879) in node.
 fn fix_main_cards_case(part: &str) {
     let cases =
@@ -24630,6 +24688,33 @@ fn the_plan_layout_stacks_parallel_steps_and_draws_each_needed_arrow_once() {
 #[test]
 fn the_plan_layout_never_shrinks_and_wraps_long_names_so_nothing_is_cut() {
     plan_layout_cases("sizes");
+}
+
+/// The lines of a plan's card in Tasks (#4825) are one for each `after` no longer way implies: a
+/// fan-out and a fan-in share their way, a step with no relation to its column gets none, nor do
+/// a name the card has no step for and a link that closes a cycle. A stretch lines share is drawn
+/// once, and lines with no step in common don't run along each other. A chip that isn't measured
+/// has no line, nor does a card whose steps show as a list.
+#[test]
+fn the_card_layout_joins_each_step_to_those_that_wait_for_it_and_no_other() {
+    plan_layout_cases("card-links");
+}
+
+/// Each line of a plan's card is in the path of its state: done when the step it leaves passed,
+/// running while that runs, not started for every other status. One step's own lines, into it and
+/// out of it, come apart from the rest, each whole.
+#[test]
+fn the_card_layout_has_one_path_for_each_state_and_one_steps_own_lines() {
+    plan_layout_cases("card-states");
+}
+
+/// No line of a plan's card crosses a chip, by each segment and curve against each chip's box:
+/// past one column and several, between two chips and under them, for the plans in playbooks/,
+/// the cases' own and forty made ones, each chip in turn three lines tall. Nor do lines run along
+/// each other where that would seem to join steps that aren't joined.
+#[test]
+fn the_card_layout_crosses_no_chip_whatever_the_chips_heights() {
+    plan_layout_cases("card-clear");
 }
 
 /// Runs one section of the Plans view's cases (tests/plans_graph.test.cjs, #1499) in node, which

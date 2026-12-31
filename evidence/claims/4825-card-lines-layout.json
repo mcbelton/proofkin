@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "UI-CARD-LINES-LAYOUT-4825",
+      "area": "ui",
+      "claim": "The layout of the lines on a plan's card in Tasks (ui/plan-layout.js, issue #4825) is worked out with no DOM from the plan's steps (name, after, status) and each chip's measured box. It has one connection for each after that no longer way implies, and none for a name the card has no step for. A line goes from a chip's right side to the next one's left, turns in the gaps between columns with rounded corners, and shares its way with lines from the same step or to the same step. Past a column it goes between its chips, or over or under them. For the plans in playbooks/ and made ones, with chips of one to three lines, no line crosses a chip, and lines run along each other only where every step they leave is joined to every step they enter. There is one path for each state, by the step the line leaves: done when it passed, running while it runs, else not started. One step's own lines can be asked for apart from the rest.",
+      "tests": [
+        "ui::the_card_layout_joins_each_step_to_those_that_wait_for_it_and_no_other",
+        "ui::the_card_layout_has_one_path_for_each_state_and_one_steps_own_lines",
+        "ui::the_card_layout_crosses_no_chip_whatever_the_chips_heights"
+      ]
+    }
+  ]
+}

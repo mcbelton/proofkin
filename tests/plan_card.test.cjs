@@ -7,6 +7,16 @@
 // step say who paused them, where from when the agent says so, and when; and pausing and resuming
 // name the page they are sent from. `failed` (#4569) checks that a failed step's card says why, as
 // text.
+// The lines between a card's steps (#4825) are drawn on the whole page (tests/whole-page.cjs),
+// with the sizes a browser would give the chips by ui/app.css's row: `lines` checks which steps
+// they join and in which state; `row` that nine columns stay in one row, scrolled to the running
+// step and left where the person scrolls them; `grows` that they follow a chip that grows and
+// cross none; `point` that a chip pointed at or focused brings out its own; and `many` that of 50
+// plans only the cards in view have a drawing, and an update that changes none draws nothing.
+// `narrow` checks the card's list on a phone, each step with the steps it waits for in words and
+// no drawing, and that a resize between the two forms keeps the focus; `keyboard` goes through a
+// card by Tab alone: the order, each step in view with its lines out, and its actions; and `words`
+// checks what a screen reader gets of each step.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -91,7 +101,706 @@ const pausedPlan = ({ plan, step } = {}) => ["build", "review"].map((name, i) =>
   paused: { ...(plan ? { plan } : {}), ...(step && i ? { step } : {}) },
 }));
 
+const appCss = fs.readFileSync(path.join(__dirname, "..", "ui", "app.css"), "utf8")
+  .replaceAll(String.fromCharCode(13), "");
+
+/// What ui/app.css says of `selector`, by property; `indent` is what its rule's line starts with.
+function cssOf(selector, css = appCss, indent = "") {
+  const at = css.indexOf(`${eol}${indent}${selector} {`);
+  assert.ok(at >= 0, `ui/app.css has a rule for ${selector}`);
+  const body = css.slice(css.indexOf("{", at) + 1, css.indexOf("}", at)).replace(/\/\*[\s\S]*?\*\//g, "");
+  return Object.fromEntries(body.split(";").map((rule) => rule.split(/:(.*)/s).map((part) => part.trim())).filter(([name]) => name));
+}
+
+/// The narrow form of ui/app.css's cards: the widest card that has it (`max`), its rules (`block`)
+/// and what they say of a selector (`css`).
+function narrowForm() {
+  const [start, max] = appCss.match(/@container plan-card \(max-width: (\d+)px\) \{/)
+    ?? assert.fail("ui/app.css has a form for a narrow card");
+  const from = appCss.indexOf(start);
+  const block = appCss.slice(from, appCss.indexOf(`${eol}}`, from));
+  return { max: Number(max), block, css: (selector) => cssOf(selector, block, "  ") };
+}
+
+/// Tasks on the whole page, laid out as the row of ui/app.css lays out chips, or as its list where
+/// the card is narrow: `width` is each card's width, until `resize` gives them another, and every
+/// card is 200 px under the one before in a view 900 px tall. `tasks` is the agent's. Of what it
+/// gives, `tall` holds a chip's height by plan and step ("7:build"), 28 px where it has none;
+/// `frame()` is a frame of the browser's: it tells the page's observers what got another size,
+/// what came into view and what left it; `log` has each size read and each write of a drawing or
+/// a scroll.
+async function linesPage(tasks, { width = 700, runLinks = [] } = {}) {
+  const whole = require("./whole-page.cjs");
+  const { Element, context, document } = whole;
+  const row = cssOf(".plan-graph");
+  const narrow = narrowForm();
+  const isList = () => width <= narrow.max && narrow.css(".plan-graph")["flex-direction"] === "column";
+  const [across, along] = row.gap.split(" ").map(parseFloat).reverse();
+  const tall = new Map();
+  const log = [];
+  const view = { top: 0 };
+
+  const graphs = () => document.querySelectorAll("#task-list .plan-graph");
+  const planOf = (graph) => graph.closest(".plan-group").getAttribute("data-plan");
+  const partSize = (graph, part) => ({
+    width: 60 + 8 * part.dataset.step.length,
+    height: tall.get(`${planOf(graph)}:${part.dataset.step}`) ?? 28,
+  });
+  /// Where the columns and chips of `graph` are in it, and how wide they are together.
+  const placed = (graph) => {
+    const at = new Map();
+    let [x, y, bottom, right] = [4, 8, 8, 0];
+    if (isList()) {
+      for (const col of graph.children) {
+        const from = y;
+        for (const part of col.querySelectorAll("[data-step]")) {
+          const { height } = partSize(graph, part);
+          at.set(part, { left: x, top: y, width: width - 8, height });
+          y += height + 8;
+        }
+        at.set(col, { left: x, top: from, width: width - 8, height: y - 8 - from });
+      }
+      return { at, wide: width };
+    }
+    for (const col of graph.children) {
+      const parts = col.querySelectorAll("[data-step]").map((part) => [part, partSize(graph, part)]);
+      const wide = Math.max(...parts.map(([, size]) => size.width));
+      if (row["flex-wrap"] !== "nowrap" && x > 4 && x + wide > width - 4) [x, y] = [4, bottom + along];
+      let top = y;
+      for (const [part, size] of parts) {
+        at.set(part, { left: x, top, ...size });
+        top += size.height + 8;
+      }
+      at.set(col, { left: x, top: y, width: wide, height: top - 8 - y });
+      bottom = Math.max(bottom, top - 8);
+      right = Math.max(right, x + wide);
+      x += wide + across;
+    }
+    return { at, wide: right + 4 };
+  };
+  const sizeOf = (node) => {
+    const graph = node.isConnected ? node.closest?.(".plan-graph") : null;
+    if (!graph) return { left: 0, top: 0, width: 0, height: 0 };
+    const top = 100 + 200 * graphs().indexOf(graph) - view.top;
+    if (node === graph) return { left: 10, top, width, height: 100 };
+    const box = placed(graph).at.get(node) ?? assert.fail(`no size for ${node.className}`);
+    return { ...box, left: 10 + box.left - (graph._scrollLeft ?? 0), top: top + box.top };
+  };
+  const onGraph = (node) => node.className.split(" ").includes("plan-graph");
+  Element.prototype.getBoundingClientRect = function getBoundingClientRect() {
+    if (this.closest(".plan-graph")) log.push("read");
+    const box = sizeOf(this);
+    return { ...box, x: box.left, y: box.top, right: box.left + box.width, bottom: box.top + box.height };
+  };
+  for (const name of ["clientWidth", "scrollLeft"]) {
+    const was = Object.getOwnPropertyDescriptor(Element.prototype, name);
+    Object.defineProperty(Element.prototype, name, {
+      configurable: true,
+      get() {
+        if (onGraph(this)) log.push("read");
+        return name === "clientWidth" && onGraph(this) ? width : was.get.call(this);
+      },
+      set(value) {
+        if (onGraph(this)) log.push("write");
+        const most = onGraph(this) ? Math.max(0, placed(this).wide - width) : Infinity;
+        was.set.call(this, Math.min(Math.max(0, value), most));
+      },
+    });
+  }
+  const make = document.createElementNS;
+  document.createElementNS = (space, tag) => {
+    const node = make(space, tag);
+    const set = node.setAttribute;
+    node.setAttribute = function setAttribute(...args) {
+      set.apply(this, args);
+      if (this.className.startsWith("plan-line")) log.push("write");
+    };
+    return node;
+  };
+
+  /// The observers of one kind, each with what it last told the page of each element.
+  const observers = () => {
+    const all = new Set();
+    return [all, class {
+      constructor(callback) {
+        Object.assign(this, { callback, seen: new Map() });
+        all.add(this);
+      }
+      observe(node) {
+        if (!this.seen.has(node)) this.seen.set(node, null);
+      }
+      unobserve(node) {
+        this.seen.delete(node);
+      }
+      disconnect() {
+        this.seen.clear();
+      }
+      /// Tells the page of each element of a card's steps for which `now(node)` changed.
+      tell(now, entry) {
+        const changed = [...this.seen].filter(([node]) => node.closest?.(".plan-graph"))
+          .map(([node, was]) => ({ node, was, is: String(now(node)) })).filter((c) => c.was !== c.is);
+        for (const { node, is } of changed) this.seen.set(node, is);
+        const from = log.length;
+        if (changed.length) this.callback(changed.map(({ node, is }) => ({ target: node, ...entry(is) })), this);
+        const did = log.slice(from);
+        assert.ok(!did.includes("write") || did.lastIndexOf("read") < did.indexOf("write"),
+          "every size is read before anything is written");
+        return changed.length > 0;
+      }
+    }];
+  };
+  const [sizes, ResizeObserver] = observers();
+  const [views, IntersectionObserver] = observers();
+  Object.assign(context, { ResizeObserver, IntersectionObserver });
+  const inView = (graph) => {
+    const { top, width: wide } = sizeOf(graph);
+    return wide > 0 && top < 900 && top + 100 > 0;
+  };
+  const resized = () => {
+    for (let i = 0; ; i += 1) {
+      assert.ok(i < 5, "what the page draws doesn't change the sizes it watches");
+      const told = [...sizes].map((o) => o.tell((node) => {
+        const { width: w, height } = sizeOf(node);
+        return `${w}x${height}`;
+      }, () => ({})));
+      if (!told.includes(true)) return;
+    }
+  };
+  const frame = () => {
+    resized();
+    for (const o of views) o.tell(inView, (is) => ({ isIntersecting: is === "true" }));
+    resized();
+  };
+
+  /// The cards get another width, as in a pane that is resized: one that can't be scrolled as far
+  /// as it was loses its scroll, and says so in the next frame.
+  const resize = (to) => {
+    width = to;
+    const lost = graphs().filter((g) => (g._scrollLeft ?? 0) > Math.max(0, placed(g).wide - width));
+    for (const g of lost) g._scrollLeft = Math.max(0, placed(g).wide - width);
+    frame();
+    for (const g of lost) g.dispatchEvent(new whole.Event("scroll"));
+    frame();
+  };
+  /// Moves the focus to `node` as Tab does: the browser scrolls the card as little as shows the
+  /// step clear of the room that ui/app.css keeps at its edges.
+  const focus = (node) => {
+    const was = document.activeElement;
+    const g = node.closest(".plan-graph");
+    const edge = parseFloat(row["scroll-padding-inline"]);
+    const box = placed(g).at.get(node.closest("[data-step]"));
+    const left = g._scrollLeft ?? 0;
+    node.focus();
+    if (box.left < left + edge) g.scrollLeft = box.left - edge;
+    else if (box.left + box.width > left + width - edge) g.scrollLeft = box.left + box.width - width + edge;
+    if ((g._scrollLeft ?? 0) !== left) g.dispatchEvent(new whole.Event("scroll"));
+    const send = (type, target, relatedTarget) => target.dispatchEvent(Object.assign(new whole.Event(type), { relatedTarget }));
+    if (was?.closest(".plan-graph")) send("focusout", was, node);
+    send("focusin", node, was);
+  };
+
+  whole.answer("GET /api/state", {
+    me: { name: "boss", profile: "boss", version: whole.version, providers: [], accounts: [], models: {}, shares: [] },
+    peers: [], trusted: [], squads: [], tasks, run_links: runLinks, ignored: [], approvals: [], feed: [], seq: 1,
+  });
+  await whole.load();
+  // Each layout of a card's lines, which only a change to the card needs.
+  const layout = vm.runInContext("planLayout", context);
+  const { cardLines } = layout;
+  const drawings = [];
+  layout.cardLines = (...args) => {
+    drawings.push(args);
+    return cardLines(...args);
+  };
+  frame();
+  const graph = (plan) => graphs().find((g) => planOf(g) === String(plan));
+  return {
+    ...whole, drawings, focus, frame, graph, graphs, inView, log, resize, sizes, tall, view, views,
+    settled: () => assert.deepEqual(whole.pageErrors.map(String), []),
+    /// The agent says `task` changed.
+    async update(task) {
+      context.applyEvent({ type: "task", task });
+      await whole.settle();
+      frame();
+    },
+    chip: (plan, step) => graph(plan).querySelector(`[data-step="${step}"]`),
+    /// The box of each chip of plan `plan`, as its drawing sees it: from its first column's corner.
+    boxes(plan) {
+      const { at } = placed(graph(plan));
+      const corner = at.get(graph(plan).children[0]);
+      return new Map(graph(plan).querySelectorAll("[data-step]").map((part) => {
+        const box = at.get(part);
+        return [part.dataset.step, { ...box, left: box.left - corner.left, top: box.top - corner.top }];
+      }));
+    },
+    drawing: (plan) => graph(plan).querySelector("svg.plan-lines"),
+  };
+}
+
+/// Plan `plan`'s tasks, from `steps`: each step's status, then the steps it waits for.
+const planTasks = (plan, steps, more = {}) => Object.entries(steps).map(([step, [status, ...after]], i) => ({
+  id: plan * 100 + i, plan, step, status, after, title: `${step} it`, target: "helper:app", provider: "copilot",
+  started_ms: 1000 + i, ...more,
+}));
+
+/// The lines of SVG path data `d`, in the order they are drawn: { from, to, by }, `by` a corner's
+/// own point.
+function strokes(d) {
+  const all = [];
+  let pen = null;
+  for (const [, kind, rest] of d.matchAll(/([MLQ])([^MLQ]*)/g)) {
+    const n = rest.trim().split(/[\s,]+/).map(Number);
+    assert.ok(n.every(Number.isFinite), d);
+    const to = { x: n.at(-2), y: n.at(-1) };
+    if (kind !== "M") all.push({ from: pen, to, by: kind === "Q" ? { x: n[0], y: n[1] } : null });
+    pen = to;
+  }
+  return all;
+}
+
+/// The steps that path data `d` joins, as "from>to": those a pen can go between, forward along
+/// its lines, from a chip's right side to another's left. It goes on into a line that leaves its
+/// own the way it goes, not into one that crosses it.
+function joined(d, boxes) {
+  const all = strokes(d);
+  const between = (v, a, b) => v >= Math.min(a, b) && v <= Math.max(a, b);
+  const on = (p, from, to) => between(p.x, from.x, to.x) && between(p.y, from.y, to.y);
+  const beside = (p, x, box) => Math.abs(p.x - x) < 0.01 && p.y > box.top && p.y < box.top + box.height;
+  const way = (a, b) => `${Math.sign(b.x - a.x)} ${Math.sign(b.y - a.y)}`;
+  const starts = (line) => way(line.from, line.by ?? line.to);
+  const ends = (line) => way(line.by ?? line.from, line.to);
+  const found = new Set();
+  for (const [name, box] of boxes) {
+    const seen = new Set();
+    // Along `line` from `at` to its end, and into each line that leaves it on the way.
+    const go = (at, line) => {
+      if (seen.has(line)) return;
+      seen.add(line);
+      for (const [other, end] of boxes) if (beside(line.to, end.left, end)) found.add(`${name}>${other}`);
+      for (const next of all) {
+        if (next.from !== line.to && starts(next) !== ends(line)) continue;
+        if (on(next.from, line.by ? line.to : at, line.to)) go(next.from, next);
+        else if (!next.by && on(line.to, next.from, next.to)) go(line.to, next);
+      }
+    };
+    for (const line of all) if (beside(line.from, box.left + box.width, box)) go(line.from, line);
+  }
+  return [...found].sort();
+}
+
+/// Checks that no line of the drawing `svg` goes across a chip.
+function crossesNone(svg, boxes) {
+  const lines = svg.querySelectorAll("path").flatMap((p) => strokes(p.getAttribute("d")));
+  assert.ok(lines.length > 0);
+  for (const { from, to, by } of lines) {
+    for (const [a, b] of by ? [[from, by], [by, to]] : [[from, to]]) {
+      for (const [name, box] of boxes) {
+        const over = Math.max(a.x, b.x) > box.left + 0.5 && Math.min(a.x, b.x) < box.left + box.width - 0.5
+          && Math.max(a.y, b.y) > box.top + 0.5 && Math.min(a.y, b.y) < box.top + box.height - 0.5;
+        assert.ok(!over, `the line ${JSON.stringify([a, b])} goes across ${name}`);
+      }
+    }
+  }
+}
+
+/// What a card's drawing `svg` joins, by what its paths are for.
+const joins = (svg, boxes) => Object.fromEntries(svg.querySelectorAll("path")
+  .map((p) => [p.className.replace("plan-line ", ""), joined(p.getAttribute("d"), boxes)]));
+
+/// A fan-out, a fan-in and a step on its own; ship also names build, which its others imply.
+const FAN = {
+  build: ["done"], lint: ["done", "build"], test: ["running", "build"], docs: ["waiting", "build"],
+  ship: ["waiting", "lint", "test", "docs", "build"], notes: ["waiting"],
+};
+
 const cases = {
+  async lines() {
+    const on = await linesPage([
+      ...planTasks(7, FAN),
+      // A run its owner resumed as plan 9, inside its card, and a team run for a peer.
+      ...planTasks(8, { one: ["done"], two: ["failed", "one"] }, { run: "r8" }),
+      ...planTasks(9, { two: ["running"], three: ["waiting", "two"] }, { resumes: "r8" }),
+      ...planTasks(12, { lead: ["done"], check: ["running", "lead"] }, { for_peer: "carol" }),
+    ], { runLinks: [{ id: "r8" }] });
+    const svg = on.drawing(7);
+    assert.ok(svg, "plan 7's card has its lines");
+    assert.deepEqual(joins(svg, on.boxes(7)), {
+      waiting: ["docs>ship"], done: ["build>docs", "build>lint", "build>test", "lint>ship"], running: ["test>ship"],
+    });
+    crossesNone(svg, on.boxes(7));
+    assert.equal(svg.getAttribute("aria-hidden"), "true");
+    assert.equal(on.graph(7).querySelectorAll("svg").length, 1, "one drawing a card");
+    // It is drawn from the corner of the first column, where it is.
+    assert.ok(svg.parentNode === on.graph(7).children[0]);
+    assert.equal(svg.style.top, `${svg.getAttribute("viewBox").split(" ")[1]}px`);
+    // The chips keep their names and peers, and what joins them is no longer said by columns.
+    assert.deepEqual(on.graph(7).querySelectorAll(".step-chip").map((c) => c.textContent).sort(),
+      Object.keys(FAN).map((name) => `${name} helper:app`).sort());
+    assert.equal(on.graph(7).getAttribute("aria-label"), "Its steps in the order they can run");
+    // A resumed run, the run that resumes it and a team run have theirs.
+    assert.deepEqual(joins(on.drawing(8), on.boxes(8)), { done: ["one>two"] });
+    assert.ok(on.$("#plan-8").contains(on.graph(9)), "plan 9 is inside plan 8's card");
+    assert.deepEqual(joins(on.drawing(9), on.boxes(9)), { running: ["two>three"] });
+    assert.deepEqual(joins(on.drawing(12), on.boxes(12)), { done: ["lead>check"] });
+
+    // A step that passes changes what is drawn, and only for its card.
+    on.drawings.length = 0;
+    await on.update({ ...planTasks(7, FAN)[2], status: "done" });
+    assert.equal(on.drawings.length, 1);
+    assert.deepEqual(joins(on.drawing(7), on.boxes(7)), {
+      waiting: ["docs>ship"], done: ["build>docs", "build>lint", "build>test", "lint>ship", "test>ship"],
+    });
+    on.settled();
+    return "a card's lines join each step to those that wait for it, and no other, by state";
+  },
+
+  async row() {
+    const chain = (running) => planTasks(7, Object.fromEntries(Array.from({ length: 9 }, (_, i) =>
+      [`step${i + 1}`, [i + 1 < running ? "done" : i + 1 === running ? "running" : "waiting", ...(i ? [`step${i}`] : [])]])));
+    const on = await linesPage(chain(6));
+    const graph = () => on.graph(7);
+    const shows = (step) => {
+      const [box, card] = [on.chip(7, step).getBoundingClientRect(), graph().getBoundingClientRect()];
+      return box.left >= card.left && box.right <= card.right;
+    };
+    const edges = () => ["more-left", "more-right"].filter((name) => graph().classList.contains(name));
+    assert.equal(graph().children.length, 9);
+    assert.deepEqual([...new Set([...on.boxes(7).values()].map((b) => b.top))], [0], "one row, nothing under the first column");
+    assert.equal(cssOf(".plan-graph")["overflow-x"], "auto", "the card scrolls, not the page");
+    assert.ok(shows("step6") && !shows("step1") && !shows("step9"), "scrolled to the running step");
+    assert.deepEqual(edges(), ["more-left", "more-right"]);
+
+    // The person scrolls back: an update leaves the card there, though it is made again.
+    const scroll = (left) => {
+      graph().scrollLeft = left;
+      graph().dispatchEvent(new on.Event("scroll"));
+    };
+    scroll(0);
+    assert.deepEqual(edges(), ["more-right"]);
+    scroll(40);
+    const was = graph();
+    await on.update({ ...chain(6)[5], progress: { text: "Reading the code", since_ms: 5 } });
+    assert.ok(graph() !== was, "the card was made again");
+    assert.equal(graph().scrollLeft, 40);
+    assert.deepEqual(edges(), ["more-left", "more-right"]);
+    // A step that ends, or runs once more, moves nothing; another that starts comes into view.
+    await on.update({ ...chain(6)[5], status: "waiting" });
+    await on.update(chain(6)[5]);
+    await on.update(chain(7)[5]);
+    assert.equal(graph().scrollLeft, 40);
+    await on.update(chain(7)[6]);
+    assert.ok(shows("step7"), "the step that started is in view");
+    await on.update(chain(9)[6]);
+    await on.update(chain(9)[7]);
+    await on.update(chain(9)[8]);
+    assert.ok(shows("step9"));
+    assert.deepEqual(edges(), ["more-left"], "nothing more on the right");
+
+    // A card that moves in the list keeps the person's scroll, which the browser forgets then.
+    scroll(60);
+    on.context.applyEvent({ type: "task", task: planTasks(8, { one: ["running"] })[0] });
+    await on.settle();
+    graph().scrollLeft = 0;
+    on.frame();
+    assert.equal(graph().scrollLeft, 60);
+    on.settled();
+    return "nine columns stay in one row, scrolled to the running step, and where the person scrolls them";
+  },
+
+  async grows() {
+    // skip's line goes past the column of far, which grows into its way.
+    const on = await linesPage(planTasks(7, {
+      a: ["done"], near: ["running", "a"], skip: ["running", "a"], far: ["waiting", "near"], end: ["waiting", "far", "skip"],
+    }));
+    const data = () => on.drawing(7).querySelectorAll("path").map((p) => p.getAttribute("d"));
+    const check = (what) => {
+      crossesNone(on.drawing(7), on.boxes(7));
+      assert.deepEqual(joins(on.drawing(7), on.boxes(7)),
+        { done: ["a>near", "a>skip"], running: ["near>far", "skip>end"], waiting: ["far>end"] }, what);
+      on.settled();
+      return data();
+    };
+    const before = check("one line each");
+    on.tall.set("7:far", 68);
+    on.frame();
+    const after = check("far three lines tall");
+    assert.notDeepEqual(after, before);
+    // The line into it goes to its middle, where that is now.
+    const { left, top } = on.boxes(7).get("far");
+    assert.ok(after.some((d) => strokes(d).some((l) => l.to.x === left && l.to.y === top + 34)), after.join(eol));
+    on.tall.delete("7:far");
+    on.frame();
+    assert.deepEqual(check("one line again"), before);
+    return "a chip that grows to three lines moves its lines, and none goes across a chip";
+  },
+
+  async point() {
+    const on = await linesPage(planTasks(7, FAN));
+    const now = () => joins(on.drawing(7), on.boxes(7));
+    const whole = now();
+    const every = Object.values(whole).flat().sort();
+    /// Checks that the states' paths hold only `mine`, and one more path the rest.
+    const apart = (mine, what) => {
+      const paths = on.drawing(7).querySelectorAll("path");
+      assert.equal(paths[0].className, "plan-line others", `${what}: the rest is behind`);
+      const { others, ...states } = now();
+      assert.deepEqual(states, mine, what);
+      assert.ok(others.every((line) => !Object.values(mine).flat().includes(line)), `${what}: ${others}`);
+      // What the rest shares with its own lines is drawn once: together, they join all.
+      assert.deepEqual(joined(paths.map((p) => p.getAttribute("d")).join(""), on.boxes(7)), every, what);
+      assert.ok(paths.length <= 4);
+    };
+    const send = (type, target, relatedTarget = null) => target.dispatchEvent(Object.assign(new on.Event(type), { relatedTarget }));
+    const name = (step) => on.chip(7, step).querySelector(".mono");
+    const own = { done: ["build>test"], running: ["test>ship"] };
+    send("pointerover", name("test"));
+    apart(own, "test pointed at");
+    // From one part of the chip to another, nothing is drawn again.
+    on.log.length = 0;
+    send("pointerout", name("test"), on.chip(7, "test"));
+    send("pointerover", on.chip(7, "test"));
+    assert.deepEqual(on.log, []);
+    send("pointerout", on.chip(7, "test"), name("lint"));
+    send("pointerover", name("lint"));
+    apart({ done: ["build>lint", "lint>ship"] }, "lint pointed at");
+    send("pointerout", name("lint"), on.graph(7));
+    assert.deepEqual(now(), whole, "all of them again");
+
+    // The keyboard's focus does the same, and keeps it on the card an update makes again.
+    const button = () => on.graph(7).querySelectorAll(".step-chip").find((c) => c.textContent.startsWith("test "));
+    const focused = button();
+    focused.focus();
+    send("focusin", focused);
+    apart(own, "test focused");
+    await on.update({ ...planTasks(7, FAN)[2], progress: { text: "Reading the code", since_ms: 5 } });
+    const again = button();
+    assert.ok(again !== focused, "its card was made again");
+    assert.ok(on.document.activeElement === again, `the focus is on ${on.document.activeElement.className}`);
+    apart(own, "test focused, its card made again");
+    send("focusout", again);
+    assert.deepEqual(now(), whole);
+    // A step with no line of its own dims them all.
+    send("pointerover", name("notes"));
+    assert.deepEqual(now(), { others: every });
+    on.settled();
+    return "a chip pointed at or focused brings out its own lines and dims the rest";
+  },
+
+  async narrow() {
+    const { max, block, css } = narrowForm();
+    assert.equal(cssOf(".plan-group").container, "plan-card / inline-size", "by the card's width, not the window's");
+    // On a phone 390 px wide, a card has about 310 px for its steps.
+    const steps = { ...FAN, "sign-off": ["waiting", "ship"] };
+    const on = await linesPage(planTasks(7, steps), { width: 310 });
+    const graph = () => on.graph(7);
+    const chip = (step) => graph().querySelectorAll(".step-chip").find((c) => c.textContent.startsWith(`${step} `));
+    const listed = () => {
+      const boxes = [...on.boxes(7)].sort(([, a], [, b]) => a.top - b.top);
+      assert.deepEqual(boxes.map(([step]) => step), ["build", "notes", "lint", "test", "docs", "ship", "sign-off"]);
+      assert.ok(boxes.every(([, b], i) => b.left === 0 && (!i || b.top > boxes[i - 1][1].top)), "one under the other");
+      assert.equal(graph().querySelectorAll("svg").length, 0, "no drawing");
+      assert.deepEqual(["more-left", "more-right"].filter((name) => graph().classList.contains(name)), []);
+      assert.equal(graph().scrollLeft, 0);
+    };
+    listed();
+    assert.equal(css(".plan-graph").overflow, "visible", "nothing scrolls sideways");
+    assert.equal(css(".step-chip")["max-width"], "100%");
+    assert.equal(css(".step-chip")["min-width"], "0");
+    assert.equal(css(".plan-lines").display, "none");
+    // Each step's words: the steps it waits for, with none that is implied.
+    const after = (step) => chip(step).getAttribute("data-after");
+    assert.deepEqual(Object.keys(steps).map((step) => [step, after(step)]), [
+      ["build", null], ["lint", "after build"], ["test", "after build"], ["docs", "after build"],
+      ["ship", "after lint, test and docs"], ["notes", null], ["sign-off", "after ship"],
+    ]);
+    assert.equal(css(".step-chip[data-after]::after").content, "attr(data-after)");
+    assert.ok(!appCss.replace(block, "").includes("attr(data-after)"), "in the row, the lines say it");
+
+    // Its pane gets wider, and narrow again: the same chip keeps the focus, with its lines out in
+    // the row, and the list has no drawing left.
+    const docs = chip("docs");
+    on.focus(docs);
+    for (const wide of [700, max + 1]) {
+      on.resize(wide);
+      const { others, ...own } = joins(on.drawing(7), on.boxes(7));
+      assert.deepEqual(own, { waiting: ["docs>ship"], done: ["build>docs"] }, `the focused step's lines at ${wide} px`);
+      assert.ok(others.length > 0);
+      assert.ok(on.document.activeElement === docs && docs.isConnected);
+      on.resize(max);
+      listed();
+      assert.ok(on.document.activeElement === docs && docs.isConnected);
+    }
+    // An update of the list makes the card again: a list still, and the focus where it was.
+    await on.update({ ...planTasks(7, steps)[1], status: "running" });
+    listed();
+    assert.ok(chip("docs") !== docs && on.document.activeElement === chip("docs"));
+    // A name's own hyphen doesn't break it over two lines.
+    await on.update({ ...planTasks(7, steps)[5], after: ["sign-off"] });
+    assert.equal(after("notes"), `after sign-${String.fromCharCode(0x2060)}off`);
+
+    // The row is where the person scrolled it after it was a list.
+    on.document.activeElement.blur();
+    on.resize(max + 1);
+    graph().scrollLeft = 30;
+    graph().dispatchEvent(new on.Event("scroll"));
+    on.resize(310);
+    assert.equal(graph().scrollLeft, 0);
+    on.resize(max + 1);
+    assert.equal(graph().scrollLeft, 30);
+    // With the focus in it, it shows that step.
+    on.resize(310);
+    on.focus(chip("notes"));
+    on.resize(max + 1);
+    const [box, card] = [on.chip(7, "notes").getBoundingClientRect(), graph().getBoundingClientRect()];
+    assert.ok(box.left >= card.left + 28 && box.right <= card.right - 4, `${box.left} to ${box.right} of ${card.right}`);
+    on.settled();
+    return "a narrow card lists its steps, each with what it waits for in words, and a resize keeps the focus";
+  },
+
+  async keyboard() {
+    const steps = { ...FAN, pack: ["waiting", "ship"], check: ["waiting", "pack"], tell: ["waiting", "check"] };
+    const on = await linesPage(planTasks(7, steps), { width: 500 });
+    const graph = () => on.graph(7);
+    const stops = () => graph().querySelectorAll("button, a, [tabindex]").filter((n) => n.getAttribute("tabindex") !== "-1");
+    const stepOf = (node) => node.closest("[data-step]").getAttribute("data-step");
+    const every = Object.values(joins(on.drawing(7), on.boxes(7))).flat();
+    /// Checks that `step` is in view with its ring, 4 px around it, clear of the card's edges and
+    /// of the 24 px that fade where there is more.
+    const clear = (step) => {
+      const [box, card] = [on.chip(7, step).getBoundingClientRect(), graph().getBoundingClientRect()];
+      const room = (more) => (graph().classList.contains(more) ? 28 : 4);
+      assert.ok(box.left - card.left >= room("more-left") && card.right - box.right >= room("more-right"),
+        `${step} is ${box.left - card.left} px from the left and ${card.right - box.right} px from the right: ${graph().className}`);
+    };
+    const reached = [];
+    for (const stop of stops()) {
+      on.focus(stop);
+      const step = stepOf(stop);
+      if (reached.at(-1) !== step) reached.push(step);
+      clear(step);
+      // Its own lines are out and the rest behind, on its Move… too.
+      const { others, ...own } = joins(on.drawing(7), on.boxes(7));
+      const mine = every.filter((line) => line.split(">").includes(step)).sort();
+      assert.deepEqual(Object.values(own).flat().sort(), mine, step);
+      assert.ok(others.length > 0 && others.every((line) => !mine.includes(line)), step);
+    }
+    assert.deepEqual(reached, ["build", "notes", "lint", "test", "docs", "ship", "pack", "check", "tell"]);
+    assert.ok(reached.every((step, i) => steps[step].slice(1).every((name) => reached.indexOf(name) < i)),
+      "each step comes after those it waits for");
+
+    // Another step starts to run: the card doesn't scroll from the one with the focus.
+    const at = graph().scrollLeft;
+    assert.ok(at > 0);
+    await on.update({ ...planTasks(7, steps)[0], status: "running" });
+    assert.equal(stepOf(on.document.activeElement), "tell");
+    assert.equal(graph().scrollLeft, at);
+    clear("tell");
+
+    // A chip shows its step, and its Move… asks where to. Each is a button, so Enter and Space
+    // press it.
+    const [chip, move] = stops().filter((n) => stepOf(n) === "tell");
+    assert.deepEqual([chip.localName, move.localName], ["button", "button"]);
+    assert.equal(move.getAttribute("aria-label"), "Move to another peer or squad: step tell");
+    const shown = [];
+    on.context.showStep = (id) => shown.push(id);
+    chip.click();
+    assert.deepEqual(shown, [708]);
+    move.click();
+    await on.settle();
+    assert.ok(on.$("#move-dialog").hasAttribute("open"));
+    assert.equal(on.$("#move-h").textContent, "Move step tell of plan 7");
+    on.settled();
+    return "Tab goes through a card's steps in the order they run, each in view with its lines out, and to their actions";
+  },
+
+  async words() {
+    const on = await linesPage([
+      ...planTasks(7, FAN),
+      ...planTasks(8, { "draft-rule": ["done"], "write-docs": ["done"], "sign-off": ["waiting", "draft-rule", "write-docs"] }),
+    ]);
+    const said = (plan) => on.graph(plan).querySelectorAll(".step-chip").map((c) => c.getAttribute("aria-label"));
+    assert.deepEqual(said(7), [
+      "build, helper:app: Done. Show it",
+      "notes, helper:app: Waiting. Show it",
+      "lint, helper:app, after build: Done. Show it",
+      "test, helper:app, after build: Running. Show it",
+      "docs, helper:app, after build: Waiting. Show it",
+      // It names build as well, which the others wait for: it has no line, and no word.
+      "ship, helper:app, after lint, test and docs: Waiting. Show it",
+    ]);
+    assert.deepEqual(said(8), [
+      "draft-rule, helper:app: Done. Show it", "write-docs, helper:app: Done. Show it",
+      "sign-off, helper:app, after draft-rule and write-docs: Waiting. Show it",
+    ]);
+    // They are the lines' own connections.
+    for (const plan of [7, 8]) {
+      const lines = Object.values(joins(on.drawing(plan), on.boxes(plan))).flat().sort();
+      const words = said(plan).flatMap((name) => (name.match(/, after (.*): /)?.[1].split(/, | and /) ?? [])
+        .map((from) => `${from}>${name.split(",")[0]}`)).sort();
+      assert.deepEqual(words, lines);
+    }
+    // They change as the plan does.
+    await on.update({ ...planTasks(7, FAN)[5], after: ["docs"] });
+    assert.ok(said(7).includes("notes, helper:app, after docs: Waiting. Show it"), said(7).join(eol));
+    on.settled();
+    return "a screen reader hears which steps each step waits for, as the lines show them";
+  },
+
+  async many() {
+    const steps = Object.fromEntries(Array.from({ length: 12 }, (_, i) =>
+      [`s${i}`, [i < 3 ? "done" : i < 5 ? "running" : "waiting", ...(i > 2 ? [`s${i - 3}`, `s${i - 2}`] : [])]]));
+    const plans = Array.from({ length: 50 }, (_, i) => planTasks(i + 1, steps));
+    const on = await linesPage(plans.flat());
+    // Show more draws the group's next cards, watched as the first are.
+    for (let more; (more = on.$("#task-list .window-more:not([hidden])"));) more.click();
+    await on.settle();
+    on.frame();
+    assert.equal(on.graphs().length, 50);
+    const inView = () => on.graphs().filter(on.inView);
+    const drawn = () => on.graphs().filter((g) => g.querySelector("svg.plan-lines"));
+    const watched = (kind) => [...kind].flatMap((o) => [...o.seen.keys()]).filter((n) => n.closest?.(".plan-graph"));
+    assert.ok(inView().length > 2 && inView().length < 8, `${inView().length} in view`);
+    assert.ok(drawn().length === inView().length && drawn().every(on.inView), `${drawn().length} drawn`);
+    assert.equal(watched(on.views).length, 50);
+    assert.equal(watched(on.sizes).length, 13 * inView().length, "only the cards in view are measured as they change");
+
+    // The agent says the same again: nothing is measured, laid out or drawn.
+    const [first] = drawn();
+    const plan = Number(first.closest(".plan-group").dataset.plan);
+    const task = plans[plan - 1][3];
+    const quiet = () => {
+      on.log.length = 0;
+      on.drawings.length = 0;
+    };
+    quiet();
+    await on.update({ ...task });
+    assert.deepEqual([on.log, on.drawings.length], [[], 0]);
+    // It says what a step does now: its card is made again, with the drawing it had.
+    const svg = on.drawing(plan);
+    await on.update({ ...task, progress: { text: "Reading the code", since_ms: 5 } });
+    assert.ok(on.graph(plan) !== first, "its card was made again");
+    assert.ok(on.drawing(plan) === svg, "with the same drawing");
+    assert.deepEqual([on.log.filter((l) => l === "write"), on.drawings.length], [[], 0]);
+
+    // Scrolled, the cards that came into view have theirs, and those that left it none.
+    on.view.top = 4000;
+    on.frame();
+    assert.ok(inView().length > 2 && !on.inView(on.graph(plan)));
+    assert.ok(drawn().length === inView().length && drawn().every(on.inView), `${drawn().length} drawn`);
+    // Cards that go are watched no more.
+    on.context.gone = new Set(plans.slice(0, 45).flat().map((t) => t.id));
+    vm.runInContext("state.tasks = state.tasks.filter((t) => !gone.has(t.id)); renderTasks();", on.context);
+    await on.settle();
+    on.view.top = 0;
+    on.frame();
+    assert.equal(on.graphs().length, 5);
+    assert.equal(watched(on.views).length, 5);
+    assert.ok([...watched(on.views), ...watched(on.sizes)].every((n) => n.isConnected));
+    assert.ok(drawn().length === inView().length && drawn().every(on.inView), `${drawn().length} drawn`);
+    on.settled();
+    return "of 50 plans only the cards in view have lines, and an update that changes none draws nothing";
+  },
+
   paused() {
     const { show } = tasksPage();
     const lines = () => page.document.querySelectorAll(".plan-paused");

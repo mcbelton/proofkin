@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "UI-CARD-NARROW-4825",
+      "area": "ui",
+      "claim": "A plan's card in Tasks (issue #4825) that is 480 px wide or less, on a phone or in a narrow pane, lists its steps from top to bottom in the order they run, each with the steps it waits for in visible words. It has no drawing and nothing to scroll sideways. When the card gets wider or narrower, it changes between the list and the row with lines, keeps the focus, and leaves no old drawing behind.",
+      "tests": [
+        "ui::a_narrow_plans_card_lists_its_steps_with_what_each_waits_for"
+      ]
+    },
+    {
+      "id": "UI-CARD-KEYBOARD-4825",
+      "area": "ui",
+      "claim": "Tab goes through the steps of a plan's card in Tasks (issue #4825) in the order they run, and to each step's actions. A focused chip has a focus ring that the card's edges leave clear when it is scrolled into view, and brings out its own lines as pointing at it does.",
+      "tests": [
+        "ui::tab_goes_through_a_plans_card_in_the_order_its_steps_run"
+      ]
+    },
+    {
+      "id": "UI-CARD-WORDS-4825",
+      "area": "ui",
+      "claim": "The name of a chip on a plan's card in Tasks (issue #4825) tells a screen reader the steps it waits for, such as \"after rule and docs\": those its lines come from, and none that they imply. A step that waits for none says nothing about it.",
+      "tests": [
+        "ui::a_plans_chip_says_the_steps_it_waits_for_to_a_screen_reader"
+      ]
+    }
+  ]
+}

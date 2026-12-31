@@ -822,11 +822,24 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   maintenance round, an evidence run's report and what a peer asks you to approve. It can copy
   results and errors, has a **Cancel** button on running tasks, and links each plan step,
   and each task kept as evidence, to its **Evidence run**. A plan is one card with a bar of
-  its steps, its steps in the order they run, **View graph** (its steps as a
+  its steps, its steps in the order they can run, **View graph** (its steps as a
   [graph](plans.md#the-plan-graph), live), **Cancel plan** and **Evidence run**, and
   **Resume…** once its run stopped (see [Resume…](#web-ui-resume) below); a
   [team step](plans.md#team-steps-handing-work-down-a-level) shows its lead's team steps under it,
-  live. **Plans**, in the panel's head, shows every plan as one graph, with how they wait for
+  live. On the card, a line joins each step to each step that waits for it: solid from a step
+  that passed, thick and dashed from one that is running, dotted from one that hasn't started
+  or didn't pass. Point at a step, or move the focus to it, to bring out its own lines. A step
+  with no line waits for no other. The steps stay in one row: a wide plan scrolls sideways in its
+  card, whose edge fades where there is more. The card scrolls to the running step when you first
+  see it and when another step starts, and otherwise stays where you scroll it. A card of 480 px
+  or less, as on a phone or in the **Tasks** panel at its first width, has no lines: it lists the
+  steps from top to bottom in the order they run, each with the steps it waits for, such as "after
+  rule and docs". Widen or maximize the panel to see the lines. Tab goes through the steps and
+  their buttons in the same order in both forms, and a screen reader hears the same words. The
+  lines run from the right side of a chip to the left side of the next, and their states differ
+  by more than colour; the colours follow the light and dark themes and the system's high-contrast
+  colours. Nothing in the lines is animated. The page itself never scrolls sideways.
+  **Plans**, in the panel's head, shows every plan as one graph, with how they wait for
   each other ([the Plans view](plans.md#the-plans-view)). The latest 200 tasks are kept
   in the profile (`tasks.json`, long results cut at 32,000 characters) and come back
   after a restart; one the agent stopped in the middle comes back cancelled, saying so,

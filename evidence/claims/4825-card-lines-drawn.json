@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "UI-CARD-LINES-DRAWN-4825",
+      "area": "ui",
+      "claim": "A plan's card in Tasks (ui/app/25-first-steps.js, issue #4825) draws a line from each step to each step that waits for it, and none that other lines imply or to a step on its own. The lines are one drawing a card, behind the chips and hidden from screen readers, with one path for each state: from a step that passed, one that runs and one that hasn't started. A team run, a resumed run and the run that resumes it have theirs. When a chip grows, its lines move, and none crosses a chip. A chip pointed at or focused brings out its own lines in those paths, the rest dimmed in one path more, and an update that makes its card again keeps the focus on it and its lines out.",
+      "tests": [
+        "ui::a_plans_card_joins_each_step_to_those_that_wait_for_it_and_no_other",
+        "ui::a_chip_that_grows_moves_its_cards_lines_and_none_crosses_a_chip",
+        "ui::a_chip_pointed_at_or_focused_brings_out_its_own_lines"
+      ]
+    },
+    {
+      "id": "UI-CARD-LINES-ROW-4825",
+      "area": "ui",
+      "claim": "The columns of a plan's card in Tasks (issue #4825) stay in one row that scrolls sideways inside the card, with an edge that shows where there is more. The card is scrolled to the running step when it is first shown and when another step starts running, and an update otherwise leaves it where the person scrolled it, also when the card is made again or moves in the list.",
+      "tests": [
+        "ui::a_wide_plans_card_is_one_row_scrolled_to_the_step_that_runs"
+      ]
+    },
+    {
+      "id": "UI-CARD-LINES-COST-4825",
+      "area": "ui",
+      "claim": "With 50 plans of 12 steps in Tasks (issue #4825), only the cards in view are measured and have a drawing. An update that changes no step, state or size lays out and draws no line, also when it makes the card again, which keeps the drawing it had. All sizes are read before anything is written, and a card that is removed is observed no more.",
+      "tests": [
+        "ui::only_plan_cards_in_view_draw_lines_and_an_unchanged_update_draws_none"
+      ]
+    }
+  ]
+}

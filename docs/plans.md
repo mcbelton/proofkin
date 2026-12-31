@@ -517,8 +517,8 @@ report after api,tests @helper Write a one-paragraph status report
 
 Run it with `/plan plan.txt`, or in the web UI's **Plan** mode. The web UI shows the plan as
 one card: a bar of its steps (done, running, failed), the steps in the order they can run
-(each column waits for the one before), and each step as a task that waits, runs, finishes
-or is skipped. **Cancel plan** asks first, listing the running steps and their peers and
+(a line joins each step to those that wait for it), and each step as a task that waits, runs,
+finishes or is skipped. **Cancel plan** asks first, listing the running steps and their peers and
 the pull requests it leaves open. You can give a [reason](plan-view-data.md#cancelling-a-plan)
 in the dialog or with `/cancel <n> [why]` at the terminal (see `/tasks`). The cancelled run
 is saved under `runs/`: steps that ended keep their results, signed evidence and patches.
