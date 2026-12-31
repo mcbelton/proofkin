@@ -951,6 +951,19 @@ each job does to stay short (issue #1120):
   `changes` job that fails gets the full CI. When
   `ci_fast_path::every_test_that_reads_the_repositorys_skills…` fails, add the test it names to
   the list in both workflows.
+- **A fast path for a version bump** (#4838). A release's version bump changes two lines, the
+  package's own `version` in `Cargo.toml` and in `Cargo.lock`, and main runs all the tests on
+  its merge commit before the tag anyway. So `scripts/ci_version_bump.py`, which the `changes`
+  jobs of `ci.yml` and `windows.yml` both run, reads the diff of the whole pull request, not of
+  its last commit. If that is this package's own version line in each of the two files, a pull
+  request into `main` skips the tests on both systems, the image and the latency check.
+  `fmt-clippy` still runs, so a lock file that doesn't match fails. The required checks, `test`
+  and, with the `windows` label, `test-windows`, still run: they pass when `fmt-clippy` passed
+  and the build and the test parts were skipped, and their summary says that main runs the
+  skipped jobs. One more changed line in either file, such as a dependency's version, another
+  file, a diff that can't be read, another base branch, or a `changes` job that fails gets the
+  full CI. A push to `main` always runs everything, and the tag waits for it
+  ([Releases](releases.md#the-checks-on-the-merge-commit)).
 - **A build cache.** Every job that installs Rust restores the compiled dependencies with
   [Swatinem/rust-cache](https://github.com/Swatinem/rust-cache), keyed by `Cargo.lock` and
   the toolchain. Runs on `main` save it; pull requests only restore it, so the dependencies
@@ -981,7 +994,8 @@ each job does to stay short (issue #1120):
   first as on Windows, or by count without times. The required `test` job checks the claims
   once against all three JUnit files, publishes `evidence-report` and saves the timings
   on success on `main`. A missing file, a missing or repeated test compared with the build's
-  list, or a failed, cancelled or skipped job fails the check. On pull
+  list, or a failed, cancelled or skipped job fails the check, except for the jobs that the
+  fast paths for skills and for a version bump skip. On pull
   requests and batch branches `wait-for-test` keeps a check running until `test` appears.
   The first attempt's run summary shows **Linux evidence** time from the build job's
   first step through the claims report, including transfers and waiting for runners.
@@ -1017,7 +1031,8 @@ each job does to stay short (issue #1120):
 - **The image only when it can change.** The `image` job builds and smoke-tests the container
   on `main` and on pull requests that change the `Dockerfile`, `.dockerignore`, `deploy/`,
   `scripts/image-smoke.sh`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/`, `vendor/` or
-  `ci.yml`; for other pull requests it shows as skipped. It builds with buildx and keeps its
+  `ci.yml`; for other pull requests, and for a version bump alone (#4838), it shows as
+  skipped. It builds with buildx and keeps its
   layers in GitHub Actions' cache, and the Dockerfile builds the dependencies in a layer of
   their own, so they compile again only when the manifest or lock file changes.
 - **The strict latency gate in a job of its own** (#2324). The `latency` job runs the chat
@@ -1080,7 +1095,8 @@ each job does to stay short (issue #1120):
   whatever the build, the parts and `fmt-clippy` ended with, and passes only when all of them
   passed. It fails naming any test that failed in any part, and when a part left
   no results or a job it needs failed, was cancelled or was skipped, so it is never skipped
-  for a part that didn't finish. It runs on pushes to
+  for a part that didn't finish. Only the fast paths for skills and for a version bump let it
+  pass with the build and the parts skipped. It runs on pushes to
   `main`, on the merge queue's `proofkin/queue/**` batch branches, nightly, by hand, and on
   pull requests labeled `windows`. `report-failure` and `close-failure-issue` follow it, and
   the boss waits for every part and then for `test-windows` before it merges a pull request

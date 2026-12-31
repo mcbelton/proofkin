@@ -465,7 +465,8 @@ request and on main, and the `windows` workflow's on main and on a pull request 
 `windows`. There a debug build
 timed among the whole suite's tests is as slow as the machine is busy, so the context build's
 p95 is report-only: the run fails only above 2 s, a regression whatever the load. The strict
-gate runs in the `ci` workflow's `latency` job, on every pull request and on main: alone, in a
+gate runs in the `ci` workflow's `latency` job, on main and on every pull request but those
+that [change only skills or the version](troubleshooting.md#how-long-ci-takes): alone, in a
 release build it shares with the web UI's strict gates
 ([CI's strict latency gates](check-time.md#cis-strict-latency-gates)), with
 `PROOFKIN_STRICT_LATENCY=1`, which no other job sets. Their claims are in

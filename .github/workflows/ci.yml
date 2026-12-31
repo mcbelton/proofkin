@@ -25,6 +25,11 @@ concurrency:
 # The changes job decides. The jobs the fast path skips run unless changes succeeded and said
 # exactly 'true': a push, a failed changes job and an empty output get the full CI. They say
 # !cancelled(), as a job whose need failed or was skipped is skipped without a status function.
+#
+# A version bump (#4838): a pull request that changes only this package's version, in Cargo.toml
+# and Cargo.lock, skips the tests, the image and the latency check in the same way: main runs
+# them once it is merged. scripts/ci_version_bump.py tells one. fmt-clippy still runs, whose
+# clippy is --locked, so a Cargo.lock that doesn't match fails, and test reports on it.
 jobs:
   # Linux evidence (#3503): 14.6 to 18.8 min on 2026-12-12, 21.9 to 34.1 min on 12-21
   # with 5,182 tests, plus one timeout (#3493, 35 min at test 4,394). Keep the 60 min job
@@ -40,7 +45,8 @@ jobs:
     needs: changes
     if: >-
       !cancelled()
-      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && (needs.changes.result != 'success' || (needs.changes.outputs.skills-only != 'true'
+      && needs.changes.outputs.version-bump != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # Build with Cargo's default jobs (the runner's cores). With one job, this pull request's
@@ -409,12 +415,14 @@ jobs:
 
   # As on Windows, keep a check running across both job handoffs. A merge that sees only
   # the head's check runs mustn't see all green before GitHub adds the required test job.
-  # Not on the fast path, whose test job waits for one short job only.
+  # Not on the fast path, whose test job waits for one short job only, nor on a version bump,
+  # whose test job only repeats fmt-clippy's result.
   wait-for-test:
     needs: changes
     if: >-
       !cancelled()
-      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && (needs.changes.result != 'success' || (needs.changes.outputs.skills-only != 'true'
+      && needs.changes.outputs.version-bump != 'true'))
       && (github.event_name == 'pull_request'
       || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/')))
     permissions:
@@ -439,7 +447,8 @@ jobs:
   # Never skip the required check on a failed, timed-out, cancelled or skipped dependency.
   # Name all three files explicitly: a missing upload must not shrink the set being checked.
   # On the fast path (SKILLS_ONLY) only the first step can run, and it fails the job unless
-  # skill-tests passed; on the full path every other step runs as it did before #4473.
+  # skill-tests passed. On a version bump (VERSION_BUMP) only the second can, and it fails the
+  # job unless fmt-clippy passed. On the full path every other step runs as before #4473.
   test:
     needs: [changes, skill-tests, fmt-clippy, test-build, test-part]
     if: always()
@@ -450,6 +459,8 @@ jobs:
     env:
       SKILLS_ONLY: >-
         ${{ needs.changes.result == 'success' && needs.changes.outputs.skills-only == 'true' }}
+      VERSION_BUMP: >-
+        ${{ needs.changes.result == 'success' && needs.changes.outputs.version-bump == 'true' }}
     steps:
       - name: The skill tests and claims gate didn't pass
         if: always() && env.SKILLS_ONLY == 'true' && needs.skill-tests.result != 'success'
@@ -459,18 +470,42 @@ jobs:
         run: |
           echo "::error::skill-tests ended: $SKILL_TESTS"
           exit 1
+      # Here the build and the parts must have been skipped: any other end of theirs fails it.
+      - name: Only the version changed
+        if: always() && env.VERSION_BUMP == 'true'
+        timeout-minutes: 1
+        env:
+          FMT_CLIPPY: ${{ needs.fmt-clippy.result }}
+          BUILD: ${{ needs.test-build.result }}
+          PARTS: ${{ needs.test-part.result }}
+        run: |
+          echo "This pull request only bumps the version, so its CI skips the Linux tests, the image and the latency check. Main runs them once it is merged (#4838)." >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          if [ "$FMT_CLIPPY" != success ]; then
+            echo "::error::fmt-clippy ended: $FMT_CLIPPY"
+            failed=1
+          fi
+          if [ "$BUILD" != skipped ]; then
+            echo "::error::test-build, which a version bump skips, ended: $BUILD"
+            failed=1
+          fi
+          if [ "$PARTS" != skipped ]; then
+            echo "::error::test-part, which a version bump skips, ended: $PARTS"
+            failed=1
+          fi
+          exit "$failed"
       - uses: actions/checkout@v7
-        if: env.SKILLS_ONLY != 'true'
+        if: env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         timeout-minutes: 3
       - name: Download every part's results, the test list and the machine report
-        if: env.SKILLS_ONLY != 'true'
+        if: env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         timeout-minutes: 3
         uses: actions/download-artifact@v8
         with:
           pattern: linux-results-*
           path: target/results
       - name: Collect evidence logs
-        if: env.SKILLS_ONLY != 'true'
+        if: env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         timeout-minutes: 1
         run: |
           mkdir -p target/evidence/logs
@@ -482,7 +517,7 @@ jobs:
             cp target/results/linux-results-build/machine.* target/evidence/
           fi
       - name: Evidence (gates, tests, claims)
-        if: always() && env.SKILLS_ONLY != 'true'
+        if: always() && env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         timeout-minutes: 50
         shell: bash scripts/ci_capped.sh {0}
         env:
@@ -510,7 +545,7 @@ jobs:
           path: target/test-times/linux.json
           key: linux-test-times-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload evidence report
-        if: always() && env.SKILLS_ONLY != 'true'
+        if: always() && env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         timeout-minutes: 2
         uses: actions/upload-artifact@v7
         with:
@@ -519,7 +554,7 @@ jobs:
       # summary.md, not the whole report.md (the artifact): GitHub refuses a step summary over
       # 1024 KB, so it is cut at 1000 KB with a note, keeping a code block closed.
       - name: Evidence summary
-        if: always() && env.SKILLS_ONLY != 'true'
+        if: always() && env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         timeout-minutes: 1
         run: |
           summary=target/evidence/summary.md
@@ -609,12 +644,14 @@ jobs:
   # One release build serves the three gates (#4185): all are integration tests, so they use
   # the same build of the library. Each gate then runs in a step of its own, with nothing else
   # running, and the job's summary says how long the build and each gate took.
-  # The fast path (#4473) skips it, which branch protection takes as passed.
+  # The fast path (#4473) and a version bump (#4838) skip it, which branch protection takes as
+  # passed.
   latency:
     needs: changes
     if: >-
       !cancelled()
-      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && (needs.changes.result != 'success' || (needs.changes.outputs.skills-only != 'true'
+      && needs.changes.outputs.version-bump != 'true'))
     runs-on: ubuntu-latest
     # A release build from scratch, until main saves its cache, takes longer than the test job's.
     timeout-minutes: 60
@@ -717,11 +754,11 @@ jobs:
           --exact a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume
           --nocapture --test-threads=1
 
-  # Whether the pull request changes what the image is built from, and whether it changes only
+  # Whether the pull request changes what the image is built from, whether it changes only
   # skills: files under .proofkin/skills/ and none outside it (a renamed file counts as both its
-  # paths). Only a pull request into the default branch can take the fast path: on a push this
-  # job is skipped, and one into another branch keeps its checks when its base changes, which
-  # starts no run, so they must be the full CI's.
+  # paths), and whether it only bumps the version. Only a pull request into the default branch
+  # can skip jobs for the last two: on a push this job is skipped, and one into another branch
+  # keeps its checks when its base changes, which starts no run, so they must be the full CI's.
   changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -733,6 +770,9 @@ jobs:
       skills-only: >-
         ${{ github.base_ref == github.event.repository.default_branch
         && steps.skills.outputs.only == 'true' }}
+      version-bump: >-
+        ${{ github.base_ref == github.event.repository.default_branch
+        && steps.bump.outputs.version_bump == 'true' }}
       # The tests of tests/agents.rs the fast path runs: those that read this repository's own
       # skills. windows.yml has the same list, and tests/ci_fast_path.rs fails when the two
       # differ or a test that reads the skills isn't in it.
@@ -743,10 +783,11 @@ jobs:
     steps:
       # From the merge commit this run tests, against its first parent, the base. GitHub's list
       # of a pull request's files stops at 3,000, and a rerun would get it for the base of then.
+      # With the whole history, to find the merge base.
       - uses: actions/checkout@v7
         timeout-minutes: 3
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - name: Does it change only skills?
         id: skills
@@ -758,6 +799,14 @@ jobs:
           if [ -z "$outside" ] && [ -n "$inside" ]; then
             echo "only=true" >> "$GITHUB_OUTPUT"
           fi
+      # All of the pull request: from its merge base with the base branch (HEAD^1) to its head
+      # (HEAD^2). The script says false when it can't decide.
+      - name: Does it only bump the version?
+        id: bump
+        timeout-minutes: 2
+        run: |
+          base=$(git merge-base HEAD^1 HEAD^2) || base=''
+          python3 scripts/ci_version_bump.py --base "$base" --head HEAD^2 >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -775,14 +824,15 @@ jobs:
               - .github/workflows/ci.yml
 
   # The container image (Dockerfile, docs/vps.md): built, smoke-tested, never pushed here. On
-  # main, and on pull requests that change what it's built from; its layers are cached. Not on
-  # the merge queue's batch branches.
+  # main, and on pull requests that change what it's built from by more than a version bump
+  # (#4838); its layers are cached. Not on the merge queue's batch branches.
   image:
     needs: changes
     if: >-
       !cancelled()
       && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || needs.changes.outputs.image == 'true'
+      || (needs.changes.outputs.image == 'true'
+      && (needs.changes.result != 'success' || needs.changes.outputs.version-bump != 'true'))
       || needs.changes.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 45

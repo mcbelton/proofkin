@@ -19,6 +19,9 @@ name: windows
 # it. The changes job below decides, both in ci's call and in this workflow's own run for the
 # label. The other jobs run unless it succeeded and said exactly 'true'. Not when it was
 # cancelled: a newer run does that, and this run's jobs would cancel the newer run's.
+#
+# A pull request that only bumps the version (#4838) skips the build and the parts here, as it
+# skips ci.yml's: fmt-clippy still runs, and test-windows reports on it. Main runs them all.
 run-name: >-
   Windows tests: ${{ github.event_name == 'pull_request'
   && format('{0} (#{1})', github.event.pull_request.title, github.event.pull_request.number)
@@ -40,9 +43,9 @@ on:
   workflow_call:
 
 jobs:
-  # Whether the pull request changes only skills: files under .proofkin/skills/ and none outside
-  # it, into the default branch, as ci.yml's changes job decides. Skipped on every other event,
-  # which gets the full run.
+  # Whether the pull request changes only skills (files under .proofkin/skills/ and none outside
+  # it), or only bumps the version, into the default branch, as ci.yml's changes job decides.
+  # Skipped on every other event, which gets the full run.
   changes:
     if: >-
       github.event_name == 'pull_request'
@@ -66,6 +69,9 @@ jobs:
       skills-only: >-
         ${{ github.base_ref == github.event.repository.default_branch
         && steps.skills.outputs.only == 'true' }}
+      version-bump: >-
+        ${{ github.base_ref == github.event.repository.default_branch
+        && steps.bump.outputs.version_bump == 'true' }}
       # The tests of tests/agents.rs the fast path runs: those that read this repository's own
       # skills. ci.yml has the same list, and tests/ci_fast_path.rs fails when the two differ
       # or a test that reads the skills isn't in it.
@@ -74,11 +80,12 @@ jobs:
         a_written_lesson_quoting_markdown_keeps_the_proofkin_dev_skill_linking_only_to_what_exists
         a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it
     steps:
-      # As in ci.yml: from the merge commit this run tests, against its first parent, the base.
+      # As in ci.yml: from the merge commit this run tests, against its first parent, the base,
+      # with the whole history, to find the merge base.
       - uses: actions/checkout@v7
         timeout-minutes: 3
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - name: Does it change only skills?
         id: skills
@@ -90,6 +97,13 @@ jobs:
           if [ -z "$outside" ] && [ -n "$inside" ]; then
             echo "only=true" >> "$GITHUB_OUTPUT"
           fi
+      # As in ci.yml: from the merge base with the base branch to the pull request's head.
+      - name: Does it only bump the version?
+        id: bump
+        timeout-minutes: 2
+        run: |
+          base=$(git merge-base HEAD^1 HEAD^2) || base=''
+          python3 scripts/ci_version_bump.py --base "$base" --head HEAD^2 >> "$GITHUB_OUTPUT"
 
   # The fast path's one job of tests (#4473): the tests that read this repository's own skills,
   # listed in the changes job, and the part of the claims gate that needs no test results.
@@ -210,7 +224,8 @@ jobs:
     needs: changes
     if: >-
       !cancelled() && needs.changes.result != 'cancelled'
-      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && (needs.changes.result != 'success' || (needs.changes.outputs.skills-only != 'true'
+      && needs.changes.outputs.version-bump != 'true'))
       && (github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
       || (github.event.action != 'labeled'
@@ -263,7 +278,8 @@ jobs:
     # cancelled it: this run is superseded, and its build would cancel the newer run's.
     if: >-
       !cancelled() && needs.test-windows-times.result != 'cancelled'
-      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && (needs.changes.result != 'success' || (needs.changes.outputs.skills-only != 'true'
+      && needs.changes.outputs.version-bump != 'true'))
       && needs.changes.result != 'cancelled'
       && (github.event_name != 'pull_request'
       || (github.event.action == 'labeled' && github.event.label.name == 'windows')
@@ -436,12 +452,14 @@ jobs:
   # the step's peer) could merge then, without the claims. It ends once GitHub lists test-windows on the run (queued, running,
   # finished or skipped). It never fails: after 170 minutes, or when GitHub doesn't list the
   # run's jobs within 60 s 10 times in a row, it ends with a warning. Not on the fast path,
-  # whose test-windows waits for one short job only.
+  # whose test-windows waits for one short job only, nor on a version bump, whose test-windows
+  # only repeats fmt-clippy's result.
   wait-for-test-windows:
     needs: changes
     if: >-
       !cancelled() && needs.changes.result != 'cancelled'
-      && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')
+      && (needs.changes.result != 'success' || (needs.changes.outputs.skills-only != 'true'
+      && needs.changes.outputs.version-bump != 'true'))
       && ((github.event_name == 'push' && startsWith(github.ref, 'refs/heads/proofkin/queue/'))
       || (github.event_name == 'pull_request'
       && ((github.event.action == 'labeled' && github.event.label.name == 'windows')
@@ -500,7 +518,9 @@ jobs:
   # skipped (which branch protection takes as passed), without every test's result. GitHub
   # gives a matrix job's needs result success only when every part passed. It also records
   # each test's time for the next runs' split. On the fast path (SKILLS_ONLY) only the first
-  # step can run, and it fails the job unless skill-tests passed.
+  # step can run, and it fails the job unless skill-tests passed. On a version bump
+  # (VERSION_BUMP) only the second can: it fails the job unless fmt-clippy passed and the build
+  # and the parts were skipped.
   test-windows:
     needs: [changes, skill-tests, fmt-clippy, test-windows-build, test-windows-part]
     if: >-
@@ -531,6 +551,8 @@ jobs:
     env:
       SKILLS_ONLY: >-
         ${{ needs.changes.result == 'success' && needs.changes.outputs.skills-only == 'true' }}
+      VERSION_BUMP: >-
+        ${{ needs.changes.result == 'success' && needs.changes.outputs.version-bump == 'true' }}
     steps:
       - name: The skill tests and claims gate didn't pass
         if: always() && env.SKILLS_ONLY == 'true' && needs.skill-tests.result != 'success'
@@ -539,17 +561,40 @@ jobs:
         run: |
           echo "::error::skill-tests ended: $SKILL_TESTS"
           exit 1
+      # Here the build and the parts must have been skipped: any other end of theirs fails it.
+      - name: Only the version changed
+        if: always() && env.VERSION_BUMP == 'true'
+        env:
+          FMT_CLIPPY: ${{ needs.fmt-clippy.result }}
+          BUILD: ${{ needs.test-windows-build.result }}
+          PARTS: ${{ needs.test-windows-part.result }}
+        run: |
+          echo "This pull request only bumps the version, so its CI skips the Windows build and tests. Main runs them once it is merged (#4838)." >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          if [ "$FMT_CLIPPY" != success ]; then
+            echo "::error::fmt-clippy ended: $FMT_CLIPPY"
+            failed=1
+          fi
+          if [ "$BUILD" != skipped ]; then
+            echo "::error::test-windows-build, which a version bump skips, ended: $BUILD"
+            failed=1
+          fi
+          if [ "$PARTS" != skipped ]; then
+            echo "::error::test-windows-part, which a version bump skips, ended: $PARTS"
+            failed=1
+          fi
+          exit "$failed"
       - uses: actions/checkout@v7
-        if: env.SKILLS_ONLY != 'true'
+        if: env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
       - name: Download every part's results
-        if: env.SKILLS_ONLY != 'true'
+        if: env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         uses: actions/download-artifact@v8
         with:
           pattern: windows-tests-*
           path: target/windows-tests
       # Each part's log goes in the report's artifact, as the one job's log did.
       - name: The parts' logs
-        if: env.SKILLS_ONLY != 'true'
+        if: env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         run: |
           mkdir -p target/evidence/logs
           for part in 1 2 3 4 5; do
@@ -561,7 +606,7 @@ jobs:
       # With every part's results read, it saves each test's time (--save-times). The summary has
       # each part's time, and on main says when the slowest took over 80% of its timeout (#4336).
       - name: Evidence (gates, tests, claims)
-        if: env.SKILLS_ONLY != 'true'
+        if: env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         env:
           FMT: ${{ needs.fmt-clippy.outputs.fmt }}
           CLIPPY: ${{ needs.fmt-clippy.outputs.clippy }}
@@ -590,7 +635,7 @@ jobs:
       # A job it needs that didn't pass fails it too, though its results passed, and in a
       # cancelled run.
       - name: The jobs it needs
-        if: always() && env.SKILLS_ONLY != 'true'
+        if: always() && env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         env:
           FMT_CLIPPY: ${{ needs.fmt-clippy.result }}
           BUILD: ${{ needs.test-windows-build.result }}
@@ -611,7 +656,7 @@ jobs:
           fi
           exit "$failed"
       - name: Upload evidence report
-        if: always() && env.SKILLS_ONLY != 'true'
+        if: always() && env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: evidence-report-windows
@@ -622,7 +667,7 @@ jobs:
       # summary.md, not the whole report.md (the artifact): GitHub refuses a step summary over
       # 1024 KB, so it is cut at 1000 KB with a note, keeping a code block closed.
       - name: Evidence summary
-        if: always() && env.SKILLS_ONLY != 'true'
+        if: always() && env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         run: |
           summary=target/evidence/summary.md
           test -f "$summary"
