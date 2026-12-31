@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "CLI-TRUST-REMOVED-LIVE-4420",
+      "area": "security",
+      "claim": "proofkin peers remove, ignore and revoke take a peer off the running agent of the same profile: once the command says so, the agent has it off its allowlist (and ignored, after ignore and revoke), closes its connections and refuses it in plan checks, and its next save of the allowlist doesn't bring the peer back.",
+      "tests": [
+        "ui::a_peer_the_cli_takes_away_is_gone_from_the_running_boss_and_stays_gone",
+        "lib::agent::saved_changes::a_removed_peer_already_off_the_live_allowlist_is_still_disconnected",
+        "ui::missing_and_invalid_files_never_clear_the_running_boss"
+      ]
+    },
+    {
+      "id": "CLI-PEER-SETTINGS-LIVE-4420",
+      "area": "peers",
+      "claim": "proofkin peers machine-readings and peers github reach the running agent of the same profile, on and off, and its next save of the allowlist keeps them.",
+      "tests": [
+        "ui::readings_and_logins_set_by_the_cli_reach_the_running_boss_and_its_next_save_keeps_them"
+      ]
+    },
+    {
+      "id": "CLI-WORKERS-LIVE-4420",
+      "area": "workers",
+      "claim": "proofkin worker create puts the worker on its owner's running agent's allowlist, and worker remove and profile delete of a worker take it off that agent's allowlist and squads; the agent's next saves keep that. Where the owner has no squads file, deleting a worker makes none, takes the worker out of the squads the agent uses and leaves the agent the others, and a squad the command line creates next doesn't bring the worker back.",
+      "tests": [
+        "ui::workers_the_cli_creates_and_deletes_join_and_leave_the_running_boss"
+      ]
+    },
+    {
+      "id": "CLI-WORKER-FOLDERS-LIVE-4420",
+      "area": "workers",
+      "claim": "A running digital worker lets its owner use the folders that repo create --worker, repo connect, repo unlink, share remove, factory deploy and factory rollback leave it, without a restart, and the worker's next save keeps them. repo create, repo unlink and share remove say to restart a worker that doesn't answer.",
+      "tests": [
+        "new_repo::a_running_worker_takes_the_folders_the_cli_gives_and_takes_away",
+        "lib::repo_connect::a_running_worker_lets_its_owner_use_the_clone_without_a_restart",
+        "factory::a_running_factory_worker_lets_its_owner_use_the_folders_each_command_leaves_it"
+      ]
+    },
+    {
+      "id": "CLI-TRUST-ANSWER-4420",
+      "area": "peers",
+      "claim": "When the running agent refuses the change, as one from before #4420 does for a peer that is gone, peers machine-readings, github, revoke, remove and ignore, worker create and worker remove save it, say that a restart applies it and never say that the agent uses it.",
+      "tests": ["ui::the_cli_says_to_restart_an_agent_that_refuses_its_change"]
+    }
+  ]
+}

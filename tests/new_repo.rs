@@ -411,6 +411,93 @@ fn the_idea_flow_can_choose_a_repository_made_for_a_digital_worker() {
     );
 }
 
+/// `proofkin repo create --worker` and `repo unlink` beside the running worker (#4420): it lets
+/// its owner use the new folder at once, and no longer one the owner unlinked, and its next save
+/// of its allowlist keeps both. A worker that doesn't answer has to be restarted, and each
+/// command says so.
+#[test]
+fn a_running_worker_takes_the_folders_the_cli_gives_and_takes_away() {
+    with_fake_github(
+        "a_running_worker_takes_the_folders_the_cli_gives_and_takes_away",
+        async |dir| {
+            let owner = owner(dir);
+            for name in ["shop", "wiki"] {
+                let wanted = new_repo(name, Starter::Empty);
+                repo_new::create(&owner, &wanted, Access::WorkspaceWrite, None)
+                    .await
+                    .unwrap();
+            }
+            let spec = WorkerSpec {
+                name: "builder".into(),
+                folders: vec!["shop".into(), "wiki".into()],
+                ..WorkerSpec::default()
+            };
+            let addr = EndpointAddr::new(owner.identity().unwrap().public());
+            let created = workers::create(&owner, addr, &owner.trust().unwrap(), &spec).unwrap();
+            let builder = created.worker;
+            let _lock = builder.lock_instance().unwrap();
+            let mut config = AgentConfig::new("builder", builder.identity().unwrap());
+            config.network = Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            config.trust = builder.trust().unwrap();
+            config.pause_profile = Some(builder.clone());
+            let (agent, _events) = Agent::bind(config).await.unwrap();
+            agent.watch_peer_control_commands(builder.clone(), None);
+            let cli = async |args: &str| {
+                let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+                    .args(args.split_whitespace())
+                    .args(["--profile", "owner"])
+                    .env("PROOFKIN_HOME", dir)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .await
+                    .unwrap();
+                let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+                assert!(out.status.success(), "{args}: {said}");
+                said
+            };
+            // Which of these folders the worker lets its owner use, live and as saved.
+            let lets = || {
+                let of = |trust: proofkin::trust::TrustStore| {
+                    let entry = trust.get_by_name("owner").unwrap();
+                    ["shop", "wiki", "app", "site"]
+                        .into_iter()
+                        .filter(|folder| entry.shares.iter().any(|share| share == folder))
+                        .collect::<Vec<_>>()
+                };
+                let live = of(agent.trusted());
+                (live, of(builder.trust().unwrap()))
+            };
+            let both = |folders: &[&'static str]| (folders.to_vec(), folders.to_vec());
+            assert_eq!(lets(), both(&["shop", "wiki"]));
+
+            let said = cli("repo create app --worker builder --yes").await;
+            assert!(said.contains("next: start a flow on it"), "{said}");
+            assert_eq!(lets(), both(&["shop", "wiki", "app"]));
+            let entry = agent.trusted().get_by_name("owner").unwrap().clone();
+            assert_eq!(entry.access, Access::Full);
+
+            let said = cli("repo unlink shop").await;
+            assert!(!said.contains("restart"), "{said}");
+            assert_eq!(lets(), both(&["wiki", "app"]));
+
+            agent.set_peer_paused(&builder, "owner", true).unwrap();
+            assert_eq!(lets(), both(&["wiki", "app"]), "after the worker's save");
+
+            // Its lock is still held, but nothing answers.
+            agent.shutdown().await;
+            let said = cli("repo create site --worker builder --yes").await;
+            let restart = "next: restart builder so it lets you use the folder, then start a flow";
+            assert!(said.contains(restart), "{said}");
+            let said = cli("repo unlink wiki").await;
+            let restart = "builder is running and didn't confirm that it uses what you may do on \
+                           it now: restart it to apply that";
+            assert!(said.contains(restart), "{said}");
+            assert_eq!(lets().1, ["app", "site"]);
+        },
+    );
+}
+
 /// The owner's web UI page, on an agent of profile `owner` that checks other people's peers'
 /// GitHub access with `repo_access`, if given: its port and session token.
 async fn page(

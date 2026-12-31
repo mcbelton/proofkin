@@ -383,6 +383,18 @@ pub(super) fn print_followed(profile: &Profile, followed: &proofkin::workers::fo
     }
 }
 
+/// Has the running workers that lost a folder `profile` stopped sharing use what it may still do
+/// on them, and says which have to be restarted for that.
+pub(super) async fn print_restarts(
+    profile: &Profile,
+    followed: &proofkin::workers::follow::Followed,
+) {
+    let names = followed.changed.iter().map(|c| c.worker.as_str()).collect();
+    for note in proofkin::workers::restart_notes(profile, &names).await {
+        println!("{note}");
+    }
+}
+
 pub(super) async fn run_share(command: ShareCommand) -> Result<()> {
     use proofkin::shares::{parse_checks, parse_task_limit};
     use proofkin::workers::follow;
@@ -793,6 +805,7 @@ pub(super) async fn run_share(command: ShareCommand) -> Result<()> {
             })?;
             println!("profile '{}': stopped sharing '{name}'", profile.name);
             print_followed(&profile, &followed);
+            print_restarts(&profile, &followed).await;
         }
     }
     Ok(())

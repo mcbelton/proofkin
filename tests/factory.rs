@@ -17,7 +17,7 @@ use proofkin::mcp::McpServer;
 use proofkin::shares::{Share, ShareStore};
 use proofkin::skills::Skills;
 use proofkin::workers::{follow, take_off, worker_of};
-use proofkin::{Access, Profile, SecretKey};
+use proofkin::{Access, Agent, AgentConfig, Network, Profile, SecretKey};
 use serde_json::{Value, json};
 
 const EXE: &str = env!("CARGO_BIN_EXE_proofkin");
@@ -2316,6 +2316,72 @@ fn a_folder_its_owner_stops_sharing_goes_from_a_factory_agents_deployment() {
     assert_eq!(rep.record().folders, ["reports"]);
     let gone = ("notes", FolderHow::Removed, "no longer shared");
     rep.recorded("alice", &[gone]);
+}
+
+/// `factory deploy`, `factory rollback` and `share remove` beside the running worker (#4420): it
+/// lets its owner use the folders each command leaves it, at once and after its own next save of
+/// its allowlist. A worker that doesn't answer has to be restarted, and the command says so.
+#[test]
+fn a_running_factory_worker_lets_its_owner_use_the_folders_each_command_leaves_it() {
+    let rep = Deployed::new(Access::WorkspaceWrite, writes_with_tools());
+    let worker = rep.worker();
+    let _lock = worker.lock_instance().unwrap();
+    // Its agent runs on the runtime's threads while the commands block this one.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (agent, _events) = runtime.block_on(async {
+        let mut config = AgentConfig::new("rep", SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.trust = worker.trust().unwrap();
+        config.pause_profile = Some(worker.clone());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        agent.watch_peer_control_commands(worker.clone(), None);
+        (agent, events)
+    });
+    let saved = || {
+        worker
+            .trust()
+            .unwrap()
+            .get_by_name("alice")
+            .unwrap()
+            .clone()
+    };
+    let lets_use_notes = |what: &str| {
+        let live = agent.trusted().get_by_name("alice").unwrap().clone();
+        assert_eq!(live.shares, saved().shares, "{what}");
+        live.shares.iter().any(|share| share == "notes")
+    };
+    let restart = "rep is running and didn't confirm";
+    let run = |args: &[&str]| {
+        let out = rep
+            .home
+            .proofkin_ok(&[args, &["--profile", "alice"]].concat());
+        assert!(!out.contains(restart), "{out}");
+    };
+    assert!(lets_use_notes("before"));
+
+    rep.release_again();
+    let deploy = ["factory", "deploy", "rep", "--no-canary", "--folders"];
+    run(&[&deploy[..], &["reports"]].concat());
+    assert!(!lets_use_notes("deployed in reports only"));
+    run(&["factory", "rollback", "rep", "--reason", "it guesses"]);
+    lets_use_notes("rolled back");
+    run(&[&deploy[..], &["reports,notes"]].concat());
+    assert!(lets_use_notes("deployed in both again"));
+
+    run(&["share", "remove", "notes"]);
+    assert!(!lets_use_notes("no longer shared"));
+    {
+        let _in_runtime = runtime.enter();
+        agent.set_peer_paused(&worker, "alice", true).unwrap();
+    }
+    assert!(!lets_use_notes("after the worker's save"));
+
+    runtime.block_on(agent.shutdown());
+    let remove = ["share", "remove", "reports", "--profile", "alice"];
+    let out = rep.home.proofkin_ok(&remove);
+    assert!(out.contains(restart), "{out}");
+    assert!(!saved().shares.iter().any(|share| share == "reports"));
 }
 
 /// Its owner shares it with more access at the new path, which the worker doesn't get.

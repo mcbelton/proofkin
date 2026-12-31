@@ -906,7 +906,7 @@ pub(crate) async fn run_built_in_reporting(
     }
     if name == crate::spec::CHANGED {
         // It needs the commit its step started from, which only the step's runtime has.
-        return crate::changed_tests::run(dir, None, None, timeout, &[], progress).await;
+        return crate::changed_tests::run(dir, None, false, timeout, &[], progress).await;
     }
     if name == crate::spec::HOOKS {
         // So does hooks, which takes the hooks from that commit.
@@ -1087,7 +1087,10 @@ pub(crate) async fn run_check_baseline(
         dir,
         timeout,
         first_error_line,
-        &CheckOptions::default(),
+        &CheckOptions {
+            baseline: true,
+            ..Default::default()
+        },
         progress,
     )
     .await
@@ -1130,6 +1133,9 @@ pub(crate) struct CheckOptions {
     /// run (in its history and its result): no shell reads them, so words a model chose can
     /// be arguments.
     pub(crate) program: Option<Vec<String>>,
+    /// It runs on the commit the change started from, so how long its tests took isn't kept:
+    /// that commit doesn't have the tests the change adds.
+    pub(crate) baseline: bool,
 }
 
 /// [`run_check_in`] with `options`.
@@ -1236,19 +1242,36 @@ async fn run_check_with_output(
             let home = slots.ok().map(|slots| slots.home.as_path());
             // What antivirus uses while it runs, for the profile whose folder it runs in.
             let watch = crate::work_folders::antivirus::Watch::begin(home, dir).await;
+            // The folder's whole suite says how long its tests take (#4668). Check changed
+            // reads its own runs, which name their tests.
+            let suite = (options.program.is_none()
+                && !options.baseline
+                && crate::checks_mcp::runs_whole_suite(command))
+            .then(|| {
+                let (live, output) = crate::changed_tests::read_tests(options.live.clone());
+                let options = CheckOptions {
+                    env: options.env.clone(),
+                    live: Some(live),
+                    exclusive: options.exclusive,
+                    pid: options.pid.clone(),
+                    ..Default::default()
+                };
+                (options, output)
+            });
+            let options = suite.as_ref().map_or(options, |(options, _)| options);
+            let began = Instant::now();
             let check = async {
                 if name == crate::pulls::CLAIMS_CHECK
                     && options.program.is_none()
                     && claims_runs_tests(command)
                     && dir.join("Cargo.toml").is_file()
                 {
-                    return Box::pin(run_claims(command, dir, timeout, keep, options)).await;
+                    let claims = run_claims(command, dir, timeout, keep, options);
+                    return (Box::pin(claims).await, false);
                 }
-                run_check_command(name, command, dir, timeout, keep, options)
-                    .await
-                    .0
+                run_check_command(name, command, dir, timeout, keep, options).await
             };
-            let (mut result, overrun) = if slot.is_none() {
+            let ((mut result, timed_out), overrun) = if slot.is_none() {
                 history.watch_quick(check).await
             } else {
                 (check.await, None)
@@ -1261,6 +1284,17 @@ async fn run_check_with_output(
             }
             let waited = slot.and_then(|slot| slot.waited);
             history.record_result(&result, overrun).await;
+            if let (Some((options, output)), Some(home)) = (suite, home) {
+                let threads = crate::changed_tests::test_threads(&options.env);
+                // The reader ends once nothing can send it more lines.
+                drop(options);
+                let output = output.await.unwrap_or_default();
+                if timed_out || (result.exit_code.is_some() && result.stop_reason().is_none()) {
+                    let stopped = timed_out.then(|| began + timeout);
+                    let times = output.times(None, stopped, threads);
+                    crate::changed_tests::record_times(home, name, dir, times).await;
+                }
+            }
             (result, waited)
         }
         Err(e) => (

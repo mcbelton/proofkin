@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UPDATE-FIX-STATUS-NAMES-PASSED-4668",
+      "area": "pull-requests",
+      "claim": "After an update round's fix commit, the commit status and the report name only the checks that passed on this worker. A check changed that left its tests to the pull request's CI is said to be left there, not passed, and one the fix commit's round runs again isn't listed as left beforehand (issue #4668).",
+      "tests": [
+        "lib::agent::pull_rounds::an_update_rounds_fix_commit_names_only_the_checks_that_passed"
+      ]
+    }
+  ]
+}

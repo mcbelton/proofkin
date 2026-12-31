@@ -98,9 +98,12 @@ impl Inner {
             .await
             .map_err(failed)?;
         // The requester's entry as saved, then the folders, which tell it of its new one.
-        match profile.trust() {
-            Ok(saved) => self.trust.lock().unwrap().adopt(&saved, &peer),
-            Err(e) => eprintln!("could not reload the allowlist: {e:#}"),
+        {
+            let _edit = self.trust_edits.lock().unwrap();
+            match profile.trust() {
+                Ok(saved) => self.trust.lock().unwrap().adopt(&saved, &peer),
+                Err(e) => eprintln!("could not reload the allowlist: {e:#}"),
+            }
         }
         Agent { inner: self }.publish_shares(&profile);
         Ok(Some(linked))
