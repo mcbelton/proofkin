@@ -6165,9 +6165,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     }
 
     /// Ends a try of a round that a time limit stopped (#4664): `stop` says which and how long
-    /// it ran ([`AT_LIMIT`] or [`NEAR_TIMEOUT`]). Its model's session is over first. Then its
-    /// edits are kept for its next try, as those of any stopped try are, and its card and the
-    /// feed say how long it ran and which files it had changed.
+    /// it ran ([`AT_LIMIT`] or [`NEAR_TIMEOUT`]). Its edits are kept for its next try, as those
+    /// of any stopped try are, even if its step ends before this does. Its model's session gets
+    /// to stop, and its files to be listed, in part of the time its step has left. Then its card
+    /// and the feed say how long it ran and which files it had changed.
     async fn stopped_at_limit(
         &self,
         (id, task_id, round): (&EndpointId, u64, &str),
@@ -6178,13 +6179,31 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         (reached, ran): (&str, Duration),
     ) -> anyhow::Error {
         const NAMED: usize = 10;
+        let mut why = format!("{reached}{}", took_words(ran));
+        if let Some(here) = here {
+            here.limit_round(&why);
+        }
+        let half_left = || self.step_left(id, task_id).map(|left| left / 2);
         if let Some(reporter) = reporter {
-            reporter.stopped().await;
+            match half_left() {
+                Some(limit) => drop(reporter.stopped_within(limit).await),
+                None => reporter.stopped().await,
+            }
         }
         self.workspaces.end_session(&wt.path);
-        let files = match work {
-            PullTask::Conflicts(merge) => wt.resolved_files(merge).await,
-            PullTask::Ci(..) | PullTask::Fix(..) | PullTask::Reviews(..) => wt.left_files().await,
+        let listed = async {
+            match work {
+                PullTask::Conflicts(merge) => wt.resolved_files(merge).await,
+                PullTask::Ci(..) | PullTask::Fix(..) | PullTask::Reviews(..) => {
+                    wt.left_files().await
+                }
+            }
+        };
+        let files = match half_left() {
+            Some(limit) => crate::awake::timeout(limit, listed)
+                .await
+                .unwrap_or_else(|| Err(anyhow::anyhow!("its step has too little time left"))),
+            None => listed.await,
         };
         let files = files
             .inspect_err(|error| {
@@ -6194,7 +6213,6 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 );
             })
             .ok();
-        let mut why = format!("{reached}{}", took_words(ran));
         if let Some(files) = files.as_ref().filter(|files| !files.is_empty()) {
             let named = &files[..files.len().min(NAMED)];
             why += &format!(", having changed {}", conflicts_named(named));
@@ -6203,10 +6221,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
         }
         let why = crate::redact::redact(&why).0;
-        let text = kept_for_next_try(here, &why, files.map(|files| files.len()));
-        if let Some(here) = here.filter(|here| here.keeps_round()) {
-            here.limited
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+        let count = files.map(|files| files.len());
+        let text = kept_for_next_try(here, &why, count);
+        if let Some(here) = here.filter(|_| count == Some(0)) {
+            here.nothing_to_keep();
         }
         let said = format!("{round} · {text}");
         self.send_progress(
@@ -10279,6 +10297,70 @@ mod tests {
         assert_eq!(fx.file_in(&fixed.tree, "b2.txt"), "added\n");
         drop(wt);
         fx.agent.shutdown().await;
+    }
+
+    /// Issue #4664: a model session that doesn't stop never holds up a round that its step's
+    /// `timeout=` is about to end: the round says what it kept within the time left. Its edits
+    /// stay here even if its step ends while it still waits for the session.
+    #[tokio::test]
+    async fn a_session_that_does_not_stop_never_costs_a_round_near_its_timeout_its_edits() {
+        const LEFT: Duration = Duration::from_secs(8);
+        for cancelled in [false, true] {
+            let fx = TimingOut::new(Staller::new(0, true, None)).await;
+            let (wt, _) = fx.worktree().await;
+            std::fs::write(wt.path.join("a.txt"), "one\nrun 1\n").unwrap();
+            let inner = &fx.agent.inner;
+            let key = (fx.requester, 7);
+            let step = crate::agent::ServedTask {
+                cancel: None,
+                plan_step: true,
+                repair: false,
+                label: None,
+                awaiting_replay: None,
+                named: None,
+                branch: None,
+                sessions: Default::default(),
+                work: Default::default(),
+                checks_tool: None,
+                opening_warning: None,
+                conflicts: None,
+                log: None,
+                reporter: Default::default(),
+                time_left: None,
+            };
+            inner.served.lock().unwrap().running.insert(key, step);
+            let reporter = ActivityReporter::default();
+            reporter.stopping(tokio::spawn(std::future::pending()));
+            inner.hear_time_left(key, LEFT.as_secs(), 0);
+            let stopping = inner.stopped_at_limit(
+                (&key.0, key.1, TIMING_OUT_ROUND),
+                &wt,
+                PullTask::Ci(&fx.failures, None, &fx.head),
+                Some(&fx.asks),
+                Some(&reporter),
+                (NEAR_TIMEOUT, Duration::from_secs(60)),
+            );
+            let within = if cancelled {
+                Duration::from_millis(50)
+            } else {
+                LEFT
+            };
+            let ended = tokio::time::timeout(within, stopping).await;
+            assert_eq!(ended.is_err(), cancelled, "{ended:?}");
+            if let Ok(error) = ended {
+                let text = format!("{error:#}");
+                assert!(text.contains("the next try goes on from"), "{text}");
+                assert!(fx.card().contains(&text), "{}", fx.card());
+            }
+            drop(wt);
+            inner.keep_round_left(&fx.requester, 7, None);
+            let left = inner
+                .round_left(&fx.requester, &fx.opened.url)
+                .expect("it stays here");
+            assert!(left.patch.contains("+run 1"), "{}", left.patch);
+            inner.served.lock().unwrap().running.clear();
+            fx.agent.shutdown().await;
+        }
     }
 
     /// Issue #4476: a CI fix whose model provider's sign-in failed stops at once, with its

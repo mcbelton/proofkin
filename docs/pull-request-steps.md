@@ -1292,7 +1292,9 @@ ship after ok pr @alice:shop
     say. They tell it only for a test that a claim names, and a cancelled run tells nothing;
   - the pull request changes neither the test's own file nor anything that its file and module
     depend on, such as `Cargo.lock`. If the test timed out, a dependency that can't be told
-    doesn't matter, nor do files under `ui/` that a crate only embeds or mentions.
+    (such as what another program it runs reads) doesn't matter, nor do files that the crate's
+    code only mentions, as in `folder.join("evidence/claims")`, or files under `ui/` that it only
+    embeds. A changed file of another crate in the repository, such as a vendored one, does.
 
   For example, `ui::page_loads` passes on main and times out on a pull request that changes only
   `ui/app.js`. Once the workflow completes, the step re-runs its failed jobs once per head,

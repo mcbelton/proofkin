@@ -2,8 +2,9 @@
 //! of it: [`decide`] asks GitHub nothing. It says so only when every failed job's log names every
 //! failure, each of those tests passed on main's latest finished run of the same workflow, the
 //! change leaves alone the test's own file and all the test depends on ([`Graph`]). A test that
-//! timed out may depend on something that can't be told, or on changed files of `ui/` that the
-//! crate only embeds or mentions. Anything else it can't tell goes to the model.
+//! timed out may depend on something that can't be told, on changed files that the crate only
+//! mentions, or on those of `ui/` that it only embeds, but never on another crate that changed.
+//! Anything else it can't tell goes to the model.
 //! [`super::unrelated_rerun`] acts on it.
 
 use std::cell::OnceCell;
@@ -452,13 +453,13 @@ impl<'a> Packages<'a> {
         if let Some(file) = changed.iter().find(|f| self.for_every_test(graph, f)) {
             return Err(on(file));
         }
-        let unknown = match graph.depends_on(own, changed, timed_out) {
-            Ok(None) => self.another_crate(&graph.package, changed),
-            Ok(unknown) => unknown,
-            Err(file) => return Err(on(file)),
-        };
+        let unknown = graph.depends_on(own, changed, timed_out).map_err(on)?;
+        let other = self.another_crate(&graph.package, changed);
         // A timeout excuses what isn't known, never what is known to have changed.
-        match unknown.filter(|_| !timed_out) {
+        if timed_out {
+            return other.map_or(Ok(()), |file| Err(on(file)));
+        }
+        match unknown.or_else(|| Some(format!("{} is another crate's", other?))) {
             None => Ok(()),
             Some(what) => Err(Why::DependencyUnknown { test: test(), what }),
         }
@@ -496,13 +497,12 @@ impl<'a> Packages<'a> {
     }
 
     /// A changed file of another package, which this one may be built with.
-    fn another_crate(&self, package: &str, changed: &[String]) -> Option<String> {
-        let file = changed.iter().find(|file| {
+    fn another_crate<'c>(&self, package: &str, changed: &'c [String]) -> Option<&'c String> {
+        changed.iter().find(|file| {
             self.package_of(file).is_some_and(|other| {
                 other != package && (!inside(package, other) || file.ends_with(".rs"))
             })
-        })?;
-        Some(format!("{file} is another crate's"))
+        })
     }
 }
 
@@ -590,6 +590,10 @@ struct Module {
     unknown: Option<String>,
 }
 
+/// The most modules a [`Graph`] holds: files that each declare the next one twice double them at
+/// every level.
+const MAX_MODULES: usize = 4096;
+
 impl<'a> Graph<'a> {
     fn of(tree: &'a Tree<'a>, package: &str, manifest: &Manifest) -> Self {
         let mut targets = manifest.targets.clone();
@@ -609,14 +613,23 @@ impl<'a> Graph<'a> {
         };
         for target in 0..graph.targets.len() {
             let root = graph.targets[target].root.clone();
-            graph.add(target, Vec::new(), root, true);
+            graph.add(target, Vec::new(), root, true, &[]);
         }
         graph
     }
 
     /// Adds `file` as the module at `path` of `target`, and the modules it declares. `owner`
-    /// says those are in its own folder, not one named after it.
-    fn add(&mut self, target: usize, path: Vec<String>, file: String, owner: bool) -> usize {
+    /// says those are in its own folder, not one named after it. `above` has the files of the
+    /// modules it is in.
+    fn add(
+        &mut self,
+        target: usize,
+        path: Vec<String>,
+        file: String,
+        owner: bool,
+        above: &[String],
+    ) -> usize {
+        let above = [above, std::slice::from_ref(&file)].concat();
         let text = (self.tree.read)(&file);
         let mut unknown = text.is_none().then(|| format!("{file} can't be read"));
         let source = Source::of(&text.unwrap_or_default());
@@ -663,10 +676,14 @@ impl<'a> Graph<'a> {
                 found = true;
                 let name = std::slice::from_ref(name);
                 let path = [path.as_slice(), &module.scope, name].concat();
-                // A file that declares itself doesn't build.
-                if path.len() <= 32 {
-                    children.push(self.add(target, path, file, owner));
+                // Only a `cfg` that is off lets a file that declares itself build.
+                if above.contains(&file) || path.len() > 32 || self.modules.len() >= MAX_MODULES {
+                    self.unknown.get_or_insert_with(|| {
+                        format!("the modules in {file} are too many, or in themselves")
+                    });
+                    continue;
                 }
+                children.push(self.add(target, path, file, owner, &above));
             }
             if !found {
                 unknown.get_or_insert_with(|| format!("module {name} of {file} has no file"));
@@ -744,8 +761,10 @@ impl<'a> Graph<'a> {
     }
 
     /// Whether the test in module `own` depends on a file of `changed`: `Err` with that file, or
-    /// what can't be told of its dependencies, if anything. If it `timed_out`, changed files of
-    /// `ui/` that are only embedded or mentioned don't count.
+    /// what can't be told of its dependencies, if anything. If it `timed_out`, changed files that
+    /// are only mentioned don't count, nor do those of `ui/` that are only embedded. A path that
+    /// `join` is given is only mentioned too, unless it is in the test's own file: what it is
+    /// joined to can't be told, and a crate can join it to the folder of another repository.
     fn depends_on<'c>(
         &self,
         own: usize,
@@ -781,7 +800,7 @@ impl<'a> Graph<'a> {
                     return Err(file);
                 }
             }
-            let read = self.reads(module, changed, timed_out)?;
+            let read = self.reads(module, changed, timed_out, index == own)?;
             unknown = unknown.or_else(|| module.unknown.clone()).or(read);
             next.extend(&module.children);
             for (scope, path) in &source.paths {
@@ -804,11 +823,13 @@ impl<'a> Graph<'a> {
     }
 
     /// Whether `module` embeds or reads a file of `changed`, as [`Graph::depends_on`] says it.
+    /// `own` says that the test is in it.
     fn reads<'c>(
         &self,
         module: &Module,
         changed: &'c [String],
         timed_out: bool,
+        own: bool,
     ) -> Result<Option<String>, &'c String> {
         let file = &module.file;
         let mut unknown = module.source.unknown.map(|what| format!("{file} {what}"));
@@ -844,19 +865,14 @@ impl<'a> Graph<'a> {
                 Some(start) => within(f, &path).is_some_and(|rest| rest.starts_with(start)),
                 None => f == path || (folders && inside(f, &path)),
             };
-            // A text that nothing opens or joins may be no path at all.
+            // A text that nothing opens may be no path at all, or one in another folder.
             let guessed = matches!(
                 read.from,
-                From::Mentioned {
-                    opened: false,
-                    joined: false
-                }
+                From::Mentioned { opened: false, joined } if !(joined && own)
             );
             let excused = |f: &str| {
-                timed_out
-                    && (read.embedded || guessed)
-                    && !f.ends_with(".rs")
-                    && within(f, &self.package).is_some_and(|rest| rest.starts_with("ui/"))
+                let ui = || within(f, &self.package).is_some_and(|rest| rest.starts_with("ui/"));
+                timed_out && (guessed || (read.embedded && !f.ends_with(".rs") && ui()))
             };
             if let Some(file) = changed.iter().find(|f| covers(f) && !excused(f)) {
                 return Err(file);
@@ -1144,6 +1160,8 @@ struct Source {
 }
 
 const BY_COMPUTED_PATH: &str = "reads files by computed paths";
+const BY_ANOTHER_NAME: &str = "gives what reads files or runs programs another name";
+const BY_A_PROGRAM: &str = "runs another program, which can read any file";
 
 impl Source {
     fn of(text: &str) -> Self {
@@ -1153,6 +1171,8 @@ impl Source {
         let mut depth = 0usize;
         // The `path` attributes before the next item, and whether each is conditional.
         let mut files: Vec<(String, bool)> = Vec::new();
+        // What it calls by names that a glob import may give, and whether it has one.
+        let (mut called, mut globs) = (BTreeSet::new(), false);
         let mut at = 0;
         while at < code.0.len() {
             let scope = || {
@@ -1214,10 +1234,14 @@ impl Source {
                             continue;
                         }
                         ("use", _) if !code.is(at + 1, '<') => {
-                            let mut paths = Vec::new();
-                            at = code.used(at + 1, &[], &mut paths);
+                            let mut used = Used::default();
+                            at = code.used(at + 1, &[], &mut used);
+                            if used.hides_reads() {
+                                source.unknown = Some(BY_ANOTHER_NAME);
+                            }
+                            globs |= !used.globs.is_empty();
                             let scope = scope();
-                            let paths = paths.into_iter().map(|path| (scope.clone(), path));
+                            let paths = used.paths.into_iter().map(|path| (scope.clone(), path));
                             source.paths.extend(paths);
                             continue;
                         }
@@ -1250,11 +1274,15 @@ impl Source {
                         ("current_dir", _) if code.after_colons(at) => {
                             source.unknown = Some(BY_COMPUTED_PATH);
                         }
-                        (name, _)
-                            if code.opens(at, || source.imports_from_fs(name))
-                                && !code.told_path(at + 1) =>
-                        {
-                            source.unknown = Some(BY_COMPUTED_PATH);
+                        ("new", _) if code.runs_another(at) => {
+                            source.unknown = Some(BY_A_PROGRAM);
+                        }
+                        (name, _) if code.opens(at, || true) && !code.told_path(at + 1) => {
+                            if code.opens(at, || source.imports_from_fs(name)) {
+                                source.unknown = Some(BY_COMPUTED_PATH);
+                            } else {
+                                called.insert(name.to_owned());
+                            }
                         }
                         _ => {}
                     }
@@ -1271,6 +1299,9 @@ impl Source {
                 }
             }
             at += 1;
+        }
+        if globs && !called.is_subset(&source.functions) {
+            source.unknown = Some(BY_COMPUTED_PATH);
         }
         source
     }
@@ -1403,6 +1434,28 @@ enum Token {
 
 struct Code(Vec<Token>);
 
+/// The paths of a `use`.
+#[derive(Default)]
+struct Used {
+    /// Each path, without the name it is given or its `*`.
+    paths: Vec<Vec<String>>,
+    /// Those given another name.
+    renamed: Vec<Vec<String>>,
+    /// Those of a `*`.
+    globs: Vec<Vec<String>>,
+}
+
+impl Used {
+    /// Whether [`Code::opens`] or [`Code::runs_another`] can't tell a function it brings in by
+    /// its name.
+    fn hides_reads(&self) -> bool {
+        let last = |path: &[String], name: &str| path.last().is_some_and(|last| last == name);
+        (self.renamed.iter())
+            .any(|path| path.iter().any(|part| part == "fs") || last(path, "Command"))
+            || self.globs.iter().any(|path| last(path, "fs"))
+    }
+}
+
 impl Code {
     fn is(&self, at: usize, mark: char) -> bool {
         self.0.get(at) == Some(&Token::Mark(mark))
@@ -1487,6 +1540,17 @@ impl Code {
         }
     }
 
+    /// Whether the `new` at `at` is `Command`'s, for a program that isn't known to be the
+    /// crate's own binary ([`Source::text`] follows that one).
+    fn runs_another(&self, at: usize) -> bool {
+        let command = self.after_colons(at) && at >= 3 && self.word(at - 3) == Some("Command");
+        let own = |at: usize| {
+            self.text(at)
+                .is_some_and(|text| text.starts_with("CARGO_BIN_EXE_"))
+        };
+        command && !(self.is(at + 1, '(') && (at + 1..self.closing(at + 1)).any(own))
+    }
+
     /// Whether the first argument of the call whose bracket is at `open` says which file it is,
     /// or the folder it is in, so that [`Source::text`] or [`Code::in_package`] reads it.
     fn told_path(&self, open: usize) -> bool {
@@ -1528,8 +1592,8 @@ impl Code {
             || self.word(at - 1) == Some("unsafe")
     }
 
-    /// Adds the paths of the `use` tree at `at`, after `prefix`, to `paths`: gives its end.
-    fn used(&self, at: usize, prefix: &[String], paths: &mut Vec<Vec<String>>) -> usize {
+    /// Adds the paths of the `use` tree at `at`, after `prefix`, to `used`: gives its end.
+    fn used(&self, at: usize, prefix: &[String], used: &mut Used) -> usize {
         let mut path = prefix.to_vec();
         let mut at = at;
         loop {
@@ -1538,21 +1602,26 @@ impl Code {
             } else if self.is(at, '{') {
                 at += 1;
                 while at < self.0.len() && !self.is(at, '}') {
-                    at = self.used(at, &path, paths).max(at + 1);
+                    at = self.used(at, &path, used).max(at + 1);
                     if self.is(at, ',') {
                         at += 1;
                     }
                 }
                 return at + 1;
             } else if self.is(at, '*') {
+                used.globs.push(path.clone());
                 at += 1;
             } else if self.word(at) == Some("as") {
+                // `as _` only brings a trait's methods in.
+                if self.word(at + 1) != Some("_") {
+                    used.renamed.push(path.clone());
+                }
                 at += 2;
             } else if let Some(word) = self.word(at) {
                 path.push(word.to_owned());
                 at += 1;
             } else {
-                paths.push(path);
+                used.paths.push(path);
                 return at;
             }
         }
@@ -1943,6 +2012,69 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_test_does_not_depend_on_a_file_the_crate_only_mentions() {
+        let on = |line: &str, uses: &str| {
+            let plan = format!("pub fn plan() {{ {uses} }}");
+            let files = [
+                ("evidence/claims/x.json", ""),
+                (
+                    "tests/docs.rs",
+                    "use app::plan;\n#[test]\nfn links_work() {}\n",
+                ),
+                ("src/lib.rs", "pub mod plan;\n"),
+                ("src/plan.rs", plan.as_str()),
+            ];
+            let changed = ["evidence/claims/x.json", "tests/ui.rs"];
+            decided(&[log(&[line, EXIT])], Some(&passed()), &changed, &files)
+        };
+        let timed_out = "TIMEOUT [ 300.012s] app::docs links_work";
+        let failed = "FAIL [   0.412s] app::docs links_work";
+        let claims = depends("docs::links_work", "evidence/claims/x.json");
+        for uses in [
+            "format!(\"evidence/claims/{n}.json\\0\");",
+            "folder.join(\"evidence/claims\");",
+        ] {
+            let excused = unrelated("docs::links_work", true);
+            assert_eq!(on(timed_out, uses), excused, "{uses}");
+            assert_eq!(on(failed, uses), claims, "{uses}");
+        }
+        let names = "step(\"tests/ui.rs\");";
+        assert_eq!(on(timed_out, names), unrelated("docs::links_work", true));
+        assert_eq!(
+            on(failed, names),
+            depends("docs::links_work", "tests/ui.rs")
+        );
+        for uses in [
+            "std::fs::read_dir(\"evidence/claims\");",
+            "include_str!(\"../evidence/claims/x.json\");",
+            "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"evidence/claims\");",
+        ] {
+            assert_eq!(on(timed_out, uses), claims, "{uses}");
+        }
+    }
+
+    #[test]
+    fn a_timed_out_test_goes_to_the_model_when_the_change_edits_another_crate() {
+        let changed = "vendor/dep/src/lib.rs";
+        // What can't be told of the test doesn't hide it either.
+        for text in ["", "mod gone;"] {
+            let test = format!("{text}\n#[test]\nfn page_loads() {{}}\n");
+            let files = [
+                ("tests/ui.rs", test.as_str()),
+                ("vendor/dep/Cargo.toml", "[package]\nname = \"dep\"\n"),
+                (changed, ""),
+            ];
+            let on = |line| decided(&[log(&[line, EXIT])], Some(&passed()), &[changed], &files);
+            assert_eq!(on(TIMEOUT), depends("ui::page_loads", changed), "{text}");
+            let failed = on(FAIL);
+            assert!(
+                matches!(failed, Decision::Model(Why::DependencyUnknown { .. })),
+                "{text}: {failed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_test_every_line_says_timed_out_counts_as_timed_out() {
         let listed = "TEST FAILED            ui::page_loads";
         let ui = ["ui/app.js"];
@@ -2141,7 +2273,6 @@ mod tests {
 
     #[test]
     fn a_dependency_that_cannot_be_worked_out_goes_to_the_model_unless_the_test_timed_out() {
-        let crate_of_its_own = "vendor/dep/src/lib.rs";
         for (why, text) in [
             (
                 "a computed path",
@@ -2171,26 +2302,100 @@ mod tests {
             ("a computed embed", "const A: &str = include_str!($file);"),
             ("a module without a file", "mod gone;"),
             ("a script", "fn run() { node(\"ui/parts/one.js\"); }"),
-            ("another crate", ""),
+            (
+                "a program's own files",
+                "fn a() { Command::new(\"sh\").arg(\"-c\").arg(\"cat docs/guide.md\"); }",
+            ),
+            (
+                "programs run one by one",
+                "fn a() { programs.iter().map(std::process::Command::new); }",
+            ),
+            (
+                "a program under another name",
+                "use std::process::Command as Run;\nfn a() { Run::new(\"sh\"); }",
+            ),
+            (
+                "`fs` under another name",
+                "use std::fs as files;\nfn a() { files::read_to_string(guide()); }",
+            ),
+            (
+                "`fs` itself under another name",
+                "use std::{fs::{self as files}, io};\nfn a() { files::read(guide()); }",
+            ),
+            (
+                "a function of `fs` under another name",
+                "use std::fs::read_to_string as slurp;\nfn a() { slurp(guide()); }",
+            ),
+            (
+                "`File` under another name",
+                "use std::fs::File as F;\nfn a() { F::open(guide()); }",
+            ),
+            (
+                "all of `fs`",
+                "use std::fs::*;\nfn a() { read_to_string(guide()); }",
+            ),
+            (
+                "what another module may have of `fs`",
+                "use common::*;\nfn a() { read_to_string(guide()); }",
+            ),
         ] {
             let test = format!("{text}\n#[test]\nfn page_loads() {{}}\n");
-            let files = [
-                ("tests/ui.rs", test.as_str()),
-                ("vendor/dep/Cargo.toml", "[package]\nname = \"dep\"\n"),
-                (crate_of_its_own, ""),
-            ];
-            let changed = if text.is_empty() {
-                crate_of_its_own
-            } else {
-                "docs/guide.md"
-            };
-            let on = |line| decided(&[log(&[line, EXIT])], Some(&passed()), &[changed], &files);
+            let files = [("tests/ui.rs", test.as_str())];
+            let changed = ["docs/guide.md"];
+            let on = |line| decided(&[log(&[line, EXIT])], Some(&passed()), &changed, &files);
             assert!(
                 matches!(on(FAIL), Decision::Model(Why::DependencyUnknown { .. })),
                 "{why}: {:?}",
                 on(FAIL)
             );
             assert_eq!(on(TIMEOUT), unrelated("ui::page_loads", true), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_crates_own_binary_and_a_function_of_the_same_name_can_be_followed() {
+        for text in [
+            "fn a() { Command::new(env!(\"CARGO_BIN_EXE_app\")).arg(\"run\"); }",
+            "use common::*;\nfn a() { read(1); }\nfn read(n: u8) {}",
+            "use std::fmt::Write as _;\nuse std::io::Result as Done;",
+        ] {
+            let test = format!("{text}\n#[test]\nfn page_loads() {{}}\n");
+            let files = [("tests/ui.rs", test.as_str())];
+            let logs = [log(&[FAIL, EXIT])];
+            let decision = decided(&logs, Some(&passed()), &["docs/guide.md"], &files);
+            assert_eq!(decision, unrelated("ui::page_loads", false), "{text}");
+        }
+    }
+
+    #[test]
+    fn modules_in_themselves_or_too_many_end_and_go_to_the_model_unless_the_test_timed_out() {
+        let twice = |file: &str| {
+            let module = |name| format!("#[cfg(any())]\n#[path = \"{file}\"]\nmod {name};\n");
+            module("a") + &module("b")
+        };
+        let itself = vec![("src/lib.rs".to_owned(), twice("lib.rs"))];
+        let around = vec![
+            ("src/lib.rs".to_owned(), twice("one.rs")),
+            ("src/one.rs".to_owned(), twice("lib.rs")),
+        ];
+        // No file is in itself, but each level doubles the modules.
+        let mut doubled = vec![("src/lib.rs".to_owned(), twice("m0.rs"))];
+        doubled.extend((0..30).map(|n| (format!("src/m{n}.rs"), twice(&format!("m{}.rs", n + 1)))));
+        doubled.push(("src/m30.rs".to_owned(), String::new()));
+        for files in [itself, around, doubled] {
+            let files: Vec<(&str, &str)> = (files.iter())
+                .map(|(file, text)| (file.as_str(), text.as_str()))
+                .collect();
+            let on = |line| {
+                let logs = [log(&[line, EXIT])];
+                decided(&logs, Some(&passed()), &["docs/guide.md"], &files)
+            };
+            let failed = on(FAIL);
+            assert!(
+                matches!(failed, Decision::Model(Why::DependencyUnknown { .. })),
+                "{failed:?}"
+            );
+            assert_eq!(on(TIMEOUT), unrelated("ui::page_loads", true));
         }
     }
 

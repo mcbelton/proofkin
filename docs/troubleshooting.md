@@ -1422,7 +1422,9 @@ CI fix, as before. Check these, in the failed job's log and on main's runs:
 - The pull request changes the test's own file.
 - The pull request changes a file the test's file or its crate module depends on, or one that
   affects every test, such as `Cargo.lock`. That holds for a test that timed out too, except for
-  files under `ui/` that a crate only embeds or mentions.
+  files that the crate's code only mentions and files under `ui/` that it only embeds.
+- The pull request changes another crate of the repository, such as a vendored one, which the
+  test's crate may be built with. That holds for a test that timed out too.
 - The failure names no test, or something else failed in the job too, such as a build.
 - GitHub gave no log of the job or only part of it, didn't list all jobs of the failed run, or
   main's run has no evidence report.

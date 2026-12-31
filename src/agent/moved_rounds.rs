@@ -98,6 +98,21 @@ impl PullAsks {
         }
     }
 
+    /// A time limit stops the round's try (`why`, #4664): from now on what it changed is kept
+    /// ([`Self::keep_round`]), also here if its step ends before the try does.
+    pub(super) fn limit_round(&self, why: &str) {
+        self.keep_round(why);
+        self.limited.store(true, Ordering::SeqCst);
+    }
+
+    /// The try that [`Self::limit_round`] stopped had changed nothing: the next one starts over.
+    pub(super) fn nothing_to_keep(&self) {
+        if let Some(round) = self.round.lock().unwrap().as_mut() {
+            round.stopped = None;
+        }
+        self.limited.store(false, Ordering::SeqCst);
+    }
+
     /// Whether the round's stopped try handed its edits on to the next ([`Self::keep_round`]).
     pub(super) fn keeps_round(&self) -> bool {
         let round = self.round.lock().unwrap();
@@ -387,7 +402,7 @@ impl Inner {
 
     /// What is left of step `task_id`'s `timeout=`: none without one, or when its requester
     /// didn't say, as one on an older release doesn't.
-    fn step_left(&self, id: &EndpointId, task_id: u64) -> Option<Duration> {
+    pub(super) fn step_left(&self, id: &EndpointId, task_id: u64) -> Option<Duration> {
         let merges = self
             .pull_asks(id, task_id)
             .is_some_and(|asks| asks.merging.load(Ordering::SeqCst));
