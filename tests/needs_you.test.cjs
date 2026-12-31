@@ -260,6 +260,18 @@ const sections = {
     assert.equal(document.activeElement, $("#release-flow-list").querySelector('[data-release="app"]'));
   },
 
+  // The Rust flow test passes the cards of a release whose machine still has agents behind.
+  async releaseAgents() {
+    const releases = JSON.parse(process.argv[3]);
+    Object.assign(run("state"), { tasks: [], approvals: [], releases });
+    run("renderNeedsYou()");
+    const rows = [...$("#release-flows").querySelectorAll(".release-agents li")].map(words);
+    assert.equal(rows.length, 3);
+    for (const [i, label] of ["away: Away – ", "busy: Busy – ", "held: On hold – "].entries()) {
+      assert.ok(rows[i].startsWith(label) && rows[i].length > label.length, rows[i]);
+    }
+  },
+
   async releases() {
     const panel = $("#release-flows");
     assert.ok(panel?.hidden, "no card before setup");
@@ -314,6 +326,27 @@ const sections = {
     assert.ok(words(panel).includes(stop));
     assert.doesNotMatch(words(panel), /Needs you|On hold|so far/);
     assert.ok(strip.hidden);
+    // Released, it names the machine's agents still to upgrade, and why each waits.
+    const agent = (name, state, why = null) => ({ name, state, why });
+    const released = (list, more) => ({ ...app, version: "1.2.4", stage: "deployed", hold: null, held_ms: null,
+      agents: { version: "1.2.4", list }, ...more });
+    const list = [agent("ada", "busy", "it upgrades once it is idle"), agent("bob", "away", "not connected to the boss"),
+      agent("cy", "on_hold", "it doesn't let the boss upgrade it"), agent("dee", "upgraded")];
+    update([released(list)]);
+    assert.deepEqual([...panel.querySelectorAll(".release-agents li")].map(words), [
+      "ada: Busy – it upgrades once it is idle", "bob: Away – not connected to the boss",
+      "cy: On hold – it doesn't let the boss upgrade it"]);
+    assert.match(words(panel), /still to upgrade to v1\.2\.4.*Upgraded to v1\.2\.4: dee/);
+    assert.ok(strip.hidden, "they wait on no one");
+    update([released(list.map(({ name }) => agent(name, "upgraded")))]);
+    assert.equal(panel.querySelectorAll(".release-agents li").length, 0);
+    assert.match(words(panel), /Released.*Upgraded to v1\.2\.4: ada, bob, cy, dee/);
+    // Turned off with one still behind, nothing was stopped, so there is no time to show.
+    const off = "automatic releases are off, so the boss doesn't ask it";
+    update([released([agent("ada", "not_asked", off)], { enabled: false })]);
+    assert.ok(words(panel).includes("Released · automatic releases are off"), words(panel));
+    assert.ok(words(panel).includes(`ada: Not asked yet – ${off}`));
+    assert.doesNotMatch(words(panel), /stopped|null|undefined/);
     update([]);
     assert.ok(panel.hidden);
   },

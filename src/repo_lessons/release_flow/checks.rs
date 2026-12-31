@@ -1,5 +1,7 @@
 //! GitHub workflow names are not necessarily the job names in branch protection.
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::repo_fit::{CheckSource, RequiredCheck};
 
@@ -27,6 +29,8 @@ pub(super) struct Verdict {
     pub running: Vec<Value>,
     /// The required checks that never ran.
     pub missing: Vec<String>,
+    /// The workflows its owner named that haven't ended, each with how far it is.
+    pub waits: Vec<String>,
 }
 
 impl Verdict {
@@ -117,16 +121,56 @@ impl Verdict {
     }
 }
 
+/// The workflow's file. GitHub adds `@<ref>` to some.
+fn file(run: &Value) -> &str {
+    let path = run["path"].as_str().unwrap_or("");
+    path.split_once('@').map_or(path, |(file, _)| file)
+}
+
+/// Whether `name` is the workflow's name, or its file's.
+fn is_of(run: &Value, name: &str) -> bool {
+    let path = file(run);
+    run["name"]
+        .as_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        || path == name
+        || path.rsplit('/').next() == Some(name)
+}
+
+/// Whether the owner's `name` means the run's workflow: also its file's name without the
+/// extension, as GitHub gives a workflow's `run-name` as the run's name.
+pub(super) fn is_named(run: &Value, name: &str) -> bool {
+    let stem = file(run).rsplit('/').next().and_then(|file| {
+        file.strip_suffix(".yml")
+            .or_else(|| file.strip_suffix(".yaml"))
+    });
+    is_of(run, name) || stem == Some(name)
+}
+
 fn workflow<'a>(runs: &'a [Value], name: &str) -> Option<&'a Value> {
     runs.iter()
-        .filter(|run| {
-            let path = run["path"].as_str().unwrap_or("").split('@').next();
-            run["name"]
-                .as_str()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                || path.is_some_and(|p| p == name || p.rsplit('/').next() == Some(name))
-        })
+        .filter(|run| is_of(run, name))
         .max_by_key(|run| (run["id"].as_u64(), run["run_attempt"].as_u64()))
+}
+
+/// The latest attempt of the workflow the owner named `name`. Rerunning an older run makes that
+/// the latest one. Two workflows of the same name can't be told apart, so it answers one each.
+fn named<'a>(runs: &'a [Value], name: &str) -> Vec<&'a Value> {
+    let began = |run: &'a Value| {
+        (
+            run["run_started_at"].as_str(),
+            run["id"].as_u64(),
+            run["run_attempt"].as_u64(),
+        )
+    };
+    let mut latest: BTreeMap<&str, &Value> = BTreeMap::new();
+    for run in runs.iter().filter(|run| is_named(run, name)) {
+        let kept = latest.entry(file(run)).or_insert(run);
+        if began(run) > began(kept) {
+            *kept = run;
+        }
+    }
+    latest.into_values().collect()
 }
 
 /// Reads the required checks of commit `sha` of the default branch `branch`. `protection`: a
@@ -185,11 +229,18 @@ pub(super) async fn verdict(
         }
     } else {
         for name in &settings.workflows {
-            match workflow(&runs, name) {
-                Some(run) => {
-                    verdict.judge(run, run, name, sha, false);
+            let latest = named(&runs, name);
+            if latest.is_empty() {
+                verdict.missing.push(name.clone());
+                verdict.waits.push(format!("{name} (no run yet)"));
+            }
+            for run in latest {
+                if run["status"] != "completed" {
+                    let status = run["status"].as_str().unwrap_or("unknown status");
+                    let status = status.replace('_', " ");
+                    verdict.waits.push(format!("{name} ({status})"));
                 }
-                None => verdict.missing.push(name.clone()),
+                verdict.judge(run, run, name, sha, false);
             }
         }
     }

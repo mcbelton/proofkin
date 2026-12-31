@@ -22,6 +22,7 @@ use crate::repo_account::RepoRef;
 use crate::tracker::Api;
 use crate::upgrade::Version;
 
+pub(crate) mod agents;
 mod checks;
 mod deploy;
 mod paused;
@@ -56,6 +57,132 @@ pub(crate) enum Stage {
     Deployed,
 }
 
+/// One stage as [`Stage::step`] lists it.
+struct Step {
+    /// What a look at it waits for, as the status says it.
+    waits_for: &'static str,
+    writes: Writes,
+    next: Stage,
+    /// Where [`State::go_back`] returns to when what an earlier stage found no longer holds.
+    back: Option<Stage>,
+    /// A hold stays until the owner turns the flow off and on, but for one about the tag's
+    /// workflow. At the others each look tries again.
+    stays_held: bool,
+}
+
+/// What a stage writes outside the profile. Each write asks the permission's [`Gate`] first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    Nothing,
+    /// The bump's plan opens and merges its pull request by itself, so each look confirms the
+    /// gate, and the plan asks [`may_bump`].
+    BumpPlan,
+    Tag,
+    /// The release's title, notes and Latest.
+    Release,
+    /// The boss's own upgrade.
+    Install,
+}
+
+impl Stage {
+    /// The only list of the stages, in their order. [`State::advance`] and [`State::go_back`]
+    /// move by it, and [`tick`] says what each one does. Three things are apart from it:
+    ///
+    /// - A pause by hand or for a fix ([`paused`]) isn't a stage: it stops the flow where it is.
+    ///   By hand that can be any stage before the tag.
+    /// - After a fix ([`repairs`]) the release goes on at its stage, but with a newer commit of
+    ///   main at Checks. At Publish the next patch version takes its place instead, from Bump.
+    /// - A version that doesn't start or fails its check at Restart ([`deploy`]) isn't released:
+    ///   the boss goes back to the version before, and the flow to Trigger once that is fixed.
+    const fn step(self) -> Step {
+        match self {
+            Self::Trigger => Step {
+                waits_for: "its trigger",
+                writes: Writes::Nothing,
+                next: Self::Bump,
+                back: None,
+                stays_held: false,
+            },
+            Self::Bump => Step {
+                waits_for: "the version bump's plan to open its pull request",
+                writes: Writes::BumpPlan,
+                next: Self::Merge,
+                back: None,
+                stays_held: false,
+            },
+            Self::Merge => Step {
+                waits_for: "the bump's pull request to merge",
+                writes: Writes::BumpPlan,
+                next: Self::Checks,
+                back: None,
+                stays_held: false,
+            },
+            Self::Checks => Step {
+                waits_for: "the required workflows on the merge commit",
+                writes: Writes::Nothing,
+                next: Self::Ready,
+                back: None,
+                stays_held: false,
+            },
+            // The required workflows are looked at once more right before the tag.
+            Self::Ready => Step {
+                waits_for: "a last look at the required workflows before the tag",
+                writes: Writes::Tag,
+                next: Self::Publish,
+                back: Some(Self::Checks),
+                stays_held: false,
+            },
+            // It goes back when GitHub shows that the tag was never made. While it is held for
+            // the workflow its tag started, the looks go on ([`State::watches_tag`]): a re-run
+            // by hand or a fix can still let it go on.
+            Self::Publish => Step {
+                waits_for: "the tag's workflows and the release's assets",
+                writes: Writes::Release,
+                next: Self::Verify,
+                back: Some(Self::Checks),
+                stays_held: true,
+            },
+            // It makes the release's edit again only when that was lost.
+            Self::Verify => Step {
+                waits_for: "the published release to be what an upgrade finds",
+                writes: Writes::Release,
+                next: Self::Deploy,
+                back: None,
+                stays_held: true,
+            },
+            // A boss that already runs the version goes straight to Deployed, once it passed
+            // its check.
+            Self::Deploy => Step {
+                waits_for: "the boss to be idle, to upgrade itself",
+                writes: Writes::Install,
+                next: Self::Restart,
+                back: None,
+                stays_held: true,
+            },
+            // Until the new version passed its check, it doesn't count as released.
+            Self::Restart => Step {
+                waits_for: "the boss to run the new version and pass its check",
+                writes: Writes::Nothing,
+                next: Self::Deployed,
+                back: None,
+                stays_held: false,
+            },
+            Self::Deployed => Step {
+                waits_for: "GitHub to show it as the latest release",
+                writes: Writes::Nothing,
+                next: Self::Trigger,
+                back: None,
+                stays_held: false,
+            },
+        }
+    }
+
+    /// Between two releases nothing is under way.
+    fn under_way(self) -> bool {
+        !matches!(self, Self::Trigger | Self::Deployed)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct State {
     pub stage: Stage,
@@ -72,6 +199,9 @@ pub(crate) struct State {
     pub commit: Option<String>,
     pub hold: Option<String>,
     pub held_ms: Option<u64>,
+    /// The named workflows that haven't passed yet, each with how far it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    waiting: Vec<String>,
     /// The release of a protected repository under way may not go on (#4742): its owner took
     /// the permission back, or GitHub answers with another repository, name or role than it
     /// needs. `hold` says so and what was already done, also while automatic releases are off.
@@ -152,6 +282,17 @@ pub(crate) trait Boss: Sync {
     async fn check(&self, repo: &Repo) -> Result<()>;
     /// Installs `to` in place of `from` once the boss is idle, and restarts it.
     async fn go_back(&self, from: Version, to: Version) -> Result<()>;
+    /// The other agents on the boss's machine: how each stands to the boss's `version`, going
+    /// by what happened since `since_ms`. Those of the IDs `tracked` were on it: they still are
+    /// while they are away or don't say where they run.
+    fn machine_agents(
+        &self,
+        version: Version,
+        since_ms: u64,
+        tracked: &[&str],
+    ) -> Vec<agents::Seen>;
+    /// Asks an agent to upgrade to the boss's version, once it is idle.
+    fn upgrade_agent(&self, id: &str) -> Result<()>;
 }
 
 pub(crate) fn read(profile: &Profile, repo: &Repo) -> Result<Option<State>> {
@@ -270,7 +411,7 @@ pub(crate) fn may_bump(profile: &Profile, host: &str, slug: &str) -> Result<()> 
             if flow.stopped {
                 bail!(flow.hold.unwrap_or_else(|| protected(slug)));
             }
-            under_way |= !matches!(flow.stage, Stage::Trigger | Stage::Deployed);
+            under_way |= flow.stage.under_way();
         }
     }
     let gate = Gate::find(profile, host, slug)?;
@@ -284,34 +425,66 @@ pub(crate) fn may_bump(profile: &Profile, host: &str, slug: &str) -> Result<()> 
 }
 
 /// The live snapshot needs the hold and its destination, not a copy of the plan. A release its
-/// owner stopped stays, not `enabled`, so that its card says what was done.
+/// owner stopped stays, not `enabled`, so that its card says what was done. So does one whose
+/// machine still has agents to upgrade: then without a hold, as nothing goes on.
 pub(crate) fn cards(profile: &Profile) -> Result<Vec<Value>> {
     let mut cards = Vec::new();
     for repo in RepoStore::load(&profile.repos_path())?.repos {
         let store = Store::read(&profile.dir, &repo)?;
+        let agents = store.release_agents;
         if let Some(s) = store.release_flow
-            && (store.release_auto.enabled || s.stopped)
+            && (store.release_auto.enabled
+                || s.stopped
+                || agents.as_ref().is_some_and(agents::Agents::behind))
         {
-            let pause = s.pause_fields(&repo);
-            let (hold, held_ms) = match s.setup {
-                // Paused for a fix too: the boss can't see on GitHub that the fix is in.
-                Some(setup) if !s.stopped => (Some(setup.why), Some(setup.since_ms)),
-                _ if s.pauses.for_fix.is_some() && !s.stopped => (None, None),
-                _ => (s.hold, s.held_ms),
-            };
+            let mut s = s;
+            // Only its agents are shown: nothing goes on with the release itself.
+            if !store.release_auto.enabled && !s.stopped {
+                s.setup = None;
+                s.hold = None;
+                s.held_ms = None;
+                s.waiting.clear();
+                s.pauses = paused::Pauses::default();
+            }
+            let (hold, held_ms) = s.shown_hold();
             let mut card = json!({
                 "folder":repo.name, "repo":repo.slug, "enabled":store.release_auto.enabled,
                 "stage":s.stage, "entered_ms":s.entered_ms,
                 "version":s.version, "plan_id":s.plan_id, "run":s.run, "pull_request":s.pull_request,
-                "commit":s.commit, "hold":hold, "held_ms":held_ms,
+                "commit":s.commit, "hold":hold, "held_ms":held_ms, "waiting":s.shown_waiting(),
+                "agents":agents.as_ref().map(agents::Agents::card),
             });
-            if let (Value::Object(card), Value::Object(pause)) = (&mut card, pause) {
+            if let (Value::Object(card), Value::Object(pause)) = (&mut card, s.pause_fields(&repo))
+            {
                 card.extend(pause);
             }
             cards.push(card);
         }
     }
     Ok(cards)
+}
+
+/// Where the release of `repo` is, what it waits for, and how the upgrade of each agent on the
+/// boss's machine to its last release stands, in a line. None without a card.
+pub(crate) fn status(profile: &Profile, repo: &Repo) -> Result<Option<String>> {
+    let store = Store::read(&profile.dir, repo)?;
+    let enabled = store.release_auto.enabled;
+    let agents = store.release_agents;
+    let behind = agents.as_ref().is_some_and(agents::Agents::behind);
+    let agents = agents.and_then(|agents| agents.line());
+    let Some(state) = store.release_flow.filter(|s| enabled || s.stopped) else {
+        let agents = agents.filter(|_| behind);
+        return Ok(agents.map(|agents| format!("automatic releases are off; {agents}")));
+    };
+    let version = state
+        .version
+        .as_ref()
+        .map_or_else(String::new, |version| format!("v{version}, "));
+    let stage = serde_json::to_value(state.stage)?;
+    let stage = stage.as_str().context("a stage without a name")?;
+    let why = state.why();
+    let agents = agents.map_or_else(String::new, |agents| format!("; {agents}"));
+    Ok(Some(format!("{version}stage {stage}, {why}{agents}")))
 }
 
 impl State {
@@ -331,6 +504,7 @@ impl State {
             commit: None,
             hold: None,
             held_ms: None,
+            waiting: Vec::new(),
             stopped: false,
             publication: None,
             abandoned: false,
@@ -371,6 +545,7 @@ impl State {
         self.entered_ms = now_ms();
         self.hold = None;
         self.held_ms = None;
+        self.waiting.clear();
         self.stopped = false;
         self.abandoned = false;
     }
@@ -379,10 +554,7 @@ impl State {
     /// by the store alone, also while the release is paused. So each look checks for it that
     /// GitHub still answers with the repository its owner allowed.
     fn bumping(&self) -> bool {
-        match self.stage {
-            Stage::Bump => !self.drafting,
-            stage => stage == Stage::Merge,
-        }
+        self.stage.step().writes == Writes::BumpPlan && !self.drafting
     }
 
     /// Takes in what [`Gate::confirm`] said of a paused release's bump. A clear refusal stops it
@@ -412,10 +584,83 @@ impl State {
         }
     }
 
+    /// The boss runs the version: its set counts as released, and the other agents on its
+    /// machine follow. Neither waits for the other, and a replay after a restart does neither
+    /// again.
+    fn deployed(&self, profile: &Profile, repo: &Repo, boss: &dyn Boss) -> Result<()> {
+        let version = self.version.as_deref();
+        let version = version.context("missing release version")?;
+        scheduler::deployed(profile, repo, &self.backlog_set, version)?;
+        agents::begin(profile, repo, version, boss)
+    }
+
+    fn advance(&mut self) {
+        self.enter(self.stage.step().next);
+    }
+
+    /// Stays where it is at a stage without a way back.
+    fn go_back(&mut self) {
+        if let Some(stage) = self.stage.step().back {
+            self.enter(stage);
+        }
+    }
+
+    /// Why it can't go on, and since when: that GitHub can't be asked at all comes first, also
+    /// while it is paused for a fix, as the boss can't see then that the fix is in. Else a pause
+    /// for a fix is no hold.
+    fn shown_hold(&self) -> (Option<&str>, Option<u64>) {
+        match self.setup.as_ref().filter(|_| !self.stopped) {
+            Some(setup) => (Some(&setup.why), Some(setup.since_ms)),
+            None if self.pauses.for_fix.is_some() && !self.stopped => (None, None),
+            None => (self.hold.as_deref(), self.held_ms),
+        }
+    }
+
+    /// The workflows it waits for: none while a hold or a pause keeps it from going on.
+    fn shown_waiting(&self) -> &[String] {
+        let paused = self.pauses.by_hand.is_some() || self.pauses.for_fix.is_some();
+        if paused || self.shown_hold().0.is_some() {
+            return &[];
+        }
+        &self.waiting
+    }
+
+    /// What it waits for, as the status says it: its hold and its pauses come before its stage.
+    fn why(&self) -> String {
+        let mut why = Vec::new();
+        if let Some(paused) = &self.pauses.by_hand {
+            why.push(format!(
+                "paused by hand by {} from {}",
+                paused.by, paused.from
+            ));
+        }
+        if let Some(hold) = self.shown_hold().0 {
+            why.push(format!("on hold: {hold}"));
+        }
+        if let Some(fix) = self.pauses.for_fix.as_ref().filter(|_| !self.stopped) {
+            why.push(format!(
+                "paused while this is being fixed: {}; it waits for {}",
+                fix.what, fix.waits_for
+            ));
+        }
+        if !why.is_empty() {
+            return why.join("; ");
+        }
+        let waiting = self.shown_waiting();
+        if let Some(again) = &self.pauses.check_again {
+            return format!("waits for its failed check to run again: {}", again.what);
+        }
+        match self.pauses.repair.waits_for() {
+            Some(repair) => format!("waits for {repair}"),
+            None if waiting.is_empty() => format!("waits for {}", self.stage.step().waits_for),
+            None => format!("waits for {}", waiting.join(", ")),
+        }
+    }
+
     /// Its owner took back the permission to release `slug`: says so, and what was already
     /// done, unless no release is under way.
     pub(super) fn stop(&mut self, slug: &str) {
-        if self.stopped || matches!(self.stage, Stage::Trigger | Stage::Deployed) {
+        if self.stopped || !self.stage.under_way() {
             return;
         }
         let before = self
@@ -465,7 +710,7 @@ impl State {
     /// Only the owner re-arms a failed publication. A tag or release edit is then made
     /// again only when GitHub shows that it never happened; an install never is.
     pub(super) fn resume_publication(&mut self) {
-        if self.stopped || matches!(self.stage, Stage::Publish | Stage::Verify | Stage::Deploy) {
+        if self.stopped || self.stage.step().stays_held {
             self.hold = None;
             self.held_ms = None;
             self.stopped = false;
@@ -546,7 +791,7 @@ impl State {
             self.version = Some(last.next_patch()?.to_string());
             self.since = Some(notes.since);
             self.branch = Some(notes.branch);
-            self.enter(Stage::Bump);
+            self.advance();
         }
         Ok(())
     }
@@ -667,7 +912,7 @@ impl State {
                     repo.slug
                 );
                 self.pull_request = Some(pull);
-                self.enter(Stage::Merge);
+                self.advance();
             }
         } else {
             self.abandoned = self.plan_id.is_some() || self.submitting;
@@ -752,7 +997,7 @@ impl State {
                     self.backlog_set = covered;
                 }
             }
-            self.enter(Stage::Checks);
+            self.advance();
             self.pauses.check_again = None;
             self.pauses.failed_jobs_rerun = false;
             self.pauses.repair.over();
@@ -845,10 +1090,20 @@ async fn look(
     }
     let result = match state.stage {
         _ if confirmed.is_err() => confirmed,
+        // Only the owner re-arms these, except while the tag's workflow itself is watched. One
+        // held before its installation ends too once the owner upgraded the boss by hand.
+        stage
+            if stage.step().stays_held
+                && state.hold.is_some()
+                && !state.watches_tag()
+                && !(stage == Stage::Deploy && matches!(state.runs_on(repo, boss), Ok(true))) =>
+        {
+            return Ok(());
+        }
         Stage::Trigger | Stage::Deployed => {
             if state.stage == Stage::Deployed {
                 // Replay the acknowledgement if the boss stopped between the two saves.
-                scheduler::deployed(profile, repo, &state.backlog_set)?;
+                state.deployed(profile, repo, boss)?;
             } else {
                 state.backlog_set = scheduler::pending_set(profile, repo)?;
             }
@@ -891,12 +1146,6 @@ async fn look(
                 merged => merged.map(|_| ()),
             }
         }
-        // Only the owner re-arms these, except while the tag's workflow itself is watched.
-        Stage::Publish | Stage::Verify | Stage::Deploy
-            if state.hold.is_some() && !state.watches_tag() =>
-        {
-            return Ok(());
-        }
         Stage::Checks | Stage::Ready | Stage::Publish => {
             let looked = if state.stage == Stage::Publish {
                 repairs.tag(&mut state, &mut reserve).await
@@ -912,7 +1161,7 @@ async fn look(
                     state.tag(github, &gate, repo, reserve).await
                 }
                 Ok(Main::Passed) => {
-                    state.enter(Stage::Ready);
+                    state.advance();
                     Ok(())
                 }
                 Ok(Main::Failed(failed)) => {
@@ -922,17 +1171,21 @@ async fn look(
                     return paused::pause_for_fix(profile, repo, &me, failed);
                 }
                 // What held it isn't settled until the checks that run now pass.
-                Ok(Main::Waits) if state.hold.is_some() => {
+                Ok(Main::Waits(_)) if state.hold.is_some() => {
                     if before.as_ref() != Some(&state) {
                         save(&repairs, &gate, &settings, &before, &state, false)?;
                     }
                     return Ok(());
                 }
-                Ok(Main::Waits) => Ok(()),
+                Ok(Main::Waits(workflows)) => {
+                    state.waiting = workflows;
+                    Ok(())
+                }
                 Err(error) => {
                     if state.stage == Stage::Ready {
-                        state.enter(Stage::Checks);
+                        state.go_back();
                     }
+                    state.waiting.clear();
                     Err(error)
                 }
             }
@@ -978,7 +1231,7 @@ async fn look(
             save(&repairs, &gate, &settings, &before, &state, true)?;
         }
         if state.stage == Stage::Deployed {
-            scheduler::deployed(profile, repo, &state.backlog_set)?;
+            state.deployed(profile, repo, boss)?;
         }
     }
     Ok(())

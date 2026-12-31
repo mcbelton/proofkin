@@ -1885,10 +1885,14 @@ default branch's newest commit that still has the version and passes every requi
 [The checks on the merge commit](releases.md#the-checks-on-the-merge-commit). A missing run
 waits up to 90 minutes, then holds the release; unreadable or empty branch requirements
 hold it until you fix access or choose workflows. Skipped and neutral checks pass branch
-protection, but not a workflow you named.
+protection, but not a workflow you named: its latest attempt on that commit must succeed.
+`release auto` shows the release's stage and
+[the named workflows it still waits for](releases.md#the-checks-on-the-merge-commit).
 
 When the release is **ready**, the boss refreshes `release notes` through the bump,
-including pull requests merged while the plan ran. It uses the same CI, UX and tag
+including pull requests merged while the plan ran. If you
+[prepared notes for that version](releases.md#preparing-the-notes), it uses those, then lists
+the pull requests they don't name. It uses the same CI, UX and tag
 checks as `release publish` below, tagging the bump's merge commit, or the one chosen after
 a fix, even if the branch has moved on. It never moves or adopts an existing tag.
 
@@ -1912,22 +1916,28 @@ goes to **Needs you**. See
 **Deploy.** Only a release build of the boss can upgrade itself, and only for the
 GitHub repository that built it. When idle it checks its upgrade pin and that its
 configured release source has the verified files, installs the exact version and restarts. The running boss must report
-that version and pass its check before the release counts as deployed. If the version doesn't
-start or fails its check, the boss goes back to the last one that ran, doesn't install the
-failed one again and leaves the fix to a `P0` issue
+that version, or a newer one, and pass its check before the release counts as deployed. If the
+version doesn't start or fails its check, the boss goes back to the last one that ran, doesn't
+install the failed one again and leaves the fix to a `P0` issue
 ([more](releases.md#when-the-new-version-doesnt-work)). If the installation itself fails,
-finish it manually; the boss won't install twice. With `proofkin plans upgrade-peers on`,
-older peers that allow the boss to upgrade them follow it when idle, as described in
-[Automatic peer upgrades](plans.md). The release flow doesn't change those permissions.
+finish it manually; the boss won't install twice. Once the version passed its check, the boss
+asks the other agents on its machine that allow it to upgrade too, without waiting for them
+([more](releases.md#the-other-agents-on-the-machine)). With `proofkin plans upgrade-peers on`,
+older peers on other machines that allow the boss to upgrade them follow it when idle, as
+described in [Automatic peer upgrades](plans.md). The release flow doesn't change those
+permissions.
 
 `GET /api/repos/{name}/release` returns the saved stage (`trigger`, `bump`, `merge`,
 `checks`, `ready`, `publish`, `verify`, `deploy`, `restart` or `deployed`),
 `entered_ms`, `version`, `plan`, `plan_id`, `run`, `pull_request`,
-`commit`, `hold` and `held_ms`, with `setup` while the boss can't sign in to GitHub and
-`paused` once the release was paused or repaired, or `null` before setup. `GET /api/state` includes
-`releases` summaries for enabled repositories, with
-[what each says about a pause](releases.md#pausing-from-the-web-api); `release-flows` events
-update them.
+`commit`, `hold` and `held_ms`, with `waiting` (the named workflows that haven't passed yet,
+each with how far it is) while there are some, `setup` while the boss can't sign in to GitHub
+and `paused` once the release was paused or repaired, or `null` before setup. `GET /api/state`
+includes `releases` summaries for enabled repositories, and for those with an agent still to
+upgrade, with [what each says about a pause](releases.md#pausing-from-the-web-api);
+`release-flows` events update them. A summary's `agents` is `null` or has the `version` and a
+`list` of the machine's other agents, each with its `name`, `state` (`not_asked`, `away`,
+`busy`, `on_hold`, `upgrading` or `upgraded`) and `why`.
 A restart follows the saved plan, pull request, checks, tag or deployment without
 starting over. If a draft was interrupted before it was saved, the boss holds instead
 of asking the model again. Turn the flow off and back on to retry that draft.
@@ -1951,6 +1961,9 @@ proofkin release notes --profile boss                                   # the tr
 proofkin release notes --repo acme/shop --since v1.2.0 --profile boss
 proofkin release notes --json --profile boss > notes.json
 ```
+
+`proofkin release notes set`, `show` and `clear` are for the notes you write yourself for an
+automatic release: see [Preparing the notes](releases.md#preparing-the-notes).
 
 The built-in `release` playbook turns that list into a release of the tracked repository.
 Save the list as knowledge first (the topic `release-changes`, or the one you give as

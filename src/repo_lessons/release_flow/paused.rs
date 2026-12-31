@@ -444,6 +444,7 @@ pub(crate) fn pause_for_fix(
             .map_or_else(now_ms, |fix| fix.since_ms);
         flow.hold = None;
         flow.held_ms = None;
+        flow.waiting.clear();
         flow.pauses.for_fix = Some(ForFix {
             stage: flow.stage,
             what: clean(&failed.what),

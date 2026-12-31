@@ -31,7 +31,8 @@ pub enum Trigger {
 pub struct Settings {
     pub enabled: bool,
     pub trigger: Trigger,
-    /// Empty means follow the default branch's protection rules, not skip checks.
+    /// The workflows whose latest attempt has to pass on a release's merge commit. Empty means
+    /// follow the default branch's protection rules, not skip checks.
     pub workflows: Vec<String>,
 }
 
@@ -134,6 +135,12 @@ pub fn check_pause(profile: &Profile, repo: &Repo, what: &str) -> Result<()> {
         owners_own(&format!("{what} a release of a protected repository"))?;
     }
     Ok(())
+}
+
+/// Where the automatic release of `repo` is and what it waits for, as the command shows it:
+/// nothing while its releases are off, unless one stopped midway.
+pub fn status(profile: &Profile, repo: &Repo) -> Result<Option<String>> {
+    super::release_flow::status(profile, repo)
 }
 
 /// The settings as the command and the web UI show them.

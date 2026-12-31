@@ -472,6 +472,9 @@ impl Prepared {
     }
 }
 
+const RELEASES_A_PAGE: usize = 30;
+const MOST_RELEASE_PAGES: usize = 100;
+
 /// A tag just made.
 pub(crate) struct Tagged<'a> {
     api: &'a dyn GitHub,
@@ -518,21 +521,30 @@ impl Tagged<'_> {
     /// The tag's release, published or a draft: none when GitHub has none.
     pub(crate) async fn release_if_any(&self) -> Result<Option<(u64, Value)>> {
         let (api, repo, tag) = (self.api, self.repo, self.tag);
-        let releases = api
-            .rest("GET", &format!("repos/{repo}/releases?per_page=30"), None)
-            .await?;
-        let release = releases
-            .as_array()
-            .with_context(|| format!("GitHub didn't list the releases of {repo}"))?
-            .iter()
-            .find(|r| r["tag_name"].as_str() == Some(tag));
-        let Some(release) = release else {
-            return Ok(None);
-        };
-        let id = release["id"]
-            .as_u64()
-            .with_context(|| format!("GitHub didn't identify release {tag}"))?;
-        Ok(Some((id, release.clone())))
+        // GitHub finds no draft by its tag, so this reads the list until its end.
+        for page in 1..=MOST_RELEASE_PAGES {
+            let mut path = format!("repos/{repo}/releases?per_page={RELEASES_A_PAGE}");
+            if page > 1 {
+                path.push_str(&format!("&page={page}"));
+            }
+            let releases = api.rest("GET", &path, None).await?;
+            let releases = releases
+                .as_array()
+                .with_context(|| format!("GitHub didn't list the releases of {repo}"))?;
+            let release = releases
+                .iter()
+                .find(|r| r["tag_name"].as_str() == Some(tag));
+            if let Some(release) = release {
+                let id = release["id"]
+                    .as_u64()
+                    .with_context(|| format!("GitHub didn't identify release {tag}"))?;
+                return Ok(Some((id, release.clone())));
+            }
+            if releases.len() < RELEASES_A_PAGE {
+                return Ok(None);
+            }
+        }
+        bail!("{repo} has too many releases to say whether {tag} has one")
     }
 
     /// Takes back that release `id` of the tag was published. Its text stays.
@@ -1443,6 +1455,37 @@ mod tests {
                 "published Shop v1.3.0 as the latest release: https://github.com/acme/shop/releases/tag/v1.3.0",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_tags_release_is_looked_for_on_every_page_before_it_counts_as_absent() {
+        const FIRST: &str = "GET repos/acme/shop/releases?per_page=30";
+        const SECOND: &str = "GET repos/acme/shop/releases?per_page=30&page=2";
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let gate = Gate::find(&profile, "github.com", "acme/shop").unwrap();
+        for (tag, id) in [("v1.3.0", Some(7)), ("v1.4.0", None)] {
+            let github = Fake::new(
+                |query, _| panic!("unexpected {query}"),
+                |call, _| match call {
+                    FIRST => (100..130)
+                        .map(|id| json!({ "id": id, "tag_name": format!("v2.0.{id}") }))
+                        .collect(),
+                    SECOND => release(&[]),
+                    other => panic!("unexpected {other}"),
+                },
+            );
+            let tagged = Tagged {
+                api: &github,
+                gate: &gate,
+                repo: "acme/shop",
+                tag,
+                commit: HEAD,
+            };
+            let found = tagged.release_if_any().await.unwrap();
+            assert_eq!(found.map(|(id, _)| id), id);
+            assert_eq!(github.calls(), [FIRST, SECOND]);
+        }
     }
 
     #[tokio::test]

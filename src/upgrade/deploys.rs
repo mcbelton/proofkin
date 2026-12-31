@@ -22,6 +22,8 @@ use crate::store::{FileLock, write_atomic_private};
 pub const STARTS: u32 = 3;
 /// How long a version may take to start.
 pub const START_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// How long a version whose check never comes keeps other agents from being asked to follow it.
+const CHECK_LIMIT: Duration = Duration::from_secs(60 * 60);
 const POLL: Duration = Duration::from_millis(500);
 /// How long [`watch`] waits after it couldn't put a version back, at first and at most.
 pub(super) const TRY_AGAIN: Duration = Duration::from_secs(5);
@@ -157,6 +159,23 @@ pub(crate) fn try_version(profile: &Profile, version: Version, before: Version) 
 
 pub fn trying(profile: &Profile) -> Result<Option<Trying>> {
     Ok(read(root(profile)?)?.trying.remove(&profile.name))
+}
+
+/// Whether a release deployed `running`, the version that runs, and it hasn't passed its check
+/// yet: no other agent is to follow it.
+pub(crate) fn unchecked(profile: &Profile, running: Version) -> Result<bool> {
+    Ok(trying(profile)?.is_some_and(|trying| trying.version == running))
+}
+
+/// [`unchecked`], for the requests a boss makes apart from a release. Nothing checks the version
+/// once its owner turned automatic releases off, so one that didn't fail holds these for
+/// [`CHECK_LIMIT`] at most.
+pub(crate) fn holds_requests(profile: &Profile, running: Version) -> Result<bool> {
+    let Some(trying) = trying(profile)?.filter(|trying| trying.version == running) else {
+        return Ok(false);
+    };
+    let waited = now_ms().saturating_sub(trying.since_ms);
+    Ok(u128::from(waited) < CHECK_LIMIT.as_millis() || failed(profile, running)?.is_some())
 }
 
 /// The agent started as `running`. Another version than the tried one ends that trial.
@@ -297,8 +316,9 @@ fn waits_for_start(profile: &Profile) -> bool {
 
 /// Without the sign-in service, the process that installed a release watches `child`, the agent it
 /// started on it, until that has started. If it doesn't, the version before is put back and
-/// started: what to tell then. When that can't be put back, as without a network, it says so,
-/// waits `delay`, longer each time, and starts the agent again as the service does.
+/// started: what to tell then. When that can't be put back, as without a network, or no process
+/// starts, which counts as a failed start, it says so, waits `delay`, longer each time, and starts
+/// the agent again as the service does.
 pub(super) async fn watch(
     profile: &Profile,
     updater: &dyn PeerUpdater,
@@ -307,6 +327,11 @@ pub(super) async fn watch(
     mut start: impl FnMut() -> Result<Child>,
 ) -> Result<Option<String>> {
     let mut starts = 0;
+    let mut wait = async |error: anyhow::Error| {
+        eprintln!("{error:#}. Trying again in {} s.", delay.as_secs());
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(TRY_AGAIN_MOST);
+    };
     loop {
         let began = Instant::now();
         let why = loop {
@@ -326,16 +351,27 @@ pub(super) async fn watch(
                 None => tokio::time::sleep(POLL).await,
             }
         };
-        let back = match start_failed(profile, updater, &mut starts, &why).await {
+        let mut back = match start_failed(profile, updater, &mut starts, &why).await {
             Ok(back) => back,
             Err(error) => {
-                eprintln!("{error:#}. Trying again in {} s.", delay.as_secs());
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(TRY_AGAIN_MOST);
+                wait(error).await;
                 None
             }
         };
-        child = start()?;
+        child = loop {
+            let error = match start() {
+                Ok(child) => break child,
+                Err(error) => error,
+            };
+            let why = format!("{error:#}");
+            wait(error).await;
+            if back.is_none() {
+                match start_failed(profile, updater, &mut starts, &why).await {
+                    Ok(said) => back = said,
+                    Err(error) => wait(error).await,
+                }
+            }
+        };
         if back.is_some() {
             return Ok(back);
         }
@@ -471,5 +507,34 @@ pub(crate) mod tests {
             panic!("it started")
         });
         assert_eq!(left.await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_process_cant_be_made_is_tried_again_before_and_after_going_back() {
+        for rolled_back in [false, true] {
+            let (_root, profile) = boss();
+            let install = Install::of("1.2.4");
+            try_version(&profile, v("1.2.4"), v("1.2.3")).unwrap();
+            let node = |code: &str| {
+                let mut node = std::process::Command::new("node");
+                node.args(["-e", &format!("process.exitCode = {code}")]);
+                node.spawn().unwrap()
+            };
+            let mut refused = 0;
+            let start = || {
+                let old = *install.installed.lock().unwrap() == "proofkin 1.2.3";
+                if old == rolled_back && refused < 2 {
+                    refused += 1;
+                    bail!("no more processes");
+                }
+                Ok(node(if old { "0" } else { "1" }))
+            };
+            let watched = watch(&profile, &install, node("1"), Duration::ZERO, start);
+            let said = tokio::time::timeout(Duration::from_secs(60), watched).await;
+            let said = said.unwrap().unwrap().unwrap();
+            assert!(said.contains("v1.2.4 didn't start"), "{said}");
+            assert_eq!(refused, 2);
+            assert_eq!(*install.went_back.lock().unwrap(), ["1.2.4 to 1.2.3"]);
+        }
     }
 }

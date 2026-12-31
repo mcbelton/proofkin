@@ -51,6 +51,10 @@ pub(super) struct Repair {
     /// The fix is on main, and the release looks for the commit to go on with.
     #[serde(skip_serializing_if = "Option::is_none")]
     finds_commit: Option<FindsCommit>,
+    /// Main's newer commit that the release goes on with after a fix. A check skipped on it says
+    /// nothing about the code it is to release, so its required checks must have run until its tag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chosen: Option<String>,
     /// The fix of the tag's workflow is on main, or its owner turned automatic releases off and on
     /// after it failed, and the next version is to take this one's place.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,6 +146,7 @@ impl Repair {
         *self = Self {
             write_ms: self.write_ms,
             failed_head: self.failed_head.take(),
+            chosen: self.chosen.take(),
             ..Self::default()
         };
     }
@@ -171,6 +176,18 @@ impl Repair {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// What a release whose fix is in waits for, when that isn't what its stage does.
+    pub(super) fn waits_for(&self) -> Option<&'static str> {
+        if self.takes_main.is_some() {
+            Some("the bump's pull request to take main with the fix")
+        } else if self.finds_commit.is_some() {
+            Some("a commit of main with the fix that passes the required workflows")
+        } else {
+            let gives_way = self.gives_way.as_ref();
+            gives_way.map(|_| "the next version to take its place")
         }
     }
 
@@ -292,8 +309,9 @@ pub(super) struct Repairs<'a> {
 /// What main's required checks, or the tag's workflow, let the release do.
 pub(super) enum Main {
     Passed,
-    /// They run, or it looks for the commit to go on with, which is saved before it is used.
-    Waits,
+    /// They run, or it looks for the commit to go on with, which is saved before it is used. With
+    /// the workflows its owner named that it waits for.
+    Waits(Vec<String>),
     Failed(Failed),
 }
 
@@ -399,41 +417,44 @@ impl Repairs<'_> {
     ) -> Result<Main> {
         self.late_fix(state).await?;
         if state.pauses.repair.finds_commit.is_some() && !self.find_commit(state, settings).await? {
-            return Ok(Main::Waits);
+            return Ok(Main::Waits(Vec::new()));
         }
         let commit = state.main_commit()?.1.to_owned();
-        let checks = self.verdict(state, settings, &commit, true).await?;
+        let checks = self.verdict(state, settings, &commit).await?;
         if checks.green() {
             state.pauses.repair.finds_commit = None;
             self.passed(state);
             return Ok(Main::Passed);
         }
         if state.stage == Stage::Ready {
-            state.enter(Stage::Checks);
+            state.go_back();
         }
         let again = state.pauses.check_again.is_some();
         let mut failed = Vec::new();
-        let mut stands = None;
-        for (run, why) in &checks.failed {
-            let run = Run::of(run).context("GitHub didn't give the id of a failed run")?;
+        let mut stands = Vec::new();
+        let mut waits = checks.waits;
+        for (row, why) in &checks.failed {
+            let run = Run::of(row).context("GitHub didn't give the id of a failed run")?;
             // GitHub re-runs its failed jobs only once the others ended.
             if !run.completed() {
                 continue;
             }
             let cancelled = run.conclusion.as_deref() == Some("cancelled");
             if !run.failed() && !(again && cancelled) {
-                stands.get_or_insert(why);
+                stands.push(why.as_str());
             } else if self.failed_again(state, &run, again, reserve).await? {
                 failed.push(run);
+            } else {
+                let named = settings.workflows.iter();
+                let named = named.filter(|name| checks::is_named(row, name));
+                waits.extend(named.map(|name| format!("{name} (runs again)")));
             }
         }
         if !failed.is_empty() {
             let failed = self.failure(state, &commit, &failed, reserve).await?;
             return Ok(Main::Failed(failed));
         }
-        if let Some(why) = stands {
-            bail!("{why}");
-        }
+        ensure!(stands.is_empty(), "{}", stands.join("; "));
         let waited = Duration::from_millis(now_ms().saturating_sub(state.entered_ms));
         ensure!(
             checks.missing.is_empty() || waited < WAIT,
@@ -451,7 +472,7 @@ impl Repairs<'_> {
             state.hold = None;
             state.held_ms = None;
         }
-        Ok(Main::Waits)
+        Ok(Main::Waits(waits))
     }
 
     /// Looks at the workflows the release's tag started. An error needs the owner, and the looks
@@ -473,7 +494,7 @@ impl Repairs<'_> {
     async fn tag_runs(&self, state: &mut State, reserve: Reserve<'_>) -> Result<Main> {
         self.late_fix(state).await?;
         let Some(saved) = state.saved_tag(self.api, self.gate).await? else {
-            return Ok(Main::Waits);
+            return Ok(Main::Waits(Vec::new()));
         };
         let tagged = saved.tagged(self.api, self.gate);
         let rows = tagged.runs().await?;
@@ -482,7 +503,7 @@ impl Repairs<'_> {
             let begun = state.pauses.succeeded_by.is_some();
             // A person can re-run it meanwhile, and then it can still publish this version.
             if !begun && runs.iter().any(|run| !run.completed()) {
-                return Ok(Main::Waits);
+                return Ok(Main::Waits(Vec::new()));
             }
             if begun || runs.is_empty() || !runs.iter().all(Run::passed) {
                 return self.give_way(state, &saved, reserve).await;
@@ -520,7 +541,7 @@ impl Repairs<'_> {
             state.hold = None;
             state.held_ms = None;
         }
-        Ok(Main::Waits)
+        Ok(Main::Waits(Vec::new()))
     }
 
     /// The workflow published the release before a later job of it failed: nobody should take that
@@ -573,7 +594,7 @@ impl Repairs<'_> {
         if !noted {
             let waited = gives.asked_ms.map(|asked| now_ms().saturating_sub(asked));
             if waited.is_some_and(|ms| u128::from(ms) < ASK_AGAIN.as_millis()) {
-                return Ok(Main::Waits);
+                return Ok(Main::Waits(Vec::new()));
             }
             gives.asked_ms = Some(now_ms());
             state.pauses.repair.gives_way = Some(gives.clone());
@@ -588,18 +609,25 @@ impl Repairs<'_> {
             let words = format!("its release stays a draft, with a note that v{next} replaces it");
             self.audit(state, &words);
         }
+        // Before the version changes: the release holds here while its notes can't be read.
+        let (from, to) = (format!("v{version}"), format!("v{next}"));
+        if crate::release_notes::carry_over(self.gate.dir(), self.repo, &from, &to)
+            .with_context(|| format!("keeping the notes prepared for {from} for {to}"))?
+        {
+            self.audit(
+                state,
+                &format!("the notes prepared for it go out with {to}"),
+            );
+        }
         *state = state.successor(next, gives.what);
-        Ok(Main::Waits)
+        Ok(Main::Waits(Vec::new()))
     }
 
-    async fn verdict(
-        &self,
-        state: &State,
-        settings: &Settings,
-        commit: &str,
-        protection: bool,
-    ) -> Result<Verdict> {
-        let (branch, _) = state.main_commit()?;
+    async fn verdict(&self, state: &State, settings: &Settings, commit: &str) -> Result<Verdict> {
+        let (branch, had) = state.main_commit()?;
+        // Only the bump's own merge commit may pass with a skipped check, as branch protection
+        // allows.
+        let protection = commit == had && state.pauses.repair.chosen.as_deref() != Some(commit);
         checks::verdict(self.hub, self.repo, settings, branch, commit, protection).await
     }
 
@@ -645,10 +673,7 @@ impl Repairs<'_> {
                 if commit != had && self.version_at(&commit).await?.as_ref() != Some(&version) {
                     continue;
                 }
-                // A check skipped on a newer commit says nothing about the code it is to release.
-                let checks = self
-                    .verdict(state, settings, &commit, commit == had)
-                    .await?;
+                let checks = self.verdict(state, settings, &commit).await?;
                 if !checks.failed.is_empty() || !checks.missing.is_empty() {
                     continue;
                 }
@@ -674,6 +699,7 @@ impl Repairs<'_> {
                      version {version} and passes every required check"
                 );
                 self.audit(state, &words);
+                state.pauses.repair.chosen = Some(commit.clone());
                 state.commit = Some(commit);
                 state.enter(Stage::Checks);
                 return Ok(false);

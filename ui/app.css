@@ -1810,6 +1810,7 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 #release-flows { margin-bottom: 12px; overflow-wrap: anywhere; }
 #release-flow-list .task-title { min-width: 0; }
 #release-flow-list p, #release-flow-list .plain-list { margin: 4px 0; }
+.release-agents ul { margin: 4px 0; padding-left: 20px; }
 /* The Needs you strip (ui/app/27-needs-you.js, #2619), pinned at the top of the tasks pane:
    each row its chip, what (a link to it), where, why and since when, wrapping as it must. */
 .needs-you-strip { border: 1px solid var(--warn); border-left-width: 4px; border-radius: var(--radius); padding: 8px 12px; margin-bottom: 12px; }

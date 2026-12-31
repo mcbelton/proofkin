@@ -15,9 +15,11 @@ owner [allows it](#releasing-a-protected-repository) on one boss.
 
 - [Turning it on](#turning-it-on)
 - [Releasing a protected repository](#releasing-a-protected-repository)
+- [The stages of a protected repository's release](#the-stages-of-a-protected-repositorys-release)
 - [When a release starts](#when-a-release-starts)
 - [The bump and its sign-off policy](#the-bump-and-its-sign-off-policy)
 - [When the bump's checks fail](#when-the-bumps-checks-fail)
+- [Preparing the notes](#preparing-the-notes)
 - [The checks on the merge commit](#the-checks-on-the-merge-commit)
 - [Pausing a release](#pausing-a-release)
 - [Publish](#publish)
@@ -57,9 +59,19 @@ proofkin release auto [on|off|show] --repo <REPO> --profile <PROFILE>
 | `--after-set` | Start a release after a completed set of items. This is the default trigger. |
 | `--urgent` | Start a release at the next look, within about five minutes, when a P0 or P1 item has merged. |
 | `--schedule WHEN` | Start a release on a schedule, in the syntax of [scheduled plans](plans.md#scheduled-plans), such as `"weekdays 08:30"`. |
-| `--workflow NAME` | A workflow to wait for on the default branch. Repeat it for several. |
+| `--workflow NAME` | A workflow that has to pass on the bump's merge commit itself, by its name or its file's (`ci` or `ci.yml`). Repeat it for several. They replace the ones the branch's protection requires. |
 | `--branch-protection` | Wait for the workflows the branch's protection requires again (the default). |
 | `--json` | Print the settings as JSON. |
+
+While releases are on, the command's `release:` line shows the version, the stage and what the
+release waits for or why it is on hold, such as
+`release: v1.2.4, stage checks, waits for windows (in progress), ux (no run yet)`. Once the boss
+runs the release, the line also gives the upgrade of each
+[other agent on its machine](#the-other-agents-on-the-machine), such as
+`agents on this machine, to v1.2.4: ada upgraded; bob busy (it upgrades once it is idle)`.
+While the release is [paused](#pausing-a-release), the line says who paused it, or what is being
+fixed and what the release waits for, instead of the workflows, such as `paused by hand by ann
+from the web UI`. `--json` prints the settings only.
 
 Changing the trigger or the workflows alone keeps the switch as it was. Turning the
 flow off stops polling and automatic sign-off, not a plan already running. While a release
@@ -138,8 +150,9 @@ box turns both off.
 session, on this computer or with your own GitHub account. The same goes for any other change to
 a protected repository's release settings, such as its trigger or workflows, except turning its
 releases off. The agent's bare link and another person's session get a 403. The command,
-`release publish` of a protected repository, and `runs resume` or `pr retry` of its stopped bump
-refuse in the shell of a model or of a check that Proofkin runs. Code that runs unsandboxed as your
+`release publish` of a protected repository, `runs resume` or `pr retry` of its stopped bump, and
+`release notes set` or `clear` of [any repository](#preparing-the-notes) refuse in the shell of a
+model or of a check that Proofkin runs. Code that runs unsandboxed as your
 user, such as a step's checks, a local MCP server or another agent, isn't kept out:
 [Trust](trust.md#releasing-a-protected-repository) says why, and what to do about it.
 
@@ -162,7 +175,8 @@ user, such as a step's checks, a local MCP server or another agent, isn't kept o
   settings never brings it back.
 - **Checked before each write.** The boss reads the permission again before each write of a
   release: opening the bump, bringing its branch up to date, merging it, alone or in a batch,
-  tagging, publishing and deploying. The bump never joins GitHub's own merge queue, which would
+  tagging, publishing, deploying and asking
+  [each other agent on its machine](#the-other-agents-on-the-machine) to upgrade. The bump never joins GitHub's own merge queue, which would
   merge it even after you took the permission back: where the branch needs that queue, merge the
   bump yourself. A resumed bump plan is checked too, and its sign-offs are always yours. Each time
   the boss looks at a bump under way, also one of a paused release, and right before each tag
@@ -179,6 +193,37 @@ user, such as a step's checks, a local MCP server or another agent, isn't kept o
   again, the release goes on from its stage.
 - **The other gates stay.** The flow's checks, holds and sign-off policy are the same as for
   any repository.
+
+## The stages of a protected repository's release
+
+Once the owner has allowed a protected repository, its release goes through these stages, in
+this order. The [release card](#the-release-card) shows the current one.
+
+1. **Start.** The [trigger](#when-a-release-starts) fires, and the boss chooses the next
+   version.
+2. **Bump.** The boss's plan edits the version in `Cargo.toml` and `Cargo.lock`. The
+   [bump sign-off policy](#the-bump-and-its-sign-off-policy) approves that diff and no other,
+   and the pull request merges.
+3. **Checks.** The workflows you named, such as with `--workflow ci --workflow windows
+   --workflow ux`, must pass on the **merge commit**. The release waits for
+   unfinished or missing runs, and re-runs a failed one once before it pauses for the fix, as
+   [the checks](#the-checks-on-the-merge-commit) say.
+4. **Notes.** The boss takes the [notes prepared for the version](#preparing-the-notes)
+   if there are some. It adds every merged pull request that they don't name, which includes the
+   ones merged while the plan ran.
+5. **Publish.** It tags the merge commit, or the newer one chosen after a fix, waits for the tag's workflows, checks the assets and
+   makes the release the latest one ([Publish](#publish)).
+6. **Verify.** It checks that GitHub offers the release with its notes and assets, from the
+   public URLs.
+7. **Upgrade.** It upgrades the boss and checks the new version. If that doesn't work, the boss
+   [goes back](#when-the-new-version-doesnt-work) to the last one that ran.
+8. **Released.** Once the new version passed its check, the set counts as released, so that the
+   [backlog](board-items.md#the-backlog-run-3616) goes on with the next set
+   ([Deploy](#deploy)), and the boss asks the
+   [other agents on its machine](#the-other-agents-on-the-machine) to follow.
+
+Allowing a repository doesn't skip any stage: each one follows the gates and the checks of
+[the section above](#releasing-a-protected-repository), including the ones before each write.
 
 ## When a release starts
 
@@ -260,6 +305,42 @@ The fix of an issue Fix main first took, or the release waits for, still merges.
 on once the bump merged, and while the release is paused or in **Needs you**. To let them go
 first, pause the release.
 
+## Preparing the notes
+
+([#4742](https://github.com/mcbelton/proofkin/issues/4742).) By default the flow writes a
+release's notes itself. To publish your own, write them in a file outside the repository and
+give them to the boss for the version they are for:
+
+```powershell
+proofkin release notes set --repo acme/shop --version v1.2.4 --file notes.md --profile boss
+proofkin release notes show --repo acme/shop --version v1.2.4 --profile boss
+proofkin release notes clear --repo acme/shop --version v1.2.4 --profile boss
+```
+
+- **`set` reads the file once** and keeps its text in the profile. Later changes to the file
+  don't count: set it again, which replaces the text. The repository must be linked, and the file
+  must be UTF-8 text that isn't empty, of at most 100,000 characters.
+- **Only that version uses them.** The flow raises the patch number, so after `v1.2.3` prepare
+  `v1.2.4`. A release of any other version gets the notes the flow writes. The one exception is a
+  version that [takes the place](#when-the-tags-workflow-fails) of an unfinished one: nobody got
+  that one's notes, so they go out with the new version, unless you prepared notes for it.
+- **They are published as written**, with their blank space. If they don't name every pull request
+  of the release, **Other merged pull requests** follows and lists each other one, with its title,
+  number and link. `#12`, `acme/shop#12` and
+  a link to the pull request each name it; `#123` doesn't name #12. The version bump's own pull
+  request is listed too, unless you name it.
+- **Nothing incomplete is published.** If the boss can't read all the merged pull requests or your
+  notes, or if the notes and the list together are over 125,000 characters, it makes no tag and the
+  release card says why.
+- **Set them before the tag.** The boss saves the text with the tag it makes, so notes set or
+  cleared after that don't change the release. The flow never changes or clears notes you kept. It
+  only keeps a copy for the version that takes an unfinished one's place.
+- **Pull request titles are untrusted text**, written by whoever opened them. The list shows
+  them as code.
+- **Only you can set or clear them**, at this machine. A peer's message, a plan, a lead session and
+  a pull request can't, and both commands refuse in the shell of a model or of a check that
+  Proofkin runs. [Trust](trust.md#releasing-a-protected-repository) says what that doesn't keep out.
+
 ## The checks on the merge commit
 
 In Proofkin's own repository, the bump's pull request skips CI's long jobs (#4838): the tests
@@ -280,6 +361,13 @@ finish on the **merge commit**.
   workflows with `--workflow`.
 - A skipped or neutral check passes branch protection, as on GitHub. A workflow you named
   with `--workflow` must succeed.
+- For a workflow you named, only a run on that commit and the default branch counts, started by
+  the push, by hand or by another workflow. A pass on the bump's pull request or on another
+  commit doesn't. Its **latest attempt** decides, also when that is a rerun of an older run. If
+  several workflow files have the name, each of them that ran there has to pass.
+- While named workflows are missing or running, `proofkin release auto` and `waiting` in
+  `GET /api/repos/{name}/release` name each of them and how far it is. While the release is
+  paused or looks for the commit to go on with, they say what it waits for then instead.
 - A cancelled check, or a named one that was skipped or neutral, **holds** the release in
   **Needs you** with the workflow, commit and conclusion. Re-run it on that commit.
 - A failed check re-runs once, then pauses the release to be fixed if it fails again
@@ -369,8 +457,9 @@ Each card in `releases` of `GET /api/state` always has these fields:
 
 When the checks pass, the boss runs the repository's publish as
 [`proofkin release publish`](lifecycle.md#when-a-task-branch-is-done-with) does, with the
-notes `proofkin release notes` writes for the pull requests whose merge commits the tag has
-and the last release doesn't, including those merged while the plan ran:
+[notes prepared for the version](#preparing-the-notes) if there are some, and otherwise with
+the notes `proofkin release notes` writes. Either way they have each pull request whose merge
+commit the tag has and the last release doesn't, including those merged while the plan ran:
 
 1. It checks the commit's combined CI status and, if present, its UX workflow. It tags
    the merge commit, or the newer one chosen after a fix, never moves or adopts an existing
@@ -402,8 +491,10 @@ goes out as the **next patch version**. Once the issue is closed as completed:
    had already published it before a later job failed, the boss makes it a draft again as soon as
    the failed jobs fail their re-run, so nobody installs it as Latest while the fix is made.
 2. The boss starts v1.2.5 at its version bump, without waiting for the trigger. Its two repairs
-   are counted from zero, and its notes also have what was new in v1.2.4. Its card
-   (`replaces`) and the audit log name v1.2.4.
+   are counted from zero, and its notes also have what was new in v1.2.4. If you
+   [prepared notes](#preparing-the-notes) for v1.2.4 and none for v1.2.5, v1.2.5 goes out with
+   those, and the audit log says so. If the boss can't read them, the release holds and says why.
+   Its card (`replaces`) and the audit log name v1.2.4.
 
 If the workflow passed meanwhile, for example because you re-ran it, v1.2.4 goes on instead.
 
@@ -427,8 +518,9 @@ The boss upgrades only from the GitHub repository that built it. When idle, it c
 its upgrade pin and that its configured release source, which can be a mirror, offers the
 expected version with the verified `SHA256SUMS` and an attested build for its machine. It
 then installs that version and restarts. Deployment is complete when the running boss reports
-the new version and passes its check: it reads the profile's saved files, and its web UI
-answers within about a minute. With `--ui-listen` on an address other than this computer's,
+the new version, or a newer one that you installed, and that passes its check: it reads the
+profile's saved files, and its web UI answers within about a minute. Until then the release
+doesn't count as released, and the boss asks no other agent to follow it. With `--ui-listen` on an address other than this computer's,
 the web UI isn't asked. A source build cannot upgrade itself.
 
 ### When the new version doesn't work
@@ -467,9 +559,49 @@ version: once the issue is closed, the next release can start. To go on without 
 it, turn automatic releases off and back on. The audit log has each step: the failure, going
 back, and the issue opened, used again or closed.
 
-[Automatic peer upgrades](plans.md) are separate and off by default. With
-`proofkin plans upgrade-peers on --profile boss`, older peers that allow the boss to
-upgrade them follow it when idle. The release does not wait for each peer.
+Once the running boss reports the new version, or a newer one, and passes its check, and not
+before, the [backlog's set](board-items.md#sets-and-the-wait-for-the-release) counts as released, once and
+with the version it was released in, and the backlog goes on. That is also so when you upgraded
+the boss by hand after a hold.
+
+### The other agents on the machine
+
+([#4742](https://github.com/mcbelton/proofkin/issues/4742).) The boss then asks each other
+agent on its own machine, also in WSL, to upgrade to the version it released, or to the newer
+one it runs if you upgraded it past that. It asks as
+[automatic peer upgrades](plans.md) do, but doesn't need them on. The release doesn't wait
+for these agents: they hold up neither the backlog's set nor the next release.
+
+- **Each agent's own settings decide.** The boss asks only an agent that lets it, with
+  `proofkin peers upgrades <boss> on` on that agent. The agent finishes its running tasks
+  first and keeps to its own upgrade pin.
+- **Only agents on this machine are asked.** The boss reads where an agent runs again right
+  before it asks, and asks it only on that connection. One that hasn't said which machine it
+  runs on isn't asked. A boss in WSL finds the agents on its Windows while one of them is
+  connected and confirms it.
+- **An agent that can't upgrade yet follows later.** A busy one upgrades once it is idle. The
+  boss asks an away one when it is back. It asks one that missed the request or didn't answer
+  it again after about a minute, but after three such requests in a row only once an hour. It asks
+  one that refused after six hours. It keeps both over a restart. One whose install
+  another process is upgrading is also asked again after about a minute, and one that holds a
+  branch that a plan's step is about to take once the step has it.
+- **It asks once.** The boss saves each request before it sends it, so a restart doesn't
+  repeat it.
+- **It asks only for a version it has checked.** While the next release is still being checked
+  on the boss, no agent is asked to follow it, whichever release its upgrade is for. Neither do
+  [automatic peer upgrades](plans.md) ask one until then, or for an hour if you turned automatic
+  releases off meanwhile.
+- **Turning releases off stops it.** The boss reads its permission to release again before each
+  request, also when it asks an agent again. Once that is gone, it asks no further agent. A request that an agent already took isn't
+  withdrawn.
+
+`proofkin release auto` and [the release card](#the-release-card) show each agent's upgrade.
+An agent that never comes back stays there as away until you remove it from the boss's peers
+or the next release replaces the list.
+
+Agents on other machines aren't part of the release. With
+`proofkin plans upgrade-peers on --profile boss` (off by default), those that allow the boss to
+upgrade them follow it when idle.
 
 ## When a check fails: Paused, being fixed
 
@@ -535,6 +667,12 @@ the one it replaces.
 **Pause** and **Resume** show only before the tag, where they work. **Resume** ends both
 pauses. If the fix isn't in, it first says what isn't fixed yet and that the failed check must
 run again; **Cancel** changes nothing. If a request fails, the card says why.
+
+The card also names the [other agents on the boss's machine](#the-other-agents-on-the-machine)
+that still run an older version, and why each waits: **Busy**, **Away**, **On hold**,
+**Upgrading** or **Not asked yet**. An agent stays listed until it has upgraded, also after the
+backlog's set counts as released and while automatic releases are off. They wait for nothing
+from the release, so they aren't in **Needs you**.
 
 A [protected release](#releasing-a-protected-repository) that you turned off midway keeps its
 card, which says that you took the permission back and what was already done, such as the tag

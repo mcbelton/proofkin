@@ -22,8 +22,8 @@ impl State {
     pub(super) async fn deploy(&mut self, ctx: &Repairs<'_>, reserve: Reserve<'_>) -> Result<()> {
         let wanted = self.wanted()?;
         let running = ctx.boss.running(ctx.repo)?;
-        if running == wanted {
-            return self.check(ctx, wanted).await;
+        if running >= wanted {
+            return self.check(ctx, running).await;
         }
         if let Some(failed) = deploys::failed(ctx.profile, wanted)? {
             return self.gone_back(ctx, &failed, running, reserve).await;
@@ -34,7 +34,7 @@ impl State {
             bail!("{why}");
         }
         ensure!(
-            self.stage != Stage::Restart && running < wanted,
+            self.stage != Stage::Restart,
             "expected the boss to be running v{wanted}, but it runs v{running}; check the upgrade and restart"
         );
         let manifest = self.manifest()?.to_owned();
@@ -42,7 +42,7 @@ impl State {
             .boss
             .upgrade(wanted, &manifest, &mut || {
                 deploys::try_version(ctx.profile, wanted, running)?;
-                self.enter(Stage::Restart);
+                self.advance();
                 reserve(self)
             })
             .await;
@@ -57,31 +57,33 @@ impl State {
         self.gone_back(ctx, &failed, running, reserve).await
     }
 
-    /// The boss runs the release. Unless that passes its check, it goes back. Once it failed that,
-    /// or to start, a later pass doesn't keep it: the boss only couldn't go back yet.
-    async fn check(&mut self, ctx: &Repairs<'_>, wanted: Version) -> Result<()> {
-        let trying = deploys::trying(ctx.profile)?.filter(|trying| trying.version == wanted);
-        let known = deploys::failed(ctx.profile, wanted)?.filter(|_| trying.is_some());
+    /// The boss runs the release, or a newer version that its owner installed. Only once that
+    /// passes its check does the release count as deployed. A release that doesn't goes back. Once
+    /// it failed that, or to start, a later pass doesn't keep it: the boss only couldn't go back
+    /// yet.
+    async fn check(&mut self, ctx: &Repairs<'_>, running: Version) -> Result<()> {
+        let trying = deploys::trying(ctx.profile)?.filter(|trying| trying.version == running);
+        let known = deploys::failed(ctx.profile, running)?.filter(|_| trying.is_some());
         let (kind, why) = if let Some(failed) = known {
             (failed.kind, failed.why)
         } else if let Err(error) = ctx.boss.check(ctx.repo).await {
             (Kind::Check, format!("{error:#}"))
         } else {
-            if deploys::confirmed(ctx.profile, wanted)? {
-                ctx.audit(self, &format!("v{wanted} passed its check after all"));
+            if deploys::confirmed(ctx.profile, running)? {
+                ctx.audit(self, &format!("v{running} passed its check after all"));
             }
             self.enter(Stage::Deployed);
             return Ok(());
         };
         let Some(before) = trying.map(|trying| trying.before) else {
-            bail!("v{wanted} runs, but failed its check: {why}");
+            bail!("v{running} runs, but failed its check: {why}");
         };
-        let what = format!("v{wanted} {}: {why}", kind.how());
-        if deploys::fail(ctx.profile, wanted, kind, &why)? {
+        let what = format!("v{running} {}: {why}", kind.how());
+        if deploys::fail(ctx.profile, running, kind, &why)? {
             ctx.audit(self, &format!("{what}. The boss goes back to v{before}"));
         }
         ctx.boss
-            .go_back(wanted, before)
+            .go_back(running, before)
             .await
             .with_context(|| format!("{what}. The boss couldn't go back to v{before}"))?;
         bail!("{what}. The boss goes back to v{before}, the last version that ran, once it is idle")

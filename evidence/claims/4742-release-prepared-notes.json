@@ -1,0 +1,46 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-NOTES-PREPARED-4742",
+      "area": "evidence",
+      "claim": "proofkin release notes set keeps a file's text on the boss as the notes of one version of a linked repository, replacing any kept before; show prints them and clear removes them. A repository that isn't linked, an invalid version, a file that is empty or isn't text, and notes over the limit, which the refusal names, are refused and keep nothing. proofkin release notes without these words needs a profile as before.",
+      "tests": [
+        "lib::release_notes::prepared_notes_are_kept_replaced_and_cleared_by_version_and_repository",
+        "lib::release_notes::prepared_notes_are_text_within_the_limit_for_a_valid_version",
+        "ui::release_notes_set_show_and_clear_are_the_owners_for_a_linked_repository"
+      ]
+    },
+    {
+      "id": "RELEASE-NOTES-OWNER-ONLY-4742",
+      "area": "evidence",
+      "claim": "A peer's message, a plan and a lead session can't set or clear the notes prepared for a release. Both commands refuse in the shell Proofkin marks as a model's or a check's, and a model's shell command that names one is refused before it runs.",
+      "tests": [
+        "lib::release_notes::a_peers_message_or_a_plan_cannot_set_or_clear_prepared_notes",
+        "lib::ui::develop::a_lead_cannot_set_or_clear_the_notes_its_owner_prepared",
+        "ui::release_notes_set_show_and_clear_are_the_owners_for_a_linked_repository",
+        "lib::llm::policy::shell_commands_are_scanned_for_obvious_escapes",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    },
+    {
+      "id": "RELEASE-NOTES-LIST-4742",
+      "area": "evidence",
+      "claim": "An automatic release publishes the notes prepared for exactly its version as written, and otherwise the notes it writes itself. After prepared notes comes a list with each merged pull request of the release that they don't name, once, with its escaped title, number and link. A number or a link to the repository names a pull request; a longer number, another repository's or a look-alike address doesn't.",
+      "tests": [
+        "lib::repo_lessons::release_flow::publish::a_release_publishes_the_notes_prepared_for_exactly_its_version",
+        "lib::repo_lessons::release_flow::publish::prepared_notes_are_followed_once_by_each_merged_pull_request_they_do_not_name",
+        "lib::release_notes::notes_name_a_pull_request_by_its_own_number_or_link_only"
+      ]
+    },
+    {
+      "id": "RELEASE-NOTES-COMPLETE-4742",
+      "area": "evidence",
+      "claim": "A release whose merged pull requests or prepared notes can't be read in full, or whose notes and list don't fit in a GitHub release, makes no tag and says why. Every page of merged pull requests is read, and one that comes again on a later page counts once.",
+      "tests": [
+        "lib::repo_lessons::release_flow::publish::prepared_notes_wait_untagged_while_the_merged_pull_requests_or_they_cannot_be_read",
+        "lib::release_notes::notes_read_every_page_once_and_say_when_a_page_or_a_pull_request_is_missing",
+        "lib::release_notes::prepared_notes_and_their_list_fit_in_a_github_release"
+      ]
+    }
+  ]
+}

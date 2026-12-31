@@ -425,8 +425,8 @@ function releaseFocus(folder, name) {
 function releaseStage(stage) {
   return {
     trigger: "Waiting for the trigger", bump: "Version bump", merge: "Waiting for merge",
-    checks: "Checks", ready: "Ready", publish: "Publishing", verify: "Verifying the release",
-    deploy: "Deploying", restart: "Restarting", deployed: "Deployed",
+    checks: "Checks", ready: "Ready", publish: "Publishing", verify: "Checking the published release",
+    deploy: "Upgrading the boss", restart: "Restarting the boss", deployed: "Released",
   }[stage] ?? stage;
 }
 
@@ -518,10 +518,11 @@ function releaseCard(r) {
     el("div", { class: "task-top" },
       el("span", { class: "task-title", text: r.version ? `${r.repo} · v${r.version}` : r.repo }),
       status ? statusNode(status) : null),
-    el("div", { class: "small" }, `${releaseStage(r.stage)} · `, stopped ? `stopped ${stamp(r.held_ms)}`
+    el("div", { class: "small" }, `${releaseStage(r.stage)} · `, stopped ? (r.held_ms ? `stopped ${stamp(r.held_ms)}` : "automatic releases are off")
       : el("span", { class: "elapsed", "data-start": r.entered_ms, "data-waiting": true },
         `${duration(Date.now() - r.entered_ms)} so far`)),
     ...releaseFacts(r),
+    r.agents?.list.length ? releaseAgents(r.agents) : null,
     el("div", { class: "task-actions" },
       r.plan_id ? el("button", {
         type: "button", class: "btn small", "data-focus": "bump-plan",
@@ -612,6 +613,22 @@ async function releaseAct(r, action, token) {
     if (failed && now) acting.set(r.folder, { error: failed, of: releaseActed(now) });
     redraw();
   }
+}
+
+/** The other agents on the boss's machine: those still to upgrade to its last release, each with
+ * why it waits, and those that did (#4742). */
+function releaseAgents({ version, list }) {
+  const label = {
+    not_asked: "Not asked yet", away: "Away", busy: "Busy", on_hold: "On hold", upgrading: "Upgrading",
+  };
+  const behind = list.filter((agent) => agent.state !== "upgraded");
+  const upgraded = list.filter((agent) => agent.state === "upgraded").map((agent) => agent.name);
+  return el("div", { class: "small release-agents" },
+    behind.length ? el("p", { text: `Agents on this machine still to upgrade to v${version}:` }) : null,
+    behind.length ? el("ul", {}, ...behind.map((agent) => el("li", {
+      text: `${agent.name}: ${label[agent.state] ?? agent.state}${agent.why ? ` – ${agent.why}` : ""}`,
+    }))) : null,
+    upgraded.length ? el("p", { text: `Upgraded to v${version}: ${upgraded.join(", ")}` }) : null);
 }
 
 /** Whether the Needs you strip may be drawn now (#3184): its pane shows, and isn't collapsed

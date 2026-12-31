@@ -174,7 +174,7 @@ const sections = {
 
     show(held("deploy", "v1.2.4 didn't start, so the boss went back to v1.2.3"));
     assert.equal(chip(), "Needs you");
-    says("Deploying", "went back to v1.2.3");
+    says("Upgrading the boss", "went back to v1.2.3");
     assert.deepEqual(controls(), []);
 
     show({ ...going, status: "check_again", check_again: { stage: "checks", what: "windows failed", since_ms: 8000 } });
