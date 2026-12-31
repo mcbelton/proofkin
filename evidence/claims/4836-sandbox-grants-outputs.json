@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "STEP-LONG-OUTPUTS-SANDBOX-4836",
+      "area": "sandbox",
+      "claim": "The sandbox of a Copilot task's shell grants the session's own private folder for long outputs (#4836), read-only, when the session is created and when it is resumed: not the folder that holds all of them, nor another session's, and no path that the sandbox denies holds it. In a denied folder it is neither granted nor made, and long outputs are cut.",
+      "tests": [
+        "lib::llm::copilot::a_steps_sandbox_grants_its_private_folder_and_denies_no_path_that_holds_it",
+        "lib::llm::copilot::renewal::a_steps_session_saves_no_long_output_through_a_link_its_model_makes"
+      ]
+    },
+    {
+      "id": "PROFILE-LONG-OUTPUTS-4836",
+      "area": "sandbox",
+      "claim": "A profile's Copilot sessions save long outputs in .proofkin-outputs beside the profiles, not in a profile (#4836). What a crash left there goes when the profile is deleted, but not another profile's, and nothing that a link in its place leads to.",
+      "tests": [
+        "lib::profile::a_profiles_saved_outputs_are_beside_the_profiles_and_go_when_it_is_deleted"
+      ]
+    },
+    {
+      "id": "CLAUDE-NO-COPILOT-OUTPUTS-4836",
+      "area": "sandbox",
+      "claim": "A Claude session reads none of the long outputs that Copilot sessions save in .proofkin-outputs (#4836): not with its file tools, even in a workspace that holds them, and at full access its shell's sandbox denies the folder in the home folder.",
+      "tests": [
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    }
+  ]
+}

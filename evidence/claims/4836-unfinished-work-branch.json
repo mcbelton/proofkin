@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UNFINISHED-WORK-BRANCH-4836",
+      "area": "plans",
+      "claim": "The unfinished work of a task that stops in its worktree is committed on the task's own branch, wherever its model left HEAD (#4836): on another branch, on a new one without a commit, on the task's branch renamed, or on none. Another branch the model switched to stays where it was, also when the work is refused because it changes a file its step may not.",
+      "tests": [
+        "lib::worktree::unfinished_work_goes_on_the_tasks_branch_and_moves_no_other"
+      ]
+    }
+  ]
+}

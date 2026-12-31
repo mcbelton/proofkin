@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "SHARED-FOLDER-LONG-OUTPUTS-4836",
+      "area": "plans",
+      "claim": "Copilot sessions that may write in a folder shared without worktrees save no long tool output there (#4836), also when an earlier run left a .proofkin-tmp in it, which stays as it was. Each saves them in a private folder of its own beside the profiles: one session's outputs stay while its model works, though another session of the folder is cancelled, no session of the folder may read another's, and they go once their session stopped.",
+      "tests": [
+        "lib::llm::copilot::sessions_that_write_in_one_shared_folder_save_outputs_apart_and_not_in_it",
+        "lib::llm::copilot::a_session_in_a_shared_folder_saves_no_output_in_a_temp_folder_left_there"
+      ]
+    }
+  ]
+}

@@ -233,8 +233,11 @@ section is the source.
   exit code and the last 30 lines of its output, at most 4 KB. All of it is redacted as the
   activity log is, and bounded at 32 KB per attempt, which its newest failed commands keep: an
   older failed line then shows only its text, as a line from an older peer does. The whole
-  output stays in the session log on the peer's machine, and the Activity dialog doesn't read
-  it.
+  output stays on the peer's machine, and the Activity dialog doesn't read it: it is in the
+  session log, and one too long for a Copilot model is also in a file, unredacted, that
+  Proofkin never sends or commits
+  ([#4836](https://github.com/mcbelton/proofkin/issues/4836),
+  [long outputs](security-model.md#the-shell-sandbox-full)).
 - **A draft for a project, and the check of its plan, hold nothing from the conventions of a
   repository outside that project**
   ([#4421](https://github.com/mcbelton/proofkin/issues/4421)). Conventions are trusted for
