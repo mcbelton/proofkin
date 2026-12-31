@@ -341,6 +341,8 @@ pub struct Event {
     pub labels: Vec<&'static str>,
     /// The files the pull request changes: a renamed one by both its paths.
     pub files: Vec<String>,
+    /// What scripts/ci_version_bump.py says of the change, if it says anything.
+    pub version_bump: Option<&'static str>,
     /// How jobs that run end, when not as their steps say or passed. `skipped` skips one.
     pub ends: BTreeMap<&'static str, &'static str>,
     /// The changes job gives no outputs, however it ends.
@@ -425,7 +427,8 @@ fn only_skills(files: &[String]) -> bool {
 }
 
 /// Whether a step of a summary job fails: a script that ends with `exit 1`, or one that checks
-/// a result it has in a variable, as a gate or by itself, when that isn't success.
+/// a result it has in a variable, as a gate or by itself, when that isn't success, or isn't
+/// skipped where the script wants that.
 fn step_fails(step: &Value, context: &Context) -> bool {
     let Some(script) = step["run"].as_str() else {
         return false;
@@ -435,9 +438,10 @@ fn step_fails(step: &Value, context: &Context) -> bool {
     }
     let env = step["env"].as_object().into_iter().flatten();
     env.into_iter().any(|(name, entry)| {
-        let checked = script.contains(&format!("=${name}\""))
-            || script.contains(&format!("if [ \"${name}\" != success ]"));
-        checked && value(entry, context) != "success"
+        let wants = |result: &str| script.contains(&format!("if [ \"${name}\" != {result} ]"));
+        let result = value(entry, context);
+        ((script.contains(&format!("=${name}\"")) || wants("success")) && result != "success")
+            || (wants("skipped") && result != "skipped")
     })
 }
 
@@ -480,6 +484,12 @@ fn run_job(
         if id == "skills" && context.checked_out && !event.no_outputs && only_skills(&event.files) {
             let only = "steps.skills.outputs.only".to_owned();
             context.values.insert(only, "true".into());
+        }
+        // `the_changes_jobs_script_finds_a_version_bump_in_the_whole_pull_request` runs it.
+        if id == "bump" && context.checked_out && !event.no_outputs {
+            let said = event.version_bump.map_or(Value::Null, Value::from);
+            let name = "steps.bump.outputs.version_bump".to_owned();
+            context.values.insert(name, said);
         }
         let filter = text(&step["uses"]).starts_with("dorny/paths-filter@");
         if filter && outcome == "success" && !event.no_outputs {

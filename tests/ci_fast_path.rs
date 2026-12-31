@@ -1,5 +1,6 @@
 //! CI's fast path (#4473): a pull request that changes only files under `.proofkin/skills/` runs
-//! just the tests that read this repository's own skills and the claims' ids. These tests work
+//! just the tests that read this repository's own skills and the claims' ids. One that only
+//! bumps the version (#4838) runs just fmt and clippy. These tests work
 //! out from ci.yml and windows.yml which jobs GitHub would run for an event and how the summary
 //! jobs end, without running a workflow, and scan the repository's tests for any that read the
 //! skills and aren't on the fast path's list.
@@ -11,7 +12,7 @@ mod workflow;
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use workflow::{Event, Run, run, yaml};
 
 const SKILL: &str = ".proofkin/skills/proofkin-dev.md";
@@ -377,6 +378,190 @@ fn no_job_polls_for_another_on_the_fast_path() {
     }
 }
 
+/// `event` with the files of a version bump, of which the changes job's script says `said`.
+fn bump(event: Event, said: Option<&'static str>) -> Event {
+    Event {
+        files: vec!["Cargo.toml".to_owned(), "Cargo.lock".to_owned()],
+        version_bump: said,
+        ..event
+    }
+}
+
+/// `event` as pull requests that aren't known to only bump the version, though they change its
+/// files: the script said false or nothing, or the pull request goes into another branch, whose
+/// base may become main without a new run.
+fn not_surely_a_bump(event: &Event) -> Vec<Event> {
+    let stacked = Event {
+        base: "x",
+        ..event.clone()
+    };
+    vec![
+        bump(event.clone(), Some("false")),
+        bump(event.clone(), Some("")),
+        bump(event.clone(), None),
+        bump(stacked, Some("true")),
+    ]
+}
+
+/// The jobs a version bump's pull request runs keep clippy's --locked, which fails when
+/// Cargo.lock doesn't match, and no step of theirs is left out for it.
+fn assert_checks_the_lock(workflow: &Value) {
+    let steps = workflow["jobs"]["fmt-clippy"]["steps"].as_array().unwrap();
+    let clippy = steps.iter().find(|step| step["id"] == "clippy").unwrap();
+    let command = clippy["run"].as_str().unwrap();
+    assert!(
+        command.starts_with("cargo clippy ") && command.contains(" --locked "),
+        "{command}"
+    );
+    assert_eq!(clippy["if"], "${{ !cancelled() }}");
+}
+
+#[test]
+fn ci_runs_only_fmt_and_clippy_for_a_version_bump_and_everything_on_main_or_when_unsure() {
+    let ci = workflow_file("ci.yml");
+    let ran = |event: &Event| run(&ci, event).ran();
+    let bumped = ["changes", "fmt-clippy", "test"];
+    for action in ["opened", "synchronize", "reopened"] {
+        let event = bump(pull_request(action, &["docs"], &[]), Some("true"));
+        assert_eq!(ran(&event), names(&bumped), "{action}");
+    }
+    let labeled = bump(pull_request("synchronize", &["windows"], &[]), Some("true"));
+    assert_eq!(ran(&labeled), with(&bumped, &["windows"]));
+    assert_checks_the_lock(&ci);
+
+    // The same files on main and on a batch branch.
+    assert_eq!(
+        ran(&bump(push("refs/heads/main"), Some("true"))),
+        with(&CI_FULL, &["image", "close-failure-issue"])
+    );
+    assert_eq!(
+        ran(&bump(push("refs/heads/proofkin/queue/7"), Some("true"))),
+        with(&CI_FULL, &["wait-for-test"])
+    );
+
+    let event = pull_request("synchronize", &[], &[]);
+    let full = with(&CI_FULL, &["changes", "wait-for-test", "image"]);
+    for unsure in not_surely_a_bump(&event) {
+        assert_eq!(
+            ran(&unsure),
+            full,
+            "{:?} into {}",
+            unsure.version_bump,
+            unsure.base
+        );
+    }
+    // A changes job that didn't pass, though it said 'true' first.
+    for ended in ["failure", "cancelled"] {
+        let unsure = ending(bump(event.clone(), Some("true")), "changes", ended);
+        assert_eq!(ran(&unsure), full, "changes {ended}");
+    }
+}
+
+#[test]
+fn both_windows_entry_points_run_only_fmt_and_clippy_for_a_version_bump() {
+    let windows = workflow_file("windows.yml");
+    let ran = |event: &Event| run(&windows, event).ran();
+    let full = with(&WINDOWS_FULL, &["changes", "wait-for-test-windows"]);
+    for event in [
+        labeled("windows", &[]),
+        pull_request("synchronize", &["windows"], &[]),
+    ] {
+        let bumped = bump(event.clone(), Some("true"));
+        assert_eq!(
+            ran(&bumped),
+            names(&["changes", "fmt-clippy", "test-windows"]),
+            "{:?}",
+            event.action
+        );
+        for unsure in not_surely_a_bump(&event) {
+            assert_eq!(ran(&unsure), full, "{:?}", unsure.version_bump);
+        }
+        assert_eq!(ran(&ending(bumped.clone(), "changes", "failure")), full);
+        // Only a newer run cancels changes.
+        assert_eq!(
+            ran(&ending(bumped, "changes", "cancelled")),
+            names(&["changes", "test-windows"])
+        );
+    }
+    let unlabeled = pull_request("synchronize", &[], &[]);
+    assert_eq!(ran(&bump(unlabeled, Some("true"))), names(&[]));
+    assert_checks_the_lock(&windows);
+
+    assert_eq!(
+        ran(&bump(push("refs/heads/main"), Some("true"))),
+        with(&WINDOWS_FULL, &["save-test-times", "close-failure-issue"])
+    );
+    assert_eq!(
+        ran(&bump(push("refs/heads/proofkin/queue/7"), Some("true"))),
+        with(&WINDOWS_FULL, &["wait-for-test-windows"])
+    );
+}
+
+/// On a version bump the required jobs pass, and say why, only when fmt-clippy passed and the
+/// build and the parts were skipped, as the changes job decided. Without that decision a skipped
+/// job fails them.
+#[test]
+fn the_summary_jobs_pass_on_a_version_bump_only_with_fmt_clippy_and_the_tests_skipped() {
+    let ci = workflow_file("ci.yml");
+    let windows = workflow_file("windows.yml");
+    let labeled_push = pull_request("synchronize", &["windows"], &[]);
+    let linux = ("test", ["test-build", "test-part"]);
+    let on_windows = ("test-windows", ["test-windows-build", "test-windows-part"]);
+    for (workflow, (summary, tests), event) in [
+        (&ci, linux, pull_request("synchronize", &[], &[])),
+        (&windows, on_windows, labeled("windows", &[])),
+        (&windows, on_windows, labeled_push),
+    ] {
+        let bumped = bump(event.clone(), Some("true"));
+        let passed = run(workflow, &bumped);
+        assert_eq!(passed.results[summary], "success");
+        assert_eq!(passed.steps[summary], ["Only the version changed"]);
+        for job in tests {
+            assert_eq!(passed.results[job], "skipped");
+        }
+        for result in ["failure", "cancelled", "skipped"] {
+            let ended = run(workflow, &ending(bumped.clone(), "fmt-clippy", result));
+            assert_eq!(ended.results[summary], "failure", "fmt-clippy {result}");
+        }
+
+        // A job that ran though the bump skips it, as after a mistake in its condition.
+        for job in tests {
+            let mut workflow = workflow.clone();
+            workflow["jobs"][job]["if"] = "always()".into();
+            for result in ["failure", "cancelled"] {
+                let ended = run(&workflow, &ending(bumped.clone(), job, result));
+                assert_eq!(ended.results[job], result);
+                assert_eq!(ended.results[summary], "failure", "{job} {result}");
+            }
+        }
+
+        // Skipped tests without the decision, or with one of a changes job that then failed.
+        let mut unsure = not_surely_a_bump(&event);
+        unsure.push(ending(bumped, "changes", "failure"));
+        for event in unsure {
+            assert_eq!(run(workflow, &event).results[summary], "success");
+            for job in tests {
+                let ended = run(workflow, &ending(event.clone(), job, "skipped"));
+                assert_eq!(ended.results[summary], "failure", "{job} skipped");
+            }
+        }
+
+        let steps = workflow["jobs"][summary]["steps"].as_array().unwrap();
+        let step = steps
+            .iter()
+            .find(|step| step["name"] == "Only the version changed")
+            .unwrap();
+        let script = step["run"].as_str().unwrap();
+        let (says, checks) = script.split_once('\n').unwrap();
+        assert!(says.contains("only bumps the version"), "{says}");
+        assert!(says.contains("Main runs them once it is merged"), "{says}");
+        assert!(says.ends_with(">> \"$GITHUB_STEP_SUMMARY\""), "{says}");
+        // Each of the three checks fails the step.
+        assert_eq!(checks.matches("\n  failed=1\nfi\n").count(), 3, "{checks}");
+        assert!(checks.ends_with("\nexit \"$failed\"\n"), "{checks}");
+    }
+}
+
 /// The two changes jobs decide alike, from the merge commit and its first parent, and may only
 /// read: the repository, and in ci.yml the pull request's files, for the image's filter. Each
 /// job needs the jobs it reads.
@@ -392,7 +577,9 @@ fn the_changes_jobs_decide_alike_from_the_merge_commit_and_may_only_read() {
         // The event's own commit, also on a rerun.
         assert_eq!(steps[0]["with"]["ref"], Value::Null);
         assert_eq!(steps[1]["id"], "skills");
-        (steps[..2].to_vec(), job["outputs"]["skills-only"].clone())
+        assert_eq!(steps[2]["id"], "bump");
+        let outputs = ["skills-only", "version-bump"].map(|name| job["outputs"][name].clone());
+        (steps[..3].to_vec(), outputs)
     };
     assert_eq!(decision(&ci), decision(&windows));
     assert_eq!(
@@ -423,6 +610,90 @@ fn the_changes_jobs_decide_alike_from_the_merge_commit_and_may_only_read() {
     }
 }
 
+/// A repository in a temporary folder, on whose merge commits a changes job's script runs as the
+/// runner runs it.
+struct Repo {
+    dir: tempfile::TempDir,
+    /// The next commit's time, later for each git command: git lists the newest merge base first.
+    clock: std::cell::Cell<u64>,
+}
+
+impl Repo {
+    fn new(script: &str) -> Self {
+        let repo = Self {
+            dir: tempfile::tempdir().unwrap(),
+            clock: std::cell::Cell::new(1_700_000_000),
+        };
+        std::fs::create_dir(repo.path("")).unwrap();
+        std::fs::write(repo.dir.path().join("script.sh"), script).unwrap();
+        std::fs::write(repo.dir.path().join("gitconfig"), "").unwrap();
+        repo.must(&["init", "-q", "-b", "main"]);
+        repo
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.dir.path().join("repo").join(file)
+    }
+
+    fn git(&self, args: &[&str]) -> std::process::Output {
+        let shell_path = |file: &str| {
+            let path = self.dir.path().join(file);
+            path.to_str().unwrap().replace('\\', "/")
+        };
+        self.clock.set(self.clock.get() + 1);
+        std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "core.autocrlf=false", "-c", "gc.auto=0"])
+            // Git's own shell finds bash on Windows too.
+            .args(["-c", "alias.decide=!bash -e \"$SCRIPT\""])
+            .args(args)
+            .current_dir(self.path(""))
+            .env("GIT_CONFIG_GLOBAL", self.dir.path().join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_COMMITTER_DATE", format!("{} +0000", self.clock.get()))
+            .env("SCRIPT", shell_path("script.sh"))
+            .env("GITHUB_OUTPUT", shell_path("output"))
+            .output()
+            .unwrap()
+    }
+
+    fn must(&self, args: &[&str]) {
+        let done = self.git(args);
+        let error = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "git {args:?}: {error}");
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = self.path(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn commit(&self) {
+        self.must(&["add", "-A"]);
+        self.must(&["commit", "-qm", "c"]);
+    }
+
+    /// Whether the script passes on the commit checked out, and what it says.
+    fn decide(&self) -> (bool, String) {
+        let output = self.dir.path().join("output");
+        std::fs::write(&output, "").unwrap();
+        let passed = self.git(&["decide"]).status.success();
+        (passed, std::fs::read_to_string(&output).unwrap())
+    }
+
+    /// What the script says of a pull request with `change`, from the branch `start`, merged
+    /// into main.
+    fn decision(&self, change: &dyn Fn()) -> (bool, String) {
+        self.must(&["checkout", "-qB", "pull", "start"]);
+        change();
+        self.commit();
+        self.must(&["checkout", "-q", "--detach", "main"]);
+        self.must(&["merge", "-q", "--no-ff", "-m", "m", "pull"]);
+        self.decide()
+    }
+}
+
 /// Runs the changes jobs' script on merge commits, as the runner does: it says `only` for a pull
 /// request that changes skills and nothing else, whatever main changed since the branch left it,
 /// and finds the one other file among more than the 3,000 GitHub lists. Without the base commit
@@ -430,68 +701,18 @@ fn the_changes_jobs_decide_alike_from_the_merge_commit_and_may_only_read() {
 #[test]
 fn the_changes_jobs_script_finds_only_skills_in_the_merge_commit_whatever_its_size() {
     let ci = workflow_file("ci.yml");
-    let script = ci["jobs"]["changes"]["steps"][1]["run"].as_str().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    std::fs::create_dir(&repo).unwrap();
-    let script_file = dir.path().join("script.sh");
-    std::fs::write(&script_file, script).unwrap();
-    let output = dir.path().join("output");
-    let config = dir.path().join("gitconfig");
-    std::fs::write(&config, "").unwrap();
-    let shell_path = |path: &Path| path.to_str().unwrap().replace('\\', "/");
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(["-c", "core.autocrlf=false", "-c", "gc.auto=0"])
-            // Git's own shell finds bash on Windows too.
-            .args(["-c", "alias.decide=!bash -e \"$SCRIPT\""])
-            .args(args)
-            .current_dir(&repo)
-            .env("GIT_CONFIG_GLOBAL", &config)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("SCRIPT", shell_path(&script_file))
-            .env("GITHUB_OUTPUT", shell_path(&output))
-            .output()
-            .unwrap()
-    };
-    let must = |args: &[&str]| {
-        let done = git(args);
-        let error = String::from_utf8_lossy(&done.stderr);
-        assert!(done.status.success(), "git {args:?}: {error}");
-    };
-    let write = |file: &str, text: &str| {
-        let path = repo.join(file);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    };
-    let commit = || {
-        must(&["add", "-A"]);
-        must(&["commit", "-qm", "c"]);
-    };
-    let decide = || {
-        std::fs::write(&output, "").unwrap();
-        let passed = git(&["decide"]).status.success();
-        (passed, std::fs::read_to_string(&output).unwrap())
-    };
+    let repo = Repo::new(ci["jobs"]["changes"]["steps"][1]["run"].as_str().unwrap());
+    let write = |file: &str, text: &str| repo.write(file, text);
+    let decision = |change: &dyn Fn()| repo.decision(change);
 
-    must(&["init", "-q", "-b", "main"]);
     write(SKILL, "one\ntwo\nthree\n");
     write("src/lib.rs", "one\n");
-    commit();
-    assert_eq!(decide(), (false, String::new()), "no base commit");
-    must(&["branch", "start"]);
+    repo.commit();
+    assert_eq!(repo.decide(), (false, String::new()), "no base commit");
+    repo.must(&["branch", "start"]);
     write("build.rs", "main moved on\n");
-    commit();
+    repo.commit();
 
-    let decision = |change: &dyn Fn()| {
-        must(&["checkout", "-qB", "pull", "start"]);
-        change();
-        commit();
-        must(&["checkout", "-q", "--detach", "main"]);
-        must(&["merge", "-q", "--no-ff", "-m", "m", "pull"]);
-        decide()
-    };
     let only = (true, "only=true\n".to_owned());
     let not_only = (true, String::new());
     assert_eq!(decision(&|| write(SKILL, "one\ntwo\nfour\n")), only);
@@ -504,14 +725,14 @@ fn the_changes_jobs_script_finds_only_skills_in_the_merge_commit_whatever_its_si
         assert_eq!(decision(&change), not_only, "{what}");
     }
     let moved_out = || {
-        std::fs::create_dir_all(repo.join("docs")).unwrap();
-        std::fs::rename(repo.join(SKILL), repo.join("docs/moved.md")).unwrap();
+        std::fs::create_dir_all(repo.path("docs")).unwrap();
+        std::fs::rename(repo.path(SKILL), repo.path("docs/moved.md")).unwrap();
     };
     assert_eq!(decision(&moved_out), not_only, "moved out");
     let moved_in = || {
         std::fs::rename(
-            repo.join("src/lib.rs"),
-            repo.join(".proofkin/skills/lib.md"),
+            repo.path("src/lib.rs"),
+            repo.path(".proofkin/skills/lib.md"),
         )
         .unwrap()
     };
@@ -523,6 +744,158 @@ fn the_changes_jobs_script_finds_only_skills_in_the_merge_commit_whatever_its_si
         write("src/lib.rs", "two\n");
     };
     assert_eq!(decision(&many), not_only, "more files than GitHub lists");
+}
+
+/// The path of a Python with tomllib (3.11), which scripts/ci_version_bump.py needs. CI must have
+/// one. Not the name that found it: `py` would follow the script's first line to another Python.
+fn python() -> Option<String> {
+    let found = ["python3", "python", "py"].into_iter().find_map(|name| {
+        let out = std::process::Command::new(name)
+            .args(["-c", "import sys, tomllib; print(sys.executable)"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())?;
+        Some(String::from_utf8(out.stdout).ok()?.trim().to_owned())
+    });
+    if found.is_none() {
+        assert!(std::env::var_os("CI").is_none(), "CI has no Python 3.11");
+        eprintln!("skipping: no Python 3.11 on PATH to run scripts/ci_version_bump.py");
+    }
+    found
+}
+
+const BUMP_SCRIPT: &str = "scripts/ci_version_bump.py";
+
+fn bump_says(answer: bool) -> (bool, String) {
+    (true, format!("version_bump={answer}\n"))
+}
+
+/// A repository whose main has [`BUMP_SCRIPT`] and a package, on which the changes jobs' other
+/// script runs. None (and a note) when there is no Python.
+fn bump_repo() -> Option<Repo> {
+    let ci = workflow_file("ci.yml");
+    let script = ci["jobs"]["changes"]["steps"][2]["run"].as_str().unwrap();
+    let call = "| python3 -I - ";
+    assert_eq!(script.matches(call).count(), 1, "{script}");
+    let python = python()?.replace('\\', "/");
+    let repo = Repo::new(&script.replace(call, &format!("| \"{python}\" -I - ")));
+    repo.write(BUMP_SCRIPT, &repo_file(BUMP_SCRIPT));
+    repo.set_manifest("0.1.0");
+    repo.set_lock("0.1.0");
+    repo.write("src/lib.rs", "one\n");
+    repo.commit();
+    repo.must(&["branch", "start"]);
+    Some(repo)
+}
+
+impl Repo {
+    fn set_manifest(&self, version: &str) {
+        let text = format!("[package]\nname = \"app\"\nversion = \"{version}\"\n");
+        self.write("Cargo.toml", &text);
+    }
+
+    fn set_lock(&self, version: &str) {
+        let text = format!("version = 4\n\n[[package]]\nname = \"app\"\nversion = \"{version}\"\n");
+        self.write("Cargo.lock", &text);
+    }
+
+    fn bump(&self) {
+        self.set_manifest("0.2.0");
+        self.set_lock("0.2.0");
+    }
+}
+
+/// Runs the changes jobs' other script on merge commits: it asks scripts/ci_version_bump.py about
+/// the whole pull request, as the merge commit changes main, not about its last commit, nor what
+/// main changed since. Without a base commit it says nothing, which gets the full CI.
+#[test]
+fn the_changes_jobs_script_finds_a_version_bump_in_the_whole_pull_request() {
+    let Some(repo) = bump_repo() else { return };
+    assert_eq!(repo.decide(), (true, String::new()), "no base commit");
+    repo.write("build.rs", "main moved on\n");
+    repo.commit();
+
+    let bump = || repo.bump();
+    assert_eq!(repo.decision(&bump), bump_says(true), "one commit");
+    let main_merged_in = || {
+        repo.set_manifest("0.2.0");
+        repo.commit();
+        repo.must(&["merge", "-q", "--no-ff", "-m", "m", "main"]);
+        repo.set_lock("0.2.0");
+    };
+    assert_eq!(
+        repo.decision(&main_merged_in),
+        bump_says(true),
+        "two commits, with main merged in between"
+    );
+    let more_before = || {
+        repo.write("src/lib.rs", "two\n");
+        repo.commit();
+        repo.bump();
+    };
+    assert_eq!(
+        repo.decision(&more_before),
+        bump_says(false),
+        "only the last commit is a bump"
+    );
+}
+
+/// A bump whose merge takes a feature out of main isn't one, though a diff from the newer of its
+/// two merge bases shows only the bump. Main's copy of scripts/ci_version_bump.py decides, not
+/// the pull request's, and when main has none there is no answer, which gets the full CI.
+#[test]
+fn the_bases_script_judges_a_bump_by_what_the_merge_does_to_the_base() {
+    let Some(repo) = bump_repo() else { return };
+    repo.must(&["checkout", "-qb", "feature"]);
+    repo.write("src/feature.rs", "feature\n");
+    repo.commit();
+    repo.must(&["checkout", "-q", "main"]);
+    repo.write("build.rs", "main moved on\n");
+    repo.commit();
+
+    let lenient_script = || {
+        let script = repo_file(BUMP_SCRIPT);
+        let not_a_bump = "answer, reason = \"false\", str(error)";
+        assert_eq!(script.matches(not_a_bump).count(), 1);
+        let a_bump = not_a_bump.replace("false", "true");
+        repo.write(BUMP_SCRIPT, &script.replace(not_a_bump, &a_bump));
+        repo.bump();
+    };
+    assert_eq!(
+        repo.decision(&lenient_script),
+        bump_says(false),
+        "the pull request's own script calls everything a bump"
+    );
+
+    let feature_dropped = || {
+        repo.must(&["reset", "-q", "--hard", "main"]);
+        repo.must(&["merge", "-q", "--no-ff", "-m", "m", "feature"]);
+        repo.must(&["revert", "--no-edit", "-m", "1", "HEAD"]);
+        repo.must(&["checkout", "-q", "main"]);
+        repo.must(&["merge", "-q", "--no-ff", "-m", "m", "feature"]);
+        repo.must(&["checkout", "-q", "pull"]);
+        repo.bump();
+    };
+    assert_eq!(
+        repo.decision(&feature_dropped),
+        bump_says(false),
+        "the merge takes the feature out of main"
+    );
+    assert!(!repo.path("src/feature.rs").exists());
+    // The history is the one meant: from the merge base git names first, only the bump shows.
+    let says = |args: &[&str]| String::from_utf8(repo.git(args).stdout).unwrap();
+    let bases = says(&["merge-base", "--all", "HEAD^1", "HEAD^2"]);
+    assert_eq!(bases.lines().count(), 2, "{bases}");
+    let first = says(&["merge-base", "HEAD^1", "HEAD^2"]);
+    let changed = says(&["diff", "--name-only", first.trim(), "HEAD^2"]);
+    assert_eq!(changed, "Cargo.lock\nCargo.toml\n");
+
+    repo.must(&["checkout", "-q", "main"]);
+    repo.must(&["rm", "-q", BUMP_SCRIPT]);
+    repo.commit();
+    let bump = || repo.bump();
+    let nothing = (true, String::new());
+    assert_eq!(repo.decision(&bump), nothing, "no script on main");
 }
 
 /// The tests the list must keep. The scan finds only those that read this repository's skills,
