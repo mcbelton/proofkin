@@ -1316,6 +1316,22 @@ name of only `*`s and dots (`*`, `*.*`) matches whole sets of any folder's files
 as `.proofkin` only where the path goes on into `profiles`, and `ls src/*` still runs. Name the
 workspace's `.proofkin/` from its top, not by its absolute path.
 
+On Windows, four more kinds of word aren't taken for a path
+([#4822](https://github.com/mcbelton/proofkin/issues/4822)):
+
+- a quoted line end or tab (`'\r\n'`) that is a value in a script's code, as in
+  `s.replace('\r\n', '\n')` or `if '\n' in s`, while nothing by that name is at the drive's root;
+- a word that starts with an escape (`\nuse`, `\\`) in a script handed whole to Python or Node
+  (`@'` ... `'@ | python -`), while nothing by that name is there;
+- the name after Python's `as` (`with open(path) as f:`), while there is no such drive;
+- PowerShell's range operator between two groups, in the index of a variable or a group
+  (`$l[($a-1)..($b-1)]`) or first in a group or a block (`{ ($a)..($b) }`).
+
+Anywhere else the same words are checked: as an argument (`type '\n'`, `dir [($x)..($x)]`), after a
+backtick, a `;` or a line end, and where `cmd` joins a quoted part to what follows it
+(`"\t"emp`). A path that a command puts together as it runs isn't caught here: the sandbox is
+what keeps it out.
+
 The path check skips a word that is a regex pattern: Select-String's `-Pattern` value, the
 pattern argument of `rg`, `grep` and `findstr`, the pattern of `git grep` (the value of `-e`, or
 without one its first argument that isn't an option), the `-G` and `-S` value of `git log` and
