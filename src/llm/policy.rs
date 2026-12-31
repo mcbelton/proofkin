@@ -651,6 +651,9 @@ fn is_within(path: &Path, folder: &Path) -> bool {
 /// no grant of its own, and a task's commit always leaves it out, as it does build caches.
 pub const TEMP_DIR: &str = ".proofkin-tmp";
 
+/// What the name of each file has that the Copilot CLI saves a tool's long output in.
+pub(crate) const SAVED_OUTPUT: &str = "-copilot-tool-output-";
+
 /// The temp folder of the model whose workspace is `workspace` (see [`TEMP_DIR`]).
 pub fn temp_folder(workspace: &Path) -> PathBuf {
     workspace.join(TEMP_DIR)
@@ -1155,6 +1158,8 @@ pub struct Workspace {
     root: PathBuf,
     /// Folders outside it that reads may be in too, canonicalized ([`Self::with_readable`]).
     readable: Vec<PathBuf>,
+    /// The private folder of its session's long outputs, canonicalized ([`Self::with_outputs`]).
+    outputs: Option<PathBuf>,
     /// Folders outside it whose programs shell commands may name, canonicalized
     /// ([`Self::with_programs`]).
     programs: Vec<PathBuf>,
@@ -1184,6 +1189,7 @@ impl Workspace {
         Ok(Self {
             root,
             readable: Vec::new(),
+            outputs: None,
             programs: Vec::new(),
             profile,
             changes: Vec::new(),
@@ -1200,6 +1206,15 @@ impl Workspace {
             .iter()
             .filter_map(|folder| std::fs::canonicalize(folder).ok())
             .collect();
+        self
+    }
+
+    /// This workspace, whose session may also read what is in `folder`, its own for long outputs:
+    /// this very folder, though it is in the profile, and nothing beside it. Any other session's
+    /// reads there stay refused, as everywhere in the profile. A folder that can't be resolved is
+    /// left out.
+    pub(crate) fn with_outputs(mut self, folder: &Path) -> Self {
+        self.outputs = std::fs::canonicalize(folder).ok();
         self
     }
 
@@ -1295,6 +1310,9 @@ impl Workspace {
 
     /// Why reading `path` is refused, or `None` if allowed.
     pub fn check_read(&self, path: &str) -> Option<String> {
+        if self.in_outputs(path) {
+            return None;
+        }
         let (resolved, rel) = match self.locate(path) {
             Ok(found) => found,
             Err(reason) => match self.in_readable(path) {
@@ -1304,6 +1322,14 @@ impl Workspace {
         };
         (self.in_profile(&resolved) || is_sensitive(&rel))
             .then(|| format!("{path} may contain credentials"))
+    }
+
+    /// Whether `path`, after resolving `..` and symlinks, is in its session's private folder
+    /// ([`Self::with_outputs`]).
+    fn in_outputs(&self, path: &str) -> bool {
+        self.outputs.as_ref().is_some_and(|folder| {
+            resolve(&self.root, Path::new(path)).is_some_and(|path| path.starts_with(folder))
+        })
     }
 
     /// `path` after resolving `..` and symlinks, and relative to the folder outside the
@@ -3251,6 +3277,42 @@ pub(crate) mod tests {
             let path = root.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "").unwrap();
+        }
+    }
+
+    /// Issue #4836: a session reads its own private folder in the profile, and nothing else there:
+    /// not another session's, nor through `..` or a link. It writes nothing there. A session whose
+    /// folder holds the profile doesn't read it.
+    #[test]
+    fn a_private_folder_in_the_profile_is_read_by_its_own_session_only() {
+        let shared = tempfile::tempdir().unwrap();
+        let review = tempfile::tempdir().unwrap();
+        let profile = shared.path().join(".proofkin");
+        let all = profile.join("copilot").join("proofkin-outputs");
+        let (own, other) = (all.join("outputs-1"), all.join("outputs-2"));
+        for folder in [&own, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("saved.txt"), "an output").unwrap();
+        }
+        link_dir(&other, &own.join("link"));
+        let saved = own.join("saved.txt");
+        let ws = |dir: &Path| Workspace::with_profile(dir, std::slice::from_ref(&profile)).unwrap();
+        let session = ws(review.path()).with_outputs(&own);
+        let read = |ws: &Workspace, path: &Path| ws.check_read(path.to_str().unwrap());
+        assert_eq!(read(&session, &saved), None);
+        assert_eq!(read(&session, &own), None);
+        for path in [
+            all.clone(),
+            other.join("saved.txt"),
+            own.join("..").join("outputs-2").join("saved.txt"),
+            own.join("link").join("saved.txt"),
+            all.join("outputs-11"),
+        ] {
+            assert!(read(&session, &path).is_some(), "{}", path.display());
+        }
+        assert!(session.check_write(saved.to_str().unwrap()).is_some());
+        for ws in [ws(shared.path()), ws(shared.path()).with_outputs(&other)] {
+            assert!(read(&ws, &saved).is_some());
         }
     }
 

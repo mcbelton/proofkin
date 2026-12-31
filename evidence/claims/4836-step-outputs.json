@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "STEP-LONG-OUTPUTS-4836",
+      "area": "plans",
+      "claim": "A Copilot task that may edit its workspace has the CLI save tool outputs too long for its model in .proofkin-tmp in that workspace, not in the machine's temp folder (#4836). Its session is told so when it is created and when it is resumed on another CLI; the folder is made before that, and goes with the run unless it was there before. The model may read and search a file saved there, and one in the machine's temp folder stays refused. A command that fails with a long output keeps the output's end in its Activity.",
+      "tests": [
+        "lib::llm::copilot::renewal::a_steps_session_saves_long_outputs_in_its_temp_folder_created_or_resumed",
+        "lib::llm::copilot::a_steps_model_may_read_and_search_its_saved_output_but_none_in_the_machines_temp",
+        "lib::llm::copilot::a_steps_failed_command_keeps_the_end_of_the_output_saved_in_its_temp_folder"
+      ]
+    },
+    {
+      "id": "STEP-LONG-OUTPUTS-LINKS-4836",
+      "area": "plans",
+      "claim": "A Copilot task's saved long output (#4836) is read for its Activity only from the task's own .proofkin-tmp, when neither the folder nor the file is a link and the file starts as the CLI's note shows. A task whose .proofkin-tmp is a link or a file fails saying so before its session starts, rather than save its outputs elsewhere, and the link is left as it is.",
+      "tests": [
+        "lib::llm::copilot::a_link_in_place_of_a_steps_temp_folder_is_refused_for_its_outputs",
+        "lib::llm::copilot::a_steps_saved_output_is_read_only_if_it_is_no_link_and_starts_as_its_note_shows"
+      ]
+    }
+  ]
+}

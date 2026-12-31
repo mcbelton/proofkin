@@ -22,13 +22,16 @@ use super::*;
 /// ([`mcp_arg_refusal`]). And the results of the task's MCP tools go in the
 /// external-content envelope (see [`crate::boundary`]): they come from outside the task,
 /// e.g. a web page. At `full` access, each shell command runs with its temp folder the
-/// model's own ([`with_temp_folder`]).
+/// model's own ([`with_temp_folder`]). In a session without a folder for long outputs, each
+/// tool's result is cut to what the model may get ([`cut_to`]), and says so.
 pub(super) struct TaskHooks {
     pub(super) access: Access,
     pub(super) workspace: Workspace,
     pub(super) mcp: BTreeMap<String, McpServer>,
     /// The model's temp folder, for its shell commands.
     pub(super) temp: Option<PathBuf>,
+    /// Whether long outputs are cut, as its session has no folder for them.
+    pub(super) cuts_outputs: bool,
 }
 
 impl TaskHooks {
@@ -74,15 +77,28 @@ impl SessionHooks for TaskHooks {
         input: PostToolUseInput,
         _ctx: HookContext,
     ) -> Option<PostToolUseOutput> {
-        let tool = input.tool_name.strip_prefix("mcp-")?;
+        let Some(tool) = input.tool_name.strip_prefix("mcp-") else {
+            let long = self.cuts_outputs && input.tool_result.to_string().len() > SHOWN;
+            return long.then(|| PostToolUseOutput {
+                modified_result: Some(cut(input.tool_result, &str::to_owned)),
+                ..Default::default()
+            });
+        };
         if crate::profile::env_setting_os("DEBUG_PERMISSIONS").is_some() {
             eprintln!(
                 "  copilot: MCP result of {}: {}",
                 input.tool_name, input.tool_result
             );
         }
+        let source = format!("mcp:{tool}");
+        let result = if self.cuts_outputs {
+            // What Proofkin says of the cut is outside the envelope.
+            cut(input.tool_result, &|s| crate::boundary::wrap(&source, s))
+        } else {
+            spotlight(&source, input.tool_result)
+        };
         Some(PostToolUseOutput {
-            modified_result: Some(spotlight(&format!("mcp:{tool}"), input.tool_result)),
+            modified_result: Some(result),
             ..Default::default()
         })
     }
@@ -90,17 +106,28 @@ impl SessionHooks for TaskHooks {
 
 /// `result` with every text the model reads in an envelope; its shape is kept.
 pub(crate) fn spotlight(source: &str, result: Value) -> Value {
-    let wrap = |s: &str| Value::String(crate::boundary::wrap(source, s));
+    each_text(result, 0, &|s, _| crate::boundary::wrap(source, s))
+}
+
+/// `result` with the texts the model reads as `show` shows them, cut to [`SHOWN`] bytes in all.
+fn cut(result: Value, show: &dyn Fn(&str) -> String) -> Value {
+    each_text(result, SHOWN, &|s, left| cut_to(s, left, show))
+}
+
+/// `result` with every text the model reads as `show` gives it; its shape is kept. `show` gets
+/// what is left of `limit` for a text, which the texts of one list share.
+fn each_text(result: Value, limit: usize, show: &dyn Fn(&str, &mut usize) -> String) -> Value {
+    let mut left = limit;
     match result {
-        Value::String(s) => wrap(&s),
+        Value::String(s) => Value::String(show(&s, &mut left)),
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
                 .map(|item| match item {
-                    Value::String(s) => wrap(&s),
+                    Value::String(s) => Value::String(show(&s, &mut left)),
                     Value::Object(mut o) if o.get("text").is_some_and(Value::is_string) => {
-                        let text = o["text"].as_str().unwrap_or_default().to_owned();
-                        o.insert("text".into(), wrap(&text));
+                        let text = show(o["text"].as_str().unwrap_or_default(), &mut left);
+                        o.insert("text".into(), Value::String(text));
                         Value::Object(o)
                     }
                     other => other,
@@ -108,27 +135,27 @@ pub(crate) fn spotlight(source: &str, result: Value) -> Value {
                 .collect(),
         ),
         Value::Object(mut o) => {
-            let mut wrapped = false;
+            let mut shown = false;
             for key in ["textResultForLlm", "text"] {
                 if let Some(Value::String(s)) = o.get(key) {
-                    let w = wrap(s);
-                    o.insert(key.into(), w);
-                    wrapped = true;
+                    let text = show(s, &mut limit.clone());
+                    o.insert(key.into(), Value::String(text));
+                    shown = true;
                 }
             }
             for key in ["content", "contents"] {
                 if let Some(content) = o.remove(key) {
-                    wrapped |= content.is_string() || content.is_array();
-                    o.insert(key.into(), spotlight(source, content));
+                    shown |= content.is_string() || content.is_array();
+                    o.insert(key.into(), each_text(content, limit, show));
                 }
             }
-            if wrapped {
+            if shown {
                 Value::Object(o)
             } else {
-                wrap(&Value::Object(o).to_string())
+                Value::String(show(&Value::Object(o).to_string(), &mut left))
             }
         }
-        other => wrap(&other.to_string()),
+        other => Value::String(show(&other.to_string(), &mut left)),
     }
 }
 
@@ -207,6 +234,8 @@ pub(super) struct AccessPolicy {
     pub(super) mcp: BTreeMap<String, McpServer>,
     /// The model's temp folder, which its shell commands get ([`TaskHooks`]).
     pub(super) temp: Option<PathBuf>,
+    /// Whether its session has no folder for long outputs, which are then cut ([`TaskHooks`]).
+    pub(super) cuts_outputs: bool,
     /// Its run was dropped: a session that wakes up later may do nothing more, as another may
     /// work in the workspace by then (#4360).
     pub(super) closed: AtomicBool,
@@ -778,6 +807,7 @@ mod tests {
             workspace: ws.clone(),
             mcp: BTreeMap::new(),
             temp: None,
+            cuts_outputs: false,
         };
         let body = |refused: &str| {
             format!(
@@ -896,6 +926,7 @@ mod tests {
             workspace: ws.clone(),
             mcp: BTreeMap::new(),
             temp: Some(temp.to_path_buf()),
+            cuts_outputs: false,
         };
         let policy = AccessPolicy {
             question_only: false,
@@ -903,6 +934,7 @@ mod tests {
             workspace: ws.clone(),
             mcp: BTreeMap::new(),
             temp: Some(temp.to_path_buf()),
+            cuts_outputs: false,
             closed: AtomicBool::new(false),
         };
         (hooks, policy)
@@ -1225,6 +1257,7 @@ mod tests {
             workspace: ws,
             mcp: mcp.clone(),
             temp: None,
+            cuts_outputs: false,
         };
         let mut server = FakeMcpServer::start(&log);
         // What Copilot does with a call: the pre-tool hook, then the permission handler,
@@ -1333,6 +1366,7 @@ mod tests {
             workspace: ws,
             mcp: mcp.clone(),
             temp: None,
+            cuts_outputs: false,
         };
         let mut server = FakeMcpServer::start(&log);
         let mut call = |tool: &str, args: Value| -> Result<String, Vec<String>> {
@@ -1422,6 +1456,7 @@ mod tests {
             workspace: ws,
             mcp: mcp.clone(),
             temp: None,
+            cuts_outputs: false,
         };
         let mut server = FakeMcpServer::start(&log);
         let mut call = |tool: &str, args: Value| -> Result<String, Vec<String>> {
@@ -1565,5 +1600,57 @@ mod tests {
         );
         let unknown = spotlight("mcp:x", json!({ "rows": [1, 2] }));
         assert!(unknown.as_str().unwrap().contains("{\"rows\":[1,2]}"));
+    }
+
+    /// Issue #4836: in a session without a folder for long outputs, a long result is cut, also
+    /// one that comes in parts, and says so and to narrow the command. That is outside the
+    /// envelope of an MCP tool's result, in which the model follows nothing. A short result, and
+    /// any in a session that saves long ones, stays whole.
+    #[tokio::test]
+    async fn a_long_result_is_cut_only_without_a_folder_for_it_and_says_so_outside_the_envelope() {
+        let (_dir, ws) = workspace();
+        let shown = async |cuts_outputs: bool, tool: &str, result: &Value| {
+            let hooks = TaskHooks {
+                access: Access::ReadOnly,
+                workspace: ws.clone(),
+                mcp: BTreeMap::new(),
+                temp: None,
+                cuts_outputs,
+            };
+            let input = json!({
+                "sessionId": "s", "timestamp": 1, "cwd": "x",
+                "toolName": tool, "toolArgs": {}, "toolResult": result,
+            });
+            let input = serde_json::from_value(input).unwrap();
+            let ctx = HookContext {
+                session_id: "s".into(),
+            };
+            let output = hooks.on_post_tool_use(input, ctx).await;
+            output.and_then(|output| output.modified_result)
+        };
+        // Of two bytes a letter, with one byte first: the limit is in the middle of a letter.
+        let long = format!("x{}", "é".repeat(SHOWN));
+        let whole = json!({ "textResultForLlm": long, "resultType": "success" });
+        assert_eq!(shown(false, "grep", &whole).await, None);
+        assert_eq!(shown(true, "grep", &json!("short")).await, None);
+        let cut = shown(true, "grep", &whole).await.unwrap();
+        assert_eq!(cut["resultType"], "success");
+        let text = cut["textResultForLlm"].as_str().unwrap();
+        let (start, note) = text.split_once('\n').unwrap();
+        assert_eq!(start, &long[..SHOWN - 1]);
+        assert!(note.starts_with("[Proofkin cut this output: "), "{note}");
+        assert!(note.contains("narrow your command or search"), "{note}");
+
+        let part = json!({ "type": "text", "text": "#".repeat(SHOWN / 2 + 1) });
+        let parts = json!({ "content": [part, part, part] });
+        let cut = shown(true, "mcp-docs-search", &parts).await.unwrap();
+        let texts = [0, 1, 2].map(|n| cut["content"][n]["text"].as_str().unwrap());
+        let total: usize = texts.iter().map(|text| text.matches('#').count()).sum();
+        assert_eq!(total, SHOWN);
+        assert!(texts[0].ends_with("</external_content>"));
+        let (enveloped, note) = texts[1].split_once("</external_content>").unwrap();
+        assert!(enveloped.starts_with("<external_content"));
+        assert!(note.contains("narrow your command"), "{note}");
+        assert!(texts[2].starts_with("[Proofkin cut this output: 0 of its "));
     }
 }

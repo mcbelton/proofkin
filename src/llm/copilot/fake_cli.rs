@@ -3,7 +3,7 @@
 //! model would, naming each image the message attached (#1401).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +31,47 @@ pub(crate) const FREEZES: &str = "(the CLI freezes)";
 /// In a message, has a signed-in fake CLI answer it only after [`GitHub::let_go`].
 pub(crate) const HOLDS: &str = "(the model works until it is let go)";
 
+/// In a message, or an earlier one of its session, has the fake CLI's model run a command that
+/// fails with [`long_output`], which the CLI saves where its session says ([`output_folder`]). The
+/// model then asks to read the file, its folder, and what is beside the folder ([`Told`]).
+pub(crate) const FAILS_AT_LENGTH: &str = "(a command fails with a long output)";
+
+/// An output too long for a model.
+pub(crate) fn long_output() -> String {
+    let lines: Vec<String> = (1..=20_000).map(|n| format!("line {n}")).collect();
+    lines.join("\n")
+}
+
+/// A file in `folder` named as the CLI names one it saves a long output in, with `text`, and
+/// what the CLI then says to the model, before how the command ended.
+pub(crate) fn saved_output(folder: &Path, text: &str) -> (tempfile::NamedTempFile, String) {
+    let file = tempfile::Builder::new()
+        .prefix("1798556363938-copilot-tool-output-")
+        .suffix(".txt")
+        .tempfile_in(folder)
+        .unwrap();
+    std::fs::write(file.path(), text).unwrap();
+    let start: String = text.chars().take(500).collect();
+    let said = format!(
+        "Output too large to read at once (192.3 KB). Saved to: {}\nConsider using tools \
+         like grep (for searching) to examine portions of the output.\n\n\
+         Preview (first 500 chars):\n{start}",
+        file.path().display()
+    );
+    (file, said)
+}
+
+/// What a fake CLI's model got of its command's long output ([`FAILS_AT_LENGTH`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Told {
+    /// The tool's result, after the session's hooks.
+    pub(crate) output: String,
+    /// The file that the CLI saved the whole output in.
+    pub(crate) saved: Option<PathBuf>,
+    /// What the model then asked to read, and whether it may.
+    pub(crate) reads: Vec<(PathBuf, bool)>,
+}
+
 /// The model that signed-in fake CLIs list, which takes images.
 pub(crate) const SEES: &str = "sees";
 
@@ -48,11 +89,23 @@ pub(crate) struct Asked {
     pub(crate) prompt: String,
 }
 
+/// Where a request for a session has the CLI save long outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Saves {
+    pub(crate) method: String,
+    /// None: it saves none.
+    pub(crate) folder: Option<PathBuf>,
+    /// Whether the folder was there when the request came.
+    pub(crate) made: bool,
+}
+
 /// GitHub, as the signed-in fake CLIs of one agent see it, with what they share: the sessions
 /// they keep on disk, and what they did. Its CLIs answer whatever tokens it refuses.
 #[derive(Clone, Default)]
 pub(crate) struct GitHub {
     seen: Arc<Mutex<Seen>>,
+    /// What the models of its CLIs got of long outputs, in order.
+    pub(crate) told: Arc<Mutex<Vec<Told>>>,
     let_go: tokio::sync::watch::Sender<bool>,
 }
 
@@ -74,6 +127,7 @@ struct Seen {
     asked: Vec<Asked>,
     /// The token of each request for a session or the models, and its method.
     opened: Vec<(String, String)>,
+    saves: Vec<Saves>,
     closed: BTreeSet<String>,
 }
 
@@ -130,6 +184,21 @@ impl GitHub {
         let seen = self.seen.lock().unwrap();
         let opened = seen.opened.iter().filter(|(by, _)| by == token);
         opened.map(|(_, method)| method.clone()).collect()
+    }
+
+    /// Where each request for a session had the CLI save long outputs, in order.
+    pub(crate) fn saves(&self) -> Vec<Saves> {
+        self.seen.lock().unwrap().saves.clone()
+    }
+
+    /// Whether a message in `session` had `text`.
+    fn was_asked(&self, session: &Value, text: &str) -> bool {
+        let seen = self.seen.lock().unwrap();
+        let events = session.as_str().and_then(|id| seen.sessions.get(id));
+        events.is_some_and(|events| {
+            let mut messages = events.iter().map(|event| event["data"]["content"].as_str());
+            messages.any(|said| said.is_some_and(|said| said.contains(text)))
+        })
     }
 
     /// The tokens of the CLIs that ended.
@@ -197,6 +266,12 @@ impl GitHub {
                 let refused = {
                     let mut seen = self.seen.lock().unwrap();
                     seen.opened.push((token.to_owned(), method.to_owned()));
+                    let folder = output_folder(params);
+                    seen.saves.push(Saves {
+                        method: method.to_owned(),
+                        made: folder.as_ref().is_some_and(|folder| folder.is_dir()),
+                        folder,
+                    });
                     let effort = &params["inference"]["reasoningEffort"];
                     if seen.refuses_efforts && !effort.is_null() {
                         return failed("the model takes no reasoning effort");
@@ -279,6 +354,97 @@ impl GitHub {
     }
 }
 
+/// The folder that the CLI saves long outputs in for a session with these `params` of its
+/// request, as the real one does: the machine's temp folder unless told another. None: it was
+/// told to save none.
+fn output_folder(params: &Value) -> Option<PathBuf> {
+    let config = &params["tools"]["largeOutput"];
+    let folder = config["outputDir"].as_str().map(PathBuf::from);
+    (config["enabled"] != false).then(|| folder.unwrap_or_else(std::env::temp_dir))
+}
+
+/// Sends `frame` to the client, and gives the frame it answers with, which `is` tells.
+async fn answered(
+    (read, write): (&mut tokio::io::DuplexStream, &mut tokio::io::DuplexStream),
+    frame: Value,
+    is: impl Fn(&Value) -> bool,
+) -> Value {
+    write_frame(write, &frame).await;
+    loop {
+        let frame = read_frame(read).await.expect("the client answers");
+        if is(&frame) {
+            return frame;
+        }
+    }
+}
+
+/// Has the model of `session` run a command that prints [`long_output`], whose result goes
+/// through the session's hooks if it is `hooked`, and gives what the model got.
+async fn long_command(
+    read: &mut tokio::io::DuplexStream,
+    write: &mut tokio::io::DuplexStream,
+    session: &Value,
+    outputs: Option<&Path>,
+    hooked: bool,
+) -> Told {
+    let (saved, output) = match outputs {
+        Some(folder) => {
+            let (file, said) = saved_output(folder, &long_output());
+            (Some(file.into_temp_path().keep().unwrap()), said)
+        }
+        None => (None, long_output()),
+    };
+    let mut told = Told {
+        output: format!("{output}\n<exited with exit code 1>"),
+        saved,
+        reads: Vec::new(),
+    };
+    if hooked {
+        let call = json!({"jsonrpc": "2.0", "id": 4836, "method": "hooks.invoke", "params": {
+            "sessionId": session, "hookType": "postToolUse", "input": {
+                "sessionId": session, "timestamp": 1, "cwd": "", "toolName": "bash",
+                "toolArgs": {"command": "cargo test"},
+                "toolResult": {"textResultForLlm": told.output, "resultType": "success"},
+            },
+        }});
+        let is = |frame: &Value| frame["id"] == 4836 && frame.get("method").is_none();
+        let answer = answered((read, write), call, is).await;
+        let changed = &answer["result"]["output"]["modifiedResult"]["textResultForLlm"];
+        if let Some(changed) = changed.as_str() {
+            told.output = changed.to_owned();
+        }
+    }
+    let Some((file, folder)) = told.saved.clone().zip(outputs) else {
+        return told;
+    };
+    let all = folder.parent().unwrap();
+    for path in [
+        file,
+        folder.to_owned(),
+        all.to_owned(),
+        all.join("outputs-other").join("saved.txt"),
+        folder.join("..").join("beside.txt"),
+    ] {
+        let event = json!({
+            "id": "asks", "timestamp": "2026-01-01T00:00:00Z", "parentId": null,
+            "type": "permission.requested", "data": {
+                "requestId": format!("read-{}", told.reads.len()),
+                "permissionRequest": {"kind": "read", "path": path},
+            },
+        });
+        let event = json!({"jsonrpc": "2.0", "method": "session.event",
+                           "params": {"sessionId": session, "event": event}});
+        let is =
+            |frame: &Value| frame["method"] == "session.permissions.handlePendingPermissionRequest";
+        let answer = answered((&mut *read, &mut *write), event, is).await;
+        let taken = json!({"jsonrpc": "2.0", "id": answer["id"], "result": {"success": true}});
+        write_frame(write, &taken).await;
+        let may = answer["params"]["result"]["kind"] == "approve-once";
+        told.reads.push((path, may));
+    }
+    told
+}
+
 /// A response's fields, and the notification sent before it.
 type Reply = (Value, Option<Value>);
 
@@ -292,6 +458,8 @@ pub(crate) struct FakeCli {
     pub(crate) sent: Sent,
     /// With a Copilot home, each message's session and whether it was marked as running.
     pub(crate) live: Live,
+    /// What its model got of long outputs, in order.
+    pub(crate) told: Arc<Mutex<Vec<Told>>>,
     /// The methods called, in order.
     calls: Arc<Mutex<Vec<String>>>,
     hangs: Hangs,
@@ -359,6 +527,8 @@ impl FakeCli {
         let calls = Arc::<Mutex<Vec<String>>>::default();
         let hangs = Hangs::default();
         let token = account.as_ref().map(|(token, _)| token.clone());
+        let told = account.as_ref().map(|(_, github)| github.told.clone());
+        let told = told.unwrap_or_default();
         tokio::spawn(fake_copilot_cli(
             (cli_read, cli_write),
             cwd,
@@ -368,6 +538,7 @@ impl FakeCli {
             calls.clone(),
             hangs.clone(),
             account,
+            told.clone(),
         ));
         let backend = CopilotBackend {
             client,
@@ -386,9 +557,16 @@ impl FakeCli {
             backend,
             sent,
             live,
+            told,
             calls,
             hangs,
         }
+    }
+
+    /// With `home` its backend's Copilot home.
+    pub(crate) fn in_home(mut self, home: PathBuf) -> Self {
+        self.backend.home = Some(home);
+        self
     }
 
     /// Freezes it from now on, as a message with [`FREEZES`] does.
@@ -486,9 +664,10 @@ async fn write_frame(writer: &mut tokio::io::DuplexStream, value: &Value) {
 /// attachments, each with the SHA-256 of what its file held then; with `notes`, its model
 /// writes `notes.md` in `cwd` first; with `live`, it records in it whether the message's
 /// session was marked as running in that Copilot home. Anything else it doesn't know. It keeps
-/// each method called in `calls`, and leaves a message with [`FALLS_SILENT`] unanswered, and
-/// all after one with [`FREEZES`] or as `hangs` says. With `account`, its token and GitHub, it
-/// is signed in, and keeps its sessions there ([`GitHub::reply`]).
+/// each method called in `calls`, runs a command for a message with [`FAILS_AT_LENGTH`], after
+/// which it keeps in `told` what the model got, and leaves a message with [`FALLS_SILENT`]
+/// unanswered, and all after one with [`FREEZES`] or as `hangs` says. With `account`, its token
+/// and GitHub, it is signed in, and keeps its sessions there ([`GitHub::reply`]).
 #[allow(clippy::too_many_arguments)]
 async fn fake_copilot_cli(
     (mut read, mut write): (tokio::io::DuplexStream, tokio::io::DuplexStream),
@@ -499,9 +678,11 @@ async fn fake_copilot_cli(
     calls: Arc<Mutex<Vec<String>>>,
     hangs: Hangs,
     account: Option<(String, GitHub)>,
+    told: Arc<Mutex<Vec<Told>>>,
 ) {
     let mut created: Option<String> = None;
     let mut creating: Option<Value> = None;
+    let (mut outputs, mut hooked) = (Some(std::env::temp_dir()), false);
     while let Some(frame) = read_frame(&mut read).await {
         let (Some(id), Some(method)) = (frame.get("id"), frame["method"].as_str()) else {
             continue;
@@ -518,6 +699,10 @@ async fn fake_copilot_cli(
         }
         if hangs.frozen.load(Ordering::SeqCst) {
             continue;
+        }
+        if matches!(method, "session.create" | "session.resume") {
+            outputs = output_folder(&frame["params"]);
+            hooked = frame["params"]["hooks"]["hasHandlers"] == true;
         }
         let signed_in = match &account {
             Some((token, github)) => github.reply(token, method, &frame["params"]).await,
@@ -560,6 +745,34 @@ async fn fake_copilot_cli(
                 if let (Some((home, live)), Some(session)) = (&live, session) {
                     let running = crate::housekeeping::is_live(home, session);
                     live.lock().unwrap().push((session.to_owned(), running));
+                }
+                let fails = frame.to_string().contains(FAILS_AT_LENGTH)
+                    || account.as_ref().is_some_and(|(_, github)| {
+                        github.was_asked(&frame["params"]["sessionId"], FAILS_AT_LENGTH)
+                    });
+                if fails {
+                    let id = &frame["params"]["sessionId"];
+                    let got =
+                        long_command(&mut read, &mut write, id, outputs.as_deref(), hooked).await;
+                    let said = got.output.clone();
+                    told.lock().unwrap().push(got);
+                    let start = json!({"toolCallId": "c", "toolName": "bash",
+                                       "arguments": {"command": "cargo test"}});
+                    let end = json!({"toolCallId": "c", "success": true,
+                                     "result": {"content": said}});
+                    for (kind, data) in [
+                        ("tool.execution_start", start),
+                        ("tool.execution_complete", end),
+                    ] {
+                        let event = json!({
+                            "id": kind, "timestamp": "2026-01-01T00:00:00Z", "parentId": null,
+                            "type": kind, "data": data,
+                        });
+                        let event = json!({"jsonrpc": "2.0", "method": "session.event", "params": {
+                            "sessionId": frame["params"]["sessionId"], "event": event,
+                        }});
+                        write_frame(&mut write, &event).await;
+                    }
                 }
                 let attachments = frame["params"]["attachments"].as_array();
                 let held: Vec<Value> = attachments

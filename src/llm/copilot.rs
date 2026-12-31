@@ -1,6 +1,7 @@
 mod cli;
 #[cfg(test)]
 pub(crate) mod fake_cli;
+mod outputs;
 mod permissions;
 pub(super) mod renewal;
 
@@ -18,14 +19,17 @@ use copilot_sdk::rpc::SandboxConfig;
 use copilot_sdk::session::Session;
 use copilot_sdk::session_events::UsageGetMetricsResult;
 use copilot_sdk::subscription::RecvErrorKind;
-use copilot_sdk::types::{Attachment, CreateSessionOptions, MessageOptions, SystemMessageConfig};
+use copilot_sdk::types::{
+    Attachment, CreateSessionOptions, LargeToolOutputConfig, MessageOptions, SystemMessageConfig,
+};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::activity::{CallTimeout, ModelSilent, PROBE_LIMIT};
 use super::images::{ImageFile, ImageFiles};
 use super::policy::{
-    BuildTools, RustToolchain, Workspace, home_secret_paths, patch_paths, temp_folder,
+    BuildTools, RustToolchain, SAVED_OUTPUT, TEMP_DIR, Workspace, home_secret_paths, patch_paths,
+    temp_folder,
 };
 use super::{Access, ActivityReporter, LlmTask, Provider, Ran, Usage};
 use crate::mcp::McpServer;
@@ -34,6 +38,7 @@ use crate::protocol::{ActivityCheck, ActivityCheckStatus};
 
 pub use cli::{CliCheck, check_cli, find_copilot_cli};
 use cli::{client_options, shell_env, start_client};
+use outputs::{PrivateOutputs, SHOWN, cut_to};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
 };
@@ -332,6 +337,44 @@ fn shell_temp(access: Access, question_only: bool, workspace: &Path) -> Option<P
         .flatten()
 }
 
+/// Whether a session at `access` keeps its files in the temp folder of its workspace: one that
+/// may write there. A chat question has no workspace of its own.
+fn has_temp_folder(access: Access, question_only: bool) -> bool {
+    access >= Access::WorkspaceWrite && !question_only
+}
+
+/// The folder where the CLI saves outputs too long for the model of a session at `access` in
+/// `workspace`: the model's temp folder, which it may read, made if missing. A link or a file in
+/// its place is refused, as the outputs would go elsewhere. None for a session without one
+/// ([`has_temp_folder`]), which may have a private one ([`CopilotBackend::private_outputs`]).
+fn output_folder(access: Access, question_only: bool, workspace: &Path) -> Result<Option<PathBuf>> {
+    if !has_temp_folder(access, question_only) {
+        return Ok(None);
+    }
+    let making = || format!("making {TEMP_DIR} for the model's long outputs");
+    let folder = std::path::absolute(temp_folder(workspace)).with_context(making)?;
+    let made = std::fs::create_dir(&folder);
+    match std::fs::symlink_metadata(&folder) {
+        Ok(found) if found.is_dir() => Ok(Some(folder)),
+        Ok(_) => bail!(
+            "{TEMP_DIR} in the workspace is a link or a file, so the model's long outputs can't \
+             be saved there: remove it"
+        ),
+        Err(error) => Err(made.err().unwrap_or(error)).with_context(making),
+    }
+}
+
+/// `options`, with the CLI saving outputs too long for the model in `folder`, or without one
+/// saving none ([`TaskHooks`] cuts them). A resumed session gets it too ([`resume_options`]).
+fn saving_outputs_in(options: CreateSessionOptions, folder: Option<&Path>) -> CreateSessionOptions {
+    let config = LargeToolOutputConfig::new();
+    let config = match folder {
+        Some(folder) => config.with_output_directory(folder),
+        None => config.with_enabled(false),
+    };
+    options.with_tools(|tools| tools.with_large_output(config))
+}
+
 /// A private GitHub Copilot CLI instance (official `copilot-sdk` crate) for one
 /// agent: its own `COPILOT_HOME`, its own token, and no fallback to the machine's
 /// signed-in user or inherited `GH_TOKEN`-style variables.
@@ -568,6 +611,28 @@ impl CopilotBackend {
         super::images::takes(Provider::Copilot, model, listed.as_slice())
     }
 
+    /// The private folder for the long outputs of a session at `access` that may only read
+    /// `workspace`. None for one that saves them in its workspace, and for a chat question,
+    /// whose model has no tool to read a file with; nor if it can't be made. Without one, long
+    /// outputs are cut rather than saved where others or the owner have their files.
+    fn private_outputs(
+        &self,
+        access: Access,
+        question_only: bool,
+        workspace: &Path,
+    ) -> Option<PrivateOutputs> {
+        if question_only || has_temp_folder(access, question_only) {
+            return None;
+        }
+        PrivateOutputs::make(self.home.as_deref()?, workspace)
+            .inspect_err(|error| {
+                eprintln!(
+                    "  copilot: cutting a session's long outputs, as they can't be saved: {error:#}"
+                );
+            })
+            .ok()
+    }
+
     /// Runs `task` in `workspace` with `access` (tools, permissions and sandbox follow
     /// it) and the MCP servers `mcp`, on its model (if it names one) out of `allowed`
     /// (empty: any). The result names the models that answered, as the CLI's usage
@@ -616,7 +681,7 @@ impl CopilotBackend {
             }
             _ => access,
         };
-        let policy = Arc::new(AccessPolicy {
+        let mut policy = AccessPolicy {
             question_only: task.question_only,
             access,
             workspace: task_workspace(
@@ -630,20 +695,37 @@ impl CopilotBackend {
             mcp: mcp.clone(),
             // The shell's temp folder is the model's own, in its workspace.
             temp: shell_temp(access, task.question_only, workspace),
+            cuts_outputs: false,
             closed: Default::default(),
-        });
-        let activity_workspace = activity.map(|_| policy.workspace.clone());
-        let (temp, images, earlier) = match left {
-            Some(left) => (left.temp, left.images, left.session),
+        };
+        let (temp, images, private, earlier) = match left {
+            Some(left) => (left.temp, left.images, left.outputs, left.session),
             None => {
                 // The model's temp folder goes when its run does, unless it was there before.
-                let temp = (access == Access::Full && !task.question_only)
+                let temp = has_temp_folder(access, task.question_only)
                     .then(|| TempFolderGuard::new(temp_folder(workspace)));
                 // Its images, in its temp folder until its run ends, are attached to its
                 // message.
-                (temp, ImageFiles::write(workspace, &task.images)?, None)
+                (
+                    temp,
+                    ImageFiles::write(workspace, &task.images)?,
+                    None,
+                    None,
+                )
             }
         };
+        let private =
+            private.or_else(|| self.private_outputs(access, task.question_only, workspace));
+        let outputs = match &private {
+            Some(private) => Some(private.folder().to_owned()),
+            None => output_folder(access, task.question_only, workspace)?,
+        };
+        if let Some(private) = &private {
+            policy.workspace = policy.workspace.with_outputs(private.folder());
+        }
+        policy.cuts_outputs = outputs.is_none();
+        let policy = Arc::new(policy);
+        let activity_workspace = activity.map(|_| policy.workspace.clone());
         // The model as the list says, when the task's effort or context window depends on it.
         let listed = match &task.model {
             Some(model) if task.effort.is_some() || task.context_window.is_some() => {
@@ -654,6 +736,7 @@ impl CopilotBackend {
                             session: earlier,
                             images,
                             temp,
+                            outputs: private,
                         }));
                         return Err(Failed { error, left });
                     }
@@ -679,7 +762,9 @@ impl CopilotBackend {
         let deny_paths = self.sandbox.denied_paths();
         let options = |effort: Option<&str>, tier: Option<&crate::models::Window>| {
             let tier = tier.map(|w| w.tier.as_str());
-            session_options(task, workspace, &policy, allowed, deny_paths, effort, tier)
+            let options =
+                session_options(task, workspace, &policy, allowed, deny_paths, effort, tier);
+            saving_outputs_in(options, outputs.as_deref())
         };
         // A session is opened again without the effort or the tier its CLI refuses. An earlier
         // one is left for a new one only if it is gone: the task could do its work twice.
@@ -708,6 +793,7 @@ impl CopilotBackend {
                     session: earlier,
                     images,
                     temp,
+                    outputs: private,
                 }));
                 return Err(Failed {
                     error: refused_at_start(task, error, false),
@@ -777,9 +863,11 @@ impl CopilotBackend {
             let activity = activity.cloned().zip(activity_workspace);
             let timing = timing.cloned();
             let mcp = policy.mcp.clone();
+            let outputs = outputs.clone();
             async move {
                 let mut activity_events = ActivityEvents {
                     mcp,
+                    outputs,
                     ..ActivityEvents::default()
                 };
                 loop {
@@ -844,6 +932,7 @@ impl CopilotBackend {
             frozen: self.frozen.clone(),
             policy: policy.clone(),
             activity: activity.cloned(),
+            outputs: private,
         };
         let _probed = activity.map(|activity| {
             let (session, frozen) = (session.clone(), self.frozen.clone());
@@ -924,6 +1013,7 @@ impl CopilotBackend {
                         session: Some(session.id().clone()),
                         images,
                         temp,
+                        outputs: guard.outputs.take(),
                     })
                 });
                 return Err(Failed {
@@ -1034,12 +1124,15 @@ fn session_options(
     let patches = !task.question_only && available_tools(access).contains(&PATCH_TOOL);
     let temp = policy.temp.clone();
     let handler: Arc<dyn PermissionHandler> = policy.clone();
-    let hooks: Option<Arc<dyn SessionHooks>> = if patches || !mcp.is_empty() || temp.is_some() {
+    let cuts_outputs = policy.cuts_outputs;
+    let hooked = patches || !mcp.is_empty() || temp.is_some() || cuts_outputs;
+    let hooks: Option<Arc<dyn SessionHooks>> = if hooked {
         Some(Arc::new(TaskHooks {
             access,
             workspace: policy.workspace.clone(),
             mcp: mcp.clone(),
             temp,
+            cuts_outputs,
         }))
     } else {
         None
@@ -1178,6 +1271,8 @@ fn is_run_check(data: &Value) -> bool {
 struct ActivityEvents {
     /// The task's MCP servers, for the timeouts of their tools' calls.
     mcp: BTreeMap<String, McpServer>,
+    /// Where the CLI saves its long outputs ([`saving_outputs_in`]), if anywhere.
+    outputs: Option<PathBuf>,
     checks: BTreeMap<String, usize>,
     /// The shell commands running, with the shell each runs in if it says, the file edits,
     /// with their tool, and the other tools' calls, by `toolCallId`, for the attempt's log
@@ -1397,12 +1492,13 @@ fn command_output(result: &str) -> &str {
 
 /// What the command printed, by a shell tool's `result`, which `said` this to the model. Of an
 /// output too long for the model, `result` has only the start, so this is the end of the file
-/// the CLI saved it in: none when that can't be read, as the start isn't why a command failed.
-fn shell_output(result: &Value, said: &str) -> Option<String> {
+/// the CLI saved it in, in `folder` ([`ActivityEvents::outputs`]): none when that can't be read,
+/// as the start isn't why a command failed.
+fn shell_output(result: &Value, said: &str, folder: Option<&Path>) -> Option<String> {
     let said = command_output(said);
     let detailed = result["detailedContent"].as_str().map(command_output);
     match saved_in(said).or_else(|| detailed.and_then(saved_in)) {
-        Some((path, start)) => saved_end(path, start),
+        Some((path, start)) => saved_end(path, start, folder),
         None => Some(said.to_owned()),
     }
 }
@@ -1431,22 +1527,11 @@ fn saved_in(text: &str) -> Option<(&str, Option<&str>)> {
 /// How much of a saved output's start the CLI's note shows at least, in UTF-16 units.
 const SAVED_START: usize = 500;
 
-/// The end of the output that the CLI saved in `path`, which starts with `start`. A command can
-/// print the CLI's note too, so only a file named as the CLI's, in the temp folder it shares with
-/// Proofkin, is read. The name doesn't say whose output it is, so the file must also start as the
-/// note shows, which a command can only print of a file it could read itself.
-fn saved_end(path: &str, start: Option<&str>) -> Option<String> {
-    use std::io::{Read, Seek};
-    /// How many bytes of it are read at once: more than [`OUTPUT_END`].
-    const SAVED_PART: u64 = 1024 * 1024;
-    let name = Path::new(path.trim()).file_name()?.to_str()?;
-    let start = start.filter(|start| start.encode_utf16().count() >= SAVED_START)?;
-    if !name.contains("-copilot-tool-output-") {
-        return None;
-    }
+/// Opens `path` to read it. A link is opened itself, not what it points to, and is then no file. A
+/// FIFO doesn't block.
+fn open_unfollowed(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::File::options();
     options.read(true);
-    // A link is opened itself, not what it points to, and is then no file. A FIFO doesn't block.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1457,7 +1542,59 @@ fn saved_end(path: &str, start: Option<&str>) -> Option<String> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let mut file = options.open(std::env::temp_dir().join(name)).ok()?;
+    options.open(path)
+}
+
+/// Opens the file `name` in `folder`, neither of them through a link. The model may write in the
+/// workspace while this runs, so the file is opened in the very folder that was checked.
+#[cfg(unix)]
+fn open_in(folder: &Path, name: &str) -> Option<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let folder = open_unfollowed(folder).ok()?;
+    if !folder.metadata().ok()?.is_dir() {
+        return None;
+    }
+    let name = std::ffi::CString::new(name).ok()?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `folder` is open and `name` ends in a NUL; both outlive the call.
+    let file = unsafe { libc::openat(folder.as_raw_fd(), name.as_ptr(), flags) };
+    // SAFETY: the descriptor was just opened, and nothing else owns it.
+    (file >= 0).then(|| unsafe { std::fs::File::from_raw_fd(file) })
+}
+
+#[cfg(windows)]
+fn open_in(folder: &Path, name: &str) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ_WRITE: u32 = 0x3;
+    // Not shared for deletion, the folder can't be moved or replaced while it is open.
+    let held = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(folder)
+        .ok()?;
+    if !held.metadata().ok()?.is_dir() {
+        return None;
+    }
+    open_unfollowed(&folder.join(name)).ok()
+}
+
+/// The end of the output that the CLI saved in `path`, which starts with `start`. A command can
+/// print the CLI's note too, so only a file named as the CLI's, in the `folder` it saves them in,
+/// is read, and none without one. The name doesn't say whose output it is, so the file must also
+/// start as the note shows, which a command can only print of a file it could read itself.
+fn saved_end(path: &str, start: Option<&str>, folder: Option<&Path>) -> Option<String> {
+    use std::io::{Read, Seek};
+    /// How many bytes of it are read at once: more than [`OUTPUT_END`].
+    const SAVED_PART: u64 = 1024 * 1024;
+    let name = Path::new(path.trim()).file_name()?.to_str()?;
+    let start = start.filter(|start| start.encode_utf16().count() >= SAVED_START)?;
+    if !name.contains(SAVED_OUTPUT) {
+        return None;
+    }
+    let mut file = open_in(folder?, name)?;
     let found = file.metadata().ok()?;
     if !found.is_file() {
         return None;
@@ -1641,7 +1778,8 @@ impl ActivityEvents {
                         && success != Some(false)
                         && let Some(shell) = shell.as_deref().or_else(|| said.and_then(said_shell))
                     {
-                        let said = shell_output(&data["result"], said.unwrap_or_default());
+                        let said = said.unwrap_or_default();
+                        let said = shell_output(&data["result"], said, self.outputs.as_deref());
                         let mut output = ReadOutput::default();
                         output.add(&said.unwrap_or_default());
                         self.shells
@@ -1654,7 +1792,8 @@ impl ActivityEvents {
                             None
                         } else {
                             error.map(str::to_owned).or_else(|| {
-                                said.and_then(|said| shell_output(&data["result"], said))
+                                let folder = self.outputs.as_deref();
+                                said.and_then(|said| shell_output(&data["result"], said, folder))
                             })
                         };
                         command_ended(activity, &command, ok, code, said);
@@ -1668,7 +1807,8 @@ impl ActivityEvents {
                         // Not read once the command ended well or was stopped: it isn't kept then.
                         if code.map_or(!stop, |code| code != 0) {
                             // After output that can't be read, the earlier one isn't the end.
-                            match shell_output(&data["result"], said.unwrap_or_default()) {
+                            let said = said.unwrap_or_default();
+                            match shell_output(&data["result"], said, self.outputs.as_deref()) {
                                 Some(more) => output.add(&more),
                                 None => *output = ReadOutput::default(),
                             }
@@ -1882,7 +2022,9 @@ struct TempFolderGuard(Option<PathBuf>);
 
 impl TempFolderGuard {
     fn new(folder: PathBuf) -> Self {
-        Self((!folder.exists()).then_some(folder))
+        // A link that leads nowhere is there too.
+        let missing = std::fs::symlink_metadata(&folder).is_err();
+        Self(missing.then_some(folder))
     }
 }
 
@@ -1909,6 +2051,8 @@ struct AbortOnDrop {
     policy: Arc<AccessPolicy>,
     /// Told what stops the session, to wait for it.
     activity: Option<ActivityReporter>,
+    /// Goes once the session stopped, as its CLI may save an output until then.
+    outputs: Option<PrivateOutputs>,
 }
 
 impl Drop for AbortOnDrop {
@@ -1920,8 +2064,9 @@ impl Drop for AbortOnDrop {
             .closed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let frozen = self.frozen.clone();
+            let (frozen, outputs) = (self.frozen.clone(), self.outputs.take());
             let stop = runtime.spawn(async move {
+                let _outputs = outputs;
                 let stopped = async {
                     let aborted = session.abort().await;
                     let _ = session.disconnect().await;
@@ -2090,6 +2235,7 @@ mod tests {
                 workspace: ws.clone(),
                 mcp: BTreeMap::new(),
                 temp: temp.clone(),
+                cuts_outputs: false,
             };
             let prefixed = ["powershell", "bash"].map(|shell| {
                 hooks
@@ -2127,6 +2273,7 @@ mod tests {
                 workspace: ws.clone(),
                 mcp: mcp.clone(),
                 temp: None,
+                cuts_outputs: false,
                 closed: Default::default(),
             })
         };
@@ -2246,6 +2393,7 @@ mod tests {
             workspace: ws,
             mcp: BTreeMap::new(),
             temp: None,
+            cuts_outputs: false,
             closed: Default::default(),
         });
         let mut task = LlmTask::new(crate::llm::Provider::Copilot, "fix it");
@@ -3007,7 +3155,8 @@ mod tests {
     }
 
     /// The line of a shell call of `command` that completed with `end`, as the web page reads
-    /// it: logged by the member, sent to the boss, kept there and shown after a restart.
+    /// it: logged by the member, sent to the boss, kept there and shown after a restart. Its
+    /// session saves long outputs in the machine's temp folder ([`saved_output`]).
     fn shell_line(command: &str, end: Value) -> Value {
         use crate::protocol::{Phase, Progress};
         use crate::step_activity::{AttemptLog, RunActivity};
@@ -3015,7 +3164,10 @@ mod tests {
         let workspace = Workspace::new(dir.path()).unwrap();
         let log = AttemptLog::new(None, Some(1));
         let activity = ActivityReporter::logging(log.clone());
-        let mut events = ActivityEvents::default();
+        let mut events = ActivityEvents {
+            outputs: Some(std::env::temp_dir()),
+            ..ActivityEvents::default()
+        };
         let start = json!({"toolCallId": "c", "toolName": "powershell",
                            "arguments": {"command": command}});
         events.note(&activity, &workspace, "tool.execution_start", &start);
@@ -3062,23 +3214,304 @@ mod tests {
         );
     }
 
-    /// A file in the temp folder named as the CLI names one it saves a long output in, with
-    /// `text`, and what the CLI then says to the model, before how the command ended.
+    /// [`fake_cli::saved_output`] in the machine's temp folder.
     fn saved_output(text: &str) -> (tempfile::NamedTempFile, String) {
-        let file = tempfile::Builder::new()
-            .prefix("1798556363938-copilot-tool-output-")
-            .suffix(".txt")
-            .tempfile_in(std::env::temp_dir())
-            .unwrap();
-        std::fs::write(file.path(), text).unwrap();
-        let start: String = text.chars().take(500).collect();
-        let said = format!(
-            "Output too large to read at once (192.3 KB). Saved to: {}\nConsider using tools \
-             like grep (for searching) to examine portions of the output.\n\n\
-             Preview (first 500 chars):\n{start}",
-            file.path().display()
+        fake_cli::saved_output(&std::env::temp_dir(), text)
+    }
+
+    /// Issue #4836: a step's command that fails with a long output keeps the output's end in
+    /// its Activity, from the file the CLI saved in the step's own temp folder, which goes with
+    /// the run.
+    #[tokio::test]
+    async fn a_steps_failed_command_keeps_the_end_of_the_output_saved_in_its_temp_folder() {
+        use crate::step_activity::AttemptLog;
+        let workspace = tempfile::tempdir().unwrap();
+        let fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
+        let task = LlmTask::new(Provider::Copilot, fake_cli::FAILS_AT_LENGTH);
+        let log = AttemptLog::new(None, Some(1));
+        let activity = ActivityReporter::logging(log.clone());
+        let mcp = BTreeMap::new();
+        let ran = fake.backend.run(
+            &task,
+            Access::Full,
+            workspace.path(),
+            &mcp,
+            &[],
+            Some(&activity),
+            None,
+            None,
         );
-        (file, said)
+        assert_eq!(ran.await.unwrap().output, "done");
+        let lines = log.snapshot().lines;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].failure.exit_code, Some(1));
+        let last: Vec<String> = (19_971..=20_000).map(|n| format!("line {n}")).collect();
+        assert_eq!(lines[0].failure.output, Some(last.join("\n")));
+        assert!(!temp_folder(workspace.path()).exists());
+    }
+
+    /// Runs a command with a long output on `fake` in `workspace`, for a chat question if it is a
+    /// `question`, else for a task that may only read; and gives what its model got.
+    async fn runs_at_length(
+        fake: &fake_cli::FakeCli,
+        workspace: &Path,
+        question: bool,
+    ) -> fake_cli::Told {
+        let mut task = LlmTask::new(Provider::Copilot, fake_cli::FAILS_AT_LENGTH);
+        task.question_only = question;
+        let mcp = BTreeMap::new();
+        let access = Access::ReadOnly;
+        let ran = (fake.backend).run(&task, access, workspace, &mcp, &[], None, None, None);
+        assert_eq!(ran.await.unwrap().output, "done");
+        fake.told.lock().unwrap().pop().expect("a long output")
+    }
+
+    /// The names in the folder `dir`.
+    fn names(dir: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .collect()
+    }
+
+    /// Issue #4836: the model of a session that may only read may read and search the output
+    /// saved in its session's private folder, but nothing beside the folder nor through `..`,
+    /// and another session may not read it.
+    #[tokio::test]
+    async fn a_read_only_session_reads_its_saved_output_and_no_other_session_does() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().to_owned();
+        let fake = fake_cli::FakeCli::start(cwd, false, Vec::new());
+        let fake = fake.in_home(home.path().to_owned());
+        let told = runs_at_length(&fake, workspace.path(), false).await;
+        let may: Vec<bool> = told.reads.iter().map(|(_, may)| *may).collect();
+        assert_eq!(may, [true, true, false, false, false], "{:?}", told.reads);
+        let note = format!("Saved to: {}\n", told.saved.unwrap().display());
+        assert!(told.output.contains(&note), "{}", told.output);
+
+        let made = || PrivateOutputs::make(home.path(), workspace.path()).unwrap();
+        let (one, other) = (made(), made());
+        let (file, _) = fake_cli::saved_output(one.folder(), "error[E0425]");
+        let read = json!({ "kind": "read", "path": file.path() });
+        for (outputs, allowed) in [(&one, true), (&other, false)] {
+            let ws = Workspace::new(workspace.path()).unwrap();
+            let ws = ws.with_outputs(outputs.folder());
+            let refused = refusal(Access::ReadOnly, &ws, Some(&Read), &read);
+            assert_eq!(refused.is_none(), allowed, "{refused:?}");
+        }
+    }
+
+    /// Issue #4836: a session's private folder is there while its model works, and gone once the
+    /// session ended, failed or was cancelled.
+    #[tokio::test]
+    async fn a_read_only_sessions_private_folder_goes_however_the_session_ends() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let all = home.path().join("proofkin-outputs");
+        let cli = || {
+            let fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
+            fake.in_home(home.path().to_owned())
+        };
+        let mcp = BTreeMap::new();
+        let run = async |fake: &fake_cli::FakeCli, prompt: &str| {
+            let task = LlmTask::new(Provider::Copilot, prompt);
+            let (access, dir) = (Access::ReadOnly, workspace.path());
+            let ran = (fake.backend).run(&task, access, dir, &mcp, &[], None, None, None);
+            ran.await.map(|ran| ran.output)
+        };
+        let told = runs_at_length(&cli(), workspace.path(), false).await;
+        assert!(told.saved.unwrap().starts_with(&all));
+        assert!(all.is_dir());
+        assert_eq!(names(&all), [""; 0], "ended");
+
+        let creds = CopilotCredentials {
+            token: "old".to_owned(),
+            host: DEFAULT_GITHUB_HOST.to_owned(),
+            home: home.path().to_owned(),
+        };
+        assert!(run(&cli().signed_in_with(creds, true), "x").await.is_err());
+        assert_eq!(names(&all), [""; 0], "failed");
+
+        let silent = cli();
+        let works = async {
+            while !silent.calls().iter().any(|c| c == "session.sendAndWait") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            names(&all)
+        };
+        tokio::select! {
+            ran = run(&silent, fake_cli::FALLS_SILENT) => panic!("{ran:?}"),
+            during = works => assert_eq!(during.len(), 1, "{during:?}"),
+        }
+        let gone = async {
+            while !names(&all).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(60), gone).await;
+        gone.expect("cancelled: its folder goes once it stopped");
+        assert!(silent.calls().iter().any(|call| call == "session.abort"));
+    }
+
+    /// Issue #4836: a private folder that a process left when it ended early goes when the next
+    /// one is made; that of a session still running stays.
+    #[test]
+    fn a_private_folder_left_behind_goes_with_the_next_one_and_a_running_ones_stays() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let make = || PrivateOutputs::make(home.path(), workspace.path()).unwrap();
+        let running = make();
+        let left = running.folder().with_file_name("outputs-left");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("saved.txt"), "an output").unwrap();
+        let next = make();
+        assert!(!left.exists());
+        assert!(running.folder().is_dir() && next.folder().is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(next.folder()).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o700);
+        }
+    }
+
+    /// Issue #4836: where a session can't have a private folder, as a file is in its place, its
+    /// Copilot home is in the folder it reads, a link leads there or to another folder, or it has
+    /// no home, the CLI saves no file. The model gets the output's start, and is told that it was
+    /// cut and to narrow its command. So is a chat question's, which couldn't read a file.
+    #[tokio::test]
+    async fn a_session_without_a_private_folder_is_told_its_output_was_cut_and_saves_none() {
+        use crate::llm::policy::tests::link_dir;
+        for case in ["file", "inside", "link", "link out", "homeless", "question"] {
+            let workspace = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let home = match case {
+                "inside" => workspace.path().join("home"),
+                _ => elsewhere.path().join("home"),
+            };
+            std::fs::create_dir(&home).unwrap();
+            let all = home.join("proofkin-outputs");
+            match case {
+                "file" => std::fs::write(&all, "in the way").unwrap(),
+                "link" => link_dir(workspace.path(), &all),
+                "link out" => link_dir(other.path(), &all),
+                _ => {}
+            }
+            let before = names(workspace.path());
+            let cwd = workspace.path().to_owned();
+            let mut fake = fake_cli::FakeCli::start(cwd, false, Vec::new());
+            if case != "homeless" {
+                fake = fake.in_home(home.clone());
+            }
+            let told = runs_at_length(&fake, workspace.path(), case == "question").await;
+            assert_eq!(told.saved, None, "{case}");
+            let (start, note) = told
+                .output
+                .split_once("\n[Proofkin cut this output: ")
+                .unwrap();
+            assert!(fake_cli::long_output().starts_with(start), "{case}");
+            assert_eq!(start.len(), SHOWN, "{case}");
+            assert!(note.contains("narrow your command"), "{case}: {note}");
+            assert_eq!(names(workspace.path()), before, "{case}");
+            if case == "inside" {
+                // Only the folder of every run's mark as running, which is gone.
+                assert_eq!(names(&home), ["proofkin-live-sessions"]);
+                assert_eq!(names(&home.join("proofkin-live-sessions")), [""; 0]);
+            }
+        }
+    }
+
+    /// Issue #4836: a step's model may read and search an output saved in its temp folder. One
+    /// in the machine's temp folder stays refused.
+    #[test]
+    fn a_steps_model_may_read_and_search_its_saved_output_but_none_in_the_machines_temp() {
+        let (dir, ws) = workspace();
+        let own = output_folder(Access::Full, false, dir.path()).unwrap();
+        let (own, _) = fake_cli::saved_output(&own.unwrap(), "error[E0425]");
+        let (machines, _) = saved_output("error[E0425]");
+        for (file, allowed) in [(&own, true), (&machines, false)] {
+            let path = file.path().to_str().unwrap();
+            let read = json!({ "kind": "read", "path": path });
+            for access in [Access::WorkspaceWrite, Access::Full] {
+                let refused = refusal(access, &ws, Some(&Read), &read);
+                assert_eq!(refused.is_none(), allowed, "{refused:?}");
+            }
+            for search in ["Select-String error", "grep error"] {
+                let command = format!("{search} '{path}'");
+                let shell = json!({
+                    "kind": "shell", "fullCommandText": command, "possiblePaths": [path],
+                });
+                let refused = refusal(Access::Full, &ws, Some(&Shell), &shell);
+                assert_eq!(refused.is_none(), allowed, "{command}: {refused:?}");
+            }
+        }
+    }
+
+    /// Issue #4836: a step's long outputs are neither saved nor read through a link in place of
+    /// its temp folder, and never go to the machine's temp folder instead.
+    #[test]
+    fn a_link_in_place_of_a_steps_temp_folder_is_refused_for_its_outputs() {
+        use crate::llm::policy::tests::link_dir;
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let temp = temp_folder(dir.path());
+        let (file, said) = fake_cli::saved_output(elsewhere.path(), &fake_cli::long_output());
+        let read = |folder: &Path| {
+            let (path, start) = saved_in(&said).unwrap();
+            saved_end(path, start, Some(folder))
+        };
+        assert!(read(elsewhere.path()).unwrap().ends_with("line 20000"));
+
+        link_dir(elsewhere.path(), &temp);
+        assert!(temp.join(file.path().file_name().unwrap()).is_file());
+        assert_eq!(read(&temp), None);
+        for access in [Access::WorkspaceWrite, Access::Full] {
+            let error = output_folder(access, false, dir.path()).unwrap_err();
+            let told = ".proofkin-tmp in the workspace is a link";
+            assert!(error.to_string().starts_with(told), "{error:#}");
+        }
+        // Nor is it removed when a run ends, even once it leads nowhere.
+        drop(file);
+        elsewhere.close().unwrap();
+        drop(TempFolderGuard::new(temp.clone()));
+        assert!(std::fs::symlink_metadata(&temp).is_ok());
+    }
+
+    /// Issue #4836: in a step's temp folder too, a file is read only if it is no link and starts
+    /// as the CLI's note shows; one that is only in the machine's temp folder isn't read, nor by a
+    /// session that saves none.
+    #[test]
+    fn a_steps_saved_output_is_read_only_if_it_is_no_link_and_starts_as_its_note_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = output_folder(Access::Full, false, dir.path()).unwrap();
+        let folder = folder.unwrap();
+        let text = fake_cli::long_output();
+        let read = |said: &str| {
+            let (path, start) = saved_in(said).unwrap();
+            saved_end(path, start, Some(&folder))
+        };
+        let (_file, said) = fake_cli::saved_output(&folder, &text);
+        assert!(read(&said).unwrap().ends_with("line 20000"));
+        assert_eq!(read(&said.replace("line 7\n", "line x\n")), None);
+        let (_machines, said) = saved_output(&text);
+        assert_eq!(read(&said), None);
+        let (path, start) = saved_in(&said).unwrap();
+        assert_eq!(saved_end(path, start, None), None);
+
+        let (target, said) = fake_cli::saved_output(dir.path(), &text);
+        let link = folder.join(target.path().file_name().unwrap());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(target.path(), &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(target.path(), &link);
+        // Windows makes links only in developer mode or for an administrator.
+        assert!(linked.is_ok() || cfg!(windows), "{linked:?}");
+        if linked.is_ok() {
+            assert!(link.is_file());
+            assert_eq!(read(&said), None);
+        }
     }
 
     /// Issue #4447: of an output too long for the model, the CLI's result has only the start and
@@ -3208,7 +3641,10 @@ mod tests {
         let workspace = Workspace::new(dir.path()).unwrap();
         let log = AttemptLog::new(None, Some(1));
         let activity = ActivityReporter::logging(log.clone());
-        let mut events = ActivityEvents::default();
+        let mut events = ActivityEvents {
+            outputs: Some(std::env::temp_dir()),
+            ..ActivityEvents::default()
+        };
         for (n, said) in results.iter().enumerate() {
             let tool = if n == 0 { "bash" } else { "read_bash" };
             let arguments = json!({"command": "cargo build", "shellId": "b"});
@@ -3895,6 +4331,7 @@ mod tests {
             workspace: ws.clone(),
             mcp: BTreeMap::new(),
             temp: Some(temp.clone()),
+            cuts_outputs: false,
         };
         let shown = temp.to_string_lossy();
         for (tool, set) in [

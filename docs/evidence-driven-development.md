@@ -550,7 +550,9 @@ review @alice:app verify=test Check the change:
   (`__pycache__/`, `*.pyc`, `node_modules/`, `.pytest_cache/`, `.venv/`, a top-level
   `target/`, `.DS_Store` and the like), and the report lists them under **Left out**. A
   folder named like a cache that your repository already has (a `venv/` package, say) is
-  yours: its new files are committed.
+  yours: its new files are committed. New files in the model's temp folder, `.proofkin-tmp/` at
+  the top, always stay out, also where your repository has files there or the model ran
+  `git commit` itself.
 - **Retries**: when a task took more than one attempt, its output is the first attempt's
   report, then, for each later attempt, a line "Attempt 2 of 3, after these checks failed:
   fmt, clippy" and that attempt's report.
@@ -602,7 +604,8 @@ review @alice:app verify=test Check the change:
   attempt is a failed attempt.
   A task that stops another way (it is cancelled, or its agent stops) also keeps what the
   model changed before its work was committed: it is
-  committed to the task's branch as "… (unfinished)", without build and tool caches.
+  committed to the task's branch as "… (unfinished)", without build and tool caches. Commits
+  the model made by itself are folded into that one.
 - **Checks while it works**: a step's model (Copilot or Claude) can run the step's checks
   itself while it works, with the `run_check` tool its worker gives it (MCP server
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will

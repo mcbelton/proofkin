@@ -15,7 +15,7 @@ use copilot_sdk::session::Session;
 use copilot_sdk::types::{CreateSessionOptions, ResumeSessionOptions, SessionId};
 use serde_json::Value;
 
-use super::{CopilotBackend, TempFolderGuard};
+use super::{CopilotBackend, PrivateOutputs, TempFolderGuard};
 use crate::llm::images::ImageFiles;
 use crate::llm::{ActivityReporter, LlmTask, Provider, Ran, SdkExecutor, TaskContext};
 use crate::profile::{CopilotCredentials, Profile};
@@ -77,6 +77,8 @@ pub(super) struct LeftOff {
     /// Its images. They are in `temp`, so they go first.
     pub(super) images: ImageFiles,
     pub(super) temp: Option<TempFolderGuard>,
+    /// Its private folder for long outputs, whose files its model was told of.
+    pub(super) outputs: Option<PrivateOutputs>,
 }
 
 /// Whether `error` says that GitHub no longer takes the CLI's credentials: not that a policy,
@@ -358,7 +360,10 @@ mod tests {
     use super::*;
     use crate::gh_auth::GhCli;
     use crate::gh_auth::expiring_gh::ExpiringGh;
-    use crate::llm::copilot::fake_cli::{FakeCli, GitHub, HOLDS, SEES, SEES_TOO};
+    use crate::llm::copilot::fake_cli::{
+        FAILS_AT_LENGTH, FakeCli, GitHub, HOLDS, SEES, SEES_TOO, Saves,
+    };
+    use crate::llm::policy::temp_folder;
     use crate::llm::{Access, Executor};
 
     const HOST: &str = "github.com";
@@ -372,6 +377,8 @@ mod tests {
         gh: Option<GhCli>,
         github: GitHub,
         folder: PathBuf,
+        /// The Copilot home of its CLIs.
+        home: PathBuf,
         /// The tokens of the CLIs it started, in order.
         started: Mutex<Vec<String>>,
         /// Whether none starts any more.
@@ -388,7 +395,7 @@ mod tests {
             Ok(CopilotCredentials {
                 token,
                 host: HOST.to_owned(),
-                home: self.folder.clone(),
+                home: self.home.clone(),
             })
         }
 
@@ -407,7 +414,8 @@ mod tests {
             // Long enough that runs that need another CLI at once would each start one.
             tokio::time::sleep(Duration::from_millis(50)).await;
             let folder = self.folder.clone();
-            Ok(FakeCli::signed_in(folder, &creds.token, &self.github).backend)
+            let cli = FakeCli::signed_in(folder, &creds.token, &self.github);
+            Ok(cli.in_home(creds.home).backend)
         }
     }
 
@@ -436,6 +444,7 @@ mod tests {
                 gh: from_gh.then_some(cli),
                 github: github.clone(),
                 folder,
+                home: dir.path().join("copilot"),
                 started: Mutex::default(),
                 broken: AtomicBool::default(),
             });
@@ -581,6 +590,90 @@ mod tests {
         assert_eq!(ran.unwrap(), "done");
         assert_eq!(agent.github.opened(&agent.token()), ["session.create"]);
         assert_eq!(agent.github.asked().len(), 1);
+    }
+
+    /// Issue #4836: a step's session is told to save long outputs in the temp folder of its
+    /// workspace, which is there by then, when it is created and when it is resumed, and the
+    /// folder goes with the run.
+    #[tokio::test]
+    async fn a_steps_session_saves_long_outputs_in_its_temp_folder_created_or_resumed() {
+        for access in [Access::WorkspaceWrite, Access::Full] {
+            let agent = Agent::new(Some(HOUR), true).await;
+            let task = LlmTask::new(Provider::Copilot, format!("mend the roof {HOLDS}"));
+            let ctx = TaskContext::new(access, agent.folder());
+            let renew = async {
+                until(|| agent.github.asked().len() == 1).await;
+                agent.expire();
+                agent.github.let_go();
+            };
+            let (ran, ()) = tokio::join!(agent.executor.execute(&task, &ctx), renew);
+            assert_eq!(ran.unwrap().output, "done");
+            let temp = std::path::absolute(temp_folder(agent.folder())).unwrap();
+            let saves = ["session.create", "session.resume"].map(|method| Saves {
+                method: method.to_owned(),
+                folder: Some(temp.clone()),
+                made: true,
+            });
+            assert_eq!(agent.github.saves(), saves, "{access}");
+            assert!(!temp.exists(), "{access}");
+        }
+    }
+
+    /// Issue #4836: a session that may only read its workspace leaves nothing there, neither
+    /// created, nor resumed, nor started again as its first one is gone. It saves a long output
+    /// in the same private folder in the Copilot home all along, which its model may read, and
+    /// which goes with the run. If the folder can't be made, no file is saved, and its model is
+    /// told that the output was cut.
+    #[tokio::test]
+    async fn a_read_only_session_leaves_nothing_in_its_workspace_created_or_resumed() {
+        const CREATED: &str = "session.create";
+        const RESUMED: &str = "session.resume";
+        for (lost, blocked) in [(false, false), (true, false), (false, true)] {
+            let agent = Agent::new(Some(HOUR), true).await;
+            std::fs::write(agent.folder().join("notes.txt"), "the owner's").unwrap();
+            let all = agent.source.home.join("proofkin-outputs");
+            if blocked {
+                std::fs::create_dir_all(&agent.source.home).unwrap();
+                std::fs::write(&all, "in the way").unwrap();
+            }
+            let renew = async {
+                until(|| agent.github.asked().len() == 1).await;
+                if lost {
+                    agent.github.lose_sessions();
+                }
+                agent.expire();
+                agent.github.let_go();
+            };
+            let prompt = format!("review it {HOLDS} {FAILS_AT_LENGTH}");
+            let (ran, ()) = tokio::join!(agent.run(&prompt), renew);
+            assert_eq!(ran.unwrap(), "done");
+
+            let left = std::fs::read_dir(agent.folder()).unwrap();
+            let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+            assert_eq!(left, ["notes.txt"]);
+            let saves = agent.github.saves();
+            let methods: Vec<_> = saves.iter().map(|saves| saves.method.as_str()).collect();
+            let opened = [CREATED, RESUMED, CREATED];
+            assert_eq!(methods, opened[..if lost { 3 } else { 2 }]);
+            let told = agent.github.told.lock().unwrap().clone();
+            assert_eq!(told.len(), 1);
+            if blocked {
+                assert!(saves.iter().all(|saves| saves.folder.is_none()));
+                assert_eq!(told[0].saved, None);
+                assert!(told[0].output.contains("[Proofkin cut this output: "));
+                continue;
+            }
+            let folder = saves[0].folder.clone().unwrap();
+            assert_eq!(folder.parent(), Some(all.as_path()));
+            for saves in &saves {
+                assert_eq!(saves.folder.as_ref(), Some(&folder));
+                assert!(saves.made);
+            }
+            let saved = told[0].saved.clone().unwrap();
+            assert_eq!(saved.parent(), Some(folder.as_path()));
+            assert!(told[0].reads.contains(&(saved, true)));
+            assert!(!folder.exists());
+        }
     }
 
     /// A resumed session whose history can't be read may have the task already.
