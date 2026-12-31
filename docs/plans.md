@@ -12,6 +12,11 @@ proofkin squad list --profile boss
 proofkin squad remove qa --profile boss
 ```
 
+`squad create` and `squad remove` reach the profile's running agent within seconds, as a squad
+saved in the web UI does: its page, plan checks, placement and topic sharing use the change. The
+command says so. If no agent runs, the change applies at its next start; if the running agent
+doesn't confirm it (one from before this did), restart it to apply it.
+
 A plan is a text file with one step per line (`//` starts a comment):
 
 ```text
@@ -517,8 +522,8 @@ report after api,tests @helper Write a one-paragraph status report
 
 Run it with `/plan plan.txt`, or in the web UI's **Plan** mode. The web UI shows the plan as
 one card: a bar of its steps (done, running, failed), the steps in the order they can run
-(each column waits for the one before), and each step as a task that waits, runs, finishes
-or is skipped. **Cancel plan** asks first, listing the running steps and their peers and
+(a line joins each step to those that wait for it), and each step as a task that waits, runs,
+finishes or is skipped. **Cancel plan** asks first, listing the running steps and their peers and
 the pull requests it leaves open. You can give a [reason](plan-view-data.md#cancelling-a-plan)
 in the dialog or with `/cancel <n> [why]` at the terminal (see `/tasks`). The cancelled run
 is saved under `runs/`: steps that ended keep their results, signed evidence and patches.
@@ -1207,7 +1212,9 @@ finished the task*).
   you move it (Move to…)*). One pinned to a peer that stopped fails as before, and the
   boss [resumes it](#run-resume) once the peer is back.
 - A pull request step isn't moved this way: it is resumed and its pull request taken over,
-  as before. A peer that connects again is no longer gone.
+  as before. A peer that connects again is no longer gone. Nor is a new peer, with a key of
+  its own, that you allow under a removed peer's name: it gets steps without a restart of the
+  boss.
 
 <a id="run-resume"></a>
 

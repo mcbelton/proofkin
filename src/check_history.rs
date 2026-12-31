@@ -4,10 +4,16 @@
 //! first (see [`crate::plan::choose_peer`]). It reads the runs saved in the last
 //! [`HISTORY_DAYS`] days (`runs/<id>/run.json`), each step's checks as its peer's signed
 //! evidence says, and the run going on.
+//!
+//! It also has what a worker keeps of its own runs of a folder's Rust tests (issue #4668):
+//! how long its test binaries and their tests took ([`TestTimes`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::plan::{Step, StepState};
 use crate::profile::PlanChecks;
@@ -621,7 +627,7 @@ fn folder_of(step: &Step) -> &str {
     step.share.as_deref().unwrap_or(DATA_SHARE)
 }
 
-fn median(values: &[u64]) -> Option<u64> {
+pub(crate) fn median(values: &[u64]) -> Option<u64> {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     let mid = sorted.len() / 2;
@@ -709,12 +715,346 @@ pub(crate) fn sooner_text(step: &Step, mine: u64, other: &str, theirs: Option<u6
     }
 }
 
+/// The last runs kept of each test binary.
+const BINARY_RUNS_KEPT: usize = 5;
+/// The last times kept of each test.
+const TEST_TIMES_KEPT: usize = 3;
+/// The last runs of checks kept in a folder's [`TestTimes`].
+const CHECK_RUNS_KEPT: usize = 30;
+/// The test binaries kept in a folder's [`TestTimes`]: those that ran last.
+const BINARIES_KEPT: usize = 500;
+/// The tests kept in a folder's [`TestTimes`], over all its binaries: those that ran last.
+const TESTS_KEPT: usize = 20_000;
+/// The longest name of a test kept, in bytes.
+const NAME_KEPT: usize = 300;
+/// The folders whose [`TestTimes`] a Proofkin home keeps: those that ran tests last.
+const FOLDERS_KEPT: usize = 50;
+
+/// How long the Rust tests of a folder took on this worker (issue #4668), kept in the Proofkin
+/// home's `check-slots/test-times/`, in a file for each folder. They aren't in the
+/// `durations.json` beside it, which an earlier release would then no longer read.
+///
+/// `cargo test` runs a folder's binaries one after another, and the tests of each in parallel:
+/// on the clock a run takes the sum of its binaries' times, not of its tests'. Its test
+/// harness says how long a binary took, but not each test. Check changed estimates how long
+/// its selection takes from these times ([`crate::changed_tests::choose`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TestTimes {
+    /// By the binary's root file in the folder, with `/` (`src/lib.rs`, `tests/ui.rs`).
+    pub binaries: BTreeMap<String, BinaryTimes>,
+    /// The last runs of checks, oldest first.
+    pub runs: Vec<CheckTime>,
+}
+
+/// How long a test binary and its tests took.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BinaryTimes {
+    /// When it last ran, in Unix milliseconds.
+    pub at_ms: u64,
+    /// Its last runs, oldest first. None from cargo nextest, which runs the tests of all
+    /// binaries together.
+    pub runs: Vec<BinaryTime>,
+    /// Its tests that finished, by the name the test harness prints.
+    pub tests: BTreeMap<String, TestTime>,
+}
+
+/// One run of a test binary: its time on the clock, with its tests in parallel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BinaryTime {
+    pub at_ms: u64,
+    pub millis: u64,
+    /// How many tests it ran, or was to run when it was stopped.
+    pub tests: usize,
+    /// It ran all its tests, except the ignored ones.
+    pub whole: bool,
+    /// The check's time limit stopped it: it takes at least `millis`.
+    pub at_least: bool,
+}
+
+/// How long a test took in its last runs: at most [`TEST_TIMES_KEPT`] times over both kinds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TestTime {
+    /// When it last finished, in Unix milliseconds.
+    pub at_ms: u64,
+    /// Its own last times, oldest first, where the runner says them (cargo nextest).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub millis: Vec<u64>,
+    /// The most it can have taken in its last runs with `cargo test`, oldest first: from when
+    /// the harness had a thread free for it, as the tests before it finished, to its own finish.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub within: Vec<u64>,
+    /// With times of both kinds, which each is, oldest first: true for one of `within`. Empty
+    /// with one kind, and in a file written before this was kept.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<bool>,
+}
+
+impl TestTime {
+    /// The median of its last times, of both kinds; none when it has none.
+    pub(crate) fn typical_millis(&self) -> Option<u64> {
+        let times: Vec<u64> = self.millis.iter().chain(&self.within).copied().collect();
+        median(&times)
+    }
+
+    /// Adds the time of its last run, and drops the oldest over [`TEST_TIMES_KEPT`], of
+    /// whichever kind it is.
+    fn add(&mut self, took: Took) {
+        let is_within = matches!(took, Took::Within(_));
+        let of_within = self.order.iter().filter(|within| **within).count();
+        let of_itself = self.order.len() - of_within;
+        if (of_itself, of_within) != (self.millis.len(), self.within.len()) {
+            // Without a kept order, the other kind's times count as the older ones.
+            let (same, others) = if is_within {
+                (self.within.len(), self.millis.len())
+            } else {
+                (self.millis.len(), self.within.len())
+            };
+            self.order = vec![!is_within; others];
+            self.order.resize(others + same, is_within);
+        }
+        match took {
+            Took::Itself(millis) => self.millis.push(millis),
+            Took::Within(millis) => self.within.push(millis),
+        }
+        self.order.push(is_within);
+        let over = self.order.len().saturating_sub(TEST_TIMES_KEPT);
+        for within in self.order.drain(..over) {
+            if within {
+                self.within.remove(0);
+            } else {
+                self.millis.remove(0);
+            }
+        }
+        if self.millis.is_empty() || self.within.is_empty() {
+            self.order.clear();
+        }
+    }
+}
+
+/// One run of a check that runs tests, such as `changed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckTime {
+    pub check: String,
+    pub at_ms: u64,
+    /// How long its binaries ran on the clock, without their build or the wait for a slot.
+    pub millis: u64,
+    /// The binaries it ran, as [`TestTimes::binaries`] names them.
+    pub binaries: Vec<String>,
+    /// The check's time limit stopped it: they take at least `millis`.
+    pub at_least: bool,
+    /// One of its tests failed, so it can have ended sooner than its tests take.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+    /// The tests check changed selected for it, as one hash of their targets and names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// The binary that ran longest in it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub longest: Option<String>,
+}
+
+impl CheckTime {
+    /// Whether it says how long its tests take, or that they take longer: not a run that ended
+    /// with a failed test, which can have failed at once.
+    pub(crate) fn tells_time(&self) -> bool {
+        self.at_least || !self.failed
+    }
+}
+
+/// What the output of a check's run said of how long its tests took.
+#[derive(Debug, Default)]
+pub(crate) struct TestRun {
+    /// None when the output doesn't say reliably which binaries ran.
+    pub(crate) check: Option<CheckTime>,
+    pub(crate) binaries: Vec<BinaryRun>,
+}
+
+/// What the output of a check's run said of one of its binaries.
+#[derive(Debug, Default)]
+pub(crate) struct BinaryRun {
+    pub(crate) name: String,
+    pub(crate) time: Option<BinaryTime>,
+    /// The output named every test it has, so one not named no longer exists.
+    pub(crate) all_named: bool,
+    /// The tests named, with what each took: none for one ignored, failed or stopped by its
+    /// runner.
+    pub(crate) tests: BTreeMap<String, Option<Took>>,
+}
+
+/// What a run says of a test's time (see [`TestTime`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Took {
+    Itself(u64),
+    Within(u64),
+}
+
+impl TestTimes {
+    fn path(home: &Path, folder: &str) -> PathBuf {
+        let name = crate::evidence::sha256_hex(folder.as_bytes());
+        home.join("check-slots")
+            .join("test-times")
+            .join(format!("{name}.json"))
+    }
+
+    /// The times kept in the Proofkin home `home` for `folder` (see
+    /// [`crate::changed_tests::times_folder`]): none for a folder with no recorded run, or
+    /// whose file can't be read.
+    pub fn load(home: &Path, folder: &str) -> Self {
+        let path = Self::path(home, folder);
+        let read = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(anyhow::Error::from),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => Err(e.into()),
+        };
+        read.unwrap_or_else(|e| {
+            eprintln!("ignoring the test times at {}: {e:#}", path.display());
+            Self::default()
+        })
+    }
+
+    /// Adds `run` to the times kept in `home` for `folder`, and drops the binaries that no
+    /// longer exist, as `exists` says of their root files.
+    pub(crate) fn record(
+        home: &Path,
+        folder: &str,
+        run: TestRun,
+        exists: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let path = Self::path(home, folder);
+        let _lock = crate::store::FileLock::acquire(&path)?;
+        let mut times = Self::load(home, folder);
+        times.add(run);
+        times.binaries.retain(|name, _| exists(name));
+        times.bound();
+        crate::store::write_atomic(&path, &serde_json::to_vec(&times)?)
+            .with_context(|| format!("writing {}", path.display()))?;
+        keep_newest(&path, FOLDERS_KEPT);
+        Ok(())
+    }
+
+    fn add(&mut self, run: TestRun) {
+        let at_ms = now_ms();
+        for ran in run.binaries {
+            let binary = self.binaries.entry(ran.name).or_default();
+            binary.at_ms = at_ms;
+            if ran.all_named {
+                binary.tests.retain(|name, _| ran.tests.contains_key(name));
+            }
+            if let Some(time) = ran.time {
+                let time = BinaryTime { at_ms, ..time };
+                push_last(&mut binary.runs, time, BINARY_RUNS_KEPT);
+            }
+            for (name, took) in ran.tests {
+                let Some(took) = took.filter(|_| name.len() <= NAME_KEPT) else {
+                    continue;
+                };
+                let test = binary.tests.entry(name).or_default();
+                test.at_ms = at_ms;
+                test.add(took);
+            }
+        }
+        if let Some(check) = run.check {
+            let check = CheckTime { at_ms, ..check };
+            push_last(&mut self.runs, check, CHECK_RUNS_KEPT);
+        }
+    }
+
+    /// Drops the binaries and the tests over the limits, those that ran longest ago first.
+    fn bound(&mut self) {
+        let over = self.binaries.len().saturating_sub(BINARIES_KEPT);
+        if over > 0 {
+            let mut oldest: Vec<(u64, String)> = self
+                .binaries
+                .iter()
+                .map(|(name, binary)| (binary.at_ms, name.clone()))
+                .collect();
+            oldest.sort_unstable();
+            for (_, name) in &oldest[..over] {
+                self.binaries.remove(name);
+            }
+        }
+        let tests: usize = self.binaries.values().map(|b| b.tests.len()).sum();
+        let over = tests.saturating_sub(TESTS_KEPT);
+        if over > 0 {
+            let mut oldest: Vec<(u64, String, String)> = Vec::with_capacity(tests);
+            for (binary, times) in &self.binaries {
+                let tests = times.tests.iter();
+                oldest.extend(tests.map(|(name, t)| (t.at_ms, binary.clone(), name.clone())));
+            }
+            oldest.sort_unstable();
+            for (_, binary, name) in &oldest[..over] {
+                if let Some(binary) = self.binaries.get_mut(binary) {
+                    binary.tests.remove(name);
+                }
+            }
+        }
+    }
+}
+
+/// Adds `value` to `values`, which keeps its last `kept`.
+fn push_last<T>(values: &mut Vec<T>, value: T, kept: usize) {
+    values.push(value);
+    drop(values.drain(..values.len().saturating_sub(kept)));
+}
+
+/// Removes the oldest `.json` files of the folder of `written` over `kept`, never `written`.
+fn keep_newest(written: &Path, kept: usize) {
+    let Some(entries) = written.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return;
+    };
+    let mut others: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path != written && path.extension().is_some_and(|e| e == "json"))
+        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
+        .collect();
+    others.sort_unstable();
+    let over = (others.len() + 1).saturating_sub(kept);
+    for (_, path) in others.into_iter().take(over) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Run records built for tests.
 #[cfg(test)]
 pub(crate) mod testing {
     use crate::evidence::{CheckResult, Evidence, EvidenceKind};
     use crate::plan::{Plan, StepState};
     use crate::runs::{RunRecord, StepRecord};
+
+    use super::{BinaryRun, TestRun, TestTimes, Took};
+
+    /// A run in which each of `tests`, as (binary, name, milliseconds), took that long itself.
+    pub(crate) fn tests_took(tests: &[(&str, &str, u64)]) -> TestRun {
+        let mut run = TestRun::default();
+        for (binary, name, millis) in tests {
+            let at = match run.binaries.iter().position(|b| b.name == *binary) {
+                Some(at) => at,
+                None => {
+                    run.binaries.push(BinaryRun {
+                        name: (*binary).to_owned(),
+                        ..BinaryRun::default()
+                    });
+                    run.binaries.len() - 1
+                }
+            };
+            let took = Some(Took::Itself(*millis));
+            run.binaries[at].tests.insert((*name).to_owned(), took);
+        }
+        run
+    }
+
+    /// The times of a folder that ran only `tests` ([`tests_took`]).
+    pub(crate) fn test_times(tests: &[(&str, &str, u64)]) -> TestTimes {
+        let mut times = TestTimes::default();
+        times.add(tests_took(tests));
+        times
+    }
 
     /// A step `peer` ran in `folder`, finished at `at` (Unix seconds), with `checks` as
     /// (name, seconds, exit code; None: it timed out), in evidence it signed: done if they
@@ -845,6 +1185,247 @@ mod tests {
     use super::testing::{run, step};
     use super::*;
     use crate::plan::Plan;
+
+    /// A run of `check` that ran `binary` for `millis`, naming `tests`, each done within 5 ms.
+    fn tests_run(check: &str, binary: &str, millis: u64, whole: bool, tests: &[&str]) -> TestRun {
+        TestRun {
+            check: Some(CheckTime {
+                check: check.to_owned(),
+                millis,
+                binaries: vec![binary.to_owned()],
+                ..CheckTime::default()
+            }),
+            binaries: vec![BinaryRun {
+                name: binary.to_owned(),
+                time: Some(BinaryTime {
+                    millis,
+                    tests: tests.len(),
+                    whole,
+                    ..BinaryTime::default()
+                }),
+                all_named: whole,
+                tests: tests
+                    .iter()
+                    .map(|name| ((*name).to_owned(), Some(Took::Within(5))))
+                    .collect(),
+            }],
+        }
+    }
+
+    fn test_names(times: &TestTimes, binary: &str) -> Vec<String> {
+        times.binaries[binary].tests.keys().cloned().collect()
+    }
+
+    /// Issue #4668: a worker that restarts still has the times of its tests, by folder, with
+    /// each run of `changed` and the binaries it ran. A file it can't read counts as none,
+    /// and the next run is recorded.
+    #[test]
+    fn test_times_are_kept_across_a_restart_and_an_unreadable_file_counts_as_none() {
+        let home = tempfile::tempdir().unwrap();
+        let record = |folder: &str, millis| {
+            let run = tests_run("changed", "src/lib.rs", millis, false, &["tests::a"]);
+            TestTimes::record(home.path(), folder, run, |_| true).unwrap();
+        };
+        record("one", 40);
+        record("one", 60);
+        record("two", 7);
+
+        // Nothing is kept in memory: each load reads what a new process would.
+        let one = TestTimes::load(home.path(), "one");
+        let millis = |times: &TestTimes| -> Vec<u64> {
+            let runs = &times.binaries["src/lib.rs"].runs;
+            runs.iter().map(|run| run.millis).collect()
+        };
+        assert_eq!(millis(&one), [40, 60]);
+        assert_eq!(one.binaries["src/lib.rs"].tests["tests::a"].within, [5, 5]);
+        assert_eq!(one.runs.len(), 2);
+        assert_eq!(one.runs[1].check, "changed");
+        assert_eq!(one.runs[1].millis, 60);
+        assert_eq!(one.runs[1].binaries, ["src/lib.rs"]);
+        assert_eq!(millis(&TestTimes::load(home.path(), "two")), [7]);
+
+        std::fs::write(TestTimes::path(home.path(), "one"), "{\"binaries\": 3").unwrap();
+        assert_eq!(TestTimes::load(home.path(), "one"), TestTimes::default());
+        record("one", 80);
+        assert_eq!(millis(&TestTimes::load(home.path(), "one")), [80]);
+    }
+
+    /// Issue #4668: a test's newer times count whichever runner said them, so one that has
+    /// become slow isn't held to what it once took.
+    #[test]
+    fn a_tests_newer_times_replace_its_older_ones_from_the_other_runner() {
+        let mut times = TestTimes::default();
+        let mut typical = |took: Took| {
+            times.add(TestRun {
+                check: None,
+                binaries: vec![BinaryRun {
+                    name: "src/lib.rs".to_owned(),
+                    tests: BTreeMap::from([("a".to_owned(), Some(took))]),
+                    ..BinaryRun::default()
+                }],
+            });
+            let test = &times.binaries["src/lib.rs"].tests["a"];
+            assert!(test.millis.len() + test.within.len() <= TEST_TIMES_KEPT);
+            test.typical_millis().unwrap()
+        };
+        for _ in 0..TEST_TIMES_KEPT {
+            assert_eq!(typical(Took::Itself(1_000)), 1_000);
+        }
+        // One slow run can be the machine's; a second one is the test's.
+        assert_eq!(typical(Took::Within(720_000)), 1_000);
+        assert_eq!(typical(Took::Within(720_000)), 720_000);
+        assert_eq!(typical(Took::Within(720_000)), 720_000);
+        assert_eq!(typical(Took::Itself(2_000)), 720_000);
+        assert_eq!(typical(Took::Itself(2_000)), 2_000);
+
+        // Interleaved, the oldest goes, not the oldest of the other runner's.
+        let mut test = TestTime::default();
+        test.add(Took::Itself(1_000));
+        test.add(Took::Within(720_000));
+        test.add(Took::Within(720_000));
+        // The order is still known after a restart.
+        let kept = serde_json::to_string(&test).unwrap();
+        let mut test: TestTime = serde_json::from_str(&kept).unwrap();
+        test.add(Took::Itself(2_000));
+        assert_eq!(test.millis, [2_000]);
+        assert_eq!(test.within, [720_000, 720_000]);
+        assert_eq!(test.typical_millis(), Some(720_000));
+
+        // A file from before the order was kept is still read: the other runner's go first.
+        let old = r#"{"at_ms":1,"millis":[1000],"within":[720000,720000]}"#;
+        let mut test: TestTime = serde_json::from_str(old).unwrap();
+        test.add(Took::Within(3_000));
+        assert!(test.millis.is_empty());
+        assert_eq!(test.within, [720_000, 720_000, 3_000]);
+    }
+
+    /// Issue #4668: the times kept are bounded: the last runs of each binary, test and check,
+    /// the binaries and tests that ran last, and the folders that ran tests last.
+    #[test]
+    fn test_times_keep_only_the_last_runs_binaries_tests_and_folders() {
+        let mut times = TestTimes::default();
+        for millis in 0..100 {
+            times.add(tests_run("changed", "src/lib.rs", millis, false, &["a"]));
+        }
+        times.bound();
+        let lib = &times.binaries["src/lib.rs"];
+        assert_eq!(lib.runs.len(), BINARY_RUNS_KEPT);
+        assert_eq!(lib.runs.last().unwrap().millis, 99);
+        assert_eq!(lib.tests["a"].within.len(), TEST_TIMES_KEPT);
+        assert_eq!(times.runs.len(), CHECK_RUNS_KEPT);
+        assert_eq!(times.runs.last().unwrap().millis, 99);
+
+        let long = "n".repeat(NAME_KEPT + 1);
+        times.add(tests_run("changed", "src/lib.rs", 1, false, &[&long]));
+        assert_eq!(test_names(&times, "src/lib.rs"), ["a"]);
+
+        // What ran longest ago goes first.
+        let test = |at_ms| TestTime {
+            at_ms,
+            ..TestTime::default()
+        };
+        let lib = times.binaries.get_mut("src/lib.rs").unwrap();
+        lib.tests = (0..TESTS_KEPT as u64 + 2)
+            .map(|at| (format!("t{at}"), test(at)))
+            .collect();
+        times.bound();
+        let tests = &times.binaries["src/lib.rs"].tests;
+        assert_eq!(tests.len(), TESTS_KEPT);
+        assert!(!tests.contains_key("t0") && !tests.contains_key("t1") && tests.contains_key("t2"));
+        times.binaries = (0..BINARIES_KEPT as u64 + 1)
+            .map(|at_ms| {
+                let binary = BinaryTimes {
+                    at_ms,
+                    ..BinaryTimes::default()
+                };
+                (format!("tests/{at_ms}.rs"), binary)
+            })
+            .collect();
+        times.bound();
+        assert_eq!(times.binaries.len(), BINARIES_KEPT);
+        assert!(!times.binaries.contains_key("tests/0.rs"));
+
+        let home = tempfile::tempdir().unwrap();
+        for folder in 0..FOLDERS_KEPT + 3 {
+            let run = tests_run("test", "src/lib.rs", 1, true, &["a"]);
+            TestTimes::record(home.path(), &folder.to_string(), run, |_| true).unwrap();
+        }
+        let last = (FOLDERS_KEPT + 2).to_string();
+        let path = TestTimes::path(home.path(), &last);
+        assert!(path.is_file());
+        let kept = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(kept, FOLDERS_KEPT);
+    }
+
+    /// Issue #4668: a whole run of a binary drops the tests it no longer has, though not an
+    /// ignored one; a run of some of its tests drops none; and a binary whose file is gone is
+    /// dropped.
+    #[test]
+    fn a_whole_run_drops_the_tests_that_are_gone_and_a_partial_run_drops_none() {
+        let home = tempfile::tempdir().unwrap();
+        let record = |run, exists: &dyn Fn(&str) -> bool| {
+            TestTimes::record(home.path(), "app", run, exists).unwrap();
+            TestTimes::load(home.path(), "app")
+        };
+        let all = |_: &str| true;
+        record(tests_run("test", "tests/ui.rs", 9, true, &["x"]), &all);
+        record(
+            tests_run("test", "src/lib.rs", 90, true, &["a", "b", "c"]),
+            &all,
+        );
+
+        let partial = record(tests_run("changed", "src/lib.rs", 3, false, &["b"]), &all);
+        assert_eq!(test_names(&partial, "src/lib.rs"), ["a", "b", "c"]);
+        assert_eq!(test_names(&partial, "tests/ui.rs"), ["x"]);
+        let whole: Vec<bool> = partial.binaries["src/lib.rs"]
+            .runs
+            .iter()
+            .map(|run| run.whole)
+            .collect();
+        assert_eq!(whole, [true, false]);
+
+        let mut run = tests_run("test", "src/lib.rs", 80, true, &["b"]);
+        run.binaries[0].tests.insert("c".to_owned(), None);
+        let after = record(run, &|name| name != "tests/ui.rs");
+        assert_eq!(test_names(&after, "src/lib.rs"), ["b", "c"]);
+        assert!(!after.binaries.contains_key("tests/ui.rs"));
+    }
+
+    /// Issue #4668: a Proofkin home an earlier release wrote, with its checks' durations and no
+    /// test times, still loads, and recording test times leaves those durations as they were,
+    /// for that release to read. Test times without a field, or with one this release doesn't
+    /// know, load too.
+    #[tokio::test]
+    async fn an_earlier_releases_history_still_loads_beside_the_test_times() {
+        let home = tempfile::tempdir().unwrap();
+        let slots = crate::check_slots::CheckSlots {
+            home: home.path().to_owned(),
+            ..crate::check_slots::CheckSlots::for_user().unwrap()
+        };
+        let dir = home.path().join("check-slots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = crate::evidence::sha256_hex(b"cargo test");
+        let older = format!("{{\"test:{id}\":[{{\"millis\":1234,\"finished\":true}}]}}");
+        std::fs::write(dir.join("durations.json"), &older).unwrap();
+        let typical = || slots.history("test", "cargo test").typical_millis();
+        assert_eq!(typical(), Some(1234));
+        assert_eq!(TestTimes::load(home.path(), "app"), TestTimes::default());
+
+        let run = tests_run("test", "src/lib.rs", 5, true, &["a"]);
+        TestTimes::record(home.path(), "app", run, |_| true).unwrap();
+        assert_eq!(typical(), Some(1234));
+        let kept = std::fs::read_to_string(dir.join("durations.json")).unwrap();
+        assert_eq!(kept, older);
+
+        std::fs::write(
+            TestTimes::path(home.path(), "app"),
+            r#"{"binaries":{"src/lib.rs":{"runs":[{"millis":7}],"new":1}},"later":[]}"#,
+        )
+        .unwrap();
+        let times = TestTimes::load(home.path(), "app");
+        assert_eq!(times.binaries["src/lib.rs"].runs[0].millis, 7);
+        assert!(times.runs.is_empty());
+    }
 
     const HOUR: u64 = 3600;
 

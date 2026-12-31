@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "lessons-takeover-stopped-round-4732",
+      "area": "skills",
+      "claim": "When the boss stops repairing a compaction it took over while its repair round still runs, it gives the compaction back or starts another round only once that round ended, also after a restart (issue #4732)",
+      "tests": [
+        "lib::repo_lessons::proposals::a_stopped_repair_whose_round_still_runs_gives_back_and_starts_nothing_until_it_ends"
+      ]
+    },
+    {
+      "id": "lessons-takeover-unreadable-unlinked-4732",
+      "area": "skills",
+      "claim": "When the saved lessons of an unlinked repository can't be read any more, a boss that told a peer it follows that peer's compaction there goes on saying so (issue #4732)",
+      "tests": [
+        "lib::repo_lessons::proposals::an_unlinked_repositorys_unreadable_lessons_give_no_compaction_back"
+      ]
+    },
+    {
+      "id": "lessons-takeover-relinked-4732",
+      "area": "skills",
+      "claim": "After a repository is unlinked and linked again, the boss acts on a compaction it took over there only once the peer that opened it left it once more, whether or not that peer is connected (issue #4732)",
+      "tests": [
+        "lib::repo_lessons::proposals::a_repository_linked_again_needs_its_peer_to_leave_the_compaction_once_more"
+      ]
+    },
+    {
+      "id": "lessons-compaction-list-not-a-list-4732",
+      "area": "skills",
+      "claim": "When the model answers a compaction with null or another value in place of one of its lists of edits, the boss counts that list as empty and keeps the edits of the others (issue #4732)",
+      "tests": [
+        "lib::repo_lessons::compaction::a_list_of_edits_that_is_no_list_counts_as_empty"
+      ]
+    }
+  ]
+}

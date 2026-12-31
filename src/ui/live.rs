@@ -117,8 +117,27 @@ pub(super) struct StateChanges {
 pub(super) struct StateSnapshot {
     pub fields: Value,
     tasks: Vec<(String, Value)>,
-    /// The saved peer settings the fields were read from (see [`current`]).
-    trust: crate::trust::TrustStore,
+    /// The settings the fields were read from (see [`current`]).
+    read: SettingsRead,
+}
+
+/// Settings of the profile that the command line changes with no event: the saved peer
+/// settings, and the allowlist and squads the agent uses.
+#[derive(PartialEq)]
+struct SettingsRead {
+    saved: crate::trust::TrustStore,
+    used: crate::trust::TrustStore,
+    squads: SquadStore,
+}
+
+impl SettingsRead {
+    fn now(s: &Shared) -> Self {
+        Self {
+            saved: s.saved_trust(),
+            used: s.agent.trusted(),
+            squads: s.squads.lock().unwrap().clone(),
+        }
+    }
 }
 
 impl PartialEq for StateChanges {
@@ -270,7 +289,7 @@ pub(super) fn kept(me: Weak<Shared>, dir: &std::path::Path, version: u64) -> Pag
                 .or_else(|| (previous.fields != now.fields).then(|| collection.fields_changed()));
             // Peer settings that change nothing shown are kept too, at the same version, or
             // every read would find them changed again and wait.
-            if event.is_none() && previous.trust == now.trust {
+            if event.is_none() && previous.read == now.read {
                 return Ok(last);
             }
             // A stale read can discover an edit made outside the UI. Tell the
@@ -339,22 +358,24 @@ impl StateChanges {
 }
 
 /// The page state with every change published before now, and this agent's shared folders and
-/// saved peer settings as they are now, or the last one after [`READ_WAIT`]. No event says that
-/// a folder's files changed, such as when its repository gets its first CI workflow, or that a
-/// command such as `proofkin peers ignore` changed the settings, so they are compared.
+/// peer settings and squads as they are now, or the last one after [`READ_WAIT`]. No event says
+/// that a folder's files changed, such as when its repository gets its first CI workflow, or
+/// that a command such as `proofkin peers ignore` or `squad create` changed the settings, so
+/// they are compared.
 async fn current(
     s: &AppState,
     refresh: &cached::Refresh,
 ) -> cached::Current<Result<Arc<StateChanges>, String>> {
     let until = tokio::time::Instant::now() + READ_WAIT;
     let shared = s.clone();
-    let saved = tokio::task::spawn_blocking(move || (shared.shares_json(), shared.saved_trust()));
+    let saved =
+        tokio::task::spawn_blocking(move || (shared.shares_json(), SettingsRead::now(&shared)));
     let mut kept = s.page_state.read_current(refresh, READ_WAIT).await;
-    let Ok(Ok((shares, trust))) = tokio::time::timeout_at(until, saved).await else {
+    let Ok(Ok((shares, read))) = tokio::time::timeout_at(until, saved).await else {
         return kept;
     };
     if let Some(Ok(page)) = &kept.snapshot.value
-        && (page.now.fields["me"]["shares"] != shares || page.now.trust != trust)
+        && (page.now.fields["me"]["shares"] != shares || page.now.read != read)
     {
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         s.page_state.refresh_current(&mut kept, left).await;
@@ -402,8 +423,8 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
             Shared::stopped_task_runs(&tasks),
         )
     };
-    let trust = s.saved_trust();
-    let listing = s.peer_listing(&trust);
+    let read = SettingsRead::now(s);
+    let listing = s.peer_listing(&read.saved);
     let mut v = s.peers_json(&listing);
     drop(listed);
     v["seq"] = json!(seq);
@@ -462,7 +483,7 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
     Ok(StateSnapshot {
         fields: v,
         tasks,
-        trust,
+        read,
     })
 }
 

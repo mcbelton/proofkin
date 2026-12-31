@@ -304,6 +304,28 @@ async function followCases() {
   assert.equal(row().querySelector("[data-decline-lessons]"), null);
   assert.equal(document.activeElement, row());
 
+  // #4732: one it took over from its own peer names the peer, as text, and whose word that is.
+  const peer = `<img src=x onerror=alert(1)> **laptop** [here](https://evil.example)`;
+  list({ ...followed, own_branch: undefined, opened_by: peer });
+  await sandbox.loadLessonsPulls();
+  assert.deepEqual([...row().querySelectorAll("p")].map(words), ["#40 · acme/app",
+    `Opened by your own peer ${peer}, on that peer's word`,
+    "Merged by the boss, once you approve", "Compaction: waiting for GitHub checks to finish"]);
+  assert.equal(row().querySelector("img"), null);
+  assert.equal(row().querySelectorAll("a").length, 1, "only the pull request's own link");
+  assert.equal(follow(), null);
+
+  // #4732: one left to a boss its owner no longer marks as their own offers Follow it, no Decline.
+  const left = "Compaction: left to desk, which you no longer mark as your own";
+  list({ ...followed, can_follow: true, waiting: left });
+  await sandbox.loadLessonsPulls();
+  assert.equal(words(row().querySelector(".lessons-wait")), left);
+  assert.match(words(row()), /Follow it has the boss check/);
+  assert.doesNotMatch(words(row()), /Decline/);
+  post = () => ({ status: 409, body: { error: why } });
+  await fire(follow(), "click");
+  assert.equal(words(refusal()), why);
+
   // The boss follows it by itself after a refusal: the row no longer says why it couldn't.
   list(own);
   await sandbox.loadLessonsPulls();
@@ -674,6 +696,29 @@ async function followCases() {
   requests.length = 0;
   assert.equal(note(groups()[0]), "Nothing is proposed while the repository keeps no development skill.");
   dialog.close();
+
+  // #4732: failed attempts to make room in the development skill show over the lessons, with how
+  // many failed, the last reason as plain text and when the next may start; without any, nothing.
+  const noRoom = () => list.querySelectorAll("[data-repo-lessons-no-room]").map(words);
+  const later = 4102444800;
+  const too = "no pull request opened: <b>58983</b> bytes is over 90% of its limit";
+  for (const [failures, said] of [
+    [undefined, []],
+    [{ failed: 1, why: "the boss's model didn't return a complete compaction", next_unix: later },
+      [`Warning: The boss's last attempt to make room in the development skill failed. The reason: the boss's model didn't return a complete compaction. It tries again after at ${later * 1000}, or sooner if the skill changes on the linked branch.`]],
+    [{ failed: 6, why: too, next_unix: later },
+      [`Warning: The boss's last 6 attempts to make room in the development skill failed. The last reason: ${too}. It tries again after at ${later * 1000}, or sooner if the skill changes on the linked branch.`]],
+    [{ failed: 2, why: "It timed out.", next_unix: 1000 },
+      ["Warning: The boss's last 2 attempts to make room in the development skill failed. The last reason: It timed out. It tries again at its next check, or sooner if the skill changes on the linked branch."]],
+  ]) {
+    answer = () => ({ body: listing({ lessons: waiting, compaction_failures: failures }) });
+    await fire(button(), "click");
+    requests.length = 0;
+    assert.deepEqual(noRoom(), said);
+    assert.equal(list.querySelectorAll("b").length, 0);
+    assert.deepEqual(headings(), ["Waiting (2)"]);
+    dialog.close();
+  }
 
   // A load that fails says why in the server's words, and the switch can't change.
   answer = () => ({ status: 404, body: { error: "no linked repository 'app'" } });

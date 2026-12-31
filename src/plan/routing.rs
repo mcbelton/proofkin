@@ -1338,4 +1338,60 @@ mod tests {
         );
         agent.shutdown().await;
     }
+
+    /// A step for `@w1` goes to the peer that has that name now, on a new key, after the one
+    /// that had it was removed from the allowlist (#4420).
+    #[tokio::test]
+    async fn a_step_goes_to_the_new_peer_that_has_a_removed_peers_name() {
+        use std::time::Duration;
+        let stand_in = |name: &str| {
+            format!(
+                r#"{{ "name": "{name}",
+                     "hello": {{ "capabilities": ["copilot"],
+                                 "shares": [{{ "name": "app", "access": "workspace-write" }}] }},
+                     "messages": [{{ "type": "load", "running": 0, "queued": 0, "slots": 2 }}] }}"#
+            )
+        };
+        let agent = crate::plan::testing::boss_with(&stand_in("w1")).await;
+        assert!(agent.remove_trusted("w1"));
+
+        let text = format!(r#"{{ "peers": [{}] }}"#, stand_in("reinstalled"));
+        let again = crate::test_peers::TestPeers::parse(&text).unwrap();
+        let mut entry = again.trusted().unwrap().remove(0);
+        entry.name = "w1".into();
+        let new = entry.id;
+        agent.allow(entry);
+        again.connect(&agent).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let peers = agent.peers();
+                if peers.len() == 1 && peers[0].id == new && peers[0].load.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the removed peer leaves and the new one connects");
+
+        let plan = Plan::parse("review @w1:app Review it").unwrap();
+        let choice = pick_peer(
+            &agent,
+            &plan.steps[0],
+            &SquadStore::default(),
+            &RunContext::default(),
+            None,
+            None,
+            &CheckHistory::default(),
+            &[],
+            None,
+            None,
+            false,
+            false,
+            &crate::plan::managed::Carries::default(),
+            |_| None,
+        );
+        assert_eq!(choice.unwrap().peer.id, new);
+        agent.shutdown().await;
+    }
 }

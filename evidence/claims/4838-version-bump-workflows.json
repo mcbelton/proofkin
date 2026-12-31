@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "CI-VERSION-BUMP-4838-2",
+      "area": "evidence",
+      "claim": "A pull request into the default branch that only bumps this package's version skips CI's long jobs. The changes jobs of ci.yml and windows.yml ask scripts/ci_version_bump.py in the same way what the merge commit under test changes in the base branch, its first parent, so a pull request whose merge takes code out of the base is not a bump, also when the two have several merge bases. They run the base's copy of the script, so a pull request that edits the script isn't judged by its own copy, and a base without the script gives no answer. When it says true, ci.yml runs only changes, fmt-clippy and the required job test, and skips the Linux build and tests, the image, the latency check and wait-for-test; windows.yml, by both its entry points, runs only changes, fmt-clippy and test-windows. fmt-clippy keeps clippy's --locked, so a Cargo.lock that doesn't match fails. A push to main or to a merge-queue branch with the same files runs everything. So does a pull request for which the script says false or nothing, or that goes into another branch (changing its base starts no run), and one whose changes job failed, even after it said true (issue #4838).",
+      "tests": [
+        "ci_fast_path::ci_runs_only_fmt_and_clippy_for_a_version_bump_and_everything_on_main_or_when_unsure",
+        "ci_fast_path::both_windows_entry_points_run_only_fmt_and_clippy_for_a_version_bump",
+        "ci_fast_path::the_changes_jobs_script_finds_a_version_bump_in_the_whole_pull_request",
+        "ci_fast_path::the_bases_script_judges_a_bump_by_what_the_merge_does_to_the_base",
+        "ci_fast_path::the_changes_jobs_decide_alike_from_the_merge_commit_and_may_only_read",
+        "ci_version_bump::a_version_bump_alone_is_one_in_one_commit_in_several_and_in_a_merge_commit",
+        "ci_version_bump::a_bump_with_any_other_changed_line_or_another_version_is_not_one",
+        "ci_version_bump::a_bump_with_another_file_a_rename_or_a_new_mode_is_not_one",
+        "ci_version_bump::a_missing_or_unreadable_commit_or_file_is_not_a_bump_and_no_error"
+      ]
+    },
+    {
+      "id": "CI-VERSION-BUMP-4838-3",
+      "area": "evidence",
+      "claim": "On a version bump's pull request the required jobs test (ci.yml) and test-windows (windows.yml) still run under their names, and their summary says that the pull request only bumps the version and that main runs the skipped jobs once it is merged. They pass only when the changes job succeeded and said so, fmt-clippy passed, and the build and the test parts were skipped: a failed, cancelled or skipped fmt-clippy, or a build or part that failed or was cancelled, fails them. Without that answer from a changes job that succeeded, a skipped build or part fails them (issue #4838).",
+      "tests": [
+        "ci_fast_path::the_summary_jobs_pass_on_a_version_bump_only_with_fmt_clippy_and_the_tests_skipped"
+      ]
+    }
+  ]
+}
