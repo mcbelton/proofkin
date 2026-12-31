@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "REPO-LESSONS-4732-1",
+      "area": "pull-requests",
+      "claim": "A compacted lesson line that fails its check costs that line, not the compaction. The boss keeps the lines that pass and asks the model once more for the failing ones only, with each original and why it failed. A line that fails again, is missing or can't be matched to its lesson keeps its original text and evidence, so an empty or malformed second answer loses no lesson. The pull request opens only if the development skill is back within the 90% of its limit above which a compaction starts. Otherwise the attempt fails and says how many lines were shortened and the size before and after, also where only the start of a long reason is kept (#4732).",
+      "tests": [
+        "lib::repo_lessons::proposals::only_the_compacted_lines_that_fail_are_asked_for_again_and_the_rest_is_kept",
+        "lib::repo_lessons::proposals::a_compacted_line_that_fails_twice_keeps_its_original_text_and_evidence",
+        "lib::repo_lessons::proposals::an_empty_or_malformed_second_answer_loses_no_lesson",
+        "lib::repo_lessons::proposals::a_partial_compaction_opens_only_once_the_skill_is_back_within_the_margin",
+        "lib::repo_lessons::compaction::a_failed_merge_keeps_its_lessons_until_a_second_line_passes",
+        "lib::repo_lessons::compaction::a_failed_compaction_says_how_far_it_got_before_why_no_second_answer_came"
+      ]
+    }
+  ]
+}

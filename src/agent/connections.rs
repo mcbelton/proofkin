@@ -2048,6 +2048,10 @@ async fn run_connection(
         queue_holds: Vec::new(),
         check_holds: Vec::new(),
         reviews: peer_reviews::clean_reviews(reviews),
+        lessons_tended: Default::default(),
+        told_lessons_tended: Default::default(),
+        lessons_compactions: None,
+        told_lessons_compactions: None,
         context_conn: chat_context.then(|| conn.clone()),
         held: tasks.clone(),
         tx: tx.clone(),
@@ -2808,6 +2812,12 @@ async fn run_connection(
                         let _ = inner.events.send(Event::PeerShares { id: peer_id });
                     }
                 }
+                Message::LessonsTended { repos, left } => {
+                    inner.hear_lessons_tended(peer_id, conn_id, repos, left);
+                }
+                Message::LessonsCompactions { opened, followed } => {
+                    inner.hear_lessons_compactions(peer_id, conn_id, opened, followed);
+                }
                 Message::ReviewRequest { request_id, ask } => {
                     let (inner, tx) = (inner.clone(), tx.clone());
                     tokio::spawn(async move {
@@ -3146,6 +3156,10 @@ pub(super) mod tests {
                 queue_holds: Vec::new(),
                 check_holds: Vec::new(),
                 reviews: Vec::new(),
+                lessons_tended: Default::default(),
+                told_lessons_tended: Default::default(),
+                lessons_compactions: None,
+                told_lessons_compactions: None,
                 context_conn: None,
                 held: None,
                 tx,

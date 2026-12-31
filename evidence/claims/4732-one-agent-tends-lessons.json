@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-TENDED-BY-ONE-THAT-GATHERS-4732",
+      "area": "skills",
+      "claim": "An agent tends a linked repository's development lessons only when its own files say that it has gathered from one of the repository's pull requests, has a lesson waiting for it or has its own lessons pull request open (issue #4732). Otherwise, even with a development skill past 90% of its limit or another boss's compaction recorded as open, it makes no GitHub request and no model run for the repository, after a plan or at the web UI's looks. One that gathers still compacts the full skill, and one with its own pull request open follows it until it merges.",
+      "tests": [
+        "lib::repo_lessons::proposals::an_agent_that_never_gathered_leaves_a_full_skill_without_a_model_or_github",
+        "lib::repo_lessons::proposals::an_agent_compacts_a_full_skill_once_it_gathers_lessons",
+        "lib::repo_lessons::proposals::an_agent_that_never_gathered_follows_its_own_open_pull_request_to_its_end"
+      ]
+    },
+    {
+      "id": "LESSONS-COMPACTION-LEFT-TO-BOSS-4732",
+      "area": "skills",
+      "claim": "A worker drafts no compaction while its boss is connected and says that it tends the same repository on the same host, and still proposes its own waiting lessons and follows their pull request until it merges (issue #4732). Its own failed compactions hold those lessons back no longer then, and its Lessons dialog says nothing of them. It compacts the skill itself when the boss only has the repository linked, is away, has its lessons off or tends one of the same name on another host.",
+      "tests": [
+        "lib::repo_lessons::proposals::a_worker_leaves_compaction_to_its_boss_and_proposes_its_own_lessons",
+        "lib::repo_lessons::proposals::a_workers_failed_compactions_hold_back_no_lesson_while_its_boss_makes_the_room",
+        "lib::repo_lessons::proposals::a_worker_compacts_when_its_boss_does_not_tend_the_repository"
+      ]
+    },
+    {
+      "id": "LESSONS-TENDED-TOLD-TO-WORKER-4732",
+      "area": "skills",
+      "claim": "An agent tells its owner's own connected peers which repositories' development lessons it tends, by host, and tells them again when that changes while they stay connected; another person's peer hears nothing, and the word ends with the connection (issue #4732). Of two agents that both tend a repository, the one that may do more on the other is the boss, so they never each leave a compaction to the other.",
+      "tests": [
+        "lib::agent::lessons_tended::a_worker_hears_which_repositories_its_boss_tends_while_they_are_connected",
+        "lib::agent::lessons_tended::two_agents_never_each_leave_a_compaction_to_the_other"
+      ]
+    }
+  ]
+}

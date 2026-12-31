@@ -47576,7 +47576,9 @@ fn learn_this_repository_drafts_the_repositorys_skill_and_opens_its_pull_request
 /// when none can run even a confirmed round; right after Approve merge…, the row says only that
 /// it is approved, at that commit. Issue #4460: a compaction's row says why the boss doesn't
 /// follow it, with Follow it only when its branch is this boss's; then it says the boss follows
-/// it, or why it can't (tests/repo_lessons.test.cjs, run in node).
+/// it, or why it can't. Issue #4732: the dialog says how many attempts to make room in the
+/// development skill failed, the last reason and when the next may start, and nothing when none
+/// failed (tests/repo_lessons.test.cjs, run in node).
 #[test]
 fn a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch() {
     let cases =

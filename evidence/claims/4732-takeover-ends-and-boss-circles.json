@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "lessons-takeover-check-restores-nothing-4732",
+      "area": "skills",
+      "claim": "When a repository's lessons are turned off, or off and on again, while the boss checks the new head of a compaction it took over, that check doesn't bring back the worker's earlier word that it left the pull request to the boss (issue #4732)",
+      "tests": [
+        "lib::repo_lessons::proposals::a_new_heads_check_brings_back_no_takeover_that_ended_while_the_boss_looked"
+      ]
+    },
+    {
+      "id": "lessons-takeover-ends-after-its-work-4732",
+      "area": "skills",
+      "claim": "When a repository's lessons are turned off at the boss, the worker that opened a compaction takes it up again only once the boss's look at it and its repair round have ended, also when the boss restarted meanwhile (issue #4732)",
+      "tests": [
+        "lib::repo_lessons::proposals::a_peer_gets_its_compaction_back_only_once_the_boss_stopped_acting_on_it"
+      ]
+    },
+    {
+      "id": "lessons-compaction-boss-circle-4732",
+      "area": "skills",
+      "claim": "Agents of one owner that are each other's bosses in a circle and all tend a repository don't all leave its compaction to each other: the one with the lowest endpoint id compacts the skill (issue #4732)",
+      "tests": [
+        "lib::agent::lessons_tended::agents_that_are_bosses_in_a_circle_leave_a_compaction_to_one_that_compacts",
+        "lib::agent::lessons_tended::of_three_agents_that_control_each_other_in_a_circle_one_compacts"
+      ]
+    }
+  ]
+}
