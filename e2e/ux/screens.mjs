@@ -22,6 +22,7 @@ import { STANDIN_TRIAL, longPollHistory, pollsFolded, standinLayout } from "./st
 import { boardItemsFlow } from "./board-items.mjs";
 import { NO_LEDGERS, openRunStats, runCard, runDay } from "./run-stats.mjs";
 import { PAGED, servePages } from "./pages.mjs";
+import { CARD_PLAN, planCardForm, serveCardPlan } from "./fixtures.mjs";
 import { IDEA_SIZES, ideaLayout, openIdeaFilled } from "./idea.mjs";
 import { LONG_PLAN, PLAN_EDITOR_SIZES, PLAN_EDITOR_VIEWS, openPlanEditor, planEditorFooter } from "./plan-editor.mjs";
 import { handlerLayout, openHandlerChecked, openHandlerRefused } from "./inbox-handler.mjs";
@@ -61,6 +62,20 @@ async function openStandin(page, tab = "general") {
 async function openTasks(page, plans) {
   await showPane(page, "#tasks-pane-tab", "#tasks-pane");
   await expect(page.locator(`#plan-graph-btn-${plans.running}`)).toBeVisible();
+}
+
+/** Scrolls `card`'s head to the middle, its steps under it in view, where alone their lines are
+ * drawn. Scrolled to its steps, the pane's sticky head may cover part of the card's buttons. */
+const showCard = (card) => card.locator(".plan-head").evaluate((head) => head.scrollIntoView({ block: "center" }));
+
+/** Opens CARD_PLAN's card in Tasks (#4825), its steps in their order. */
+async function openCardPlan(page, plans) {
+  await serveCardPlan(page);
+  await openTasks(page, plans);
+  const card = page.locator(`#plan-${CARD_PLAN.id}`);
+  await expect(card.locator(".step-chip > .mono")).toHaveText(CARD_PLAN.listed.map(([step]) => step));
+  await showCard(card);
+  return card;
 }
 
 /** Opens the Inbox's page (#3523) at its address `hash` (#inbox, or #inbox/<request>). */
@@ -422,6 +437,39 @@ export const SCREENS = [
     open: async (page, { plans }) => {
       await openTasks(page, plans);
       await expect(page.locator(`#plan-${plans.oneRow}`)).toBeVisible();
+    },
+  },
+  {
+    name: "Tasks: a plan's card, its lines",
+    root: `#plan-${CARD_PLAN.id}`,
+    measure: planCardForm,
+    sizes: [{ width: 1024, height: 768 }, { width: 1440, height: 900 }],
+    open: async (page, { plans }) => {
+      // A card with room for its columns (#4825) joins its steps by lines, a path for each state:
+      // under the chat at 1024 px, and in the Tasks pane maximized at 1440.
+      const card = await openCardPlan(page, plans);
+      if (page.viewportSize().width > 1024) {
+        await page.locator("#tasks-pane-max").click();
+        await showCard(card);
+      }
+      for (const state of ["done", "running", "waiting"]) {
+        await expect(card.locator(`svg.plan-lines > .plan-line.${state}`)).toHaveCount(1);
+      }
+    },
+  },
+  {
+    name: "Tasks: a plan's card, a list",
+    root: `#plan-${CARD_PLAN.id}`,
+    measure: planCardForm,
+    sizes: [{ width: 390, height: 844 }, { width: 1440, height: 900 }],
+    open: async (page, { plans }) => {
+      // A narrow card (#4825), on a phone and in the Tasks pane as wide as it first is: its steps
+      // from top to bottom, each with the steps it waits for in words, and no drawing.
+      const card = await openCardPlan(page, plans);
+      await expect(card.locator("svg.plan-lines")).toHaveCount(0);
+      const words = await card.locator(".step-chip").evaluateAll((chips) =>
+        chips.map((chip) => chip.getAttribute("data-after")?.replaceAll(String.fromCharCode(0x2060), "") ?? null));
+      expect(words).toEqual(CARD_PLAN.listed.map(([, after]) => after));
     },
   },
   {

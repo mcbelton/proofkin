@@ -171,3 +171,52 @@ All sizes are CSS pixels at 100% (`scale` is always 1). Positions are from the c
 
 `planLayout.SIZE` and `planLayout.FONTS` hold the sizes and fonts it uses, and
 `planLayout.wrap(text, width, font, measure)` wraps text the way its cards and headers do.
+
+## What a plan's card takes from it
+
+A plan's card in Tasks shows its steps as chips in columns, which the page lays out itself. For
+the lines between them (issue [#4825](https://github.com/mcbelton/proofkin/issues/4825)), the
+layout has four functions of its own, with no DOM either. They read steps, cut cycles, leave
+out implied links and make columns as the plan view does. The card draws them in
+`ui/app/25-first-steps.js` (`planLinesDraw`), while it is in view.
+
+`planLayout.cardGraph(steps)` takes the plan's steps in plan order, each `{ id, after, status }`,
+and gives:
+
+- `columns`: the steps' names, column by column from left to right, each top to bottom. A step is
+  in the column after the longest way to it.
+- `links`: `{ from, to, state }` for each `after` that no longer way implies. An `after` that
+  names a step the card doesn't have is left out. `state` is that of the step the line leaves:
+  `"done"` when it passed, `"running"` while it runs, else `"waiting"` (not started), also for a
+  step that failed, was skipped or was cancelled.
+
+`planLayout.cardLines(graph, boxes)` takes what `cardGraph` gave and each chip's box by step name
+(a `Map` or an object): `{ left, top, width, height }` in CSS pixels, all measured from one
+corner, such as the drawing's. A box is all that other steps' lines must not cross, so where a chip
+has a **Move…** button beside or under it, give the box of both, with the chip's own box in it as
+`chip`: the step's lines leave and enter the chip, and pass behind the button. It gives:
+
+- `connections`: the links in the same order, each with its `points`, `[{ x, y, r }]`: straight
+  lines across and down, `r` the radius of the corner there (0 at the ends). `points` is `null`
+  when a chip has no size, or when the columns have no gap between them, as in a list.
+- `paths`: `{ waiting, done, running }`, the data of one SVG path for each state, `""` for a state
+  no line has. Draw them in that order, so that a running line is over the others where they
+  share their way. A stretch that lines of one state share is in the path once, so dashes stay
+  dashes.
+- `top`, `bottom`: how far up and down the chips and lines go. A line over a column goes higher
+  than its chips, so `top` can be less than 0.
+
+A line leaves the right side of a chip and enters the left side of the next, and turns only in
+the gaps between columns. Lines from one step or to one step share their way. Other lines that
+would run into each other get lanes side by side in the gap, 8 px apart where it has room. Past a
+column, a line takes the space between, over or under its chips that is least out of its way.
+In a plan with many lines past each other, two of them can still touch for a few pixels where
+they change places; no line crosses a chip.
+
+`planLayout.cardLinesOf(lines, id)` takes what `cardLines` gave and a step's name. It gives the
+`connections` into and out of that step, and `paths` of only those, to draw over the rest while
+the step is pointed at or focused.
+
+`planLayout.cardOthers(lines, id)` takes the same and gives the data of one SVG path of all the
+other connections, whatever their state, to draw dimmed under those. What they share with the
+step's own lines is left out of it, so that it doesn't show through a dotted line.

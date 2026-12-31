@@ -37,6 +37,8 @@ export default defineConfig({
     // How far the page itself scrolls (#3694): never past its panes.
     { name: "page-scroll", testMatch: /page-scroll\.spec\.mjs/, use: { colorScheme: "light" } },
     { name: "composer", testMatch: /composer-layout\.spec\.mjs/, use: { colorScheme: "light" } },
+    // A plan's card with more steps than it has room for (#4825), gone through with Tab.
+    { name: "plan-card", testMatch: /plan-card\.spec\.mjs/, use: { colorScheme: "light" } },
     // New worker and Edit… of a digital worker (#4550), on a worker its own routes answer.
     { name: "worker-dialog", testMatch: /worker-dialog-layout\.spec\.mjs/, use: { colorScheme: "light" } },
     // A folder only a digital worker shares, in its row and its Edit… (#4549).

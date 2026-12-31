@@ -2524,23 +2524,14 @@ function planNode(planId, steps, plans = null) {
     seg.style.flexGrow = String(barCount(status));
     bar.append(seg);
   }
-  // Columns by how long each step waits: those in a column can run side by side.
-  const byStep = new Map(steps.map((s) => [s.step, s]));
-  const depth = new Map();
-  const depthOf = (s, path = new Set()) => {
-    if (depth.has(s.step)) return depth.get(s.step);
-    if (path.has(s.step)) return 0;
-    path.add(s.step);
-    const deps = (s.after ?? []).map((d) => byStep.get(d)).filter(Boolean);
-    const d = deps.length ? 1 + Math.max(...deps.map((x) => depthOf(x, path))) : 0;
-    depth.set(s.step, d);
-    return d;
-  };
-  const columns = [];
-  for (const s of steps) (columns[depthOf(s)] ??= []).push(s);
-  const graph = el("ol", { class: "plan-graph", "aria-label": "Its steps in the order they can run: each column waits for the one before" },
-    ...columns.map((col) => el("li", { class: "plan-col" },
-      ...col.map((s) => {
+  // Columns by how long each step waits, those in a column side by side, and the lines between
+  // them, drawn once the card is in view (planLinesWatch).
+  const lines = planLinesOf(planId, steps, statusOf);
+  const graph = el("ol", {
+    class: "plan-graph", "aria-label": "Its steps in the order they can run", onscroll: () => planLinesScrolled(lines, graph),
+  },
+    ...lines.columns.map((col) => el("li", { class: "plan-col" },
+      ...col.map(({ id, step: s }) => {
         const resumedIn = statusOf(s) === "resumed" ? fam.children.at(-1) : null;
         const status = resumedIn != null ? `Resumed in plan ${resumedIn}` : taskStatusText(s);
         const review = reviewText(s);
@@ -2559,20 +2550,24 @@ function planNode(planId, steps, plans = null) {
         const said = [s.approval_wait ? null : status, pausedBy, redo?.note, progress].filter(Boolean).join(", ");
         const reveal = goesOn && typeof taskGroupsReveal === "function";
         const pull = planStepPullLabel(s);
+        const moves = !ended && !lead && typeof stepMovable === "function" && stepMovable(s);
+        const after = planStepAfter(lines, id);
         const chip = el("button", {
-          type: "button", class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
+          type: "button", "data-focus": `plan-step:${planId}:${id}`, "data-step": moves ? null : id,
+          class: `step-chip ${statusOf(s)}${chipText ? " has-review" : ""}${stepPause ? " paused" : ""}`,
           title: s.approval_wait ? chipText : detail || s.title || s.prompt,
-          "aria-label": `${[s.step + pull, s.target, chipText].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
+          // Shown in the narrow card's list (ui/app.css), a name not broken at its hyphens.
+          "data-after": after?.replace(/[-/]/g, "$&\u2060"),
+          "aria-label": `${[s.step + pull, s.target, chipText, after].filter(Boolean).join(", ")}${said ? `: ${said}` : ""}. ${reveal ? `Go to plan ${resumedIn}` : "Show it"}`,
           onclick: reveal ? () => taskGroupsReveal(`plan:${resumedIn}`) : () => showStep(s.id),
         }, el("span", { class: "mono", text: s.step }), pull || null,
         // Spaces keep its words apart for screen readers; the chip, a flex box, draws none.
         " ", el("span", { class: "chip-who", text: s.target }),
         chipText ? [" ", el("span", { class: "chip-review", text: chipText })] : null);
         // A step moves from its chip too (#1050, #1309).
-        return !ended && !lead && typeof stepMovable === "function" && stepMovable(s)
-          ? el("span", { class: "step-chip-move" }, chip, moveStepButton(s, true))
-          : chip;
+        return moves ? el("span", { class: "step-chip-move", "data-step": id }, chip, moveStepButton(s, true)) : chip;
       }))));
+  planLinesMade(lines, graph);
   const active = steps.find((s) => s.status === "running" || s.status === "waiting");
   // A step's summary says why it stopped (`reason`) before its output is read.
   const stopStep = active ? null : steps.find((s) => s.status === "cancelled" && (s.reason ?? s.output));
@@ -3646,6 +3641,7 @@ function drawTaskList() {
   const card = (key, steps, links, make) => {
     const node = taskCardKept(key, steps, links, make);
     taskClearMarkCard(node, clearable.get(key));
+    planLinesAsk();
     return node;
   };
   const taskCard = (t) => card(`task:${t.id}`, [t], "", () => found(taskNode(t), () => paneFindTaskRecord(t)));
@@ -3673,6 +3669,9 @@ function drawTaskList() {
     reconcileList(list, items, { key: (item) => item.key, create: cardOf, update: (_, item) => cardOf(item) });
   }
   taskCardsPrune(state.tasks, plans);
+  planLinesPrune(plans);
+  // Also when no card is drawn, as when the filters hide them all: those are watched no more.
+  planLinesAsk();
   // The checkbox that had the focus has it again, its card now on the page, wherever it moved.
   taskClearRefocus(list, focusedPick);
   restartRefocus(focusedRestart);
@@ -3734,6 +3733,287 @@ function taskCardLinks(plans, root) {
 function taskCardsPrune(tasks, plans) {
   const keys = new Set(tasks.map((t) => (t.plan == null ? `task:${t.id}` : `plan:${plans.get(t.plan).root}`)));
   for (const key of taskCards().byKey.keys()) if (!keys.has(key)) taskCards().byKey.delete(key);
+}
+
+// ---------- the lines between a card's steps (#4825) ----------
+
+/** What the cards' lines go by: `byPlan`, for each plan's card, its `graph` (planLayout.cardGraph)
+ * and what that was read from (`says`); the list element `made` last for it and the one `watched`
+ * now; whether that is in view (`seen`); its drawing (`svg`) with the sizes and the `lines` it is
+ * of; its steps' `boxes`; how wide the card is (`room`), whether it is so narrow that ui/app.css
+ * makes its steps a `list`, without lines, and how far its row is scrolled (`left`). `pointed` and
+ * `focused` are the chip under the pointer and the one with the focus, { of, step, keys } each,
+ * `keys` whether the focus shows, as it does when the keyboard moved it. */
+function planLines() {
+  planLines.state ??= { byPlan: new Map(), pointed: null, focused: null, view: null, sizes: null, asked: false };
+  return planLines.state;
+}
+
+/** Plan `planId`'s lines, from its `steps` as they are now, with its `columns`: { id, step } for
+ * each step. One that started running since is to be scrolled to (`reveal`). */
+function planLinesOf(planId, steps, statusOf) {
+  const { byPlan } = planLines();
+  const of = byPlan.get(planId) ?? { says: null, running: [], reveal: null, left: 0, made: null, watched: null, seen: false };
+  byPlan.set(planId, of);
+  const list = steps.map((s, i) => ({ id: String(s.step ?? `step${i + 1}`), after: s.after, status: statusOf(s) }));
+  const says = JSON.stringify(list);
+  if (of.says !== says) {
+    of.says = says;
+    of.graph = typeof planLayout === "undefined" ? { columns: [list.map((s) => s.id)], links: [] } : planLayout.cardGraph(list);
+  }
+  const byId = new Map();
+  list.forEach(({ id }, i) => (byId.get(id) ?? byId.set(id, []).get(id)).push(steps[i]));
+  of.columns = of.graph.columns.map((col) => col.map((id) => ({ id, step: byId.get(id).shift() })));
+  // One shown as Waiting doesn't run: it is in its peer's queue, or waits for its checks, say.
+  const going = list.filter((_, i) => steps[i].status === "running");
+  const running = going.filter((s) => s.status !== "waiting").map((s) => s.id);
+  const kept = going.map((s) => s.id).filter((id) => of.running.includes(id) && !running.includes(id));
+  of.reveal = running.find((id) => !of.running.includes(id)) ?? (going.some((s) => s.id === of.reveal) ? of.reveal : null);
+  // Kept while it waits or none runs, so that a step that runs once more doesn't scroll the card again.
+  if (running.length) of.running = [...running, ...kept];
+  return of;
+}
+
+/** The steps that step `id` waits for in words, "after rule and docs": those its lines come from,
+ * so none that others imply. Null when it waits for none. */
+function planStepAfter({ graph }, id) {
+  const names = graph.links.filter((l) => l.to === id).map((l) => l.from);
+  return names.length ? `after ${resumeAnd(names)}` : null;
+}
+
+/** `graph` is the list element of the card just made: as tall as the one before from the start. */
+function planLinesMade(of, graph) {
+  graph.planLines = of;
+  of.made = graph;
+  if (of.lines) planLinesRoom(of, graph);
+}
+
+/** Has the cards on the page watched once the script that draws them is done. */
+function planLinesAsk() {
+  const own = planLines();
+  if (own.asked || typeof planLayout === "undefined" || typeof IntersectionObserver !== "function" || typeof ResizeObserver !== "function") return;
+  own.asked = true;
+  queueMicrotask(planLinesWatch);
+}
+
+/** Watches each card on the page: whether it is in view, and while it is, its size and its
+ * chips'. An observer tells of a size before the frame shows, so a card made again has its
+ * lines from its first frame. */
+function planLinesWatch() {
+  const own = planLines();
+  own.asked = false;
+  if (!own.view) {
+    own.view = new IntersectionObserver(planLinesSeen);
+    own.sizes = new ResizeObserver((entries) => {
+      const graphs = new Set(entries.map((e) => e.target.closest(".plan-graph")));
+      planLinesDraw([...graphs].filter((graph) => graph?.planLines.watched === graph).map((graph) => graph.planLines));
+    });
+    for (const type of ["pointerover", "pointerout", "focusin", "focusout"]) {
+      $("#task-list").addEventListener(type, planLinesPoint, true);
+    }
+  }
+  for (const of of own.byPlan.values()) {
+    const card = of.made?.isConnected ? of.made.closest("[data-key]") : null;
+    const place = [card?.parentNode, card?.previousElementSibling];
+    if (!card) planLinesHide(of);
+    else if (of.watched !== of.made) {
+      planLinesUnwatch(of);
+      of.watched = of.made;
+      own.view.observe(of.watched);
+      if (of.seen) planLinesMeasure(of, true);
+    } else if (of.seen && of.left > 0 && place.some((node, i) => node !== of.place[i])) {
+      // Moved on the page, it lost its scroll: observed anew, it is told of again, and has it back.
+      own.sizes.unobserve(of.watched);
+      own.sizes.observe(of.watched);
+    }
+    of.place = place;
+  }
+}
+
+/** Observes the sizes of the watched card and its chips (`on`), or no longer does. */
+function planLinesMeasure({ watched }, on) {
+  const { sizes } = planLines();
+  for (const node of [watched, ...watched.querySelectorAll("[data-step]")]) {
+    if (on) sizes.observe(node);
+    else sizes.unobserve(node);
+  }
+}
+
+function planLinesUnwatch(of) {
+  if (!of.watched) return;
+  planLines().view.unobserve(of.watched);
+  if (of.seen) planLinesMeasure(of, false);
+  of.watched = null;
+}
+
+/** A card that left the page: watched no more, and without its drawing. */
+function planLinesHide(of) {
+  planLinesUnwatch(of);
+  of.seen = false;
+  of.svg?.remove();
+}
+
+/** Forgets the lines of the plans that Tasks no longer has. */
+function planLinesPrune(plans) {
+  const own = planLines();
+  for (const [id, of] of own.byPlan) {
+    if (plans.has(id)) continue;
+    planLinesHide(of);
+    own.byPlan.delete(id);
+    for (const by of ["pointed", "focused"]) if (own[by]?.of === of) own[by] = null;
+  }
+}
+
+/** Cards came into view, to be measured and drawn, or left it. */
+function planLinesSeen(entries) {
+  for (const { target, isIntersecting } of entries) {
+    const of = target.planLines;
+    if (of.watched !== target) continue;
+    if (!target.isConnected) planLinesHide(of);
+    else if (of.seen !== isIntersecting) {
+      of.seen = isIntersecting;
+      planLinesMeasure(of, isIntersecting);
+      if (!isIntersecting) of.svg?.remove();
+    }
+  }
+}
+
+/** Draws the lines of `cards` whose steps, their states or their sizes changed, and scrolls each
+ * card to a step that started, else to where it was. The step with the focus stays in view: none
+ * that starts scrolls it away, and it is shown again once the card got another width or its own
+ * place in the row changed, as when a step before it grew, unless the person had scrolled it out of
+ * view by then. A list has no lines, and keeps its row's scroll for when it is one again. Every size
+ * is read before any is changed. */
+function planLinesDraw(cards) {
+  const half = (v) => Math.round(v * 2) / 2;
+  const boxOf = (box, from) => (
+    { left: half(box.left - from.left), top: half(box.top - from.top), width: half(box.width), height: half(box.height) });
+  const read = [];
+  for (const of of cards) {
+    const [corner] = of.watched.children;
+    const from = corner?.getBoundingClientRect();
+    // Not shown (its pane is closed, say): it is told of again once it is.
+    if (!from?.width) continue;
+    const boxes = new Map();
+    for (const part of of.watched.querySelectorAll("[data-step]")) {
+      const id = part.getAttribute("data-step");
+      if (boxes.has(id)) continue;
+      const box = boxOf(part.getBoundingClientRect(), from);
+      // Beside its Move…, or over it, the chip has a box of its own, which its lines join.
+      const chip = part.querySelector(".step-chip");
+      boxes.set(id, chip ? { ...box, chip: boxOf(chip.getBoundingClientRect(), from) } : box);
+    }
+    const left = of.watched.scrollLeft;
+    const start = from.left - of.watched.getBoundingClientRect().left + left;
+    // Not by where the chips are: a row of one column has them all at its left too.
+    const list = getComputedStyle(of.watched).flexDirection === "column";
+    read.push({ of, corner, boxes, left, start, list, room: of.watched.clientWidth });
+  }
+  for (const { of, corner, boxes, left, start, list, room } of read) {
+    const sizes = JSON.stringify([...boxes]);
+    const fresh = of.drawn !== of.says || of.sizes !== sizes;
+    const before = of.boxes;
+    of.boxes = boxes;
+    if (fresh) {
+      const all = [...boxes.values()];
+      Object.assign(of, {
+        drawn: of.says, sizes, lines: planLayout.cardLines(of.graph, boxes),
+        width: Math.max(...all.map((b) => b.left + b.width)), height: Math.max(...all.map((b) => b.top + b.height)),
+      });
+      planLinesRoom(of, of.watched);
+    }
+    planLinesPaint(of, fresh);
+    if (!of.lines.connections.some((c) => c.points)) of.svg.remove();
+    else if (of.svg.parentNode !== corner) corner.append(of.svg);
+    of.list = list;
+    const resized = of.room !== room;
+    of.room = room;
+    if (of.list) {
+      of.watched.classList.remove("more-left", "more-right");
+      continue;
+    }
+    const focused = document.activeElement?.closest?.("[data-step]");
+    if (focused && of.watched.contains(focused)) {
+      const id = focused.getAttribute("data-step");
+      const [was, is] = [before?.get(id), boxes.get(id)];
+      const shown = !was || (start + was.left < of.left + room && start + was.left + was.width > of.left);
+      of.reveal = resized || (shown && (was?.left !== is?.left || was?.width !== is?.width)) ? id : null;
+    }
+    // The row's end has the room its start has.
+    of.most = Math.max(0, start + of.width + start - room);
+    let to = Math.min(of.left, of.most);
+    const box = of.reveal === null ? null : boxes.get(of.reveal);
+    if (box) {
+      const at = start + box.left;
+      // What fades at an edge, and the focus ring.
+      const edge = 24 + 4;
+      if (at < to + edge || at + box.width > to + room - edge) {
+        // In the middle, or from its start if it is wider than the card.
+        to = Math.min(Math.max(0, Math.min(at + (box.width - room) / 2, at - edge)), of.most);
+      }
+      of.reveal = null;
+    }
+    of.left = to;
+    if (Math.abs(left - to) >= 1) of.watched.scrollLeft = to;
+    planLinesEdges(of);
+  }
+}
+
+/** Room over and under the chips of `graph` for the lines that go past them there. */
+function planLinesRoom({ lines, height }, graph) {
+  graph.style.setProperty("--over", `${Math.max(0, -lines.top)}px`);
+  graph.style.setProperty("--under", `${Math.max(0, lines.bottom - height)}px`);
+}
+
+/** Puts the lines in the card's drawing, one path a state, if they are `fresh` or another chip is
+ * pointed at or focused than when they were drawn: that one's own lines then, over the others.
+ * The keyboard's focus goes before the pointer, which may just have been left on the card. */
+function planLinesPaint(of, fresh) {
+  const { pointed, focused } = planLines();
+  const on = (focused?.keys ? [focused, pointed] : [pointed, focused]).find((by) => by?.of === of)?.step ?? null;
+  if (!fresh && of.on === on) return;
+  of.on = on;
+  const { top, bottom } = of.lines;
+  const { waiting, done, running } = on === null ? of.lines.paths : planLayout.cardLinesOf(of.lines, on).paths;
+  const paths = { others: on === null ? "" : planLayout.cardOthers(of.lines, on), waiting, done, running };
+  of.svg ??= svgNode("svg", { class: "plan-lines", "aria-hidden": "true" });
+  // Its size is set as a style: ui/app.css sizes every svg as an icon.
+  of.svg.setAttribute("viewBox", `0 ${top} ${of.width} ${bottom - top}`);
+  Object.assign(of.svg.style, { top: `${top}px`, width: `${of.width}px`, height: `${bottom - top}px` });
+  of.svg.replaceChildren(...Object.entries(paths).filter(([, d]) => d)
+    .map(([name, d]) => svgNode("path", { class: `plan-line ${name}`, d })));
+}
+
+/** The pointer or the focus came to a chip or left it. A step that the keyboard comes to is scrolled
+ * wholly into view: Chromium leaves one where it is once 32 px of it show. Not when the focus comes
+ * from no other element, as when a card made again has it back: the person may have scrolled since. */
+function planLinesPoint(e) {
+  const own = planLines();
+  const by = e.type.startsWith("pointer") ? "pointed" : "focused";
+  const part = (e.type.endsWith("out") ? e.relatedTarget : e.target)?.closest?.("[data-step]");
+  const of = part?.closest(".plan-graph")?.planLines ?? null;
+  const keys = of !== null && e.type === "focusin" && e.target.matches(":focus-visible");
+  if (keys && e.relatedTarget) {
+    part.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  const step = of && part.getAttribute("data-step");
+  const was = own[by];
+  if ((was?.of ?? null) === of && (was?.step ?? null) === step && (was?.keys ?? false) === keys) return;
+  own[by] = of && { of, step, keys };
+  for (const card of new Set([was?.of, of])) if (card?.lines) planLinesPaint(card, false);
+}
+
+/** Someone scrolled the card, or planLinesDraw did: it stays there as it is made again. */
+function planLinesScrolled(of, graph) {
+  if (of.watched !== graph || of.most === undefined || of.list) return;
+  of.left = graph.scrollLeft;
+  planLinesEdges(of);
+}
+
+/** Shows at which of its edges the card has more steps to scroll to. */
+function planLinesEdges({ watched, left, most }) {
+  watched.classList.toggle("more-left", left >= 1);
+  watched.classList.toggle("more-right", left <= most - 1);
 }
 
 // ---------- a plan's graph (ui/plan-graph.js) ----------
