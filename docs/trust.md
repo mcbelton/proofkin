@@ -1062,10 +1062,13 @@ happens on the pull request's host, and nothing here changes who may approve.
   for it. The plan's `tell=off` and `approvers=none` hold whatever a worker reports.
 - **Never twice.** The boss saves that it is about to send before it calls Work IQ. After a
   crash, a restart or a timeout it doesn't send again: the step's card says that the message *may
-  have been sent*, and to look in the channel before asking again. A refusal by the tenant's
-  policy isn't tried again either. Only a message that certainly wasn't posted is, an hour later:
-  Work IQ couldn't be reached, had too many requests, or needs a new sign-in, consent or billing,
-  or the profile's budget is used up.
+  have   been sent*, and to look in the channel before asking again. A refusal isn't tried again
+  until its cause is gone: you choose another channel or, when the tenant's policy refused it, a
+  [channel check](work-iq.md#checking-a-teams-channel) posts there. A message that certainly
+  wasn't posted is tried again an hour later: Work IQ couldn't be reached or didn't start in 2
+  minutes, had too many requests, or needs a new sign-in, consent or billing, or the profile's
+  budget is used up. The settings are read again just before the post, so turning messages off
+  or changing the channel stops a message that is still on its way.
   A new head sends a new message only once its checks pass, and at most every 4 hours for a pull
   request. A message that fails never fails or delays the step.
 - **What is kept of each message.** The pull requests, the people it named, the time and the

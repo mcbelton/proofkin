@@ -2090,7 +2090,7 @@ asked to review or approve on GitHub: that goes on as it does without it.
 
   *On* needs a channel. A repository that only a worker's folder is connected to can be set
   too. One that isn't connected anywhere any more keeps its settings, is listed as such, and
-  sends nothing.
+  sends nothing, also when its only worker goes away just before a message goes.
 - **Where to set it.** `proofkin repo notify on|set|off|reset|test --repo R`
   ([Commands](commands.md#commands)), or in **Settings › Merging**, under **Ask code owners
   for approval** (`#settings/merging/approval-messages`), where each repository has a row
@@ -2134,6 +2134,8 @@ delays the step.
 - **Only that approval is missing.** The pull request isn't a draft, no required check failed or
   is still running, no review comment is unresolved, no fix round is running, and the peers that
   approve have had their turn (`approvers=`, see *Peers that approve* above).
+  On GitHub, each deployment the base branch's rules require succeeded on its head: while one
+  didn't, or it can't be read, the card says so.
   With `approvers=none` nothing is sent.
 - **Only where you turned it on, and only for a pull request a `pr` step follows.** One that
   Proofkin didn't open isn't told about.
@@ -2154,8 +2156,9 @@ delays the step.
 The people whose approval still counts for the files the pull request changes: on GitHub, as the
 base branch's `CODEOWNERS` says (the only owners file read in this version); on Azure Repos, the
 reviewers its branch policies still wait for. Never the author, the last pusher, a bot or someone
-who already approved this head. When no one is left to name, nothing is sent, and the card says
-what to add.
+who already approved this head. The last pusher is also the account the step says pushed the
+head, as the host doesn't always tell. When no one is left to name, nothing is sent, and the card
+says what to add.
 
 - **People are plain names in this version.** Each is shown by the name `CODEOWNERS` gives (a
   login, or a team's name) or Azure Repos shows, as text. Nobody is mentioned, and a team isn't
@@ -2174,12 +2177,15 @@ what to add.
 - **A new head** that needs approval again sends one only once its checks pass, and at most every
   4 hours for a pull request.
 - **At most 20 messages a day for a repository.**
-- **An approval, a merge or a close** before the message is sent cancels it.
+- **An approval, a merge or a close** before the message is sent cancels it. An approval that is
+  given and then dismissed or reset is needed anew, at the same head too. One the boss finds at
+  an older head doesn't cancel what a newer one needs.
 - **Never twice.** Two polls, a restart between saving and sending, a timeout, or a new commit
   within 4 hours don't send a second one ([Trust](trust.md#asking-code-owners-in-a-teams-channel)).
-  Only one that certainly wasn't posted is tried again, an hour later: Work IQ couldn't be
-  reached, had too many requests, or needs a new sign-in, consent or billing, or your budget is
-  used up.
+  Only one that wasn't posted is tried again, an hour later: Work IQ couldn't be reached or
+  didn't start in 2 minutes, had too many requests, or needs a new sign-in, consent or billing,
+  or your budget is used up. One that was refused is tried again only once you choose another
+  channel or, after a refusal by the tenant's policy, a channel check posts there.
 - **One that lacks a detail**, such as someone who may approve it, is looked at again after an
   hour, or once its step reports something else.
 
@@ -2233,8 +2239,9 @@ Sent by Proofkin for Dana Reyes. Approve on GitHub: a reply here isn't an approv
   `tell=off` is in the title, where it does nothing. It applies whatever the repository's
   settings say.
 - **Not this one** is on the card while a message waits to be sent. It stops it for that pull
-  request only, and the other pull requests in the message go as before. It asks first, as it
-  can't be undone, and only the owner at this machine may do it (API:
+  request only, and the other pull requests in the message go as before. Chosen once its message
+  is on its way, it can't stop that one: the card says how it ends, and no later message asks. It
+  asks first, as it can't be undone, and only the owner at this machine may do it (API:
   `POST /api/approval-messages/leave-out`).
 
 ### The step's card
@@ -2254,7 +2261,7 @@ The `pr` step's card has one line about it:
 A worker of an older version, which doesn't report that only an approval is missing, leaves the
 card saying so. **Can't send** also covers a missing "always there" detail, which it names, what
 the boss found otherwise than the step said, a pull request the boss watches alone, and a refusal
-by the tenant's policy: that is a decision, not a failure to try again, so it isn't retried. The
+by the tenant's policy: that is a decision, so it isn't tried again until its cause is gone. The
 line is only about the message: the step goes on and finishes as it would without it.
 The card says nothing while messages are off. A repository's last 5 messages, and when one was
 last sent, are in its row in Settings; `proofkin repo notify --repo R` lists them too

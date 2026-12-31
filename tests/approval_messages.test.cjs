@@ -274,7 +274,15 @@ async function rowsCases() {
     "https://github.com/acme/api/pull/6", "https://github.com/acme/api/pull/7", teams,
   ]);
 
+  // While the last messages can't be read, that is said above the rows, which still show.
+  const unread = "Nothing is sent now, and no last messages show: line 1 can't be read";
+  answers.set("GET /api/approval-messages", list([repository(API, { messages: [] })], { messages_unread: unread }));
+  await sandbox.loadApprovalMessages();
+  assert.equal(words($("#approval-messages-unread")), unread);
+  assert.ok(button(API, "edit"));
+
   await show(repository(API, { on: true, channel: RELEASES }));
+  assert.doesNotMatch(words(card), /can't be read/);
   // A later read that fails keeps the rows.
   answers.set("GET /api/approval-messages", refuse("the agent is busy"));
   await sandbox.loadApprovalMessages();

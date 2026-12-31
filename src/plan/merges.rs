@@ -5276,6 +5276,7 @@ pub(super) fn watch_progress(pull: &ContinuedPull, text: &str, waiting: Waiting)
         approval: Some(Box::new(ApprovalReport {
             needed: None,
             unread: Some(WATCHED_ALONE.to_owned()),
+            approved: false,
         })),
         ..Progress::new(
             Phase::PullRequest,

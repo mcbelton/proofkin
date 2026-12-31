@@ -160,6 +160,10 @@ impl Boss {
         std::fs::write(self.dir.path().join(name), "").unwrap();
     }
 
+    fn unmark(&self, name: &str) {
+        std::fs::remove_file(self.dir.path().join(name)).unwrap();
+    }
+
     /// Whether anything was queued to be sent, or Work IQ was started.
     fn did_anything(&self) -> bool {
         self.profile.dir.join(outbox::FILE).exists() || self.dir.path().join("log.txt").exists()
@@ -228,7 +232,7 @@ fn following(number: u64, report: Option<ApprovalReport>) -> Progress {
 fn reports(needed: ApprovalNeeded) -> Progress {
     let report = ApprovalReport {
         needed: Some(needed),
-        unread: None,
+        ..ApprovalReport::default()
     };
     following(report.needed.as_ref().unwrap().number, Some(report))
 }
@@ -494,8 +498,8 @@ async fn what_no_message_can_ask_for_says_why_and_the_others_still_go() {
         ..needed(2)
     };
     let unread = ApprovalReport {
-        needed: None,
         unread: Some("GitHub answered 502".into()),
+        ..ApprovalReport::default()
     };
     let headless = ApprovalNeeded {
         head: "main".into(),
@@ -644,6 +648,120 @@ async fn a_message_that_certainly_wasnt_posted_is_tried_again_an_hour_later() {
     assert_eq!(boss.posts().len(), 2);
 }
 
+/// A Work IQ that starts and then never answers got no message either: that is said within
+/// minutes, and it is tried again.
+#[tokio::test]
+async fn a_work_iq_that_hangs_at_its_start_got_no_message_and_is_tried_again() {
+    let boss = Boss::on(&json!({}));
+    boss.mark("hang-start");
+    let mut news = ApprovalNews::default();
+    boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    boss.shows(1, "sending").await;
+    // Work IQ is being started by then.
+    tokio::time::sleep(PACE * 25).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(125)).await;
+    tokio::time::resume();
+    let card = boss.says(1, "Work IQ can't be reached").await;
+    assert_eq!(card["state"], "cant-send", "{card}");
+    let text = card["text"].as_str().unwrap();
+    assert!(text.contains("didn't start in 2 minutes"), "{card}");
+    assert!(text.ends_with("It is tried again in an hour."), "{card}");
+    assert!(boss.posts().is_empty());
+
+    boss.unmark("hang-start");
+    // Its step still reports it, so it waits again from the desk's next look.
+    boss.wait(60);
+    tokio::time::sleep(PACE * 10).await;
+    boss.wait(5);
+    boss.shows(1, "sent").await;
+    assert_eq!(boss.posts().len(), 1);
+}
+
+/// What the owner sets while Work IQ is still starting holds: messages turned off, or another
+/// channel, stop the one on its way. The other channel gets it an hour later.
+#[tokio::test]
+async fn a_setting_changed_while_work_iq_starts_stops_the_message_on_its_way() {
+    let releases = json!({
+        "team": "Payments", "team_id": "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f",
+        "channel": "Releases", "channel_id": "19:releases0a1b2c@thread.tacv2",
+    });
+    for (change, said, later) in [
+        (json!({ "on": false }), "messages are off", None),
+        (
+            json!({ "channel": releases }),
+            "the channel was changed to Payments/Releases",
+            Some("19:releases0a1b2c@thread.tacv2"),
+        ),
+    ] {
+        let boss = Boss::on(&json!({}));
+        boss.mark("hang-start");
+        let mut news = ApprovalNews::default();
+        boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+        boss.shows(1, "waiting").await;
+        boss.wait(5);
+        boss.shows(1, "sending").await;
+        boss.turn_on(&change);
+        boss.unmark("hang-start");
+        boss.says(1, said).await;
+        assert!(boss.posts().is_empty(), "{said}: {:?}", boss.posts());
+
+        boss.wait(60);
+        tokio::time::sleep(PACE * 10).await;
+        boss.wait(5);
+        if let Some(id) = later {
+            boss.shows(1, "sent").await;
+            let posts = boss.posts();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert!(posts[0]["parentUrl"].as_str().unwrap().contains(id));
+        } else {
+            tokio::time::sleep(PACE * 10).await;
+            assert!(boss.posts().is_empty(), "{:?}", boss.posts());
+        }
+    }
+}
+
+/// Once a check posts in a channel whose policy refused a message, that message's pull request
+/// is asked for again, at the same head. Until then its refusal is told in Work IQ's words.
+#[tokio::test]
+async fn a_head_the_policy_refused_is_asked_for_again_once_a_check_posts() {
+    use crate::workiq::channel_refusals;
+    use crate::workiq::context::client_for_profile;
+    use crate::workiq::write_check::ChannelCheck;
+
+    let boss = Boss::on(&json!({}));
+    boss.mark("refuse");
+    let mut plans = [ApprovalNews::default(), ApprovalNews::default()];
+    boss.hears(&mut plans[0], PLAN, "ship", &reports(needed(1)));
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    boss.shows(1, "cant-send").await;
+    boss.hears(&mut plans[1], PLAN, "ship", &reports(needed(2)));
+    boss.says(2, "Blocked by the tenant's Work IQ MCP policy")
+        .await;
+    boss.wait(65);
+    tokio::time::sleep(PACE * 10).await;
+    assert_eq!(boss.posts().len(), 1);
+
+    boss.unmark("refuse");
+    let (holder, account) = boss.profile.workiq_account().unwrap();
+    let client = client_for_profile(&boss.profile).unwrap();
+    let check = ChannelCheck::prepare(&client, "Payments/General", &account.upn)
+        .await
+        .unwrap();
+    let report = check.post(&client).await;
+    assert!(report.posted(), "{}", report.describe());
+    channel_refusals::keep(&holder, &account, &report).unwrap();
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    boss.shows(1, "sent").await;
+    let posts = boss.posts();
+    assert_eq!(posts.len(), 3, "{posts:?}");
+    assert!(asked(&posts[2]).contains(&1), "{posts:?}");
+}
+
 /// While Work IQ hasn't answered yet, the card and the repository's last messages say that the
 /// message is being sent, not that it may have been.
 #[tokio::test]
@@ -700,6 +818,69 @@ async fn a_policy_that_couldnt_be_read_for_a_moment_has_nothing_asked_for_again(
     });
     boss.hears(&mut news, PLAN, "ship", &given);
     boss.shows(1, "none").await;
+    boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    boss.shows(1, "sent").await;
+    assert_eq!(boss.posts().len(), 2);
+}
+
+/// A repository that no connected peer has a folder of any more gets no message, also when its
+/// worker went away while Work IQ started. One that another peer has still gets it.
+#[tokio::test]
+async fn a_repository_no_peer_has_any_more_stops_the_message_on_its_way() {
+    for another in [false, true] {
+        let boss = Boss::on(&json!({}));
+        if another {
+            let peer = crate::project::tests::peer("dev2", &[("web", "acme/web")]);
+            boss.desk.sees(vec![peer]);
+        }
+        boss.mark("hang-start");
+        let mut news = ApprovalNews::default();
+        boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+        boss.shows(1, "waiting").await;
+        boss.wait(5);
+        boss.shows(1, "sending").await;
+        let lost = Progress::new(Phase::Reconnecting, "lost");
+        boss.hears(&mut news, PLAN, "ship", &lost);
+        boss.unmark("hang-start");
+        if another {
+            boss.shows(1, "sent").await;
+            continue;
+        }
+        let why = "isn't connected on this machine or any peer's";
+        let card = boss.says(1, why).await;
+        assert_eq!(card["state"], "cant-send", "{card}");
+        assert!(boss.posts().is_empty(), "{:?}", boss.posts());
+
+        boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+        boss.wait(60);
+        tokio::time::sleep(PACE * 10).await;
+        boss.wait(5);
+        boss.shows(1, "sent").await;
+        assert_eq!(boss.posts().len(), 1);
+    }
+}
+
+/// On Azure Repos a step says that the reviewer policies have their approvals, also while
+/// something else holds the pull request. An approval reset after that is a new need, at the
+/// same commit too.
+#[tokio::test]
+async fn an_approval_azure_repos_reset_is_asked_for_again() {
+    let boss = Boss::on(&json!({}));
+    let mut news = ApprovalNews::default();
+    boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    boss.shows(1, "sent").await;
+
+    let approved = ApprovalReport {
+        approved: true,
+        ..ApprovalReport::default()
+    };
+    boss.hears(&mut news, PLAN, "ship", &following(1, Some(approved)));
+    boss.shows(1, "none").await;
+    boss.wait(5 * 60);
     boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
     boss.shows(1, "waiting").await;
     boss.wait(5);

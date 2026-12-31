@@ -145,13 +145,14 @@ impl Body {
 
 /// `GET /api/approval-messages`: every repository that can have messages, each with its values,
 /// their origins, what limits them and whether they are sent, and its last `messages`, and
-/// whether they can be changed from this page.
+/// whether they can be changed from this page. While the messages can't be read, none is listed
+/// and `messages_unread` says why.
 pub(super) async fn list(State(s): State<AppState>, req: Request) -> Result<Json<Value>, ApiError> {
     let why_not = owner_here(&s, is_local_request(&s, &req)).err();
     let profile = s.profile_now();
     let connections = connections(&s, &profile)?;
     let workiq = WorkIq::of(&profile, None);
-    let last = Last::load(&profile).map_err(failed)?;
+    let (last, unread) = Last::read(&profile);
     let with_messages = |listed: &Listed| {
         let mut shown = listed.to_json();
         shown["messages"] = last.to_json(&listed.settings.repo).into();
@@ -165,6 +166,7 @@ pub(super) async fn list(State(s): State<AppState>, req: Request) -> Result<Json
         .collect();
     Ok(Json(json!({
         "repos": repos,
+        "messages_unread": unread,
         "can_change": why_not.is_none(),
         "why_not": why_not.map(|(_, Json(answer))| answer["error"].clone()),
     })))

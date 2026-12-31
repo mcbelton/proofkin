@@ -1596,6 +1596,12 @@ switch (op) {
       files: { nodes: [{ path: "src/cart.rs", additions: 3, deletions: 1 }],
         pageInfo: { hasNextPage: false } } } } });
     break;
+  // The deployments of #7's head (#4783): `state.deployments`, one successful to each environment.
+  case "HeadDeployments":
+    assert.equal(variables.head, head());
+    data({ repository: { object: { deployments: { nodes: (state.deployments ?? []).map((environment) => ({
+      environment, statuses: { nodes: [{ state: "SUCCESS", createdAt: "2026-07-01T10:00:00Z" }] } })) } } } });
+    break;
   // The base branch's owners file: `state.codeOwners`.
   case "CodeOwners":
     data({ repository: { github: state.codeOwners ? { text: state.codeOwners } : null, root: null, docs: null } });

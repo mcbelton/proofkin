@@ -58,7 +58,8 @@ Modes:
                 that and sendMail are refused as the tenant's policy refuses them (403), while
                 <state dir>/throttle exists, as Microsoft Graph refuses too many requests (429),
                 and while <state dir>/no-answer exists, the CLI exits once it recorded one. While
-                <state dir>/hang exists, it records a channel's message and doesn't answer
+                <state dir>/hang exists, it records a channel's message and doesn't answer; while
+                <state dir>/hang-start exists, it starts but doesn't answer `initialize`
   owner-sticky  like owner, but the owner has their own status message ("In a workshop")
                 and Microsoft Graph refuses (403) deleting a mail or a Teams message
   teams         offers only `fetch`, answering the owner's teams (/me/joinedTeams: Payments
@@ -703,6 +704,9 @@ for line in sys.stdin:
     if mid is None:
         continue
     params = msg.get("params") or {}
+    if method == "initialize" and MODE in ("owner", "owner-sticky"):
+        while os.path.exists(os.path.join(STATE_DIR, "hang-start")):
+            time.sleep(0.05)
     if method == "tools/call":
         marker = os.path.join(STATE_DIR, "crashed")
         if MODE == "crash-always" or (MODE == "crash" and not os.path.exists(marker)):

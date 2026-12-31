@@ -256,7 +256,8 @@ async fn notify(
                 .iter()
                 .map(|repo| Listed::of(saved.of(repo), connections, &workiq))
                 .collect();
-            let last = Last::load(profile)?;
+            let (last, unread) = Last::read(profile);
+            notes.extend(unread);
             let shown = |listed: &Listed| {
                 let mut shown = listed.to_json();
                 shown["messages"] = last.to_json(&listed.settings.repo).into();
@@ -756,7 +757,7 @@ mod tests {
         let ok = async |profile: &Profile, repo: &str| {
             let (shown, _) = run(profile, &repos, &["--repo", repo], false).await;
             let shown = shown.unwrap();
-            let refused = shown.text.contains("Work IQ policy doesn't allow messages");
+            let refused = shown.text.contains("Work IQ refused the last message");
             assert_eq!(refused, !shown.ok, "{}", shown.text);
             shown.ok
         };
@@ -770,9 +771,48 @@ mod tests {
         let mut other = profile.clone();
         other.config.workiq.as_mut().unwrap().upn = "bob@contoso.example".into();
         assert!(ok(&other, "acme/web").await);
+        // The question says the refusal, not that a message would tell.
+        let on = ["on", "--repo", "acme/web", "--channel", "Payments/Releases"];
+        let question = run(&profile, &repos, &on, false).await.1.unwrap();
+        let refusal = "Nothing is sent there now: Work IQ refused the last message in this channel";
+        assert!(question.contains(refusal), "{question}");
+        let why = "Blocked by the tenant's Work IQ MCP policy";
+        assert!(question.contains(why), "{question}");
+        assert!(!question.contains("isn't known until"), "{question}");
 
         check(None).await;
         assert!(ok(&profile, "acme/web").await);
+        let question = run(&profile, &repos, &on, false).await.1.unwrap();
+        assert!(question.contains("isn't known until"), "{question}");
+        assert!(!question.contains("Nothing is sent there"), "{question}");
+    }
+
+    /// #4783: a line of the log of sent messages that can't be read hides those, and says so,
+    /// but not the settings, also as JSON.
+    #[tokio::test]
+    async fn an_unreadable_log_of_sent_messages_still_shows_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = signed_in(dir.path());
+        let web = folders(&[("github.com", "acme/web")]);
+        let set = ["set", "--repo", "acme/web", "--channel", "Payments/General"];
+        assert!(run(&profile, &web, &set, true).await.0.unwrap().ok);
+        let path = profile.dir.join(proofkin::approval_messages::outbox::FILE);
+        std::fs::write(path, "{\"event\": \"from a newer release\"}\n{}\n").unwrap();
+
+        for json in [false, true] {
+            let given = ["--repo", "acme/web", "--json"];
+            let given = &given[..if json { 3 } else { 2 }];
+            let shown = run(&profile, &web, given, true).await.0.unwrap();
+            assert!(shown.ok);
+            assert!(shown.text.contains("Payments/General"), "{}", shown.text);
+            assert!(!shown.text.contains("last messages:"), "{}", shown.text);
+            assert_eq!(shown.notes.len(), 1, "{:?}", shown.notes);
+            let note = &shown.notes[0];
+            assert!(
+                note.contains("the messages sent to code owners can't be read: line 1 of"),
+                "{note}"
+            );
+        }
     }
 
     /// #4783: a project's repositories are turned on with one question, all or none. One that

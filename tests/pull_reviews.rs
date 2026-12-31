@@ -915,6 +915,15 @@ impl PullRequests for FastPulls {
         self.0.approval_facts(share, number, owners_on).await
     }
 
+    async fn deployment_missing(
+        &self,
+        share: &str,
+        head: &str,
+        environments: &[String],
+    ) -> Result<Option<String>> {
+        self.0.deployment_missing(share, head, environments).await
+    }
+
     async fn merge_rules(
         &self,
         share: &str,
@@ -11040,7 +11049,8 @@ fn a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_
 /// #4783: a pull request step reports to its boss when only a code owner's approval is
 /// missing, with whose and what a message about it says, and takes it back once a review
 /// comment is open and once it is approved. With `approvers=none`, and while the peers that
-/// approve still have their turn, it reports none.
+/// approve still have their turn, it reports none. While a deployment the base branch requires
+/// is missing too, it says so instead.
 #[test]
 fn a_pull_request_step_reports_when_only_a_code_owners_approval_is_missing() {
     with_fake_gh(
@@ -11068,6 +11078,8 @@ fn a_pull_request_step_reports_when_only_a_code_owners_approval_is_missing() {
                 ..PullReviews::default()
             };
             let needed = |p: &Progress| p.approval.as_ref().and_then(|a| a.needed.clone());
+            f.state["rules"] = json!([needs_staging()]);
+            f.state["deployments"] = json!(["staging"]);
 
             for people in [PeopleAsk::Never, PeopleAsk::AfterPeers] {
                 f.state["state"] = json!("OPEN");
@@ -11085,8 +11097,23 @@ fn a_pull_request_step_reports_when_only_a_code_owners_approval_is_missing() {
             }
 
             f.seen.lock().unwrap().clear();
+            f.state["state"] = json!("OPEN");
+            f.state["deployments"] = json!([]);
+            f.save();
             let run = f.start();
             let latest = |f: &Fixture| f.seen.lock().unwrap().last().and_then(needed);
+            let unread = |f: &Fixture| {
+                let seen = f.seen.lock().unwrap();
+                let report = seen.last().and_then(|p| p.approval.clone());
+                report.and_then(|report| report.unread)
+            };
+            wait_for("the report of the missing deployment", || {
+                unread(&f).is_some_and(|why| why.contains("deployment to `staging`"))
+            })
+            .await;
+            assert!(latest(&f).is_none());
+            f.state["deployments"] = json!(["staging"]);
+            f.save();
             wait_for("the report of the missing approval", || {
                 latest(&f).is_some()
             })
@@ -11347,6 +11374,33 @@ fn a_boss_asks_a_code_owner_in_teams_from_what_it_reads_itself() {
     );
 }
 
+/// #4783: when GitHub links the head's commit to no account, the boss still leaves out the code
+/// owner whose account pushed it, as the step reports.
+#[test]
+fn a_boss_never_asks_the_code_owner_who_pushed_the_head_as_its_step_reports() {
+    with_fake_gh(
+        "a_boss_never_asks_the_code_owner_who_pushed_the_head_as_its_step_reports",
+        async |gh| {
+            let mut boss = AsksInTeams::start(gh).await;
+            boss.fixture.state["codeOwners"] = json!("src/ @alice @carol\n");
+            boss.fixture.save();
+            // The step's own account pushed the head.
+            let reviews = &boss.fixture.approvals.reviews;
+            reviews.lock().unwrap().viewer = Some("carol".into());
+            boss.fixture.wait_polls(3).await;
+            boss.shows("waiting").await;
+            boss.collected();
+            boss.shows("sent").await;
+            let posts = boss.posts();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert!(posts[0].contains("As the boss reads it"), "{posts:?}");
+            assert!(posts[0].contains("alice"), "{posts:?}");
+            assert!(!posts[0].contains("carol"), "{posts:?}");
+            boss.merges().await;
+        },
+    );
+}
+
 /// #4783: an approval the boss sees just before sending, which its worker didn't report yet,
 /// cancels the message.
 #[test]
@@ -11404,6 +11458,40 @@ fn a_boss_with_an_account_never_asks_on_its_workers_word_alone() {
             assert!(boss.posts().is_empty());
 
             boss.signs_in("boss");
+            boss.collected();
+            boss.shows("sent").await;
+            assert_eq!(boss.posts().len(), 1);
+            boss.merges().await;
+        },
+    );
+}
+
+/// The rule that a pull request's head must be deployed to `staging`.
+fn needs_staging() -> Value {
+    json!({"type": "required_deployments", "parameters": {
+        "required_deployment_environments": ["staging"]}})
+}
+
+/// #4783: GitHub's blocked merge doesn't say that a required deployment is missing beside the
+/// approval, which its worker may not know yet. The boss asks for the approval only once the
+/// head is deployed, and the card says why until then.
+#[test]
+fn a_boss_asks_for_no_approval_while_a_required_deployment_is_missing() {
+    with_fake_gh(
+        "a_boss_asks_for_no_approval_while_a_required_deployment_is_missing",
+        async |gh| {
+            let mut boss = AsksInTeams::start(gh).await;
+            boss.shows("waiting").await;
+            let rules = boss.fixture.state["rules"].as_array_mut().unwrap();
+            rules.push(needs_staging());
+            boss.fixture.save();
+            boss.collected();
+            boss.stops("needs a successful deployment to `staging`")
+                .await;
+            assert!(boss.posts().is_empty());
+
+            boss.fixture.state["deployments"] = json!(["staging"]);
+            boss.fixture.save();
             boss.collected();
             boss.shows("sent").await;
             assert_eq!(boss.posts().len(), 1);

@@ -337,11 +337,9 @@ impl ChannelCheck {
     /// Posts the message with `client`, once, whatever Work IQ answers. Only after the owner
     /// saw the [preview](Self::preview) and said yes.
     pub async fn post(self, client: &Client) -> ChannelReport {
-        let (answer, failure) =
-            post_in_channel(client, &CallContext::command(), &self.change).await;
+        let (answer, _) = post_in_channel(client, &CallContext::command(), &self.change).await;
         ChannelReport {
             channel_id: self.preview.channel_id,
-            denied: denied(&answer, failure.as_ref()),
             marker: self.preview.marker,
             account: self.preview.account,
             team: self.preview.team,
@@ -382,13 +380,6 @@ pub(super) async fn post_in_channel(
     }
 }
 
-/// Whether the tenant's policy refused the post that got `answer`, with the `failure` it comes
-/// from.
-pub(super) fn denied(answer: &Answer, failure: Option<&WorkIqError>) -> bool {
-    failure.is_some_and(|failure| failure.class == Class::DeniedByPolicy)
-        && matches!(answer, Answer::Refused { .. })
-}
-
 /// Whether what Work IQ said no for isn't about the post and ends: an expired sign-in, a missing
 /// consent, billing or EULA, and too many requests. The same post may go through later.
 pub(super) fn passes(failure: &WorkIqError) -> bool {
@@ -412,6 +403,9 @@ pub enum Answer {
         why: String,
         who: String,
         fix: String,
+        /// Whether the tenant's policy, or what else answers as it does, refused it.
+        #[serde(skip)]
+        policy: bool,
     },
     /// No answer that says whether the message was posted.
     NoAnswer { why: String },
@@ -512,8 +506,14 @@ impl Answer {
                 why,
                 who: failure.fix.who.to_string(),
                 fix,
+                policy: failure.class == Class::DeniedByPolicy,
             }
         }
+    }
+
+    /// Whether the tenant's policy refused it.
+    pub(super) fn denied(&self) -> bool {
+        matches!(self, Self::Refused { policy: true, .. })
     }
 
     /// What this answer leaves unknown.
@@ -561,9 +561,6 @@ pub struct ChannelReport {
     pub unknown: String,
     #[serde(skip)]
     pub(super) channel_id: String,
-    /// Whether a policy refused it, for [`super::channel_refusals`].
-    #[serde(skip)]
-    pub(super) denied: bool,
 }
 
 impl ChannelReport {
@@ -586,7 +583,7 @@ impl ChannelReport {
                 }
                 text + ". The message stays there; delete it in Teams when you like."
             }
-            Answer::Refused { why, who, fix } => format!(
+            Answer::Refused { why, who, fix, .. } => format!(
                 "Refused, so nothing was posted in {place}: {}. Proofkin doesn't try again. Who \
                  can change it ({who}): {fix}.",
                 why.trim_end_matches('.')

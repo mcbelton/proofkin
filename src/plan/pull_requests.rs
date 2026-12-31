@@ -93,7 +93,9 @@ impl ApprovalNews {
         if never_told(step) {
             return;
         }
-        let peer = agent.peers().into_iter().find(|known| known.name == peer);
+        let peers = agent.peers();
+        Desk::of(profile).sees(peers.clone());
+        let peer = peers.into_iter().find(|known| known.name == peer);
         let share = step.share.as_deref();
         // One the boss watches alone has no peer: its repository is the one its run recorded.
         let alone = (ctx.resume.pulls.get(&step.id)).filter(|pull| pull.on_boss);
@@ -205,7 +207,8 @@ impl ApprovalNews {
                 }
                 (None, Some(why)) => Said::Unread(clean(why)),
                 (None, None) => Said::NotNeeded {
-                    approved: progress.approvals.as_ref().is_some_and(|a| a.given()),
+                    approved: report.is_some_and(|report| report.approved)
+                        || progress.approvals.as_ref().is_some_and(|a| a.given()),
                 },
             }
         };

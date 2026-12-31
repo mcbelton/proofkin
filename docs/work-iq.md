@@ -1364,8 +1364,8 @@ your first 25 teams). It is looked up among the teams the account is a member of
      channel: delete it in Teams when you like.
    - **refused**, and why. A policy's refusal is a decision, so it isn't tried again: an admin
      can change the tenant's Work IQ policy. A channel's own settings can refuse too. The refusal
-     is kept for that account and channel (`workiq-channel-refusals.json` in the profile's
-     folder) and stops the [messages to code owners](#messages-to-code-owners) there until a
+     is kept with its reason for that account and channel (`workiq-channel-refusals.json` in the
+     profile's folder) and stops the [messages to code owners](#messages-to-code-owners) there until a
      check posts in the channel.
    - **no clear answer** (a lost connection, a timeout, a server error, an error Work IQ gives
      only in words or an answer that doesn't say): the message may be there. Look in the channel for the marker; it isn't tried again.
@@ -1427,7 +1427,9 @@ proofkin repo notify off --project store --profile me    # each of the project's
   `set` are refused while one isn't connected and has no settings, and the others leave it out
   and say so.
 - **The last messages.** Without `on`, `set` or the like, it also lists the repository's last 5
-  messages: when, for which pull requests, and what became of each.
+  messages: when, for which pull requests, and what became of each. While the log of sent
+  messages can't be read, it says why and still shows the settings, as the page does; nothing is
+  sent meanwhile.
 - **JSON and exit code.** `--json` prints what the API answers; for a project,
   `{"project", "repos", "missing"}`. The exit code is 1 while messages are on but can't be sent,
   when a test wasn't sent, and when the command is refused.
@@ -1465,7 +1467,7 @@ The page uses these requests:
 
 | Request | What it does |
 | --- | --- |
-| `GET /api/approval-messages` | Lists each repository with its values, where each comes from (`origins`), the `limits`, whether its messages could be sent now (`sends`) and that in words (`shown`), and its last `messages`. `can_change` and `why_not` say whether this page may change them. |
+| `GET /api/approval-messages` | Lists each repository with its values, where each comes from (`origins`), the `limits`, whether its messages could be sent now (`sends`) and that in words (`shown`), and its last `messages`. While those can't be read, `messages_unread` says why, else it is `null`. `can_change` and `why_not` say whether this page may change them. |
 | `PUT /api/approval-messages` | Changes one repository's values, and answers it as the list does, with `warnings` and what stays `unknown`. A change with which messages reach more than now is answered 409, changing nothing, until it comes with exactly what you agreed to (below). |
 | `POST /api/approval-messages/preview` | Shows a made-up message (`html` and `text`) with these values, without saving or sending anything. |
 | `POST /api/approval-messages/test` | Mails the made-up message to you only, with these values, without saving them. |
@@ -1491,8 +1493,9 @@ since, it is answered 409 again, with the new list. Your organization is the ten
 IQ sign-in. The Work IQ CLI doesn't say which that is, so after a sign-in through it Proofkin
 takes the tenant that your own entry among the team's members gives; when it can't read that, the
 warning says that people outside *may* read the channel. Whether the tenant's policy
-and the channel's own settings let a message through is only known once one is posted:
-[check the channel](#checking-a-teams-channel) to find out. Turning messages off, or no longer
+and the channel's own settings let a message through is only known once one is posted or refused
+there: [check the channel](#checking-a-teams-channel) to find out. After a refusal, the question
+says why instead. Turning messages off, or no longer
 mentioning the whole channel, needs no check.
 These reads are audited with the purpose `command` and count toward the profile's budget.
 
@@ -1517,11 +1520,14 @@ went.
   [allows no changes by default](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/mcp/policy-governance-mcp),
   and only a real post shows whether a tenant lets this one through: run [the channel
   check](#checking-a-teams-channel) once. A refused message isn't tried again by itself, and none
-  goes to that channel until a check posts there. The step's card says *Can't send*: that the
-  tenant's Work IQ policy doesn't allow it, and that its admin can change that.
-- **What passes is tried again.** When Work IQ can't be reached, has too many requests, or needs a
-  new sign-in, consent or billing, nothing was posted: the card says why and what to do, and the
-  boss tries again an hour later.
+  goes to that channel until a check posts there. Then, or once you choose another channel, the
+  boss asks again for what still needs the approval, an hour after the refusal at the earliest.
+  The step's card says *Can't send*, with the reason Work IQ gave and who can change that.
+- **What passes is tried again.** When Work IQ can't be reached, doesn't start in 2 minutes, has
+  too many requests, or needs a new sign-in, consent or billing, nothing was posted: the card
+  says why and what to do, and the boss tries again an hour later.
+- **Your settings hold until the post.** They are read again just before it: turning messages off
+  or changing the channel stops a message on its way, and the card says so.
 - **No answer isn't a failure to send.** When Work IQ gives no answer, or one that doesn't say the
   message was posted, it may have been: the card says so, and to look in the channel before asking
   again, and the boss doesn't post it again by itself.

@@ -25,7 +25,10 @@ use tokio::task::JoinHandle;
 
 use super::message::{MAX_PEOPLE, Message, PullRequest, Rendered, listing};
 use super::outbox::{Asked, Draft, Outbox, Outcome, Over, Report, Sender, State, Still};
-use super::settings::{ApprovalMessages, Effective, Limit, Place, RepoMessages, WorkIq};
+use super::settings::{
+    ApprovalMessages, Connections, Effective, Limit, Place, RepoMessages, WorkIq,
+};
+use crate::agent::PeerInfo;
 use crate::inbox::repos::ChannelRef;
 use crate::profile::Profile;
 use crate::pulls::approval_need::ApprovalNeeded;
@@ -103,6 +106,8 @@ pub struct Desk {
     outbox: Outbox,
     pace: Duration,
     inner: Mutex<Inner>,
+    /// The peers that were connected when a step last reported.
+    peers: Mutex<Vec<PeerInfo>>,
     news: Notify,
 }
 
@@ -124,6 +129,7 @@ impl Desk {
             profile: profile.clone(),
             pace,
             inner: Mutex::default(),
+            peers: Mutex::default(),
             news: Notify::new(),
         })
     }
@@ -142,6 +148,11 @@ impl Desk {
         let desk = Self::new(profile, clock, pace);
         lock(&DESKS).insert(profile.dir.clone(), desk.clone());
         desk
+    }
+
+    /// Takes the peers that are connected now, which tell where repositories are.
+    pub(crate) fn sees(&self, peers: Vec<PeerInfo>) {
+        *lock(&self.peers) = peers;
     }
 
     /// Takes a step's news. It only notes them, so the step goes on at once.
@@ -257,22 +268,31 @@ impl Desk {
             return;
         }
         // While the settings can't be read, what waits stays: none of it is sent meanwhile.
-        let setup = match Setup::load(&self.profile) {
+        let setup = match self.setup() {
             Ok(setup) => setup,
             Err(error) => return log(&error),
         };
         for followed in followed {
             let (repo, number) = (&followed.repo, followed.number);
-            match &followed.said {
-                Said::Needed {
-                    needed, builds_on, ..
-                } if setup.of(repo).1.sends => {
-                    let report = report_of(repo, needed, *builds_on);
+            let (settings, effective) = setup.of(repo);
+            match (&followed.said, settings.channel()) {
+                (
+                    Said::Needed {
+                        needed, builds_on, ..
+                    },
+                    Some(to),
+                ) if effective.sends => {
+                    let report = report_of(repo, needed, *builds_on, to);
                     if let Err(error) = self.outbox.report(report) {
                         log(&error);
                     }
                 }
-                Said::NotNeeded { approved: true } => self.over(repo, number, Over::Approved),
+                (Said::NotNeeded { approved: true }, _) => self.over(repo, number, Over::Approved),
+                // Its worker may be back soon: what waits stays, and [`Desk::draft`] says why
+                // none of it is sent meanwhile.
+                (Said::Needed { .. }, Some(_))
+                    if settings.on()
+                        && matches!(effective.limits[..], [Limit::NotConnected { .. }]) => {}
                 _ => self.outbox.unqueue(repo, number),
             }
         }
@@ -282,6 +302,16 @@ impl Desk {
         if let Err(error) = self.outbox.over(repo, number, why) {
             log(&error);
         }
+    }
+
+    /// The settings and where repositories are, as they are now.
+    fn setup(&self) -> Result<Setup> {
+        let peers = lock(&self.peers).clone();
+        let reporting = (lock(&self.inner).followed.iter())
+            .filter(|known| !known.away && !matches!(known.said, Said::Unread(_)))
+            .map(|known| known.repo.clone())
+            .collect();
+        Setup::load(&self.profile, &peers, reporting)
     }
 
     fn followed(&self, repo: &RepoRef, number: u64) -> Option<Followed> {
@@ -311,7 +341,7 @@ impl Desk {
                 "text": "Left out: no message asks for this approval.",
             }),
             State::Waiting { at_ms } => {
-                let (settings, _) = Setup::load(&self.profile)?.of(repo);
+                let (settings, _) = self.setup()?.of(repo);
                 let to = settings.channel().map(ChannelRef::describe);
                 let place = to.as_deref().unwrap_or("Teams");
                 json!({
@@ -333,7 +363,7 @@ impl Desk {
                 card
             }
             State::NotAsked => {
-                let setup = Setup::load(&self.profile)?;
+                let setup = self.setup()?;
                 let (settings, effective) = setup.of(repo);
                 match self.followed(repo, number).filter(|_| settings.on()) {
                     Some(followed) => match followed.said {
@@ -376,33 +406,59 @@ impl Desk {
     }
 }
 
-/// The profile's settings and what Work IQ lets it send, as they are now.
+/// The profile's settings, where its repositories are and what Work IQ lets it send, as they are
+/// now.
 struct Setup {
     profile: Profile,
     settings: ApprovalMessages,
     workiq: WorkIq,
+    connections: Connections,
+    /// The repositories of the steps whose worker reports now: it has a folder of them.
+    reporting: Vec<RepoRef>,
 }
 
 impl Setup {
-    fn load(profile: &Profile) -> Result<Self> {
+    fn load(profile: &Profile, peers: &[PeerInfo], reporting: Vec<RepoRef>) -> Result<Self> {
         let profile = profile.reload()?;
         Ok(Self {
             settings: ApprovalMessages::load(&profile)?,
             workiq: WorkIq::of(&profile, None),
+            connections: Connections::of(&profile, peers)?,
+            reporting,
             profile,
         })
     }
 
-    /// The settings of `repo`, which a step works in, so a folder of it is connected.
     fn of(&self, repo: &RepoRef) -> (RepoMessages, Effective) {
         let settings = self.settings.of(repo);
-        let place = Place::Connected { agents: Vec::new() };
+        let place = if self.reporting.iter().any(|known| same_repo(known, repo)) {
+            Place::Connected { agents: Vec::new() }
+        } else {
+            self.connections.place(repo)
+        };
         let effective = Effective::of(&settings, &place, &self.workiq);
         (settings, effective)
     }
+
+    /// The channel messages about `repo` go to, or why none can be sent now.
+    fn channel(&self, repo: &RepoRef) -> Result<ChannelRef, String> {
+        let (settings, effective) = self.of(repo);
+        if !settings.on() {
+            return Err(format!("messages are off for {repo}"));
+        }
+        if let Some(limit) = effective.limits.first() {
+            return Err(limit.describe());
+        }
+        (settings.channel().cloned()).ok_or_else(|| Limit::NoChannel.describe())
+    }
 }
 
-fn report_of(repo: &RepoRef, needed: &ApprovalNeeded, builds_on: Option<u64>) -> Report {
+fn report_of(
+    repo: &RepoRef,
+    needed: &ApprovalNeeded,
+    builds_on: Option<u64>,
+    to: &ChannelRef,
+) -> Report {
     Report {
         repo: repo.clone(),
         head: needed.head.clone(),
@@ -410,6 +466,7 @@ fn report_of(repo: &RepoRef, needed: &ApprovalNeeded, builds_on: Option<u64>) ->
             builds_on,
             ..needed.message()
         },
+        to: to.clone(),
     }
 }
 
@@ -452,15 +509,19 @@ impl Sender for Desk {
             url: &needed.url,
             head: &needed.head,
             branch: branch.as_deref(),
+            pusher: needed.pusher.as_deref(),
             boss_merges: needed.boss_merges,
         };
+        let found = |needed: &ApprovalNeeded| {
+            Still::Needed(Box::new(report_of(repo, needed, builds_on, &report.to)))
+        };
         match approval_read::look(&self.profile, repo, told).await {
-            Ok(Seen::Needed(seen)) => Still::Needed(Box::new(report_of(repo, &seen, builds_on))),
+            Ok(Seen::Needed(seen)) => found(&seen),
             Ok(Seen::NoAccount(why)) if away => Still::Unknown(format!(
                 "whether the approval is still needed isn't known: {why}, and the step's worker \
                  isn't connected"
             )),
-            Ok(Seen::NoAccount(_)) => Still::Needed(Box::new(report_of(repo, &needed, builds_on))),
+            Ok(Seen::NoAccount(_)) => found(&needed),
             Ok(Seen::NotNow) => Still::NotNow,
             Ok(Seen::More(why)) => Still::Unknown(format!("the boss found that {why}")),
             Ok(Seen::Approved) => Still::Over(Over::Approved),
@@ -475,19 +536,11 @@ impl Sender for Desk {
 
     fn draft(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Result<Draft, String> {
         let shown = |error: anyhow::Error| said_of(&error);
-        let setup = Setup::load(&self.profile).map_err(shown)?;
-        let (settings, effective) = setup.of(repo);
-        if !settings.on() {
-            return Err(format!("messages are off for {repo}"));
-        }
-        if let Some(limit) = effective.limits.first() {
-            return Err(limit.describe());
-        }
-        let to = settings
-            .channel()
-            .ok_or_else(|| Limit::NoChannel.describe())?;
+        let setup = self.setup().map_err(shown)?;
+        let to = setup.channel(repo)?;
+        let (settings, _) = setup.of(repo);
         Ok(Draft {
-            to: to.clone(),
+            to,
             message: Message {
                 host: repo.host.clone(),
                 repository: repo.slug.clone(),
@@ -499,7 +552,32 @@ impl Sender for Desk {
         })
     }
 
-    async fn send(&self, to: &ChannelRef, message: &Rendered) -> Answer {
+    async fn send(&self, repo: &RepoRef, to: &ChannelRef, message: &Rendered) -> Answer {
+        let still = || {
+            let now = (self.setup())
+                .map_err(|error| said_of(&error))
+                .and_then(|setup| setup.channel(repo));
+            let (why, fix) = match now {
+                Ok(now) if (&now.team_id, &now.channel_id) == (&to.team_id, &to.channel_id) => {
+                    return Ok(());
+                }
+                Ok(now) => (
+                    format!(
+                        "the channel was changed to {} before the post",
+                        now.describe()
+                    ),
+                    "wait for the next try, which goes to the channel chosen then",
+                ),
+                Err(why) => (
+                    why,
+                    "check this repository's settings of messages to code owners",
+                ),
+            };
+            Err(Answer::NotSent {
+                why,
+                fix: fix.to_owned(),
+            })
+        };
         let connect = || {
             let profile = self.profile.reload()?;
             let (holder, account) = profile.workiq_account()?;
@@ -507,7 +585,8 @@ impl Sender for Desk {
         };
         match connect() {
             Ok((client, holder, account)) => {
-                notice::send_approval(&client, &holder, &account, to, message.teams_body()).await
+                let body = message.teams_body();
+                notice::send_approval(&client, &holder, &account, to, body, still).await
             }
             Err(error) => Answer::NotSent {
                 why: said_of(&error),
@@ -536,7 +615,7 @@ fn message_json(asked: &Asked, people: &[String]) -> Value {
             "text": format!("Sent: asked{whom} for approval in {to}."),
             "link": link,
         }),
-        Outcome::Refused { why, who, fix } => json!({
+        Outcome::Refused { why, who, fix, .. } => json!({
             "state": "cant-send",
             "text": format!("Can't send: {}. Who can change it ({who}): {}.", stop(why), stop(fix)),
             "why": why,
@@ -571,6 +650,7 @@ fn message_json(asked: &Asked, people: &[String]) -> Value {
 const NO_ANSWER: &str = "Teams didn't answer, or Proofkin stopped before it did";
 
 /// The last messages of a profile's repositories, for its settings.
+#[derive(Default)]
 pub struct Last {
     messages: Vec<Asked>,
     /// The ID of the one this process is sending now.
@@ -578,6 +658,18 @@ pub struct Last {
 }
 
 impl Last {
+    /// Those of `profile`, or none and why while they can't be read: its settings show all the
+    /// same, though nothing is sent meanwhile.
+    pub fn read(profile: &Profile) -> (Self, Option<String>) {
+        match Self::load(profile) {
+            Ok(last) => (last, None),
+            Err(error) => {
+                let why = format!("Nothing is sent now, and no last messages show: {error:#}");
+                (Self::default(), Some(why))
+            }
+        }
+    }
+
     pub fn load(profile: &Profile) -> Result<Self> {
         let desk = Desk::of(profile);
         let messages = desk.outbox.messages().map_err(|error| {

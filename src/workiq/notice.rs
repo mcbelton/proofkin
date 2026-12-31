@@ -17,6 +17,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -41,6 +42,9 @@ pub const SELF_CHAT: &str = "48:notes";
 pub const LISTED_CHATS: usize = 20;
 /// The longest Teams chat id taken.
 const MAX_CHAT_ID_CHARS: usize = 256;
+/// How long Work IQ may take to start before a message to code owners: with the time the post
+/// itself may take, still less than the outbox gives a send.
+const START_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 const HOW_TO_ANSWER: &str = "Answer it in Proofkin's web UI or with /approve in the agent's \
                              terminal. This message holds nothing of what you are asked to \
                              sign off.";
@@ -214,6 +218,8 @@ pub(crate) async fn send_approval_test(
 /// call, audited with purpose `approval-message` and counted against the profile's budgets, and
 /// is never made again here. [`Answer::NotSent`] says that nothing was posted and that a later
 /// try may go through: Work IQ couldn't be reached, or stopped it for something that passes.
+/// Reaching Work IQ can take minutes, so `still` is asked just before the post: when it gives an
+/// answer, that is the answer, and nothing is posted.
 /// When the tenant's policy refuses it, that is kept for the channel (see
 /// [`channel_refusals`]), so that no other message is tried there.
 pub(crate) async fn send_approval(
@@ -222,6 +228,7 @@ pub(crate) async fn send_approval(
     account: &WorkIqAccount,
     to: &ChannelRef,
     body: Value,
+    still: impl FnOnce() -> std::result::Result<(), Answer>,
 ) -> Answer {
     let not_sent = |why: String| Answer::NotSent {
         why,
@@ -235,16 +242,27 @@ pub(crate) async fn send_approval(
         Err(why) => return not_sent(format!("{why:#}")),
     };
     // Reached first: one that can't be, such as a CLI that doesn't start, got no message.
-    if let Err(error) = client.list_tools().await {
+    let reached = match tokio::time::timeout(START_TIMEOUT, client.list_tools()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(format!("{error:#}")),
+        Err(_) => Err(format!(
+            "it didn't start in {} minutes",
+            START_TIMEOUT.as_secs() / 60
+        )),
+    };
+    if let Err(why) = reached {
         return Answer::NotSent {
-            why: format!("Work IQ can't be reached: {error:#}"),
+            why: format!("Work IQ can't be reached: {why}"),
             fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
         };
     }
+    if let Err(changed) = still() {
+        return changed;
+    }
     let context = CallContext::local(Purpose::ApprovalMessage);
     let (answer, failure) = write_check::post_in_channel(client, &context, &change).await;
-    if write_check::denied(&answer, failure.as_ref())
-        && let Err(error) = channel_refusals::note(holder, account, channel_id, true)
+    if answer.denied()
+        && let Err(error) = channel_refusals::note(holder, account, channel_id, &answer)
     {
         eprintln!("couldn't keep that Work IQ's policy refused a message: {error:#}");
     }

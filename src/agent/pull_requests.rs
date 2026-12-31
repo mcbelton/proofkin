@@ -1777,7 +1777,10 @@ impl Inner {
             // Each progress it reports from now on says how CI stands on the head (#1399).
             *asks.ci.lock().unwrap() = Some(now.ci());
             // A round, a pause or a new head needs more than an approval (#4783).
-            *asks.approval.lock().unwrap() = ApprovalReport::default();
+            *asks.approval.lock().unwrap() = ApprovalReport {
+                approved: now.approved,
+                ..ApprovalReport::default()
+            };
             if *paused.borrow_and_update() {
                 let paused = Actions {
                     state: Some(PullRetryState::Paused),
@@ -3413,17 +3416,31 @@ impl Inner {
                         ..ApprovalNeeded::default()
                     };
                     let base = now.base.as_deref().filter(|_| need.wants_owners());
-                    let read = approval_facts
-                        .read(pulls, &share.name, opened.number, &tip.commit, base)
+                    // GitHub's blocked merge doesn't say that a deployment is missing too.
+                    let environments = base_rules.as_ref().map(|r| &r.rules.deployments[..]);
+                    let deployed = pulls
+                        .deployment_missing(
+                            &share.name,
+                            &tip.commit,
+                            environments.unwrap_or_default(),
+                        )
                         .await;
+                    let read = match deployed {
+                        Ok(None) => approval_facts
+                            .read(pulls, &share.name, opened.number, &tip.commit, base)
+                            .await
+                            .map_err(|error| crate::pulls::approvals::said(&error)),
+                        Ok(Some(missing)) => Err(missing),
+                        Err(error) => Err(crate::pulls::approvals::said(&error)),
+                    };
                     *asks.approval.lock().unwrap() = match read {
                         Ok(facts) => ApprovalReport {
                             needed: Some(need.needed(facts, about)),
-                            unread: None,
+                            ..ApprovalReport::default()
                         },
-                        Err(error) => ApprovalReport {
-                            needed: None,
-                            unread: Some(crate::pulls::approvals::said(&error)),
+                        Err(why) => ApprovalReport {
+                            unread: Some(why),
+                            ..ApprovalReport::default()
                         },
                     };
                 }

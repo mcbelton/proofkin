@@ -15,11 +15,13 @@
 //!   that look found, never what the step reported.
 //! - **Never twice**: that a message is about to be sent is on disk before the call. While no
 //!   outcome follows it there, as after a crash, it may have been sent, and it counts as sent.
-//!   Only one that was certainly not posted ([`Outcome::NotSent`]) is tried again, an hour
-//!   later. A refusal is a decision: that head isn't asked for again.
+//!   One that was certainly not posted ([`Outcome::NotSent`]) is tried again, an hour later. A
+//!   refusal is a decision: that head isn't asked for again while the same channel is chosen,
+//!   or, when the tenant's policy refused it, while that refusal is on record.
 //! - **What is left out stays out**: an approval, a merge or a close drops a pull request that
-//!   isn't sent yet, as does the owner ([`Outbox::leave_out`]). One that lacks a detail waits
-//!   until its step reports other facts, or an hour. The others in its message still go.
+//!   isn't sent yet, as does the owner ([`Outbox::leave_out`]). A message on its way can't be
+//!   taken back. One that lacks a detail waits until its step reports other facts, or an hour.
+//!   The others in its message still go.
 //!
 //! What waits is only in memory, as it holds the pull requests' text: after a restart, the next
 //! report of each starts its 5 minutes anew. The log ([`FILE`] in the profile's folder,
@@ -72,6 +74,8 @@ pub struct Report {
     /// The commit that needs the approval.
     pub head: String,
     pub pull: PullRequest,
+    /// The channel the settings choose for its repository now.
+    pub to: ChannelRef,
 }
 
 /// Why a pull request needs no approval any more.
@@ -116,8 +120,9 @@ pub trait Sender: Send + Sync {
     /// is asked again on each [`Outbox::send_due`] until one can.
     fn draft(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Result<Draft, String>;
 
-    /// Posts `message` in the channel `to`, in one call that is never made again.
-    async fn send(&self, to: &ChannelRef, message: &Rendered) -> Answer;
+    /// Posts `message`, of `repo`, in the channel `to`, in one call that is never made again,
+    /// unless the settings changed since [`Sender::draft`] gave `to`.
+    async fn send(&self, repo: &RepoRef, to: &ChannelRef, message: &Rendered) -> Answer;
 }
 
 /// How a message ended.
@@ -131,6 +136,10 @@ pub enum Outcome {
         why: String,
         who: String,
         fix: String,
+        /// The tenant's policy refused it: it holds while that is on record (see
+        /// [`crate::workiq::channel_refusals`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        policy: bool,
     },
     /// It wasn't posted, for a reason that passes or that the owner changes: it is tried again.
     NotSent { why: String, fix: String },
@@ -149,10 +158,16 @@ impl From<Answer> for Outcome {
         let clean = |text: String| clean_to(&text, WHY_CHARS);
         match answer {
             Answer::Posted { link, .. } => Self::Sent { link },
-            Answer::Refused { why, who, fix } => Self::Refused {
+            Answer::Refused {
+                why,
+                who,
+                fix,
+                policy,
+            } => Self::Refused {
                 why: clean(why),
                 who,
                 fix: clean(fix),
+                policy,
             },
             Answer::NotSent { why, fix } => Self::NotSent {
                 why: clean(why),
@@ -174,6 +189,8 @@ pub struct Asked {
     pub repo: RepoRef,
     /// The channel, in words.
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
     pub pulls: Vec<AskedPull>,
     /// The log has it on a line of its own, once it is known.
     #[serde(skip)]
@@ -200,9 +217,34 @@ impl Asked {
             .flatten()
     }
 
-    /// Whether it was posted, may have been, or was refused: it isn't tried again.
+    /// Whether it was posted, may have been, or was refused.
     fn left(&self) -> bool {
         !matches!(self.outcome, Outcome::NotSent { .. })
+    }
+
+    /// Whether it is in the channel, or may be.
+    fn may_be_posted(&self) -> bool {
+        matches!(
+            self.outcome,
+            Outcome::Sent { .. } | Outcome::MayHaveBeenSent { .. }
+        )
+    }
+
+    /// Whether it keeps another message from asking for the same head in the channel `to`. The
+    /// desk reports nothing while a policy's refusal is on record, so one never counts here.
+    fn settles(&self, to: &ChannelRef) -> bool {
+        match &self.outcome {
+            Outcome::NotSent { .. } => false,
+            Outcome::Refused { policy, .. } => !policy && self.went_to(to),
+            Outcome::Sent { .. } | Outcome::MayHaveBeenSent { .. } => true,
+        }
+    }
+
+    fn went_to(&self, to: &ChannelRef) -> bool {
+        match (&self.channel_id, &to.channel_id) {
+            (Some(went), Some(id)) => went == id,
+            _ => self.to == to.describe(),
+        }
     }
 }
 
@@ -211,7 +253,7 @@ impl Asked {
 pub enum State {
     /// It waits for no message, and none asks for it.
     NotAsked,
-    /// The owner left it out.
+    /// The owner left it out before a message asked for it.
     LeftOut,
     /// A message will ask for it at this time (Unix milliseconds), unless something changes.
     Waiting { at_ms: i64 },
@@ -220,7 +262,7 @@ pub enum State {
     /// Its message is being sent.
     Sending,
     /// The last message that asked for it, and how that ended.
-    Asked(Asked),
+    Asked(Box<Asked>),
 }
 
 /// A line of the log.
@@ -238,19 +280,33 @@ enum Line {
         repo: RepoRef,
         number: u64,
         why: Over,
+        /// The only head it says so of, when another one waited for its message by then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
     },
     LeftOut {
         at_ms: i64,
         repo: RepoRef,
         number: u64,
+        /// The ID of the message that had asked for it already, or was on its way.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked: Option<String>,
     },
+}
+
+/// A pull request the owner left out, and the message that couldn't be stopped any more (see
+/// [`Line::LeftOut`]).
+struct LeftOut {
+    repo: RepoRef,
+    number: u64,
+    asked: Option<String>,
 }
 
 /// The log, read.
 #[derive(Default)]
 struct Log {
     messages: Vec<Asked>,
-    left_out: Vec<(RepoRef, u64)>,
+    left_out: Vec<LeftOut>,
 }
 
 impl Log {
@@ -265,26 +321,41 @@ impl Log {
                     }
                 }
                 Line::Over {
-                    repo, number, why, ..
+                    repo,
+                    number,
+                    why,
+                    head,
+                    ..
                 } => {
                     let asked = log.messages.iter_mut();
                     for asked in asked.filter(|asked| same_repo(&asked.repo, &repo)) {
                         let pulls = asked.pulls.iter_mut();
-                        for pull in pulls.filter(|pull| pull.number == number) {
+                        for pull in pulls.filter(|pull| {
+                            pull.number == number && head.as_ref().is_none_or(|h| *h == pull.head)
+                        }) {
                             pull.over.get_or_insert(why);
                         }
                     }
                 }
-                Line::LeftOut { repo, number, .. } => log.left_out.push((repo, number)),
+                Line::LeftOut {
+                    repo,
+                    number,
+                    asked,
+                    ..
+                } => log.left_out.push(LeftOut {
+                    repo,
+                    number,
+                    asked,
+                }),
             }
         }
         Ok(log)
     }
 
-    fn is_left_out(&self, repo: &RepoRef, number: u64) -> bool {
+    fn left_out(&self, repo: &RepoRef, number: u64) -> Option<&LeftOut> {
         self.left_out
             .iter()
-            .any(|(other, left)| *left == number && same_repo(other, repo))
+            .find(|left| left.number == number && same_repo(&left.repo, repo))
     }
 
     /// The messages that asked for a pull request, with what each says of it, oldest first.
@@ -294,20 +365,26 @@ impl Log {
             .filter_map(move |asked| Some((asked, asked.pull(repo, number)?)))
     }
 
-    /// Whether no message may ask for `waiting`: it is left out, or a message asked for its
-    /// head and it still needs that approval.
+    /// Whether no message may ask for `waiting`: it is left out, or a message that
+    /// [settles](Asked::settles) it asked for its head and it still needs that approval.
     fn is_done(&self, waiting: &Waiting) -> bool {
         let (repo, number) = (&waiting.repo, waiting.pull.number);
-        self.is_left_out(repo, number)
+        self.left_out(repo, number).is_some()
             || self.of(repo, number).any(|(asked, pull)| {
-                asked.left() && pull.over.is_none() && pull.head == waiting.head
+                asked.settles(&waiting.to) && pull.over.is_none() && pull.head == waiting.head
             })
     }
 
     /// From when a message may ask for `waiting`.
     fn ready_ms(&self, waiting: &Waiting) -> i64 {
         self.of(&waiting.repo, waiting.pull.number)
-            .map(|(asked, _)| asked.at_ms + if asked.left() { APART_MS } else { RETRY_MS })
+            .map(|(asked, _)| {
+                let not_posted = matches!(
+                    asked.outcome,
+                    Outcome::NotSent { .. } | Outcome::Refused { .. }
+                );
+                asked.at_ms + if not_posted { RETRY_MS } else { APART_MS }
+            })
             .fold(waiting.since_ms.max(waiting.again_ms), i64::max)
     }
 
@@ -370,6 +447,21 @@ impl Log {
     }
 }
 
+/// The IDs of the channels whose last message with a clear answer was posted, by the log of the
+/// profile in folder `dir`. While that can't be read, none is known.
+pub(super) fn posted_in(dir: &Path) -> Vec<String> {
+    let mut posted: Vec<String> = Vec::new();
+    for asked in Log::read(&dir.join(FILE)).unwrap_or_default().messages {
+        let Some(id) = asked.channel_id else { continue };
+        match asked.outcome {
+            Outcome::Sent { .. } if !posted.contains(&id) => posted.push(id),
+            Outcome::Refused { .. } => posted.retain(|known| *known != id),
+            _ => {}
+        }
+    }
+    posted
+}
+
 /// The local date of `at_ms`, as Work IQ's budgets count days.
 fn day_of(at_ms: i64) -> Option<NaiveDate> {
     let at = Local.timestamp_millis_opt(at_ms).single()?;
@@ -382,6 +474,7 @@ struct Waiting {
     repo: RepoRef,
     head: String,
     pull: PullRequest,
+    to: ChannelRef,
     /// When it was first reported (Unix milliseconds).
     since_ms: i64,
     /// From when it may be looked at again, after a look that couldn't tell whether it is still
@@ -399,6 +492,7 @@ impl Waiting {
             repo: self.repo.clone(),
             head: self.head.clone(),
             pull: self.pull.clone(),
+            to: self.to.clone(),
         }
     }
 
@@ -462,12 +556,18 @@ impl Outbox {
     /// message unless its checks run or failed, it is left out, or its head was asked for
     /// already: then what waited of it is dropped.
     pub fn report(&self, report: Report) -> Result<()> {
-        let Report { repo, head, pull } = report;
+        let Report {
+            repo,
+            head,
+            pull,
+            to,
+        } = report;
         ensure!(pull.number > 0, "a report names no pull request of {repo}");
         let mut waiting = Waiting {
             repo,
             head,
             pull,
+            to,
             since_ms: self.now_ms(),
             again_ms: 0,
             lacks: None,
@@ -513,29 +613,82 @@ impl Outbox {
             repo: repo.clone(),
             number,
             why,
+            head: None,
+        })
+    }
+
+    /// Takes that a look found the approval at `head`. Another head its step reported during
+    /// that look still waits, as the approval may not hold for it.
+    fn approved_at(&self, repo: &RepoRef, number: u64, head: &str) -> Result<()> {
+        let newer = {
+            let mut queue = lock(&self.queue);
+            queue.retain(|waiting| !waiting.is(repo, number) || waiting.head != head);
+            queue.iter().any(|waiting| waiting.is(repo, number))
+        };
+        if !newer {
+            return self.over(repo, number, Over::Approved);
+        }
+        let log = Log::read(&self.path)?;
+        let mut asked = log.of(repo, number);
+        if asked.all(|(_, pull)| pull.over.is_some() || pull.head != head) {
+            return Ok(());
+        }
+        self.append(&Line::Over {
+            at_ms: self.now_ms(),
+            repo: repo.clone(),
+            number,
+            why: Over::Approved,
+            head: Some(head.to_owned()),
         })
     }
 
     /// Leaves a pull request out of every message from now on, for the owner. The others that
-    /// wait with it aren't changed.
+    /// wait with it aren't changed. A message on its way can't be taken back: [`Outbox::state`]
+    /// still says how it ends. The log's lock is held throughout, as while a message is
+    /// reserved, so that none is reserved in between.
     pub fn leave_out(&self, repo: &RepoRef, number: u64) -> Result<()> {
-        self.unqueue(repo, number);
-        if Log::read(&self.path)?.is_left_out(repo, number) {
-            return Ok(());
+        let _lock = FileLock::acquire(&self.path)?;
+        let mut queue = lock(&self.queue);
+        let log = Log::read(&self.path)?;
+        if log.left_out(repo, number).is_none() {
+            let on_its_way = lock(&self.in_flight).clone();
+            let last = log.of(repo, number).last().filter(|(asked, pull)| {
+                let mut queued = queue.iter().filter(|waiting| waiting.is(repo, number));
+                pull.over.is_none()
+                    && asked.may_be_posted()
+                    && (on_its_way.as_ref() == Some(&asked.id)
+                        || queued.all(|waiting| waiting.head == pull.head))
+            });
+            let line = Line::LeftOut {
+                at_ms: self.now_ms(),
+                repo: repo.clone(),
+                number,
+                asked: last.map(|(asked, _)| asked.id.clone()),
+            };
+            append_line(&self.path, &line)?;
         }
-        self.append(&Line::LeftOut {
-            at_ms: self.now_ms(),
-            repo: repo.clone(),
-            number,
-        })
+        queue.retain(|waiting| !waiting.is(repo, number));
+        Ok(())
     }
 
     /// What a pull request's card says of its message.
     pub fn state(&self, repo: &RepoRef, number: u64) -> Result<State> {
         let queue = lock(&self.queue);
         let log = Log::read(&self.path)?;
-        if log.is_left_out(repo, number) {
-            return Ok(State::LeftOut);
+        let asked = |message: &Asked| {
+            if lock(&self.in_flight).as_ref() == Some(&message.id) {
+                State::Sending
+            } else {
+                State::Asked(Box::new(message.clone()))
+            }
+        };
+        if let Some(left) = log.left_out(repo, number) {
+            let too_late = log.of(repo, number).find(|(message, pull)| {
+                left.asked.as_ref() == Some(&message.id)
+                    && pull.over.is_none()
+                    && message.may_be_posted()
+            });
+            return Ok(too_late.map_or(State::LeftOut, |(message, _)| asked(message)));
         }
         let last = log.of(repo, number).last();
         let last = last.filter(|(_, pull)| pull.over.is_none());
@@ -556,11 +709,7 @@ impl Outbox {
                 });
             }
         }
-        Ok(match last {
-            None => State::NotAsked,
-            Some((asked, _)) if lock(&self.in_flight).as_ref() == Some(&asked.id) => State::Sending,
-            Some((asked, _)) => State::Asked(asked.clone()),
-        })
+        Ok(last.map_or(State::NotAsked, |(message, _)| asked(message)))
     }
 
     /// Every message, oldest first.
@@ -591,7 +740,7 @@ impl Outbox {
                 let Some(mut reserved) = self.reserve(repo, sender, &confirmed)? else {
                     break;
                 };
-                let call = sender.send(&reserved.to, &reserved.rendered);
+                let call = sender.send(repo, &reserved.to, &reserved.rendered);
                 let answer = tokio::time::timeout(SEND_TIMEOUT, call)
                     .await
                     .unwrap_or_else(|_| Answer::NoAnswer {
@@ -643,7 +792,10 @@ impl Outbox {
                 ),
             };
             if let Some(Still::Over(why)) = still {
-                self.over(repo, number, why)?;
+                match why {
+                    Over::Approved => self.approved_at(repo, number, &report.head)?,
+                    Over::Merged | Over::Closed => self.over(repo, number, why)?,
+                }
                 continue;
             }
             let mut queue = lock(&self.queue);
@@ -759,6 +911,7 @@ impl Outbox {
             at_ms: now_ms,
             repo: repo.clone(),
             to: to.describe(),
+            channel_id: to.channel_id.clone(),
             pulls: pulls.collect(),
             outcome: Outcome::default(),
         };
@@ -846,11 +999,7 @@ mod tests {
                 std::fs::create_dir(log).unwrap();
             }
             Ok(Draft {
-                to: ChannelRef {
-                    team: "Shop".into(),
-                    channel: "Reviews".into(),
-                    ..ChannelRef::default()
-                },
+                to: channel("Reviews"),
                 message: Message {
                     holding_up: None,
                     ..sample()
@@ -858,7 +1007,7 @@ mod tests {
             })
         }
 
-        async fn send(&self, _to: &ChannelRef, message: &Rendered) -> Answer {
+        async fn send(&self, _repo: &RepoRef, _to: &ChannelRef, message: &Rendered) -> Answer {
             lock(&self.posts).push(message.clone());
             if self.hangs {
                 std::future::pending::<()>().await;
@@ -958,6 +1107,14 @@ mod tests {
         }
     }
 
+    fn channel(name: &str) -> ChannelRef {
+        ChannelRef {
+            team: "Shop".into(),
+            channel: name.into(),
+            ..ChannelRef::default()
+        }
+    }
+
     fn report(repo: &RepoRef, number: u64, head: &str) -> Report {
         Report {
             repo: repo.clone(),
@@ -968,6 +1125,7 @@ mod tests {
                 builds_on: None,
                 ..sample().pulls.remove(0)
             },
+            to: channel("Reviews"),
         }
     }
 
@@ -1095,8 +1253,8 @@ mod tests {
             self.teams.draft(repo, pulls)
         }
 
-        async fn send(&self, to: &ChannelRef, message: &Rendered) -> Answer {
-            self.teams.send(to, message).await
+        async fn send(&self, repo: &RepoRef, to: &ChannelRef, message: &Rendered) -> Answer {
+            self.teams.send(repo, to, message).await
         }
     }
 
@@ -1383,6 +1541,93 @@ mod tests {
         assert_eq!(teams.asked(), [[2]]);
     }
 
+    /// *Not this one* can come while its message is on its way. That can't be taken back, so the
+    /// card says how it ends, and nothing asks for the pull request again.
+    #[tokio::test]
+    async fn one_left_out_while_its_message_is_sent_shows_how_that_ends() {
+        let mut boss = Boss::new();
+        let lost = Fake::hanging();
+        boss.report(1, "a");
+        boss.wait(5);
+        {
+            let sending = boss.outbox.send_due(&lost);
+            tokio::pin!(sending);
+            assert!(futures_util::poll!(sending.as_mut()).is_pending());
+            boss.outbox.leave_out(&shop(), 1).unwrap();
+            assert_eq!(boss.state(1), State::Sending);
+        }
+        boss.restart();
+        assert_eq!(boss.outcome(1), Outcome::MayHaveBeenSent { why: None });
+        let teams = Fake::default();
+        boss.report(1, "b");
+        boss.wait(5 * 60);
+        assert_eq!(boss.send(&teams).await, 0);
+
+        // One that turned out not to be posted was left out in time.
+        let failing = Leaving {
+            boss: &boss,
+            answer: Answer::NotSent {
+                why: "Work IQ didn't start".into(),
+                fix: "start it".into(),
+            },
+        };
+        boss.report(2, "a");
+        boss.wait(5);
+        assert_eq!(boss.outbox.send_due(&failing).await.unwrap().len(), 1);
+        assert_eq!(boss.state(2), State::LeftOut);
+        boss.report(2, "a");
+        boss.wait(5 * 60);
+        assert_eq!(boss.send(&teams).await, 0);
+    }
+
+    /// Gives `answer` to a message whose pull requests the owner leaves out meanwhile.
+    struct Leaving<'a> {
+        boss: &'a Boss,
+        answer: Answer,
+    }
+
+    #[async_trait]
+    impl Sender for Leaving<'_> {
+        async fn still(&self, report: &Report) -> Still {
+            Still::Needed(Box::new(report.clone()))
+        }
+
+        fn draft(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Result<Draft, String> {
+            Fake::default().draft(repo, pulls)
+        }
+
+        async fn send(&self, repo: &RepoRef, _to: &ChannelRef, message: &Rendered) -> Answer {
+            for pull in &message.pulls {
+                self.boss.outbox.leave_out(repo, pull.number).unwrap();
+            }
+            self.answer.clone()
+        }
+    }
+
+    /// A push can overtake the last look at a pull request: the approval that look finds at the
+    /// old head says nothing of the new one, which its step reported meanwhile.
+    #[tokio::test]
+    async fn an_approval_found_at_an_old_head_leaves_the_new_one_waiting() {
+        let boss = Boss::new();
+        let teams = Fake {
+            still: Mutex::new(vec![(1, Still::Over(Over::Approved))]),
+            ..Fake::default()
+        };
+        let looking = Looking {
+            teams: &teams,
+            meanwhile: |_: &Report| boss.report(1, "b"),
+        };
+        boss.report(1, "a");
+        boss.wait(5);
+        assert!(boss.outbox.send_due(&looking).await.unwrap().is_empty());
+        assert!(matches!(boss.state(1), State::Waiting { .. }));
+
+        lock(&teams.still).clear();
+        assert_eq!(boss.send(&teams).await, 1);
+        let messages = boss.outbox.messages().unwrap();
+        assert_eq!(messages[0].pulls[0].head, "b");
+    }
+
     #[tokio::test]
     async fn one_that_lacks_a_detail_is_named_and_the_others_still_go() {
         let boss = Boss::new();
@@ -1438,6 +1683,7 @@ mod tests {
             why: "the policy allows no changes".into(),
             who: "admin".into(),
             fix: "allow it".into(),
+            policy: false,
         });
         boss.report(1, "a");
         boss.wait(5);
@@ -1461,6 +1707,44 @@ mod tests {
         boss.wait(5);
         assert_eq!(boss.send(&over_budget).await, 1);
         assert!(matches!(boss.outcome(2), Outcome::Sent { .. }));
+    }
+
+    /// A refusal ends with its cause: one of the channel's once another is chosen, and one of
+    /// the tenant's policy once its step is reported again, as the desk reports none while such a
+    /// refusal is on record. What was posted stays asked for, whatever channel is chosen.
+    #[tokio::test]
+    async fn a_refused_head_is_asked_for_again_once_the_owner_fixed_the_cause() {
+        for policy in [false, true] {
+            let boss = Boss::new();
+            let teams = Fake::answering(Answer::Refused {
+                why: "no".into(),
+                who: "you".into(),
+                fix: "allow it".into(),
+                policy,
+            });
+            boss.report(1, "a");
+            boss.wait(5);
+            assert_eq!(boss.send(&teams).await, 1);
+
+            let mut fixed = report(&shop(), 1, "a");
+            if !policy {
+                boss.report(1, "a");
+                assert!(matches!(boss.outcome(1), Outcome::Refused { .. }));
+                fixed.to = channel("Approvals");
+            }
+            boss.outbox.report(fixed.clone()).unwrap();
+            assert!(matches!(boss.state(1), State::Waiting { .. }), "{policy}");
+            boss.wait(60);
+            assert_eq!(boss.send(&teams).await, 0, "an hour, then 5 minutes");
+            boss.wait(5);
+            assert_eq!(boss.send(&teams).await, 1, "{policy}");
+            assert!(matches!(boss.outcome(1), Outcome::Sent { .. }));
+
+            fixed.to = channel("Elsewhere");
+            boss.outbox.report(fixed).unwrap();
+            boss.wait(24 * 60);
+            assert_eq!(boss.send(&teams).await, 0);
+        }
     }
 
     #[tokio::test]

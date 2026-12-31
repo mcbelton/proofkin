@@ -70,6 +70,9 @@ function renderApprovalMessages() {
   }
   if (!info && !error) nodes.push(el("p", { class: "muted small", text: "Loading…" }));
   if (info && !info.can_change && info.why_not) nodes.push(el("p", { class: "small", id: "approval-messages-why-not", text: info.why_not }));
+    if (info?.messages_unread) {
+      nodes.push(el("p", { class: "warn-text small", id: "approval-messages-unread" }, ...wholeWords(info.messages_unread)));
+    }
   if (info?.repos.length) {
     nodes.push(el("ul", { class: "repo-settings-rows", role: "list", "aria-labelledby": "setting-approval-messages-h" },
       info.repos.map((row) => approvalRow(row, info.can_change))));

@@ -38,8 +38,8 @@ use crate::workiq::context::client_for_profile;
 use crate::workiq::notice;
 use crate::workiq::write_check::Answer;
 use settings::{
-    ApprovalMessages, Change, Connections, HISTORY_KEY, Limit, Listed, RepoMessages, Setting,
-    WorkIq, owners_only, set_all_if,
+    ApprovalMessages, Change, Connections, HISTORY_KEY, Limit, Listed, Policy, RepoMessages,
+    Setting, WorkIq, owners_only, set_all_if,
 };
 
 /// What the checks before messages are turned on can't tell.
@@ -79,7 +79,8 @@ pub struct Changed {
     /// What the owner should know of the channel messages are on in now, such as that people
     /// outside the organization can read it.
     pub warnings: Vec<String>,
-    /// What the check of that channel couldn't tell, when it was checked.
+    /// What the check of that channel couldn't tell, when it was checked and neither a refusal
+    /// nor a posted message has told it since.
     pub unknown: Option<&'static str>,
 }
 
@@ -259,8 +260,17 @@ impl Prepared {
                 effects.push(warning);
             }
         }
-        if on().any(|plan| plan.checked) {
-            effects.push(UNKNOWN.to_owned());
+        let workiq = WorkIq::of(profile, None);
+        for plan in on().filter(|plan| plan.checked) {
+            let channel = plan.after.channel();
+            let known = match workiq.denied_in(channel) {
+                Some(limit) => format!("Nothing is sent there now: {}.", limit.describe()),
+                None if workiq.policy_in(channel) == Policy::NotKnown => UNKNOWN.to_owned(),
+                None => continue,
+            };
+            if !effects.contains(&known) {
+                effects.push(known);
+            }
         }
         Ok(effects)
     }
@@ -298,13 +308,17 @@ impl Prepared {
             }
             Ok(())
         })?;
+        let workiq = WorkIq::of(profile, None);
+        let unknown = |settings: &RepoMessages| {
+            (workiq.policy_in(settings.channel()) == Policy::NotKnown).then_some(UNKNOWN)
+        };
         Ok(settings
             .into_iter()
             .zip(self.repos)
             .map(|(settings, plan)| Changed {
-                settings,
                 warnings: plan.warning.into_iter().collect(),
-                unknown: plan.checked.then_some(UNKNOWN),
+                unknown: unknown(&settings).filter(|_| plan.checked),
+                settings,
             })
             .collect())
     }
@@ -543,7 +557,7 @@ impl TestReport {
                 "sent",
                 format!("Sent to {to} only, as “{subject}”. Nothing was posted in the channel."),
             ),
-            Err(Answer::Refused { why, who, fix }) => (
+            Err(Answer::Refused { why, who, fix, .. }) => (
                 "refused",
                 format!(
                     "Refused, so nothing was sent: {}. Who can change it ({who}): {}.",

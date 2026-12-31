@@ -37,11 +37,16 @@ pub struct ApprovalReport {
     /// Only this approval is missing; none when none is, or when something else is too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needed: Option<ApprovalNeeded>,
-    /// Only an approval is missing, but what a message about it says couldn't be read, and why:
-    /// the step reads it again on its next look. Or the boss watches the pull request alone,
-    /// and doesn't look what it waits for.
+    /// Only an approval is missing, but what a message about it says couldn't be read, or
+    /// whether a deployment is missing too, or one is, and why: the step reads it again on its
+    /// next look. Or the boss watches the pull request alone, and doesn't look what it waits
+    /// for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<String>,
+    /// On Azure Repos, its branch's reviewer policies have the approvals they need (see
+    /// [`Status::approved`]). On GitHub, [`crate::protocol::Progress::approvals`] says so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approved: bool,
 }
 
 /// The approval that alone keeps a pull request from merging, and the pull request's facts. Its
@@ -70,6 +75,10 @@ pub struct ApprovalNeeded {
     /// It must be someone other than the last pusher.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_last_pusher: bool,
+    /// Who pushed the head, as far as the step knows: the account it pushes with, also when
+    /// GitHub links the commit's e-mail to no account. It only leaves someone out of `people`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pusher: Option<String>,
     /// Whose approval still counts; empty when the repository names no one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<ApprovalPerson>,
@@ -134,6 +143,8 @@ pub struct ApprovalNeed {
     pub people: Vec<ApprovalPerson>,
     /// Whose approval doesn't count, or is there already.
     pub not: Vec<String>,
+    /// Who pushed the head, when known.
+    pub pusher: Option<String>,
 }
 
 /// What only a message about the approval needs to know of a pull request (see
@@ -176,6 +187,7 @@ impl ApprovalNeeded {
             title: said(&self.title, MAX_TITLE_CHARS),
             description: said(&self.description, MAX_DESCRIPTION_CHARS),
             folders: folders.map(name).collect(),
+            pusher: self.pusher.map(name),
             people: people
                 .map(|person| ApprovalPerson {
                     name: name(person.name),
@@ -276,7 +288,8 @@ impl ApprovalNeed {
     }
 
     /// This need of the pull request `about` says, with its `facts`: the people whose approval
-    /// counts are those the policy names, else the changed files' code owners.
+    /// counts are those the policy names, else the changed files' code owners, without the
+    /// pusher that any of the three says.
     pub(crate) fn needed(&self, facts: &ApprovalFacts, about: ApprovalNeeded) -> ApprovalNeeded {
         let named = if self.wants_owners() {
             &facts.owners
@@ -284,7 +297,7 @@ impl ApprovalNeed {
             &self.people
         };
         let counts = |person: &&ApprovalPerson| {
-            let out = self.not.iter().chain(&facts.pusher);
+            let out = (self.not.iter()).chain(&facts.pusher).chain(&about.pusher);
             !person.bot()
                 && !out
                     .into_iter()
@@ -308,6 +321,10 @@ impl ApprovalNeed {
             approvals: self.approvals,
             folders: self.folders.clone(),
             not_last_pusher: self.not_last_pusher,
+            pusher: (self.pusher.as_ref())
+                .or(facts.pusher.as_ref())
+                .or(about.pusher.as_ref())
+                .cloned(),
             people,
             fixes: fixes.clone(),
             size: facts.size.clone(),
@@ -363,6 +380,7 @@ pub(crate) fn need(
             .chain(reviews.author.clone())
             .chain(pusher.map(str::to_owned))
             .collect(),
+        pusher: pusher.map(str::to_owned),
     })
 }
 
@@ -492,6 +510,68 @@ pub(crate) fn fixed(closes: &[String], url: &str) -> Vec<FixedIssue> {
             })
         })
         .collect()
+}
+
+const DEPLOYMENTS_QUERY: &str = "query HeadDeployments($owner: String!, $name: String!, \
+    $head: GitObjectID!) {
+    repository(owner: $owner, name: $name) { object(oid: $head) { ... on Commit {
+        deployments(first: 100) { nodes { environment
+            statuses(first: 50) { nodes { state createdAt } }
+        } }
+    } } }
+}";
+
+/// Which of `environments`, that the base branch requires a deployment to, `slug`'s commit
+/// `head` wasn't deployed to successfully, in words; none when it was to each. GitHub says of a
+/// blocked merge neither that nor whether only the approval blocks it.
+pub(crate) async fn deployment_missing(
+    hub: &dyn Hub,
+    slug: &str,
+    head: &str,
+    environments: &[String],
+) -> Result<Option<String>> {
+    if environments.is_empty() {
+        return Ok(None);
+    }
+    let (owner, name) = slug
+        .split_once('/')
+        .context("expected a GitHub owner/repo")?;
+    let variables = json!({ "owner": owner, "name": name, "head": head });
+    let reply = hub.graphql(DEPLOYMENTS_QUERY, variables).await?;
+    let listed = &reply.data["repository"]["object"]["deployments"]["nodes"];
+    let (Some(deployments), true) = (listed.as_array(), reply.errors.is_empty()) else {
+        let otherwise = "GitHub didn't list the deployments of the pull request's head";
+        bail!("{}", super::approvals::first_error(&reply, otherwise));
+    };
+    let missing: Vec<String> = environments
+        .iter()
+        .filter(|environment| {
+            !deployments.iter().any(|deployment| {
+                let to = deployment["environment"].as_str();
+                to.map(super::merge_rules::plain).as_ref() == Some(*environment)
+                    && deployed(deployment)
+            })
+        })
+        .map(|environment| format!("`{}`", environment.replace('`', "'")))
+        .collect();
+    Ok((!missing.is_empty()).then(|| {
+        format!(
+            "it still needs a successful deployment to {}",
+            missing.join(", ")
+        )
+    }))
+}
+
+/// Whether `deployment` succeeded. GitHub makes one inactive once another commit is deployed to
+/// its environment, which doesn't undo its success.
+fn deployed(deployment: &Value) -> bool {
+    let statuses = deployment["statuses"]["nodes"].as_array();
+    statuses
+        .into_iter()
+        .flatten()
+        .filter(|status| status["state"] != "INACTIVE")
+        .max_by_key(|status| (status["createdAt"].as_str(), status["state"] == "SUCCESS"))
+        .is_some_and(|status| status["state"] == "SUCCESS")
 }
 
 const FACTS_QUERY: &str = "query PullRequestFacts($owner: String!, $name: String!, \
@@ -671,6 +751,60 @@ mod tests {
         }
     }
 
+    /// #4783: a required deployment counts by its newest status, and a success that another
+    /// commit's deployment made inactive still does. What GitHub didn't list is an error, never
+    /// a success.
+    #[tokio::test]
+    async fn a_required_deployment_is_missing_until_its_newest_one_succeeded() {
+        use crate::tracker::Reply;
+
+        struct Deployments(Value);
+        #[async_trait::async_trait]
+        impl Hub for Deployments {
+            async fn get(&self, _: &str) -> Result<Value> {
+                bail!("nothing else is read")
+            }
+            async fn graphql(&self, query: &str, _: Value) -> Result<Reply> {
+                assert!(query.starts_with("query HeadDeployments("), "{query}");
+                Ok(Reply {
+                    data: self.0.clone(),
+                    errors: Vec::new(),
+                    retry_after: None,
+                })
+            }
+            async fn post(&self, _: &str, _: Value) -> Result<()> {
+                bail!("nothing is posted")
+            }
+        }
+        let missing = async |data: Value| {
+            let environments = ["prod".to_owned()];
+            deployment_missing(&Deployments(data), "acme/app", "abc", &environments).await
+        };
+        for (to, states, met) in [
+            ("prod", vec!["PENDING", "SUCCESS"], true),
+            ("prod", vec!["SUCCESS", "INACTIVE"], true),
+            ("staging", vec!["SUCCESS"], false),
+            ("prod", vec!["SUCCESS", "FAILURE"], false),
+            ("prod", vec!["WAITING", "INACTIVE"], false),
+            ("prod", vec![], false),
+        ] {
+            // GitHub lists the newest first.
+            let statuses: Vec<Value> = (states.iter().enumerate().rev())
+                .map(|(at, state)| {
+                    json!({ "state": state, "createdAt": format!("2026-07-01T10:0{at}:00Z") })
+                })
+                .collect();
+            let deployment = json!({ "environment": to, "statuses": { "nodes": statuses } });
+            let data = json!({ "repository": { "object": {
+                "deployments": { "nodes": [deployment] } } } });
+            let said = missing(data).await.unwrap();
+            let needs = "it still needs a successful deployment to `prod`";
+            assert_eq!(said.as_deref(), (!met).then_some(needs), "{to}: {states:?}");
+        }
+        let unlisted = json!({ "repository": { "object": null } });
+        assert!(missing(unlisted).await.is_err());
+    }
+
     /// #4783: a branch that requires no check has none missing, and when its rules can't be
     /// read, CI must have passed, or the repository have no CI at all.
     #[test]
@@ -731,6 +865,7 @@ mod tests {
             title: format!("{} {token}", "x".repeat(MAX_TITLE_CHARS - 10)),
             description: long.clone(),
             folders: vec![long.clone(); 60],
+            pusher: Some(long.clone()),
             people: vec![person; 60],
             fixes: vec![issue; 60],
             size: Some(ChangeSize {
@@ -751,6 +886,7 @@ mod tests {
         let person = &kept.people[0];
         for name in [
             &kept.folders[0],
+            kept.pusher.as_ref().unwrap(),
             &person.name,
             person.shown.as_ref().unwrap(),
             kept.fixes[0].repository.as_ref().unwrap(),

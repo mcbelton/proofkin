@@ -610,6 +610,7 @@ impl AzureRepos {
         let builds = builds_of(&evaluations)?;
         let mut status = with_builds(status, &builds);
         status.work_item_linking_unapproved = linking_unapproved(&evaluations);
+        status.approved = approved(&evaluations, &pr);
         if status.merge_state.as_deref() != Some("CLEAN") {
             return Ok(status);
         }
@@ -3231,6 +3232,7 @@ fn status_of(pr: &Value, number: u64) -> Status {
         head_checks: None,
         policies_unmet: Vec::new(),
         approval: None,
+        approved: false,
         description: pr["description"].as_str().map(described),
     }
 }
@@ -3488,6 +3490,27 @@ fn policy_met(evaluation: &Value) -> bool {
     let expired = evaluation["context"]["isExpired"].as_bool() == Some(true);
     let status = evaluation["status"].as_str();
     matches!(status, Some("approved" | "notApplicable")) && !expired
+}
+
+/// Whether pull request `pr` has the approvals its blocking reviewer policies need, by its policy
+/// `evaluations` (see [`Status::approved`]). A branch without such a policy asks nobody.
+fn approved(evaluations: &Value, pr: &Value) -> bool {
+    let reviewers = pr["reviewers"].as_array().map_or(&[][..], Vec::as_slice);
+    let rejected =
+        (reviewers.iter()).any(|reviewer| reviewer["vote"].as_i64().is_some_and(|vote| vote < 0));
+    let policies: Vec<&Value> = (evaluations.as_array().into_iter().flatten())
+        .filter(|evaluation| {
+            let config = &evaluation["configuration"];
+            blocking(config)
+                && matches!(
+                    policy_kind(config),
+                    PolicyKind::MinimumReviewers | PolicyKind::RequiredReviewers
+                )
+        })
+        .collect();
+    !rejected
+        && policies.iter().all(|evaluation| policy_met(evaluation))
+        && (policies.iter()).any(|evaluation| evaluation["status"] == "approved")
 }
 
 /// The approval pull request `pr` still needs by the blocking reviewer policies in its policy
@@ -4285,7 +4308,7 @@ mod tests {
         };
 
         let status = azure.status(7).await.unwrap();
-        assert!(status.policies_unmet[0].approval);
+        assert!(status.policies_unmet[0].approval && !status.approved);
         let need = status.approval.expect("an approval is missing");
         // The author's own vote doesn't count.
         assert_eq!(need.approvals, Some(1));
@@ -4305,15 +4328,22 @@ mod tests {
 
         fake.change(|state| state["prs"][0]["reviewers"][3]["vote"] = json!(-10));
         assert_eq!(azure.status(7).await.unwrap().approval, None);
-        // Policies that ask for nobody else, or are met, need none.
+        // Policies that ask for nobody else, or are met, need none, and a met one is an approval
+        // while something else holds the pull request too.
         fake.change(|state| {
             state["prs"][0]["reviewers"][3]["vote"] = json!(0);
+            state["policies"] = json!([policy("Comment requirements", None, true, "rejected")]);
+        });
+        let status = azure.status(7).await.unwrap();
+        assert_eq!((status.approval, status.approved), (None, false));
+        fake.change(|state| {
             state["policies"] = json!([
                 policy("Minimum number of reviewers", None, true, "approved"),
                 policy("Comment requirements", None, true, "rejected"),
             ]);
         });
-        assert_eq!(azure.status(7).await.unwrap().approval, None);
+        let status = azure.status(7).await.unwrap();
+        assert_eq!((status.approval, status.approved), (None, true));
         // Without its pushes, who pushed last isn't known, and it says so.
         fake.change(|state| state["iterations"] = json!({}));
         let error = azure.approval_facts(7).await.unwrap_err();
@@ -4351,6 +4381,7 @@ mod tests {
                 url: &url,
                 head,
                 branch: Some(branch),
+                pusher: None,
                 boss_merges: true,
             };
             on_azure(&azure, told).await.unwrap()

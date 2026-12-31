@@ -26,6 +26,9 @@ pub(crate) struct Told<'a> {
     pub head: &'a str,
     /// The branch the step opens it from, when the boss knows it.
     pub branch: Option<&'a str>,
+    /// Who pushed the head by its step's report, which knows it also when GitHub links the
+    /// commit's e-mail to no account. A worker's word: it only leaves that person out.
+    pub pusher: Option<&'a str>,
     /// Whether the boss merges it, as the boss's owner set.
     pub boss_merges: bool,
 }
@@ -128,6 +131,7 @@ fn about(told: &Told, now: &Status, checks_required: bool) -> ApprovalNeeded {
         url: told.url.to_owned(),
         head: told.head.to_owned(),
         description: described.unwrap_or_default(),
+        pusher: told.pusher.map(str::to_owned),
         boss_merges: told.boss_merges,
         checks_required,
         ..ApprovalNeeded::default()
@@ -213,6 +217,11 @@ async fn on_github(creds: &GithubCredentials, slug: &str, told: Told<'_>) -> Res
     if let Some(more) = more(&look) {
         return Ok(more);
     }
+    let environments = &rules.rules.deployments;
+    if let Some(missing) = approval_need::deployment_missing(&hub, slug, head, environments).await?
+    {
+        return Ok(Seen::More(missing));
+    }
     let workflows = match look.needs_workflows() {
         true => Some(!creds.workflow_files(slug).await?.is_empty()),
         false => None,
@@ -234,9 +243,10 @@ pub(crate) async fn on_azure(azure: &AzureRepos, told: Told<'_>) -> Result<Seen>
         At::Known(seen) => return Ok(seen),
     };
     let Some(need) = now.approval.as_deref() else {
-        // Its blocking policies hold nothing back: its approvals are among them.
+        // Its blocking policies hold nothing back, its approvals among them, or only others do.
         return Ok(match now.merge_state.as_deref() {
             Some("CLEAN") => Seen::Approved,
+            _ if now.approved => Seen::Approved,
             _ => Seen::More(NO_ONE.to_owned()),
         });
     };

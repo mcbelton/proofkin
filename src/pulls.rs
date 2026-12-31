@@ -1400,6 +1400,9 @@ pub struct Status {
     pub policies_unmet: Vec<merge_rules::UnmetPolicy>,
     /// On Azure Repos, the approval those policies still need, if they need one (#4783).
     pub approval: Option<Box<approval_need::ApprovalNeed>>,
+    /// On Azure Repos, a blocking reviewer policy applies to the pull request, and it has every
+    /// approval such policies need (#4783).
+    pub approved: bool,
     /// The description the pull request has (#4643); none when its host didn't say.
     pub description: Option<body::Current>,
 }
@@ -2185,6 +2188,18 @@ pub trait PullRequests: Send + Sync {
         _owners_on: Option<&str>,
     ) -> Result<approval_need::ApprovalFacts> {
         Ok(approval_need::ApprovalFacts::default())
+    }
+
+    /// Which of `environments`, that the base branch requires a deployment to, commit `head` of
+    /// folder `share`'s repository wasn't deployed to successfully, in words (#4783); none when
+    /// it was to each.
+    async fn deployment_missing(
+        &self,
+        _share: &str,
+        _head: &str,
+        _environments: &[String],
+    ) -> Result<Option<String>> {
+        Ok(None)
     }
 
     /// The effective merge rules of base branch `base` of folder `share`'s repository, kept a
@@ -3245,6 +3260,21 @@ impl PullRequests for ProfilePulls {
         let (repo, creds) = self.linked(share).await?;
         let api = crate::tracker::GhApi::new(creds);
         approval_need::read_facts(&api, &repo.slug, number, owners_on).await
+    }
+
+    /// On Azure Repos, none: a branch policy that needs one is unmet by itself.
+    async fn deployment_missing(
+        &self,
+        share: &str,
+        head: &str,
+        environments: &[String],
+    ) -> Result<Option<String>> {
+        if environments.is_empty() || self.on_azure(share) {
+            return Ok(None);
+        }
+        let (repo, creds) = self.linked(share).await?;
+        let api = crate::tracker::GhApi::new(creds);
+        approval_need::deployment_missing(&api, &repo.slug, head, environments).await
     }
 
     /// On Azure Repos, the branch's blocking policies (see [`AzureRepos::merge_rules`]).

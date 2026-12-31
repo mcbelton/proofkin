@@ -35861,6 +35861,36 @@ async fn a_pull_requests_card_gives_its_messages_state_and_takes_not_this_one() 
     page.agent.shutdown().await;
 }
 
+/// #4783: a line of the log of sent messages that can't be read takes only the last messages out
+/// of the list, which says so: the settings show, and can be changed.
+#[tokio::test]
+async fn an_unreadable_log_of_sent_messages_hides_only_the_last_messages() {
+    let page = ApprovalMessagesPage::new().await;
+    let list = async || {
+        let listed = page.call("GET", APPROVAL_MESSAGES, Value::Null).await;
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        listed.json()
+    };
+    assert_eq!(list().await["messages_unread"], Value::Null);
+    let log = page.owner.dir.join("approval-messages-sent.jsonl");
+    std::fs::write(&log, "{\"event\": \"from a newer release\"}\n{}\n").unwrap();
+
+    let listed = list().await;
+    let why = listed["messages_unread"].as_str().unwrap();
+    assert!(
+        why.contains("the messages sent to code owners can't be read: line 1 of"),
+        "{listed}"
+    );
+    assert_eq!(listed["can_change"], true, "{listed}");
+    let web = &listed["repos"][0];
+    assert_eq!(
+        (&web["repo"], &web["messages"]),
+        (&json!(WEB), &json!([])),
+        "{listed}"
+    );
+    page.agent.shutdown().await;
+}
+
 /// Turning messages on first checks the channel through Work IQ, as the owner's command: without
 /// a channel, for one the account can't find, isn't a member of or can't post in, and without an
 /// account, it is refused naming why, and nothing is saved. A channel that passes is saved with
