@@ -457,11 +457,11 @@ impl Prepared {
             self.tag,
             self.commit
         );
-        Ok(self.tagged(api))
+        Ok(self.tagged(api, gate))
     }
 
     /// The tag as it was saved. Only [`Prepared::confirmed`] asks GitHub for it.
-    pub(crate) fn tagged<'a>(&'a self, api: &'a dyn GitHub) -> Tagged<'a> {
+    pub(crate) fn tagged<'a>(&'a self, api: &'a dyn GitHub, gate: &'a Gate<'a>) -> Tagged<'a> {
         Tagged {
             api,
             gate,
@@ -544,7 +544,7 @@ impl Tagged<'_> {
         note: &str,
     ) -> Result<()> {
         let (api, repo, tag) = (self.api, self.repo, self.tag);
-        check_target(repo)?;
+        self.gate.confirm(api, repo).await?;
         match release {
             Some((id, release)) => {
                 let said = release["body"].as_str().unwrap_or_default();

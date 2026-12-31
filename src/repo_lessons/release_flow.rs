@@ -750,6 +750,7 @@ async fn look(
         repo,
         hub: github,
         api: github,
+        gate: &gate,
         boss,
         me: &me,
     };

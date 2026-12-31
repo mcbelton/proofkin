@@ -263,6 +263,7 @@ pub(super) struct Repairs<'a> {
     pub repo: &'a Repo,
     pub hub: &'a dyn Hub,
     pub api: &'a dyn GitHub,
+    pub gate: &'a Gate<'a>,
     pub boss: &'a dyn Boss,
     pub me: &'a By,
 }
@@ -449,10 +450,10 @@ impl Repairs<'_> {
 
     async fn tag_runs(&self, state: &mut State, reserve: Reserve<'_>) -> Result<Main> {
         self.late_fix(state).await?;
-        let Some(saved) = state.saved_tag(self.api).await? else {
+        let Some(saved) = state.saved_tag(self.api, self.gate).await? else {
             return Ok(Main::Waits);
         };
-        let tagged = saved.tagged(self.api);
+        let tagged = saved.tagged(self.api, self.gate);
         let rows = tagged.runs().await?;
         let runs: Vec<Run> = rows.iter().filter_map(Run::of).collect();
         if state.pauses.repair.gives_way.is_some() {
@@ -510,7 +511,7 @@ impl Repairs<'_> {
              v{next} takes its place.**"
         );
         let mut gives = state.pauses.repair.gives_way.clone().unwrap_or_default();
-        let tagged = saved.tagged(self.api);
+        let tagged = saved.tagged(self.api, self.gate);
         let release = tagged.release_if_any().await?;
         let noted = release.as_ref().is_some_and(|(_, release)| {
             let body = release["body"].as_str();
