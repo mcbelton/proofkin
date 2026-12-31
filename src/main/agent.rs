@@ -18,7 +18,7 @@ fn wsl_host(endpoint: &iroh::EndpointId) -> Option<proofkin::machine_link::HostL
 
 fn automatic_resumes(profile: &Profile, agent: &Agent) -> proofkin::resume::automatic::Retrier {
     let work_agent = agent.clone();
-    let runs = profile.runs_dir();
+    let owner = profile.clone();
     proofkin::resume::automatic::Retrier::new(
         agent.clone(),
         profile.clone(),
@@ -30,7 +30,7 @@ fn automatic_resumes(profile: &Profile, agent: &Agent) -> proofkin::resume::auto
                 );
             }
             let agent = work_agent.clone();
-            let runs = runs.clone();
+            let owner = owner.clone();
             tokio::spawn(async move {
                 let earlier = ready.resumed.earlier.id.clone();
                 let run = match ready.run(&agent, print_step).await {
@@ -43,8 +43,9 @@ fn automatic_resumes(profile: &Profile, agent: &Agent) -> proofkin::resume::auto
                     }
                 };
                 println!("Evidence run {}: {}", run.id, run.verdict_line());
-                if runs.join(&run.id).join("run.json").is_file() {
+                if owner.runs_dir().join(&run.id).join("run.json").is_file() {
                     retries.saved(&run);
+                    proofkin::tracker::close_what_ended(&owner, &run).await;
                 }
             });
             Ok(())
@@ -1377,6 +1378,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                     retries.saved(&run);
                                 }
                                 let _ = saved.send(receipt);
+                                proofkin::tracker::close_what_ended(&profile, &run).await;
                                 proofkin::retro::finish(
                                     agent.local_executor(),
                                     &profile,

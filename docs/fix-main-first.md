@@ -424,7 +424,10 @@ issue](#a-plan-that-already-works-on-the-issue-3851)).
 ## When main is green again
 
 Each try at a fix is a plan on the issue, and a try that failed or was cancelled leaves its step
-issues open, which keeps its run's issue open (#2813). Once the plan the boss started for the
+issues open, which keeps its run's issue open (#2813), unless the issue it worked on is closed:
+then the boss closes what that run made as not planned (#4674, see [A stopped run whose issue
+is closed](troubleshooting.md#a-stopped-run-whose-issue-is-closed)). Once the plan the boss
+started for the
 issue, or [the other plan it follows](#a-plan-that-already-works-on-the-issue-3851), has ended,
 a plan on the issue passed with its pull requests merged, and main's latest run of the workflow
 passed, the boss's next look resolves the issue (a plan it follows counts even when nothing
