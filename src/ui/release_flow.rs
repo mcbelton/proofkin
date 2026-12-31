@@ -20,6 +20,7 @@ use crate::agent::{PeerInfo, UpgradeActivity, UpgradeWait, WorkKind};
 use crate::github::{Repo, RepoStore};
 use crate::plan::ReleaseBump;
 use crate::plan_draft::Ask;
+use crate::protocol::MachineInfo;
 use crate::repo_lessons::release_auto::{Settings, check_repo};
 pub(super) use crate::repo_lessons::release_flow::VIA;
 use crate::repo_lessons::release_flow::agents::{self, Seen, Stands};
@@ -122,12 +123,7 @@ impl Boss for Hands {
             return Vec::new();
         };
         let peers = agent.peers();
-        let mut here = HashSet::from([own.clone()]);
-        // In WSL, the boss's machine goes by its Windows host's ID.
-        here.extend(peers.iter().filter_map(|peer| {
-            let machine = peer.machine.as_ref()?;
-            (machine.joined_from.as_ref() == Some(&own)).then(|| machine.id.clone())
-        }));
+        let here = own_machine(agent, own, &peers);
         // A boss in WSL can't tell its Windows host's ID once no agent beside it is connected.
         let was_here = |id: &iroh::EndpointId| {
             tracked.contains(&id.to_string().as_str())
@@ -151,13 +147,7 @@ impl Boss for Hands {
         }
         for peer in &peers {
             let on_it = match &peer.machine {
-                Some(machine) => {
-                    here.contains(&machine.id)
-                        || machine
-                            .joined_from
-                            .as_ref()
-                            .is_some_and(|id| here.contains(id))
-                }
+                Some(machine) => is_on(machine, &here),
                 None => was_here(&peer.id),
             };
             if on_it {
@@ -166,6 +156,7 @@ impl Boss for Hands {
                     asked: agent.peer_upgrade_status(peer.id),
                     wait: waits.get(&peer.id),
                     allowed: agent.peer_can_upgrade(peer.id),
+                    branch: agent.upgrade_waits_for(&peer.name),
                     last: last_activity(&activity, &peer.name, version, since_ms),
                 };
                 seen.push(Seen {
@@ -179,8 +170,22 @@ impl Boss for Hands {
         seen
     }
 
+    /// The agent may have connected again from another machine since the boss last looked. So the
+    /// boss reads again where it runs, and asks it only on the connection it read that for.
     fn upgrade_agent(&self, id: &str) -> Result<()> {
-        self.0.agent.request_peer_upgrade(id)
+        let agent = &self.0.agent;
+        let id: iroh::EndpointId = id.parse()?;
+        let connection = agent.connection_to(&id).context("it is not connected")?;
+        let own = agent.machine_id().context("the boss has no machine ID")?;
+        let peers = agent.peers();
+        let peer = peers.iter().find(|peer| peer.id == id);
+        let peer = peer.context("it is not connected")?;
+        let machine = peer.machine.as_ref().context(NO_MACHINE)?;
+        ensure!(
+            is_on(machine, &own_machine(agent, own, &peers)),
+            "it runs on another machine now"
+        );
+        agent.request_release_upgrade(&id, connection)
     }
 
     fn admit_draft(&self) -> Option<Box<dyn Send>> {
@@ -256,12 +261,32 @@ impl Boss for Hands {
     }
 }
 
+const NO_MACHINE: &str = "it hasn't said which machine it runs on, so the boss doesn't ask it";
+
+/// The IDs that the machine of the boss, `own`, goes by: in WSL, also its Windows host's.
+fn own_machine(agent: &crate::Agent, own: String, peers: &[PeerInfo]) -> HashSet<String> {
+    let joined = peers.iter().filter_map(|peer| {
+        let machine = peer.machine.as_ref()?;
+        (machine.joined_from.as_ref() == Some(&own)).then(|| machine.id.clone())
+    });
+    let mut here: HashSet<String> = joined.chain(agent.host_machine_id()).collect();
+    here.insert(own);
+    here
+}
+
+fn is_on(machine: &MachineInfo, here: &HashSet<String>) -> bool {
+    let joined = machine.joined_from.as_ref();
+    here.contains(&machine.id) || joined.is_some_and(|id| here.contains(id))
+}
+
 /// What the boss knows of a connected peer's upgrade to its own version.
 struct Known<'a> {
     boss: &'a str,
     asked: Option<&'static str>,
     wait: Option<&'a UpgradeWait>,
     allowed: bool,
+    /// What a plan's step has to do first with a branch the peer holds.
+    branch: Option<String>,
     last: Option<&'a UpgradeActivity>,
 }
 
@@ -297,7 +322,16 @@ impl Known<'_> {
                 self.boss
             ));
         }
+        if peer.machine.is_none() {
+            return Stands::OnHold(NO_MACHINE.to_owned());
+        }
+        if let Some(waits_for) = &self.branch {
+            return Stands::OnHold(format!("the boss asks it once {waits_for}"));
+        }
         match self.last {
+            Some(last) if last.warn && missed(&last.text, &peer.name) => Stands::Free,
+            // Another process is upgrading its install, which is soon over.
+            Some(last) if last.warn && last.text.ends_with(upgrade::INSTALL_BUSY) => Stands::Free,
             Some(last) if last.warn => Stands::Refused {
                 why: last.text.clone(),
                 at_ms: last.at.try_into().unwrap_or(u64::MAX),
@@ -307,6 +341,13 @@ impl Known<'_> {
             _ => Stands::Free,
         }
     }
+}
+
+/// Whether the upgrade feed's warning says that the request didn't reach `name` or got no
+/// answer, as when it disconnected just then: it refused nothing.
+fn missed(text: &str, name: &str) -> bool {
+    let unanswered = |rest: &str| rest.starts_with(" didn't answer the upgrade request");
+    text.starts_with("Could not ask ") || text.strip_prefix(name).is_some_and(unanswered)
 }
 
 /// The last thing the upgrade feed says of `name`, if it is about this release.
@@ -655,14 +696,11 @@ mod tests {
         server.stopped().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn only_the_agents_of_the_boss_s_machine_that_allow_it_are_to_be_asked() {
-        const OLD: &str = "0.40.0";
-        const NEW: &str = "0.41.0";
-        let root = tempfile::tempdir().unwrap();
-        let profile = Profile::open_in(root.path(), "boss").unwrap();
-        profile.save().unwrap();
-        let grant = |name: &str, id, can_upgrade| crate::TrustedPeer {
+    const OLD: &str = "0.40.0";
+    const NEW: &str = "0.41.0";
+
+    fn grant(name: &str, id: iroh::EndpointId, can_upgrade: bool) -> crate::TrustedPeer {
+        crate::TrustedPeer {
             name: name.into(),
             id,
             addrs: Default::default(),
@@ -677,16 +715,32 @@ mod tests {
             own: false,
             github: None,
             agents: Vec::new(),
-        };
+        }
+    }
+
+    /// An agent whose Proofkin home, and so its machine, is `home`.
+    fn config(
+        name: &str,
+        key: iroh::SecretKey,
+        home: std::path::PathBuf,
+        version: &str,
+    ) -> AgentConfig {
+        std::fs::create_dir_all(&home).unwrap();
+        let mut config = AgentConfig::new(name, key);
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.machine_home = Some(home);
+        config.version = version.into();
+        config
+    }
+
+    #[tokio::test]
+    async fn only_the_agents_of_the_boss_s_machine_that_allow_it_are_to_be_asked() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        profile.save().unwrap();
         let config = |name: &str, key, home: &str, version: &str| {
-            let home = root.path().join(home);
-            std::fs::create_dir_all(&home).unwrap();
-            let mut config = AgentConfig::new(name, key);
-            config.network = Network::Local;
-            config.bind = Some("127.0.0.1:0".parse().unwrap());
-            config.machine_home = Some(home);
-            config.version = version.into();
-            config
+            config(name, key, root.path().join(home), version)
         };
         let mut boss = config("boss", profile.identity().unwrap(), "here", NEW);
         let mut workers = Vec::new();
@@ -695,8 +749,12 @@ mod tests {
             ("app", "here", true),
             ("app-2", "here", false),
             ("far", "elsewhere", true),
+            ("quiet", "here", true),
         ] {
             let mut worker = config(name, iroh::SecretKey::generate(), home, OLD);
+            if name == "quiet" {
+                worker.machine_home = None; // It reports no machine.
+            }
             boss.trust
                 .allow(grant(name, worker.secret_key.public(), false));
             worker
@@ -744,7 +802,10 @@ mod tests {
             }
             panic!("{what}: {:?}", look());
         };
-        let everyone = || agent.peers().iter().filter(|p| p.machine.is_some()).count() == 3;
+        let everyone = || {
+            let peers = agent.peers();
+            peers.len() == 4 && peers.iter().filter(|p| p.machine.is_some()).count() == 3
+        };
         let seen = until("app may be asked", &|seen| {
             everyone() && seen.len() == 2 && seen[0].1 == Stands::Free
         })
@@ -755,8 +816,78 @@ mod tests {
         };
         assert!(why.contains("proofkin peers upgrades boss on"), "{why}");
 
+        // A request it missed is no refusal, so it may be asked again soon.
+        let app = agent.peers().into_iter().find(|p| p.name == "app").unwrap();
+        for (text, refused) in [
+            (
+                "app didn't answer the upgrade request: run `proofkin --upgrade` on it",
+                false,
+            ),
+            (
+                "Could not ask app again to upgrade to v0.41.0: app is not connected",
+                false,
+            ),
+            ("app refused the upgrade to v0.41.0: it is pinned", true),
+            (
+                "app refused the upgrade to v0.41.0: /bin/proofkin is being upgraded by another \
+                 proofkin process; try again",
+                false,
+            ),
+            (
+                "Stopped asking app to upgrade to v0.41.0: another proofkin process was still \
+                 upgrading its install after 3 retries",
+                true,
+            ),
+        ] {
+            let feed = [UpgradeActivity {
+                sequence: 1,
+                at: 1,
+                warn: true,
+                text: text.to_owned(),
+            }];
+            let last = last_activity(&feed, "app", NEW.parse().unwrap(), 0);
+            assert!(last.is_some(), "{text}");
+            let known = Known {
+                boss: "boss",
+                asked: None,
+                wait: None,
+                allowed: true,
+                branch: None,
+                last,
+            };
+            let stands = known.stands(&app);
+            assert_eq!(matches!(stands, Stands::Refused { .. }), refused, "{text}");
+            assert_eq!(stands == Stands::Free, !refused, "{text}");
+        }
+
+        // Where an agent runs is read again as it is asked: one that is on another machine by
+        // then, or hasn't said where it is, isn't asked.
+        let [far, quiet] = [2, 3].map(|at| workers[at].0.id().to_string());
+        let why = hands.upgrade_agent(&far).unwrap_err().to_string();
+        assert_eq!(why, "it runs on another machine now");
+        let why = hands.upgrade_agent(&quiet).unwrap_err().to_string();
+        assert_eq!(why, NO_MACHINE);
+        let seen = hands.machine_agents(NEW.parse().unwrap(), 0, &[&quiet]);
+        let seen = seen.into_iter().find(|seen| seen.id == quiet).unwrap();
+        assert_eq!(seen.stands, Stands::OnHold(NO_MACHINE.to_owned()));
+        assert!(agent.upgrade_activity().is_empty(), "nobody was asked");
+
+        // Nor is one that holds a branch a plan's step is about to take, until it has.
+        let app = workers[0].0.id().to_string();
+        let branches = agent.branch_holds(Some(4));
+        branches.set(vec![crate::agent::BranchHold {
+            peer: "app".into(),
+            step: "ship".into(),
+            source: "review".into(),
+        }]);
+        assert!(hands.upgrade_agent(&app).is_err());
+        assert!(matches!(&look()[0].1, Stands::OnHold(why) if why.contains("step ship of plan 4")));
+        drop(branches);
+        assert_eq!(look()[0].1, Stands::Free);
+        assert!(agent.upgrade_activity().is_empty(), "nor was app");
+
         // It has no install to upgrade here, so it refuses, and says so.
-        hands.upgrade_agent(&workers[0].0.id().to_string()).unwrap();
+        hands.upgrade_agent(&app).unwrap();
         let seen = until("app refuses", &|seen| {
             matches!(seen[0].1, Stands::Refused { .. })
         })
@@ -776,7 +907,6 @@ mod tests {
 
         // One that the release follows stays listed while it is away, whatever the boss can
         // still tell of its machine. Connected, it goes by where it says it runs.
-        let far = workers[2].0.id().to_string();
         let followed = || {
             let seen = hands.machine_agents(NEW.parse().unwrap(), 0, &[&far]);
             seen.into_iter().find(|seen| seen.id == far)
@@ -791,6 +921,83 @@ mod tests {
         }
         assert!(matches!(followed().unwrap().stands, Stands::Away(_)));
         assert!(look().iter().all(|(name, _)| name != "far"));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+        for (worker, _) in workers {
+            worker.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_boss_in_wsl_finds_the_windows_agents_of_its_machine_without_another_wsl_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let home = |name: &str| root.path().join(name);
+        let mut boss = config("boss", profile.identity().unwrap(), home("wsl"), NEW);
+        // What the boss reads of its Windows as it starts, where it registers as a guest.
+        let (host, guests) = (
+            uuid::Uuid::new_v4().to_string(),
+            home("windows").join(crate::machine_link::GUESTS),
+        );
+        std::fs::create_dir_all(&guests).unwrap();
+        std::fs::write(home("windows").join("machine-id"), &host).unwrap();
+        let link = crate::machine_link::HostLink {
+            id: host,
+            registration: guests.join(boss.secret_key.public().to_string()),
+        };
+        link.renew().unwrap();
+        boss.machine_host = Some(link);
+        let mut workers = Vec::new();
+        for (name, on) in [("win", "windows"), ("far", "elsewhere")] {
+            let mut worker = config(name, iroh::SecretKey::generate(), home(on), OLD);
+            boss.trust
+                .allow(grant(name, worker.secret_key.public(), false));
+            worker
+                .trust
+                .allow(grant("boss", boss.secret_key.public(), true));
+            workers.push(Agent::bind(worker).await.unwrap());
+        }
+        let (agent, events) = Agent::bind(boss).await.unwrap();
+        let server = crate::ui::start(
+            agent.clone(),
+            events,
+            UiInfo {
+                profile,
+                network: Network::Local,
+                serving: false,
+                access: Access::Full,
+                workspace: root.path().to_path_buf(),
+                providers: Vec::new(),
+                accounts: Vec::new(),
+                workers: None,
+            },
+            None,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        for (worker, _) in &workers {
+            agent.connect(worker.addr()).await.unwrap();
+        }
+        let hands = Hands(server.shared.clone());
+        let look = || {
+            let seen = hands.machine_agents(NEW.parse().unwrap(), 0, &[]);
+            let stands = seen.into_iter().map(|seen| (seen.name, seen.stands));
+            stands.collect::<Vec<_>>()
+        };
+        let expected = [("win".to_owned(), Stands::Free)];
+        for _ in 0..600 {
+            let reported = agent.peers().iter().filter(|p| p.machine.is_some()).count();
+            if reported == 2 && look() == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(look(), expected);
+        let ids = [0, 1].map(|at: usize| workers[at].0.id().to_string());
+        hands.upgrade_agent(&ids[0]).unwrap();
+        hands.upgrade_agent(&ids[1]).unwrap_err();
         agent.shutdown().await;
         server.stopped().await.unwrap();
         for (worker, _) in workers {

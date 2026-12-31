@@ -58,6 +58,16 @@ fn is_of(run: &Value, name: &str) -> bool {
         || path.rsplit('/').next() == Some(name)
 }
 
+/// Whether the owner's `name` means the run's workflow: also its file's name without the
+/// extension, as GitHub gives a workflow's `run-name` as the run's name.
+fn is_named(run: &Value, name: &str) -> bool {
+    let stem = file(run).rsplit('/').next().and_then(|file| {
+        file.strip_suffix(".yml")
+            .or_else(|| file.strip_suffix(".yaml"))
+    });
+    is_of(run, name) || stem == Some(name)
+}
+
 fn workflow<'a>(runs: &'a [Value], name: &str) -> Option<&'a Value> {
     runs.iter()
         .filter(|run| is_of(run, name))
@@ -75,7 +85,7 @@ fn named<'a>(runs: &'a [Value], name: &str) -> Vec<&'a Value> {
         )
     };
     let mut latest: BTreeMap<&str, &Value> = BTreeMap::new();
-    for run in runs.iter().filter(|run| is_of(run, name)) {
+    for run in runs.iter().filter(|run| is_named(run, name)) {
         let kept = latest.entry(file(run)).or_insert(run);
         if began(run) > began(kept) {
             *kept = run;

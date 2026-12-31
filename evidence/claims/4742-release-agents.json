@@ -3,7 +3,7 @@
     {
       "id": "RELEASE-AGENTS-UPGRADED-ONCE-4742",
       "area": "evidence",
-      "claim": "Once the boss runs the version it released, it asks each other agent on its machine that lets it to upgrade to that version. It saves each ask first, so a restart in between repeats no ask, tag, publication or upgrade of the boss. It doesn't ask an agent on another machine, or one whose owner doesn't let the boss upgrade it. An agent it follows stays listed while it is away. One that refused is asked again only after six hours. The release's status says how each upgrade stands.",
+      "claim": "Once the boss runs the version it released, it asks each other agent on its machine that lets it to upgrade to that version. It saves each ask first, so a restart in between repeats no ask, tag, publication or upgrade of the boss. It doesn't ask an agent on another machine, or one whose owner doesn't let the boss upgrade it. An agent it follows stays listed while it is away. One that refused is asked again only after six hours, and one that missed the request or didn't answer it after about a minute. The release's status says how each upgrade stands.",
       "tests": [
         "lib::repo_lessons::release_flow::each_agent_of_the_machine_is_asked_once_also_when_the_boss_restarts_in_between",
         "lib::repo_lessons::release_flow::an_agent_that_refused_or_could_not_be_asked_says_why_and_is_asked_again_later",

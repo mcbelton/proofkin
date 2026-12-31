@@ -39,10 +39,10 @@ fn shows(release: &Value, title: &str, notes: &str) -> bool {
     release["draft"] == false
         && release["prerelease"] == false
         && release["name"] == title
-        // GitHub may answer with other line endings.
+        // GitHub may answer with other line endings, or without the blank end of the notes.
         && release["body"]
             .as_str()
-            .is_some_and(|text| text.lines().eq(notes.lines()))
+            .is_some_and(|text| text.trim_end().lines().eq(notes.trim_end().lines()))
 }
 
 /// Every commit `sha` has that `since` doesn't.
@@ -604,9 +604,19 @@ mod tests {
         boss.prepare("v1.2.3", "The last one's");
         assert_eq!(boss.tag(&github(pulls)).await.unwrap(), written);
 
-        let text = "# Faster\n\n<b>As written</b> by @me: #8, #17\n";
-        boss.prepare("v1.2.4", text);
-        assert_eq!(boss.tag(&github(pulls)).await.unwrap(), text);
+        for end in ["\n", "", "  \n\n \n"] {
+            let text = format!("# Faster\n\n<b>As written</b> by @me: #8, #17{end}");
+            boss.prepare("v1.2.4", &text);
+            assert_eq!(boss.tag(&github(pulls)).await.unwrap(), text);
+            // GitHub may leave out the blank end, but no word.
+            let shown = |body: &str| {
+                let release =
+                    json!({"name":"v1.2.4", "body":body, "draft":false, "prerelease":false});
+                shows(&release, "v1.2.4", &text)
+            };
+            assert!(shown(&text) && shown(text.trim_end()), "{text:?}");
+            assert!(!shown(text.trim_end().trim_end_matches("17")), "{text:?}");
+        }
     }
 
     #[tokio::test]

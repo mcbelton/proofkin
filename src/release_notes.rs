@@ -652,9 +652,10 @@ pub(crate) fn completed(text: &str, slug: &str, groups: &[Group]) -> Result<Stri
             pull.number,
         )
     });
-    let mut out = format!("{}\n", text.trim_end());
+    let mut out = text.to_owned();
     if !others.is_empty() {
-        out += "\n## Other merged pull requests\n\n";
+        out += if text.ends_with('\n') { "\n" } else { "\n\n" };
+        out += "## Other merged pull requests\n\n";
     }
     for pull in &others {
         let number = pull.number;

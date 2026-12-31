@@ -1905,9 +1905,14 @@ async fn a_peers_message_or_a_plan_cannot_lift_the_refusal() {
     assert!(!Settings::read(&p, &repo).unwrap().enabled);
 }
 
-/// A run of `name` that GitHub lists for the merge commit on main, as a push started it.
+/// A run of `name`'s file that GitHub lists for the merge commit on main, as a push started it.
+/// `windows.yml` sets a `run-name`, which GitHub gives as the run's name.
 fn run_of(name: &str, id: u64, status: &str, conclusion: Option<&str>) -> Value {
-    json!({"name":name, "path":format!(".github/workflows/{name}.yml"), "head_branch":"main",
+    let title = match name {
+        "windows" => "Windows tests: main",
+        name => name,
+    };
+    json!({"name":title, "path":format!(".github/workflows/{name}.yml"), "head_branch":"main",
         "head_sha":SHA, "event":"push", "id":id, "run_attempt":1, "check_suite_id":id,
         "run_started_at":format!("2026-01-05T00:00:{id:02}Z"),
         "status":status, "conclusion":conclusion})

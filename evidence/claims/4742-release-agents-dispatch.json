@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-AGENTS-MACHINE-AT-DISPATCH-4742",
+      "area": "evidence",
+      "claim": "Right before a release asks an agent to upgrade, the boss reads again where the agent runs, and sends the request only on the connection it read that for. An agent that is on another machine by then, or hasn't said which machine it runs on, isn't asked.",
+      "tests": [
+        "lib::ui::release_flow::only_the_agents_of_the_boss_s_machine_that_allow_it_are_to_be_asked",
+        "lib::agent::upgrade_holds::a_releases_request_goes_at_once_on_the_connection_it_looked_at_or_not_at_all"
+      ]
+    },
+    {
+      "id": "RELEASE-AGENTS-NO-LATER-REQUEST-4742",
+      "area": "evidence",
+      "claim": "A release's request to upgrade is sent at once or not at all. It isn't kept for later while a plan's step is about to take a branch the agent holds, and the boss doesn't repeat it by itself, also after a restart, when the agent's install was busy. The release asks again itself.",
+      "tests": [
+        "lib::agent::upgrade_holds::a_releases_request_goes_at_once_on_the_connection_it_looked_at_or_not_at_all",
+        "lib::agent::peer_upgrade::a_releases_request_is_not_retried_without_the_release"
+      ]
+    },
+    {
+      "id": "RELEASE-AGENTS-WSL-BOSS-4742",
+      "area": "evidence",
+      "claim": "A boss in WSL counts the agents on its Windows as agents of its machine once one of them confirms it as a guest, also when no other agent in WSL is connected. A Windows that doesn't name the boss as its guest doesn't count.",
+      "tests": [
+        "lib::machine_link::a_boss_in_wsl_is_on_its_hosts_machine_only_while_the_host_names_it",
+        "lib::ui::release_flow::a_boss_in_wsl_finds_the_windows_agents_of_its_machine_without_another_wsl_agent"
+      ]
+    }
+  ]
+}

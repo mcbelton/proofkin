@@ -274,8 +274,9 @@ proofkin release notes clear --repo acme/shop --version v1.2.4 --profile boss
   must be UTF-8 text that isn't empty, of at most 100,000 characters.
 - **Only that version uses them.** The flow raises the patch number, so after `v1.2.3` prepare
   `v1.2.4`. A release of any other version gets the notes the flow writes.
-- **They are published as written**, then **Other merged pull requests** lists each pull request
-  of the release that they don't name, with its title, number and link. `#12`, `acme/shop#12` and
+- **They are published as written**, with their blank space. If they don't name every pull request
+  of the release, **Other merged pull requests** follows and lists each other one, with its title,
+  number and link. `#12`, `acme/shop#12` and
   a link to the pull request each name it; `#123` doesn't name #12. The version bump's own pull
   request is listed too, unless you name it.
 - **Nothing incomplete is published.** If the boss can't read all the merged pull requests or your
@@ -367,12 +368,19 @@ for these agents: they hold up neither the backlog's set nor the next release.
 - **Each agent's own settings decide.** The boss asks only an agent that lets it, with
   `proofkin peers upgrades <boss> on` on that agent. The agent finishes its running tasks
   first and keeps to its own upgrade pin.
+- **Only agents on this machine are asked.** The boss reads where an agent runs again right
+  before it asks, and asks it only on that connection. One that hasn't said which machine it
+  runs on isn't asked. A boss in WSL finds the agents on its Windows while one of them is
+  connected and confirms it.
 - **An agent that can't upgrade yet follows later.** A busy one upgrades once it is idle. The
-  boss asks an away one when it is back, and one that refused again after six hours.
+  boss asks an away one when it is back. It asks one that missed the request or didn't answer
+  it again after about a minute, and one that refused after six hours. One whose install
+  another process is upgrading is also asked again after about a minute, and one that holds a
+  branch that a plan's step is about to take once the step has it.
 - **It asks once.** The boss saves each request before it sends it, so a restart doesn't
   repeat it.
 - **Turning releases off stops it.** The boss reads its permission to release again before each
-  agent. Once that is gone, it asks no further agent. A request that an agent already took isn't
+  request, also when it asks an agent again. Once that is gone, it asks no further agent. A request that an agent already took isn't
   withdrawn.
 
 `proofkin release auto` and [the release card](#the-release-card) show each agent's upgrade.
