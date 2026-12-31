@@ -14,7 +14,7 @@
     {
       "id": "CHANGED-ESTIMATE-WITHOUT-TIMES-4668",
       "area": "checks",
-      "claim": "In check changed's estimate, a test with no recorded time counts as the median of its binary's tests. With no such times, the time of this worker's last changed that ran the same binaries counts. With neither, the tests run, however many they are, and their times are recorded (issue #4668).",
+      "claim": "In check changed's estimate, a test with no recorded time counts as the median of its binary's tests. With no such times, the time of this worker's last changed that ran the same binaries, and didn't end with a failed test, counts. With neither, the tests run, however many they are, and their times are recorded (issue #4668).",
       "tests": [
         "lib::changed_tests::a_test_with_no_recorded_time_counts_as_its_binarys_median",
         "lib::changed_tests::with_no_test_times_the_last_changed_run_of_the_same_binaries_counts",
@@ -25,7 +25,7 @@
     {
       "id": "CHANGED-STOPPED-SELECTION-LEFT-TO-CI-4668",
       "area": "checks",
-      "claim": "When the time limit stopped the last run of a selection of check changed on this worker, the next run of the same tests is left to the pull request's CI, even if the tests that finished were quick or the output didn't say which binaries ran. Other tests of the same binaries still run, and so do these once each has finished in a later run (issue #4668).",
+      "claim": "When the time limit stopped the last run of a selection of check changed on this worker after over 10 minutes, the next run of the same tests is left to the pull request's CI, even if the tests that finished were quick or the output didn't say which binaries ran. Other tests of the same binaries still run, and so do these once each has passed in a later run, or when a limit of at most 10 minutes stopped them (issue #4668).",
       "tests": [
         "lib::changed_tests::a_selection_whose_last_run_the_limit_stopped_is_left_to_ci",
         "lib::changed_tests::a_stopped_selection_is_recorded_even_when_its_output_cannot_be_read",

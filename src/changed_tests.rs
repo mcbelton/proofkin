@@ -26,7 +26,7 @@
 //! folder's whole suite ([`TestOutput`]), which the worker keeps ([`TestTimes`], issue #4668).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -60,6 +60,20 @@ pub const LEAVE_OVER: Duration = Duration::from_secs(10 * 60);
 pub const LEFT_TO_CI: &str = "left to CI: changed selects ";
 /// How the check's output starts when the change has no test for it to run.
 const NOTHING_TO_RUN: &str = "Nothing to run: ";
+/// How the check's output starts when a merge of the base left it no test to run.
+const RAN_NO_TEST: &str = "Ran no test: ";
+/// How the check says that it selected only from what a merge of the base changed.
+const SELECTED_AFTER_MERGE: &str = "Selected only what the merge of the base changed since ";
+/// The files besides Rust code that say how the tests are built, their dependencies and the
+/// toolchain, as CODEOWNERS-style patterns.
+const BUILT_BY: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    ".cargo",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+];
 
 /// A Cargo target whose tests the check runs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -166,8 +180,9 @@ pub struct Choice {
 /// The tests check changed selects for `changes` in the step's folder `dir` ([`select`]), and
 /// whether it leaves them to the pull request's CI. Only with `ci`, where the step's work goes
 /// to a pull request whose CI runs the folder's tests: when the time limit stopped the last run
-/// of the same tests on this worker, or when it estimates them at over [`LEAVE_OVER`] on the
-/// clock ([`estimate`]). With no recorded time to estimate from, they run, which records them.
+/// of the same tests on this worker after over [`LEAVE_OVER`], or when it estimates them at over
+/// that on the clock ([`estimate`]). With no recorded time to estimate from, they run, which
+/// records them.
 pub fn choose(dir: &Path, changes: &[FileChange], ci: Option<&PullRequestCi>) -> Choice {
     choice_of(dir, select(dir, changes), ci)
 }
@@ -205,7 +220,7 @@ fn too_many(dir: &Path, selected: &[Selected], ci: &PullRequestCi) -> Option<Str
             longest_of(run, &binaries)
         )
     } else {
-        let estimate = estimate(&binaries, ci)
+        let estimate = estimate(dir, &binaries, ci)
             .filter(|estimate| u128::from(estimate.millis) > LEAVE_OVER.as_millis())?;
         format!(
             "an estimated {} on this worker from its recorded {}, over {} min",
@@ -284,9 +299,89 @@ fn root_files(dir: &Path, unit: &Unit) -> Vec<String> {
     files
 }
 
-/// The last run of exactly the tests `selected`, of `binaries`, when the time limit stopped it:
-/// they take at least that long, however short the times of those that finished. None once each
-/// of them has finished in a later run, whose times then say how long they take.
+/// One binary of a [`Binaries`], by its root file, and which of the selected tests it runs.
+struct Program<'a> {
+    files: Vec<String>,
+    tests: BTreeSet<&'a str>,
+}
+
+/// The binaries of `binaries` that run any of its tests. `--bins` starts each program with the
+/// names of all the tests, so tests of the same name in two of them both run. The tests no
+/// program is known to hold count once, as of any of them.
+fn programs<'a>(dir: &Path, binaries: &Binaries<'a>, times: &TestTimes) -> Vec<Program<'a>> {
+    let mut rest = Program {
+        files: binaries.files.clone(),
+        tests: binaries.tests.iter().copied().collect(),
+    };
+    if binaries.files.len() < 2 {
+        return vec![rest];
+    }
+    let mut read = BTreeMap::new();
+    let mut programs = Vec::new();
+    for file in &binaries.files {
+        let recorded = times.binaries.get(file);
+        let tests: BTreeSet<&str> = binaries
+            .tests
+            .iter()
+            .copied()
+            .filter(|test| {
+                recorded.is_some_and(|binary| binary.tests.contains_key(*test))
+                    || holds(dir, &binaries.unit.package, file, test, &mut read)
+            })
+            .collect();
+        rest.tests.retain(|test| !tests.contains(test));
+        if !tests.is_empty() {
+            programs.push(Program {
+                files: vec![file.clone()],
+                tests,
+            });
+        }
+    }
+    if !rest.tests.is_empty() {
+        programs.push(rest);
+    }
+    programs
+}
+
+/// Whether the program of `package` with the root file `root` (a path in the step's folder
+/// `dir`) holds the test `name`: in that file, or in the file of one of its modules. `read`
+/// keeps the names of the tests in each file it reads.
+fn holds(
+    dir: &Path,
+    package: &str,
+    root: &str,
+    name: &str,
+    read: &mut BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let mut has = |file: String, test: &str| {
+        let tests = read.entry(file).or_insert_with_key(|file| {
+            let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+            let tests = test_functions(&text.replace('\r', ""));
+            tests.into_iter().map(|(name, _)| name).collect()
+        });
+        tests.contains(test)
+    };
+    if has(root.to_owned(), name) {
+        return true;
+    }
+    let Some(folder) = root.strip_suffix("/main.rs") else {
+        return false;
+    };
+    // In a package with a library, the modules beside `src/main.rs` are the library's.
+    if !folder.contains("src/bin/") && dir.join(package).join("src/lib.rs").is_file() {
+        return false;
+    }
+    name.match_indices("::").any(|(at, _)| {
+        let module = format!("{folder}/{}", name[..at].replace("::", "/"));
+        let test = &name[at + 2..];
+        has(format!("{module}.rs"), test) || has(format!("{module}/mod.rs"), test)
+    })
+}
+
+/// The last run of exactly the tests `selected`, of `binaries`, when the time limit stopped it
+/// after over [`LEAVE_OVER`]: they take at least that long, however short the times of those
+/// that finished. A shorter limit's stop doesn't say that they take over that. None once each
+/// of them has passed in a later run, whose times then say how long they take.
 fn stopped_run<'t>(
     binaries: &[Binaries],
     selected: &[Selected],
@@ -296,8 +391,8 @@ fn stopped_run<'t>(
     let last = times
         .runs
         .iter()
-        .rfind(|run| run.selection.as_ref() == Some(&id))
-        .filter(|run| run.at_least)?;
+        .rfind(|run| run.selection.as_ref() == Some(&id) && run.tells_time())
+        .filter(|run| run.at_least && u128::from(run.millis) > LEAVE_OVER.as_millis())?;
     let finished_since = binaries.iter().all(|binary| {
         binary.tests.iter().all(|test| {
             let mut recorded = binary.files.iter().filter_map(|f| times.binaries.get(f));
@@ -325,16 +420,23 @@ struct Estimate {
     from: String,
 }
 
-/// How long the tests of `binaries` take on the clock, from the times recorded on this worker.
-/// `cargo test` runs the binaries one after another, so their times add up; the tests of each
-/// run at the same time ([`on_the_clock`]). A test takes the median of its recorded times, and
-/// one with none its binary's median. When a binary has no test times, the last run of
-/// `changed` that ran the same binaries counts, if it took longer than the others' tests.
-/// None when neither says anything.
-fn estimate(binaries: &[Binaries], ci: &PullRequestCi) -> Option<Estimate> {
-    let known: Vec<(&Binaries, Option<u64>)> = binaries
+/// How long the tests of `binaries`, in the step's folder `dir`, take on the clock, from the
+/// times recorded on this worker. `cargo test` runs the binaries, and each of a package's
+/// programs, one after another, so their times add up; the tests of each run at the same time
+/// ([`on_the_clock`]). A test takes the median of its last recorded times, and one with none
+/// its binary's median. When a binary has no test times, the last run of `changed` that ran the
+/// same binaries, and didn't end with a failed test, counts, if it took longer than the others'
+/// tests. None when neither says anything.
+fn estimate(dir: &Path, binaries: &[Binaries], ci: &PullRequestCi) -> Option<Estimate> {
+    let known: Vec<(Program, Option<u64>)> = binaries
         .iter()
-        .map(|binary| (binary, binary_estimate(binary, ci)))
+        .flat_map(|of| {
+            let programs = programs(dir, of, &ci.times).into_iter();
+            programs.map(move |program| {
+                let millis = program_estimate(of, &program, ci);
+                (program, millis)
+            })
+        })
         .collect();
     let millis = known
         .iter()
@@ -345,6 +447,7 @@ fn estimate(binaries: &[Binaries], ci: &PullRequestCi) -> Option<Estimate> {
         files.sort_unstable();
         let same = |run: &&CheckTime| {
             run.check == CHANGED
+                && run.tells_time()
                 && !files.is_empty()
                 && run.binaries.iter().eq(files.iter().copied())
         };
@@ -384,25 +487,22 @@ fn longest_of(run: &CheckTime, binaries: &[Binaries]) -> String {
     }
 }
 
-/// How long the tests of `binary` take on the clock, from the times recorded of its tests;
-/// none when it has none.
-fn binary_estimate(binary: &Binaries, ci: &PullRequestCi) -> Option<u64> {
-    use crate::check_history::median;
-    let recorded: BTreeMap<&str, u64> = binary
+/// How long the tests of `program`, of `binaries`, take on the clock, from the times recorded
+/// of its tests; none when it has none.
+fn program_estimate(binaries: &Binaries, program: &Program, ci: &PullRequestCi) -> Option<u64> {
+    let recorded: BTreeMap<&str, u64> = program
         .files
         .iter()
         .filter_map(|file| ci.times.binaries.get(file))
         .flat_map(|times| &times.tests)
-        .filter_map(|(name, time)| {
-            let millis = median(&time.millis).or_else(|| median(&time.within))?;
-            Some((name.as_str(), millis))
-        })
+        .filter_map(|(name, time)| Some((name.as_str(), time.typical_millis()?)))
         .collect();
     let all: Vec<u64> = recorded.values().copied().collect();
-    let typical = median(&all)?;
+    let typical = crate::check_history::median(&all)?;
     // Each command of `commands` starts the binary again, once the one before has ended.
     let mut total = 0u64;
-    for mut names in batches(binary.unit, &binary.tests, true) {
+    for mut names in batches(binaries.unit, &binaries.tests, true) {
+        names.retain(|name| program.tests.contains(name));
         // The harness starts them by name.
         names.sort_unstable();
         let times = names
@@ -758,7 +858,8 @@ fn select_after_merge(dir: &Path, changes: &[FileChange], merged: &[FileChange])
 
 /// What merging commit `base` into commit `passed` changed in the step's folder `dir`, if the
 /// checkout is just that: Git's own merge of the two, with no conflict, edit or new file.
-/// None if it isn't, or if Git can't tell.
+/// None if it isn't, or if Git can't tell; nor when the merge changed what builds the tests
+/// ([`BUILT_BY`]) anywhere in the repository, which can break any of the change's tests.
 async fn merged_since(dir: &Path, passed: &str, base: &str) -> Option<Vec<FileChange>> {
     let merge = ["merge-tree", "--write-tree", "--no-messages", passed, base];
     let tree = git(dir, &merge).await.ok()?;
@@ -783,7 +884,27 @@ async fn merged_since(dir: &Path, passed: &str, base: &str) -> Option<Vec<FileCh
             return None;
         }
     }
+    let files = crate::check_scope::changed_files(dir, passed).await.ok()?;
+    let builds = |file: &String| {
+        let mut patterns = BUILT_BY.iter();
+        patterns.any(|pattern| crate::pulls::approvals::path_matches(pattern, file))
+    };
+    if files.iter().any(builds) {
+        return None;
+    }
     changes(dir, passed).await.ok()
+}
+
+/// What a check changed of `results` says of a merge of the base it ran after: that it ran no
+/// test, or only those of what the merge changed. None when none says so.
+pub(crate) fn after_merge_note(results: &[CheckResult]) -> Option<String> {
+    let lines: Vec<&str> = results
+        .iter()
+        .filter(|result| result.name == CHANGED)
+        .flat_map(|result| result.output.lines())
+        .filter(|line| line.starts_with(RAN_NO_TEST) || line.starts_with(SELECTED_AFTER_MERGE))
+        .collect();
+    (!lines.is_empty()).then(|| format!("Check changed: {}", lines.join(" ")))
 }
 
 /// Whether `result` is a pass of check changed on tests it selected: not a failed or stopped
@@ -994,11 +1115,14 @@ pub(crate) struct TestOutput {
     harnesses: Vec<Harness>,
     /// When `cargo test` went on to the documentation's tests, which no binary holds.
     docs: Option<Instant>,
-    /// The tests' own times, by nextest's binary id.
-    nextest: BTreeMap<String, BTreeMap<String, u64>>,
+    /// The tests nextest named, by its binary id, with their own times: none for a test that
+    /// didn't pass.
+    nextest: BTreeMap<String, BTreeMap<String, Option<u64>>>,
+    nextest_failed: bool,
     nextest_began: Option<Instant>,
-    /// When nextest ended a run of all the tests it started, and whether it skipped none.
-    nextest_ended: Option<(Instant, bool)>,
+    /// When nextest ended a run of all the tests it started, and how many tests there are, with
+    /// those it skipped, if it said.
+    nextest_ended: Option<(Instant, Option<usize>)>,
     /// In the output of the failed tests, which can hold any line.
     failures: bool,
     /// A harness's lines came inside another's: which said what isn't known.
@@ -1025,6 +1149,8 @@ struct Harness {
     tests: usize,
     /// The tests it named, and when each finished (none for an ignored one).
     named: BTreeMap<String, Option<Instant>>,
+    /// Those of them that failed.
+    failed: BTreeSet<String>,
     result: Option<HarnessResult>,
 }
 
@@ -1094,6 +1220,7 @@ impl TestOutput {
                 began: at,
                 tests: count,
                 named: BTreeMap::new(),
+                failed: BTreeSet::new(),
                 result: None,
             });
         } else if let Some((name, outcome)) = text
@@ -1103,6 +1230,9 @@ impl TestOutput {
             if let Some(harness) = open {
                 let name = name.strip_suffix(" - should panic").unwrap_or(name);
                 let finished = (!outcome.starts_with("ignored")).then_some(at);
+                if outcome.starts_with("FAILED") {
+                    harness.failed.insert(name.to_owned());
+                }
                 harness.named.insert(name.to_owned(), finished);
             }
         } else if let Some(ran) = text.strip_prefix("Running ") {
@@ -1138,41 +1268,53 @@ impl TestOutput {
         let rest = rest.trim_start();
         match status {
             "Summary" => {
-                let all = rest
+                let ran = rest
                     .split_once(' ')
-                    .is_some_and(|(ran, _)| ran.parse::<usize>().is_ok());
-                self.nextest_ended = all.then(|| (at, rest.ends_with(" 0 skipped")));
+                    .and_then(|(ran, _)| ran.parse::<usize>().ok());
+                let skipped = rest
+                    .rsplit_once(", ")
+                    .and_then(|(_, last)| last.strip_suffix(" skipped")?.parse::<usize>().ok());
+                self.nextest_ended =
+                    ran.map(|ran| (at, skipped.and_then(|skipped| ran.checked_add(skipped))));
             }
-            "PASS" | "FLAKY" | "LEAK" | "FAIL" => {
+            _ => {
+                let passed = matches!(status, "PASS" | "FLAKY" | "LEAK");
+                // Its time says how soon it failed or was stopped, not how long it takes.
+                let failed =
+                    matches!(status, "FAIL" | "TIMEOUT" | "ABORT") || status.starts_with("SIG");
+                if !passed && !failed && status != "SKIP" {
+                    return;
+                }
                 let rest = match rest.strip_prefix('(') {
                     Some(counted) => counted.split_once(')').map_or("", |(_, rest)| rest),
                     None => rest,
                 };
                 let words: Vec<&str> = rest.split_whitespace().collect();
-                if let ([binary, name], Some(millis)) = (words.as_slice(), seconds(time)) {
-                    self.nextest
-                        .entry((*binary).to_owned())
-                        .or_default()
-                        .insert((*name).to_owned(), millis);
+                let took = seconds(time).filter(|_| passed);
+                if let [binary, name] = words.as_slice()
+                    && took.is_some() == passed
+                {
+                    self.nextest_failed |= failed;
+                    let tests = self.nextest.entry((*binary).to_owned()).or_default();
+                    let known = tests.entry((*name).to_owned()).or_default();
+                    *known = took.or(*known);
                 }
             }
-            _ => {}
         }
     }
 
     /// The times the output said, of a run in the package in the folder `package` (None: in any
-    /// of the folder's). `stopped` is when the check's time limit stopped it, if it did.
-    /// `whole_suite`: it ran the whole suite, so that the tests nextest skipped are the ignored
-    /// ones. The harness ran `threads` tests at the same time.
+    /// of the folder's). `stopped` is when the check's time limit stopped it, if it did. The
+    /// harness ran `threads` tests at the same time.
     pub(crate) fn times(
         self,
         package: Option<&str>,
         stopped: Option<Instant>,
-        whole_suite: bool,
         threads: usize,
     ) -> Times {
         let mut times = Times {
             at_least: stopped.is_some(),
+            failed: self.nextest_failed || self.harnesses.iter().any(|h| !h.failed.is_empty()),
             ..Times::default()
         };
         let mut add = |source, time, all_named, tests| {
@@ -1187,12 +1329,14 @@ impl TestOutput {
                 .push((package.map(str::to_owned), source, run));
         };
         if let Some(began) = self.nextest_began {
+            // It doesn't name the tests it skips, nor say which binary holds them.
+            let named: usize = self.nextest.values().map(BTreeMap::len).sum();
             let all_named = self
                 .nextest_ended
-                .is_some_and(|(_, none_skipped)| none_skipped || whole_suite);
+                .is_some_and(|(_, tests)| tests == Some(named));
             for (binary, tests) in self.nextest {
                 let tests = tests.into_iter();
-                let tests = tests.map(|(name, millis)| (name, Some(Took::Itself(millis))));
+                let tests = tests.map(|(name, millis)| (name, millis.map(Took::Itself)));
                 add(Source::Nextest(binary), None, all_named, tests.collect());
             }
             match stopped.or(self.nextest_ended.map(|(at, _)| at)) {
@@ -1244,7 +1388,9 @@ impl TestOutput {
                 }
             };
             let whole = time.whole;
-            let tests = own_times(harness.named, started, threads, longest);
+            let mut tests = own_times(harness.named, started, threads, longest);
+            // How soon a test failed isn't how long it takes.
+            tests.extend(harness.failed.into_iter().map(|name| (name, None)));
             add(source, Some(time), whole, tests);
         }
         // Stopped in the documentation's tests, its binaries had all ended.
@@ -1376,6 +1522,8 @@ pub(crate) struct Times {
     /// How long the binaries ran on the clock.
     millis: u64,
     at_least: bool,
+    /// A test failed.
+    failed: bool,
     /// Some output didn't say which binaries ran, so `binaries` may leave some out.
     unread: bool,
     /// The tests of a run of check changed ([`selection_id`]).
@@ -1388,6 +1536,7 @@ impl Times {
     fn add(&mut self, more: Self) {
         self.millis = self.millis.saturating_add(more.millis);
         self.at_least |= more.at_least;
+        self.failed |= more.failed;
         self.unread |= more.unread;
         self.binaries.extend(more.binaries);
     }
@@ -1438,6 +1587,7 @@ impl Times {
             // None when it doesn't know them all: it is no run of just those it knows.
             binaries: if known { names } else { Vec::new() },
             at_least: self.at_least,
+            failed: self.failed,
             selection: self.selection,
             longest,
             ..CheckTime::default()
@@ -1567,25 +1717,6 @@ pub async fn times_folder(dir: &Path) -> String {
     format!("{}|{}", folder.display(), prefix.trim_end_matches('/'))
 }
 
-/// Whether the nextest command `command` runs the folder's whole suite: none of its options
-/// chooses tests.
-pub(crate) fn nextest_runs_all(command: &str) -> bool {
-    command.split_whitespace().skip(3).all(|word| {
-        matches!(
-            word,
-            "--workspace"
-                | "--all"
-                | "--all-targets"
-                | "--all-features"
-                | "--locked"
-                | "--offline"
-                | "--frozen"
-                | "--release"
-                | "--no-fail-fast"
-        )
-    })
-}
-
 /// The `cargo test` commands that run `names` of `unit`, each short enough for any shell:
 /// `--exact`, so a name runs only the test of that name.
 fn commands(unit: &Unit, names: &[&str], locked: bool) -> Vec<String> {
@@ -1635,7 +1766,8 @@ pub struct Start<'a> {
     pub repo: &'a Path,
     pub root: &'a Path,
     /// A commit whose change this check passed on, which `commit` may since have been merged
-    /// into: if that merge is all that is new, the check selects from what it changed.
+    /// into: if that merge is all that is new, the check selects from what it changed, where
+    /// the pull request's CI runs the other tests.
     pub passed: Option<&'a str>,
 }
 
@@ -1954,7 +2086,7 @@ async fn run_tests(
             let timed_out = timed_out(&result);
             if timed_out || result.stop_reason().is_none() {
                 let stopped = timed_out.then(|| began + left);
-                let mut times = output.times(Some(&unit.package), stopped, false, threads);
+                let mut times = output.times(Some(&unit.package), stopped, threads);
                 if let Some(stopped) = stopped.filter(|_| times.unread) {
                     times.millis = millis_between(began, stopped);
                 }
@@ -2001,8 +2133,8 @@ async fn run_tests(
 /// fails there as well doesn't fail the check, which names it. Passes, saying so, when there is
 /// nothing to run, and, with `ci` (the step's work goes to a pull request whose CI runs the
 /// folder's tests), when it leaves the tests to that CI (see [`choose`]). Where it passed on
-/// the same change before the base was merged in ([`Start::passed`]), it runs only the tests
-/// that merge affects, and says so.
+/// the same change before the base was merged in ([`Start::passed`]), it runs with `ci` only
+/// the tests that merge affects, and says so.
 pub(crate) async fn run(
     dir: &Path,
     start: Option<Start<'_>>,
@@ -2090,15 +2222,17 @@ async fn run_limited(
             return (done(false, output), Skipped::default());
         }
     };
-    let merged = match start.passed {
+    // Without that CI, nothing would run the tests this leaves out.
+    let passed = start.passed.filter(|_| ci);
+    let merged = match passed {
         Some(passed) => merged_since(dir, passed, start.commit).await,
         None => None,
     };
-    let since = start.passed.filter(|_| merged.is_some()).map(|passed| {
+    let since = passed.filter(|_| merged.is_some()).map(|passed| {
         let short: String = passed.chars().take(12).collect();
         format!(
-            "Selected only what the merge of the base changed since `{short}`, where this check \
-             passed on the same change; the pull request's CI runs the other tests."
+            "{SELECTED_AFTER_MERGE}`{short}`, where this check passed on the same change; the \
+             pull request's CI runs the other tests."
         )
     });
     let recorded = match slots {
@@ -2153,7 +2287,7 @@ async fn run_limited(
     };
     if tests.is_empty() {
         let why = if after_merge {
-            "Ran no test: the merge of the base changed no file with the change's tests.".to_owned()
+            format!("{RAN_NO_TEST}the merge of the base changed no file with the change's tests.")
         } else {
             format!(
                 "{NOTHING_TO_RUN}the change adds or edits no Rust test, and changes no source \
@@ -2785,9 +2919,59 @@ mod more;
         assert!(left.left_to_ci.unwrap().contains("an estimated 11 min"));
     }
 
+    /// Issue #4668: cargo runs a package's programs one after another, each with the names of
+    /// all the tests, so each counts by its own tests' times, also for tests of the same name.
+    #[test]
+    fn the_times_of_a_packages_programs_add_up_also_for_tests_of_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = "fn main() {}\n#[cfg(test)]\nmod tests {\n#[test]\nfn slow() {}\n}\n";
+        let part = "#[cfg(test)]\nmod tests {\n#[test]\nfn part() {}\n}\n";
+        std::fs::create_dir_all(dir.path().join("src/bin/two")).unwrap();
+        for (file, text) in [
+            ("Cargo.toml", ""),
+            ("src/bin/one.rs", slow),
+            ("src/bin/two/main.rs", slow),
+            ("src/bin/two/part.rs", part),
+            ("src/bin/three.rs", "fn main() {}\n"),
+        ] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        let added = |file: &str, text: &str| FileChange {
+            path: file.into(),
+            before: None,
+            after: Some(text.into()),
+        };
+        let times = |two: u64| {
+            test_times(&[
+                ("src/bin/one.rs", "tests::slow", 6 * MINUTE),
+                ("src/bin/two/main.rs", "tests::slow", two * MINUTE),
+            ])
+        };
+        // Only one of the programs changed, but the other's test of that name runs too.
+        let one = [added("src/bin/one.rs", slow)];
+        let left = choose(dir.path(), &one, Some(&ci(times(7), 8)));
+        let why = left.left_to_ci.unwrap();
+        assert!(
+            why.contains("an estimated 13 min on this worker")
+                && why.contains("7 min of it in `src/bin/two/main.rs`"),
+            "{why}"
+        );
+        let runs = choose(dir.path(), &one, Some(&ci(times(4), 8)));
+        assert_eq!(runs.left_to_ci, None);
+
+        // A test with no time counts as its own program's median, after that program's others.
+        let both = [
+            added("src/bin/one.rs", slow),
+            added("src/bin/two/part.rs", part),
+        ];
+        let left = choose(dir.path(), &both, Some(&ci(times(7), 1)));
+        let why = left.left_to_ci.unwrap();
+        assert!(why.contains("an estimated 20 min"), "{why}");
+    }
+
     /// Issue #4668: with no test times, the last run of `changed` that ran the same binaries
-    /// says how long the selection takes, not an older one, another check's, or one of other
-    /// binaries.
+    /// says how long the selection takes, not an older one, one that ended with a failed test,
+    /// another check's, or one of other binaries.
     #[test]
     fn with_no_test_times_the_last_changed_run_of_the_same_binaries_counts() {
         let dir = tempfile::tempdir().unwrap();
@@ -2798,6 +2982,11 @@ mod more;
                 runs: vec![
                     run_of(CHANGED, &lib, older),
                     run_of(CHANGED, &lib, last),
+                    // A failed test ended it at once.
+                    CheckTime {
+                        failed: true,
+                        ..run_of(CHANGED, &lib, older)
+                    },
                     run_of(CHANGED, &["src/lib.rs", "tests/api.rs"], 10 + older),
                     run_of("test", &lib, 10 + older),
                 ],
@@ -2832,7 +3021,8 @@ mod more;
 
     /// Issue #4668: when the time limit stopped the last run of a selection, the same tests are
     /// left to CI, though those that finished were quick. Other tests of the same binary still
-    /// run, and so do these once each has finished in a later run.
+    /// run, and so do these once each has passed in a later run, or when a limit of at most 10
+    /// minutes stopped them.
     #[test]
     fn a_selection_whose_last_run_the_limit_stopped_is_left_to_ci() {
         let dir = tempfile::tempdir().unwrap();
@@ -2878,12 +3068,21 @@ mod more;
         }
         later.runs = times.runs.clone();
         assert_eq!(choice(&later, &change), None);
-        // A later run of them that ended counts too.
+        // A later run of them that ended counts too, unless a failed test ended it.
         times.runs.push(CheckTime {
             at_least: false,
+            failed: true,
             ..times.runs[0].clone()
         });
+        assert!(choice(&times, &change).is_some());
+        times.runs[1].failed = false;
         assert_eq!(choice(&times, &change), None);
+        // A shorter limit's stop doesn't say that they take over 10 minutes.
+        times.runs.pop();
+        times.runs[0].millis = 10 * MINUTE;
+        assert_eq!(choice(&times, &change), None);
+        times.runs[0].millis += 1;
+        assert!(choice(&times, &change).is_some());
     }
 
     /// Issue #4668: a change to `src/agent/pull_rounds.rs` runs its own unit tests, which stay
@@ -3039,11 +3238,18 @@ mod more;
     const API: &str = "#[test]\nfn old_api_fails() {\n    panic!(\"never run\");\n}\n";
 
     async fn run_changed(dir: &Path, base: &str, root: &Path) -> CheckResult {
-        run_after(dir, base, None, root).await
+        run_after(dir, base, None, false, root).await
     }
 
-    /// Runs the check with `base` merged into the commit `passed` it passed on, if there is one.
-    async fn run_after(dir: &Path, base: &str, passed: Option<&str>, root: &Path) -> CheckResult {
+    /// Runs the check with `base` merged into the commit `passed` it passed on, if there is
+    /// one, and with `ci` where the pull request's CI runs the folder's tests.
+    async fn run_after(
+        dir: &Path,
+        base: &str,
+        passed: Option<&str>,
+        ci: bool,
+        root: &Path,
+    ) -> CheckResult {
         // A target folder of the test's own, apart from the one this test runs from.
         let env = [(
             "CARGO_TARGET_DIR".to_owned(),
@@ -3059,7 +3265,7 @@ mod more;
         run(
             dir,
             Some(start),
-            false,
+            ci,
             crate::evidence::CHECK_TIMEOUT,
             &env,
             |_| {},
@@ -3322,13 +3528,24 @@ mod more;
 
     /// Issue #4668: where only the base was merged in since the check passed, it runs only what
     /// the merge changed and says so; once the change is edited, it selects as on a first pass.
+    /// So it does where no CI runs the tests it would leave out.
     #[tokio::test]
     async fn after_a_merge_the_check_runs_only_what_the_merge_changed_and_says_so() {
         let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let dir = repo.path();
         let (passed, base) = change_and_base(dir, "src/lib.rs", documented);
         git_in(dir, &["merge", "-q", "--no-edit", &base]);
-        let merged = run_after(dir, &base, Some(&passed), root.path()).await;
+        let alone = run_after(dir, &base, Some(&passed), false, root.path()).await;
+        assert!(alone.passed, "{}", alone.output);
+        assert!(
+            (alone.output).contains("Ran the 2 tests the change adds or edits")
+                && !alone.output.contains("merge"),
+            "{}",
+            alone.output
+        );
+        // Cargo wrote it, which would make it another change.
+        std::fs::remove_file(dir.join("Cargo.lock")).unwrap();
+        let merged = run_after(dir, &base, Some(&passed), true, root.path()).await;
         assert!(merged.passed && really_passed(&merged), "{merged:?}");
         let note = format!(
             "Selected only what the merge of the base changed since `{}`, where this check passed \
@@ -3345,7 +3562,7 @@ mod more;
 
         let api = std::fs::read_to_string(dir.join("tests/api.rs")).unwrap();
         std::fs::write(dir.join("tests/api.rs"), format!("{api}\n// Edited.\n")).unwrap();
-        let edited = run_after(dir, &base, Some(&passed), root.path()).await;
+        let edited = run_after(dir, &base, Some(&passed), true, root.path()).await;
         assert!(edited.passed, "{}", edited.output);
         assert!(
             edited
@@ -3366,7 +3583,7 @@ mod more;
         let more = |other: &str| format!("{other}\npub fn more() {{}}\n");
         let (passed, base) = change_and_base(dir, "src/other.rs", more);
         git_in(dir, &["merge", "-q", "--no-edit", &base]);
-        let merged = run_after(dir, &base, Some(&passed), root.path()).await;
+        let merged = run_after(dir, &base, Some(&passed), true, root.path()).await;
         assert!(merged.passed && really_passed(&merged), "{merged:?}");
         assert!(
             merged.output.starts_with(
@@ -3409,6 +3626,38 @@ mod more;
         let (passed, base) = change_and_base(dir, "src/lib.rs", theirs);
         git_in(dir, &["merge", "-q", "-X", "ours", "--no-edit", &base]);
         assert_eq!(merged_since(dir, &passed, &base).await, None);
+    }
+
+    /// Issue #4668: a merge that changes the dependencies, a build script, Cargo's
+    /// configuration or the toolchain can break any of the change's tests, though it changed
+    /// none of their files: the check then selects as on a first pass.
+    #[tokio::test]
+    async fn a_merge_that_changes_how_the_tests_are_built_is_selected_as_on_a_first_pass() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let (passed, base) = change_and_base(dir, "src/lib.rs", documented);
+        for (file, builds) in [
+            ("Cargo.toml", true),
+            ("Cargo.lock", true),
+            ("core/Cargo.toml", true),
+            ("core/build.rs", true),
+            (".cargo/config.toml", true),
+            ("rust-toolchain.toml", true),
+            ("docs/Cargo.md", false),
+        ] {
+            git_in(dir, &["checkout", "-q", "--detach", &base]);
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            std::fs::write(&path, format!("{text}\n# More.\n")).unwrap();
+            git_in(dir, &["add", "-A", "-f"]);
+            git_in(dir, &["commit", "-q", "-m", file]);
+            let base = git_in(dir, &["rev-parse", "HEAD"]);
+            git_in(dir, &["checkout", "-q", "--detach", &passed]);
+            git_in(dir, &["merge", "-q", "--no-edit", &base]);
+            let merged = merged_since(dir, &passed, &base).await;
+            assert_eq!(merged.is_none(), builds, "{file}: {merged:?}");
+        }
     }
 
     /// Issue #3365: the build of the test binaries doesn't count against the tests' time, so a
@@ -3531,7 +3780,7 @@ mod more;
             output.line(line, at);
         }
         let stopped = stopped.then(|| at + Duration::from_secs(1));
-        output.times(package, stopped, false, 2).run("test", dir)
+        output.times(package, stopped, 2).run("test", dir)
     }
 
     /// A folder with a package at its root and another, `app-core`, in `core`.
@@ -3592,7 +3841,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
         let run = read(&format!("{UNITS}{CORE}{docs}"), None, false, dir.path());
         let check = run.check.unwrap();
         assert_eq!(check.binaries, ["core/src/lib.rs", "src/lib.rs"]);
-        assert!(!check.at_least);
+        assert!(!check.at_least && check.failed);
         // From the first binary's line to the last one's result, a second for each line.
         let lines = UNITS.lines().count() + CORE.lines().count();
         assert_eq!(check.millis, (lines as u64 - 2) * 1000);
@@ -3611,7 +3860,8 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
         assert_eq!(
             tests,
             [
-                ("tests::adds", within),
+                // It failed, which can be sooner than it takes.
+                ("tests::adds", None),
                 ("tests::later", None),
                 ("tests::panics", within)
             ]
@@ -3621,7 +3871,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
     }
 
     /// Issue #4668: nextest's output gives each test's own time, and a binary's tests are all
-    /// named only when it ended and skipped none.
+    /// named only when it ended and named as many as there are.
     #[test]
     fn nextest_output_gives_each_tests_own_time() {
         let dir = two_packages();
@@ -3647,7 +3897,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
             took,
             [
                 ("src/lib.rs", "tests::adds", Some(Took::Itself(4))),
-                ("core/tests/api.rs", "fails", Some(Took::Itself(1500))),
+                ("core/tests/api.rs", "fails", None),
                 (
                     "core/tests/wide/main.rs",
                     "waits",
@@ -3663,13 +3913,91 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
         // A binary it can't tell the file of: the run's list of binaries would lack it.
         assert_eq!(run.check, None);
 
-        let all = lines.replace("1 skipped\n", "0 skipped\n");
+        let all = lines.replace(
+            "4 tests run: 3 passed, 1 failed, 1 skipped",
+            "3 tests run: 2 passed, 1 failed, 0 skipped",
+        );
         let all = all.replace("        PASS [   0.001s] (4/4) other gone\n", "");
         let run = read(&all, None, false, dir.path());
         assert!(run.binaries.iter().all(|b| b.all_named));
-        assert_eq!(run.check.unwrap().millis, 5_000);
-        assert!(nextest_runs_all("cargo nextest run --locked --workspace"));
-        assert!(!nextest_runs_all("cargo nextest run --partition=count:1/2"));
+        let check = run.check.unwrap();
+        assert!(check.failed && check.millis == 5_000, "{check:?}");
+    }
+
+    /// Issue #4668: how soon a test failed isn't recorded as what it takes, whichever runner
+    /// ran it: a slow test that fails at once keeps its times.
+    #[test]
+    fn a_failed_tests_time_is_not_recorded_as_what_it_takes() {
+        let dir = two_packages();
+        let cargo = "     Running unittests src/lib.rs (target/debug/deps/app-1f2e3d4c5b6a7988)
+running 2 tests
+test tests::adds ... ok
+test tests::slow ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+";
+        let nextest = "    Starting 2 tests across 1 binary
+        PASS [   0.004s] (1/2) app tests::adds
+        FAIL [   0.001s] (2/2) app tests::slow
+     Summary [   0.005s] 2 tests run: 1 passed, 1 failed, 0 skipped
+";
+        for lines in [cargo, nextest] {
+            let home = tempfile::tempdir().unwrap();
+            let slow = [("src/lib.rs", "tests::slow", 12 * MINUTE)];
+            let earlier = crate::check_history::testing::tests_took(&slow);
+            TestTimes::record(home.path(), "app", earlier, |_| true).unwrap();
+            for _ in 0..3 {
+                let run = read(lines, None, false, dir.path());
+                assert!(run.check.as_ref().unwrap().failed, "{run:?}");
+                TestTimes::record(home.path(), "app", run, |_| true).unwrap();
+            }
+            let times = TestTimes::load(home.path(), "app");
+            let tests = &times.binaries["src/lib.rs"].tests;
+            assert_eq!(tests["tests::slow"].millis, [12 * MINUTE], "{lines}");
+            let adds = &tests["tests::adds"];
+            assert_eq!(adds.millis.len() + adds.within.len(), 3, "{lines}");
+        }
+    }
+
+    /// Issue #4668: a nextest run drops the recorded times of the tests that are gone only when
+    /// it named every test there is. It keeps those of a test it skipped, which it doesn't
+    /// name, and of one it stopped, whose time so far isn't recorded as what it takes.
+    #[test]
+    fn a_nextest_run_keeps_the_times_of_skipped_and_stopped_tests() {
+        let dir = two_packages();
+        let kept = |stopped: &str, counts: &str| -> Vec<(String, Vec<u64>)> {
+            let home = tempfile::tempdir().unwrap();
+            let earlier = crate::check_history::testing::tests_took(&[
+                ("src/lib.rs", "tests::adds", 7),
+                ("src/lib.rs", "tests::gone", 8),
+                ("src/lib.rs", "tests::slow", 9),
+            ]);
+            TestTimes::record(home.path(), "app", earlier, |_| true).unwrap();
+            let lines = format!(
+                "    Starting 2 tests across 1 binary\n        PASS [   0.004s] (1/2) app \
+                 tests::adds\n{stopped}     Summary [  60.000s] {counts}\n"
+            );
+            let run = read(&lines, None, false, dir.path());
+            TestTimes::record(home.path(), "app", run, |_| true).unwrap();
+            let times = TestTimes::load(home.path(), "app");
+            let tests = times.binaries["src/lib.rs"].tests.iter();
+            tests
+                .map(|(name, time)| (name.clone(), time.millis.clone()))
+                .collect()
+        };
+        let adds = ("tests::adds".to_owned(), vec![7, 4]);
+        let gone = ("tests::gone".to_owned(), vec![8]);
+        let slow = ("tests::slow".to_owned(), vec![9]);
+        for status in ["TIMEOUT", "ABORT", "SIGSEGV"] {
+            let line = format!("     {status} [  60.000s] (2/2) app tests::slow\n");
+            let run = kept(&line, "2 tests run: 1 passed, 1 failed, 0 skipped");
+            assert_eq!(run, [adds.clone(), slow.clone()], "{status}");
+        }
+        let all = [adds, gone, slow];
+        assert_eq!(kept("", "1 test run: 1 passed, 1 skipped"), all);
+        // A status it doesn't know leaves a test unnamed.
+        let line = "     UNKNOWN [  60.000s] (2/2) app tests::slow\n";
+        let run = kept(line, "2 tests run: 1 passed, 1 failed, 0 skipped");
+        assert_eq!(run, all);
     }
 
     /// Issue #4668: output that doesn't say which binary its lines are of, or whose counts
@@ -3791,13 +4119,21 @@ test slow has been running for over 60 seconds
     /// from, records the times of its binaries and tests, and its own with the binaries it ran;
     /// one of the folder's `test` check records those of the whole suite, for the same folder,
     /// and drops a test and a binary that no longer exist. A run of `changed` drops no binary.
+    /// A test that failed has no time.
     #[tokio::test]
     async fn runs_of_changed_and_of_test_record_how_long_their_tests_took() {
         let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let home = tempfile::tempdir().unwrap();
         let slots = slots_in(home.path());
         let dir = repo.path();
-        let base = package_at(dir);
+        package_at(dir);
+        // The tests of the files the change leaves alone pass here, but for one.
+        let passes = "\n#[test]\nfn old_api_works() {}\n";
+        std::fs::write(dir.join("tests/api.rs"), format!("{API}{passes}")).unwrap();
+        let other = OTHER.replace("panic!(\"never run\");", "");
+        std::fs::write(dir.join("src/other.rs"), other).unwrap();
+        git_in(dir, &["commit", "-q", "-a", "-m", "pass"]);
+        let base = git_in(dir, &["rev-parse", "HEAD"]);
         let folder = times_folder(dir).await;
         let tests = |times: &TestTimes, binary: &str| -> Vec<String> {
             times.binaries[binary].tests.keys().cloned().collect()
@@ -3828,11 +4164,12 @@ test slow has been running for over 60 seconds
             tests(&times, "src/lib.rs"),
             ["other::tests::untouched_fails", "tests::adds"]
         );
-        assert_eq!(tests(&times, "tests/api.rs"), ["old_api_fails"]);
+        assert_eq!(tests(&times, "tests/api.rs"), ["old_api_works"]);
         assert_eq!(times.binaries["src/lib.rs"].runs.len(), 2);
         assert!(times.binaries["src/lib.rs"].runs[1].whole);
         assert_eq!(times.runs.len(), 2);
         assert_eq!(times.runs[1].check, "test");
+        assert!(times.runs[1].failed && !times.runs[0].failed);
         assert_eq!(times.runs[1].binaries, ["src/lib.rs", "tests/api.rs"]);
 
         std::fs::write(dir.join("src/other.rs"), "").unwrap();
@@ -3841,7 +4178,7 @@ test slow has been running for over 60 seconds
         assert!(result.passed, "{}", result.output);
         let times = TestTimes::load(home.path(), &folder);
         assert_eq!(times.runs.len(), 3);
-        assert_eq!(tests(&times, "tests/api.rs"), ["old_api_fails"]);
+        assert_eq!(tests(&times, "tests/api.rs"), ["old_api_works"]);
 
         let passed = suite().await;
         assert!(passed.passed, "{}", passed.output);
@@ -3883,8 +4220,8 @@ test slow has been running for over 60 seconds
 
     /// Issue #4668: a `changed` run its time limit stops still records the test that finished,
     /// and that its binary takes at least as long as it ran; where the pull request's CI runs
-    /// the tests, the next run of the same ones is left to it. A run that is cancelled records
-    /// nothing.
+    /// the tests, the next run of the same ones is left to it when they ran over 10 minutes. A
+    /// run that is cancelled records nothing.
     #[tokio::test]
     async fn a_changed_run_the_limit_stops_records_what_finished_and_a_cancelled_one_nothing() {
         let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -3911,7 +4248,19 @@ test slow has been running for over 60 seconds
         assert!(times.runs[0].millis >= lib.runs[0].millis, "{times:?}");
         assert_eq!(times.runs[0].longest.as_deref(), Some("src/lib.rs"));
 
-        // The same tests again: the one that finished was quick, but the limit stopped them.
+        // The same tests again, had a longer limit stopped them: the one that finished was
+        // quick, but they take over 10 minutes.
+        let longer = CheckTime {
+            millis: 30 * MINUTE,
+            ..times.runs[0].clone()
+        };
+        let longer = TestRun {
+            check: Some(longer),
+            binaries: Vec::new(),
+        };
+        TestTimes::record(home.path(), &folder, longer, |_| true).unwrap();
+        let times = TestTimes::load(home.path(), &folder);
+        assert_eq!(times.runs.len(), 2);
         let left = changed_within(&slots, dir, &base, root.path(), limit, true).await;
         assert!(left.passed, "{}", left.output);
         assert!(

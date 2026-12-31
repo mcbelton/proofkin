@@ -1385,6 +1385,9 @@ impl Fixture {
                         .into_iter()
                         .map(|name| (name.to_owned(), round_check(root, name)))
                         .collect()
+                } else if has_crate {
+                    let test = ("test".to_owned(), "cargo test".to_owned());
+                    [(CHECK.to_owned(), check.clone()), test].into()
                 } else {
                     [(CHECK.to_owned(), check.clone())].into()
                 };
@@ -1404,6 +1407,11 @@ impl Fixture {
                 .save(&profile.repos_path())
                 .unwrap();
                 worker.shares.set_pull_requests("app", true, false).unwrap();
+                if has_crate {
+                    // The pull request's CI runs the crate's tests.
+                    let ci = ["test".to_owned()];
+                    worker.shares.set_ci_checks("app", &ci).unwrap();
+                }
                 // Its rounds act on the fake GitHub's writers' comments: its owner names them
                 // (#1213).
                 worker
@@ -8979,7 +8987,7 @@ fn a_moved_head_leaves_review_threads_to_people() {
 
 /// Issue #4668: main moves on in one of the two files a review round edits, before its push.
 /// Check changed passed on the round's work, so on the merge it runs only the test of the file
-/// the merge changed, not both again.
+/// the merge changed, not both again: the pull request's CI runs the tests.
 #[test]
 fn a_round_that_merges_its_base_after_changed_passed_checks_only_what_the_merge_changed() {
     with_fake_gh(

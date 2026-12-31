@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 
 use super::moved_rounds::{Answer, Handed};
-use super::tasks::with_task_notes;
+use super::tasks::{changed_left_to_ci, with_task_notes};
 use super::{Inner, PullAsks, workspace};
 use crate::authorship;
 use crate::evidence::{
@@ -26,8 +26,9 @@ use crate::pulls::ci::{
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
-    CiInstructions, KeptRound, LateMerge, MachineStop, PushFailed, RetryRound, SignInStop, Stop,
-    ThreadChanges, Unpushed, WorkFailed, branch_moved, failed_checks, stopped_here, why_failed,
+    CiInstructions, KeptRound, LateMerge, MachineStop, PassedTree, PushFailed, RetryRound,
+    SignInStop, Stop, ThreadChanges, Unpushed, WorkFailed, branch_moved, failed_checks,
+    stopped_here, why_failed,
 };
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread, ReviewThreads, Since};
 use crate::pulls::round_model::{About, RoundPick};
@@ -1158,6 +1159,71 @@ fn merge_verifies_note(left: &[String]) -> Option<String> {
             conflicts_named(left)
         )
     })
+}
+
+/// What a merge round says about the checks `run` it ran on the merge, with their `results`:
+/// a check changed that left its tests to the pull request's CI checked nothing, and moves to
+/// `left`; one that ran no test, or only those of what the merge changed, says so.
+fn merge_checked_note(
+    run: &[String],
+    results: &mut Vec<CheckResult>,
+    left: &mut Vec<String>,
+) -> String {
+    let unrun = changed_left_to_ci(results, left);
+    let checked: Vec<String> = run
+        .iter()
+        .filter(|name| unrun.is_none() || *name != crate::spec::CHANGED)
+        .cloned()
+        .collect();
+    let mut note = if checked.is_empty() {
+        "No check ran on the merge on this worker.".to_owned()
+    } else {
+        format!(
+            "Checked the merge on this worker with {}.",
+            conflicts_named(&checked)
+        )
+    };
+    let after_merge = crate::changed_tests::after_merge_note(results);
+    for more in [unrun, after_merge].into_iter().flatten() {
+        note += &format!(" {more}");
+    }
+    note
+}
+
+/// Whether check changed passed on the tree of `commit` (`passed_trees`) with the whole change
+/// that merging `base` into it keeps. A round's own checks select from what it changed since
+/// the pull request's head: such a pass says nothing of the Rust files the pull request changed
+/// before, whose tests the merge can break too.
+async fn passed_on_change(
+    dir: &Path,
+    passed_trees: &[PassedTree],
+    commit: &str,
+    base: &str,
+) -> bool {
+    use crate::changed_tests::git;
+    let tree = format!("{commit}^{{tree}}");
+    let (Ok(tree), Ok(fork)) = (
+        git(dir, &["rev-parse", "--verify", &tree]).await,
+        git(dir, &["merge-base", commit, base]).await,
+    ) else {
+        return false;
+    };
+    for passed in passed_trees.iter().filter(|p| p.tree == tree.trim()) {
+        let earlier = [
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-ext-diff",
+            fork.trim(),
+            &passed.from,
+            "--",
+            ":/*.rs",
+        ];
+        if git(dir, &earlier).await.is_ok_and(|files| files.is_empty()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// How long a CI fix's round lets a check run without its change: twice the check's
@@ -3774,7 +3840,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
     /// checks. With `LeaveToCi`, opening and review pushes leave a check changed that
     /// times out to the pull request's CI, as a review round's own checks do (#3365, #3833).
     /// `passed` is the commit `base` was merged into: when check changed passed on its tree in
-    /// this round (`retry`), it selects only from what the merge changed since.
+    /// this round (`retry`) with the pull request's whole change ([`passed_on_change`]), it
+    /// selects only from what the merge changed since.
     #[allow(clippy::too_many_arguments)]
     async fn check_clean_merge(
         &self,
@@ -3813,19 +3880,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         }
         let ctx = TaskContext::new(access, &wt.path);
         let passed = match passed {
-            Some(commit) => {
-                let tree = format!("{commit}^{{tree}}");
-                crate::changed_tests::git(&wt.path, &["rev-parse", "--verify", &tree])
-                    .await
-                    .ok()
-                    .filter(|tree| retry.passed_trees.iter().any(|t| t == tree.trim()))
-                    .and(Some(commit))
+            Some(commit) if passed_on_change(&wt.path, &retry.passed_trees, commit, base).await => {
+                Some(commit)
             }
-            None => None,
+            _ => None,
         };
         let watch_load = !matches!(on_timeout, MergeTimeout::Stop);
         let loaded = watch_load.then(|| self.machine_busy()).flatten();
-        let (results, notes) = self
+        let (mut results, notes) = self
             .run_task_checks(
                 id,
                 task_id,
@@ -3870,7 +3932,10 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         // The merge is in the index: a check that formats files changes the workspace only.
         let changed = wt.unstaged_changes().await?;
         if changed.is_empty() && results.iter().any(crate::changed_tests::really_passed) {
-            retry.passed_trees.push(wt.resolution_tree().await?);
+            retry.passed_trees.push(PassedTree {
+                from: base.to_owned(),
+                tree: wt.resolution_tree().await?,
+            });
         }
         let worker: Vec<String> = results
             .iter()
@@ -3878,10 +3943,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .map(|result| result.name.clone())
             .collect();
         let short: String = base.chars().take(7).collect();
-        let mut ran = format!(
-            "Checked the merge on this worker with {}.",
-            conflicts_named(&run)
-        );
+        let mut ran = merge_checked_note(&run, &mut results, &mut left);
         if !worker.is_empty() {
             let named = conflicts_named(&worker);
             let (verb, whose, it) = if worker.len() == 1 {
@@ -3955,7 +4017,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         head: &str,
         kept: &KeptRound,
         loaded: &mut Option<String>,
-        passed_trees: &mut Vec<String>,
+        passed_trees: &mut Vec<PassedTree>,
         timeout: Duration,
     ) -> Result<Option<(String, Vec<CheckResult>)>> {
         let Some(commit) = kept.tip() else {
@@ -4023,7 +4085,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         on: &str,
         earlier: Option<LateMerge>,
         comments: Option<&CiComments>,
-        passed_trees: &mut Vec<String>,
+        passed_trees: &mut Vec<PassedTree>,
         timeout: Duration,
     ) -> Result<LateMerge> {
         let Some(base) = base else {
@@ -5708,15 +5770,17 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     Path::new(""),
                 ));
                 // Check changed leaves a selection too large for this worker to the pull
-                // request's CI only where that CI runs the folder's tests.
+                // request's CI only where that CI runs the folder's tests, and never in a CI
+                // fix, for the reason below.
                 let tests_in_ci = ci_runs_tests(share, &wt.path, &signed.left_to_ci);
-                let pull_request_ci = update.is_some() && tests_in_ci;
+                let reviews = matches!(work, PullTask::Reviews(..));
+                let pull_request_ci = (reviews || update.is_some()) && tests_in_ci;
                 // A review round leaves a check changed that times out to that CI, as a step
                 // does (#2790, #3365): its push starts that CI, which decides. A CI fix doesn't:
                 // it is judged by the tests CI named, and pushing it with them unrun here would
                 // only send CI back what it failed; its next try leaves a folder check that
                 // timed out to CI instead (#2246).
-                let timeouts_to_ci = matches!(work, PullTask::Reviews(..)) && tests_in_ci;
+                let timeouts_to_ci = reviews && tests_in_ci;
                 // The tests CI's log names run first: while they fail, the folder's check
                 // named like the failed CI check, which runs them too, doesn't run.
                 let failing_first = checks
@@ -5888,6 +5952,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 for note in &tool_left_out {
                     details += &format!(" The {note}.");
                 }
+                // A check changed that left its tests to the pull request's CI ran none: no pass.
+                let unrun = changed_left_to_ci(&mut results, &mut Vec::new());
                 let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
                 let passed: Vec<_> = results
                     .iter()
@@ -5898,6 +5964,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     details += " No checks ran locally.";
                 } else if task.checks.is_empty() {
                     details += " No checks were requested.";
+                } else if ran_checks.is_empty() {
+                    details += " No checks ran locally.";
                 } else if passed.len() == ran_checks.len() {
                     details += &format!(" Checks passed: {}.", conflicts_named(&passed));
                 } else {
@@ -5917,11 +5985,19 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 for (check, tests) in &waived {
                     details += &format!(" {}", passed_in_ci_warning(check, tests));
                 }
-                // A check changed this review round left to the pull request's CI after it
-                // timed out here (#3365): the round's report and its replies say so.
+                // A check changed this review round left to the pull request's CI, after it
+                // timed out here (#3365) or without running its tests (#4668): the round's
+                // report and its replies say so.
                 let mut answers = answers;
-                if let Some(note) = timed_out_note(&results) {
+                if let Some(why) = &unrun {
+                    details += &format!(" {why}");
+                }
+                let timed_out = timed_out_note(&results);
+                if let Some(note) = &timed_out {
                     details += &format!(" {note}");
+                }
+                let unrun = unrun.map(|_| "`changed` left its tests to CI; CI decides.".to_owned());
+                if let Some(note) = timed_out.or(unrun) {
                     for answer in answers.iter_mut().filter(|a| a.answer == Decision::Fixed) {
                         answer.reply = format!("{} {note}", answer.reply.trim_end());
                     }
@@ -5931,7 +6007,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     _ => None,
                 };
                 if results.iter().any(crate::changed_tests::really_passed) {
-                    retry.passed_trees.push(tree.clone());
+                    let from = update.map_or(&wt.base, |update| &update.base);
+                    retry.passed_trees.push(PassedTree {
+                        from: from.clone(),
+                        tree: tree.clone(),
+                    });
                 }
                 return Ok(VerifiedPullTask {
                     tree,
@@ -8446,9 +8526,20 @@ mod tests {
         assert!(build > 0 && run > 0, "{result:?}");
     }
 
-    /// A review round on `PRRT_1` whose only check is `changed`, running the test it added.
-    async fn changed_round(body: &'static str, ci: &[&str]) -> Result<VerifiedPullTask> {
+    /// A review round on `PRRT_1` whose only check is `changed`, running the test it added. This
+    /// worker recorded in its home that the test took `earlier` milliseconds, if given.
+    async fn changed_round(
+        body: &'static str,
+        ci: &[&str],
+        earlier: Option<(&Path, u64)>,
+    ) -> Result<VerifiedPullTask> {
         let repo = crate::worktree::tests::repo().await;
+        if let Some((home, millis)) = earlier {
+            let folder = crate::changed_tests::times_folder(repo.path()).await;
+            let took = [("src/lib.rs", "tests::added", millis)];
+            let run = crate::check_history::testing::tests_took(&took);
+            crate::check_history::TestTimes::record(home, &folder, run, |_| true).unwrap();
+        }
         let worktrees = tempfile::tempdir().unwrap();
         let root = worktrees.path().join("app");
         let head = std::process::Command::new("git")
@@ -8533,7 +8624,7 @@ mod tests {
             return;
         }
         let note = "`changed` timed out on this worker; CI decides.";
-        let left = changed_round(HANG, &["test"]).await.unwrap();
+        let left = changed_round(HANG, &["test"], None).await.unwrap();
         assert!(left.unverified.is_none());
         assert!(left.details.contains(note), "{}", left.details);
         assert!(
@@ -8543,12 +8634,42 @@ mod tests {
         assert_eq!(left.answers[0].reply, format!("Added the word. {note}"));
     }
 
+    /// Issue #4668: a review round leaves tests this worker recorded as too long to the pull
+    /// request's CI that runs them, without running them, and its report and reply say so. Where
+    /// no CI runs them, it runs them.
+    #[tokio::test]
+    async fn a_review_round_leaves_tests_known_to_be_too_long_to_pull_request_ci() {
+        let Some(home) = check_slots::private_home().await else {
+            return;
+        };
+        let body = "panic!(\"it ran\");";
+        let long = Some((home.as_path(), 40 * 60_000));
+        let left = changed_round(body, &["test"], long).await.unwrap();
+        assert!(left.unverified.is_none());
+        let details = &left.details;
+        assert!(
+            details.contains("Check changed: left to CI: changed selects 1 of 1 tests")
+                && details.contains("an estimated 40 min on this worker")
+                && details.contains("No checks ran locally.")
+                && !details.contains("Checks passed"),
+            "{details}"
+        );
+        assert_eq!(
+            left.answers[0].reply,
+            "Added the word. `changed` left its tests to CI; CI decides."
+        );
+
+        let ran = changed_round(body, &[], long).await;
+        let failed = format!("{:#}", ran.map(|done| done.details).unwrap_err());
+        assert!(failed.contains("changed"), "{failed}");
+    }
+
     #[tokio::test]
     async fn a_review_rounds_failing_changed_test_is_not_left_to_ci() {
         if check_slots::private_home().await.is_none() {
             return;
         }
-        let failed = changed_round("panic!(\"it fails\");", &["test"])
+        let failed = changed_round("panic!(\"it fails\");", &["test"], None)
             .await
             .map(|done| done.details)
             .unwrap_err();
@@ -8563,7 +8684,7 @@ mod tests {
         if check_slots::private_home().await.is_none() {
             return;
         }
-        let stopped = changed_round(HANG, &[])
+        let stopped = changed_round(HANG, &[], None)
             .await
             .map(|done| done.details)
             .unwrap_err();
@@ -8682,9 +8803,63 @@ mod tests {
         agent.shutdown().await;
     }
 
+    /// Issue #4668: what a round says of its merge's checks doesn't name a check changed that
+    /// left its tests to the pull request's CI as one that ran, and says when it ran no test, or
+    /// only those of what the merge changed.
+    #[test]
+    fn a_merges_note_says_what_check_changed_really_ran() {
+        let note = |run: &[&str], output: &str| {
+            let run: Vec<String> = run.iter().map(|name| (*name).to_owned()).collect();
+            let mut results: Vec<CheckResult> = run
+                .iter()
+                .map(|name| CheckResult {
+                    output: output.to_owned(),
+                    ..passed_check(name, name)
+                })
+                .collect();
+            let mut left = Vec::new();
+            let note = merge_checked_note(&run, &mut results, &mut left);
+            assert_eq!(results.len() + left.len(), run.len());
+            (note, left)
+        };
+        let changed = crate::spec::CHANGED;
+        let why = format!("{}3 of 50 tests.", crate::changed_tests::LEFT_TO_CI);
+        assert_eq!(
+            note(&[changed], &why),
+            (
+                format!("No check ran on the merge on this worker. Check changed: {why}"),
+                vec![changed.to_owned()]
+            )
+        );
+        assert_eq!(
+            note(&["fmt", changed], &why).0,
+            format!("Checked the merge on this worker with `fmt`. Check changed: {why}")
+        );
+        let none = "Ran no test: the merge of the base changed no file with the change's tests.";
+        let since = "Selected only what the merge of the base changed since `0123`.";
+        assert_eq!(
+            note(&[changed], &format!("{none}\n{since}\nMore.")),
+            (
+                format!(
+                    "Checked the merge on this worker with `changed`. Check changed: {none} {since}"
+                ),
+                Vec::new()
+            )
+        );
+        assert_eq!(
+            note(
+                &[changed],
+                "Ran the 1 test the change adds or edits: `adds`."
+            )
+            .0,
+            "Checked the merge on this worker with `changed`."
+        );
+    }
+
     /// Issue #4668: a merge before a round's push has check changed select from what the merge
-    /// changed only when it passed in this round on the tree the base was merged into, and its
-    /// own pass then counts for the next merge.
+    /// changed only when it passed in this round on the tree the base was merged into, with
+    /// each Rust file of the pull request's change, and its own pass then counts for the next
+    /// merge.
     #[tokio::test]
     async fn a_merge_into_a_tree_changed_passed_on_checks_only_what_the_merge_changed() {
         let repo = crate::worktree::tests::repo().await;
@@ -8721,13 +8896,16 @@ mod tests {
             .await
             .unwrap();
         // The change has a test in a file the merge doesn't touch, which fails if it runs.
-        let unit = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn added() {}\n}\n";
-        std::fs::write(wt.path.join("src/lib.rs"), format!("{lib}{unit}")).unwrap();
+        // The pull request had that file before the round, whose fix is in the library.
         let fails = "#[test]\nfn fails() {\n    panic!();\n}\n";
         std::fs::create_dir_all(wt.path.join("tests")).unwrap();
         std::fs::write(wt.path.join("tests/apart.rs"), fails).unwrap();
         git(&wt.path, &["add", "-A"]);
-        git(&wt.path, &["commit", "-q", "--no-verify", "-m", "change"]);
+        git(&wt.path, &["commit", "-q", "--no-verify", "-m", "earlier"]);
+        let earlier = git(&wt.path, &["rev-parse", "HEAD"]);
+        let unit = "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn added() {}\n}\n";
+        std::fs::write(wt.path.join("src/lib.rs"), format!("{lib}{unit}")).unwrap();
+        git(&wt.path, &["commit", "-q", "--no-verify", "-am", "change"]);
         let on = git(&wt.path, &["rev-parse", "HEAD"]);
         let tree = git(&wt.path, &["rev-parse", "HEAD^{tree}"]);
         let merge = wt.merge_base_into(&on, &base, "Merge main").await.unwrap();
@@ -8742,9 +8920,14 @@ mod tests {
         let mut signed = Evidence::new(EvidenceKind::Task, "w1", signer, signer, 1);
         signed.checks = vec![passed_check(crate::spec::CHANGED, "built-in changed")];
         let id = SecretKey::generate().public();
-        for passed in [false, true] {
+        // A pass on only the round's own change says nothing of the earlier file's tests.
+        for (from, passed) in [(None, false), (Some(&earlier), false), (Some(&start), true)] {
             let mut retry = RetryRound::default();
-            retry.passed_trees.extend(passed.then(|| tree.clone()));
+            retry.passed_trees.extend(from.map(|from| PassedTree {
+                from: from.clone(),
+                tree: tree.clone(),
+            }));
+            let mut trees = retry.passed_trees.clone();
             let checked = agent
                 .inner
                 .check_clean_merge(
@@ -8763,11 +8946,13 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(checked.unverified.is_none(), passed, "{:?}", retry.failures);
-            let trees = if passed {
-                vec![tree.clone(), git(&wt.path, &["rev-parse", "HEAD^{tree}"])]
-            } else {
-                Vec::new()
-            };
+            let ran = checked.ran.unwrap_or_default();
+            let since = "Selected only what the merge of the base changed since `";
+            assert_eq!(ran.contains(since), passed, "{ran}");
+            trees.extend(passed.then(|| PassedTree {
+                from: base.clone(),
+                tree: git(&wt.path, &["rev-parse", "HEAD^{tree}"]),
+            }));
             assert_eq!(retry.passed_trees, trees);
         }
         drop(wt);

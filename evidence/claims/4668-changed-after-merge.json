@@ -3,7 +3,7 @@
     {
       "id": "CHANGED-AFTER-MERGE-SELECTS-WHAT-IT-CHANGED-4668",
       "area": "checks",
-      "claim": "When check changed passed in a pull request round and runs again on the same change with only the base merged in, it selects the change's own tests in the files the merge changed too, and the tests the merge itself changed in those files. It selects no other test the merge brings, says in its output that it selected only what the merge changed, and leaves the smaller selection to the pull request's CI only if that is estimated at over 10 minutes (issue #4668).",
+      "claim": "When check changed passed in a pull request round and runs again on the same change with only the base merged in, on a pull request whose CI runs the folder's tests, it selects the change's own tests in the files the merge changed too, and the tests the merge itself changed in those files. It selects no other test the merge brings, says in its output that it selected only what the merge changed, and leaves the smaller selection to the pull request's CI only if that is estimated at over 10 minutes (issue #4668).",
       "tests": [
         "lib::changed_tests::after_a_merge_only_tests_of_files_the_change_and_the_merge_both_changed_are_selected",
         "lib::changed_tests::the_ten_minute_estimate_applies_to_what_is_selected_after_a_merge",
@@ -15,7 +15,7 @@
     {
       "id": "CHANGED-AFTER-MERGE-ONLY-SAME-PASSED-CHANGE-4668",
       "area": "checks",
-      "claim": "After a merge of the base, check changed selects as on a first pass unless it really passed in this round on the tree the base was merged into and the checkout is exactly Git's merge of the two. A failed or stopped check, one left to CI, and one with nothing to run don't count as a pass; an edit, a new file, a resolved conflict or a commit Git can't read makes the change another one (issue #4668).",
+      "claim": "After a merge of the base, check changed selects as on a first pass unless it really passed in this round, with the pull request's whole change, on the tree the base was merged into and the checkout is exactly Git's merge of the two. A failed or stopped check, one left to CI, and one with nothing to run don't count as a pass; an edit, a new file, a resolved conflict or a commit Git can't read makes the change another one (issue #4668).",
       "tests": [
         "lib::changed_tests::only_a_check_changed_that_ran_and_passed_is_a_real_pass",
         "lib::changed_tests::a_change_that_differs_or_cannot_be_compared_is_selected_as_on_a_first_pass",

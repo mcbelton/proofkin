@@ -267,7 +267,8 @@ Cargo target it knows, its answer says it "ran a subset" and names every test an
 didn't run, so a pass there covers only the tests it ran.
 
 When `changed` passed in a pull request round and the round then merges its base before the
-push, the runtime's check runs only what that merge changed
+push, the runtime's check runs only what that merge changed, where the pull request's CI runs
+the folder's tests
 ([what it runs after a merge](check-time.md#what-changed-runs-after-a-merge)).
 
 A selection the worker runs can still go past the checks' 30-minute limit. On such a step,

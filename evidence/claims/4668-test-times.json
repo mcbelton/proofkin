@@ -3,7 +3,7 @@
     {
       "id": "TEST-TIMES-RECORDED-4668",
       "area": "checks",
-      "claim": "A worker records how long Rust tests took from the output of its runs of changed and of the check that runs a folder's whole suite: from cargo test, each binary's time on the clock and, for each test, the most it can have taken, from when a thread was free for it to its finish; from cargo nextest, each test's own time. Each run of changed is recorded with its time and the binaries it ran, except one where a package didn't build, which keeps only the times of the tests that ran. Output that can't be read, or a cancelled run, records nothing wrong (issue #4668).",
+      "claim": "A worker records how long Rust tests took from the output of its runs of changed and of the check that runs a folder's whole suite: from cargo test, each binary's time on the clock and, for each test that passed, the most it can have taken, from when a thread was free for it to its finish; from cargo nextest, each test's own time. Each run of changed is recorded with its time and the binaries it ran, except one where a package didn't build, which keeps only the times of the tests that ran. Output that can't be read, or a cancelled run, records nothing wrong (issue #4668).",
       "tests": [
         "lib::changed_tests::cargo_test_output_gives_the_time_of_each_binary_and_how_soon_each_test_finished",
         "lib::changed_tests::nextest_output_gives_each_tests_own_time",
@@ -16,7 +16,7 @@
     {
       "id": "TEST-TIMES-AT-THE-LIMIT-4668",
       "area": "checks",
-      "claim": "A run of tests the check's time limit ends still records the times of the tests that finished, and that the run and the binary it stopped take at least as long as they had run. A cancelled run records nothing (issue #4668).",
+      "claim": "A run of tests the check's time limit ends still records the times of the tests that passed, and that the run and the binary it stopped take at least as long as they had run. A cancelled run records nothing (issue #4668).",
       "tests": [
         "lib::changed_tests::output_a_time_limit_cut_gives_the_finished_tests_and_a_least_time",
         "lib::changed_tests::a_changed_run_the_limit_stops_records_what_finished_and_a_cancelled_one_nothing"

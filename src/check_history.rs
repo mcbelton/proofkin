@@ -774,7 +774,7 @@ pub struct BinaryTime {
     pub at_least: bool,
 }
 
-/// How long a test took.
+/// How long a test took in its last runs: at most [`TEST_TIMES_KEPT`] times over both kinds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TestTime {
@@ -789,6 +789,14 @@ pub struct TestTime {
     pub within: Vec<u64>,
 }
 
+impl TestTime {
+    /// The median of its last times, of both kinds; none when it has none.
+    pub(crate) fn typical_millis(&self) -> Option<u64> {
+        let times: Vec<u64> = self.millis.iter().chain(&self.within).copied().collect();
+        median(&times)
+    }
+}
+
 /// One run of a check that runs tests, such as `changed`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -801,12 +809,23 @@ pub struct CheckTime {
     pub binaries: Vec<String>,
     /// The check's time limit stopped it: they take at least `millis`.
     pub at_least: bool,
+    /// One of its tests failed, so it can have ended sooner than its tests take.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
     /// The tests check changed selected for it, as one hash of their targets and names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
     /// The binary that ran longest in it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub longest: Option<String>,
+}
+
+impl CheckTime {
+    /// Whether it says how long its tests take, or that they take longer: not a run that ended
+    /// with a failed test, which can have failed at once.
+    pub(crate) fn tells_time(&self) -> bool {
+        self.at_least || !self.failed
+    }
 }
 
 /// What the output of a check's run said of how long its tests took.
@@ -824,7 +843,8 @@ pub(crate) struct BinaryRun {
     pub(crate) time: Option<BinaryTime>,
     /// The output named every test it has, so one not named no longer exists.
     pub(crate) all_named: bool,
-    /// The tests named, with what each took (none for an ignored one).
+    /// The tests named, with what each took: none for one ignored, failed or stopped by its
+    /// runner.
     pub(crate) tests: BTreeMap<String, Option<Took>>,
 }
 
@@ -897,11 +917,14 @@ impl TestTimes {
                 };
                 let test = binary.tests.entry(name).or_default();
                 test.at_ms = at_ms;
-                let (times, millis) = match took {
-                    Took::Itself(millis) => (&mut test.millis, millis),
-                    Took::Within(millis) => (&mut test.within, millis),
+                let (times, others, millis) = match took {
+                    Took::Itself(millis) => (&mut test.millis, &mut test.within, millis),
+                    Took::Within(millis) => (&mut test.within, &mut test.millis, millis),
                 };
                 push_last(times, millis, TEST_TIMES_KEPT);
+                // It replaces the oldest of the other kind, which would else never age.
+                let over = (times.len() + others.len()).saturating_sub(TEST_TIMES_KEPT);
+                others.drain(..over);
             }
         }
         if let Some(check) = run.check {
@@ -1192,6 +1215,35 @@ mod tests {
         assert_eq!(TestTimes::load(home.path(), "one"), TestTimes::default());
         record("one", 80);
         assert_eq!(millis(&TestTimes::load(home.path(), "one")), [80]);
+    }
+
+    /// Issue #4668: a test's newer times count whichever runner said them, so one that has
+    /// become slow isn't held to what it once took.
+    #[test]
+    fn a_tests_newer_times_replace_its_older_ones_from_the_other_runner() {
+        let mut times = TestTimes::default();
+        let mut typical = |took: Took| {
+            times.add(TestRun {
+                check: None,
+                binaries: vec![BinaryRun {
+                    name: "src/lib.rs".to_owned(),
+                    tests: BTreeMap::from([("a".to_owned(), Some(took))]),
+                    ..BinaryRun::default()
+                }],
+            });
+            let test = &times.binaries["src/lib.rs"].tests["a"];
+            assert!(test.millis.len() + test.within.len() <= TEST_TIMES_KEPT);
+            test.typical_millis().unwrap()
+        };
+        for _ in 0..TEST_TIMES_KEPT {
+            assert_eq!(typical(Took::Itself(1_000)), 1_000);
+        }
+        // One slow run can be the machine's; a second one is the test's.
+        assert_eq!(typical(Took::Within(720_000)), 1_000);
+        assert_eq!(typical(Took::Within(720_000)), 720_000);
+        assert_eq!(typical(Took::Within(720_000)), 720_000);
+        assert_eq!(typical(Took::Itself(2_000)), 720_000);
+        assert_eq!(typical(Took::Itself(2_000)), 2_000);
     }
 
     /// Issue #4668: the times kept are bounded: the last runs of each binary, test and check,

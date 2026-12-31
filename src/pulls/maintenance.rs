@@ -239,12 +239,20 @@ pub(crate) fn why_failed(error: &anyhow::Error) -> String {
     }
 }
 
+/// A tree check changed passed on, and the commit from which it took the change it selected
+/// its tests for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PassedTree {
+    pub(crate) from: String,
+    pub(crate) tree: String,
+}
+
 #[derive(Default)]
 pub(crate) struct RetryRound {
     /// The trees check changed really passed on in this round
     /// ([`crate::changed_tests::really_passed`]): after a merge of the base into one, it
-    /// selects from what the merge changed.
-    pub(crate) passed_trees: Vec<String>,
+    /// selects from what the merge changed, if that pass covered the pull request's change.
+    pub(crate) passed_trees: Vec<PassedTree>,
     /// The pinned PR diff's `.proofkin/` paths, refreshed before the model starts.
     pub(crate) pull_changes: Vec<String>,
     pub(crate) failures: Vec<String>,

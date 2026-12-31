@@ -3314,7 +3314,10 @@ fn changed_timeout(result: &mut CheckResult, pull_request_ci: bool, timeouts_to_
 /// ([`crate::changed_tests::choose`], #2790) to the checks left to that CI, `left`: it ran no
 /// test, so it is no pass, and that CI is the step's gate. Returns why it left them, for the
 /// step's result; none if no such check is there.
-fn changed_left_to_ci(results: &mut Vec<CheckResult>, left: &mut Vec<String>) -> Option<String> {
+pub(super) fn changed_left_to_ci(
+    results: &mut Vec<CheckResult>,
+    left: &mut Vec<String>,
+) -> Option<String> {
     let at = results
         .iter()
         .position(|r| changed_ran_no_test(r).is_some())?;

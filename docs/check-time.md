@@ -77,16 +77,17 @@ CI runs the whole suite on the pull request. So, where that CI runs the tests:
   Over 10 minutes, the step passes on fmt and clippy, the check says *left to CI: changed
   selects N of M tests*, why, and which test binary made the selection too long, and the
   step's record lists `changed` as left to the pull request's CI, whose verdict on the merged
-  head then decides the step's claims. Where the folder's CI doesn't run tests, `changed` runs
-  them as before.
+  head then decides the step's claims. A review round leaves them to CI too, and says so in its
+  report and replies; a CI fix runs them. Where the folder's CI doesn't run tests, `changed`
+  runs them as before.
 - **The recorded times are kept across restarts** with the worker's check history, bounded in
   size. A test that no longer exists is dropped when its binary next runs all its tests
   ([more](#how-long-each-test-binary-takes)).
-- **After a round's first pass, a merge of the base costs little.** A `changed` on the same
-  change with only the base merged in runs only tests in files that both the change and the
-  merge changed: the change's own selected tests there, plus any test the merge itself
-  changed. The pull request's CI runs the rest on the merged head
-  ([more](#what-changed-runs-after-a-merge)).
+- **After a round's first pass, a merge of the base costs little.** Where the pull request's CI
+  runs the folder's tests, a `changed` on the same change with only the base merged in runs
+  only tests in files that both the change and the merge changed: the change's own selected
+  tests there, plus any test the merge itself changed. That CI runs the rest on the merged
+  head ([more](#what-changed-runs-after-a-merge)).
 - **A `changed` that times out after the model finished is a warning**, not a failure. The
   step ends done with the warning on its card and in the pull request's description, and CI
   decides. A test that fails, or a build error, still fails the check. This includes the
@@ -126,24 +127,28 @@ estimates how long its tests take on the clock from the times below:
 - **A binary's tests run at the same time**, as many as the machine has processors (or
   `RUST_TEST_THREADS` says), each starting once one before it has finished. The estimate
   follows that, so it is far less than the sum of the tests' times. `cargo test` runs the
-  binaries one after another, so their times add up.
-- **Each test counts as the median of its recorded times**, and one with none as the median of
-  its binary's tests.
+  binaries one after another, so their times add up. Each of a package's programs is such a
+  binary, and a test name that two of them have runs in both.
+- **Each test counts as the median of its last three recorded times**, whichever runner said
+  them, and one with none as the median of its binary's tests.
 - **A binary with no test times** has no median. The time of the last `changed` that ran the
-  same binaries counts then, if it is longer than the other binaries' tests take.
+  same binaries counts then, if it is longer than the other binaries' tests take. A run that
+  ended with a failed test doesn't count, as it can have ended early.
 - **With neither**, the tests run, however many of the suite's they are, and their times are
   recorded.
 
-When the time limit stopped the last run of exactly the same tests, they take at least that
-long, even if those that finished were quick. The next run leaves them to CI, saying *the time
-limit stopped their last run on this worker after 30 min*, until each of them has finished in a
-later run.
+When the time limit stopped the last run of exactly the same tests after more than 10 minutes,
+they take at least that long, even if those that finished were quick. The next run leaves them
+to CI, saying *the time limit stopped their last run on this worker after 30 min*, until each
+of them has passed in a later run. A stop after 10 minutes or less doesn't say that they take
+longer than that, so they run again.
 
 ## What `changed` runs after a merge
 
 Issue [#4668](https://github.com/mcbelton/proofkin/issues/4668). A pull request round merges
 its base again when the base moved while the round ran. If `changed` had passed in that round
-and only the base was merged in since, it runs again only for what the merge changed:
+on the pull request's change, only the base was merged in since, and the pull request's CI
+runs the folder's tests, it runs again only for what the merge changed:
 
 - **the change's own tests** in files the merge changed too, and
 - **tests the merge itself changed** in those same files.
@@ -152,14 +157,22 @@ It runs no other test the merge brings: the pull request's CI runs those, and th
 tests in the files the merge left alone. So a test that breaks only because of merged code in
 another file is found by CI, not here. The 10 minute estimate applies to this smaller
 selection. The output says *Selected only what the merge of the base changed since* and the
-commit the check passed on.
+commit the check passed on. The round's report repeats that, and says when `changed` ran no
+test on the merge or left its tests to CI.
 
 `changed` selects as on a first pass when:
 
+- the pull request's CI doesn't run the folder's tests, so nothing would run those left out;
 - it didn't really pass in this round: it failed, was stopped, was left to CI or had no test to
   run;
+- its pass covered only part of the pull request's change: a round's own check selects from
+  what the round changed, so it counts only when the pull request had changed no Rust file
+  before the round;
 - the change differs from the one that passed: the checkout isn't exactly Git's merge of the
   base into it, for example after an edit or a resolved conflict, or it has an untracked file;
+- the merge changed how the tests are built, which can break any of them: a `Cargo.toml`,
+  `Cargo.lock`, `build.rs`, Cargo's configuration (`.cargo`) or the toolchain file, anywhere in
+  the repository;
 - Git can't say what the merge changed.
 
 The merge that opens a round, and the one that only updates a pull request's branch, come
@@ -176,22 +189,26 @@ keeps:
 - **each test binary's last five runs**: their time on the clock, with the binary's tests in
   parallel, how many tests ran and whether those were all it has. `cargo test` runs the
   binaries one after another, so a run takes the sum of its binaries' times;
-- **each test's last three times**. `cargo test` doesn't say how long a test took, so this is
-  the most it can have taken: from when a thread was free for it, as the tests before it
-  finished, to its own finish. `cargo nextest` says each test's own time, but no binary's;
+- **each test's last three times**, over both runners. `cargo test` doesn't say how long a test
+  took, so this is the most it can have taken: from when a thread was free for it, as the tests
+  before it finished, to its own finish. `cargo nextest` says each test's own time, but no
+  binary's. A test that failed or was stopped keeps its earlier times: how soon it failed isn't
+  how long it takes;
 - **the last 30 runs** of `changed` and of the suite: the time their binaries ran, without the
-  build or the wait for a slot, which binaries those were and which took longest, and, for
-  `changed`, a hash of the tests it selected.
+  build or the wait for a slot, which binaries those were and which took longest, whether a
+  test failed, and, for `changed`, a hash of the tests it selected.
 
-A run its time limit stops keeps the times of the tests that finished, and marks the run and
+A run its time limit stops keeps the times of the tests that passed, and marks the run and
 the binary it stopped as taking *at least* as long as they ran. A run that is cancelled, or
 whose output can't be read, records no time for what it didn't say, and never fails the check
 for it. Runs on the commit a change started from aren't recorded.
 
 When a binary runs all its tests, those it no longer has are dropped; a run of some of them
-drops none. A run of the whole suite drops the binaries whose file is gone. `changed` drops
-none, as the file can be on another branch. The worker keeps at most 500 binaries and 20,000
-tests for a folder, and 50 folders, those that ran last.
+drops none. `cargo nextest` doesn't name the tests it skips, such as ignored ones, so its run
+drops tests only when it skipped none and its output named every test. A run of the whole
+suite drops the binaries whose file is gone. `changed` drops none, as the file can be on
+another branch. The worker keeps at most 500 binaries and 20,000 tests for a folder, and 50
+folders, those that ran last.
 
 ## The claims check's build and tests
 

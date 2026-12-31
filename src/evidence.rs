@@ -1291,8 +1291,7 @@ async fn run_check_with_output(
                 let output = output.await.unwrap_or_default();
                 if timed_out || (result.exit_code.is_some() && result.stop_reason().is_none()) {
                     let stopped = timed_out.then(|| began + timeout);
-                    let whole = crate::changed_tests::nextest_runs_all(command);
-                    let times = output.times(None, stopped, whole, threads);
+                    let times = output.times(None, stopped, threads);
                     crate::changed_tests::record_times(home, name, dir, times).await;
                 }
             }
