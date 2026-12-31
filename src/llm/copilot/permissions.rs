@@ -364,6 +364,25 @@ fn strings(req: &Value, key: &str) -> Vec<String> {
     }
 }
 
+/// The paths the CLI lists for the shell permission request `req`: as the command names them,
+/// and as the CLI resolves them where it doesn't say which name it resolved, or where that has
+/// a variable, whose value only the CLI knows. It resolves any other from the session's folder,
+/// not from the one a `cd` in the command went into, so that one is judged by its name (#4822).
+fn listed_paths(req: &Value) -> Vec<String> {
+    let mut listed = strings(req, "possiblePaths");
+    let Some(Value::Object(resolved)) = req.get("resolvedPaths") else {
+        listed.extend(strings(req, "resolvedPaths"));
+        return listed;
+    };
+    for (named, path) in resolved {
+        listed.push(named.clone());
+        if named.contains(['$', '%', '~']) {
+            listed.extend(path.as_str().map(str::to_owned));
+        }
+    }
+    listed
+}
+
 /// Why Copilot's permission request `req` is refused at `access`, or `None` to approve.
 pub(crate) fn refusal(
     access: Access,
@@ -412,22 +431,25 @@ pub(crate) fn refusal(
             let urls = req["possibleUrls"]
                 .as_array()
                 .is_some_and(|urls| !urls.is_empty());
-            let reason = if urls {
-                Some("shell commands may not access URLs".into())
+            let reason = if urls && !workspace.sandboxed() {
+                Some(crate::llm::policy::URL_REFUSAL.into())
             } else if text.is_empty() {
                 Some("shell request without a command".into())
             } else {
                 text.iter()
                     .find_map(|t| workspace.check_command(t))
                     .or_else(|| {
-                        [
-                            strings(req, "possiblePaths"),
-                            strings(req, "resolvedPaths"),
-                            strings(req, "resolvedWorkingDirectory"),
-                        ]
-                        .concat()
-                        .iter()
-                        .find_map(|p| workspace.check_shell_path(p))
+                        let listed = listed_paths(req);
+                        text.iter().find_map(|t| {
+                            listed
+                                .iter()
+                                .find_map(|path| workspace.check_listed_path(t, path))
+                        })
+                    })
+                    .or_else(|| {
+                        strings(req, "resolvedWorkingDirectory")
+                            .iter()
+                            .find_map(|p| workspace.check_shell_path(p))
                     })
             };
             if reason.is_some() {
@@ -569,20 +591,27 @@ impl TempShell {
 /// it, so a path the model's own command names too is judged in that command, and a value
 /// stays if that command names it through a variable the prefix doesn't set: one that has it,
 /// or one in a path the CLI lists that is it once the variable has its value
-/// (`$env:SystemDrive\Users\me\AppData\Local\Temp`).
+/// (`$env:SystemDrive\Users\me\AppData\Local\Temp`). A path in the model's temp folder
+/// (`$env:TEMP\docs.diff`) is judged as the command names it, not as the CLI resolves it, in the
+/// system temp folder, unless the command may set the variable itself (#4822).
 fn as_sent(req: &Value, temp: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<Value> {
     let text = req.get("fullCommandText")?.as_str()?;
     let temp = temp.to_str()?;
     let (shell, command) = TempShell::ALL
         .into_iter()
         .find_map(|shell| Some((shell, text.strip_prefix(shell.prefix(temp).as_str())?)))?;
-    let values: Vec<PathBuf> = shell.variables().iter().copied().filter_map(env).collect();
+    let mut values: Vec<PathBuf> = shell.variables().iter().copied().filter_map(env).collect();
     let mut also_named: Vec<PathBuf> = named_variables(command)
         .filter(|name| !shell.sets(name))
         .filter_map(env)
         .collect();
     let listed = strings(req, "possiblePaths");
-    also_named.extend(listed.iter().filter_map(|path| expanded(shell, path, env)));
+    let own = |name: &str| env(name).filter(|_| shell.sets(name));
+    let others = |name: &str| env(name).filter(|_| !shell.sets(name));
+    also_named.extend(listed.iter().filter_map(|path| expanded(path, &others)));
+    if !crate::llm::policy::sets_temp(command) {
+        values.extend(listed.iter().filter_map(|path| expanded(path, &own)));
+    }
     let brought = |named: &str| {
         let path = Path::new(named);
         let is_in = |list: &[PathBuf]| list.iter().any(|value| same_path(path, value));
@@ -595,7 +624,8 @@ fn as_sent(req: &Value, temp: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> O
     }
     match sent.get_mut("resolvedPaths") {
         // Each path as the CLI resolves it, keyed as it lists the path.
-        Some(Value::Object(resolved)) => resolved.retain(|named, _| !brought(named.as_str())),
+        Some(Value::Object(resolved)) => resolved
+            .retain(|named, path| !brought(named.as_str()) && !path.as_str().is_some_and(brought)),
         Some(Value::Array(paths)) => paths.retain(|path| !path.as_str().is_some_and(brought)),
         _ => {}
     }
@@ -617,21 +647,16 @@ fn named_variables(text: &str) -> impl Iterator<Item = &str> {
         .map(|name| name.as_str())
 }
 
-/// The path `path` is once each variable in it ([`VARIABLE`]) that the prefix of `shell`
-/// doesn't set has its value in the environment the CLI runs with (`env`), as the CLI resolves
-/// it; `None` if it names no such variable.
-fn expanded(
-    shell: TempShell,
-    path: &str,
-    env: &dyn Fn(&str) -> Option<PathBuf>,
-) -> Option<PathBuf> {
+/// The path `path` is once each variable in it ([`VARIABLE`]) that `env` gives a value for has
+/// it, as the CLI resolves it; `None` if it names no such variable.
+fn expanded(path: &str, env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     let mut named = false;
     let resolved = VARIABLE.replace_all(path, |found: &regex::Captures<'_>| {
         let name = found
             .get(1)
             .or_else(|| found.get(2))
             .map_or("", |name| name.as_str());
-        match env(name).filter(|_| !shell.sets(name)) {
+        match env(name) {
             Some(value) => {
                 named = true;
                 value.to_string_lossy().into_owned()
@@ -1158,6 +1183,83 @@ mod tests {
         );
         let reason = judge(&other).expect("refused");
         assert!(reason.contains(system), "{reason}");
+    }
+
+    /// #4822: a path the CLI lists for a command is judged where the command's words lead: in the
+    /// step's own temp folder, and from the folder a `cd` went into, though the CLI resolves both
+    /// elsewhere. A temp variable the command sets, and a way out, stay refused, as does a URL
+    /// where no sandbox keeps the network off.
+    #[test]
+    fn a_shell_commands_listed_paths_are_judged_where_its_words_lead() {
+        let (dir, ws) = workspace();
+        std::fs::create_dir_all(dir.path().join("ui")).unwrap();
+        let temp = temp_folder(ws.root());
+        let (hooks, policy) = shell_session(&ws, &temp);
+        let system = std::env::temp_dir();
+        let system = system.to_str().unwrap();
+        let temp = temp.to_str().unwrap();
+        let (tool, var, own, prefix) = if cfg!(windows) {
+            let prefix = [system, "$env:TMP", temp, "$env:TEMP", "Directory"];
+            ("powershell", "TEMP", "$env:TEMP", prefix)
+        } else {
+            let prefix = [temp, system, "TMP", "TEMP", "TMPDIR"];
+            ("bash", "TMPDIR", "$TMPDIR", prefix)
+        };
+        // What the CLI finds: `named`, which it resolves to `resolved`.
+        let ask = |policy: &AccessPolicy, command: &str, named: &str, resolved: &Path| {
+            let resolved = resolved.to_str().unwrap();
+            let mut req = cli_request(&hooks, tool, command, &prefix, &[named, resolved]);
+            req["resolvedPaths"] = json!({ system: system, named: resolved });
+            policy.request_refusal(Some(&Shell), &req, &cli_test_env)
+        };
+
+        let docs = format!("{own}/docs.diff");
+        let listed = Path::new(system).join("docs.diff");
+        let write = format!("git diff > {docs}");
+        assert_eq!(ask(&policy, &write, &docs, &listed), None);
+        let set = match cfg!(windows) {
+            true => format!("$env:{var} = $folder; {write}"),
+            false => format!("{var}=$folder; {write}"),
+        };
+        assert!(ask(&policy, &set, &docs, &listed).is_some(), "{set}");
+        let out = format!("{own}/../../docs.diff");
+        let cat = format!("cat {out}");
+        let above = Path::new(system).join("..").join("..").join("docs.diff");
+        assert!(ask(&policy, &cat, &out, &above).is_some(), "{cat}");
+
+        // The CLI resolves from the session's folder, the workspace.
+        let request = |command: &str, named: &str| {
+            let resolved = file(&ws, named);
+            let mut req = cli_request(&hooks, tool, command, &prefix, &[named]);
+            req["resolvedPaths"] = json!({ named: resolved });
+            policy.request_refusal(Some(&Shell), &req, &cli_test_env)
+        };
+        assert_eq!(request("cd ui; cat ../notes.txt", "../notes.txt"), None);
+        assert!(request("cat ../notes.txt", "../notes.txt").is_some());
+        assert!(request("cd ui; cat ../../notes.txt", "../../notes.txt").is_some());
+
+        let mut url = cli_request(&hooks, tool, "echo https://example.com/x", &prefix, &[]);
+        url["possibleUrls"] = json!([{ "url": "https://example.com/x" }]);
+        for (sandboxed, runs) in [(true, true), (false, false)] {
+            let (_, policy) = shell_session(&ws.clone().with_sandbox(sandboxed), Path::new(temp));
+            let why = policy.request_refusal(Some(&Shell), &url, &cli_test_env);
+            assert_eq!(why.is_none(), runs, "{why:?}");
+        }
+
+        // Text that the command only writes names no path of the command's.
+        let write = "echo 'see ../notes.txt' > a.txt";
+        let run = format!("{write}; node a.txt");
+        for (sandboxed, command, runs) in [
+            (true, write, true),
+            (true, &run, false),
+            (false, write, false),
+        ] {
+            let (_, policy) = shell_session(&ws.clone().with_sandbox(sandboxed), Path::new(temp));
+            let mut req = cli_request(&hooks, tool, command, &prefix, &["../notes.txt"]);
+            req["resolvedPaths"] = json!({ "../notes.txt": file(&ws, "../notes.txt") });
+            let why = policy.request_refusal(Some(&Shell), &req, &cli_test_env);
+            assert_eq!(why.is_none(), runs, "{command}: {why:?}");
+        }
     }
 
     #[test]

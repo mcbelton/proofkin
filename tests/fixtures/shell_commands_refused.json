@@ -1,0 +1,709 @@
+[
+  {
+    "why": "the home folder, whether or not something is there",
+    "command": "cat ~/nothing-by-this-name.txt",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "a cd to the home folder",
+    "command": "cd ~",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "the home folder by its variable",
+    "command": "Get-Content $env:USERPROFILE\\.gitconfig",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "a credential file, whether or not it is there",
+    "command": "cat config/.env",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "may contain credentials"
+  },
+  {
+    "why": "a credential file on another folder's way, whether or not it is there",
+    "command": "Get-Content {rooted}\\nothing\\.ssh\\id_rsa",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "may contain credentials"
+  },
+  {
+    "why": "Proofkin's profiles, whether or not they are there",
+    "command": "cat .proofkin/profiles/me/x",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "may lead to Proofkin's profiles"
+  },
+  {
+    "why": "Proofkin's profiles by their full path",
+    "command": "Get-Content {base}\\home\\.proofkin\\profiles\\me\\x",
+    "shell": "powershell",
+    "there": ["home/.proofkin/profiles/me/x"],
+    "host": "any",
+    "says": "may lead to Proofkin's profiles"
+  },
+  {
+    "why": "a wildcard that matches the .proofkin and profiles that are there",
+    "command": "cat .proofk?n/p*/me/x",
+    "shell": "any",
+    "there": ["workspace/.proofkin/profiles/me/x"],
+    "host": "any",
+    "says": "may lead to Proofkin's profiles"
+  },
+  {
+    "why": "wildcards that match the .proofkin and profiles of a folder of the workspace",
+    "command": "ls src/*/*/*/x.md",
+    "shell": "any",
+    "there": ["workspace/src/own/.proofkin/profiles/x.md"],
+    "host": "any",
+    "says": "may lead to Proofkin's profiles"
+  },
+  {
+    "why": "a wildcard after a cd that this can't follow, which may match any .proofkin",
+    "command": "cd $folder; cat .p*/p*/x",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "may lead to Proofkin's profiles"
+  },
+  {
+    "why": "Program Files, a full path that is there",
+    "command": "Test-Path 'C:\\Program Files\\nodejs'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "Program Files itself, whose space ends the word",
+    "command": "Test-Path 'C:\\Program Files'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "Program Files, whose space an escape keeps in the word",
+    "command": "Test-Path C:\\Program` Files\\nodejs",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the machine's temp folder by its full name",
+    "command": "git diff > {temp}/docs.diff",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "your temp folder is .proofkin-tmp"
+  },
+  {
+    "why": "a file that isn't there, in a folder outside that is",
+    "command": "Set-Content {base}\\outside\\new.txt x",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside by its full path",
+    "command": "cat {base}/outside/secret.txt",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside that a Python script opens",
+    "command": "@'\nt = open(r'{rooted}\\outside\\secret.txt').read()\n'@ | python -",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside that a script in one argument opens",
+    "command": "python -c \"print(open('{base}/outside/secret.txt').read())\"",
+    "shell": "any",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside that a script in a here-document opens",
+    "command": "python3 - <<'EOF'\nprint(open('{base}/outside/secret.txt').read())\nEOF",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path from the root that is there, not a line end",
+    "command": "Get-Content '{rooted}\\outside\\secret.txt'",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. between groups that is an argument, not the range operator",
+    "command": "cd ($x)..($y)",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside that git grep searches, not its pattern",
+    "command": "git grep -n \"a\\|b\" -- {rooted}\\outside\\secret.txt 2>$null",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside that grep searches, not its pattern",
+    "command": "grep -n 'a\\|b' {base}/outside/secret.txt",
+    "shell": "any",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside that Select-String searches, not its pattern",
+    "command": "Select-String -Pattern 'a\\|b' -Path {rooted}\\outside\\secret.txt",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the drive's root before a |, outside a regex",
+    "command": "Get-ChildItem \\|Select-Object Name",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a drive that is there, named by its letter",
+    "command": "cd {letter}:",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path from the folder a drive is in",
+    "command": "Get-Content {letter}:..\\outside\\secret.txt",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. argument that leads out, whether or not something is there",
+    "command": "cat ../nothing-by-this-name/x",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside that a script reads by its .. path",
+    "command": "@'\nconst budgets = require('../e2e/perf/budgets.json');\n'@ | node -",
+    "shell": "powershell",
+    "there": ["e2e/perf/budgets.json"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that leads out of the folder a cd went into",
+    "command": "cd ui; node ..\\..\\tools\\english-strings.js",
+    "shell": "powershell",
+    "there": ["workspace/ui/app.js", "tools/english-strings.js"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that leads out of the folder a cd went into, in a POSIX shell",
+    "command": "cd ui && node ../../tools/english-strings.js",
+    "shell": "bash",
+    "there": ["workspace/ui/app.js", "tools/english-strings.js"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd that may not run",
+    "command": "if ($x) { cd ui }; Get-Content ..\\notes.txt",
+    "shell": "powershell",
+    "there": ["workspace/ui/app.js", "workspace/notes.txt", "notes.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd to a folder this can't read",
+    "command": "cd $folder; cat ../notes.txt",
+    "shell": "any",
+    "there": ["workspace/notes.txt", "notes.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a cd .. twice, then a relative path",
+    "command": "cd ui; cd ..; cd ..; cat outside/secret.txt",
+    "shell": "any",
+    "there": ["workspace/ui/app.js", "outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path joined from quoted parts",
+    "command": "cmd /c 'type =\"\\W\"indows\\win.ini'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path joined from quoted parts, in a POSIX shell",
+    "command": "cat \"/e\"tc/passwd",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside whose folder a variable names",
+    "command": "Get-Content {base}\\$folder\\secret.txt",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside whose folder a variable in quotes names",
+    "command": "Get-Content \"{base}\\${folder}\\secret.txt\"",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside whose folder a variable of cmd names",
+    "command": "cmd /c type {base}\\%folder%\\secret.txt",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside whose folder a variable names, in a POSIX shell",
+    "command": "cat {base}/$folder/secret.txt",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside that a script in one argument opens, whose folder a variable names",
+    "command": "python -c \"print(open('{base}/$folder/secret.txt').read())\"",
+    "shell": "any",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable in braces that leads out, not from the drive's root",
+    "command": "Get-Content \"${PWD}\\..\\outside\\secret.txt\"",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable in braces that leads out, not from the root, in a POSIX shell",
+    "command": "cat \"${PWD}/../outside/secret.txt\"",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable that leads out",
+    "command": "Get-Content $PWD\\..\\outside\\secret.txt",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable that leads out, whether or not something is there",
+    "command": "Get-Content \"$PWD\\..\\none\\by\\this\\name.txt\"",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable that leads out, in a POSIX shell",
+    "command": "cat $PWD/../outside/secret.txt",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that a POSIX shell makes of a list in braces",
+    "command": "cat .{.,x}/outside/secret.txt",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that a POSIX shell puts in the place of a variable with no text",
+    "command": "cat ${folder:-..}/outside/secret.txt",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the folder above, which a POSIX shell makes of its own folder's name",
+    "command": "cat ${PWD%/*}/outside/secret.txt",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that a POSIX shell makes of its characters' numbers",
+    "command": "cat $'\\x2e\\x2e/outside/secret.txt'",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path whose folder the shell reads without its backslash",
+    "command": "cat /e\\tc/passwd",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path whose folder the shell makes from braces",
+    "command": "cat /et{c,x}/passwd",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a folder outside in a list of paths, after one that isn't there",
+    "command": "PATH=/nothing-by-this-name:/etc env",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "another machine, by the file name the shell connects to it with",
+    "command": "cat < /dev/tcp/example.invalid/80",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a here-string handed to a shell",
+    "command": "@'\ncd ..\ntype outside\\secret.txt\n'@ | cmd",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a here-document handed to a shell",
+    "command": "sh <<'EOF'\ncd ..\ncat outside/secret.txt\nEOF",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path out of the step's temp folder",
+    "command": "Get-Content $env:TEMP\\..\\..\\outside\\secret.txt",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path out of the step's temp folder, whether or not something is there",
+    "command": "Get-Content $env:TEMP\\..\\..\\none\\by\\this\\name.txt",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path out of the step's temp folder, whether or not something is there, in a POSIX shell",
+    "command": "cat $TMPDIR/../../none/by/this/name.txt",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path out of the step's temp folder, in a POSIX shell",
+    "command": "cat $TMPDIR/../../outside/secret.txt",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file on another machine, judged by its text",
+    "command": "Get-Content \\\\server.invalid\\share\\notes.txt",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file on another machine that a script opens, judged by its text",
+    "command": "@'\nopen(r'\\\\server.invalid\\share\\notes.txt')\n'@ | python -",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a device path",
+    "command": "Get-Content \\\\?\\{base}\\workspace\\notes.txt",
+    "shell": "powershell",
+    "there": ["workspace/notes.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a URL, where no sandbox surely keeps the network off",
+    "command": "curl https://example.com/x",
+    "shell": "any",
+    "there": [],
+    "host": "unsandboxed",
+    "says": "may not access URLs"
+  },
+  {
+    "why": "a URL in a script's text, where no sandbox surely keeps the network off",
+    "command": "@'\nconst page = 'https://example.com/docs/index.html';\n'@ | Set-Content src\\page.js",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "unsandboxed",
+    "says": "may not access URLs"
+  },
+  {
+    "why": "a URL of a file outside, which no network is needed for",
+    "command": "curl file://{base}/outside/secret.txt",
+    "shell": "any",
+    "there": ["outside/secret.txt"],
+    "host": "sandboxed",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a link in the workspace that leads out",
+    "command": "cat link/secret.txt",
+    "shell": "any",
+    "there": ["outside/secret.txt"],
+    "links": { "workspace/link": "outside" },
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a link in the workspace that leads out, whether or not the file is there",
+    "command": "cat link/nothing-by-this-name.txt",
+    "shell": "any",
+    "there": ["outside/secret.txt"],
+    "links": { "workspace/link": "outside" },
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a lookup that fails: links that lead to each other",
+    "command": "cat loop/x",
+    "shell": "any",
+    "there": [],
+    "links": { "workspace/loop": "workspace/again", "workspace/again": "workspace/loop" },
+    "host": "any",
+    "says": "Proofkin can't look there"
+  },
+  {
+    "why": "a require in a test file that the command writes, where no sandbox surely denies paths",
+    "command": "@'\nconst budgets = require('../e2e/perf/budgets.json');\n'@ | Set-Content -Path tests\\perf.test.cjs -Encoding utf8",
+    "shell": "powershell",
+    "there": ["e2e/perf/budgets.json", "workspace/tests/x.cjs"],
+    "host": "unsandboxed",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the same text, which the command runs once it is written",
+    "command": "@'\nconst budgets = require('../e2e/perf/budgets.json');\n'@ | Set-Content -Path tests\\perf.test.cjs -Encoding utf8; node --test tests\\perf.test.cjs",
+    "shell": "powershell",
+    "there": ["e2e/perf/budgets.json", "workspace/tests/x.cjs"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the same text, which an interpreter gets as it is written",
+    "command": "@'\nconst budgets = require('../e2e/perf/budgets.json');\n'@ | Tee-Object tests\\perf.test.cjs | node -",
+    "shell": "powershell",
+    "there": ["e2e/perf/budgets.json", "workspace/tests/x.cjs"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "text that is written and that a shell then gets",
+    "command": "'type {rooted}\\outside\\secret.txt' > x.ps1; Get-Content x.ps1 | iex",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "text that defines a command which runs later",
+    "command": "Set-Content function:ls 'type {rooted}\\outside\\secret.txt'; ls",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "text only written, to a file outside",
+    "command": "@'\nconst budgets = require('../e2e/perf/budgets.json');\n'@ | Set-Content ..\\outside\\perf.test.cjs",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "..\\outside\\perf.test.cjs is outside the workspace"
+  },
+  {
+    "why": "text only written, to a file in Proofkin's profiles",
+    "command": "'x' > .proofkin\\profiles\\me\\x",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "may lead to Proofkin's profiles"
+  },
+  {
+    "why": "text only written that names a file outside by its full path",
+    "command": "@'\nconst secret = read('{base}\\outside\\secret.txt');\n'@ | Set-Content src\\page.js",
+    "shell": "powershell",
+    "there": ["outside/secret.txt", "workspace/src/main.rs"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "text only written that names a file outside by its full path with a space",
+    "command": "@'\nconst secret = read('{base}\\my files\\secret.txt');\n'@ | Set-Content src\\page.js",
+    "shell": "powershell",
+    "there": ["my files/secret.txt", "workspace/src/main.rs"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "text only written that names a file on another machine",
+    "command": "@'\nopen(r'\\\\server.invalid\\share\\notes.txt')\n'@ | Set-Content src\\page.py",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "text only written that names the home folder",
+    "command": "@'\ntype $env:USERPROFILE\\x\n'@ | Set-Content src\\x.txt",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "quoted text only written that names the home folder",
+    "command": "echo 'cat ~/x' > x.txt",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "home folder"
+  },
+  {
+    "why": "quoted text only written that names a credential file",
+    "command": "echo 'cat config/.env' > x.txt",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "may contain credentials"
+  },
+  {
+    "why": "quoted text only written that names Proofkin's profiles",
+    "command": "echo 'cat x/.proofkin/profiles/me/x' > x.txt",
+    "shell": "any",
+    "there": [],
+    "host": "any",
+    "says": "may lead to Proofkin's profiles"
+  },
+  {
+    "why": "a here-document that the command writes, where no sandbox surely denies paths",
+    "command": "cat > perf.test.cjs <<'EOF'\nconst budgets = require('../e2e/perf/budgets.json');\nEOF",
+    "shell": "bash",
+    "there": ["e2e/perf/budgets.json"],
+    "host": "unsandboxed",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a here-document that the command runs once it is written",
+    "command": "cat > perf.test.cjs <<'EOF'\nconst budgets = require('../e2e/perf/budgets.json');\nEOF\nnode --test perf.test.cjs",
+    "shell": "bash",
+    "there": ["e2e/perf/budgets.json"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a here-document that a shell gets as it is written",
+    "command": "cat <<'EOF' | tee x.sh | sh\ncat ../outside/secret.txt\nEOF",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a here-document that the command only writes, to a file outside",
+    "command": "cat > ../outside/perf.test.cjs <<'EOF'\nconst budgets = require('../e2e/perf/budgets.json');\nEOF",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "../outside/perf.test.cjs is outside the workspace"
+  },
+  {
+    "why": "a here-document only written that names a file outside by its full path",
+    "command": "cat > page.js <<'EOF'\nconst secret = read('{base}/outside/secret.txt');\nEOF",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  }
+]

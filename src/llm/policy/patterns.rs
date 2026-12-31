@@ -395,124 +395,6 @@ fn commands(text: &str) -> Option<(Vec<Segment>, bool)> {
     (!redefined).then_some((segments, git_is_git))
 }
 
-/// Whether `word`, a word of a shell command without its quotes, is a regex rather than a path
-/// from the drive's root on Windows: a class's or a word boundary's escape (`\s`, `\S`, `\d`,
-/// `\w`, `\b`) and then what only a regex has after it (`\s+`, `\d{2}`, `\w|`), with no `..` that
-/// would lead out of the folder it names (`\s+\..\Windows`), nor a wildcard (`*`, `?`, `[`) that
-/// may match a path (`\w*\win.ini`). `\Windows\win.ini` is a path.
-pub(super) fn regex_word(word: &str) -> bool {
-    let mut chars = word.chars();
-    chars.next() == Some('\\')
-        && chars.next().is_some_and(|c| "sSdwb".contains(c))
-        && chars.next().is_some_and(|c| "+](){}|^$".contains(c))
-        && !word.contains("..")
-        && !word.contains(['*', '?', '['])
-}
-
-/// Whether the word at `span` in the shell command `text` is a whole quoted string of line end
-/// and tab escapes (`'\r\n'`, `b"\n"`) that is a value in a script's code, as one given to Python
-/// or Node in the command has them (`s.replace('\r\n', '\n')`, `if "\r\n" in s`), rather than a
-/// path from the drive's root on Windows. An argument of a command (`type "\n"`) isn't, nor a
-/// string that `cmd` joins to what follows it (`"\t"emp`).
-pub(super) fn quoted_line_end(text: &str, span: &std::ops::Range<usize>) -> bool {
-    let word = text[span.clone()].as_bytes();
-    let escapes = word.len() % 2 == 0
-        && word
-            .chunks(2)
-            .all(|escape| matches!(escape, br"\r" | br"\n" | br"\t"));
-    let before = &text[..span.start];
-    let after = &text[span.end..];
-    let Some(quote) = before
-        .chars()
-        .next_back()
-        .filter(|c| matches!(c, '\'' | '"'))
-    else {
-        return false;
-    };
-    let (Some(before), Some(after)) = (before.strip_suffix(quote), after.strip_prefix(quote))
-    else {
-        return false;
-    };
-    let ends = match after.strip_prefix('.') {
-        // A method of the string: `'\n'.join(...)`.
-        Some(method) => method
-            .trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_')
-            .starts_with('('),
-        // `'\n'"`: last in a script in double quotes. `cmd` takes no single quote for one.
-        None => {
-            after.starts_with([' ', '\n', '\r', ',', ')', ']', '}', ';', '+'])
-                || quote == '\'' && after.starts_with('"')
-                || after.is_empty()
-        }
-    };
-    let name = |c: char| c.is_alphanumeric() || c == '_';
-    // Python's bytes: `b'\r\n'`.
-    let before = before
-        .strip_suffix('b')
-        .filter(|rest| !rest.ends_with(name))
-        .unwrap_or(before)
-        .trim_end_matches([' ', '\t']);
-    let value = before.ends_with(['(', ',', '=', '+', '['])
-        || [
-            "if", "elif", "while", "and", "or", "not", "else", "assert", "return",
-        ]
-        .iter()
-        .any(|keyword| {
-            before
-                .strip_suffix(keyword)
-                .is_some_and(|rest| !rest.ends_with(name))
-        });
-    escapes && ends && value
-}
-
-/// Whether the word at `span` in the shell command `text` is the name after Python's `as`, with the
-/// colon that ends its line (`with open(path) as f:`), rather than a drive.
-pub(super) fn python_name(text: &str, span: &std::ops::Range<usize>) -> bool {
-    let word = text[span.clone()].as_bytes();
-    let before = text[..span.start].trim_end_matches(' ');
-    matches!(word, [name, b':'] if name.is_ascii_alphabetic())
-        && before.len() < span.start
-        && before
-            .strip_suffix("as")
-            .is_some_and(|rest| rest.ends_with([' ', ')']))
-}
-
-/// Whether the word at `span` in the shell command `text` starts with an escape (`\n`, `\\`) in a
-/// script that the command hands whole to Python or Node, in a verbatim here-string
-/// (`@'` ... `'@ | python -`): there `"\nuse x"` is a line end and text, not a path from the
-/// drive's root.
-pub(super) fn script_escape(text: &str, span: &std::ops::Range<usize>) -> bool {
-    let word = &text[span.clone()];
-    let escape = word
-        .strip_prefix('\\')
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['n', 'r', 't', '0', '\\']));
-    let before = &text[..span.start];
-    let Some(open) = before.rfind("@'\n").max(before.rfind("@'\r\n")) else {
-        return false;
-    };
-    let starts = before[..open]
-        .chars()
-        .next_back()
-        .is_none_or(|c| c.is_whitespace() || ";=".contains(c));
-    let Some((_, after)) = text[span.end..].split_once("\n'@") else {
-        return false;
-    };
-    let program = after
-        .trim_start_matches([' ', '\t'])
-        .strip_prefix('|')
-        .map(|rest| {
-            let rest = rest.trim_start_matches([' ', '\t']);
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
-                .unwrap_or(rest.len());
-            rest[..end].to_ascii_lowercase()
-        });
-    let runs = program.is_some_and(|name| {
-        ["python", "python3", "py", "node"].contains(&name.trim_end_matches(".exe"))
-    });
-    escape && !word.contains("..") && starts && !before[open..].contains("\n'@") && runs
-}
-
 /// Whether the `..` at `span` in the shell command `text` is PowerShell's range operator between
 /// two groups, where only an expression can stand: in the index of a variable or a group
 /// (`$l[($a-1)..($b-1)]`, `(gc $f)[($a)..($b)]`), or first in a group or a block
@@ -575,6 +457,73 @@ pub(super) fn range_operator(
     }) && around.is_none_or(|c| c.is_whitespace() || "({;|".contains(c));
     // A group in a bare word (`a$(1)[...]`) is no value of its own.
     variable || (indexed.ends_with(')') && !before.contains("$("))
+}
+
+/// A command at the top of a shell command that surely runs, and in the shell itself.
+pub(super) struct Plain {
+    /// Its name and arguments, without their quotes.
+    pub(super) words: Vec<String>,
+    /// Where it ends in the text.
+    pub(super) end: usize,
+}
+
+/// The commands of the shell command `text` that surely run, one after the other: those in no
+/// group or block, that nothing before them may skip (`x && cd y`) and nothing after them puts in
+/// a shell of their own (`cd x | y`, `cd x &`). Up to the first thing that this may read
+/// otherwise than the shell: an unsure argument ([`Arg::unsure`]), a comment, a here-document or
+/// PowerShell's `--%`.
+pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
+    let unread = ["#", "<<", "--%"].iter().filter_map(|it| text.find(it));
+    let curly = text.find(CURLY_QUOTES);
+    let limit = unread.chain(curly).min().unwrap_or(text.len());
+    let segments = segments(text);
+    let mut found = Vec::new();
+    let mut depth = 0;
+    for (i, segment) in segments.iter().enumerate() {
+        match segment.opener {
+            Some('(' | '{') => depth += 1,
+            Some(')' | '}') => depth -= 1,
+            _ => {}
+        }
+        let Some(last) = segment.args.last() else {
+            continue;
+        };
+        if last.span.end > limit || segment.args.iter().any(|arg| arg.unsure) {
+            break;
+        }
+        let next = segments.get(i + 1);
+        // `&&` and `||` go on in this shell; a single `&` or `|` may not.
+        let doubled = next.is_some_and(|next| {
+            next.args.is_empty()
+                && segments
+                    .get(i + 2)
+                    .is_some_and(|after| after.opener == next.opener)
+        });
+        let ends = match next.and_then(|next| next.opener) {
+            None | Some(';' | '\n' | '\r') => true,
+            Some('&' | '|') => doubled,
+            _ => false,
+        };
+        let starts = matches!(segment.opener, None | Some(';' | '\n' | '\r'));
+        if depth == 0 && starts && ends && !segment.opaque {
+            found.push(Plain {
+                words: segment.args.iter().map(|arg| arg.text.clone()).collect(),
+                end: last.span.end,
+            });
+        }
+    }
+    found
+}
+
+/// The arguments of the shell command `text` that are written with quotes, without them, and
+/// where each is.
+pub(super) fn quoted_arguments(text: &str) -> Vec<(Range<usize>, String)> {
+    segments(text)
+        .into_iter()
+        .flat_map(|segment| segment.args)
+        .filter(|arg| text[arg.span.clone()].contains(['\'', '"']))
+        .map(|arg| (arg.span, arg.text))
+        .collect()
 }
 
 /// The parts of the shell command `text` ([`Segment`]) and their arguments, with `'` and `"`
@@ -1382,30 +1331,6 @@ mod tests {
                 !found.iter().any(|p| p.contains(r"\x") || p.contains(r"\y")),
                 "{command}: {found:?}"
             );
-        }
-    }
-
-    #[test]
-    fn a_regex_escape_then_a_regex_character_is_no_path() {
-        for word in [r"\s+", r"\d+_x", r"\w{2}", r"\b$", r"\s|", r"\s+\.\d"] {
-            assert!(regex_word(word), "{word}");
-        }
-        for word in [
-            r"\Windows\win.ini",
-            r"\s",
-            r"\sx",
-            r"\d\x",
-            r"\x+",
-            "s+",
-            r"\s+\..\Windows\win.ini",
-            r"\d*/../x",
-            r"\w+\...",
-            r"\w*\win.ini",
-            r"\S*",
-            r"\w?",
-            r"\d+[0-9]",
-        ] {
-            assert!(!regex_word(word), "{word}");
         }
     }
 }

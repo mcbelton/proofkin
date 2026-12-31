@@ -1,0 +1,1360 @@
+//! Where the words of a shell command lead, for [`Workspace::check_command`] (#4822). A word is
+//! refused for its place only when something is there outside the workspace: a file or folder by
+//! its path, or the folder it would be in, unless that is the drive's root ([`search`]). A
+//! relative path counts from the folder the command is in at that point ([`Folders`]). Best
+//! effort, as the check it serves: the sandbox is what keeps a command in its workspace.
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
+
+use super::{TEMP_DIR, Workspace, patterns, wildcard_matches};
+use crate::work_folders::plain;
+
+/// The commands that change the shell's folder.
+const CHANGERS: &[&str] = &[
+    "cd",
+    "chdir",
+    "pushd",
+    "popd",
+    "push-location",
+    "pop-location",
+    "set-location",
+    "sl",
+];
+
+/// What changes a script's folder, or may make a changer something else, wherever a word has it.
+const HIDDEN_CHANGERS: &[&str] = &["chdir", "currentdirectory", "cdpath"];
+
+/// The programs and commands that run text they are given as commands.
+const SHELLS: &[&str] = &[
+    "cmd",
+    "powershell",
+    "pwsh",
+    "bash",
+    "sh",
+    "zsh",
+    "wsl",
+    "iex",
+    "invoke-expression",
+    "eval",
+];
+
+/// What a word that hands text to a shell holds in PowerShell.
+const SHELL_NAMES: &[&str] = &["comspec", "scriptblock", "invokescript"];
+
+/// The commands that make a drive, whose letter then leads where the command says.
+const DRIVE_MAKERS: &[&str] = &["new-psdrive", "ndr", "subst", "mountvol"];
+
+/// What a POSIX shell's compound commands start with: a changer after one may not run.
+const COMPOUNDS: &[&str] = &[
+    "do", "then", "else", "elif", "for", "while", "until", "if", "case", "select", "function",
+    "trap",
+];
+
+/// Names Windows gives its devices in every folder, some with a digit after them (`com1`): no
+/// file has one.
+const DEVICES: &[&str] = &["con", "prn", "aux", "nul"];
+const PORTS: &[&str] = &["com", "lpt"];
+
+/// Where a command's output goes to no file.
+const NO_FILES: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr", "nul"];
+
+/// How many names a wildcard may be compared with, and links a path may follow, before the
+/// check can't tell where it leads.
+const MOST_NAMES: usize = 20_000;
+const MOST_LINKS: usize = 40;
+
+/// How many of the words that a list in braces makes are read.
+const MOST_LISTS: usize = 256;
+
+/// The step's own temp folder as a shell names it, once `${...}` is read as `$...`.
+static TEMP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:\$env:(?:temp|tmp)|%(?:temp|tmp)%|\$(?:tmpdir|temp|tmp))([/\\].*)?$")
+        .expect("valid regex")
+});
+
+/// A variable or a command of its own in a name, as PowerShell and a POSIX shell write one.
+static VARIABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$[\w?$^@*#!{(-]").expect("valid regex"));
+
+static TEMP_IN_BRACES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\$\{((?:env:)?(?:tmpdir|temp|tmp))\}([/\\"'\s;]|$)"#).expect("valid regex")
+});
+
+/// A word of a command, but for its quotes: an escaped blank goes on with it, as in
+/// `` C:\Program` Files ``.
+static RUN: LazyLock<Regex> = LazyLock::new(|| {
+    let escaped = if cfg!(windows) {
+        r"`[^\r\n]"
+    } else {
+        r"\\(?s:.)"
+    };
+    Regex::new(&format!(r"(?:{escaped}|[^\s;|&()<>,={{}}])+")).expect("valid regex")
+});
+
+/// A character that a POSIX shell's `$'...'` names by its number: `\x2e`, `\u002e`, `\056`.
+static NUMBERED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\\(?:[xuU]0*([2-7][0-9A-Fa-f])|(0?[4-7][0-7]|1[0-7]{2}))").expect("valid regex")
+});
+
+/// The text a POSIX shell may put in a variable's place: `${x:-..}`.
+static DEFAULT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\{[A-Za-z0-9_]+:?[-=+]([^{}]*)\}").expect("valid regex"));
+
+/// A POSIX shell's list of names in braces, with no other in it.
+static LIST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{[^{}]*,[^{}]*\}").expect("valid regex"));
+
+/// A command that gives one of the temp folder's variables another value.
+static TEMP_SET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:tmpdir|temp|tmp)\}?\s*[-+*/%?]*=|(?:^|[^$])\benv:[\\/]?(?:temp|tmp)\b|setenvironmentvariable|\b(?:unset|read)\b[^;\n]*\b(?:tmpdir|temp|tmp)\b",
+    )
+    .expect("valid regex")
+});
+
+/// Whether the shell command `text` may give `TEMP`, `TMP` or `TMPDIR` another value than the
+/// step's own temp folder.
+pub(crate) fn sets_temp(text: &str) -> bool {
+    TEMP_SET.is_match(text)
+}
+
+/// What comes after the step's own temp folder in `word`, if it starts with one of its variables.
+pub(super) fn in_temp(word: &str) -> Option<&str> {
+    let found = TEMP.captures(word)?;
+    Some(found.get(1).map_or("", |rest| rest.as_str()))
+}
+
+/// Why no one can tell what is at a path.
+pub(super) enum Doubt {
+    /// It is on another machine: looking there would contact it.
+    Network,
+    /// The lookup failed, or went on too long.
+    Unknown(String),
+}
+
+/// How a shell reads a word as a path.
+enum Start<'a> {
+    /// From the root of the drive of this letter.
+    Drive(char),
+    /// From this drive's own current folder (`C:x`).
+    DriveFolder(char),
+    /// From the root of the drive the command is on.
+    Root,
+    Here,
+    /// On another machine, or a device: `\\server\share`, `\\?\C:\x`.
+    Network(&'a str),
+}
+
+fn slash(c: char) -> bool {
+    c == '/' || (cfg!(windows) && c == '\\')
+}
+
+fn wild(name: &str) -> bool {
+    name.contains(['*', '?']) || (name.contains('[') && name.contains(']'))
+}
+
+/// If `word` is a URL, whether it is a file's, and what follows its scheme, as a path.
+fn url(word: &str) -> Option<(bool, &str)> {
+    let (scheme, rest) = word.split_once("://")?;
+    let named = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    (scheme.len() > 1 && scheme.chars().all(named)).then(|| {
+        let path = if cfg!(windows) {
+            rest.trim_start_matches('/')
+        } else {
+            rest
+        };
+        (scheme.eq_ignore_ascii_case("file"), path)
+    })
+}
+
+/// `word` as a path: where it starts, and the text of its names.
+fn start(word: &str) -> (Start<'_>, &str) {
+    if !cfg!(windows) {
+        // Bash's own names for a connection to another machine.
+        let machine = ["/dev/tcp/", "/dev/udp/"]
+            .iter()
+            .find_map(|name| word.strip_prefix(name));
+        return match machine {
+            Some(rest) => (Start::Network(rest), rest),
+            None if word.starts_with('/') => (Start::Root, word),
+            None => (Start::Here, word),
+        };
+    }
+    let bytes = word.as_bytes();
+    if bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = bytes[0].to_ascii_uppercase() as char;
+        let rest = &word[2..];
+        return match rest.starts_with(slash) {
+            true => (Start::Drive(drive), rest),
+            false => (Start::DriveFolder(drive), rest),
+        };
+    }
+    let rest = word.trim_start_matches(slash);
+    match word.len() - rest.len() {
+        0 => (Start::Here, word),
+        1 => (Start::Root, word),
+        _ if rest.is_empty() => (Start::Root, word),
+        _ => (Start::Network(rest), rest),
+    }
+}
+
+/// The names of `path` from `from`, with `.` and `..` taken out: the folder above a root is the
+/// root. A name is as Windows reads it: without a stream (`x:y`) or dots at its end.
+fn names(from: Vec<String>, path: &str) -> Vec<String> {
+    let mut names = from;
+    for name in path.split(slash) {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            name if cfg!(windows) => {
+                let name = name.split(':').next().unwrap_or_default();
+                let name = name.trim_end_matches(['.', ' ']);
+                if !name.is_empty() {
+                    names.push(name.to_owned());
+                }
+            }
+            name => names.push(name.to_owned()),
+        }
+    }
+    names
+}
+
+/// Whether no file can have the name `name`, so that nothing is there without a look.
+fn no_name(name: &str) -> bool {
+    let device = || {
+        let stem = name.split('.').next().unwrap_or_default().to_lowercase();
+        let port = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+        DEVICES.contains(&stem.as_str()) || (PORTS.contains(&port) && stem.len() == port.len() + 1)
+    };
+    name.len() > 255
+        || name.contains('\0')
+        || (cfg!(windows)
+            && (name.contains(['<', '>', '"', '|', '*', '?', ':'])
+                || name.chars().any(|c| c.is_ascii_control())
+                || device()))
+}
+
+/// Whether the names of `path` lead out of the folder it counts from.
+fn leaves_its_folder(path: &str) -> bool {
+    let mut depth = 0;
+    path.split(slash).any(|name| {
+        depth += match name {
+            "" | "." => 0,
+            ".." => -1,
+            _ => 1,
+        };
+        depth < 0
+    })
+}
+
+/// The root of `path`'s drive, or of the share it is on.
+fn root_of(path: &Path) -> PathBuf {
+    path.ancestors().last().unwrap_or(path).to_path_buf()
+}
+
+/// Whether looking on the drive of `root` stays on this machine: `None` if there is no such drive.
+#[cfg(windows)]
+fn local(root: &Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const NO_ROOT: u32 = 1;
+    const REMOTE: u32 = 4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` ends with a NUL and outlives the call, which only reads it.
+    match unsafe { GetDriveTypeW(wide.as_ptr()) } {
+        NO_ROOT => None,
+        kind => Some(kind != REMOTE),
+    }
+}
+
+#[cfg(not(windows))]
+fn local(_root: &Path) -> Option<bool> {
+    Some(true)
+}
+
+/// What `name` in the folder `dir` is, links followed one by one, so that one that leads to
+/// another machine is seen before anything contacts it. `None` if nothing is there.
+fn step(dir: &Path, name: &str, links: &mut usize) -> Result<Option<PathBuf>, Doubt> {
+    if no_name(name) {
+        return Ok(None);
+    }
+    let path = dir.join(name);
+    let unknown = |error: std::io::Error| Doubt::Unknown(error.to_string());
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if nothing(&error) => return Ok(None),
+        Err(error) => return Err(unknown(error)),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(Some(path));
+    }
+    *links += 1;
+    if *links > MOST_LINKS {
+        return Err(Doubt::Unknown("it has too many links".into()));
+    }
+    let target = plain(&std::fs::read_link(&path).map_err(unknown)?);
+    let text = target.to_string_lossy();
+    match start(&text) {
+        (Start::Network(_), _) => Err(Doubt::Network),
+        (Start::Here, _) => walk(dir.to_path_buf(), &text, links),
+        (Start::Root, _) => walk(root_of(dir), &text, links),
+        (Start::Drive(_) | Start::DriveFolder(_), names) => {
+            let root = PathBuf::from(format!("{}\\", &text[..2]));
+            match local(&root) {
+                None => Ok(None),
+                Some(false) => Err(Doubt::Network),
+                Some(true) => walk(root, names, links),
+            }
+        }
+    }
+}
+
+fn nothing(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidFilename, NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory | InvalidFilename)
+}
+
+/// Where `path`, without wildcards, leads from the folder `from`, whose own links are followed.
+fn walk(from: PathBuf, path: &str, links: &mut usize) -> Result<Option<PathBuf>, Doubt> {
+    let mut at = from;
+    for name in path.split(slash) {
+        match name {
+            "" | "." => {}
+            ".." => {
+                at.pop();
+            }
+            name => match step(&at, name, links)? {
+                Some(next) => at = next,
+                None => return Ok(None),
+            },
+        }
+    }
+    Ok(Some(at))
+}
+
+/// Every place that `names` lead to from `from`, their wildcards read as a shell reads them.
+fn matching(from: &Path, names: &[String]) -> Result<Vec<PathBuf>, Doubt> {
+    let mut left = MOST_NAMES;
+    let mut found = vec![from.to_path_buf()];
+    for name in names {
+        let mut next = Vec::new();
+        for dir in &found {
+            next.extend(step(dir, name, &mut 0)?);
+            if !wild(name) {
+                continue;
+            }
+            let pattern = name.to_lowercase();
+            for entry in entries(dir)? {
+                left = left
+                    .checked_sub(1)
+                    .ok_or_else(|| Doubt::Unknown("its wildcard has too much to match".into()))?;
+                if entry != *name && wildcard_matches(&pattern, &entry.to_lowercase()) {
+                    next.extend(step(dir, &entry, &mut 0)?);
+                }
+            }
+        }
+        found = next;
+    }
+    Ok(found)
+}
+
+/// The names in the folder `dir`: none if it is no folder.
+fn entries(dir: &Path) -> Result<Vec<String>, Doubt> {
+    let unknown = |error: std::io::Error| Doubt::Unknown(error.to_string());
+    let list = match std::fs::read_dir(dir) {
+        Ok(list) => list,
+        Err(error) if nothing(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(unknown(error)),
+    };
+    list.map(|entry| Ok(entry.map_err(unknown)?.file_name().to_string_lossy().into()))
+        .collect()
+}
+
+/// Whether something is where `names` lead from the root `root`: a file or folder, or the folder
+/// it would be in, unless that is the root itself.
+fn search(root: &Path, names: &[String]) -> Result<bool, Doubt> {
+    let Some((_, folders)) = names.split_last() else {
+        return Ok(true);
+    };
+    if !folders.is_empty() {
+        return Ok(!matching(root, folders)?.is_empty());
+    }
+    Ok(!matching(root, names)?.is_empty())
+}
+
+/// The words of `text` as a shell may name a command, each with where it starts: letters, digits,
+/// `-`, `_` and `$`, so that `$cd` isn't `cd`.
+fn named(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_$".contains(c)))
+        .filter(|word| !word.is_empty())
+        .map(|word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
+}
+
+/// `text` in lowercase, as a shell reads its names: without the escapes it drops from one
+/// (`` i`ex ``, `c^d`).
+fn unescaped(text: &str) -> String {
+    text.to_lowercase().replace(['`', '^'], "")
+}
+
+/// Where `text`, a shell command, has the lines of a here-string (`@'` … `'@`) or a here-document
+/// (`<<EOF`), and whether the shell leaves each as it is. Not one that a comment may open, or that
+/// runs a command of its own (`$(...)`).
+fn bodies(text: &str) -> Vec<(Range<usize>, bool)> {
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)@(['"])[ \t]*\r?\n|<<-?[ \t]*(['"]?)(\w+)(['"]?)[^\n]*\n"#)
+            .expect("valid regex")
+    });
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(open) = OPEN.captures_at(text, from) {
+        let whole = open.get(0).expect("the whole match");
+        let line = text[..whole.start()].rfind('\n').map_or(0, |at| at + 1);
+        let quote = open
+            .get(1)
+            .or_else(|| open.get(2))
+            .map_or("", |q| q.as_str());
+        let ends = |line: &str| match open.get(3) {
+            Some(end) => line.trim() == end.as_str(),
+            None => line.starts_with(&format!("{quote}@")),
+        };
+        let mut at = whole.end();
+        let mut end = None;
+        for line in text[at..].split_inclusive('\n') {
+            if ends(line) {
+                end = Some(at);
+                break;
+            }
+            at += line.len();
+        }
+        let Some(end) = end else {
+            break;
+        };
+        let body = whole.end()..end;
+        let runs = quote != "'"
+            && (text[body.clone()].contains("$(") || {
+                open.get(3).is_some() && quote.is_empty() && text[body.clone()].contains('`')
+            });
+        if !runs && !text[line..whole.start()].contains('#') {
+            let literal = quote == "'" || (open.get(3).is_some() && !quote.is_empty());
+            found.push((body, literal));
+        }
+        from = end;
+    }
+    found
+}
+
+/// The folder a shell command is in, from each place in its text.
+enum Folders {
+    /// From each of these places on, in their order.
+    Known(Vec<(usize, PathBuf)>),
+    /// No one can tell: it may be in the workspace's root or any folder the command names.
+    Unknown(Vec<PathBuf>),
+}
+
+/// Which names with a wildcard in a word count as `.proofkin` or as `profiles`.
+#[derive(Clone, Copy)]
+pub(super) struct Wildcards {
+    pub(super) proofkin: bool,
+    pub(super) profiles: bool,
+}
+
+/// How a shell command uses a word.
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    /// A command may take it as a path.
+    Argument,
+    /// It is in text that no shell runs: a script, or a quoted string that holds more.
+    Text,
+}
+
+/// A place that a word may lead to.
+struct Place {
+    /// The root of its drive, and its names from there.
+    root: PathBuf,
+    names: Vec<String>,
+    /// The word from the folder it counts from, its `..` kept: a system follows a link first.
+    written: PathBuf,
+}
+
+/// Where a shell command's words lead.
+pub(super) struct Places<'a> {
+    workspace: &'a Workspace,
+    text: &'a str,
+    /// The workspace's root without Windows' `\\?\`, under which Windows reads no name as it
+    /// does in a command.
+    root: PathBuf,
+    folders: Folders,
+    /// Where the text has here-strings and here-documents, and surely quoted strings.
+    bodies: Vec<Range<usize>>,
+    strings: Vec<Range<usize>>,
+    /// Where the shell surely puts nothing in the place of a variable.
+    literal: Vec<Range<usize>>,
+    /// Where it likely has a search's regex.
+    regexes: Vec<Range<usize>>,
+    /// Whether it names a shell, which may run any text in it.
+    runs_text: bool,
+    /// Whether it may make a drive.
+    makes_drives: bool,
+    /// Whether the temp folder's variables may lead elsewhere than to the step's own.
+    sets_temp: bool,
+}
+
+impl<'a> Places<'a> {
+    pub(super) fn new(workspace: &'a Workspace, text: &'a str) -> Self {
+        let scripts = bodies(text);
+        let bodies: Vec<_> = scripts.iter().map(|(body, _)| body.clone()).collect();
+        let mut outside = String::new();
+        let mut from = 0;
+        for body in &bodies {
+            outside.push_str(&text[from..body.start]);
+            from = body.end;
+        }
+        outside.push_str(&text[from..]);
+        let outside = unescaped(&outside);
+        let runs_text = SHELL_NAMES.iter().any(|name| outside.contains(name))
+            || named(&outside).any(|(at, word)| {
+                // `x.sh` is a script's name, `cmd.exe` a shell's.
+                SHELLS.contains(&word) && !(word.ends_with("sh") && outside[..at].ends_with('.'))
+            });
+        let commands = if runs_text { unescaped(text) } else { outside };
+        let names = |name: &str| named(&commands).any(|(_, word)| word == name);
+        let strings = super::quoted_strings(text);
+        // A POSIX shell's escaped quotes may open and close other strings than these.
+        let escapes_quotes = !cfg!(windows) && (text.contains("\\'") || text.contains("\\\""));
+        let literal = strings
+            .iter()
+            .filter(|string| text[..string.start].ends_with('\''))
+            .chain(scripts.iter().filter(|it| it.1).map(|(body, _)| body))
+            .filter(|_| !runs_text && !escapes_quotes)
+            .cloned()
+            .collect();
+        let mut places = Self {
+            workspace,
+            text,
+            root: plain(&workspace.root),
+            folders: Folders::Unknown(Vec::new()),
+            bodies,
+            strings,
+            literal,
+            regexes: patterns::likely_regexes(text),
+            runs_text,
+            makes_drives: DRIVE_MAKERS.iter().any(|name| names(name))
+                || names("mount")
+                || (names("net") && names("use")),
+            sets_temp: sets_temp(text),
+        };
+        let changers = named(&commands)
+            .filter(|(_, word)| CHANGERS.contains(word))
+            .count();
+        let lower = text.to_lowercase();
+        let hidden = HIDDEN_CHANGERS
+            .iter()
+            .any(|name| lower.contains(name) && !named(&commands).any(|(_, word)| word == *name));
+        places.folders = match places.follow() {
+            Some(moves) if moves.len() == changers + 1 && !hidden => Folders::Known(moves),
+            _ => Folders::Unknown(places.named_folders()),
+        };
+        places
+    }
+
+    /// Why `text`, which a command only writes ([`super::shell_writes::only_written`]), is
+    /// refused, or `None`: for a word that names a credential file or Proofkin's profiles, or a
+    /// full path to something outside, on another machine or a device. What else it says leads
+    /// nowhere from the command.
+    pub(super) fn written(workspace: &'a Workspace, text: &'a str) -> Option<String> {
+        let root = plain(&workspace.root);
+        let places = Self {
+            workspace,
+            text,
+            folders: Folders::Known(vec![(0, root.clone())]),
+            root,
+            bodies: std::iter::once(0..text.len()).collect(),
+            strings: Vec::new(),
+            literal: std::iter::once(0..text.len()).collect(),
+            regexes: Vec::new(),
+            runs_text: false,
+            makes_drives: false,
+            sets_temp: true,
+        };
+        super::command_words(text)
+            .into_iter()
+            .map(|(at, word)| (at..at + word.len(), word.to_owned()))
+            .chain(places.whole_words())
+            .find_map(|(span, word)| places.written_word(&span, &word))
+    }
+
+    /// Why `word`, at `span` of a text that is only written, is refused.
+    fn written_word(&self, span: &Range<usize>, word: &str) -> Option<String> {
+        if NO_FILES.contains(&word) || word.chars().all(slash) {
+            return None;
+        }
+        let lower = word.to_lowercase();
+        let profiles = lower.contains(super::SHORT_REPOSITORY_DIR)
+            || super::proofkin_names(&lower, false)
+                .iter()
+                .any(|&(_, end, _)| super::leads_into_profiles(&lower[end..], false));
+        if profiles {
+            return Some(format!(
+                "{word} may lead to Proofkin's profiles, which text that a command writes may \
+                 not name"
+            ));
+        }
+        let path = match url(word) {
+            Some((true, path)) => path,
+            Some((false, _)) => return None,
+            None => word,
+        };
+        let full = match start(path) {
+            (Start::Drive(_), _) => true,
+            (Start::Network(rest), _) => self.names_machine(span.start, rest),
+            (Start::Root, _) => !cfg!(windows),
+            (Start::DriveFolder(_) | Start::Here, _) => false,
+        };
+        if full {
+            let next = self.text[span.end..].chars().next();
+            return self.judge(span, path, Use::Text, next);
+        }
+        super::is_sensitive(Path::new(&path.replace('\\', "/")))
+            .then(|| format!("{word} may contain credentials"))
+    }
+
+    /// The folder the command is in from the start and after each command that surely changes it,
+    /// to a folder that is there and in the workspace: a plain one, at the top of the command.
+    /// `None` if one goes where this can't tell.
+    fn follow(&self) -> Option<Vec<(usize, PathBuf)>> {
+        let mut moves = vec![(0, self.root.clone())];
+        let mut pushed = Vec::new();
+        for command in patterns::plain_commands(self.text) {
+            let (name, args) = command.words.split_first()?;
+            let name = name.to_lowercase();
+            if COMPOUNDS.contains(&name.as_str()) {
+                break;
+            }
+            if !CHANGERS.contains(&name.as_str()) {
+                continue;
+            }
+            let here = moves.last().map(|(_, folder)| folder.clone())?;
+            let folder = match (name.as_str(), args) {
+                ("popd" | "pop-location", []) => pushed.pop()?,
+                ("popd" | "pop-location", _) => return None,
+                (_, [folder]) => self.folder(&here, folder)?,
+                (_, [option, folder])
+                    if ["-path", "-literalpath"].contains(&option.to_lowercase().as_str()) =>
+                {
+                    self.folder(&here, folder)?
+                }
+                _ => return None,
+            };
+            if ["pushd", "push-location"].contains(&name.as_str()) {
+                pushed.push(here);
+            }
+            moves.push((command.end, folder));
+        }
+        Some(moves)
+    }
+
+    /// The folder `word` names from `here`, if it is there, in the workspace or a folder reads
+    /// may be in, and on no link's way.
+    fn folder(&self, here: &Path, word: &str) -> Option<PathBuf> {
+        if word.starts_with(['-', '~', '@']) || wild(word) {
+            return None;
+        }
+        let word = self.expanded(word);
+        if word.contains(['$', '%']) {
+            return None;
+        }
+        let (root, names) = match start(&word) {
+            (Start::Here, rest) => (root_of(here), names(names_in(here), rest)),
+            (Start::Root, rest) => (root_of(here), names(Vec::new(), rest)),
+            (Start::Drive(drive), rest) => (
+                PathBuf::from(format!("{drive}:\\")),
+                names(Vec::new(), rest),
+            ),
+            (Start::DriveFolder(_) | Start::Network(_), _) => return None,
+        };
+        let path = joined(&root, &names);
+        let mut links = 0;
+        let found = self.walk(&path, &mut links).ok()??;
+        (links == 0 && found.is_dir() && self.allows(&path)).then_some(path)
+    }
+
+    /// The workspace's root and every folder the command names, from there or from another one.
+    fn named_folders(&self) -> Vec<PathBuf> {
+        const MOST: usize = 64;
+        let mut folders = vec![self.root.clone()];
+        let splits = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
+        for word in self.text.split(splits).filter(|word| !word.is_empty()) {
+            for here in folders.clone() {
+                if folders.len() < MOST
+                    && let Some(folder) = self.folder(&here, word)
+                    && !folders.contains(&folder)
+                {
+                    folders.push(folder);
+                }
+            }
+        }
+        folders
+    }
+
+    /// The folders the word at `at` may count from.
+    fn from(&self, at: usize, used: Use) -> Vec<PathBuf> {
+        let moves = match &self.folders {
+            Folders::Unknown(folders) => return folders.clone(),
+            Folders::Known(moves) => moves,
+        };
+        let now = moves.iter().rposition(|&(from, _)| from <= at).unwrap_or(0);
+        let before = &self.text[..at];
+        let count = |c| before.matches(c).count();
+        let statement = before.rfind([';', '\n']).map_or(0, |at| at + 1);
+        // What a block, a string or a variable holds may be used only later.
+        let later = used == Use::Text
+            || count('{') > count('}')
+            || count('(') > count(')')
+            || before[statement..].contains('=');
+        let end = if later { moves.len() } else { now + 1 };
+        moves[now..end].iter().map(|(_, it)| it.clone()).collect()
+    }
+
+    /// How the command uses what is at `span`.
+    fn used(&self, span: &Range<usize>) -> Use {
+        let holds = |text: &Range<usize>| text.start <= span.start && span.end <= text.end;
+        let text = !self.runs_text
+            && (self.bodies.iter().any(holds)
+                || self
+                    .strings
+                    .iter()
+                    .any(|s| holds(s) && s.len() > span.len()));
+        if text { Use::Text } else { Use::Argument }
+    }
+
+    /// Whether `at` is in a here-string or here-document that no shell runs.
+    fn in_script(&self, at: usize) -> bool {
+        !self.runs_text && self.bodies.iter().any(|body| body.contains(&at))
+    }
+
+    /// `word` with a variable of the temp folder at its start replaced by the step's own.
+    fn expanded(&self, word: &str) -> String {
+        match in_temp(word).filter(|_| !self.sets_temp) {
+            Some(rest) => format!("{}{rest}", self.root.join(TEMP_DIR).display()),
+            None => word.to_owned(),
+        }
+    }
+
+    /// Whether the word at `at` is only the backslashes of an escape before a separator of the
+    /// scan (`a\|b`) or a script's (`'\\'`), not the drive's root.
+    fn only_escapes(&self, at: usize, word: &str) -> bool {
+        if !word.chars().all(|c| c == '\\' || c == '/') || !word.starts_with('\\') {
+            return false;
+        }
+        let span = at..at + word.len();
+        if self.in_script(at) {
+            return true;
+        }
+        let before = &self.text[..at];
+        if !self.text[span.end..].starts_with(['|', '(', ')', '{', '}']) {
+            return false;
+        }
+        let within = |s: &Range<usize>| s.start <= at && span.end < s.end;
+        let regex = self.regexes.iter().any(|regex| regex.contains(&at));
+        let apart = before.ends_with(|c: char| c.is_whitespace() || ",;=".contains(c));
+        // Past an escaped quote it goes on with that word.
+        (before.ends_with("\\\"") && !self.runs_text)
+            || (self.strings.iter().any(within) && ((!self.runs_text && !apart) || regex))
+    }
+
+    /// Whether the word at `at` goes on from a closing quote, brace or parenthesis, with which the
+    /// scan ended what comes before it: `"$dir"/x`, `${dir}/x`.
+    fn glued(&self, at: usize) -> bool {
+        let mut before = self.text[..at].chars().rev();
+        match before.next() {
+            // A script's own quotes join nothing to it: Python's `r'...'`.
+            _ if self.in_script(at) => false,
+            Some(')' | '}') => true,
+            Some('\'' | '"' | '`') => before
+                .next()
+                .is_some_and(|c| !(c.is_whitespace() || "([{,;=|&:@'\"".contains(c))),
+            _ => false,
+        }
+    }
+
+    /// Whether the shell may put something in the place of a variable at `span`: not in single
+    /// quotes, nor past a POSIX shell's escape. So it may in a path that the command's text
+    /// doesn't have, whose `span` is empty.
+    fn expands(&self, span: &Range<usize>) -> bool {
+        let expanded = |at: usize| {
+            let before = &self.text[..at];
+            let escapes = before.len() - before.trim_end_matches('\\').len();
+            let escaped = !cfg!(windows) && !self.runs_text && escapes % 2 == 1;
+            !escaped && !self.literal.iter().any(|it| it.contains(&at))
+        };
+        let mut variables = self.text[span.clone()].match_indices('$');
+        span.is_empty() || variables.any(|(at, _)| expanded(span.start + at))
+    }
+
+    /// `path`, at `span`, from the folder that a variable at its start may hold (`$PWD`), if a `..`
+    /// leads out of that folder.
+    fn led<'p>(&self, span: &Range<usize>, path: &'p str) -> &'p str {
+        let holds = match path.starts_with('$') {
+            true => self.expands(span),
+            false => cfg!(windows) && self.runs_text && path.starts_with('%'),
+        };
+        match path.find(slash) {
+            Some(end) if holds && leaves_its_folder(&path[end..]) => {
+                path[end..].trim_start_matches(slash)
+            }
+            _ => path,
+        }
+    }
+
+    /// `names`, those of the word `path` at `span`, as far as the command says them: up to one that
+    /// the shell puts something in, which may be any name that starts as it does. That is a
+    /// variable, one of `cmd` (`%x%`), or a POSIX shell's braces (`/et{c,x}`). `next` comes after
+    /// the word.
+    fn known(
+        &self,
+        span: &Range<usize>,
+        path: &str,
+        used: Use,
+        next: Option<char>,
+        names: &[String],
+    ) -> Vec<String> {
+        let mut read = names.to_vec();
+        if let Some(next @ ('{' | '(')) = next {
+            match read.last_mut().filter(|_| !path.ends_with(slash)) {
+                Some(name) => name.push(next),
+                None => read.push(next.into()),
+            }
+        }
+        let expands = self.expands(span);
+        let braces = !cfg!(windows) && used == Use::Argument;
+        let percents = cfg!(windows) && self.runs_text;
+        let found = |name: &str| {
+            let variable = VARIABLE.find(name).filter(|_| expands);
+            let brace = name.find('{').filter(|_| braces);
+            let percent = name.find('%').filter(|_| percents);
+            [variable.map(|it| it.start()), brace, percent]
+                .into_iter()
+                .flatten()
+                .min()
+        };
+        let first = read
+            .iter()
+            .enumerate()
+            .find_map(|(n, name)| Some((n, found(name)?)));
+        let Some((n, at)) = first else {
+            return names.to_vec();
+        };
+        read.truncate(n + 1);
+        read[n].truncate(at);
+        read[n].push('*');
+        read
+    }
+
+    /// Which wildcards of the word at `at` count: those that match one that is there, or all of
+    /// them where this can't tell which folder the word leads from.
+    pub(super) fn wildcards(&self, at: usize, word: &str) -> Wildcards {
+        let mut found = Wildcards {
+            proofkin: false,
+            profiles: false,
+        };
+        if !word.contains(['*', '?', '[']) {
+            return found;
+        }
+        let all = Wildcards {
+            proofkin: true,
+            profiles: true,
+        };
+        let unread = !word.is_ascii() || word.contains(['$', '%', '~']);
+        let Folders::Known(_) = &self.folders else {
+            return all;
+        };
+        if self.glued(at) || unread {
+            return all;
+        }
+        // A switch's value, or a file at a Git revision.
+        let drive = matches!(start(word).0, Start::Drive(_) | Start::DriveFolder(_));
+        let path = match word.split_once(':') {
+            Some((_, rest)) if !drive => rest,
+            _ => word,
+        };
+        let starts = self.starts(at, Use::Text, path).unwrap_or_default();
+        for Place { root, names, .. } in starts {
+            for end in 1..=names.len() {
+                if !wild(&names[end - 1]) {
+                    continue;
+                }
+                let Ok(places) = matching(&root, &names[..end]) else {
+                    return all;
+                };
+                for place in &places {
+                    let name = place.file_name().unwrap_or_default().to_string_lossy();
+                    found.proofkin |= name.eq_ignore_ascii_case(super::REPOSITORY_DIR);
+                    found.profiles |= name.eq_ignore_ascii_case(super::PROFILES_DIR);
+                }
+            }
+        }
+        found
+    }
+
+    /// The places that `path`, at `at` in the command, may lead to. `None` if it is on another
+    /// machine, and none if its drive isn't there.
+    fn starts(&self, at: usize, used: Use, path: &str) -> Option<Vec<Place>> {
+        let place = |root, names, written| Place {
+            root,
+            names,
+            written,
+        };
+        let here = self.from(at, used);
+        let from_here = |rest: &str| -> Vec<Place> {
+            let from = |here: &PathBuf| {
+                let names = names(names_in(here), rest);
+                place(root_of(here), names, here.join(rest))
+            };
+            here.iter().map(from).collect()
+        };
+        let (drive, rest) = match start(path) {
+            (Start::Network(_), _) => return None,
+            (Start::Here, rest) => return Some(from_here(rest)),
+            (Start::Root, rest) => {
+                let mut roots: Vec<PathBuf> = here.iter().map(|here| root_of(here)).collect();
+                roots.dedup();
+                let from = |root| place(root, names(Vec::new(), rest), PathBuf::from(path));
+                let mut found: Vec<Place> = roots.into_iter().map(from).collect();
+                // Nothing is above a root: it is the rest of a path (`"${dir}/../x"`).
+                if leaves_its_folder(path) {
+                    found.extend(from_here(rest.trim_start_matches(slash)));
+                }
+                return Some(found);
+            }
+            (Start::Drive(drive) | Start::DriveFolder(drive), rest) => (drive, rest),
+        };
+        let root = PathBuf::from(format!("{drive}:\\"));
+        match local(&root) {
+            None if !self.makes_drives => return Some(Vec::new()),
+            Some(true) => {}
+            _ => return None,
+        }
+        let from_root = names(Vec::new(), rest);
+        let mut found = vec![place(root.clone(), from_root, PathBuf::from(path))];
+        if !rest.starts_with(slash) {
+            let same = |here: &&PathBuf| super::same_folder(&root_of(here), &root);
+            let from = |here: &PathBuf| {
+                let names = names(names_in(here), rest);
+                place(root.clone(), names, here.join(rest))
+            };
+            found.extend(here.iter().filter(same).map(from));
+            // In text `c:` is rarely a path (`fn f(c: char)`), and as one the folder it is in.
+            if used == Use::Text && rest.is_empty() && found.len() > 1 {
+                found.remove(0);
+            }
+        }
+        Some(found)
+    }
+
+    /// Where `path` leads, links followed: from the workspace on if it is in it.
+    fn walk(&self, path: &Path, links: &mut usize) -> Result<Option<PathBuf>, Doubt> {
+        let names = names_in(path);
+        if super::is_within(path, &self.root) {
+            let own = names_in(&self.root).len();
+            return walk(self.root.clone(), &names[own..].join("/"), links);
+        }
+        walk(root_of(path), &names.join("/"), links)
+    }
+
+    /// Whether `path`, once links are resolved, is in the workspace or a folder reads may be in.
+    fn allows(&self, path: &Path) -> bool {
+        let folders = &self.workspace.readable;
+        super::resolve(&self.workspace.root, path).is_some_and(|real| {
+            real.starts_with(&self.workspace.root)
+                || folders.iter().any(|folder| real.starts_with(folder))
+        })
+    }
+
+    /// Why the command is refused for where one of its words leads, or `None`. `spans` are its
+    /// words and where each starts; a word in one of `skipped` is no path.
+    pub(super) fn refusal(
+        &self,
+        spans: &[(usize, &str)],
+        skipped: &[Range<usize>],
+    ) -> Option<String> {
+        let skips = |span: &Range<usize>| {
+            skipped
+                .iter()
+                .any(|s| s.start < span.end && span.start < s.end)
+        };
+        spans
+            .iter()
+            .filter(|&&(at, word)| !skips(&(at..at + word.len())))
+            .find_map(|&(at, word)| self.word(at, word))
+            .or_else(|| {
+                self.whole_words()
+                    .iter()
+                    .filter(|(span, _)| !skips(span))
+                    .find_map(|(span, word)| self.judge(span, word, Use::Text, None))
+            })
+    }
+
+    /// Why the word at `at` is refused for where it leads.
+    fn word(&self, at: usize, word: &str) -> Option<String> {
+        let span = at..at + word.len();
+        if NO_FILES.contains(&word)
+            || word.starts_with('-')
+            || self.only_escapes(at, word)
+            || (cfg!(windows) && patterns::range_operator(self.text, &span, &self.strings))
+        {
+            return None;
+        }
+        let used = self.used(&span);
+        let next = self.text[span.end..].chars().next();
+        if let Some((file, path)) = url(word) {
+            // The sandbox keeps the network off, not files.
+            return file
+                .then(|| self.judge(&span, path, Use::Argument, next))
+                .flatten();
+        }
+        if word.chars().all(slash) && used == Use::Argument && self.glued(at) {
+            return None;
+        }
+        if !cfg!(windows) {
+            // A list of paths, each judged by itself: `/a:/b`.
+            let list = word.starts_with('/');
+            let mut from = 0;
+            return word
+                .match_indices(":/")
+                .filter(|_| list)
+                .map(|(end, _)| end)
+                .chain([word.len()])
+                .find_map(|end| {
+                    let path = &word[from..end];
+                    from = end + 1;
+                    self.judge(&span, path, used, next)
+                });
+        }
+        if used == Use::Argument {
+            // `cd..` and `cd\` need no space.
+            let lower = word.to_lowercase();
+            let glued = ["cd", "chdir"].iter().find_map(|name| {
+                lower
+                    .strip_prefix(name)
+                    .filter(|rest| rest.starts_with(['\\', '/']) || rest.starts_with(".."))
+            });
+            if let Some(rest) = glued {
+                return self.judge(&span, &word[word.len() - rest.len()..], used, next);
+            }
+        }
+        if let Some(rest) = word.strip_prefix('/') {
+            // A switch (`/s`), but for a folder to change to, another machine's and the rest of a
+            // path (`"${dir}/../x"`).
+            let before = self.text[..at].trim_end_matches([' ', '\t', '\'', '"']);
+            let changes = named(before)
+                .last()
+                .filter(|(at, name)| at + name.len() == before.len())
+                .is_some_and(|(_, name)| CHANGERS.contains(&name.to_lowercase().as_str()));
+            let machine = rest.starts_with(slash) && rest.len() > 1;
+            let folder = changes && !word.eq_ignore_ascii_case("/d");
+            if used == Use::Text || !(machine || folder || leaves_its_folder(word)) {
+                return None;
+            }
+        }
+        self.judge(&span, word, used, next)
+    }
+
+    /// The words of the command that its quotes and escapes split or join, which
+    /// [`Self::refusal`] doesn't see whole: `'C:\My Files\x'`, `"\W"indows`. Only those that may
+    /// lead out of the folder they count from.
+    fn whole_words(&self) -> Vec<(Range<usize>, String)> {
+        let text = self.text;
+        let mut found = patterns::quoted_arguments(text);
+        let quotes = ['\'', '"', '`', '^'];
+        for run in RUN.find_iter(text) {
+            let (span, run) = (run.range(), run.as_str());
+            if run.contains(quotes) {
+                found.push((span, run.replace(quotes, "")));
+            } else if !cfg!(windows) && run.contains('\\') && self.used(&span) == Use::Argument {
+                // Outside quotes a POSIX shell drops an escape (`/e\tc`) and the line end after it.
+                found.push((span, run.replace("\\\n", "").replace('\\', "")));
+            }
+        }
+        if !cfg!(windows) {
+            let splits = |c: char| c.is_whitespace() || ";|&()<>".contains(c);
+            for run in text.split(splits) {
+                let at = run.as_ptr() as usize - text.as_ptr() as usize;
+                let span = at..at + run.len();
+                let makes = run.contains('{') || run.contains("$'");
+                if makes && self.used(&span) == Use::Argument {
+                    found.extend(made(run).into_iter().map(|word| (span.clone(), word)));
+                }
+            }
+        }
+        for quote in ['\'', '"'] {
+            let mut open = None;
+            for (at, c) in text.char_indices() {
+                if c == '\n' {
+                    open = None;
+                } else if c == quote {
+                    if let Some(start) = open {
+                        found.push((start..at, text[start..at].to_owned()));
+                    }
+                    open = Some(at + 1);
+                }
+            }
+        }
+        found.retain_mut(|(_, word)| {
+            *word = word.trim().to_owned();
+            let leads = !matches!(start(word), (Start::Here, _)) || word.contains("..");
+            let only_slashes = word.chars().all(slash);
+            leads
+                && !only_slashes
+                && !word.contains("://")
+                && !word.starts_with(['-', '\n'])
+                && !(cfg!(windows) && word.starts_with('/'))
+        });
+        found
+    }
+
+    /// Why `word`, at `span` in the command, is refused for where it leads: something is there
+    /// outside the workspace, no one can tell, or an argument's `..` leads out. `next` is what
+    /// comes after it in the command, where a name with a space may go on.
+    fn judge(
+        &self,
+        span: &Range<usize>,
+        word: &str,
+        used: Use,
+        next: Option<char>,
+    ) -> Option<String> {
+        let at = span.start;
+        let path = self.expanded(word);
+        let in_temp = path != word;
+        let path = self.led(span, &path);
+        let path = match start(path) {
+            (Start::Network(rest), _) if used == Use::Text && !self.names_machine(at, rest) => {
+                &path[path.len() - rest.len() - 1..]
+            }
+            _ => path,
+        };
+        let root = matches!(start(path).0, Start::Root);
+        let only = path.trim_matches(slash);
+        let any_name = wild(only)
+            || (!only.is_empty() && only.chars().all(|c| c == '.'))
+            || path.starts_with("\\$");
+        if used == Use::Text && root && any_name && !only.contains(slash) {
+            // `\w*`, `\..` or `\$x` in a regex, `/*` in code.
+            return None;
+        }
+        if path.starts_with(r"\??\") && cfg!(windows) {
+            return Some(self.outside(word));
+        }
+        let Some(starts) = self.starts(at, used, path) else {
+            return Some(self.outside(word));
+        };
+        let from_here = in_temp || matches!(start(path).0, Start::Here | Start::DriveFolder(_));
+        let climbs = (from_here && path.split(slash).any(|name| name == ".."))
+            || (root && leaves_its_folder(path));
+        let last = path.rsplit(slash).next().unwrap_or_default();
+        // From a root, a variable after what the scan ended is a name in the folder that leads to.
+        let joins = root && [used, self.used(span)].contains(&Use::Argument) && self.glued(at);
+        starts.iter().find_map(|from| {
+            let (root, names) = (&from.root, &from.names);
+            let place = joined(root, names);
+            match self.walk(&place, &mut 0) {
+                Err(Doubt::Network) => return Some(self.outside(word)),
+                Err(Doubt::Unknown(error)) => return Some(self.unknown(word, &error)),
+                Ok(_) => {}
+            }
+            if self.workspace.in_outputs(&place.to_string_lossy()) {
+                return None;
+            }
+            let resolved = super::resolve(&self.workspace.root, &place);
+            let within = resolved.as_ref().and_then(|real| {
+                std::iter::once(&self.workspace.root)
+                    .chain(&self.workspace.readable)
+                    .find_map(|folder| real.strip_prefix(folder).ok())
+            });
+            let secret = || Some(format!("{word} may contain credentials"));
+            let profile = resolved
+                .as_ref()
+                .is_some_and(|real| self.workspace.in_profile(real));
+            if let Some(rel) = within {
+                let sensitive = super::is_sensitive(rel) || super::is_sensitive(Path::new(last));
+                return (profile || sensitive).then(secret).flatten();
+            }
+            if self.workspace.is_program(&from.written.to_string_lossy()) {
+                return None;
+            }
+            // A link in the workspace that leads out is there.
+            let link = super::is_within(&place, &self.root);
+            if link || (climbs && used == Use::Argument) {
+                return Some(self.outside(word));
+            }
+            let known = match joins {
+                true => names.clone(),
+                false => self.known(span, path, used, next, names),
+            };
+            match search(root, &known).and_then(|there| {
+                Ok(there || (known.len() == 1 && goes_on(root, &known[0], next)?))
+            }) {
+                Ok(true) => Some(self.outside(word)),
+                Ok(false) if profile || super::is_sensitive(&place) => secret(),
+                Ok(false) => None,
+                Err(Doubt::Network) => Some(self.outside(word)),
+                Err(Doubt::Unknown(error)) => Some(self.unknown(word, &error)),
+            }
+        })
+    }
+
+    /// Whether `rest`, what follows the `\\` of a word at `at` in text, names another machine and
+    /// a folder on it, or a device, rather than an escape (`\\s+\.`, or in a script `\\n\\n`).
+    fn names_machine(&self, at: usize, rest: &str) -> bool {
+        let Some((host, more)) = rest.split_once(slash) else {
+            return false;
+        };
+        if ["?", "."].contains(&host) {
+            return true;
+        }
+        let names = |c: char| !(c.is_whitespace() || "+*?[]^|<>\"'".contains(c));
+        let doubled = more.strip_prefix(slash);
+        let script = self.in_script(at);
+        let one_letter = |text: &str| {
+            let mut chars = text.chars();
+            chars.next().is_some() && !chars.next().is_some_and(char::is_alphanumeric)
+        };
+        let escapes = script && doubled.is_some_and(|more| host.len() == 1 || one_letter(more));
+        !more.is_empty() && host.chars().all(names) && !escapes
+    }
+
+    fn outside(&self, word: &str) -> String {
+        format!(
+            "{word} is outside the workspace {}: name files in the workspace (your temp folder is \
+             {TEMP_DIR})",
+            self.root.display()
+        )
+    }
+
+    fn unknown(&self, word: &str, error: &str) -> String {
+        format!(
+            "{}, or may be: Proofkin can't look there ({error})",
+            self.outside(word)
+        )
+    }
+
+    /// Why `path`, which the Copilot CLI lists as one the command may read or write, is refused:
+    /// from where the command names it, or from any folder the command may be in. Not one of the
+    /// command's `words`, which [`Self::refusal`] judges, but for one it takes for a switch.
+    pub(super) fn listed(&self, path: &str, words: &[&str]) -> Option<String> {
+        let switch = cfg!(windows) && path.starts_with('/');
+        if path.is_empty() || (words.contains(&path) && !switch) {
+            return None;
+        }
+        let found = self.text.find(path);
+        let len = found.map_or(0, |_| path.len());
+        let places = match (found, &self.folders) {
+            (Some(at), _) => vec![at],
+            (None, Folders::Known(moves)) => moves.iter().map(|&(at, _)| at).collect(),
+            (None, Folders::Unknown(_)) => vec![0],
+        };
+        // The CLI may resolve a path in the workspace to the form Windows also writes it in
+        // (`\\?\C:\x`), which `judge` takes for a device's.
+        let verbatim = plain(Path::new(path));
+        let own = !path.contains("..") && super::is_within(&verbatim, &self.root);
+        let verbatim = verbatim.to_string_lossy();
+        let path = if own { &*verbatim } else { path };
+        places
+            .into_iter()
+            .find_map(|at| self.judge(&(at..at + len), path, Use::Argument, None))
+    }
+}
+
+/// The words that a POSIX shell may make of `word`, as far as [`MOST_LISTS`] of them: one for each
+/// name of a list (`.{.,x}/y`), with the text a variable may get (`${x:-..}/y`), the folder above
+/// for `${PWD%/*}`, and the characters that `$'\x2e'` names.
+fn made(word: &str) -> Vec<String> {
+    let character = |found: &Captures<'_>| {
+        let code = match found.get(1) {
+            Some(hex) => u8::from_str_radix(hex.as_str(), 16),
+            None => u8::from_str_radix(&found[2], 8),
+        };
+        code.map_or_else(|_| String::new(), |code| char::from(code).to_string())
+    };
+    let named = match word.contains("$'") {
+        true => NUMBERED.replace_all(word, character).replace("$'", ""),
+        false => word.to_owned(),
+    };
+    let bare = named.replace(['\'', '"'], "").replace("${PWD%/*}", "..");
+    let mut left = vec![DEFAULT.replace_all(&bare, "$1").into_owned()];
+    let mut made = Vec::new();
+    for _ in 0..MOST_LISTS {
+        let Some(next) = left.pop() else { break };
+        let Some(list) = LIST.find(&next).map(|list| list.range()) else {
+            made.push(next);
+            continue;
+        };
+        let (before, after) = (&next[..list.start], &next[list.end..]);
+        let names = next[list.start + 1..list.end - 1].split(',');
+        let room = MOST_LISTS - left.len();
+        left.extend(names.take(room).map(|name| [before, name, after].concat()));
+    }
+    made
+}
+
+/// The names of the absolute path `path`, from its root.
+fn names_in(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn joined(root: &Path, names: &[String]) -> PathBuf {
+    names
+        .iter()
+        .fold(root.to_path_buf(), |path, name| path.join(name))
+}
+
+/// Whether a name in `root` starts with `name` and goes on with `next`, where the scan ended the
+/// word: `C:\Program` of `C:\Program Files`.
+fn goes_on(root: &Path, name: &str, next: Option<char>) -> Result<bool, Doubt> {
+    let Some(next) = next.filter(|c| *c == ' ' || "(){},;=&'`".contains(*c)) else {
+        return Ok(false);
+    };
+    let longer = format!("{name}{next}").to_lowercase();
+    let names = entries(root)?;
+    Ok(names
+        .iter()
+        .any(|it| it.to_lowercase().starts_with(&longer)))
+}
+
+/// `text` with `${env:TEMP}` and the like written without their braces, where a separator of the
+/// scan would end the word.
+pub(super) fn without_temp_braces(text: &str) -> std::borrow::Cow<'_, str> {
+    TEMP_IN_BRACES.replace_all(text, "$$${1}${2}")
+}
+
+/// Whether finding the program at `path`, as a command names it, contacts no other machine.
+pub(super) fn stays_here(root: &Path, path: &str) -> bool {
+    let root = plain(root);
+    let (from, names) = match start(path) {
+        (Start::Network(_), _) => return false,
+        (Start::Here, names) => (root, names),
+        (Start::Root, names) => (root_of(&root), names),
+        (Start::Drive(drive) | Start::DriveFolder(drive), names) => {
+            let drive = PathBuf::from(format!("{drive}:\\"));
+            if local(&drive) != Some(true) {
+                return false;
+            }
+            (drive, names)
+        }
+    };
+    walk(from, names, &mut 0).is_ok()
+}

@@ -233,6 +233,12 @@ impl SandboxSupport {
             _ => !cfg!(windows),
         }
     }
+
+    /// Whether the CLI says that this host's sandbox denies paths, so that the check of a
+    /// command's words may leave the network to it ([`Workspace::with_sandbox`], #4822).
+    fn surely_denies(&self) -> bool {
+        matches!(self, SandboxSupport::Supported { denied_paths: true })
+    }
 }
 
 /// OS sandbox for shell commands at `full` access: Windows ProcessContainer,
@@ -700,6 +706,7 @@ impl CopilotBackend {
                 &RustToolchain::from_env(),
             )
             .with_context(|| format!("opening workspace {}", workspace.display()))?
+            .with_sandbox(self.sandbox.surely_denies())
             .for_task(task),
             mcp: mcp.clone(),
             // The shell's temp folder is the model's own, in its workspace.

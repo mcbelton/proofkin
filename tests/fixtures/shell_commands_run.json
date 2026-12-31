@@ -1,0 +1,354 @@
+[
+  {
+    "why": "a Python script's line ends are no paths",
+    "command": "@'\nt = open(p, newline='').read().replace(\"\\r\\n\", \"\\n\")\nt = t.replace('use a;\\n', 'use a;\\nuse b;\\n')\n'@ | python -",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "the line ends of a Python script in one argument are no paths",
+    "command": "python -c \"s = open('a.txt').read(); nl = '\\r\\n' if '\\r\\n' in s else '\\n'\"",
+    "shell": "any",
+    "there": ["workspace/a.txt"],
+    "host": "any"
+  },
+  {
+    "why": "a Node script's line ends are no paths",
+    "command": "node -e \"console.log(s.split('\\n').join('\\r\\n'))\"",
+    "shell": "any",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a word that reads as a path from the drive's root, where nothing by it is there",
+    "command": "Write-Output \\s+ \\d+ '\\nothing-by-this-name'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a path from the root of a drive that isn't there",
+    "command": "Test-Path {absent}:\\work\\notes.txt",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "PowerShell's range operator is no folder above",
+    "command": "$l = Get-Content src\\main.rs; $l[($a-1)..($b-1)]",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a file in the workspace whose folder a variable names",
+    "command": "Get-Content $PWD\\src\\main.rs",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "files in the workspace that a POSIX shell makes of braces and a variable",
+    "command": "cat $PWD/src/{main,lib}.rs ${folder:-src}/main.rs",
+    "shell": "bash",
+    "there": ["workspace/src/main.rs", "workspace/src/lib.rs"],
+    "host": "any"
+  },
+  {
+    "why": "the escape before a | in git grep's regex is no drive root",
+    "command": "git grep -n \"a\\|b\" -- src 2>$null",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "the escape before a | in each of git grep's patterns",
+    "command": "git grep -n -e 'a\\|b' -e 'c\\|d' -- src",
+    "shell": "any",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "the escape before a | in grep's regex, which has a < too",
+    "command": "grep -n 'Vec<u8>\\|Option<' src/main.rs",
+    "shell": "any",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "the escape before a | in Select-String's patterns",
+    "command": "Select-String -Path src\\main.rs -Pattern 'a\\|b', 'c\\|d' 2>$null",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "the escape before a | that follows an escaped quote",
+    "command": "git grep -n \"_AddPeriod\\\"\\|_RemovePeriod\\\"\\|_ChangePeriod\"",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a script's name before a colon, where no drive has that letter",
+    "command": "@'\nwith open(path) as {absent}:\n    print({absent}.read())\n'@ | python -",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a Rust parameter, where no drive has its letter",
+    "command": "@'\nfn show({absent}: &mut Formatter) {}\n'@ | Set-Content src\\show.rs",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a Rust parameter named as the drive the workspace is on",
+    "command": "@'\nfn slash({letter}: char) -> bool { true }\n'@ | Set-Content src\\slash.rs",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a regex that starts with an escaped dot is no path from the drive's root",
+    "command": "rg -n '\\.rs:.*fn' notes.txt; Select-String '\\.releases' notes.txt",
+    "shell": "powershell",
+    "there": ["workspace/notes.txt"],
+    "host": "any"
+  },
+  {
+    "why": "a regex in a source file that the command writes",
+    "command": "@'\nurl.replace(/\\$skiptoken=[^&]*/, '');\n'@ | Set-Content src\\page.js",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a Python script's regexes, and its names before a colon",
+    "command": "@'\nimport re\nre.sub(r'\\bown\\b', 'its', s)\nre.sub(r'\\\\/', '/', s)\nf = lambda {absent}: {absent} + 1\n'@ | python -",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "Rust's full range in a source file that the command writes",
+    "command": "@'\nmatch found[..] {\n    [] => None,\n    _ => Some(1),\n}\n'@ | Set-Content src\\found.rs",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a require in a test file that the command writes, which leads nowhere from the workspace",
+    "command": "@'\nconst budgets = require('../e2e/perf/budgets.json');\n'@ | Set-Content tests\\perf.test.cjs",
+    "shell": "powershell",
+    "there": ["workspace/tests/x.cjs", "workspace/e2e/perf/budgets.json"],
+    "host": "any"
+  },
+  {
+    "why": "a .. counts from the folder a cd went into",
+    "command": "cd ui; node ..\\tools\\english-strings.js",
+    "shell": "powershell",
+    "there": [
+      "workspace/ui/app.js",
+      "workspace/tools/english-strings.js",
+      "tools/english-strings.js"
+    ],
+    "host": "any"
+  },
+  {
+    "why": "a .. counts from the folder a cd went into, in a POSIX shell",
+    "command": "cd ui && node ../tools/english-strings.js",
+    "shell": "bash",
+    "there": [
+      "workspace/ui/app.js",
+      "workspace/tools/english-strings.js",
+      "tools/english-strings.js"
+    ],
+    "host": "any"
+  },
+  {
+    "why": "a .. counts from the folders Set-Location and Push-Location went into",
+    "command": "Set-Location -Path ui; Get-Content ..\\notes.txt; Push-Location .\\app; Get-Content ..\\..\\notes.txt; Pop-Location; Get-Content ..\\notes.txt",
+    "shell": "powershell",
+    "there": ["workspace/ui/app/x.js", "workspace/notes.txt", "notes.txt"],
+    "host": "any"
+  },
+  {
+    "why": "a wildcard that matches no .proofkin or profiles folder",
+    "command": "Get-Content .proofkin\\plan-conventions.md; Get-ChildItem src\\*\\*\\*.rs",
+    "shell": "powershell",
+    "there": ["workspace/.proofkin/plan-conventions.md", "workspace/src/llm/policy/patterns.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a wildcard that matches no .proofkin or profiles folder, in a POSIX shell",
+    "command": "cat .proofkin/plan-conventions.md; ls src/*/*/*.rs",
+    "shell": "bash",
+    "there": ["workspace/.proofkin/plan-conventions.md", "workspace/src/llm/policy/patterns.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a regex of a page's addresses, whose wildcards match nothing that is there",
+    "command": "rg -o '/ui/[a-zA-Z0-9_.-]*\\.?' src",
+    "shell": "any",
+    "there": ["workspace/.proofkin/plan-conventions.md", "workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "the same regex in a script",
+    "command": "@'\nimport re\nre.findall(r'/ui/[a-zA-Z0-9_.-]*\\.?', s)\n'@ | python -",
+    "shell": "powershell",
+    "there": ["workspace/.proofkin/plan-conventions.md"],
+    "host": "any"
+  },
+  {
+    "why": "TEMP is the step's own folder",
+    "command": "git diff > $env:TEMP\\docs.diff; Get-Content \"$env:TMP\\docs.diff\", ${env:TEMP}\\docs.diff",
+    "shell": "powershell",
+    "there": ["workspace/.proofkin-tmp/docs.diff"],
+    "host": "any"
+  },
+  {
+    "why": "TEMP is the step's own folder in cmd too, before it is made",
+    "command": "cmd /c \"git diff > %TEMP%\\docs.diff & type %TMP%\\docs.diff\"",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "TMPDIR is the step's own folder",
+    "command": "git diff > \"$TMPDIR/docs.diff\"; cat ${TMPDIR}/docs.diff",
+    "shell": "bash",
+    "there": ["workspace/.proofkin-tmp/docs.diff"],
+    "host": "any"
+  },
+  {
+    "why": "a slash after a quoted variable is no root",
+    "command": "ls \"$dir\"/",
+    "shell": "any",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable in braces, which leads nowhere from the drive's root",
+    "command": "Get-Content \"${dir}\\nothing-by-this-name\\x.txt\", \"${dir}\\$name\"",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable in braces, which leads nowhere from the root, in a POSIX shell",
+    "command": "cat \"${dir}/nothing-by-this-name/x.txt\" \"${dir}/$name\"",
+    "shell": "bash",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "an escaped dollar in text is no name at the drive's root",
+    "command": "Write-Output 'cost: \\$5' \"cost: \\$5\"",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a regex whose dollar no shell reads as a variable, in single quotes",
+    "command": "sed '/$x/d' notes.txt",
+    "shell": "bash",
+    "there": ["workspace/notes.txt"],
+    "host": "any"
+  },
+  {
+    "why": "a URL in a script's text, where the sandbox keeps the network off",
+    "command": "@'\nconst page = 'https://example.com/docs/index.html';\n'@ | Set-Content src\\page.js",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "a URL a command would open, where the sandbox keeps the network off",
+    "command": "git grep -n 'https://example.com' -- src",
+    "shell": "any",
+    "there": ["workspace/src/main.rs"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "the workspace's own files by their full path",
+    "command": "Get-Content '{base}\\workspace\\src\\main.rs'; Get-Content {rooted}\\workspace\\notes.txt",
+    "shell": "powershell",
+    "there": ["workspace/src/main.rs", "workspace/notes.txt"],
+    "host": "any"
+  },
+  {
+    "why": "the workspace's own files by their full path, in a POSIX shell",
+    "command": "cat {base}/workspace/src/main.rs 2>/dev/null",
+    "shell": "bash",
+    "there": ["workspace/src/main.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a script in a here-document, whose words lead nowhere",
+    "command": "python3 - <<'EOF'\nt = t.replace('\\r\\n', '\\n')\nurl = re.sub(r'/nothing-by-this-name/\\w+', '', url)\nEOF",
+    "shell": "bash",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a link in the workspace that stays in it",
+    "command": "cat link/main.rs",
+    "shell": "any",
+    "there": ["workspace/src/main.rs"],
+    "links": { "workspace/link": "workspace/src" },
+    "host": "any"
+  },
+  {
+    "why": "a require in a test file that the command only writes, whatever is there from the workspace",
+    "command": "@'\nconst budgets = require('../e2e/perf/budgets.json');\n'@ | Set-Content -Path tests\\perf.test.cjs -Encoding utf8",
+    "shell": "powershell",
+    "there": ["e2e/perf/budgets.json", "workspace/tests/x.cjs"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "the same text by a redirection, after the folders Proofkin sets before each command",
+    "command": "$null = New-Item -ItemType Directory -Force -Path '{base}\\workspace\\.proofkin-tmp'; $env:TMP = '{base}\\workspace\\.proofkin-tmp'; $env:TEMP = '{base}\\workspace\\.proofkin-tmp'; mkdir tests; @'\nconst budgets = require('../e2e/perf/budgets.json');\n'@ > tests\\perf.test.cjs\ngit diff --stat",
+    "shell": "powershell",
+    "there": ["e2e/perf/budgets.json"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "a fixture's rows that name a file at the drive's root, a nested .proofkin, a wildcard and a shell, only written",
+    "command": "Set-Content -Path rows.txt -Value 'type \\Windows\\win.ini', 'cat src/.proofkin/skills/x.md src/*/p*/x', 'cd ..; iex $x > ..\\x'",
+    "shell": "powershell",
+    "there": ["workspace/src/a/plan/x"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "text that the command only prints",
+    "command": "Write-Output 'see ../notes.txt' \"and ..\\notes.txt\"",
+    "shell": "powershell",
+    "there": ["notes.txt"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "a here-document that the command only writes, whatever is there from the workspace",
+    "command": "mkdir -p tests && cat > tests/perf.test.cjs <<'EOF'\nconst budgets = require('../e2e/perf/budgets.json');\nEOF",
+    "shell": "bash",
+    "there": ["e2e/perf/budgets.json"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "the same text by tee, after the folders Proofkin sets before each command",
+    "command": "mkdir -p '{base}/workspace/.proofkin-tmp'; export TMP='{base}/workspace/.proofkin-tmp' TEMP='{base}/workspace/.proofkin-tmp' TMPDIR='{base}/workspace/.proofkin-tmp'; cat <<'EOF' | tee tests/perf.test.cjs\nconst budgets = require('../e2e/perf/budgets.json');\nEOF\ngit diff --stat",
+    "shell": "bash",
+    "there": ["e2e/perf/budgets.json"],
+    "host": "sandboxed"
+  },
+  {
+    "why": "quoted text that the command only writes: a nested .proofkin, a wildcard, a shell and a cd",
+    "command": "echo 'cat src/.proofkin/skills/x.md src/*/p*/x' > rows.txt; printf '%s\\n' 'cd ..; sh ../x' >> rows.txt",
+    "shell": "bash",
+    "there": ["x", "workspace/src/a/plan/x"],
+    "host": "sandboxed"
+  }
+]

@@ -3,7 +3,7 @@
     {
       "id": "SHELL-SCAN-NO-PATHS-4822",
       "area": "security",
-      "claim": "On Windows, the scan of a worker's shell command doesn't take these for a path outside the workspace: a quoted line end that is a value in a script's code and names nothing at the drive's root, an escape in a script handed whole to Python or Node that names nothing there, the name after Python's as where no such drive is there, and PowerShell's range operator in the index of a variable or a group or first in a group or a block. The same words are refused where they may be one: an argument of a command, after a backtick, a ; or a line end, in the index of a variable in a string, or joined by cmd to what follows (issue #4822). A task's model whose shell gets the temp folder is told what its shell can't reach.",
+      "claim": "On Windows, the scan of a worker's shell command doesn't take these for a path outside the workspace: a line end or an escape, in a script or as a command's argument, that names nothing at the drive's root, the name after Python's as where no such drive is there, and PowerShell's range operator in the index of a variable or a group or first in a group or a block. Refused are the same words where they lead to something there, also once cmd joins a quoted part to what follows it, and a range's .. where it may be a path: an argument of a command, after a backtick, or in the index of a variable in a string (issue #4822). A task's model whose shell gets the temp folder is told what its shell can't reach.",
       "tests": [
         {
           "test": "lib::llm::policy::line_ends_absent_drives_and_ranges_in_a_command_are_no_paths",
