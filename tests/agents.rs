@@ -4941,6 +4941,8 @@ async fn peer_tasks_run_in_the_shared_data_folder_by_default() {
         [ShareInfo {
             name: DATA_SHARE.into(),
             access: Access::ReadOnly,
+            // Its agent read the repository links (#4620): this folder has none.
+            links_read: true,
             // The tasks in it now (#1286): none.
             tasks: Some(FolderTasks::default()),
             ..Default::default()

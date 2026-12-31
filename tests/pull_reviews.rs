@@ -5140,6 +5140,11 @@ fn a_kept_merge_anyway_ends_with_any_new_head_even_the_bosss_own_update() {
                 let ship = "ship after impl pr @worker:app comments=off ci=off";
                 let ctx = |pauses: &RunPauses| RunContext {
                     pauses: pauses.clone(),
+                    // How often the boss looks: `stays_unmerged` waits for several looks.
+                    merge_checks: ChecksWait {
+                        every: Duration::from_millis(200),
+                        ..ChecksWait::default()
+                    },
                     ..RunContext::default()
                 };
                 let mut run = f.unattended_plan_in(&["project: shop", ship], ctx(&pauses));
