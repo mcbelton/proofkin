@@ -109,7 +109,7 @@ decides:
    the run was superseded. Any branch stays until then, and in every other case.
 7. Its task failed, was stopped or was refused, or a later task did the same plan step again:
    it goes once that was longer ago than the limit, and stays until then. The branch of a plan
-   step that was stopped, as by its timeout, also stays while a resume of its run may go on
+   step that its timeout stopped also stays while a resume of its run may go on
    from it ([below](#a-stopped-plan-steps-branch)).
 8. The audit log doesn't say how its task ended: it goes if it holds unfinished work, and
    stays otherwise. It stays too when the audit log can't be read.
@@ -166,11 +166,13 @@ resume of it goes on, and once it ended, while it may be resumed. It goes
   resume goes on from that one's branch.
 - **The run can't be resumed any more:** its saved plan can't be read or no longer has the step.
 
-The worker learns it from the boss in the same way as for a done step. If the boss has said
-nothing about the branch, it stays, as with an older boss, with a run saved before this
-release, or for a step someone cancelled. An earlier attempt's branch also goes once a later
-attempt of the step in that run finished, or is itself no longer needed. A stopped task that
-was no plan step goes by the limit alone.
+The worker learns it from the boss in the same way as for a done step. The boss also tells it,
+as the timeout stops the step, that this is why: if the boss has said nothing more about the
+branch, it stays. An earlier attempt's branch also goes once a later attempt of the step in
+that run finished, or is itself no longer needed. A step stopped for another reason, such as by
+its owner, an upgrade or a restart, goes by the limit alone, as does one whose boss runs an
+older Proofkin or couldn't be reached as the timeout ended it, unless the boss says a resume
+may need it. So does a stopped task that was no plan step.
 
 ### A worktree over its cap
 

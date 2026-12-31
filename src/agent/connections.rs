@@ -2423,7 +2423,13 @@ async fn run_connection(
                         let _ = tx.send(msg);
                     }
                 }
-                Message::TaskCancel { task_id } => {
+                message @ (Message::TaskTimedOut { task_id } | Message::TaskCancel { task_id }) => {
+                    // A timeout's `TaskCancel` comes after it, and finds the task stopping.
+                    let why = if matches!(message, Message::TaskTimedOut { .. }) {
+                        TaskStop::TimedOut
+                    } else {
+                        TaskStop::Requested
+                    };
                     inner.withdraw_approval(&peer_id, task_id);
                     let key = (peer_id, task_id);
                     let mut served = inner.served.lock().unwrap();
@@ -2433,7 +2439,7 @@ async fn run_connection(
                         asks.hand_on_round();
                     }
                     if let Some(task) = served.running.get_mut(&key) {
-                        task.stop(TaskStop::Requested);
+                        task.stop(why);
                     }
                 }
                 // Its requester's kept runs still wait for these steps (#1991), and it for
@@ -3086,6 +3092,8 @@ impl Inner {
                 let patch_too_large = left == LeftWork::TooLarge;
                 let patch = match left {
                     LeftWork::Patch(patch) => Some(patch),
+                    // An empty patch says so; earlier releases take it for none.
+                    LeftWork::Nothing => Some(String::new()),
                     LeftWork::None | LeftWork::TooLarge => None,
                 };
                 Message::TaskResult {

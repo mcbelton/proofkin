@@ -1,0 +1,83 @@
+{
+  "claims": [
+    {
+      "id": "RESUME-FINDS-UNREPORTED-WORK-4837",
+      "area": "plans",
+      "claim": "A step's timeout keeps the work its member hands on as it stops, even when that member's last report said it changed nothing, and the step's resume goes on from it (issue #4837). Only what the task made counts as work: a patch with nothing but the earlier work the task started from doesn't.",
+      "tests": [
+        "lib::resume::kept_work::a_step_that_reported_no_edits_goes_on_from_the_patch_its_member_handed_on",
+        "lib::plan::left_work::unfinished_work_that_is_only_what_the_task_started_from_is_none"
+      ]
+    },
+    {
+      "id": "RESUME-DROPS-OUTDATED-WORK-4837",
+      "area": "plans",
+      "claim": "A resumed step's kept work whose inputs are made again, as when a step whose work it applies runs again or it sends its work back, is dropped for good: no later resume goes on from it (issue #4837). Kept work in another folder than the step's is left for later, and a step that names no folder is compared as one in the default folder, data.",
+      "tests": [
+        "lib::resume::kept_work::a_step_that_sends_its_work_back_or_changes_folder_starts_over_and_says_why"
+      ]
+    },
+    {
+      "id": "RETRY-NOW-HANDS-ON-4837",
+      "area": "plans",
+      "claim": "A step tried again now on another member than the one that kept its work is given the patch of that work, if there is one that member can take (issue #4837). On the member that kept it, it goes on from its branch. If the patch doesn't apply, the step starts over and says so.",
+      "tests": [
+        "lib::plan::retry_now::a_step_tried_again_now_away_from_its_kept_work_is_given_its_patch_again"
+      ]
+    },
+    {
+      "id": "HANDED-WORK-TRUST-4837",
+      "area": "security",
+      "claim": "Unfinished work handed to another member keeps its limits (issue #4837). A skill that work adds to .proofkin/skills/ reaches the next member's model only as external content, never as one of the repository's skills. Work done with memory labeled as Microsoft 365 content in front of its task isn't handed on: the step starts over elsewhere and says why.",
+      "tests": [
+        "agents::a_skill_in_the_work_handed_on_isnt_followed_as_the_repositorys",
+        "agents::work_done_with_a_labeled_memory_isnt_handed_on"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-PREVIEW-FAST-4837",
+      "area": "plans",
+      "claim": "Saying what a resume's steps go on from reads no past runs to measure how long steps take, so the Resume… dialog doesn't wait for that (issue #4837).",
+      "tests": [
+        "lib::ui::runs::timing::a_preview_of_kept_work_measures_no_step_times"
+      ]
+    },
+    {
+      "id": "RESUME-UNKEPT-WORK-4837",
+      "area": "plans",
+      "claim": "A member whose stopped task committed none of its work, as there was nothing to commit or its step may not commit it, says so as it stops (issue #4837). The step's resume then starts over and says why, rather than say it goes on from that work, or goes on from the work an earlier attempt left.",
+      "tests": [
+        "lib::resume::kept_work::work_its_member_committed_none_of_isnt_gone_on_from",
+        "lib::worktree::a_stopped_tasks_kept_commit_is_what_its_worktree_hands_on"
+      ]
+    },
+    {
+      "id": "RESUME-MEMBER-BACK-4837",
+      "area": "plans",
+      "claim": "A step resumed while the member that kept its work is away goes on from that work if that member is back and takes the step as it starts, and no longer says it starts over (issue #4837).",
+      "tests": [
+        "lib::plan::retry_now::a_resumed_step_goes_on_from_its_work_once_its_member_is_back",
+        "lib::resume::kept_work::a_step_whose_member_is_back_as_it_starts_goes_on_from_its_branch"
+      ]
+    },
+    {
+      "id": "STOPPED-STEP-BRANCH-LIMIT-4837",
+      "area": "housekeeping",
+      "claim": "A worker is told which of its stopped steps reached their timeout, and keeps only those steps' unfinished branches past the branch limit until its boss says no resume needs them (issue #4837). The branch of a step stopped for another reason goes by the limit.",
+      "tests": [
+        "agents::a_worker_is_told_which_stopped_steps_reached_their_timeout",
+        "lib::housekeeping::a_step_stopped_by_no_timeout_leaves_a_branch_that_goes_by_the_limit"
+      ]
+    },
+    {
+      "id": "RESUME-UI-START-OVER-4837",
+      "area": "plans",
+      "claim": "The page shows what a resumed step goes on from as the API gives it on the step's card, and the Resume… dialog's line for a step says that it starts over once Start over instead is chosen (issue #4837). The dialog of Try again when the run stops has Start over instead too, for a step with kept work, off until chosen, and sends it as start_over.",
+      "tests": [
+        "ui::a_resumed_steps_card_says_what_kept_work_it_goes_on_from",
+        "ui::the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on",
+        "ui::a_failed_step_says_how_it_goes_on_while_its_run_goes_on_and_leaves_needs_you"
+      ]
+    }
+  ]
+}

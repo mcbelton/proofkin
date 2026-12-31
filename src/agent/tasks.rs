@@ -595,7 +595,7 @@ impl Inner {
         // Asked before its work is dropped, and its worktree with it (#4837).
         let cancel = async {
             let cause = cancel.await;
-            if matches!(cause, Ok(TaskStop::Requested)) {
+            if matches!(cause, Ok(TaskStop::Requested | TaskStop::TimedOut)) {
                 left.ask();
             }
             cause
@@ -604,14 +604,16 @@ impl Inner {
         let mut machine_stop = None;
         let mut stopping = false;
         let mut requested = false;
+        let mut timed_out = false;
         // Dropping the work stops the provider run, team run, or pull request wait,
         // and stops checks and leftover processes before removing its worktree.
         let result = tokio::select! {
             biased;
             cause = cancel => {
-                requested = matches!(cause, Ok(TaskStop::Requested));
+                timed_out = matches!(cause, Ok(TaskStop::TimedOut));
+                requested = timed_out || matches!(cause, Ok(TaskStop::Requested));
                 let reason = match cause {
-                    Ok(TaskStop::Requested) => format!("cancelled by {from}"),
+                    Ok(TaskStop::Requested | TaskStop::TimedOut) => format!("cancelled by {from}"),
                     Ok(TaskStop::RequesterGone) => {
                         format!("stopped: {from} was gone for {} s", self.task_grace.as_secs())
                     }
@@ -729,6 +731,7 @@ impl Inner {
         if stop.is_some() {
             entry.outcome = Outcome::Cancelled;
         }
+        entry.timed_out = timed_out;
         entry.workspace_processes = run.leftovers.into_report();
         entry.origin = origin
             .as_ref()
@@ -1769,6 +1772,12 @@ impl Inner {
             self.update_folder(id, task_id, share, task.refresh_before_start)
                 .await
         };
+        // What its memory knows goes in front of the task, for a requester who may have it.
+        let recall = if task.question_only {
+            crate::factory::memory::Recall::default()
+        } else {
+            self.recall(id, &task.prompt)
+        };
         let mut updates = Vec::new();
         let mut worktree = if use_worktree {
             let stamp = std::time::SystemTime::now()
@@ -1808,8 +1817,12 @@ impl Inner {
                 &[authorship::co_author(task.provider)],
             ));
             // And goes to the task's requester when that stops it (#4837), unless it may hold
-            // Microsoft 365 content: only a signed result says whose that may be.
-            if !ctx.mcp.values().any(|def| def.workiq) {
+            // Microsoft 365 content, from Work IQ, the task or this agent's memory: only a signed
+            // result says whose that may be.
+            let labeled = !recall.labels.is_empty()
+                || !task.m365.is_empty()
+                || task.context.iter().any(|part| !part.labels.is_empty());
+            if !labeled && !ctx.mcp.values().any(|def| def.workiq) {
                 wt.hand_on(left.clone());
             }
             ctx.workspace = wt.path.clone();
@@ -1835,7 +1848,10 @@ impl Inner {
         // change the files in `.proofkin/` the steps that made it name, as the plan allowed
         // them to (#2795); from an older requester, those the task's step names.
         // Handed the work of an attempt cut short elsewhere, which holds that earlier work, it
-        // goes on from it, or starts as it would without it and says why (#4837).
+        // goes on from it, or starts as it would without it and says why (#4837). That work is
+        // external content, so the skills it changes aren't the task's: those are read first.
+        let skills_before = (task.taken_up.is_some() && crate::repository_skills::goes_with(task))
+            .then(|| crate::repository_skills::load(&ctx.workspace));
         let took_up = match (&task.taken_up, &worktree) {
             (Some(taken), Some(wt)) => {
                 let (note, took_up) = match moved_rounds::apply_handed(
@@ -2121,7 +2137,9 @@ impl Inner {
         // take the place of the requester's skills of their names, unless the requester's
         // owner says theirs override them, and the others come first among the instructions.
         let repository_skills = if crate::repository_skills::goes_with(task) {
-            let loaded = crate::repository_skills::load(&ctx.workspace);
+            let loaded = skills_before
+                .filter(|_| took_up.is_some())
+                .unwrap_or_else(|| crate::repository_skills::load(&ctx.workspace));
             Some(loaded.apply(&task.prompt, &task.skills, &task.skill_sections))
         } else {
             None
@@ -2216,19 +2234,15 @@ Your task:
                     .join(", ")
             ))
         };
-        // What its memory knows goes in front of the task, for a requester who may have
-        // it; every attempt gets it.
-        let (recall, pinned) = if task.question_only {
-            (Default::default(), None)
+        let pinned = if task.question_only {
+            None
         } else {
-            (
-                self.recall(id, &task.prompt),
-                self.deployed.as_ref().and_then(|d| d.current().ok()),
-            )
+            self.deployed.as_ref().and_then(|d| d.current().ok())
         };
         // The release it is pinned to must be the one its prompt is made with, whatever its
         // deployment changed to while it waited in line: before any model call.
         self.check_release(task, pinned.as_deref())?;
+        // Every attempt gets what its memory knows.
         let asked = recall.prompt(&task_prompt);
         let asked = match &pinned {
             Some(pinned) => pinned.prompt(&asked),
@@ -3409,6 +3423,9 @@ Your task:
 
 /// What a stopped task's worktree handed on in `left` as it went.
 fn left_work(left: &Handover) -> LeftWork {
+    if left.committed_nothing() {
+        return LeftWork::Nothing;
+    }
     let too_large = left.size().is_some_and(|size| size > MAX_PATCH_BYTES);
     LeftWork::answered(left.take(), too_large)
 }

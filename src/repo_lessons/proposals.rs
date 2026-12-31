@@ -2376,6 +2376,7 @@ fn audit_entry(profile: &Profile, repo: &Repo, by: &By, about: &str, origin: Str
         refused_by: None,
         approval_note: None,
         automatic_merge: false,
+        timed_out: false,
         account: None,
         mcp: Vec::new(),
         images: Vec::new(),

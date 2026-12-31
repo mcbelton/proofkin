@@ -1004,6 +1004,7 @@ pub(crate) mod tests {
                     cut_at: 60,
                     timeout: 120,
                     work,
+                    as_patch: false,
                     taken_back: Vec::new(),
                 };
                 retries.retried("fix", again);

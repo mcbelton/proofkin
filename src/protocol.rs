@@ -213,7 +213,8 @@ pub enum Message {
         /// What the worker's runtime observed, signed with its key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<Box<Evidence>>,
-        /// The task's commit as a patch (folders shared with `--worktrees`).
+        /// The task's commit as a patch (folders shared with `--worktrees`). Empty from a task
+        /// its requester stopped, its branch keeps no work (#4837).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         patch: Option<String>,
         /// Its requester stopped it, and the work its branch keeps is too large to send as
@@ -368,6 +369,12 @@ pub enum Message {
     },
     /// The requester no longer wants the result of `task_id`; the worker stops it.
     TaskCancel {
+        task_id: u64,
+    },
+    /// The step that `task_id` runs reached its timeout, so its requester stops it (#4837). Sent
+    /// just before its `TaskCancel`: the worker keeps the branch of its unfinished work until its
+    /// requester says no resume needs it. Older workers ignore it and stop at the `TaskCancel`.
+    TaskTimedOut {
         task_id: u64,
     },
     /// The plan steps the requester's kept runs still wait for at this worker, read from their

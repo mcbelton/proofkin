@@ -152,7 +152,8 @@ Choose the profile with `--profile NAME`. Each list says when it has nothing to 
 An agent started with `--serve` records every task a peer asks it to run, accepted or
 refused, in the profile's `audit.jsonl`: peer name and key, provider (or `team` for a
 [team step](plans.md#team-steps-handing-work-down-a-level)), the access the task got, outcome
-(`done`, `failed`, `cancelled`, `refused`), duration, any error, and what the task is part
+(`done`, `failed`, `cancelled`, `refused`), whether its step's timeout cancelled it, duration,
+any error, and what the task is part
 of on the peer's side (a step of one of its runs, or one of its tasks). The prompt is **not**
 stored, only its SHA-256 and length. The log also keeps what the work used, as its provider
 reported it: tokens (input, the cached part, output), Copilot

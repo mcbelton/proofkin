@@ -52,6 +52,10 @@ pub struct AuditEntry {
     /// Access the task ran with (`None` when refused).
     pub access: Option<Access>,
     pub outcome: Outcome,
+    /// Its requester cancelled it as its plan step reached its timeout: a resume of the step's
+    /// run may go on from the work it left (#4837).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
     pub duration_ms: u64,
     pub prompt_sha256: String,
     pub prompt_chars: usize,
@@ -248,6 +252,7 @@ impl AuditEntry {
                 .unwrap_or_else(|| crate::shares::DATA_SHARE.to_owned()),
             access,
             outcome,
+            timed_out: false,
             duration_ms: duration.as_millis() as u64,
             prompt_sha256: data_encoding::HEXLOWER.encode(&Sha256::digest(task.prompt.as_bytes())),
             prompt_chars: task.prompt.chars().count(),

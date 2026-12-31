@@ -117,6 +117,8 @@ pub struct Handover {
     /// It hands on what the worktree committed as it went ([`Worktree::keep_unfinished`]),
     /// nothing if it committed nothing.
     committed: bool,
+    /// The worktree went, and its branch has no commit of its work.
+    nothing: AtomicBool,
     left: StdMutex<Option<String>>,
     /// The worktree that went, when what is left in it couldn't be read.
     unread: StdMutex<Option<UnreadWorktree>>,
@@ -163,6 +165,12 @@ impl Handover {
 
     fn asked(&self) -> bool {
         self.asked.load(Ordering::SeqCst)
+    }
+
+    /// Whether the worktree went, asked for the commit it keeps, and is known to have made none:
+    /// nothing was left in it, or its step may not commit that.
+    pub(crate) fn committed_nothing(&self) -> bool {
+        self.nothing.load(Ordering::SeqCst)
     }
 
     /// What the worktree left, once it went, for another peer: none if it wasn't asked, changed
@@ -3433,6 +3441,12 @@ impl Drop for Worktree {
                     self.path.display()
                 );
             }
+            if let Some(to) = handover.as_ref().filter(|to| to.committed) {
+                let branch = format!("refs/heads/{}", self.branch);
+                let tip = git_blocking(&self.repo, &self.hooks, &["rev-parse", &branch]);
+                let nothing = tip.is_ok_and(|tip| tip.trim() == self.base);
+                to.nothing.store(nothing, Ordering::SeqCst);
+            }
         }
         if self.keep_caches
             && let Err(error) = self.save_caches()
@@ -5288,7 +5302,8 @@ pub(crate) mod tests {
     }
 
     /// Issue #4837: a stopped task's worktree hands on the commit it keeps, and only that: not
-    /// what the commit leaves out, nor anything when its step may not commit the work.
+    /// what the commit leaves out, nor anything when its step may not commit the work. It says
+    /// when it was asked and there is no commit.
     #[tokio::test]
     async fn a_stopped_tasks_kept_commit_is_what_its_worktree_hands_on() {
         let repo = repo().await;
@@ -5298,6 +5313,7 @@ pub(crate) mod tests {
             ("p2p/boss/7-1", true, "new.txt"),
             ("p2p/boss/8-1", false, "new.txt"),
             ("p2p/boss/9-1", true, ".proofkin/skills/own.md"),
+            ("p2p/boss/10-1", true, "__pycache__/b.pyc"),
         ] {
             let mut wt = Worktree::create(repo.path(), root.path(), branch)
                 .await
@@ -5312,11 +5328,12 @@ pub(crate) mod tests {
                 to.ask();
             }
             drop(wt);
-            handed.push(to.take());
+            handed.push((to.take(), to.committed_nothing()));
         }
-        let patch = handed[0].as_deref().expect("the commit is handed on");
+        let patch = handed[0].0.as_deref().expect("the commit is handed on");
         assert!(patch.contains("+++ b/new.txt") && !patch.contains("__pycache__"));
-        assert_eq!(handed[1..], [None, None]);
+        assert!(!handed[0].1);
+        assert_eq!(handed[1..], [(None, false), (None, true), (None, true)]);
     }
 
     /// Issue #4837: work handed on whole that conflicts with the folder, or changes a file it may

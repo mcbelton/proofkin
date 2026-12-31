@@ -27,7 +27,7 @@ use super::holder_waits::{
     Elsewhere, HolderWaits, Look, Patience, Presence, about_to_take, awaiting_upgrade,
     disconnected, fails, holder_of, other_makes, patience, presence,
 };
-use super::left_work::{self, Taking, taking_left};
+use super::left_work::{self, Started, Taking, taking_left};
 use super::live_squads::LiveSquads;
 use super::m365::{
     apply_changes, ask_workiq, change_previews, evidence_labels, m365_refusal, proposal_problem,
@@ -2188,7 +2188,7 @@ pub(crate) async fn run_plan_reporting(
                         work
                     };
                     clocks.insert(id.clone(), clock.clone());
-                    let taking = Taking::of(agent, ctx, step, rejoined, &clock);
+                    let taking = Taking::of(agent, ctx, step, rejoined, Started::default());
                     let work = within_pauses(clock, ctx.pauses.clone(), id.clone(), !step.pr, work);
                     let work = taking_left(taking, work);
                     let agent = agent.clone();
@@ -2246,6 +2246,8 @@ pub(crate) async fn run_plan_reporting(
                 let mut holds: Option<RunSection> = None;
                 // The id of its task or sign-off, for the run's ledger (#2267).
                 let mut sent_task: Option<u64> = None;
+                // The earlier work that task starts from (#4837).
+                let mut started = Started::default();
                 let (peer_name, work): (
                     String,
                     std::pin::Pin<Box<dyn Future<Output = Result<Delivered>> + Send>>,
@@ -3503,6 +3505,7 @@ pub(crate) async fn run_plan_reporting(
                                 .unwrap_or_default(),
                         }));
                     }
+                    started = Started::of(&task);
                     // Work it goes on with from an earlier task keeps what that one's started
                     // from.
                     if let Some(from) = started_from {
@@ -3797,7 +3800,7 @@ pub(crate) async fn run_plan_reporting(
                     clock = StepClock::at_member(step.timeout);
                     let progress = clock.clone().reporting(progress);
                     let progress = ctx.retries.clone().hearing(step.id.clone(), progress);
-                    let delegation = delegation.keeping_logs();
+                    let delegation = delegation.keeping_logs().timing_out(clock.ran_out());
                     // Moved, a pull request step's peer hands on a round in progress (#1600).
                     let (hand_over, handing_over) = hand_over_channel(step);
                     // Started again there, another step's peer stops it first (#4360).
@@ -3907,7 +3910,7 @@ pub(crate) async fn run_plan_reporting(
                 // nor Microsoft 365 changes being made (none is made again).
                 let stoppable = !step.pr && step.applies_changes().is_none();
                 clocks.insert(id.clone(), clock.clone());
-                let taking = Taking::of(agent, ctx, step, sent_task, &clock);
+                let taking = Taking::of(agent, ctx, step, sent_task, started);
                 let work = within_pauses(clock, ctx.pauses.clone(), id.clone(), stoppable, work);
                 let work = taking_left(taking, work);
                 let agent = agent.clone();
@@ -5201,7 +5204,8 @@ pub(crate) async fn run_plan_reporting(
                     }
                 }
                 // Its timeout cut it short after it made progress: what it made is kept, so its
-                // owner can try it again now (#2962).
+                // owner can try it again now (#2962). The work its member handed on shows that
+                // too, when its reports didn't (#4837).
                 if let StepState::Failed {
                     peer: Some(peer),
                     error,
@@ -5209,19 +5213,23 @@ pub(crate) async fn run_plan_reporting(
                 } = &state
                     && original.availability.is_none()
                     && let Some(timed_out) = super::TimedOut::of_error(error)
-                    && let Some(did) = did
                 {
                     let left = ctx.retries.take_left(&id);
-                    let work = CutWork {
-                        patch: left.patch,
-                        no_patch: left.no_patch,
-                        peer: peer.clone(),
-                        task_id,
-                        cut_at: Some(timed_out.timeout),
-                        share: original.share.clone(),
-                        ..did
-                    };
-                    ctx.retries.cut(&id, work);
+                    if did.is_some() || left.made {
+                        let did = did.unwrap_or_default();
+                        let made = left.made || did.progressed();
+                        let work = CutWork {
+                            patch: left.patch.filter(|_| made),
+                            no_patch: left.no_patch.filter(|_| made),
+                            none_kept: left.none_kept,
+                            peer: peer.clone(),
+                            task_id,
+                            cut_at: Some(timed_out.timeout),
+                            share: Some(left_work::folder_of(original).to_owned()),
+                            ..did
+                        };
+                        ctx.retries.cut(&id, work);
+                    }
                 }
                 on_update(&id, &state, None);
                 states.insert(id, state);

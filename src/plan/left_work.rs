@@ -10,10 +10,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::routing::edits_in_worktrees;
-use super::step_clock::{StepClock, TimedOut};
+use super::step_clock::TimedOut;
 use super::{CutWork, RunContext, RunRetries, Step};
 use crate::agent::{Agent, LEFT_WAIT, LeftWatch, LeftWork, PeerInfo};
-use crate::llm::TAKEN_UP_SINCE;
+use crate::llm::{LlmTask, TAKEN_UP_SINCE};
 use crate::worktree::MAX_PATCH_BYTES;
 
 /// The folder in a run's own that keeps these patches: apart from `<step>.patch`, which is the
@@ -66,26 +66,74 @@ impl CutWork {
         let patch = runs_dir
             .and_then(|dir| kept.read(dir))
             .ok_or("the patch of that work is gone")?;
-        if patch.lines().any(|line| line.starts_with("+<<<<<<< ")) {
+        if has_conflicts(&patch) {
             return Err("that work has unresolved conflicts".into());
         }
         Ok(patch)
     }
 }
 
+fn has_conflicts(patch: &str) -> bool {
+    patch.lines().any(|line| line.starts_with("+<<<<<<< "))
+}
+
+/// The hash of what `patch` changes, the same wherever its base moved the lines around that.
+fn changes_hash(patch: &str) -> String {
+    let around = |line: &str| {
+        line.is_empty()
+            || [" ", "@@", "index "]
+                .iter()
+                .any(|start| line.starts_with(start))
+    };
+    let changes: Vec<&str> = patch.lines().filter(|line| !around(line)).collect();
+    crate::evidence::sha256_hex(changes.join("\n").as_bytes())
+}
+
+/// The earlier work a step's task started from, which the patch of its unfinished work holds
+/// too. By default it isn't known, as of a task taken up again after a restart.
+#[derive(Debug, Default)]
+pub(super) struct Started(Option<Vec<String>>);
+
+impl Started {
+    pub(super) fn of(task: &LlmTask) -> Self {
+        let taken_up = task.taken_up.as_ref().map(|taken| taken.patch.as_str());
+        let from = std::iter::once(task.patch.as_deref().unwrap_or_default()).chain(taken_up);
+        Self(Some(from.map(changes_hash).collect()))
+    }
+
+    /// Whether `patch`, of a task that started so, has work of its own: conflicts left of
+    /// merging the earlier work are none.
+    fn adds(&self, patch: &str) -> bool {
+        let changes = changes_hash(patch);
+        let new = |from: &Vec<String>| !from.contains(&changes);
+        self.0.as_ref().is_some_and(new) && !has_conflicts(patch)
+    }
+
+    /// Whether it started from no earlier work.
+    fn is_empty(&self) -> bool {
+        let nothing = changes_hash("");
+        let none = |from: &Vec<String>| from.iter().all(|hash| *hash == nothing);
+        self.0.as_ref().is_some_and(none)
+    }
+}
+
 /// What came of taking a patch of the work a timeout cut short.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Left {
+    /// The task did work of its own, whatever its member reported of it.
+    pub(super) made: bool,
     pub(super) patch: Option<KeptPatch>,
     /// Why there is none, when that is worth saying.
     pub(super) no_patch: Option<String>,
+    /// Its member said it committed none of its work.
+    pub(super) none_kept: bool,
 }
 
 /// Takes the patch of a step's work from the member it was sent to, if its timeout cuts it
 /// short, while that member is still connected.
 pub(super) struct Taking {
     watch: LeftWatch,
-    clock: StepClock,
+    started: Started,
     retries: RunRetries,
     runs_dir: PathBuf,
     run: String,
@@ -93,7 +141,7 @@ pub(super) struct Taking {
 }
 
 impl Taking {
-    /// For `step`, sent as task `task_id`, whose timeout is on `clock`. None for a step whose
+    /// For `step`, sent as task `task_id`, which started from `started`. None for a step whose
     /// work can't go on elsewhere so: one that runs no model, a pull request's (its rounds move
     /// their own way, #1600), or one that joins several steps' work.
     pub(super) fn of(
@@ -101,7 +149,7 @@ impl Taking {
         ctx: &RunContext,
         step: &Step,
         task_id: Option<u64>,
-        clock: &StepClock,
+        started: Started,
     ) -> Option<Self> {
         if !step.runs_model() || step.pr || step.fans_in() {
             return None;
@@ -110,7 +158,7 @@ impl Taking {
             runs_dir: ctx.recipients.runs_dir.clone()?,
             run: ctx.run_id.clone()?,
             watch: agent.watch_left(task_id?),
-            clock: clock.clone(),
+            started,
             retries: ctx.retries.clone(),
             step: step.id.clone(),
         })
@@ -120,30 +168,35 @@ impl Taking {
     async fn take(self) {
         let mut left = Left::default();
         match self.watch.take(LEFT_WAIT).await {
-            LeftWork::Patch(patch) => match KeptPatch::save(&self.runs_dir, &self.run, &patch) {
-                Ok(kept) => left.patch = Some(kept),
-                Err(error) => {
-                    eprintln!(
-                        "keeping the unfinished work of step {}: {error:#}",
-                        self.step
-                    );
-                    left.no_patch = Some("the patch of that work couldn't be saved".into());
+            LeftWork::Patch(patch) => {
+                left.made = self.started.adds(&patch);
+                match KeptPatch::save(&self.runs_dir, &self.run, &patch) {
+                    Ok(kept) => left.patch = Some(kept),
+                    Err(error) => {
+                        eprintln!(
+                            "keeping the unfinished work of step {}: {error:#}",
+                            self.step
+                        );
+                        left.no_patch = Some("the patch of that work couldn't be saved".into());
+                    }
                 }
-            },
+            }
             LeftWork::TooLarge => {
+                left.made = self.started.is_empty();
                 left.no_patch = Some(format!(
                     "the patch of that work is over the {} MB limit",
                     MAX_PATCH_BYTES / 1_000_000
                 ));
             }
+            LeftWork::Nothing => left.none_kept = true,
             LeftWork::None => {}
         }
         self.retries.keep_left(&self.step, left);
     }
 }
 
-/// `work`, a step's within its timeout: when that cuts it short after it made progress, it ends
-/// once `taking` has the patch of that progress.
+/// `work`, a step's within its timeout: when that cuts it short, it ends once `taking` has the
+/// patch of what it made, if any. Its member's last report may say less than it did.
 pub(super) async fn taking_left<T>(
     taking: Option<Taking>,
     work: impl Future<Output = Result<T>>,
@@ -151,11 +204,15 @@ pub(super) async fn taking_left<T>(
     let result = work.await;
     if let Some(taking) = taking
         && result.as_ref().is_err_and(|error| error.is::<TimedOut>())
-        && taking.clock.progressed()
     {
         taking.take().await;
     }
     result
+}
+
+/// The folder `step` works in, also when it names none.
+pub(crate) fn folder_of(step: &Step) -> &str {
+    step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE)
 }
 
 /// Why `peer` can't go on with `step` from a patch of another member's unfinished work: a member
@@ -167,7 +224,7 @@ pub(crate) fn refusal(peer: &PeerInfo, step: &Step) -> Option<String> {
             peer.name
         ));
     }
-    let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+    let folder = folder_of(step);
     (!edits_in_worktrees(peer, folder)).then(|| {
         format!(
             "going on from it needs edit access in a folder shared with --worktrees; '{folder}' \
@@ -175,4 +232,44 @@ pub(crate) fn refusal(peer: &PeerInfo, step: &Step) -> Option<String> {
             peer.name
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{Provider, TakenUp};
+
+    /// A patch adding `line` after line `at` of a file.
+    fn adding(line: &str, at: usize) -> String {
+        format!(
+            "diff --git a/a.txt b/a.txt\nindex {at}..2 100644\n--- a/a.txt\n+++ b/a.txt\n\
+             @@ -{at},1 +{at},2 @@\n line {at}\n+{line}\n"
+        )
+    }
+
+    /// Issue #4837: a task's unfinished work is its own only where it differs from the earlier
+    /// work the task started from, wherever its base moved that.
+    #[test]
+    fn unfinished_work_that_is_only_what_the_task_started_from_is_none() {
+        let mut task = LlmTask::new(Provider::Copilot, "Build it");
+        let nothing = Started::of(&task);
+        assert!(nothing.adds(&adding("new", 1)) && nothing.is_empty());
+        assert!(!nothing.adds(""));
+
+        task.patch = Some(adding("earlier", 1));
+        task.taken_up = Some(Box::new(TakenUp {
+            member: "m1".into(),
+            patch: adding("cut short", 1),
+            changes: Vec::new(),
+        }));
+        let started = Started::of(&task);
+        for inherited in ["earlier", "cut short"] {
+            assert!(!started.adds(&adding(inherited, 9)), "{inherited}");
+        }
+        assert!(started.adds(&adding("new", 1)) && !started.is_empty());
+        assert!(!started.adds(&adding("<<<<<<< ours", 1)));
+
+        let unknown = Started::default();
+        assert!(!unknown.adds(&adding("new", 1)) && !unknown.is_empty());
+    }
 }

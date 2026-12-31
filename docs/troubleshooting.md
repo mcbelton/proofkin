@@ -305,7 +305,8 @@ card says what comes next:
   **Needs you**.
 - Otherwise it offers **Try again when the run stops**. That queues a resume with the
   choices of the **Resume…** dialog: the step, **Run it again** or **Send its work back**,
-  and a new timeout. Proofkin makes the resume once the run's last step ends; the card
+  a new timeout and, for a step with kept work, **Start over instead**. Proofkin makes the
+  resume once the run's last step ends; the card
   names the step it waits for. The queued resume replaces the automatic one, is kept across
   a restart of the boss, and can be cancelled on the card. A plan waiting on it isn't under
   **Needs you** either.
@@ -324,8 +325,10 @@ card says what comes next:
 
 A step its timeout cancelled after its model made edits can also be tried again now, in the
 run that is still going (#2962). It runs again on the member that kept its unfinished work,
-going on from that work, with twice the timeout of its last attempt; its card says
-`tried again now with timeout=<new>: its timeout=<old> cut it short after <n> edits`. The
+going on from that work, or on another member given that work as a patch (#4837), with twice
+the timeout of its last attempt; its card says
+`tried again now with timeout=<new>: its timeout=<old> cut it short after <n> edits` (without
+the edits when its member reported none). The
 steps skipped behind it, and those skipped behind them, wait again and start once it is done.
 A step that is also behind another failed step stays skipped. This survives a restart of the
 boss. A resume queued for the run no longer runs the step once the run stops, and is cancelled

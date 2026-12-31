@@ -135,7 +135,8 @@ pub(crate) use away::squad_of;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{
     WAITS_FOR_HOLDER, admits_step, awaits_offline_peer, preflight_for, preflight_resumed,
-    preflight_untimed, unjudged_schedule, work_folders, work_repo, work_repos,
+    preflight_resumed_untimed, preflight_untimed, unjudged_schedule, work_folders, work_repo,
+    work_repos,
 };
 pub(crate) use controls::cancellation_text;
 pub use controls::{
@@ -151,7 +152,7 @@ pub(crate) use finished_runs::shipped_by;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub(crate) use holder_waits::{gave_up_on_holder, holds_branch};
 pub use left_work::KeptPatch;
-pub(crate) use left_work::refusal as patch_refusal;
+pub(crate) use left_work::{folder_of, refusal as patch_refusal};
 pub use m365::{result_labels, with_actual_labels, with_result_labels};
 pub use managed::hand_refusal;
 pub use own_peer::{NoOwnPeer, own_member};

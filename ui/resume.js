@@ -80,8 +80,10 @@ function resumeKeptWork(kept) {
 }
 
 /** What the dialog says under step `s` (of resumeKeptSteps) with `choice`: what it goes on from
- * where it ran. Sent to another place, only its start tells whether it can. */
+ * where it ran, or without which it starts over, once that is chosen. Sent to another place, only
+ * its start tells whether it can. */
 function resumeKeptHint(s, choice) {
+  if (choice.over && s.kept.how !== "over") return `${resumeKeptText({ ...s.kept, how: "over", reason: null })}.`;
   if (!choice.on || s.kept.how === "over") return `${resumeKeptText(s.kept)}.`;
   return `On ${choice.on}, it goes on from ${resumeKeptWork(s.kept)} if it can. If not, it starts over and its card says why.`;
 }
@@ -372,6 +374,12 @@ function resumeQueueSendsBack(s) {
   return Boolean(s.retry?.send_back?.length);
 }
 
+/** Whether failed step `s` has unfinished work its timeout cut short, which the resume goes on
+ * from (#4837): the step can be tried again now then, too. */
+function resumeQueueHasKept(s) {
+  return s.retry?.now === true;
+}
+
 /** How failed step `s` goes on when the run stops (#2961), from `choices` (by step):
  * { how: "again" | "send_back", factor }, as its retry suggests unless chosen: a step its
  * timeout cancelled runs again with twice the time, or as much more as its retry says. */
@@ -386,14 +394,19 @@ function resumeQueueChoice(choices, s) {
  * body POST /api/runs/ID/resume takes: { steps: { [step]: { how: "send_back" } } }, or
  * { how: "again" } with, for a step its timeout cancelled, the timeout it ran with times the
  * factor chosen (at most 7d): the same time included, as the resume would otherwise give it
- * the plan's timeout, not the more an automatic resume gave it. */
+ * the plan's timeout, not the more an automatic resume gave it. With Start over instead chosen
+ * for a step with kept work, start_over names it (#4837). */
 function resumeQueueAsk(s, choices = {}) {
   const choice = resumeQueueChoice(choices, s);
   if (choice.how === "send_back" && resumeQueueSendsBack(s)) return { steps: { [s.step]: { how: "send_back" } } };
   const factor = Math.max(Number(choice.factor) || 1, 1);
   const timeout = resumeQueueTimedOut(s)
     ? resumeTimeoutText(Math.min(Number(s.retry.timeout_secs) * factor, 7 * 86400)) : null;
-  return { steps: { [s.step]: { how: "again", ...(timeout ? { timeout } : {}) } } };
+  const over = resumeQueueHasKept(s) && choice.over;
+  return {
+    steps: { [s.step]: { how: "again", ...(timeout ? { timeout } : {}) } },
+    ...(over ? { start_over: [s.step] } : {}),
+  };
 }
 
 // ---------- the links, the Resume… buttons and the dialog ----------
@@ -693,7 +706,8 @@ function openQueuedResumeDialog(t, choice, opener) {
 
 /** Queue mode's choices (#2961): the failed step, when the run has more than one, then Run it
  * again or Send its work back with its result, where a model step before it made work, and
- * for a step its timeout cancelled, how much more time it gets. */
+ * for a step its timeout cancelled, how much more time it gets, and with kept work, Start over
+ * instead (#4837). */
 function renderQueueSteps() {
   const { queue, choices } = resumeDialog;
   const s = queue.steps.find((x) => x.step === queue.step) ?? queue.steps[0];
@@ -716,13 +730,25 @@ function renderQueueSteps() {
       text: "Its timeout cancelled it: it runs again with this much of its timeout. Only the time it runs counts.",
     }))
     : null;
+  const over = resumeQueueHasKept(s) ? [
+    el("label", { class: "check" },
+      el("input", {
+        type: "checkbox", id: "resume-queue-over", "aria-label": `Start over instead: step ${s.step}`,
+        "aria-describedby": "resume-queue-over-hint", checked: Boolean(choice.over), disabled: choice.how === "send_back",
+      }),
+      el("span", { text: "Start over instead" })),
+    el("span", {
+      class: "muted small", id: "resume-queue-over-hint",
+      text: "Otherwise it goes on from the work its timeout cut short, if it can.",
+    }),
+  ] : [];
   const legend = el("legend", { text: `Step ${s.step} ${s.status === "cancelled" ? "was cancelled" : "failed"}` });
   const name = `resume-queue-how-${s.step}`;
   const how = resumeQueueSendsBack(s) ? [
     el("label", { class: "check" },
       el("input", { type: "radio", name, value: "again", checked: choice.how !== "send_back" }),
       el("span", { text: "Run it again" })),
-    more ? el("div", { class: "team-sub" }, more) : null,
+    more || over.length ? el("div", { class: "team-sub" }, more, ...over) : null,
     el("label", { class: "check" },
       el("input", { type: "radio", name, value: "send_back", checked: choice.how === "send_back", "aria-describedby": `${name}-hint` }),
       el("span", { text: "Send its work back with its result" })),
@@ -730,13 +756,13 @@ function renderQueueSteps() {
       class: "muted small team-sub", id: `${name}-hint`,
       text: `The steps before it (${resumeAnd(s.retry.send_back)}) are done again from their earlier work, told what ${s.step} found; then ${s.step} runs again on the new work.`,
     }),
-  ] : [el("p", { class: "muted small", text: "It runs again: no model step before it made work to send back." }), more];
+  ] : [el("p", { class: "muted small", text: "It runs again: no model step before it made work to send back." }), more, ...over];
   $("#resume-failed").replaceChildren(...[pick, el("fieldset", { class: "field resume-step" }, legend, how)].filter(Boolean));
   $("#resume-failed").hidden = false;
 }
 
 /** A queue mode choice changed (#2961): the step (its choices drawn again), how it goes on,
- * or its time. */
+ * its time, or whether it starts over. */
 function onQueueChoice(e) {
   const { queue, choices } = resumeDialog;
   if (e.target.id === "resume-queue-step") {
@@ -749,10 +775,13 @@ function onQueueChoice(e) {
   const choice = resumeQueueChoice(choices, s);
   if (e.target.type === "radio") choice.how = e.target.value;
   else if (e.target.id === "resume-queue-time") choice.factor = Number(e.target.value);
+  else if (e.target.id === "resume-queue-over") choice.over = e.target.checked;
   else return;
   choices[s.step] = choice;
-  const time = document.getElementById("resume-queue-time");
-  if (time) time.disabled = choice.how === "send_back";
+  for (const id of ["resume-queue-time", "resume-queue-over"]) {
+    const field = document.getElementById(id);
+    if (field) field.disabled = choice.how === "send_back";
+  }
 }
 
 /** Queues the resume of the dialog's run, still going (#2961), as its choices say, with Queue
@@ -823,6 +852,14 @@ function resumeKeptFields(s) {
       }),
       el("span", { text: "Start over instead" })),
   ];
+}
+
+/** What the dialog says step `step` goes on from, as its choice is now, if it has kept work. */
+function redrawResumeKeptHint(step) {
+  const hint = document.getElementById(`resume-over-${step}-hint`);
+  if (!hint) return;
+  const s = resumeKeptSteps(resumeDialog.preview).find((x) => x.step === step);
+  hint.textContent = resumeKeptHint(s, resumeChoice(resumeDialog.choices, step));
 }
 
 /** Each failed step's choice: Run it again, on where it ran or another place the plan check
@@ -998,6 +1035,7 @@ function onResumeChoice(e) {
   }
   if (e.target.id === `resume-over-${step}`) {
     resumeDialog.choices[step] = { ...resumeChoice(resumeDialog.choices, step), over: e.target.checked };
+    redrawResumeKeptHint(step);
     return;
   }
   const choice = resumeChoice(resumeDialog.choices, step);
@@ -1007,10 +1045,7 @@ function onResumeChoice(e) {
   else return;
   resumeDialog.choices[step] = choice;
   if (setting !== "effort") redrawResumeModels(step, setting === "on");
-  const keptHint = document.getElementById(`resume-over-${step}-hint`);
-  if (setting === "on" && keptHint) {
-    keptHint.textContent = resumeKeptHint(resumeKeptSteps(resumeDialog.preview).find((s) => s.step === step), choice);
-  }
+  if (setting === "on") redrawResumeKeptHint(step);
   if (setting === "model" && e.target.value === OTHER_MODEL) document.getElementById(`resume-named-model-${step}`).focus();
   for (const id of [`resume-on-${step}`, `resume-timeout-${step}`, `resume-over-${step}`]) {
     const field = document.getElementById(id);

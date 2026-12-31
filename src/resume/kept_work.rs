@@ -33,8 +33,15 @@ impl Resumed {
         let (kb, skills) = (profile.knowledge(), profile.skills());
         let recipients = Recipients::of(agent, profile);
         let check = |plan: &Plan| {
-            let finished = &self.finished;
-            plan::preflight_resumed(plan, &peers, squads, &kb, &skills, &recipients, finished)
+            plan::preflight_resumed_untimed(
+                plan,
+                &peers,
+                squads,
+                &kb,
+                &skills,
+                &recipients,
+                &self.finished,
+            )
         };
         self.goes_on_from(agent, &peers, squads, &profile.runs_dir(), None, check)
             .goes_on
@@ -54,8 +61,15 @@ impl Resumed {
         let mut retries = Retries::default();
         for record in &self.earlier.steps {
             let id = &record.step.id;
-            let Some(work) = record.cut_work.as_ref().filter(|work| work.progressed()) else {
+            let Some(work) = record.cut_work.clone().filter(CutWork::progressed) else {
                 continue;
+            };
+            // Earlier releases didn't say the folder of a step that names none.
+            let work = &CutWork {
+                share: work
+                    .share
+                    .or_else(|| Some(plan::folder_of(&record.step).to_owned())),
+                ..work
             };
             let runs = self.runs.contains(id) && !self.redo.contains_key(id);
             let step = self.plan.steps.iter().find(|step| &step.id == id);
@@ -66,15 +80,26 @@ impl Resumed {
                 retries.drop_kept(id, work, "its owner asked for it".into());
                 continue;
             }
-            if let Some(why) = self.changed(step, work, automatic) {
+            if work.none_kept {
+                let why = format!("{} committed none of it", work.peer);
+                retries.drop_kept(id, work, why);
+                continue;
+            }
+            // Work on what is made anew goes for good: a later resume finds that made, and would
+            // go on from what it replaced.
+            if let Some(why) = self.outdated(step) {
+                retries.drop_kept(id, work, why);
+                continue;
+            }
+            if let Some(why) = changed(step, work, automatic) {
                 retries.start_over(id, work.clone(), why);
                 continue;
             }
             let avoided = automatic
                 .filter(|automatic| automatic.avoid.get(id) == Some(&work.peer))
-                .map(|_| format!("it stopped on {} since", work.peer));
-            let why = avoided.or_else(|| self.cant_take(step, work, agent, peers, squads, &check));
-            let Some(why) = why else {
+                .map(|_| CantTake::now(format!("it stopped on {} since", work.peer)));
+            let cant = avoided.or_else(|| self.cant_take(step, work, agent, peers, squads, &check));
+            let Some(CantTake { why, away }) = cant else {
                 retries.go_on(step, work.clone());
                 continue;
             };
@@ -83,43 +108,33 @@ impl Resumed {
                 let refused = none_takes_patch(step, &work.peer, peers, squads);
                 refused.map_or(Ok(()), Err)
             });
-            match patch {
-                _ if step.fans_in() => retries.start_over(id, work.clone(), why),
-                Ok(()) => retries.take_up(step, work.clone()),
-                Err(none) => {
-                    retries.start_over(id, work.clone(), format!("{why}, and {none}"));
+            let why = match patch {
+                _ if step.fans_in() => why,
+                Ok(()) => {
+                    retries.take_up(step, work.clone());
+                    continue;
                 }
+                Err(none) => format!("{why}, and {none}"),
+            };
+            if away {
+                retries.start_over_unless_back(step, work.clone(), why);
+            } else {
+                retries.start_over(id, work.clone(), why);
             }
         }
         retries
     }
 
-    /// Why `step` doesn't go on from `work`, as the resume itself has it run otherwise.
-    fn changed(
-        &self,
-        step: &Step,
-        work: &CutWork,
-        automatic: Option<&Automatic>,
-    ) -> Option<String> {
+    /// Why the kept work of `step` is no longer on what it builds on: this resume makes that anew.
+    fn outdated(&self, step: &Step) -> Option<String> {
         if let Some(source) = step.apply.iter().find(|source| self.runs.contains(source)) {
             return Some(format!(
                 "step {source}, whose work it builds on, runs again"
             ));
         }
         let sends_back = |rework: &Rework| rework.found.iter().any(|found| found.step == step.id);
-        if self.redo.values().any(sends_back) {
-            return Some("the work it found problems in is done again first".into());
-        }
-        // Its next try is on the code model, away from the machine of its last (#3830).
-        if automatic.is_some_and(|automatic| automatic.escalated.contains_key(&step.id)) {
-            return Some("it ran out of time joining work, so it runs another way now".into());
-        }
-        if let Some(folder) = &work.share
-            && step.share.as_ref() != Some(folder)
-        {
-            return Some(format!("that work is in the folder {folder}"));
-        }
-        None
+        let redone = self.redo.values().any(sends_back);
+        redone.then(|| "the work it found problems in is done again first".into())
     }
 
     /// Why the member that kept `work` can't take `step` now. One a step is pinned to that is
@@ -132,26 +147,29 @@ impl Resumed {
         peers: &[PeerInfo],
         squads: &SquadStore,
         check: impl Fn(&Plan) -> Vec<Problem>,
-    ) -> Option<String> {
+    ) -> Option<CantTake> {
         let member = &work.peer;
         if let Target::Peer(name) = &step.target
             && name != member
         {
-            return Some(format!("it runs on {name} now"));
+            return Some(CantTake::now(format!("it runs on {name} now")));
         }
         let peer = peers.iter().find(|peer| &peer.name == member);
         let Some(peer) = peer.filter(|_| agent.departure(member).is_none()) else {
-            return Some(format!("{member} isn't connected"));
+            return Some(CantTake {
+                why: format!("{member} isn't connected"),
+                away: true,
+            });
         };
         let Target::Squad(squad) = &step.target else {
             return None;
         };
         let members = squads.online(squad, peers).unwrap_or_default();
         if !members.iter().any(|peer| &peer.name == member) {
-            return Some(format!("{member} isn't in #{squad} now"));
+            return Some(CantTake::now(format!("{member} isn't in #{squad} now")));
         }
         if let Some(pause) = peer.pause() {
-            return Some(pause.summary());
+            return Some(CantTake::now(pause.summary()));
         }
         let mut plan = self.plan.clone();
         let there = plan.steps.iter_mut().find(|s| s.id == step.id)?;
@@ -160,7 +178,31 @@ impl Resumed {
             .into_iter()
             .find(|problem| problem.error && problem.step.as_ref() == Some(&step.id))
             .map(|problem| format!("{member} can't take it: {}", problem.message))
+            .map(CantTake::now)
     }
+}
+
+/// Why the member that kept a step's work can't take the step now.
+struct CantTake {
+    why: String,
+    /// It is only away, so it may be back by the time the step starts.
+    away: bool,
+}
+
+impl CantTake {
+    fn now(why: String) -> Self {
+        Self { why, away: false }
+    }
+}
+
+/// Why `step` doesn't go on from `work`, as the resume has it run otherwise.
+fn changed(step: &Step, work: &CutWork, automatic: Option<&Automatic>) -> Option<String> {
+    // Its next try is on the code model, away from the machine of its last (#3830).
+    if automatic.is_some_and(|automatic| automatic.escalated.contains_key(&step.id)) {
+        return Some("it ran out of time joining work, so it runs another way now".into());
+    }
+    let folder = work.share.as_deref()?;
+    (folder != plan::folder_of(step)).then(|| format!("that work is in the folder {folder}"))
 }
 
 /// Why no connected peer `step` may go to, other than `member`, which kept its work, can go on
@@ -199,7 +241,7 @@ mod tests {
 
     use crate::Agent;
     use crate::llm::TAKEN_UP_SINCE;
-    use crate::plan::testing::boss_with;
+    use crate::plan::testing::{boss_with, join, stand_in};
     use crate::plan::{self, CutWork, Found, GoesOn, How, Plan, Rework, StepState};
     use crate::profile::Profile;
     use crate::resume::automatic::Retrier;
@@ -586,20 +628,27 @@ mod tests {
         let text = "impl @w:app Build it\n\
                     review after impl @w:app timeout=1s Check it\n\
                     docs @w:app timeout=1s Write it\n\
-                    lint @w:app timeout=1s Tidy it";
+                    lint @w:app timeout=1s Tidy it\n\
+                    note @w timeout=1s Note it\n\
+                    memo @w timeout=1s Recall it";
         let kept = [
             ("review", "w", 900_007, 5),
             ("docs", "w", 900_008, 6),
             ("lint", "w", 900_009, 7),
+            ("note", "w", 900_010, 8),
+            ("memo", "w", 900_011, 9),
         ];
         let mut run = timed_out(&profile, &agent, text, &kept);
-        let docs = run.steps.iter_mut().find(|s| s.step.id == "docs").unwrap();
-        docs.cut_work.as_mut().unwrap().share = Some("site".into());
+        // Earlier releases kept no folder for a step that names none.
+        for (id, share) in [("docs", Some("site")), ("note", None), ("memo", None)] {
+            let record = run.steps.iter_mut().find(|s| s.step.id == id).unwrap();
+            record.cut_work.as_mut().unwrap().share = share.map(Into::into);
+        }
         run.save(&profile.runs_dir()).unwrap();
 
         let boss_id = agent.id().to_string();
-        let mut resumed =
-            resume::prepare_profile(&profile, "run-1", &boss_id, &Ask::default()).unwrap();
+        let ask = Ask::of_cli(&[], &["note=@w:app".into()], &[], &[], None).unwrap();
+        let mut resumed = resume::prepare_profile(&profile, "run-1", &boss_id, &ask).unwrap();
         let found = Found {
             step: "review".into(),
             peer: "w".into(),
@@ -633,7 +682,66 @@ mod tests {
         let folder = "that work is in the folder site";
         assert_eq!(said("docs"), (How::Over, Some(folder.into())));
         assert_eq!(said("lint"), (How::Member, None));
-        assert_eq!(goes_on.kept("review").unwrap().edits, 5, "kept for later");
+        let default = "that work is in the folder data";
+        assert_eq!(said("note"), (How::Over, Some(default.into())));
+        assert_eq!(said("memo"), (How::Member, None));
+        // The next resume may have the step in that folder again, but finds the new work made.
+        assert_eq!(goes_on.kept("docs").unwrap().edits, 6, "kept for later");
+        assert_eq!(goes_on.kept("review"), None, "on work done again");
+        agent.shutdown().await;
+    }
+
+    /// Issue #4837: a member's last report may say less than its task did. The patch it answers
+    /// the stop with shows that work, which the step then goes on from.
+    #[tokio::test]
+    async fn a_step_that_reported_no_edits_goes_on_from_the_patch_its_member_handed_on() {
+        const PATCH: &str = "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n\
+                             +++ b/n.txt\n@@ -0,0 +1 @@\n+new\n";
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile(home.path());
+        let patch = json!({ "patch": PATCH });
+        let w1 = handing(&member("w1", 0, READS, DONE), TAKEN_UP_SINCE, patch);
+        let w2 = handing(&member("w2", 0, DONE, DONE), TAKEN_UP_SINCE, json!({}));
+        let agent = boss(&[w1, w2]).await;
+        let text = plan_of("a @w1:app timeout=1s Build it");
+        let first = plan::start(&agent, &profile, &text).unwrap();
+        let first = first.run(&agent, |_, _| {}).await;
+        let work = step(&first, "a").cut_work.clone().expect("it is kept");
+        assert_eq!((work.edits, work.patch.is_some()), (0, true));
+
+        let ask = Ask::of_cli(&[], &["a=@w2:app".into()], &[], &[], None).unwrap();
+        let ready = resume::start(&agent, &profile, &first.id, &ask).unwrap();
+        let (second, _) = finish(&agent, ready).await;
+        let given = last(&agent, "a").taken_up.map(|taken| taken.patch);
+        assert_eq!(given.as_deref(), Some(PATCH));
+        let kept = step(&second, "a").kept_work.clone().unwrap();
+        assert_eq!(kept.how, How::Patch);
+        agent.shutdown().await;
+    }
+
+    /// Issue #4837: a member that says it committed none of what it edited has no work to go on
+    /// from: the step starts over and says so, or goes on from what an earlier attempt left.
+    #[tokio::test]
+    async fn work_its_member_committed_none_of_isnt_gone_on_from() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile(home.path());
+        let nothing = json!({ "patch": "" });
+        let w = handing(&member("w", 0, EDITS, EDITS), TAKEN_UP_SINCE, nothing);
+        let agent = boss(&[w]).await;
+        let text = "a @w:app timeout=1s Build it\nb @w:app timeout=1s Test it";
+        let kept = [("a", "w", 900_007, 5), ("b", "w", 900_008, 0)];
+        timed_out(&profile, &agent, text, &kept);
+
+        let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+        let (second, _) = finish(&agent, ready).await;
+        assert!(names_branch(&last(&agent, "a"), 900_007));
+        let ready = resume::start(&agent, &profile, &second.id, &Ask::default()).unwrap();
+        let why = "w committed none of it";
+        let want = BTreeMap::from([
+            ("a".to_owned(), goes_on(5, "w", None)),
+            ("b".to_owned(), goes_on(3, "w", Some(why))),
+        ]);
+        assert_eq!(ready.retries.now().goes_on, want);
         agent.shutdown().await;
     }
 
@@ -740,6 +848,34 @@ mod tests {
         };
         assert!(said.contains(note), "{said}");
         assert_eq!(record.kept_work, Some(goes_on(5, "gone", Some(why))));
+        agent.shutdown().await;
+    }
+
+    /// Issue #4837: a step resumed while the member that kept its work is away, with no patch of
+    /// it, goes on from its branch there once that member is back and takes the step.
+    #[tokio::test]
+    async fn a_step_whose_member_is_back_as_it_starts_goes_on_from_its_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile(home.path());
+        let kept = member("w1", 0, DONE, DONE);
+        let mut away: Value = serde_json::from_str(&kept).unwrap();
+        away["online"] = json!(false);
+        let agent = boss_with(&format!("{},{away}", member("w2", 0, DONE, DONE))).await;
+        let text = "a @w1:app timeout=1s Build it";
+        timed_out(&profile, &agent, text, &[("a", "w1", 900_008, 5)]);
+
+        let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+        let why = "w1 isn't connected, and there is no patch of that work";
+        let said = ready.retries.now().goes_on["a"].clone();
+        assert_eq!(said, goes_on(5, "w1", Some(why)));
+        let back = stand_in(&kept);
+        let ((second, cards), ()) = tokio::join!(finish(&agent, ready), join(&agent, &back));
+        let task = last(&agent, "a");
+        assert_eq!(task.peer, "w1");
+        assert!(names_branch(&task, 900_008), "{}", task.prompt);
+        assert!(cards.contains("goes on from 5 edits kept on w1"), "{cards}");
+        let record = step(&second, "a");
+        assert_eq!(record.kept_work, Some(goes_on(5, "w1", None)));
         agent.shutdown().await;
     }
 }

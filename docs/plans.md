@@ -1242,7 +1242,8 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   a review that ran out of time. For a step with `apply=`, the places on peers other than
   the one that made that work are listed first.
 - **A step its timeout cut short goes on from its work** (#4837): when its timeout cancelled it
-  after it made edits, the run keeps a note of the unfinished work the peer kept on the task's
+  after it made edits, or after it made work its member hadn't reported yet but handed on as it
+  stopped, the run keeps a note of the unfinished work the peer kept on the task's
   branch. A step that runs again goes on from the newest such work, not from nothing, and its
   prompt says so as **Try again now** does. It goes to the member that kept the work, while that
   one is online and may take the step, on the branch that has it. If it isn't, or the step now
@@ -1250,13 +1251,21 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   belton-devbox, given to it as a patch*). The boss takes the patch from the commit the first
   member kept, as it answers the stop, and keeps it in `runs/<id>/unfinished/` in its profile
   folder, so that member can be offline by the time of the resume. The patch goes in whole or not
-  at all, and the model gets its text as external content. The step starts over, and its card says
-  why, when there is no such patch (its member went away before it answered, or runs an older
+  at all, and the model gets its text as external content: a skill it adds to `.proofkin/skills/`
+  isn't followed as the repository's. A step whose member was away at the resume still goes on
+  from its branch there if that member is back and gets the step when it starts. The step starts
+  over, and its card says why, when there is no such patch (its member went away before it
+  answered, or runs an older
   Proofkin), when it is over 4 MB, holds unresolved conflicts or doesn't apply there, when the new
   peer runs Proofkin before 0.56.46 or doesn't share the folder for editing with `--worktrees`,
   when the step now runs in another folder, when a step whose work it applies runs again or it
-  sends its work back, or when an automatic resume moves a fan-in that ran out of time to the plan's code model. A fan-in's
-  work and work that may hold Microsoft 365 content are never handed on. A step that timed out
+  sends its work back, or when an automatic resume moves a fan-in that ran out of time to the plan's code model. Work
+  that is out of date since a step it applies runs again, or since it is sent back, is dropped for
+  good: no later resume goes on from it. A fan-in's
+  work and work that may hold Microsoft 365 content, also from the member's memory, are never
+  handed on. When the member said as it stopped that it committed none of what it edited (the
+  step may not change those files, say), the step goes on from an earlier attempt's kept work,
+  or starts over and says why. A step that timed out
   with nothing done starts over without a note. Automatic, queued, web UI and command line resumes
   behave the same, and so does a step whose resume timed out again: it goes on from the newest kept
   work, or from the earlier work when that attempt did nothing. The card, the **Resume…** dialog and
@@ -1373,7 +1382,8 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
     timeout). A plan whose failed steps all wait for such a resume isn't under **Needs you**.
   - Otherwise the card offers **Try again when the run stops**, which queues a resume with
     the choices of the [**Resume…**](web-ui.md#web-ui-resume) dialog: the step, **Run it again** or
-    **Send its work back**, and a new timeout. Proofkin makes the resume once the run's
+    **Send its work back**, a new timeout and, for a step with kept work, **Start over
+    instead** (#4837). Proofkin makes the resume once the run's
     last step ends, and the card names the step it waits for. The queued resume can be
     cancelled before then, it is kept across a restart of the boss, and it replaces the
     automatic resume the run would have had. A plan waiting on a queued resume isn't under
@@ -1382,7 +1392,8 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
     and only on a step that timed out after making progress (it left kept work or edits). It
     doesn't wait for the run's other steps: it runs that step again now, inside the same run,
     from its kept work and with twice the timeout that cancelled it (at most 7 days, when the
-    button names the timeout instead). The steps skipped behind it, which are otherwise final
+    button names the timeout instead). On another member than the one that kept that work, it is
+    given the work as a patch, if there is one that member can take (#4837). The steps skipped behind it, which are otherwise final
     in a running run, go back to waiting, and run once the step passes. The run ends when all
     its steps are done, as before. The retry is saved with the run, so a restart of the boss
     keeps the step running again (or waiting) and the steps behind it waiting. A resume queued

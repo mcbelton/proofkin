@@ -1512,8 +1512,8 @@ fn said_verdict(ending: &Ending<'_>, keep: Duration, now: SystemTime) -> Verdict
                 "its task's work is done and not merged, and its boss hasn't said its run no \
                  longer needs it"
             } else {
-                "its task was stopped, and its boss hasn't said its run no longer needs its \
-                 unfinished work"
+                "its step's timeout stopped it, and its boss hasn't said its run no longer needs \
+                 its unfinished work"
             }
             .to_owned(),
         );
@@ -1601,6 +1601,8 @@ struct Ending<'a> {
     superseded: bool,
     /// It was a plan step of a run, and no later task finished that step in that run.
     step_left: bool,
+    /// Its boss stopped it as its step reached its timeout.
+    timed_out: bool,
     /// Its boss, by endpoint id.
     boss: &'a str,
     /// What its boss last said its runs need of the branch.
@@ -1610,13 +1612,14 @@ struct Ending<'a> {
 }
 
 impl Ending<'_> {
-    /// Whether the task left work its plan's run may still use, so its boss's word decides. A
-    /// stopped step's may be one its timeout cut short, which only its boss knows (#4837).
+    /// Whether the task left work its plan's run may still use, so its boss's word decides. Of
+    /// the stopped ones, that is a step its timeout cut short: a resume may go on from it, which
+    /// only its boss knows (#4837).
     fn left_work(&self) -> bool {
         self.said.is_some_and(BranchNeed::of_cut_work)
             || match self.outcome {
                 Outcome::Done => !self.superseded,
-                Outcome::Cancelled => self.step_left,
+                Outcome::Cancelled => self.step_left && self.timed_out,
                 Outcome::Failed | Outcome::Refused => false,
             }
     }
@@ -1698,6 +1701,7 @@ impl Tasks<'_> {
             at: UNIX_EPOCH + Duration::from_millis(entry.ts_ms + entry.duration_ms),
             superseded,
             step_left,
+            timed_out: entry.timed_out,
             boss: &entry.peer_id,
             said,
             said_again: self
@@ -2062,6 +2066,18 @@ pub(crate) mod tests {
         outcome: Outcome,
         origin: Option<&str>,
     ) {
+        audited_as(peer, audit, (task, made), outcome, false, origin);
+    }
+
+    /// As [`audited_from`], stopped by its step's timeout if `timed_out`.
+    fn audited_as(
+        peer: iroh::EndpointId,
+        audit: &Path,
+        (task, made): (u64, u64),
+        outcome: Outcome,
+        timed_out: bool,
+        origin: Option<&str>,
+    ) {
         let asked = crate::llm::LlmTask::new(crate::llm::Provider::Copilot, "do it");
         let mut entry = AuditEntry::new(
             "boss",
@@ -2075,6 +2091,7 @@ pub(crate) mod tests {
         entry.ts_ms = (made - 5) * 1000;
         entry.duration_ms = 60_000;
         entry.outcome = outcome;
+        entry.timed_out = timed_out;
         entry.share = "app".into();
         entry.origin = origin.map(str::to_owned);
         AuditLog::new(audit.to_owned()).record(&entry);
@@ -2609,25 +2626,55 @@ pub(crate) mod tests {
     }
 
     /// Records that step `step` of run r1, which boss gave as its task `task`, ended with
-    /// `outcome` `days` days ago, and leaves its unfinished work on the branch it returns.
+    /// `outcome` `days` days ago, by its timeout if that is `Cancelled`, and leaves its
+    /// unfinished work on the branch it returns.
     fn unfinished_step(
         steps: &DoneSteps,
         (task, step): (u64, &str),
         days: u64,
         outcome: Outcome,
     ) -> String {
+        let timed_out = outcome == Outcome::Cancelled;
+        stopped_step(steps, (task, step), days, outcome, timed_out)
+    }
+
+    fn stopped_step(
+        steps: &DoneSteps,
+        (task, step): (u64, &str),
+        days: u64,
+        outcome: Outcome,
+        timed_out: bool,
+    ) -> String {
         let (audit, made) = (steps.profile.audit_path(), steps.days_ago(days));
         let origin = format!("step {step} of run r1");
-        audited_from(steps.boss, &audit, task, made, outcome, Some(&origin));
+        let origin = Some(origin.as_str());
+        audited_as(steps.boss, &audit, (task, made), outcome, timed_out, origin);
         let name = format!("p2p/boss/{task}-{made}");
         task_branch(steps.repo.path(), &name, "Fix the form (unfinished)");
         name
     }
 
-    const NOTHING_SAID: &str = "its task was stopped, and its boss hasn't said its run no longer \
-                                needs its unfinished work";
+    const NOTHING_SAID: &str = "its step's timeout stopped it, and its boss hasn't said its run \
+                                no longer needs its unfinished work";
 
-    /// Issue #4837: the branch a stopped step left stays past the limit while its boss says a
+    /// Issue #4837: a step its worker or its owner stopped, not its timeout, left nothing a
+    /// resume goes on from. Its boss says nothing of it, so its branch goes by the limit, such as
+    /// one an upgrade stopped here and another worker did since.
+    #[tokio::test]
+    async fn a_step_stopped_by_no_timeout_leaves_a_branch_that_goes_by_the_limit() {
+        let mut steps = DoneSteps::new().await;
+        let branch = stopped_step(&steps, (1, "s1"), 30, Outcome::Cancelled, false);
+        steps.stays(
+            &branch,
+            "it holds unfinished work from 0 minutes ago, kept 14 days",
+        );
+        steps.keeper.policy.branches = Duration::ZERO;
+        let record = steps.keeper.run(&steps.in_use());
+        assert_eq!(record.removed.len(), 1, "{record:?}");
+        assert!(!steps.has(&branch));
+    }
+
+    /// Issue #4837: the branch a timed-out step left stays past the limit while its boss says a
     /// resume may need it, and while the worker can't learn whether one does: its boss said
     /// nothing, spoke of another step's task of the same id, or gave two tasks that id, or the
     /// audit log can't be read. A stopped task that was no step of a run goes as before.

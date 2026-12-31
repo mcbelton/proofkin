@@ -278,7 +278,12 @@ async function keptWork() {
   await on("@fast:app");
   assert.strictEqual(kept("build").textContent,
     "On @fast:app, it goes on from 87 edits kept on belton-devbox if it can. If not, it starts over and its card says why.");
+  // Starting over, it says so, wherever it goes, until that is left again.
+  await pick(over("build"));
+  assert.strictEqual(kept("build").textContent, "Starts over, without the 87 edits kept on belton-devbox.");
   await on("");
+  assert.strictEqual(kept("build").textContent, "Starts over, without the 87 edits kept on belton-devbox.");
+  await pick(over("build"), false);
   assert.strictEqual(kept("build").textContent, "Goes on from 87 edits kept on belton-devbox.");
 
   // A step that never got to run in this run may have work from the one before it.

@@ -320,6 +320,7 @@ async fn linked_repositories_clone_share_sync_push_and_open_pull_requests() {
         refused_by: None,
         approval_note: None,
         automatic_merge: false,
+        timed_out: false,
         account: None,
         mcp: Vec::new(),
         images: Vec::new(),

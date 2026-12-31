@@ -2428,7 +2428,7 @@ pub(crate) fn ready_with(
         plan::check_resume_members(&ready, &peers, &squads, &automatic.avoid)?;
     }
     let check = |plan: &Plan| {
-        plan::preflight_resumed(
+        plan::preflight_resumed_untimed(
             plan,
             &peers,
             &squads,

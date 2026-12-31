@@ -1231,6 +1231,8 @@ impl RecentResult {
 
 enum TaskStop {
     Requested,
+    /// Its requester stops it as its step reached its timeout (#4837).
+    TimedOut,
     RequesterGone,
     RequesterAbsent,
     NotReplayed,

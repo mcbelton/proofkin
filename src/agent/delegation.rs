@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail, ensure};
@@ -109,6 +110,8 @@ pub(super) struct CancelOnDrop {
     pub(super) peer: EndpointId,
     pub(super) task_id: u64,
     pub(super) armed: bool,
+    /// See [`Delegation::timing_out`].
+    pub(super) timed_out: Arc<AtomicBool>,
 }
 
 impl CancelOnDrop {
@@ -364,6 +367,11 @@ impl Drop for CancelOnDrop {
             .unwrap()
             .get(&self.peer)
             .is_some_and(|handle| {
+                if self.timed_out.load(Ordering::SeqCst) {
+                    let _ = handle.tx.send(Message::TaskTimedOut {
+                        task_id: self.task_id,
+                    });
+                }
                 handle
                     .tx
                     .send(Message::TaskCancel {
@@ -397,9 +405,11 @@ pub(crate) const LEFT_WAIT: Duration = Duration::from_secs(60);
 /// hands it on (#4837).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum LeftWork {
-    /// It kept none, or its peer didn't hand it on.
+    /// Its peer didn't hand it on, nor say whether it kept any.
     #[default]
     None,
+    /// It kept none: there was nothing to commit, or its commit was refused.
+    Nothing,
     /// The commit it kept, as a patch from the commit it started on.
     Patch(String),
     /// A patch over [`MAX_PATCH_BYTES`], so it wasn't sent.
@@ -407,12 +417,14 @@ pub(crate) enum LeftWork {
 }
 
 impl LeftWork {
-    /// What a peer's answer hands on: its `patch`, or that it was `too_large`.
+    /// What a peer's answer hands on: its `patch`, empty if it kept no work, or that it was
+    /// `too_large`.
     pub(super) fn answered(patch: Option<String>, too_large: bool) -> Self {
-        match patch.filter(|patch| !patch.is_empty()) {
+        match patch {
             Some(patch) if patch.len() > MAX_PATCH_BYTES => Self::TooLarge,
-            Some(patch) => Self::Patch(patch),
-            None if too_large => Self::TooLarge,
+            Some(patch) if !patch.is_empty() => Self::Patch(patch),
+            _ if too_large => Self::TooLarge,
+            Some(_) => Self::Nothing,
             None => Self::None,
         }
     }
@@ -651,6 +663,14 @@ impl Delegation {
     #[must_use]
     pub fn keeping_logs(mut self) -> Self {
         self.logs = true;
+        self
+    }
+
+    /// A step's task: dropped while `ran_out` is true, its peer is told that the step's timeout
+    /// stopped it, so it keeps the branch of its unfinished work for a resume (#4837).
+    #[must_use]
+    pub(crate) fn timing_out(mut self, ran_out: Arc<AtomicBool>) -> Self {
+        self.guard.timed_out = ran_out;
         self
     }
 
@@ -1158,6 +1178,7 @@ impl Agent {
                 peer,
                 task_id,
                 armed: true,
+                timed_out: Arc::default(),
             },
             reply: rx,
             progress,
@@ -1181,6 +1202,7 @@ impl Agent {
             peer,
             task_id,
             armed: true,
+            timed_out: Arc::default(),
         };
         let result = rx.await;
         guard.armed = false;
@@ -1234,6 +1256,7 @@ impl Agent {
                 peer,
                 task_id,
                 armed: false,
+                timed_out: Arc::default(),
             },
             reply: rx,
             progress,

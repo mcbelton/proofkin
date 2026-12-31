@@ -1103,7 +1103,8 @@ const cases = {
       [undefined, null],
     ]) {
       const [build, review] = pausedPlan();
-      show([{ ...build, kept_work }, review]);
+      // Where GET /api/tasks has it: on the step's card.
+      show([{ ...build, card: { ...build.card, kept_work } }, review]);
       const lines = page.document.querySelectorAll(".step-kept");
       assert.deepEqual(lines.map((line) => line.textContent), said ? [said] : []);
       if (!said) continue;

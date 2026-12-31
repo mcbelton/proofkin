@@ -467,7 +467,8 @@ pub(super) fn rejoin(
         (SentWork::Task { task, origin, .. }, Some(peer)) => {
             let delegation = agent
                 .rejoin_checked_task(peer, sent.task_id, *task, origin, resend)
-                .keeping_logs();
+                .keeping_logs()
+                .timing_out(clock.ran_out());
             // It doesn't keep this agent from restarting again while it waits (#1800).
             agent.keep_through_restart(sent.task_id);
             let report = retro.clone().reporting(step.to_owned(), progress.clone());

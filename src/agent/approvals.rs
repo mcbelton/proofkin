@@ -902,6 +902,7 @@ impl Inner {
             peer: me,
             task_id,
             armed: true,
+            timed_out: Arc::default(),
         };
         let result = rx.await;
         guard.armed = false;
