@@ -801,10 +801,15 @@ pub(crate) async fn opening(
         unused(format!("{what} ({})", crate::runs::one_line(&why)))
     };
     let default = match creds.default_branch(repo).await {
-        Ok(branch) => Repo {
-            branch: branch.unwrap_or_else(|| repo.branch.clone()),
+        Ok(Some(branch)) => Repo {
+            branch,
             ..repo.clone()
         },
+        Ok(None) => {
+            return unused(
+                "couldn't find the repository's default branch (its host names none)".to_owned(),
+            );
+        }
         Err(error) => return failed("couldn't find the repository's default branch", error),
     };
     // If this fails, the branch is as the clone last fetched it.
@@ -1591,6 +1596,22 @@ mod tests {
             let opening = opening(host, &repo, &ask, &asked, &creds).await;
             assert_eq!(opening.first, Some(First::Template(text.into())));
             assert_eq!(opening.note, None);
+        }
+
+        // Its HEAD is no branch: the target branch's template doesn't stand in for the default's.
+        git(origin.path(), &["checkout", "-q", "--detach"])
+            .await
+            .unwrap();
+        for host in [Host::Github, Host::AzureRepos] {
+            let opening = opening(host, &repo, &ask, &asked, &creds).await;
+            assert_eq!(opening.first, None);
+            assert_eq!(
+                opening.note.as_deref(),
+                Some(
+                    "no pull request template was used: couldn't find the repository's default \
+                     branch (its host names none)"
+                )
+            );
         }
 
         let gone = origin.path().join("gone");

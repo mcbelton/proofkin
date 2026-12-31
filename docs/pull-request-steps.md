@@ -116,8 +116,8 @@ ship after ok pr @alice:shop
 
      ```text
      feature @alice:shop verify=test Add CSV export to the report page. End your result with the
-     heading "# Pull request description", one level above the headings of the repository's pull
-     request template, and under it that template, filled in.
+       heading "# Pull request description", one level above the headings of the repository's pull
+       request template, and under it that template, filled in.
      ship after feature pr @alice:shop
      ```
 
