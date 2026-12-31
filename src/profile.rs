@@ -1053,7 +1053,11 @@ impl InstanceProcess {
             true,
             ProcessRefreshKind::nothing().without_tasks(),
         );
-        let started = system.process(pid)?.start_time();
+        // One that ended stays listed until its parent reaps it.
+        let started = system
+            .process(pid)
+            .filter(|process| crate::evidence::process_is_live(process))?
+            .start_time();
         (started != 0).then_some(Self {
             pid: pid.as_u32(),
             started,
@@ -2468,10 +2472,11 @@ impl Profile {
 
     /// Held while this profile's identity is created, and while the profile is deleted. It lies
     /// next to the profile's folder, which it would bring back in it; no profile's name starts
-    /// with a dot.
-    fn lock_identity(&self) -> Result<crate::store::FileLock> {
+    /// with a dot. It is kept however long that takes: the OS credential store may wait for its
+    /// user, and a large profile folder takes a while to go.
+    fn lock_identity(&self) -> Result<crate::store::KeptLock> {
         let target = self.dir.with_file_name(format!(".{}.identity", self.name));
-        crate::store::FileLock::acquire(&target)
+        crate::store::KeptLock::acquire(&target)
     }
 
     /// The identity this profile's agent finds when its `PROOFKIN_HOME` is `home`, without
@@ -4004,6 +4009,46 @@ mod tests {
         assert_eq!(second.public(), first.public());
         assert_eq!(worker.identity().unwrap().public(), first.public());
         assert!(!lock.exists(), "released");
+    }
+
+    /// The OS credential store may take longer than a lock goes stale to save a key, and nobody
+    /// may take the lock over meanwhile.
+    #[test]
+    fn an_identity_that_takes_long_to_create_keeps_its_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "slow").unwrap();
+        let lock = root.path().join(".slow.identity.lock");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        profile
+            .create_identity(|| {
+                let file = std::fs::OpenOptions::new().write(true).open(&lock);
+                file.unwrap().set_modified(old).unwrap();
+                let kept = (0..200).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let marked = std::fs::metadata(&lock).unwrap().modified().unwrap();
+                    marked > old + std::time::Duration::from_secs(1800)
+                });
+                assert!(kept, "its holder is alive, but it can be taken over");
+                iroh::SecretKey::generate()
+            })
+            .unwrap();
+        assert!(!lock.exists(), "released");
+    }
+
+    /// On Unix a process that ended is listed until its parent reaps it.
+    #[test]
+    fn a_process_that_ended_doesnt_count_as_running_before_it_is_reaped() {
+        let mut command = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" });
+        if cfg!(windows) {
+            command.args(["/C", "exit"]);
+        }
+        let mut child = command.spawn().unwrap();
+        let ended = (0..300).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            InstanceProcess::of(child.id()).is_none()
+        });
+        child.wait().unwrap();
+        assert!(ended, "it still counts as running");
     }
 
     /// A list of its owner's workers may still ask for the identity of one that is deleted

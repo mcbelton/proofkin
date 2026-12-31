@@ -47,6 +47,18 @@ struct Ui {
 
 impl Ui {
     async fn call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        self.try_call(method, path, body)
+            .await
+            .unwrap_or_else(|error| panic!("{method} {path}: {error}"))
+    }
+
+    /// [`Self::call`], for one that the web UI may not answer.
+    async fn try_call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> std::io::Result<(u16, Value)> {
         let body = if body.is_null() {
             String::new()
         } else {
@@ -58,13 +70,15 @@ impl Ui {
             self.token,
             body.len()
         );
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
-        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await?;
+        stream.write_all(req.as_bytes()).await?;
         let mut raw = String::new();
-        stream.read_to_string(&mut raw).await.unwrap();
-        let (head, body) = raw.split_once("\r\n\r\n").expect("HTTP response");
-        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-        (status, serde_json::from_str(body).unwrap_or(Value::Null))
+        stream.read_to_string(&mut raw).await?;
+        let not_http = || std::io::Error::other(format!("not an HTTP response: {raw:?}"));
+        let (head, body) = raw.split_once("\r\n\r\n").ok_or_else(not_http)?;
+        let status = head.split(' ').nth(1).and_then(|s| s.parse().ok());
+        let status = status.ok_or_else(not_http)?;
+        Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
     }
 
     /// Worker `name` as `GET /api/workers` shows it, once `done` holds for it.
@@ -118,10 +132,11 @@ async fn end(
 /// run, and what `said` has of what their stops gave up on.
 async fn stop_all(supervisor: &Supervisor, agent: &Agent, said: impl Said) {
     let seen = async {
+        // From their profiles: the supervisor may be what is stuck.
         let running = Profile::open(agent.name())
             .and_then(|owner| workers::workers_of(&owner))
             .map(|mut all| {
-                all.retain(|w| matches!(supervisor.process(w), Process::Running { .. }));
+                all.retain(Profile::is_running);
                 all.into_iter().map(|w| w.name).collect::<Vec<_>>()
             });
         format!("; still running: {running:?}{}", gave_up(said).await)
@@ -137,40 +152,51 @@ async fn shutdown(agent: &Agent) {
     end(&whose, "Agent::shutdown", agent.shutdown(), nothing).await;
 }
 
-/// What `said` has of what the stops of workers gave up on, for a failure's message.
+/// What `said` has of what the stops of workers gave up on, for a failure's message, or why
+/// that isn't known.
 async fn gave_up(said: impl Said) -> String {
-    let mut lines = said.lines().await;
-    lines.retain(|line| line.starts_with("The stop of digital worker "));
-    format!("; stops that gave up: {lines:?}")
+    match said.lines().await {
+        Ok(mut lines) => {
+            lines.retain(|line| line.starts_with("The stop of digital worker "));
+            format!("; stops that gave up: {lines:?}")
+        }
+        Err(why) => format!("; stops that gave up: unknown, as {why}"),
+    }
 }
 
 /// Where an owner's agent says what it does: its events, or the feed of the web UI that takes
 /// them.
 trait Said {
-    async fn lines(self) -> Vec<String>;
+    /// What it said, or why that can't be read.
+    async fn lines(self) -> Result<Vec<String>, String>;
 }
 
 impl Said for &mut UnboundedReceiver<Event> {
-    async fn lines(self) -> Vec<String> {
-        std::iter::from_fn(|| self.try_recv().ok())
+    async fn lines(self) -> Result<Vec<String>, String> {
+        Ok(std::iter::from_fn(|| self.try_recv().ok())
             .filter_map(|event| match event {
                 Event::PeerControl { text, .. } => Some(text),
                 _ => None,
             })
-            .collect()
+            .collect())
     }
 }
 
 impl Said for &Ui {
-    async fn lines(self) -> Vec<String> {
-        let state = self.call("GET", "/api/state", Value::Null);
-        let Ok((_, state)) = tokio::time::timeout(Duration::from_secs(10), state).await else {
-            return vec!["The stop of digital worker ?: the web UI didn't answer".to_owned()];
-        };
-        let feed = state["feed"].as_array().into_iter().flatten();
-        feed.filter_map(|line| line["text"].as_str())
+    async fn lines(self) -> Result<Vec<String>, String> {
+        let state = self.try_call("GET", "/api/state", Value::Null);
+        let (status, state) = tokio::time::timeout(Duration::from_secs(10), state)
+            .await
+            .map_err(|_| "the web UI didn't answer within 10 s".to_owned())?
+            .map_err(|error| format!("the web UI can't be asked: {error}"))?;
+        let feed = state["feed"]
+            .as_array()
+            .ok_or_else(|| format!("the web UI answered {status} without its feed"))?;
+        Ok(feed
+            .iter()
+            .filter_map(|line| line["text"].as_str())
             .map(str::to_owned)
-            .collect()
+            .collect())
     }
 }
 
@@ -197,6 +223,33 @@ async fn an_ending_held_open_fails_and_names_what_it_waited_for() {
              up: [{on:?}]"
         )
     );
+}
+
+/// The web UI that has what the stops said may be gone too: the failure still names what it
+/// waited for, and doesn't make up a stop.
+#[tokio::test(start_paused = true)]
+async fn an_ending_held_open_is_named_though_the_web_ui_is_gone() {
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ui = Ui {
+        port: gone.local_addr().unwrap().port(),
+        token: String::new(),
+    };
+    drop(gone);
+    let held = tokio::spawn(async move {
+        let never = std::future::pending();
+        end(
+            "the workers of keeper",
+            "Supervisor::stop_all",
+            never,
+            gave_up(&ui),
+        )
+        .await;
+    });
+    let failed = held.await.unwrap_err().into_panic();
+    let failed = *failed.downcast::<String>().unwrap();
+    let named = "the workers of keeper: Supervisor::stop_all didn't end within 90 s; stops that \
+                 gave up: unknown, as the web UI ";
+    assert!(failed.starts_with(named), "{failed}");
 }
 
 /// The profiles home of this binary's tests: the environment is set once, before any
@@ -5067,6 +5120,36 @@ async fn a_stop_ends_the_process_that_replaced_a_workers_own() {
         Process::Stopped { .. }
     ));
     stop_all(&supervisor, &agent, &mut events).await;
+    shutdown(&agent).await;
+}
+
+/// An upgrade's replacement waits for the worker's profile before it records itself, so a stop
+/// can't find it: it ends once the worker's input closes, and never runs the worker.
+#[tokio::test]
+async fn a_replacement_whose_worker_is_stopped_before_it_takes_over_never_runs_it() {
+    let (agent, _events, _supervisor) = supervising("relayer", EXE.into(), Waits::default()).await;
+    let (worker, _) = worker_starting_with(&agent, "handed-over");
+    let old = worker.lock_instance().unwrap();
+    let ran = worker.instance_process();
+    let mut replacement = tokio::process::Command::new(EXE)
+        .args(["--name", "handed-over", "--supervised-by", "relayer"])
+        .args(["--network", "local", "--listen", "127.0.0.1:0"])
+        .env("PROOFKIN_RESTART_PROFILE", "handed-over")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = replacement.stdin.take().unwrap();
+    input.write_all(b"/quit\n").await.unwrap();
+    drop(input);
+    // One that waits on for the profile is ended 30 s after its input closed, and fails.
+    let ended = tokio::time::timeout(wait(), replacement.wait()).await;
+    let ended = ended.expect("it still waits for the profile").unwrap();
+    assert!(ended.success(), "{ended}");
+    assert_eq!(worker.instance_process(), ran, "it took the profile");
+    drop(old);
     shutdown(&agent).await;
 }
 

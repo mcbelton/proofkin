@@ -128,13 +128,26 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     // One agent per profile: two would share one identity.
     if proofkin::upgrade::restarting_profile(&profile.name) {
         // The replacement is spawned before the old process releases its ports and lock.
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while profile.is_running() {
+        let stopped = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                // Before the first look too: time for the input's thread to see that it closed.
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                if owner_input.as_ref().is_some_and(|input| input.is_closed()) {
+                    return true;
+                }
+                if !profile.is_running() {
+                    return false;
+                }
             }
         })
         .await
         .context("the old agent did not finish shutting down after the upgrade")?;
+        // Its owner's agent stopped this worker during the upgrade, and may have said so by now:
+        // it doesn't take the profile again.
+        if stopped {
+            println!("Stopped by its owner's agent before it started again after the upgrade.");
+            return Ok(ExitCode::SUCCESS);
+        }
     }
     let _instance = profile.lock_instance()?;
     // Its tasks never start in a work folder that is gone (#2268): it makes it, or says why it

@@ -1958,6 +1958,27 @@ pub(crate) fn end_process_trees(
     }
 }
 
+/// How long `taskkill` gets to end processes: a runtime that ends waits for the thread that
+/// waits for it.
+#[cfg(windows)]
+const TASKKILL_WAIT: Duration = Duration::from_secs(10);
+
+/// Waits for `child` to end, and ends it if it still runs after `within`. Returns whether it
+/// ended on its own.
+#[cfg(any(windows, test))]
+fn ends_within(child: &mut std::process::Child, within: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + within;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(true)
+}
+
 fn end_processes(pids: &[u32], owned_tree: bool) {
     #[cfg(windows)]
     for batch in pids.chunks(64) {
@@ -1969,11 +1990,20 @@ fn end_processes(pids: &[u32], owned_tree: bool) {
         for pid in batch {
             cmd.args(["/PID", &pid.to_string()]);
         }
-        let _ = cmd
+        let ended = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+            .and_then(|mut taskkill| ends_within(&mut taskkill, TASKKILL_WAIT));
+        match ended {
+            Ok(true) => {}
+            Ok(false) => eprintln!(
+                "taskkill hadn't ended processes {batch:?} after {} s and was ended: they may still run",
+                TASKKILL_WAIT.as_secs()
+            ),
+            Err(error) => eprintln!("could not end processes {batch:?} with taskkill: {error}"),
+        }
     }
     #[cfg(unix)]
     for &pid in pids {
@@ -2410,6 +2440,24 @@ pub(crate) fn refused_prompt(task: &str, refused: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_that_doesnt_end_in_time_is_ended() {
+        let mut command = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+        if cfg!(windows) {
+            command.args(["-n", "60", "127.0.0.1"]);
+        } else {
+            command.arg("60");
+        }
+        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+        let since = Instant::now();
+        assert!(!ends_within(&mut child, Duration::from_millis(100)).unwrap());
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "it was waited for"
+        );
+        assert!(child.try_wait().unwrap().is_some(), "it still runs");
+    }
 
     /// Issue #2309: a fan-in's prompt says which side deleted each file git couldn't merge
     /// three ways and where the other's version is, without claiming markers in it; with
