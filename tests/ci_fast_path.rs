@@ -573,8 +573,7 @@ fn the_changes_jobs_decide_alike_from_the_merge_commit_and_may_only_read() {
         let job = &workflow["jobs"]["changes"];
         let steps = job["steps"].as_array().unwrap();
         assert_eq!(steps[0]["uses"], "actions/checkout@v7");
-        // The whole history: the merge base may be far behind.
-        assert_eq!(steps[0]["with"]["fetch-depth"], "0");
+        assert_eq!(steps[0]["with"]["fetch-depth"], "2");
         // The event's own commit, also on a rerun.
         assert_eq!(steps[0]["with"]["ref"], Value::Null);
         assert_eq!(steps[1]["id"], "skills");
@@ -615,12 +614,15 @@ fn the_changes_jobs_decide_alike_from_the_merge_commit_and_may_only_read() {
 /// runner runs it.
 struct Repo {
     dir: tempfile::TempDir,
+    /// The next commit's time, later for each git command: git lists the newest merge base first.
+    clock: std::cell::Cell<u64>,
 }
 
 impl Repo {
     fn new(script: &str) -> Self {
         let repo = Self {
             dir: tempfile::tempdir().unwrap(),
+            clock: std::cell::Cell::new(1_700_000_000),
         };
         std::fs::create_dir(repo.path("")).unwrap();
         std::fs::write(repo.dir.path().join("script.sh"), script).unwrap();
@@ -638,6 +640,7 @@ impl Repo {
             let path = self.dir.path().join(file);
             path.to_str().unwrap().replace('\\', "/")
         };
+        self.clock.set(self.clock.get() + 1);
         std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(["-c", "core.autocrlf=false", "-c", "gc.auto=0"])
@@ -647,6 +650,7 @@ impl Repo {
             .current_dir(self.path(""))
             .env("GIT_CONFIG_GLOBAL", self.dir.path().join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_COMMITTER_DATE", format!("{} +0000", self.clock.get()))
             .env("SCRIPT", shell_path("script.sh"))
             .env("GITHUB_OUTPUT", shell_path("output"))
             .output()
@@ -760,61 +764,138 @@ fn python() -> Option<String> {
     found
 }
 
-/// Runs the changes jobs' other script on merge commits: it asks scripts/ci_version_bump.py about
-/// the whole pull request, from its merge base with main to its head, not its last commit, nor
-/// what main changed since. A commit that isn't a merge gets false.
-#[test]
-fn the_changes_jobs_script_finds_a_version_bump_in_the_whole_pull_request() {
-    const SCRIPT: &str = "scripts/ci_version_bump.py";
+const BUMP_SCRIPT: &str = "scripts/ci_version_bump.py";
+
+fn bump_says(answer: bool) -> (bool, String) {
+    (true, format!("version_bump={answer}\n"))
+}
+
+/// A repository whose main has [`BUMP_SCRIPT`] and a package, on which the changes jobs' other
+/// script runs. None (and a note) when there is no Python.
+fn bump_repo() -> Option<Repo> {
     let ci = workflow_file("ci.yml");
     let script = ci["jobs"]["changes"]["steps"][2]["run"].as_str().unwrap();
-    let call = format!("python3 {SCRIPT} ");
-    assert_eq!(script.matches(&call).count(), 1, "{script}");
-    let Some(python) = python() else { return };
-    let python = python.replace('\\', "/");
-    let repo = Repo::new(&script.replace(&call, &format!("\"{python}\" {SCRIPT} ")));
-
-    let manifest = |version: &str| format!("[package]\nname = \"app\"\nversion = \"{version}\"\n");
-    let lock = |version: &str| {
-        format!("version = 4\n\n[[package]]\nname = \"app\"\nversion = \"{version}\"\n")
-    };
-    let says = |answer: bool| (true, format!("version_bump={answer}\n"));
-    repo.write(SCRIPT, &repo_file(SCRIPT));
-    repo.write("Cargo.toml", &manifest("0.1.0"));
-    repo.write("Cargo.lock", &lock("0.1.0"));
+    let call = "| python3 -I - ";
+    assert_eq!(script.matches(call).count(), 1, "{script}");
+    let python = python()?.replace('\\', "/");
+    let repo = Repo::new(&script.replace(call, &format!("| \"{python}\" -I - ")));
+    repo.write(BUMP_SCRIPT, &repo_file(BUMP_SCRIPT));
+    repo.set_manifest("0.1.0");
+    repo.set_lock("0.1.0");
     repo.write("src/lib.rs", "one\n");
     repo.commit();
-    assert_eq!(repo.decide(), says(false), "not a merge commit");
     repo.must(&["branch", "start"]);
+    Some(repo)
+}
+
+impl Repo {
+    fn set_manifest(&self, version: &str) {
+        let text = format!("[package]\nname = \"app\"\nversion = \"{version}\"\n");
+        self.write("Cargo.toml", &text);
+    }
+
+    fn set_lock(&self, version: &str) {
+        let text = format!("version = 4\n\n[[package]]\nname = \"app\"\nversion = \"{version}\"\n");
+        self.write("Cargo.lock", &text);
+    }
+
+    fn bump(&self) {
+        self.set_manifest("0.2.0");
+        self.set_lock("0.2.0");
+    }
+}
+
+/// Runs the changes jobs' other script on merge commits: it asks scripts/ci_version_bump.py about
+/// the whole pull request, as the merge commit changes main, not about its last commit, nor what
+/// main changed since. Without a base commit it says nothing, which gets the full CI.
+#[test]
+fn the_changes_jobs_script_finds_a_version_bump_in_the_whole_pull_request() {
+    let Some(repo) = bump_repo() else { return };
+    assert_eq!(repo.decide(), (true, String::new()), "no base commit");
     repo.write("build.rs", "main moved on\n");
     repo.commit();
 
-    let bump = || {
-        repo.write("Cargo.toml", &manifest("0.2.0"));
-        repo.write("Cargo.lock", &lock("0.2.0"));
-    };
-    assert_eq!(repo.decision(&bump), says(true), "one commit");
+    let bump = || repo.bump();
+    assert_eq!(repo.decision(&bump), bump_says(true), "one commit");
     let main_merged_in = || {
-        repo.write("Cargo.toml", &manifest("0.2.0"));
+        repo.set_manifest("0.2.0");
         repo.commit();
         repo.must(&["merge", "-q", "--no-ff", "-m", "m", "main"]);
-        repo.write("Cargo.lock", &lock("0.2.0"));
+        repo.set_lock("0.2.0");
     };
     assert_eq!(
         repo.decision(&main_merged_in),
-        says(true),
+        bump_says(true),
         "two commits, with main merged in between"
     );
     let more_before = || {
         repo.write("src/lib.rs", "two\n");
         repo.commit();
-        bump();
+        repo.bump();
     };
     assert_eq!(
         repo.decision(&more_before),
-        says(false),
+        bump_says(false),
         "only the last commit is a bump"
     );
+}
+
+/// A bump whose merge takes a feature out of main isn't one, though a diff from the newer of its
+/// two merge bases shows only the bump. Main's copy of scripts/ci_version_bump.py decides, not
+/// the pull request's, and when main has none there is no answer, which gets the full CI.
+#[test]
+fn the_bases_script_judges_a_bump_by_what_the_merge_does_to_the_base() {
+    let Some(repo) = bump_repo() else { return };
+    repo.must(&["checkout", "-qb", "feature"]);
+    repo.write("src/feature.rs", "feature\n");
+    repo.commit();
+    repo.must(&["checkout", "-q", "main"]);
+    repo.write("build.rs", "main moved on\n");
+    repo.commit();
+
+    let lenient_script = || {
+        let script = repo_file(BUMP_SCRIPT);
+        let not_a_bump = "answer, reason = \"false\", str(error)";
+        assert_eq!(script.matches(not_a_bump).count(), 1);
+        let a_bump = not_a_bump.replace("false", "true");
+        repo.write(BUMP_SCRIPT, &script.replace(not_a_bump, &a_bump));
+        repo.bump();
+    };
+    assert_eq!(
+        repo.decision(&lenient_script),
+        bump_says(false),
+        "the pull request's own script calls everything a bump"
+    );
+
+    let feature_dropped = || {
+        repo.must(&["reset", "-q", "--hard", "main"]);
+        repo.must(&["merge", "-q", "--no-ff", "-m", "m", "feature"]);
+        repo.must(&["revert", "--no-edit", "-m", "1", "HEAD"]);
+        repo.must(&["checkout", "-q", "main"]);
+        repo.must(&["merge", "-q", "--no-ff", "-m", "m", "feature"]);
+        repo.must(&["checkout", "-q", "pull"]);
+        repo.bump();
+    };
+    assert_eq!(
+        repo.decision(&feature_dropped),
+        bump_says(false),
+        "the merge takes the feature out of main"
+    );
+    assert!(!repo.path("src/feature.rs").exists());
+    // The history is the one meant: from the merge base git names first, only the bump shows.
+    let says = |args: &[&str]| String::from_utf8(repo.git(args).stdout).unwrap();
+    let bases = says(&["merge-base", "--all", "HEAD^1", "HEAD^2"]);
+    assert_eq!(bases.lines().count(), 2, "{bases}");
+    let first = says(&["merge-base", "HEAD^1", "HEAD^2"]);
+    let changed = says(&["diff", "--name-only", first.trim(), "HEAD^2"]);
+    assert_eq!(changed, "Cargo.lock\nCargo.toml\n");
+
+    repo.must(&["checkout", "-q", "main"]);
+    repo.must(&["rm", "-q", BUMP_SCRIPT]);
+    repo.commit();
+    let bump = || repo.bump();
+    let nothing = (true, String::new());
+    assert_eq!(repo.decision(&bump), nothing, "no script on main");
 }
 
 /// The tests the list must keep. The scan finds only those that read this repository's skills,

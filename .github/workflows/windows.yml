@@ -80,12 +80,11 @@ jobs:
         a_written_lesson_quoting_markdown_keeps_the_proofkin_dev_skill_linking_only_to_what_exists
         a_step_may_name_a_skill_only_its_folders_repository_keeps_and_its_worker_follows_it
     steps:
-      # As in ci.yml: from the merge commit this run tests, against its first parent, the base,
-      # with the whole history, to find the merge base.
+      # As in ci.yml: from the merge commit this run tests, against its first parent, the base.
       - uses: actions/checkout@v7
         timeout-minutes: 3
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
       - name: Does it change only skills?
         id: skills
@@ -97,13 +96,12 @@ jobs:
           if [ -z "$outside" ] && [ -n "$inside" ]; then
             echo "only=true" >> "$GITHUB_OUTPUT"
           fi
-      # As in ci.yml: from the merge base with the base branch to the pull request's head.
+      # As in ci.yml: what the merge does to the base, judged by the base's copy of the script.
       - name: Does it only bump the version?
         id: bump
         timeout-minutes: 2
         run: |
-          base=$(git merge-base HEAD^1 HEAD^2) || base=''
-          python3 scripts/ci_version_bump.py --base "$base" --head HEAD^2 >> "$GITHUB_OUTPUT"
+          git show HEAD^1:scripts/ci_version_bump.py | python3 -I - --base HEAD^1 --head HEAD >> "$GITHUB_OUTPUT"
 
   # The fast path's one job of tests (#4473): the tests that read this repository's own skills,
   # listed in the changes job, and the part of the claims gate that needs no test results.

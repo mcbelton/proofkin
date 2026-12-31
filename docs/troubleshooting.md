@@ -954,8 +954,10 @@ each job does to stay short (issue #1120):
 - **A fast path for a version bump** (#4838). A release's version bump changes two lines, the
   package's own `version` in `Cargo.toml` and in `Cargo.lock`, and main runs all the tests on
   its merge commit before the tag anyway. So `scripts/ci_version_bump.py`, which the `changes`
-  jobs of `ci.yml` and `windows.yml` both run, reads the diff of the whole pull request, not of
-  its last commit. If that is this package's own version line in each of the two files, a pull
+  jobs of `ci.yml` and `windows.yml` both run, reads the diff of the merge commit under test
+  from its base: all that the merge changes in `main`, not the last commit alone. They run the
+  base's copy of the script, so a pull request that edits it isn't judged by its own. If the
+  diff is this package's own version line in each of the two files, a pull
   request into `main` skips the tests on both systems, the image and the latency check.
   `fmt-clippy` still runs, so a lock file that doesn't match fails. The required checks, `test`
   and, with the `windows` label, `test-windows`, still run: they pass when `fmt-clippy` passed

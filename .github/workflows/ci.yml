@@ -783,11 +783,10 @@ jobs:
     steps:
       # From the merge commit this run tests, against its first parent, the base. GitHub's list
       # of a pull request's files stops at 3,000, and a rerun would get it for the base of then.
-      # With the whole history, to find the merge base.
       - uses: actions/checkout@v7
         timeout-minutes: 3
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
       - name: Does it change only skills?
         id: skills
@@ -799,14 +798,15 @@ jobs:
           if [ -z "$outside" ] && [ -n "$inside" ]; then
             echo "only=true" >> "$GITHUB_OUTPUT"
           fi
-      # All of the pull request: from its merge base with the base branch (HEAD^1) to its head
-      # (HEAD^2). The script says false when it can't decide.
+      # What the merge does to the base (HEAD^1), as above: with two merge bases, a diff from one
+      # of them can miss code that the merge takes out. The base's copy of the script decides, so
+      # a pull request that edits it isn't judged by its own. The script says false when it can't
+      # decide, and nothing when the base doesn't have it: then everything runs.
       - name: Does it only bump the version?
         id: bump
         timeout-minutes: 2
         run: |
-          base=$(git merge-base HEAD^1 HEAD^2) || base=''
-          python3 scripts/ci_version_bump.py --base "$base" --head HEAD^2 >> "$GITHUB_OUTPUT"
+          git show HEAD^1:scripts/ci_version_bump.py | python3 -I - --base HEAD^1 --head HEAD >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@v3
         id: filter
         with:
