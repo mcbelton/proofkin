@@ -2170,6 +2170,13 @@ impl Agent {
             .map(|machine| machine.id().to_owned())
     }
 
+    /// The ID of the Windows that hosts this agent in WSL, while an agent connected from there
+    /// confirms it (see [`crate::machine_link::confirmed_host`]).
+    pub(crate) fn host_machine_id(&self) -> Option<String> {
+        let own = self.inner.slots.lock().unwrap().machine.clone()?;
+        crate::machine_link::confirmed_host(&self.reported_peers(), &own, &self.id())
+    }
+
     /// Whether its plans keep work off this machine: no squad, `#any` or fallback step goes
     /// to an agent with its machine ID, even when no member elsewhere can run it. Its
     /// profile's setting (`proofkin machine work off`), read again as it changes.

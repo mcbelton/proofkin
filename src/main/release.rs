@@ -1,7 +1,7 @@
 use super::*;
 use proofkin::release_publish::Role;
 use proofkin::repo_lessons::By;
-use proofkin::repo_lessons::release_auto::{Change, Shown, Trigger};
+use proofkin::repo_lessons::release_auto::{Change, Shown, Trigger, status};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(super) enum AutoSetting {
@@ -30,7 +30,8 @@ pub(super) struct AutoArgs {
     /// Start on a plan schedule in the boss's local time, e.g. "weekdays 08:30".
     #[arg(long, group = "trigger", value_name = "WHEN")]
     schedule: Option<String>,
-    /// Replace the default branch workflows to wait for. Repeat for each name.
+    /// Replace the workflows a release waits for, by name or file name: each has to pass on
+    /// the bump's merge commit itself. Repeat for each.
     #[arg(long, value_name = "NAME")]
     workflow: Vec<String>,
     /// Follow the default branch's required workflows again (the default).
@@ -47,6 +48,36 @@ pub(super) struct AutoArgs {
     profile: ProfileArg,
 }
 
+/// Whose prepared notes: a linked repository's, for one version.
+#[derive(ClapArgs)]
+pub(super) struct PreparedArgs {
+    /// The linked repository: its folder name or owner/name.
+    #[arg(long)]
+    repo: String,
+    /// The version they are for: vX.Y.Z.
+    #[arg(long, value_name = "VERSION")]
+    version: String,
+    #[command(flatten)]
+    profile: ProfileArg,
+}
+
+#[derive(Subcommand)]
+pub(super) enum NotesCommand {
+    /// Keep a file's text as the notes of a version, in place of any kept before. Only this
+    /// boss's owner can, at this machine.
+    Set {
+        #[command(flatten)]
+        of: PreparedArgs,
+        /// The notes: a UTF-8 text file, read once.
+        #[arg(long, value_name = "FILE")]
+        file: PathBuf,
+    },
+    /// Print the notes kept for a version.
+    Show(PreparedArgs),
+    /// Remove the notes kept for a version. Only this boss's owner can, at this machine.
+    Clear(PreparedArgs),
+}
+
 #[derive(Subcommand)]
 pub(super) enum ReleaseCommand {
     /// Show or change a linked repository's automatic release settings (off by default).
@@ -60,13 +91,21 @@ examples:
     /// Release notes: the pull requests merged into the default branch since the last
     /// release, each with its author and the issues it closed, grouped by the issues' kind
     /// labels (feature, enhancement, bug, documentation, task; else Other). Read with the
-    /// profile's GitHub account.
+    /// profile's GitHub account. set, show and clear are for the notes you prepare for a
+    /// version: its automatic release publishes them as written, then the merged pull requests
+    /// they don't name.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     #[command(after_help = "\
 examples:
   proofkin release notes --profile boss                       the tracked repository, since its latest release
   proofkin release notes --repo acme/shop --since v1.2.0 --profile boss
-  proofkin release notes --json --profile boss > notes.json")]
+  proofkin release notes --json --profile boss > notes.json
+  proofkin release notes set --repo acme/shop --version v1.2.4 --file notes.md --profile boss
+  proofkin release notes show --repo acme/shop --version v1.2.4 --profile boss
+  proofkin release notes clear --repo acme/shop --version v1.2.4 --profile boss")]
     Notes {
+        #[command(subcommand)]
+        prepared: Option<NotesCommand>,
         /// owner/repo (or its URL); default: the repository the profile's tracker uses.
         #[arg(long)]
         repo: Option<String>,
@@ -77,7 +116,7 @@ examples:
         #[arg(long)]
         json: bool,
         #[command(flatten)]
-        profile: ProfileArg,
+        profile: Option<ProfileArg>,
     },
     /// Publishes a release after its version bump merged: refuses when the tag exists, the
     /// default branch's CI isn't green on the commit, or the commit has the UX check
@@ -116,11 +155,17 @@ pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
     match command {
         ReleaseCommand::Auto(args) => auto(args).await?,
         ReleaseCommand::Notes {
+            prepared: Some(command),
+            ..
+        } => prepared_notes(command)?,
+        ReleaseCommand::Notes {
+            prepared: None,
             repo,
             since,
             json,
             profile,
         } => {
+            let profile = profile.context("name the profile with --profile")?;
             let profile = Profile::open(&profile.name)?;
             let notes =
                 proofkin::release_notes::for_profile(&profile, repo.as_deref(), since.as_deref())
@@ -158,6 +203,39 @@ pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
                 "published {} ({} at commit {}): {}",
                 published.title, published.repo, published.commit, published.url
             );
+        }
+    }
+    Ok(())
+}
+
+fn prepared_notes(command: NotesCommand) -> Result<()> {
+    use proofkin::release_notes;
+
+    let (NotesCommand::Set { of, .. } | NotesCommand::Show(of) | NotesCommand::Clear(of)) =
+        &command;
+    let profile = Profile::open(&of.profile.name)?;
+    let repo = repo::linked_repo(&profile, &of.repo)?;
+    let tag = release_notes::version_tag(&of.version)?;
+    let none = || format!("no notes are kept for {tag} of {}", repo.slug);
+    match &command {
+        NotesCommand::Set { file, .. } => {
+            let replaced = release_notes::set(&profile, &repo, &tag, file)?;
+            let did = if replaced { "replaced" } else { "kept" };
+            println!(
+                "{did} the notes for {tag} of {}: its automatic release publishes them, then \
+                 the merged pull requests they don't name",
+                repo.slug
+            );
+        }
+        NotesCommand::Show(_) => {
+            let notes = release_notes::kept(&profile.dir, &repo, &tag)?;
+            print!("{}", notes.with_context(none)?);
+        }
+        NotesCommand::Clear(_) => {
+            if !release_notes::clear(&profile, &repo, &tag)? {
+                bail!(none());
+            }
+            println!("removed the notes kept for {tag} of {}", repo.slug);
         }
     }
     Ok(())
@@ -276,6 +354,9 @@ async fn auto(args: AutoArgs) -> Result<()> {
         println!("automatic releases of {}: {state}", repo.slug);
         println!("  start: {trigger}");
         println!("  default branch workflows: {workflows}");
+        if let Some(release) = status(&profile, &repo)? {
+            println!("  release: {release}");
+        }
         if let (Some(by), Some(at)) = (shown.protected_by, shown.protected_at) {
             let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(at);
             let at = chrono::DateTime::<chrono::Local>::from(at).format("%Y-%m-%d %H:%M");
