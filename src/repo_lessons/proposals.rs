@@ -2107,11 +2107,29 @@ pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
 /// of the text it is about (a lessons pull request's skill file, a rejected lesson's line, a
 /// pull request's title; none for a switch change), not the text.
 pub(crate) fn audit(profile: &Profile, repo: &Repo, by: &By, about: &str, origin: String) {
+    AuditLog::new(profile.audit_path()).record(&audit_entry(profile, repo, by, about, origin));
+}
+
+/// [`audit`], failing when the log can't be written: for what may not go on unrecorded.
+pub(crate) fn try_audit(
+    profile: &Profile,
+    repo: &Repo,
+    by: &By,
+    about: &str,
+    origin: String,
+) -> Result<()> {
+    let path = profile.audit_path();
+    AuditLog::new(path.clone())
+        .try_append(&audit_entry(profile, repo, by, about, origin))
+        .with_context(|| format!("writing the audit log {}", path.display()))
+}
+
+fn audit_entry(profile: &Profile, repo: &Repo, by: &By, about: &str, origin: String) -> AuditEntry {
     let provider = crate::plan_draft::provider_for(profile, None).unwrap_or(Provider::Copilot);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    AuditLog::new(profile.audit_path()).record(&AuditEntry {
+    AuditEntry {
         ts_ms,
         peer: by.name.clone(),
         peer_id: by.id.clone(),
@@ -2139,7 +2157,7 @@ pub(crate) fn audit(profile: &Profile, repo: &Repo, by: &By, about: &str, origin
         account: None,
         mcp: Vec::new(),
         images: Vec::new(),
-    });
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use crate::evidence::EvidenceKind;
 use crate::github::Repo;
 use crate::llm::{Access, LlmTask, Provider};
 use crate::plan::{RunContext, Step, StepState};
+use crate::release_publish::{Gate, protected};
 use crate::repo_account::{Cli, RepoRef, github_for};
 use crate::repo_lessons::release_flow::may_bump;
 use crate::repo_lessons::{full_commit, git, has_commit};
@@ -99,6 +100,19 @@ pub(super) fn permitted(
     for (host, slug) in linked.into_iter().chain(target) {
         may_bump(profile, host, slug)?;
     }
+    Ok(())
+}
+
+/// Refuses GitHub's merge queue the bump of a release of the protected `slug` on `host`
+/// (#4742): the queue merges it later on its own, also once its owner took the permission back
+/// or this boss stopped.
+pub(super) fn may_queue(profile: &crate::Profile, host: &str, slug: &str) -> Result<()> {
+    ensure!(
+        !Gate::find(profile, host, slug)?.protects(slug),
+        "{}: GitHub's merge queue would merge this bump later on its own, also after its owner \
+         took the permission back, so the boss doesn't add it",
+        protected(slug)
+    );
     Ok(())
 }
 

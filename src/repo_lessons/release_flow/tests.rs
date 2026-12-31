@@ -70,7 +70,7 @@ impl Api for Fake {
             } else {
                 OBJECT
             };
-            json!({"name":name,"nameWithOwner":slug,
+            json!({"id":"R_other","name":name,"nameWithOwner":slug,
                 "defaultBranchRef":{"name":"main","target":{"oid":"newer"}},
                 "ref":tagged.then(|| json!({"target":{"oid":object,"target":{"oid":SHA}}}))})
         } else if query.contains("query ReleaseCommit") {
@@ -1244,6 +1244,39 @@ async fn a_protected_release_goes_through_every_stage_and_is_confirmed_right_bef
     }
 }
 
+/// Its permission was written into the profile's file, not given by its owner.
+#[tokio::test]
+async fn a_release_with_a_permission_nobody_gave_is_audited_once_however_often_it_looks() {
+    let (_root, p, repo) = linked(PROTECTED);
+    let permission = json!({"id": 7, "host": "github.com", "repo": PROTECTED, "by": "ada",
+        "by_id": "id", "at_ms": 1});
+    Store::update(&p.dir, &repo, |store| {
+        store.release_auto = Settings {
+            enabled: true,
+            trigger: Trigger::Urgent,
+            workflows: vec!["windows".into()],
+        };
+        store.release_permission = Some(serde_json::from_value(permission).unwrap());
+    })
+    .unwrap();
+    let fake = Fake {
+        merged: false,
+        ..protected_fake()
+    };
+    reach(&p, &repo, &fake, Stage::Merge).await;
+    for _ in 0..2 {
+        let asked = fake.called("role");
+        tick(&p, &repo, &fake, &fake).await.unwrap();
+        assert!(fake.called("role") > asked);
+        let log = crate::audit::AuditLog::read(&p.audit_path(), 20).unwrap();
+        let unknown = "doesn't say that anyone allowed them: the profile's file names ada";
+        let said = log
+            .iter()
+            .filter(|e| e.origin.as_deref().is_some_and(|o| o.contains(unknown)));
+        assert_eq!(said.count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn turning_a_protected_release_off_between_two_stages_stops_it_and_says_what_was_done() {
     for (stage, done, next) in [
@@ -1274,6 +1307,7 @@ async fn turning_a_protected_release_off_between_two_stages_stops_it_and_says_wh
         // Allowed again, it goes on from there and makes nothing twice.
         allow(&p, &repo);
         assert!(held(&p).is_empty());
+        assert_eq!(read(&p, &repo).unwrap().unwrap().stage, stage);
         assert_eq!(cards(&p).unwrap()[0]["enabled"], true);
         reach(&p, &repo, &fake, next).await;
         for write in ["submit", "POST git/refs", "PATCH releases/71"] {
@@ -1414,6 +1448,39 @@ async fn a_protected_releases_bump_may_go_on_only_while_its_owner_allows_it() {
     turn_off(&p, &repo);
     let why = may_bump(&p, &repo.host, PROTECTED).unwrap_err().to_string();
     assert!(why.contains("the release stopped"), "{why}");
+}
+
+/// Renamed on GitHub and linked again under its new name, it has neither the permission nor the
+/// stopped release that its old link has. Another repository on that boss releases as before.
+#[tokio::test]
+async fn a_releases_bump_goes_nowhere_that_no_release_of_is_under_way() {
+    let (_root, p, mut repo) = protected_bump().await;
+    turn_off(&p, &repo);
+    repo.slug = "acme/other".into();
+    RepoStore {
+        repos: vec![repo.clone()],
+    }
+    .save(&p.repos_path())
+    .unwrap();
+    let why = may_bump(&p, &repo.host, &repo.slug).unwrap_err();
+    let why = why.to_string();
+    assert!(why.contains("release of acme/other is under way"), "{why}");
+
+    switch(&p, &repo, true);
+    let fake = Fake {
+        merged: false,
+        slug: Some("acme/other"),
+        role: Some(|_| role(8, "acme/other", true)),
+        ..protected_fake()
+    };
+    let urgent = Change {
+        trigger: Some(Trigger::Urgent),
+        ..Default::default()
+    };
+    urgent.save(&p, &repo, &owner(), "test").unwrap();
+    assert!(may_bump(&p, &repo.host, &repo.slug).is_err());
+    reach(&p, &repo, &fake, Stage::Merge).await;
+    may_bump(&p, &repo.host, &repo.slug).unwrap();
 }
 
 /// Known by its id, also on a boss that never allowed it.

@@ -197,16 +197,30 @@ pub(crate) fn manages(profile: &Profile, source: &str, version: Version) -> Resu
 }
 
 /// Whether the bump of a release of `slug` on `host` may still open and merge its pull request.
+/// On a host with a repository allowed once, a linked `slug` also needs a release under way: a
+/// new link to that repository under a new name has neither its permission nor its hold.
 pub(crate) fn may_bump(profile: &Profile, host: &str, slug: &str) -> Result<()> {
+    let (mut linked, mut under_way) = (false, false);
     for repo in RepoStore::load(&profile.repos_path())?.repos {
-        if repo.host.eq_ignore_ascii_case(host)
-            && repo.slug.eq_ignore_ascii_case(slug)
-            && let Some(flow) = read(profile, &repo)?.filter(|flow| flow.stopped)
-        {
-            bail!(flow.hold.unwrap_or_else(|| protected(slug)));
+        if !repo.host.eq_ignore_ascii_case(host) || !repo.slug.eq_ignore_ascii_case(slug) {
+            continue;
+        }
+        linked = true;
+        if let Some(flow) = read(profile, &repo)? {
+            if flow.stopped {
+                bail!(flow.hold.unwrap_or_else(|| protected(slug)));
+            }
+            under_way |= !matches!(flow.stage, Stage::Trigger | Stage::Deployed);
         }
     }
-    Gate::find(profile, host, slug)?.check(slug)
+    let gate = Gate::find(profile, host, slug)?;
+    gate.check(slug)?;
+    ensure!(
+        !linked || under_way || !gate.may_be_renamed()?,
+        "no automatic release of {slug} is under way here, so a release's bump can't go there: \
+         it may be a protected repository's new name"
+    );
+    Ok(())
 }
 
 /// The live snapshot needs the hold and its destination, not a copy of the plan. A release its
@@ -286,6 +300,13 @@ impl State {
         ));
         self.held_ms = Some(now_ms());
         self.stopped = true;
+    }
+
+    /// Whether turning the flow off and on again starts another release: its bump ended
+    /// unmerged, or was held before it had a plan. One that only its owner stopped goes on.
+    pub(super) fn starts_over(&self) -> bool {
+        let undrafted = self.hold.is_some() && self.plan.is_none();
+        self.abandoned || (undrafted && (self.drafting || !self.stopped))
     }
 
     /// The same release as `other`, whatever its hold says.

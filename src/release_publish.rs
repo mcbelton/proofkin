@@ -930,6 +930,7 @@ mod tests {
         rest: Answer,
         files: HashMap<String, Vec<u8>>,
         calls: Mutex<Vec<(String, Value)>>,
+        account: Option<crate::github::GithubCredentials>,
     }
 
     impl Fake {
@@ -942,6 +943,7 @@ mod tests {
                 rest: Box::new(rest),
                 files: HashMap::new(),
                 calls: Mutex::new(Vec::new()),
+                account: None,
             }
         }
 
@@ -974,6 +976,10 @@ mod tests {
         async fn graphql(&self, query: &str, variables: Value) -> Result<Reply> {
             Ok(Reply::from_value((self.graphql)(query, &variables)))
         }
+
+        fn account(&self) -> Option<&crate::github::GithubCredentials> {
+            self.account.as_ref()
+        }
     }
 
     #[async_trait]
@@ -999,6 +1005,7 @@ mod tests {
     /// GitHub's answer for acme/shop, at HEAD, with tag `tag` (null when it doesn't exist).
     fn target(tag: Value) -> Value {
         json!({ "data": { "repository": {
+            "id": "R_shop",
             "name": "shop",
             "nameWithOwner": "acme/shop",
             "defaultBranchRef": { "name": "main", "target": { "oid": HEAD } },
@@ -1374,12 +1381,24 @@ mod tests {
     #[tokio::test]
     async fn protected_release_targets_are_refused_by_name_and_after_github_resolves_an_alias() {
         let request = request(None, Duration::ZERO);
-        // An old name answers with the protected one, a new name only with its id.
-        for (slug, field, value) in [
-            ("McBelton/Proofkin", "id", ""),
-            ("mcbelton/proofkin.git", "id", ""),
-            ("acme/shop", "nameWithOwner", "mcbelton/proofkin"),
-            ("acme/shop", "id", PROTECTED_NODE),
+        // An old name answers with the protected one, a new name only with its id, and an answer
+        // without an id could be about either.
+        for (slug, field, value, why) in [
+            ("McBelton/Proofkin", "id", "", "protected"),
+            ("mcbelton/proofkin.git", "id", "", "protected"),
+            (
+                "acme/shop",
+                "nameWithOwner",
+                "mcbelton/proofkin",
+                "protected",
+            ),
+            ("acme/shop", "id", PROTECTED_NODE, "protected"),
+            (
+                "acme/shop",
+                "id",
+                "",
+                "didn't say which repository acme/shop is",
+            ),
         ] {
             let github = Fake::new(
                 move |query, vars| {
@@ -1394,7 +1413,7 @@ mod tests {
             let error = publish(&github, slug, &request, &mut |_| {})
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("protected"), "{error}");
+            assert!(error.to_string().contains(why), "{error}");
         }
     }
 
@@ -1536,42 +1555,96 @@ mod tests {
         assert!(error.to_string().contains("signed in to ghe.example"));
     }
 
-    /// The id of a repository allowed once stays protected without a permission or its name.
+    /// The id of a repository allowed once stays protected without a permission or its name, that
+    /// of the one every boss knows too.
     #[tokio::test]
     async fn a_renamed_protected_repository_stays_protected_after_its_permission_went() {
         use crate::repo_lessons::{By, release_auto::Change};
 
+        for id in [7, PROTECTED_ID] {
+            let home = tempfile::tempdir().unwrap();
+            let profile = Profile::open_in(home.path(), "boss").unwrap();
+            let asked = async |slug: &str, id: u64| {
+                let name = slug.to_owned();
+                let github = Fake::new(
+                    |query, _| panic!("unexpected {query}"),
+                    move |_, _| {
+                        json!({ "id": id, "full_name": name,
+                            "permissions": { "admin": true, "maintain": true } })
+                    },
+                );
+                let gate = Gate::find(&profile, "github.com", slug).unwrap();
+                let answer = gate.confirm(&github, slug).await;
+                (answer.map_err(|e| e.to_string()), github.calls().len())
+            };
+            assert_eq!(asked("acme/shop", 8).await, (Ok(()), 0));
+
+            let linked = Repo {
+                name: "app".into(),
+                slug: "mcbelton/proofkin".into(),
+                host: "github.com".into(),
+                branch: "main".into(),
+                path: home.path().join("app"),
+            };
+            let by = By {
+                name: "owner".into(),
+                id: "id".into(),
+            };
+            let role = Role {
+                id,
+                repo: linked.slug.clone(),
+                allowed: true,
+            };
+            let on = Change {
+                enabled: Some(true),
+                allow_protected: Some(true),
+                ..Default::default()
+            };
+            on.save_with(Some(&role), &profile, &linked, &by, "test")
+                .unwrap();
+            let off = Change {
+                enabled: Some(false),
+                ..Default::default()
+            };
+            off.save(&profile, &linked, &by, "test").unwrap();
+
+            let (refused, calls) = asked("acme/renamed", id).await;
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("acme/renamed are protected"), "{refused}");
+            assert_eq!(calls, 1);
+            assert_eq!(asked("acme/shop", 8).await, (Ok(()), 1));
+        }
+    }
+
+    /// GitHub's answer about the role is about the account that asked: a release that began with
+    /// one stops once the profile uses another for the repository.
+    #[tokio::test]
+    async fn a_protected_release_goes_on_only_with_the_account_the_profile_uses_now() {
+        use crate::github::{AccountToken, GithubCredentials};
+        use crate::repo_lessons::{By, release_auto::Change};
+
+        const SLUG: &str = "mcbelton/proofkin";
         let home = tempfile::tempdir().unwrap();
         let profile = Profile::open_in(home.path(), "boss").unwrap();
-        let asked = async |slug: &str, id: u64| {
-            let name = slug.to_owned();
-            let github = Fake::new(
-                |query, _| panic!("unexpected {query}"),
-                move |_, _| {
-                    json!({ "id": id, "full_name": name,
-                        "permissions": { "admin": true, "maintain": true } })
-                },
-            );
-            let gate = Gate::find(&profile, "github.com", slug).unwrap();
-            let answer = gate.confirm(&github, slug).await;
-            (answer.map_err(|e| e.to_string()), github.calls().len())
-        };
-        assert_eq!(asked("acme/shop", 8).await, (Ok(()), 0));
-
         let linked = Repo {
             name: "app".into(),
-            slug: "mcbelton/proofkin".into(),
+            slug: SLUG.into(),
             host: "github.com".into(),
             branch: "main".into(),
             path: home.path().join("app"),
         };
+        crate::github::RepoStore {
+            repos: vec![linked.clone()],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
         let by = By {
             name: "owner".into(),
             id: "id".into(),
         };
         let role = Role {
             id: 7,
-            repo: linked.slug.clone(),
+            repo: SLUG.into(),
             allowed: true,
         };
         let on = Change {
@@ -1581,17 +1654,33 @@ mod tests {
         };
         on.save_with(Some(&role), &profile, &linked, &by, "test")
             .unwrap();
-        let off = Change {
-            enabled: Some(false),
-            ..Default::default()
+        let gate = Gate::find(&profile, "github.com", SLUG).unwrap();
+        let confirmed = async |user: &str| {
+            let mut github = Fake::new(
+                |query, _| panic!("unexpected {query}"),
+                |_, _| {
+                    json!({ "id": 7, "full_name": SLUG,
+                        "permissions": { "admin": true, "maintain": true } })
+                },
+            );
+            github.account = Some(GithubCredentials {
+                user: user.into(),
+                host: "github.com".into(),
+                token: AccountToken::Given("t".into()),
+            });
+            let answer = gate.confirm(&github, SLUG).await;
+            answer.map_err(|e| e.to_string())
         };
-        off.save(&profile, &linked, &by, "test").unwrap();
-
-        let (refused, calls) = asked("acme/renamed", 7).await;
-        let refused = refused.unwrap_err();
-        assert!(refused.contains("acme/renamed are protected"), "{refused}");
-        assert_eq!(calls, 1);
-        assert_eq!(asked("acme/shop", 8).await, (Ok(()), 1));
+        let changed = |answer: Result<(), String>| {
+            let why = answer.unwrap_err();
+            assert!(why.contains("mcbelton/proofkin are protected"), "{why}");
+            assert!(why.contains("changed"), "{why}");
+        };
+        changed(confirmed("releaser").await);
+        let shop = repository(&profile, Some(SLUG)).unwrap();
+        crate::tracker::testing::connect(&profile, shop, "releaser");
+        assert_eq!(confirmed("Releaser").await, Ok(()));
+        changed(confirmed("other").await);
     }
 
     #[tokio::test]

@@ -128,9 +128,11 @@ box turns both off.
 [above](#turning-it-on).
 
 **Only you can allow it through Proofkin:** at a terminal, or from your own signed-in web
-session, on this computer or with your own GitHub account. The agent's bare link and another
-person's session get a 403. The command, and `release publish` of a protected repository, refuse
-in the shell of a model or of a check that Proofkin runs. Code that runs unsandboxed as your
+session, on this computer or with your own GitHub account. The same goes for any other change to
+a protected repository's release settings, such as its trigger or workflows, except turning its
+releases off. The agent's bare link and another person's session get a 403. The command,
+`release publish` of a protected repository, and `runs resume` or `pr retry` of its stopped bump
+refuse in the shell of a model or of a check that Proofkin runs. Code that runs unsandboxed as your
 user, such as a step's checks, a local MCP server or another agent, isn't kept out:
 [Trust](trust.md#releasing-a-protected-repository) says why, and what to do about it.
 
@@ -147,13 +149,18 @@ user, such as a step's checks, a local MCP server or another agent, isn't kept o
   `protected_by` and `protected_at` (Unix time in milliseconds) show whether it is allowed,
   who allowed it and when. Allowing it and removing it go in the
   [audit log](commands.md#audit-log), with who did, and so does the first use of a permission
-  that the log has no entry for. It isn't in the settings history, so restoring earlier
+  that the log has no entry for. If the log can't be written, nothing can be allowed and a
+  permission without an entry isn't used; removing one still works. It isn't in the settings
+  history, so restoring earlier
   settings never brings it back.
 - **Checked before each write.** The boss reads the permission again before each write of a
-  release: opening and merging the bump, alone or in a batch, tagging, publishing and
-  deploying. A resumed bump plan is checked too, and its sign-offs are always yours. Each time
+  release: opening the bump, bringing its branch up to date, merging it, alone or in a batch,
+  tagging, publishing and deploying. The bump never joins GitHub's own merge queue, which would
+  merge it even after you took the permission back: where the branch needs that queue, merge the
+  bump yourself. A resumed bump plan is checked too, and its sign-offs are always yours. Each time
   the boss looks at a bump under way, and right before each tag and each publication, it also
-  asks GitHub again for the repository's id and name, and for the account's role. If the account
+  asks GitHub again for the repository's id and name, and for the account's role, and checks that
+  the profile still uses the account the release began with. If the account
   lost its role before the tag, the release waits and looks again by itself. If a check refuses
   at a later stage, fix the cause, then turn the releases off and allow them again.
 - **Turning it off.** `proofkin release auto off`, the form, or `"allow_protected": false`

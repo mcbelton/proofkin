@@ -3396,6 +3396,18 @@ pub(crate) struct ChangedFile {
 /// Whether the next write of a batch branch may still be made: why not, as an error.
 pub(crate) type MayWrite<'a> = dyn Fn() -> Result<()> + Send + Sync + 'a;
 
+/// The write that [`MergeHost::merge`] is about to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeWrite {
+    Merge,
+    /// Into the merge queue of GitHub, which merges it later on its own.
+    Queue,
+}
+
+/// Whether a merge may still make its write, asked right before it, after all its reads: why
+/// not, as an error.
+pub(crate) type MayMerge<'a> = dyn Fn(MergeWrite) -> Result<()> + Send + Sync + 'a;
+
 /// Where the boss merges a pull request step's pull request for its owner (see
 /// [`merge_host`]): GitHub through gh with the account the owner connected the repository to,
 /// else their GitHub account, or Azure Repos through az with the account the owner connected
@@ -3468,13 +3480,14 @@ pub(crate) trait MergeHost: Send + Sync {
     ) -> Result<Option<String>>;
 
     /// Merges `ready` (ID `id`) at its ready head, or adds it to its base branch's merge queue,
-    /// as the base branch's rules allow (#2496). A refusal, or no answer, is a
-    /// [`crate::github::MergeRefusal`].
+    /// as the base branch's rules allow (#2496), once `may` says that it still may. A refusal, or
+    /// no answer, is a [`crate::github::MergeRefusal`].
     async fn merge(
         &self,
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
+        may: &MayMerge<'_>,
     ) -> Result<crate::github::MergeStart>;
 
     /// Where `ready`, which [`Self::merge`] added to its base branch's merge queue, is now.
@@ -3705,8 +3718,9 @@ impl MergeHost for GithubCredentials {
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
+        may: &MayMerge<'_>,
     ) -> Result<crate::github::MergeStart> {
-        self.merge_plan_pull(slug, id, ready).await
+        self.merge_plan_pull(slug, id, ready, may).await
     }
 
     async fn merge_queue_state(

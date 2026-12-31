@@ -575,8 +575,9 @@ for one linked repository on one boss, as
   terminal, or from their own session in the web UI. None of these can: a peer's message, a
   plan's text, a model's tools and its sandboxed shell, a
   [lead session](lead-sessions.md), a pull request, and the agent's bare link or another
-  person's session. Both `release auto on --allow-protected` and `release publish` of a
-  protected repository refuse in a shell that Proofkin marks as a model's or a check's.
+  person's session. Nor can those change its trigger or workflows, only turn its releases off.
+  `release auto` (except `off`), `release publish`, and `runs resume` or `pr retry` of a stopped
+  bump refuse for a protected repository in a shell that Proofkin marks as a model's or a check's.
 - **Code that runs unsandboxed as you isn't kept out.** A step's checks (its tests and
   `build.rs` too), local MCP servers and other agents on the machine run with your rights. Such
   code can read the agent's web UI link and make a session from it, remove the mark from its
@@ -598,7 +599,8 @@ for one linked repository on one boss, as
   still arrives.
 - **The audit log records** who allowed it and who took it back, and when. The first time a
   release uses a permission the log has no entry for, such as one written into the profile's
-  file, it adds an entry that says so.
+  file, it adds an entry that says so. While the log can't be written, nobody can allow it, and
+  a release doesn't use a permission without an entry.
 - The flow's other gates are unchanged.
 
 ## Privacy

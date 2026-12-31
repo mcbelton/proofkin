@@ -2653,10 +2653,11 @@ mod tests {
     }
 
     /// #4742: a release's bump that is resumed here still asks for its owner's permission before
-    /// its pull request opens, and so does the run that resumes that one. The profile links no
-    /// repository, so nothing here asks GitHub about one, and none is allowed.
+    /// its pull request opens, and so does the run that resumes that one. Its folder is linked to
+    /// the protected repository, whose releases nobody allowed, so it is refused by that alone.
     #[tokio::test]
     async fn a_releases_bump_resumed_in_the_web_ui_still_asks_for_its_owners_permission() {
+        use crate::github::{Repo, RepoStore};
         use crate::plan::testing::{
             BUMP_EMPTY, BUMP_REFUSED, BUMPER, join, stand_in, stopped_bump, why_not_shipped,
         };
@@ -2664,6 +2665,17 @@ mod tests {
         let boss = super::super::images::tests::boss().await;
         let s = boss.server.shared.clone();
         let profile = &s.info.profile;
+        RepoStore {
+            repos: vec![Repo {
+                name: "app".into(),
+                slug: "mcbelton/proofkin".into(),
+                host: "github.com".into(),
+                branch: "main".into(),
+                path: s.info.workspace.join("app"),
+            }],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
         let peers = stand_in(BUMPER);
         peers.allow(profile).unwrap();
         for peer in peers.trusted().unwrap() {

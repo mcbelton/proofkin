@@ -420,6 +420,9 @@ function profilesWordRefusal(words) {
 /** Whether a command (in lower case) names the program and allows releases of a protected
  * repository (#4742), as allows_protected_release in src/llm/policy.rs finds it. */
 function allowsProtectedRelease(lower) {
+  // One search or one commit only names a command in its words (only_quotes there).
+  const quotes = /^\s*(?:(?:rg|grep)(?:\.exe)?|git(?:\.exe)?\s+commit)\s/.test(lower);
+  if (quotes && !/[;|&`$()<>\n\r]/.test(lower)) return false;
   const said = lower.replace(/['"`^\\]/g, "");
   const words = said.split(/[\s;|&()<>,={}]+/);
   const program = (name) => words.some((word) => word.replace(/\.exe$/, "").endsWith(name));

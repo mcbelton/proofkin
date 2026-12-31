@@ -90,7 +90,9 @@ pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK,
     follow_compaction, is_on, line_of, listing, repair_now, set_on, tend_all,
 };
-pub(crate) use proposals::{audit as audit_repo, decline_compaction, scheduled, tend_scheduled};
+pub(crate) use proposals::{
+    audit as audit_repo, decline_compaction, scheduled, tend_scheduled, try_audit as try_audit_repo,
+};
 pub(crate) use repair::request as repair_request;
 pub use repair::{
     AWAY as REPAIR_AWAY, Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES,
@@ -1030,7 +1032,10 @@ impl Github for Account {
                 .commit,
             without_ci: None,
         };
-        let start = self.creds.merge_plan_pull(&repo.slug, id, &ready).await?;
+        let start = self
+            .creds
+            .merge_plan_pull(&repo.slug, id, &ready, &|_| Ok(()))
+            .await?;
         Ok(start == crate::github::MergeStart::Merged)
     }
 

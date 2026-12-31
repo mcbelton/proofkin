@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{By, Store, audit_repo};
+use super::{By, Store, audit_repo, try_audit_repo};
 use crate::Profile;
 use crate::audit::AuditLog;
 use crate::evidence::sha256_hex;
@@ -95,7 +95,8 @@ fn audited(p: &Permission, did: &str) -> String {
 }
 
 /// Says in the audit log that `permission` is in use when no entry there says who gave it: it
-/// was written into the profile's file, not allowed as [`Change`] does.
+/// was written into the profile's file, not allowed as [`Change`] does. Fails, so that it isn't
+/// used, while the log can't be read or written.
 pub(crate) fn audit_use(profile: &Profile, repo: &Repo, permission: &Permission) -> Result<()> {
     let about = serde_json::to_string(permission)?;
     let last = AuditLog::last_about(&profile.audit_path(), &sha256_hex(about.as_bytes()))
@@ -113,8 +114,7 @@ pub(crate) fn audit_use(profile: &Profile, repo: &Repo, permission: &Permission)
          names {}",
         permission.by
     );
-    audit_repo(profile, repo, &by, &about, audited(permission, &did));
-    Ok(())
+    try_audit_repo(profile, repo, &by, &about, audited(permission, &did))
 }
 
 /// Refuses what only this boss's owner may do, in a shell or a check of a model.
@@ -229,14 +229,28 @@ impl Change {
         Ok(())
     }
 
+    /// Whether only the boss's owner may make it: any change to a protected repository but
+    /// turning its releases off, since a trigger or a workflow can start or pass a release too.
+    pub fn needs_owner(&self, profile: &Profile, repo: &Repo) -> Result<bool> {
+        let shown = Shown::read(profile, repo)?;
+        let now = shown.settings;
+        let only_off = self.enabled == Some(false)
+            && self.trigger.as_ref().is_none_or(|t| *t == now.trigger)
+            && self.workflows.as_ref().is_none_or(|w| *w == now.workflows);
+        Ok(self.allow_protected.is_some() || (shown.protected && !only_off))
+    }
+
     /// The role on GitHub that a change lifting the refusal needs, checked. `None` for any
-    /// other change, which asks GitHub nothing.
+    /// other change, which asks GitHub nothing. One that [`Self::needs_owner`] is refused in a
+    /// model's shell or a check.
     pub async fn role(&self, profile: &Profile, repo: &Repo) -> Result<Option<Role>> {
+        if self.needs_owner(profile, repo)? {
+            owners_own("change the releases of a protected repository")?;
+        }
         if self.allow_protected != Some(true) {
             return Ok(None);
         }
         self.check_lift()?;
-        owners_own("allow releases of a protected repository")?;
         check_host(repo)?;
         let role = role_for(profile, repo).await?;
         check_role(profile, repo, &role)?;
@@ -280,7 +294,7 @@ impl Change {
                 );
             }
         }
-        let (settings, changed, abandoned, permission) = Store::update(
+        let (settings, changed, abandoned, taken_back) = Store::update(
             &profile.dir,
             repo,
             |store| {
@@ -309,6 +323,12 @@ impl Change {
                         .or_else(|| Some(Permission::new(repo, role, by))),
                     None => had.clone().filter(|_| !revoked),
                 };
+                // Allowed only once the audit log says by whom. Nothing in the store changed yet.
+                if let Some(now) = permission.as_ref().filter(|now| had.as_ref() != Some(*now)) {
+                    let did = format!("allowed by {} from {from}", by.name);
+                    let about = serde_json::to_string(now)?;
+                    try_audit_repo(profile, repo, by, &about, audited(now, &did))?;
+                }
                 let old = &mut store.release_auto;
                 let settings = Settings {
                     enabled: self
@@ -323,8 +343,7 @@ impl Change {
                     && (!old.enabled || old.trigger != settings.trigger)
                     && store.release_flow.as_ref().is_none_or(|s| {
                         s.stage == super::release_flow::Stage::Trigger
-                            || (!old.enabled
-                                && (s.abandoned || (s.hold.is_some() && s.plan.is_none())))
+                            || (!old.enabled && s.starts_over())
                     })
                 {
                     let next = super::release_flow::State::waiting_for_trigger();
@@ -346,18 +365,16 @@ impl Change {
                 {
                     flow.stop(&repo.slug);
                 }
-                store.release_permission.clone_from(&permission);
-                let permission = (had != permission).then_some((had, permission));
-                Ok((settings, changed, abandoned, permission))
+                let taken_back = had.filter(|_| permission.is_none());
+                store.release_permission = permission;
+                Ok((settings, changed, abandoned, taken_back))
             },
         )??;
-        if let Some((had, now)) = permission {
-            let did = if now.is_some() { "allowed" } else { REFUSED };
-            if let Some(p) = now.or(had) {
-                let did = format!("{did} by {} from {from}", by.name);
-                let about = serde_json::to_string(&p)?;
-                audit_repo(profile, repo, by, &about, audited(&p, &did));
-            }
+        // Taking it back never waits for the log.
+        if let Some(p) = taken_back {
+            let did = format!("{REFUSED} by {} from {from}", by.name);
+            let about = serde_json::to_string(&p)?;
+            audit_repo(profile, repo, by, &about, audited(&p, &did));
         }
         if changed {
             let state = if settings.enabled { "on" } else { "off" };
@@ -562,6 +579,42 @@ mod tests {
         off.save(&p, &repo, &owner("ada"), "test").unwrap();
         audit_use(&p, &repo, &given).unwrap();
         assert_eq!(seen(), 2);
+    }
+
+    /// Without an entry in the audit log nobody could tell who allowed them.
+    #[test]
+    fn a_permission_is_given_and_used_only_while_the_audit_log_can_be_written() {
+        let root = tempfile::tempdir().unwrap();
+        let p = Profile::open_in(root.path(), "boss").unwrap();
+        let repo = linked("mcbelton/proofkin");
+        let github = role(42, "mcbelton/proofkin");
+        let log = p.audit_path();
+        let lift = || {
+            change(Some(true), Some(true)).save_with(
+                Some(&github),
+                &p,
+                &repo,
+                &owner("ada"),
+                "test",
+            )
+        };
+        // A folder in its place can't be written, for any user.
+        std::fs::create_dir_all(&log).unwrap();
+        let error = format!("{:#}", lift().unwrap_err());
+        assert!(error.contains("writing the audit log"), "{error}");
+        assert_eq!(allowed(&p, &repo), (false, None));
+
+        std::fs::remove_dir(&log).unwrap();
+        lift().unwrap();
+        assert_eq!(allowed(&p, &repo), (true, Some("ada".into())));
+        let given = Permission::read(&p, &repo).unwrap().unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        assert!(audit_use(&p, &repo, &given).is_err());
+        // Taking it back never waits for the log.
+        let off = change(Some(false), None);
+        off.save(&p, &repo, &owner("ada"), "test").unwrap();
+        assert_eq!(allowed(&p, &repo), (false, None));
     }
 
     #[test]

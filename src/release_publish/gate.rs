@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{GitHub, Role, is_protected, release_role};
 use crate::github::{Repo, RepoStore, valid_repo_slug};
 use crate::profile::Profile;
+use crate::repo_account::github_account_for;
 use crate::repo_lessons::release_auto::{Permission, audit_use};
 use crate::store::{FileLock, write_atomic};
 
@@ -98,10 +99,14 @@ pub(crate) fn is_known(profile: &Profile, host: &str, id: u64) -> Result<bool> {
 pub(crate) fn remember(profile: &Profile, host: &str, role: &Role) -> Result<()> {
     let path = known_path(profile);
     let _lock = FileLock::acquire(&path)?;
-    if is_known(profile, host, role.id)? {
+    let mut known = known(profile)?;
+    // By the file alone: [`Gate::confirm`] asks GitHub about a new name only for a host in it.
+    if known
+        .iter()
+        .any(|k| k.id == role.id && k.host.eq_ignore_ascii_case(host))
+    {
         return Ok(());
     }
-    let mut known = known(profile)?;
     known.push(Known {
         host: host.to_owned(),
         id: role.id,
@@ -186,9 +191,13 @@ impl<'a> Gate<'a> {
     }
 
     /// [`Self::check`] by the id GitHub's GraphQL API gave the repository it answered `slug`
-    /// with: renamed, the protected one still needs its owner's permission.
+    /// with: renamed, the protected one still needs its owner's permission. An answer without
+    /// the id doesn't say which repository it is about.
     pub(crate) fn check_node(&self, slug: &str, node: Option<&str>) -> Result<()> {
-        let protected_one = node == Some(PROTECTED_NODE) && on_github_com(&self.host);
+        let node = node
+            .filter(|node| !node.is_empty())
+            .with_context(|| format!("GitHub didn't say which repository {slug} is"))?;
+        let protected_one = node == PROTECTED_NODE && on_github_com(&self.host);
         ensure!(
             !protected_one || !self.permissions()?.is_empty(),
             Refused::new(format!(
@@ -200,18 +209,45 @@ impl<'a> Gate<'a> {
         Ok(())
     }
 
+    /// Whether a repository on this host was allowed once, which any name there may be a new
+    /// name of.
+    pub(crate) fn may_be_renamed(&self) -> Result<bool> {
+        let known = known(self.profile)?;
+        Ok(known
+            .iter()
+            .any(|k| k.host.eq_ignore_ascii_case(&self.host)))
+    }
+
+    /// Fails once the profile reaches `slug` with another account than `api`'s, whose role says
+    /// nothing about that one. An API that doesn't name its account isn't checked.
+    fn check_account(&self, api: &dyn GitHub, slug: &str) -> Result<()> {
+        let Some(used) = api.account() else {
+            return Ok(());
+        };
+        let owner = self.profile.reload()?.account_profile()?;
+        let now = github_account_for(&owner, &self.host, slug)?;
+        ensure!(
+            now.is_some_and(|(host, user)| host.eq_ignore_ascii_case(&used.host)
+                && user.eq_ignore_ascii_case(&used.user)),
+            Refused::new(format!(
+                "{}: the GitHub account this profile uses for {slug} changed, and this release \
+                 began with {}",
+                protected(slug),
+                used.user
+            ))
+        );
+        Ok(())
+    }
+
     /// Right before a tag or a publication, and at each look while the bump is under way:
     /// `slug` is still the repository the owner allowed, under the same name, and `api`'s
-    /// account still has the role there. One that isn't protected costs no call, unless this
-    /// host has a repository allowed once, which `slug` may be a new name of.
+    /// account is still the profile's for it and has the role there. One that isn't protected
+    /// costs no call, unless this host has a repository allowed once, which `slug` may be a new
+    /// name of.
     pub(crate) async fn confirm(&self, api: &dyn GitHub, slug: &str) -> Result<()> {
         self.check(slug)?;
         let protects = self.protects(slug);
-        if !protects
-            && !known(self.profile)?
-                .iter()
-                .any(|k| k.host.eq_ignore_ascii_case(&self.host))
-        {
+        if !protects && !self.may_be_renamed()? {
             return Ok(());
         }
         let refused = |why: String| Refused::new(format!("{}: {why}", protected(slug)));
@@ -228,9 +264,10 @@ impl<'a> Gate<'a> {
         if !protects && !is_protected(&role.repo) && !is_known(self.profile, &self.host, role.id)? {
             return Ok(());
         }
-        // The owner may have taken it back while GitHub answered.
+        // The owner may have taken it back, or changed the account, while GitHub answered.
         let permissions = self.permissions()?;
         self.check_kept(slug, !permissions.is_empty())?;
+        self.check_account(api, slug)?;
         let allowed = permissions
             .iter()
             .find(|(_, p)| p.covers(&p.host, role.id) && p.repo.eq_ignore_ascii_case(&role.repo));

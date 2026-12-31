@@ -2391,7 +2391,7 @@ pub(crate) fn ready_with(
         .collect();
     let mut ready = resumed.plan.prepare(&kb, &skills)?;
     // Its sign-offs are the owner's, as when the web UI resumes it.
-    ready.delegate_off |= resumed.is_release();
+    ready.delegate_off |= is_release(&resumed.earlier);
     if let Some(automatic) = &mut automatic {
         // A step stopped on the member holding its branch goes back there: only that member can
         // open its pull request from that branch (#4013).
@@ -2434,37 +2434,37 @@ pub(crate) fn ready_with(
     })
 }
 
+/// Refuses a command to resume `run`, the bump of a protected repository's release, in a model's
+/// shell or a check (#4742): it goes on to open and merge the bump's pull request.
+pub fn check_shell(profile: &Profile, run: &RunRecord) -> Result<()> {
+    if bumps_protected(profile, run)? {
+        owners_own("resume a release of a protected repository")?;
+    }
+    Ok(())
+}
+
+/// Whether `run` is the bump of a protected repository's release.
+fn bumps_protected(profile: &Profile, run: &RunRecord) -> Result<bool> {
+    if !is_release(run) {
+        return Ok(false);
+    }
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?;
+    for step in &run.steps {
+        if let Some(repo) = step.step.share.as_deref().and_then(|s| repos.get(s).ok())
+            && Gate::find(profile, &repo.host, &repo.slug)?.protects(&repo.slug)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the automatic release flow started `run`.
+fn is_release(run: &RunRecord) -> bool {
+    run.via.as_deref() == Some(crate::repo_lessons::release_flow::VIA)
+}
+
 impl Resumed {
-    /// Refuses a command to resume the bump of a protected repository's release in a model's
-    /// shell or a check (#4742): it goes on to open and merge the bump's pull request.
-    pub fn check_shell(&self, profile: &Profile) -> Result<()> {
-        if self.bumps_protected(profile)? {
-            owners_own("resume a release of a protected repository")?;
-        }
-        Ok(())
-    }
-
-    /// Whether it resumes the bump of a protected repository's release.
-    fn bumps_protected(&self, profile: &Profile) -> Result<bool> {
-        if !self.is_release() {
-            return Ok(false);
-        }
-        let repos = crate::github::RepoStore::load(&profile.repos_path())?;
-        for step in &self.earlier.steps {
-            if let Some(repo) = step.step.share.as_deref().and_then(|s| repos.get(s).ok())
-                && Gate::find(profile, &repo.host, &repo.slug)?.protects(&repo.slug)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Whether the automatic release flow started the run it resumes.
-    fn is_release(&self) -> bool {
-        self.earlier.via.as_deref() == Some(crate::repo_lessons::release_flow::VIA)
-    }
-
     /// Verifies the run it resumes anew, as it is saved now, for the moment its resume starts:
     /// it was prepared before that, and an automatic resume may have waited for its peers since.
     /// Refused unless each step whose work it uses is still recorded as it was then, checks out
@@ -2668,7 +2668,7 @@ impl ReadyResume {
                 Some(&resumed.earlier.id),
             ),
             owner_profile: Some(self.profile.clone()),
-            release: resumed.is_release(),
+            release: is_release(&resumed.earlier),
             ..RunContext::default()
         };
         if let Some(t) = &tracking {
@@ -4358,7 +4358,7 @@ review after impl @w:app apply=impl check it";
             for _ in 0..2 {
                 let ready = start(&agent, &profile, &id, &Ask::default()).unwrap();
                 assert_eq!(ready.ready.delegate_off, via.is_some());
-                let protected = ready.resumed.bumps_protected(&profile).unwrap();
+                let protected = bumps_protected(&profile, &ready.resumed.earlier).unwrap();
                 assert_eq!(protected, via.is_some(), "a model's shell can't resume it");
                 let run = ready.run(&agent, |_, _| {}).await.unwrap();
                 let why = why_not_shipped(&run);

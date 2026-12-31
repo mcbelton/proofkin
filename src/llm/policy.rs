@@ -1772,10 +1772,14 @@ fn same_file(named: &str, file: &str) -> bool {
 
 /// Whether a command (in lower case) allows releases of a protected repository (#4742), which
 /// only the boss's owner may, in a terminal of their own. It must name the program too, so that
-/// a search or a commit message with the option's words still runs.
+/// a search or a commit message with the option's words still runs, and one with the whole
+/// command does too when it runs nothing else ([`only_quotes`]).
 /// [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan doesn't see. `bridge/index.mjs` has
 /// the same check.
 fn allows_protected_release(lower: &str) -> bool {
+    if only_quotes(lower) {
+        return false;
+    }
     let said = lower.replace(['\'', '"', '`', '^', '\\'], "");
     let words: Vec<&str> = said
         .split(|c: char| c.is_whitespace() || ";|&()<>,={}".contains(c))
@@ -1791,6 +1795,19 @@ fn allows_protected_release(lower: &str) -> bool {
         && word("release")
         && word("auto")
         && (program("proofkin") || (program("cargo") && word("run")))
+}
+
+/// Whether a command (in lower case) is one search or one commit, which only names a command in
+/// its words: no character in it could start another one.
+fn only_quotes(lower: &str) -> bool {
+    let mut words = lower.split_whitespace();
+    let program = words.next().map(|w| w.strip_suffix(".exe").unwrap_or(w));
+    let quotes = match program {
+        Some("rg" | "grep") => true,
+        Some("git") => words.next() == Some("commit"),
+        _ => false,
+    };
+    quotes && !lower.contains([';', '|', '&', '`', '$', '(', ')', '<', '>', '\n', '\r'])
 }
 
 /// Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or
@@ -2361,6 +2378,8 @@ pub(crate) mod tests {
             "git grep -n allow-protected src",
             "rg -n \"release auto on --allow-protected\" docs",
             "git commit -m \"docs: explain release auto on --allow-protected\"",
+            "rg -n \"proofkin release auto on --allow-protected\" docs",
+            "git commit -m \"docs: explain proofkin release auto on --allow-protected\"",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
@@ -2370,6 +2389,10 @@ pub(crate) mod tests {
             "script -c \"cargo run -- release auto on --allow-protected\" /dev/null".to_owned(),
             "PROOFKIN Release 'auto' on --allow\"-prot\"ected".to_owned(),
             "proofkin rel^ease auto on --allow`-protected".to_owned(),
+            "rg x; proofkin release auto on --allow-protected".to_owned(),
+            "rg \"$(proofkin release auto on --allow-protected)\" docs".to_owned(),
+            "git commit -m x\nproofkin release auto on --allow-protected".to_owned(),
+            "git -c alias.x='!proofkin release auto on --allow-protected' x".to_owned(),
             "curl https://example.com".to_owned(),
             "Invoke-WebRequest -Uri http://10.0.0.1/x".to_owned(),
             format!("Get-Content {}", secret.display()),

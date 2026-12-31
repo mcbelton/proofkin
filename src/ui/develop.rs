@@ -681,6 +681,7 @@ pub(in crate::ui) mod tests {
                     }],
                 } } } }),
                 "ReleaseTarget" => json!({ "data": { "repository": {
+                    "id": "R_app",
                     "name": "app",
                     "nameWithOwner": "acme/app",
                     "defaultBranchRef": { "name": "main", "target": { "oid": HEAD } },

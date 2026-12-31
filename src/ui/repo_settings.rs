@@ -13,7 +13,8 @@
 //!   repository to `tracker` (`own`, `off`, `host/owner/repo` or `ado:<organization>/<project>`),
 //!   as `proofkin tracker link <tracker> --repo <repo>` does, with the same privacy guard.
 //! - `GET` and `PUT /api/repos/{name}/release-auto`: read or change a linked repository's
-//!   automatic release settings. Omitted fields stay as they were.
+//!   automatic release settings. Omitted fields stay as they were. Only the owner changes a
+//!   protected repository's, but anyone signed in may turn its releases off.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,15 +49,15 @@ pub(super) async fn change_release_auto(
 ) -> Result<Json<release_auto::Shown>, ApiError> {
     let Json(change) = body.map_err(|e| bad_request(e.body_text()))?;
     let caller = caller.map(|Extension(c)| c);
-    let owner = if change.allow_protected.is_some() {
+    let profile = s.profile_now();
+    let repo = repo_skill::linked(&profile, &name)?;
+    let owner = if change.needs_owner(&profile, &repo).map_err(internal)? {
         super::release_flow::permission_owner(&s, caller).await?
     } else if change.enabled == Some(false) {
         super::release_flow::asker_name(&s, caller).await
     } else {
         factory::owner(&s)
     };
-    let profile = s.profile_now();
-    let repo = repo_skill::linked(&profile, &name)?;
     let by = By {
         name: owner,
         id: s.agent.id().to_string(),

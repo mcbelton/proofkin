@@ -49970,9 +49970,95 @@ async fn release_auto_allows_a_protected_repository_only_after_its_role_and_a_ty
         "{said}"
     );
 
-    let (ok, off) = run("real", &["off"]).await;
-    assert!(ok && off.contains("releases refused"), "{off}");
+    // Nor may a model start one by changing its trigger or workflows. It may only turn it off.
+    let marked = async |args: &[&str]| {
+        fixture
+            .command(&command)
+            .args(args)
+            .env(proofkin::profile::MODEL_SHELL_VAR, "1")
+            .output()
+            .await
+            .unwrap()
+    };
+    let (_, before) = run("real", &["--json"]).await;
+    for args in [
+        &["--after", "1"][..],
+        &["--workflow", "ci"],
+        &["on"],
+        &["off", "--after", "1"],
+    ] {
+        let out = marked(args).await;
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && said.contains("not a model's shell"),
+            "{args:?}: {said}"
+        );
+    }
+    assert_eq!(run("real", &["--json"]).await.1, before);
+    let (ok, said) = run("real", &["--after", "2"]).await;
+    assert!(ok, "{said}");
+    let off = marked(&["off"]).await;
+    let off = String::from_utf8(off.stdout).unwrap();
+    assert!(off.contains("releases refused"), "{off}");
     refused("real", &["on"], "--allow-protected").await;
+}
+
+/// #4742: the running web UI can't see which shell asks it, so the command refuses a model's
+/// before it asks there to resume a protected release's stopped bump.
+#[tokio::test]
+async fn pr_retry_of_a_protected_releases_bump_asks_the_web_ui_only_outside_a_models_shell() {
+    use axum::routing::{get, post};
+    use proofkin::plan::Plan;
+    use proofkin::runs::RunRecord;
+
+    let fixture = protected_fixture(json!({"admin": true}));
+    let text = "track: off\nbump @w:real Bump\nship after bump pr @w:real Ship";
+    let plan = Plan::parse(text).unwrap();
+    let mut run = RunRecord::new("boss", "id", text, &plan, &Default::default(), 0);
+    run.id = "run-1".into();
+    run.via = Some("Automatic release".into());
+    run.save(&fixture.profile.runs_dir()).unwrap();
+    let receipts = fixture.profile.pull_retries_dir();
+    std::fs::create_dir_all(&receipts).unwrap();
+    std::fs::write(receipts.join("1.live"), "").unwrap();
+    let receipt = json!({"run": "run-1", "step": "ship", "task": 1, "pull": {
+        "number": 17, "url": "https://github.com/mcbelton/proofkin/pull/17"}});
+    std::fs::write(receipts.join("1.json"), receipt.to_string()).unwrap();
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let retry = move || async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        axum::Json(json!({"message": "resumed"}))
+    };
+    let app = axum::Router::new()
+        .route("/api/state", get(|| async { axum::Json(json!({})) }))
+        .route("/api/pr/retry", post(retry));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let link = format!("http://{address}/#t={}", "a".repeat(32));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    std::fs::write(fixture.profile.ui_link_path(), link).unwrap();
+
+    let command = ["pr", "retry", "17", "--profile", "boss"];
+    let by_model = fixture
+        .command(&command)
+        .env(proofkin::profile::MODEL_SHELL_VAR, "1")
+        .output()
+        .await
+        .unwrap();
+    let said = String::from_utf8(by_model.stderr).unwrap();
+    assert!(
+        !by_model.status.success() && said.contains("may resume a release of a protected"),
+        "{said}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    let by_owner = fixture.command(&command).output().await.unwrap();
+    let said = String::from_utf8(by_owner.stderr).unwrap();
+    assert!(by_owner.status.success(), "{said}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 /// #4742: only a session of the owner's own allows a protected repository through the web UI,
@@ -50072,6 +50158,24 @@ async fn release_auto_route_allows_a_protected_repository_only_from_the_owners_o
     let allowed = put(tunnel, Some(&alice), path, allow).await;
     assert_eq!(allowed.status, 200, "{}", allowed.body);
     assert_eq!(allowed.json()["protected_by"], "alice");
+
+    // While it is allowed, only the owner changes its trigger and workflows.
+    let before = read(path).await;
+    for (host, bearer) in [(local.as_str(), &token), (tunnel, &bob)] {
+        for body in [
+            json!({"trigger": {"after": 1}}),
+            json!({"workflows": ["ci"]}),
+            json!({"enabled": true}),
+            json!({"enabled": false, "trigger": {"after": 1}}),
+        ] {
+            let other = put(host, Some(bearer), path, body).await;
+            assert_eq!(other.status, 403, "{}", other.body);
+        }
+    }
+    assert_eq!(read(path).await, before);
+    let after = json!({"after": 9});
+    let changed = put(tunnel, Some(&alice), path, json!({"trigger": after})).await;
+    assert_eq!(changed.json()["trigger"], after, "{}", changed.body);
 
     // Anyone signed in may turn it off, and the audit log says who did.
     let off = put(tunnel, Some(&bob), path, json!({"enabled": false})).await;

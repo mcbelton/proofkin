@@ -36,7 +36,7 @@ pub(super) async fn get(
     flow::read(&profile, &repo).map(Json).map_err(internal)
 }
 
-/// Who asks to change a protected repository's permission (#4742): the owner, from a session of
+/// Who asks to change a protected repository's releases (#4742): the owner, from a session of
 /// theirs. The agent's bare link names no session, so it isn't enough.
 pub(super) async fn permission_owner(
     s: &AppState,
@@ -56,8 +56,9 @@ pub(super) async fn permission_owner(
         }
     };
     let error = format!(
-        "only this boss's owner may change whether a protected repository can be released, from \
-         their own session on this computer or signed in with their own GitHub account: {who}"
+        "only this boss's owner may change the releases of a protected repository, other than \
+         turning them off, from their own session on this computer or signed in with their own \
+         GitHub account: {who}"
     );
     Err((StatusCode::FORBIDDEN, Json(json!({ "error": error }))))
 }
