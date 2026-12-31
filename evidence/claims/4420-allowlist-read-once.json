@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "WORKER-MADE-AGAIN-SQUADS-4420",
+      "area": "squads",
+      "claim": "A worker made again under a deleted worker's name, and put in a squad, while the running agent takes the deleted one out of the squads stays in that squad.",
+      "tests": [
+        "lib::agent::saved_changes::a_worker_made_again_as_its_removal_is_taken_stays_in_its_new_squad"
+      ]
+    },
+    {
+      "id": "ALLOWLIST-MISSING-OWN-4420",
+      "area": "peers",
+      "claim": "An allowlist file that goes missing while the running agent reads it for a repository check or a pause is never read as an empty one: the owner's own accounts and peers the agent has stay.",
+      "tests": [
+        "lib::agent::saved_changes::an_allowlist_that_goes_missing_as_it_is_read_keeps_the_owners_own"
+      ]
+    }
+  ]
+}

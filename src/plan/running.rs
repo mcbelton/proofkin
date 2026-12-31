@@ -106,7 +106,7 @@ pub struct ReadyRun {
 pub fn start(agent: &Agent, profile: &crate::profile::Profile, text: &str) -> Result<ReadyRun> {
     let plan = Plan::parse(text)?;
     let peers = agent.peers();
-    let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+    let squads = agent.squads(profile);
     let repos = crate::tracker::work_repositories(profile, &plan, &peers, &squads);
     crate::tracker::check_plan(profile, &plan, &repos)?;
     let kb = profile.knowledge();

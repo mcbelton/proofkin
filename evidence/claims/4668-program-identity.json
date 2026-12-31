@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "STOPPED-SELECTION-SAME-FOR-SHARED-NAMES-4668",
+      "area": "checks",
+      "claim": "A selection the time limit stopped is recognized by the tests its commands run: a name selected for two of a package's programs in one command counts once, so changing one or both of the programs that have it leaves it to the pull request's CI. A name that runs in several commands counts for each (issue #4668).",
+      "tests": [
+        "lib::changed_tests::a_stopped_selection_is_the_same_for_one_or_both_programs_with_its_tests"
+      ]
+    },
+    {
+      "id": "NEXTEST-PROGRAM-TIMES-OWN-FILE-4668",
+      "area": "checks",
+      "claim": "The times cargo nextest says of a program are recorded for the file its manifest or Cargo's layout gives the program's name, never for src/main.rs when that is another program's. When that file isn't known, nothing is recorded for the program (issue #4668).",
+      "tests": [
+        "lib::changed_tests::nextest_times_of_a_program_go_to_its_own_file"
+      ]
+    }
+  ]
+}

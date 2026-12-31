@@ -1589,7 +1589,8 @@ fn a_pull_requests_windows_checks_keep_running_until_test_windows_is_on_the_run(
     assert_eq!(
         job_block(wait, "if").join(" "),
         "!cancelled() && needs.changes.result != 'cancelled' \
-         && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true') \
+         && (needs.changes.result != 'success' || (needs.changes.outputs.skills-only != 'true' \
+         && needs.changes.outputs.version-bump != 'true')) \
          && ((github.event_name == 'push' \
          && startsWith(github.ref, 'refs/heads/proofkin/queue/')) \
          || (github.event_name == 'pull_request' && ((github.event.action == 'labeled' \
@@ -3162,7 +3163,7 @@ fn a_latency_gate_fails_unless_its_named_tests_ran_from_the_jobs_one_build() {
 
 /// Issue #2324: the chat memory's strict latency gate (a probe's context built in under 150 ms
 /// at p95) runs in a job of its own, ci's `latency`, for every pull request and push to main but
-/// a pull request that changes only skills (#4473):
+/// a pull request that changes only skills (#4473) or only bumps the version (#4838):
 /// the gate alone, by the exact name of its test, in a release build, with
 /// PROOFKIN_STRICT_LATENCY set, the flag without which that test measures nothing. The job reads
 /// the repository only. Nothing else sets the flag, neither another job of any workflow nor the
@@ -3175,7 +3176,8 @@ fn the_strict_latency_gate_runs_alone_in_a_release_build_in_a_job_of_its_own() {
     assert_eq!(
         job_block(latency, "if").join(" "),
         "!cancelled() \
-         && (needs.changes.result != 'success' || needs.changes.outputs.skills-only != 'true')",
+         && (needs.changes.result != 'success' || (needs.changes.outputs.skills-only != 'true' \
+         && needs.changes.outputs.version-bump != 'true'))",
         "{latency}"
     );
     assert_eq!(

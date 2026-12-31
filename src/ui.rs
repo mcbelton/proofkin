@@ -891,6 +891,10 @@ struct PeerListing {
     control_grants: HashSet<iroh::EndpointId>,
     /// What each control grant covers, for those that don't cover everything.
     control_scopes: HashMap<iroh::EndpointId, crate::protocol::ControlScope>,
+    /// The live allowlist and squads: the agent takes the command line's changes to them
+    /// without an event (#4420).
+    used: crate::trust::TrustStore,
+    squads: SquadStore,
     /// When the usage file last changed, and the day it counts as today: the card shows
     /// again what peers' tasks used of this agent's accounts when either does (#1212).
     usage_stamp: (Option<std::time::SystemTime>, String),
@@ -953,7 +957,6 @@ struct Shared {
     agent: Agent,
     clock: clock::Clock,
     lessons: repo_lessons::Schedule,
-    trust_edits: Mutex<()>,
     listed_peers: Mutex<PeerListing>,
     can_invite: bool,
     info: UiInfo,
@@ -1006,7 +1009,8 @@ struct Shared {
     /// order (see [`crate::plan::priority`]).
     line: crate::plan::Line,
     next_task_id: AtomicU64,
-    squads: Mutex<SquadStore>,
+    /// The agent's own (see [`Agent::live_squads`]): change them with [`Agent::edit_squads`].
+    squads: Arc<Mutex<SquadStore>>,
     tx: broadcast::Sender<String>,
     /// The number of the last event sent to the open pages (see [`Shared::publish`]).
     event_seq: Mutex<u64>,
@@ -1521,6 +1525,8 @@ impl Shared {
                 .map(|p| (p.id, saved.control_scope(&p.id)))
                 .filter(|(_, scope)| !scope.is_all())
                 .collect(),
+            used: self.agent.trusted(),
+            squads: self.squads.lock().unwrap().clone(),
             usage_stamp: (
                 std::fs::metadata(self.info.profile.peer_usage_path())
                     .and_then(|meta| meta.modified())
@@ -2202,7 +2208,7 @@ impl Shared {
         change: impl FnOnce(&mut TrustStore) -> Result<T>,
         apply: impl FnOnce(&Agent, &T),
     ) -> Result<T> {
-        let _edit = self.trust_edits.lock().unwrap();
+        let _edit = self.agent.trust_edit();
         let origin = crate::settings_history::Origin::web_ui();
         let (changed, _) = self.info.profile.update_trust_from(&origin, change)?;
         apply(&self.agent, &changed);
@@ -2321,7 +2327,12 @@ async fn start_inner(
     validate_name(&info.profile.name)?;
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
     let (tx, _) = broadcast::channel(256);
-    let squads = SquadStore::load(&info.profile.squads_path()).unwrap_or_default();
+    if info.profile.squads_path().is_file()
+        && let Err(error) = agent.take_saved_squads(&info.profile, None)
+    {
+        eprintln!("could not read the saved squads: {error:#}");
+    }
+    let squads = agent.live_squads();
     let clock = clock::Clock::new(fixture_ms, agent.loopback_only(), bind);
     let (mut tasks, mut stopped, kept_id) = load_tasks(&info.profile.tasks_path(), clock);
     // The images of tasks that weren't kept across the restart went with them.
@@ -2365,7 +2376,6 @@ async fn start_inner(
         agent,
         clock,
         lessons: repo_lessons::Schedule::new(),
-        trust_edits: Mutex::new(()),
         listed_peers: Mutex::default(),
         can_invite: invites.is_some() && info.profile.config.owner.is_none(),
         info,
@@ -2391,7 +2401,7 @@ async fn start_inner(
             .with_clock(clock)
             .with_publication(),
         cleared: Mutex::default(),
-        squads: Mutex::new(squads),
+        squads,
         running: Mutex::new(HashMap::new()),
         plans: Mutex::default(),
         run_retries: Mutex::default(),
@@ -2504,7 +2514,7 @@ async fn start_inner(
     let pump = shared.clone();
     tokio::spawn(async move {
         // A CLI edit doesn't emit an agent event. Refresh the settings it changes
-        // on open pages without reloading the live allowlist.
+        // on open pages.
         let mut peer_settings = tokio::time::interval(Duration::from_secs(1));
         peer_settings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

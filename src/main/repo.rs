@@ -870,11 +870,15 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
                 println!("Nothing was created.");
                 return Ok(());
             }
+            let mut restart = String::new();
             let (made, on) = match &worker {
                 Some(worker) => {
                     let owner_id = me.identity()?.public();
-                    let (_, made) =
+                    let (on, made) =
                         repo_new::create_for_worker(&me, owner_id, worker, &new).await?;
+                    if proofkin::workers::must_restart(&me, &on).await {
+                        restart = format!("restart {worker} so it lets you use the folder, then ");
+                    }
                     (made, worker.clone())
                 }
                 None => (
@@ -886,8 +890,8 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
             println!("  clone: {} ({})", made.path.display(), made.branch);
             match &worker {
                 Some(worker) => println!(
-                    "next: restart {worker} if it runs, then start a flow on it: proofkin idea \
-                     new --peer {worker} --folder {} --problem \"...\" --profile {}",
+                    "next: {restart}start a flow on it: proofkin idea new --peer {worker} \
+                     --folder {} --problem \"...\" --profile {}",
                     made.folder, me.name
                 ),
                 None => println!(
@@ -993,6 +997,7 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
             let (_, followed) = unlink(&profile, &name, delete)?;
             println!("profile '{}': unlinked {name}", profile.name);
             print_followed(&profile, &followed);
+            print_restarts(&profile, &followed).await;
         }
         RepoCommand::Lessons {
             setting,

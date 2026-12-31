@@ -37,7 +37,7 @@
     {
       "id": "CI-SPEED-1120-4",
       "area": "evidence",
-      "claim": "CI builds and smoke-tests the container image on main and on pull requests that change what it is built from (the Dockerfile, .dockerignore, deploy/, scripts/image-smoke.sh, Cargo.toml, Cargo.lock, build.rs, .cargo/, vendor/ or ci.yml), not for a change to Rust code alone, with buildx and its layers in GitHub Actions' cache; the Dockerfile builds the dependencies in a layer of their own before it copies the sources, with no cache mount hiding them from that cache (issue #1120).",
+      "claim": "CI builds and smoke-tests the container image on main and on pull requests that change what it is built from (the Dockerfile, .dockerignore, deploy/, scripts/image-smoke.sh, Cargo.toml, Cargo.lock, build.rs, .cargo/, vendor/ or ci.yml), not for a change to Rust code alone or a version bump alone (#4838), with buildx and its layers in GitHub Actions' cache; the Dockerfile builds the dependencies in a layer of their own before it copies the sources, with no cache mount hiding them from that cache (issue #1120).",
       "tests": [
         "container::ci_builds_the_image_only_on_main_or_when_what_it_is_built_from_changes_with_a_layer_cache"
       ]

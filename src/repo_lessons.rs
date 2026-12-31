@@ -80,8 +80,9 @@ pub mod release_auto;
 pub(crate) mod release_flow;
 mod repair;
 mod scope;
+mod takeover;
 
-pub use compaction::Unfollowed;
+pub use compaction::{CompactionFailures, Unfollowed};
 pub use merge::{Following, GRACE, MergeMode, approve, deps_on, hold, mode_of, set_deps, set_mode};
 pub(crate) use merge::{Readiness, merge_hold};
 #[cfg(test)]
@@ -90,7 +91,9 @@ pub use proposals::{
     By, LessonState, LessonsPull, Listed, Listing, OpenPull, PROPOSE_AT, Rejected, WEEK,
     follow_compaction, is_on, line_of, listing, repair_now, set_on, tend_all,
 };
-pub(crate) use proposals::{audit as audit_repo, decline_compaction, scheduled, tend_scheduled};
+pub(crate) use proposals::{
+    audit as audit_repo, decline_compaction, scheduled, tend_named, tend_scheduled,
+};
 pub(crate) use repair::request as repair_request;
 pub use repair::{
     AWAY as REPAIR_AWAY, Answer, BACKOFF, Candidate, MAX_ROUNDS, MAX_TRIES, Misses, NOT_YOURS_DOES,
@@ -103,6 +106,8 @@ pub use scope::{
     compaction_refusal as compaction_repair_refusal, lessons_branch,
     line_rules as repair_line_rules, refusal as repair_refusal, skill_file,
 };
+pub(crate) use takeover::{Followed, Known, drop_untended, end_unlinked, stand_back, takeover_due};
+pub use takeover::{LeftTo, Opened, OpenedBy};
 
 /// The longest error line a fact keeps, in characters: redacted first, then cut.
 pub const MAX_LINE: usize = 300;
@@ -2185,7 +2190,7 @@ pub(crate) fn pull_changes(profile_dir: &Path) -> watch::Receiver<()> {
         .subscribe()
 }
 
-fn pulls_changed(profile_dir: &Path) {
+pub(crate) fn pulls_changed(profile_dir: &Path) {
     // Resolve aliases after the write: the profile folder may not exist at subscription.
     let watchers = PULL_WATCHERS.lock().unwrap().clone();
     for (dir, sender) in watchers {
@@ -2196,6 +2201,127 @@ fn pulls_changed(profile_dir: &Path) {
         {
             sender.send_replace(());
         }
+    }
+}
+
+/// Whether the connected boss of a profile's agent says it tends a repository, `host/owner/name`.
+type AskBoss = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// How each profile's agent asks its boss, by the profile's folder.
+static BOSSES: Mutex<BTreeMap<PathBuf, AskBoss>> = Mutex::new(BTreeMap::new());
+
+fn agent_folder(profile: &Profile) -> PathBuf {
+    let dir = &profile.dir;
+    dir.canonicalize().unwrap_or_else(|_| dir.clone())
+}
+
+/// Has `profile`'s lessons ask `boss` from now on whether a compaction is left to its agent's
+/// boss (#4732).
+pub(crate) fn ask_boss(profile: &Profile, boss: AskBoss) {
+    BOSSES.lock().unwrap().insert(agent_folder(profile), boss);
+}
+
+/// Whether the compaction of `repo`'s development skill is its agent's boss's: the boss is
+/// connected and says that it tends that repository, on that host. Without an agent to ask, it
+/// isn't.
+fn left_to_boss(profile: &Profile, repo: &Repo) -> bool {
+    let boss = BOSSES.lock().unwrap().get(&agent_folder(profile)).cloned();
+    boss.is_some_and(|tends| tends(&Store::of(repo)))
+}
+
+/// The linked repositories whose development lessons a profile's agent tends, as its files say.
+#[derive(Default)]
+pub(crate) struct Tended {
+    /// The files read, each with its modified time and size; none to read them again.
+    seen: Option<Vec<(PathBuf, Option<SystemTime>, u64)>>,
+    /// Each `host/owner/name` in lower case, sorted.
+    repos: Vec<String>,
+    /// The open compactions it follows: none until all their files could be read, as peers must
+    /// not take one that can't be read for one that ended (#4732).
+    compactions: Option<Vec<Known>>,
+}
+
+impl Tended {
+    /// Looks again, reading the files only when one changed. A repository whose lessons can't be
+    /// read isn't tended: the next look tries it again.
+    pub(crate) fn look(&mut self, profile: &Profile) -> &[String] {
+        // Before they are read: a change meanwhile is seen at the next look.
+        let mut files: Vec<_> = std::fs::read_dir(profile.dir.join(DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .chain([profile.repos_path()])
+            .map(|path| {
+                let meta = std::fs::metadata(&path).ok();
+                let modified = meta.as_ref().and_then(|meta| meta.modified().ok());
+                (path, modified, meta.map_or(0, |meta| meta.len()))
+            })
+            .collect();
+        files.sort();
+        if self.seen.as_ref() == Some(&files) {
+            return &self.repos;
+        }
+        let repos = RepoStore::load(&profile.repos_path());
+        let mut read = repos.is_ok();
+        let mut tended = BTreeSet::new();
+        let mut compactions = Vec::new();
+        let mut ending = false;
+        let repos = repos.unwrap_or_default().repos;
+        let told = self.compactions.as_deref().unwrap_or_default();
+        for repo in &repos {
+            match Store::read(&profile.dir, repo) {
+                Ok(store) => {
+                    // One that began before lessons went off: its end may change no file.
+                    let looking = store.off && proposals::try_tending(profile, repo).is_none();
+                    ending |= looking;
+                    compactions.extend(Known::of(repo, true, &store, looking));
+                    if store.tends() {
+                        tended.insert(Store::of(repo));
+                    }
+                }
+                Err(_) => read = false,
+            }
+        }
+        if read {
+            match takeover::unlinked(profile, &repos) {
+                Ok(unlinked) => {
+                    // A repair round may still run there: the boss follows it until its file
+                    // can be read and says otherwise.
+                    let kept = |known: &&Known| known.taken_over_in(&unlinked.unreadable);
+                    compactions.extend(told.iter().filter(kept).cloned());
+                    for repo in unlinked.repos {
+                        // Before its file is read: a look that just ended may have sent a round.
+                        let turn = proposals::try_tending(profile, &repo);
+                        let looking = turn.is_none();
+                        ending |= looking;
+                        match Store::read(&profile.dir, &repo) {
+                            Ok(store) => match Known::of(&repo, false, &store, looking) {
+                                Some(known) => compactions.push(known),
+                                None if looking => {}
+                                None => {
+                                    let released = takeover::release(profile, &repo, &store, told);
+                                    read &= released.is_ok();
+                                }
+                            },
+                            Err(_) => read = false,
+                        }
+                    }
+                }
+                Err(_) => read = false,
+            }
+        }
+        self.repos = tended.into_iter().collect();
+        if read {
+            self.compactions = Some(compactions);
+        }
+        self.seen = (read && !ending).then_some(files);
+        &self.repos
+    }
+
+    pub(crate) fn compactions(&self) -> Option<&[Known]> {
+        self.compactions.as_deref()
     }
 }
 
@@ -2273,7 +2399,7 @@ pub fn lessons(profile: &Profile, repo: &Repo) -> Result<Vec<Lesson>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::SecretKey;
     use crate::evidence::{Evidence, GitCommit};
@@ -2397,6 +2523,8 @@ mod tests {
         commits: Mutex<BTreeMap<u64, Vec<Value>>>,
         /// It fails a REST read whose endpoint holds this.
         refuses_reads: Mutex<Option<&'static str>>,
+        /// How many times it was asked to list compactions, which `calls` leaves out.
+        pub(super) searches: Mutex<usize>,
     }
 
     /// A pull request [`FakeGithub`] opened, with the commit its branch was pushed at.
@@ -2553,6 +2681,7 @@ mod tests {
             let lost = query.contains("query LostCompaction");
             if lost || query.contains("query OpenCompactions") {
                 assert!(query.contains("createdAt") && query.contains("baseRefName"));
+                *self.searches.lock().unwrap() += 1;
                 let opened = self.opened.lock().unwrap();
                 let pulls = self.pulls.lock().unwrap();
                 let bases = self.bases.lock().unwrap();
@@ -2903,6 +3032,67 @@ mod tests {
         .save(&profile.repos_path())
         .unwrap();
         repo
+    }
+
+    /// Links repository acme/app in `profile`, which has gathered its lessons from pull requests
+    /// `pulls`, for the tests of what its agent tells others.
+    pub(crate) fn gathered(profile: &Profile, pulls: &[u64]) {
+        let repo = link(profile, &profile.dir);
+        Store::update(&profile.dir, &repo, |store| store.gathered = pulls.to_vec()).unwrap();
+    }
+
+    /// Gives `profile` open compaction #31 of acme/app at `head`, which its agent opened, or took
+    /// over from the peer with id `from` as takeover `taken`.
+    pub(crate) fn compacting(profile: &Profile, head: &str, from: Option<(&str, u64)>) {
+        let repo = link(profile, &profile.dir);
+        let opened_by = from.map(|(id, taken)| OpenedBy {
+            name: "peer".into(),
+            id: id.into(),
+            taken,
+            left: false,
+        });
+        let pull = LessonsPull {
+            number: 31,
+            url: "https://github.com/acme/app/pull/31".into(),
+            branch: "proofkin/lessons/compact-0000000000000000-0".into(),
+            file: ".proofkin/skills/app-dev.md".into(),
+            base: head.into(),
+            labels: Vec::new(),
+            at_unix: 1_700_000_000,
+            lessons: Vec::new(),
+            compaction: true,
+            size_warning: String::new(),
+            commit: head.into(),
+            following: Following::default(),
+            repair: None,
+            rewritten: Vec::new(),
+            opened_by,
+            left_to: None,
+            on_ask: false,
+        };
+        Store::update(&profile.dir, &repo, |store| store.pull = Some(pull)).unwrap();
+    }
+
+    /// `profile`'s agent left its open compaction to boss `id`, for its takeover `taken`.
+    pub(crate) fn leaves(profile: &Profile, id: &str, taken: u64) {
+        let repo = link(profile, &profile.dir);
+        let boss = LeftTo {
+            name: "boss".into(),
+            id: id.into(),
+            taken,
+            disowned: false,
+        };
+        Store::update(&profile.dir, &repo, |store| {
+            store.pull.as_mut().unwrap().left_to = Some(boss)
+        })
+        .unwrap();
+    }
+
+    /// The id of the boss that `profile`'s agent leaves its open compaction to.
+    pub(crate) fn left_to(profile: &Profile) -> Option<String> {
+        let repo = link(profile, &profile.dir);
+        let pull = Store::read(&profile.dir, &repo).unwrap().pull?;
+        pull.left_to.map(|boss| boss.id)
     }
 
     /// A step's result that `bob` signed, with the commit it made if it made one.

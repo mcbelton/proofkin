@@ -792,7 +792,9 @@ What a digital worker is, and what it does:
   role is given to the model with every task the worker runs.
 - `worker create` allowlists the owner on the worker (tasks in its data folder, and in the
   `--folder` ones, which the worker shares as the owner does: same path, most access and
-  checks) and the worker on the owner (chat only). Widen either with `peers allow`.
+  checks) and the worker on the owner (chat only). Widen either with `peers allow`. The owner's
+  running agent lets the worker in within seconds, and the command says whether it does; if it
+  doesn't confirm it, restart it.
 - **Its folders follow yours** ([#4327](https://github.com/mcbelton/proofkin/issues/4327)). When
   you change a folder you share, with a command or in the web UI, each of your workers that
   shares it under the same name and at the same path changes too:
@@ -845,6 +847,20 @@ What a digital worker is, and what it does:
     this digital worker's input 30 s ago, and it hasn't stopped since: ending it` to its
     `agent.log`. A worker started independently without a terminal keeps running if its
     standard input closes.
+  - **Stopping it has limits** ([#4663](https://github.com/mcbelton/proofkin/issues/4663)).
+    It gets 10 s to quit, then its process (after an upgrade, the one that replaced it) is
+    ended, which gets 5 s, and its profile's lock another 5 s to be free. What a stop gave up
+    on is in the feed or in its error, and a command says it on standard error. If the
+    process or the lock outlasts its limit, the worker can't start again until they are gone,
+    so two copies never run on one profile, and the error says why. A process of the worker
+    that was still starting, or waiting to take over after an upgrade, doesn't run it once it
+    is stopped: the owner's agent names each run it starts in `agent.run`, in the worker's
+    profile folder, and a stop deletes that file, for which it waits 5 s at most. A start that
+    takes longer than 30 s, as when the disk hangs, says so; it goes on unless you stop the
+    worker. **Offline** still waits
+    for the worker's running steps, however long they take. After them it has 60 s to stop,
+    then ends itself and says in its `agent.log` what its stop gave up on. A plan step that
+    takes it back online waits 15 s for that stop, then fails and says so.
   - **It starts again when it stops on its own** (it crashed, or was ended in Task
     Manager): 5 s after its first stop, then twice as long after each stop that follows,
     up to 5 minutes, so one that keeps failing doesn't restart in a tight loop; after a
@@ -976,10 +992,12 @@ What a digital worker is, and what it does:
     were when it was built. What you change, delete or make private since doesn't change them.
 - **Deleting** a worker (`worker remove`, `profile delete`, or **Delete** in the web UI,
   which stops it first) deletes its key, allowlist, folder settings and audit log, and
-  takes it off its owner's allowlist and out of its squads (a squad left empty goes). Its
-  data folder stays. Stopping a worker waits (up to 5 seconds) until its process has let
+  takes it off its owner's allowlist and out of its squads (a squad left empty goes), also
+  those the owner's running agent uses. The commands say whether that agent does; if it doesn't
+  confirm it, restart it. The worker's data folder stays. Stopping a worker waits (up to
+  5 seconds) until its process has let
   go of its profile, so the web UI deletes a running worker in one go; one whose process
-  didn't end isn't deleted, and the web UI says so. A worker running outside its owner's
+  didn't end, or whose profile is still in use, isn't deleted, and the web UI says so. A worker running outside its owner's
   agent isn't deleted until it stops. A factory agent's deployment on it ends (the agent
   and its releases stay; see [Agent factory](agent-factory.md)).
 - Work stays private unless shared: a peer reaches only the folders the worker or owner

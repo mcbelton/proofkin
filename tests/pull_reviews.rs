@@ -419,6 +419,15 @@ impl Executor for Reviewer {
                     "already_fixed"
                 }
                 "fix" | "second" | "third" => "fixed",
+                // It edits both modules of the fixture's crate, which has a test in each.
+                "crate" => {
+                    for module in ["a", "b"] {
+                        let path = ctx.workspace.join(format!("src/{module}.rs"));
+                        let text = fs::read_to_string(&path)?;
+                        fs::write(path, format!("{text}\npub fn more() {{}}\n"))?;
+                    }
+                    "fixed"
+                }
                 // Its change breaks the folder's check: the round's checks fail it.
                 "breaks" if attempt == 1 => "fixed",
                 "already" | "stale" | "predates" => "already_fixed",
@@ -1196,6 +1205,40 @@ impl Fixture {
                 git(&clone, &["add", "-f", "--", file]);
             }
         }
+        let has_crate = threads.iter().any(|thread| thread["id"] == "crate");
+        if has_crate {
+            // A crate with a test in each of two modules, which adds its name to `ran.txt`
+            // beside the repositories when it runs.
+            let ran = root.join("ran.txt");
+            let lib = format!(
+                "pub mod a;\npub mod b;\n\n#[cfg(test)]\nfn ran(name: &str) {{\n    \
+                 use std::io::Write;\n    let mut file = std::fs::OpenOptions::new()\n        \
+                 .create(true)\n        .append(true)\n        .open({ran:?})\n        \
+                 .unwrap();\n    file.write_all(name.as_bytes()).unwrap();\n}}\n"
+            );
+            let module = |name: &str| {
+                format!(
+                    "pub fn one() {{}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    \
+                     fn runs() {{\n        crate::ran(\"{name}\\n\");\n    }}\n}}\n"
+                )
+            };
+            fs::create_dir_all(clone.join("src")).unwrap();
+            for (file, text) in [
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                     [workspace]\n"
+                        .to_owned(),
+                ),
+                (".gitignore", "/target\nCargo.lock\n".to_owned()),
+                ("src/lib.rs", lib),
+                ("src/a.rs", module("a")),
+                ("src/b.rs", module("b")),
+            ] {
+                fs::write(clone.join(file), text).unwrap();
+                git(&clone, &["add", "--", file]);
+            }
+        }
         if mode == Mode::NoCiChange {
             fs::write(
                 clone.join("round.test.cjs"),
@@ -1273,6 +1316,15 @@ impl Fixture {
             output: String::new(),
             cost: None,
         });
+        if has_crate {
+            let changed = CheckResult {
+                name: "changed".into(),
+                command: "built-in changed".into(),
+                ..evidence.checks[0].clone()
+            };
+            evidence.checks.push(changed);
+        }
+        let signed_checks = evidence.checks.iter().map(|c| c.name.clone()).collect();
         let evidence = evidence.sign("Signed work", &worker_key);
         wt.note(&signed, &serde_json::to_string(&evidence).unwrap())
             .await
@@ -1295,7 +1347,7 @@ impl Fixture {
             ci_output: OnceLock::new(),
             release_run: Notify::new(),
             time_out: Mutex::default(),
-            checks: Mutex::new(vec![signed_check.to_owned()]),
+            checks: Mutex::new(signed_checks),
             job: Mutex::new(JOB.to_owned()),
             saw_main: Mutex::default(),
             ci_logs: Mutex::default(),
@@ -1336,6 +1388,9 @@ impl Fixture {
                         .into_iter()
                         .map(|name| (name.to_owned(), round_check(root, name)))
                         .collect()
+                } else if has_crate {
+                    let test = ("test".to_owned(), "cargo test".to_owned());
+                    [(CHECK.to_owned(), check.clone()), test].into()
                 } else {
                     [(CHECK.to_owned(), check.clone())].into()
                 };
@@ -1355,6 +1410,11 @@ impl Fixture {
                 .save(&profile.repos_path())
                 .unwrap();
                 worker.shares.set_pull_requests("app", true, false).unwrap();
+                if has_crate {
+                    // The pull request's CI runs the crate's tests.
+                    let ci = ["test".to_owned()];
+                    worker.shares.set_ci_checks("app", &ci).unwrap();
+                }
                 // Its rounds act on the fake GitHub's writers' comments: its owner names them
                 // (#1213).
                 worker
@@ -9604,6 +9664,42 @@ fn a_moved_head_leaves_review_threads_to_people() {
     with_fake_gh("a_moved_head_leaves_review_threads_to_people", async |gh| {
         leaves_reviews_to_people(gh, Mode::MovedHead).await
     });
+}
+
+/// Issue #4668: main moves on in one of the two files a review round edits, before its push.
+/// Check changed passed on the round's work, so on the merge it runs only the test of the file
+/// the merge changed, not both again: the pull request's CI runs the tests.
+#[test]
+fn a_round_that_merges_its_base_after_changed_passed_checks_only_what_the_merge_changed() {
+    with_fake_gh(
+        "a_round_that_merges_its_base_after_changed_passed_checks_only_what_the_merge_changed",
+        async |gh| {
+            let threads = vec![thread("crate", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::HoldForStatus, threads).await;
+            let run = f.start();
+            wait_for("the review model", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let a = fs::read_to_string(f.clone.join("src/a.rs")).unwrap();
+            let main = f.advance_main("src/a.rs", &format!("//! Module a.\n\n{a}"));
+            f.reviewer.release_run.notify_one();
+            wait_for("the review summary", || !f.summaries().is_empty()).await;
+            let merged = git(&f.clone, &["fetch", "-q", "origin", BRANCH]);
+            assert_eq!(merged, "");
+            git(
+                &f.clone,
+                &["merge-base", "--is-ancestor", &main, "FETCH_HEAD"],
+            );
+            let ran = fs::read_to_string(f.dir.path().join("ran.txt")).unwrap();
+            let mut ran: Vec<&str> = ran.lines().collect();
+            // The first two run at the same time.
+            ran[..2].sort_unstable();
+            assert_eq!(ran, ["a", "b", "a"]);
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
 }
 
 /// Two merges of main land while the model works, and another right before the round's push: the

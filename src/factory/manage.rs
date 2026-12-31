@@ -349,6 +349,15 @@ fn deploy_as_asked(
     })
 }
 
+/// Has the running agents of `profile`'s `workers`, which a release was just placed on, use what
+/// it lets their owner do there, and says which have to be restarted for that.
+async fn print_restarts(profile: &Profile, workers: &[String]) {
+    let names = workers.iter().map(String::as_str).collect();
+    for note in crate::workers::restart_notes(profile, &names).await {
+        println!("{note}");
+    }
+}
+
 /// Deploys agent `name` (its active release, or `version`) as a digital worker. With
 /// `start`, its worker starts here and runs its canary (unless `no_canary`); then it starts
 /// with your agent.
@@ -397,6 +406,7 @@ pub async fn deploy(
                 ", and runs its canary first"
             }
         );
+        print_restarts(profile, &[placed.record.worker]).await;
         return Ok(());
     }
     let (host, _instance) = host(profile, &format!("deploy {name}"), bridge).await?;
@@ -421,8 +431,9 @@ pub async fn deploy(
             placed.record.version,
             placed.record.folders.join(", ")
         );
+        print_restarts(profile, std::slice::from_ref(&worker)).await;
         if no_canary {
-            host.supervisor.start(&worker)?;
+            host.supervisor.start(&worker).await?;
             println!("{worker} takes work; it starts with your agent from now on");
             return Ok(());
         }
@@ -491,7 +502,7 @@ fn print_deployment(d: &crate::factory::store::DeploymentRecord) {
 }
 
 /// Makes an earlier release active on every deployment of `name`.
-pub fn rollback(profile: &Profile, name: &str, to: Option<&str>, reason: &str) -> Result<()> {
+pub async fn rollback(profile: &Profile, name: &str, to: Option<&str>, reason: &str) -> Result<()> {
     let (state, workers) = deploy::rollback(profile, name, to, reason, &profile.name)?;
     println!(
         "{name}: {} is active{}",
@@ -506,6 +517,7 @@ pub fn rollback(profile: &Profile, name: &str, to: Option<&str>, reason: &str) -
             )
         }
     );
+    print_restarts(profile, &workers).await;
     Ok(())
 }
 

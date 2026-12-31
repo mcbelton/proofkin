@@ -31,7 +31,9 @@ use crate::shares::ShareInfo;
 
 /// What the page shows of linked repository `repo`'s development lessons, as web UI `s`'s
 /// agent sees them: while lessons are on and it has an open lessons pull request, each
-/// connected peer that might repair it, with the first condition it misses (#2854).
+/// connected peer that might repair it, with the first condition it misses (#2854). When the
+/// attempts to make room in its development skill failed, how many in a row, why the last did
+/// and when the next may start (#4732).
 fn shown(s: &AppState, profile: &Profile, repo: &Repo) -> Result<Json<Value>, ApiError> {
     let listing = repo_lessons::listing(profile, repo).map_err(|e| internal(format!("{e:#}")))?;
     let workers = listing
@@ -573,6 +575,15 @@ pub(super) struct Schedule {
     looks: Mutex<HashMap<String, Look>>,
     /// Repositories whose draft tend runs: the next draft tick doesn't queue another.
     drafting: Mutex<HashSet<String>>,
+    /// The last look at what own peers say of each repository's compaction (#4732): what it
+    /// was, when, and whether it still runs.
+    named: Mutex<HashMap<String, Named>>,
+}
+
+struct Named {
+    due: String,
+    at: DateTime<Utc>,
+    running: bool,
 }
 
 struct Look {
@@ -601,6 +612,7 @@ impl Schedule {
             wake: Arc::new(Notify::new()),
             looks: Mutex::default(),
             drafting: Mutex::default(),
+            named: Mutex::default(),
         }
     }
 
@@ -642,6 +654,30 @@ impl Schedule {
 
     fn draft_done(&self, repo: &Repo) {
         self.drafting.lock().unwrap().remove(&repo.name);
+    }
+
+    /// Reserves a look at what own peers say of `repo`'s compaction, `due`: false while an
+    /// earlier one runs, or if it said the same less than a pull request's timed look ago.
+    fn start_named(&self, repo: &Repo, due: String, now: DateTime<Utc>) -> bool {
+        let mut named = self.named.lock().unwrap();
+        if (named.get(&repo.name))
+            .is_some_and(|last| last.running || (last.due == due && now < last.at + self.pull))
+        {
+            return false;
+        }
+        let look = Named {
+            due,
+            at: now,
+            running: true,
+        };
+        named.insert(repo.name.clone(), look);
+        true
+    }
+
+    fn named_done(&self, repo: &Repo) {
+        if let Some(last) = self.named.lock().unwrap().get_mut(&repo.name) {
+            last.running = false;
+        }
     }
 
     /// An approval or a returning repair worker needs a fresh look even if one is running.
@@ -747,7 +783,29 @@ fn refresh(s: &AppState, draft: bool) -> anyhow::Result<()> {
     let repos = RepoStore::load(&profile.repos_path())?;
     let mut open = HashSet::new();
     let now = crate::runs::unix_now();
+    let workers = agent_workers(s);
+    if let Err(error) = repo_lessons::end_unlinked(&profile, &workers, now) {
+        eprintln!("couldn't end the lessons repairs of unlinked repositories: {error:#}");
+    }
     for repo in repos.repos {
+        if let Err(error) = repo_lessons::drop_untended(&profile, &repo, &workers) {
+            eprintln!(
+                "{}: couldn't drop a lessons compaction it doesn't follow: {error:#}",
+                repo.slug
+            );
+        }
+        // Whether or not this agent tends the repository: an own peer opened its compaction.
+        if let Ok(Some(due)) = repo_lessons::takeover_due(&profile, &repo, &workers)
+            && s.lessons.start_named(&repo, due, Utc::now())
+        {
+            let (s, repo) = (s.clone(), repo.clone());
+            tokio::spawn(async move {
+                tend_named(&s, &repo).await;
+                s.lessons.named_done(&repo);
+                // What peers said meanwhile, and the timed looks of one it took over.
+                repo_lessons::pulls_changed(&s.info.profile.dir);
+            });
+        }
         match repo_lessons::scheduled(&profile, &repo, now) {
             Ok((Some(pull), _)) => {
                 open.insert(repo.name.clone());
@@ -828,13 +886,27 @@ pub(super) fn watch(shared: &AppState) {
 }
 
 async fn tend(s: &AppState, repo: &Repo, number: Option<u64>) {
-    let by = By {
+    let (by, profile, workers) = (boss_of(s), s.profile_now(), agent_workers(s));
+    let tended = repo_lessons::tend_scheduled(&profile, repo, &by, &workers, number).await;
+    say_tended(s, repo, tended);
+}
+
+/// Follows what own peers say of `repo`'s compaction (#4732).
+async fn tend_named(s: &AppState, repo: &Repo) {
+    let (by, profile, workers) = (boss_of(s), s.profile_now(), agent_workers(s));
+    let tended = repo_lessons::tend_named(&profile, repo, &by, &workers).await;
+    say_tended(s, repo, tended);
+}
+
+fn boss_of(s: &AppState) -> By {
+    By {
         name: s.agent.name().to_owned(),
         id: s.agent.id().to_string(),
-    };
-    let profile = s.profile_now();
-    let workers = agent_workers(s);
-    match repo_lessons::tend_scheduled(&profile, repo, &by, &workers, number).await {
+    }
+}
+
+fn say_tended(s: &AppState, repo: &Repo, tended: anyhow::Result<Vec<String>>) {
+    match tended {
         Ok(said) => {
             for line in said {
                 s.system("info", line);
@@ -1046,6 +1118,10 @@ impl repo_lessons::Workers for AgentWorkers {
         self.agent.release_kept_repairs(&[task]);
     }
 
+    fn opened(&self) -> Vec<repo_lessons::Opened> {
+        self.agent.lessons_opened()
+    }
+
     fn reserve(&self) -> u64 {
         self.agent.new_task_id()
     }
@@ -1246,6 +1322,22 @@ mod tests {
         assert!(schedule.start_draft(&other));
         schedule.draft_done(&app());
         assert!(schedule.start_draft(&app()));
+    }
+
+    /// #4732: what a peer says of a compaction is looked at once when it changes, never twice at
+    /// a time, and the same word again only at the pull request's next timed look.
+    #[test]
+    fn a_peers_new_word_is_looked_at_once_and_the_same_word_waits_for_the_timed_look() {
+        let schedule = Schedule::with_settings(|_| None);
+        let now = Utc::now();
+        let start = |due: &str, at| schedule.start_named(&app(), due.into(), at);
+        assert!(start("a", now));
+        assert!(!start("b", now));
+        schedule.named_done(&app());
+        assert!(!start("a", now));
+        assert!(start("b", now));
+        schedule.named_done(&app());
+        assert!(start("b", now + schedule.pull));
     }
 
     #[tokio::test]

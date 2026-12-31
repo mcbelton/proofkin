@@ -1,0 +1,43 @@
+{
+  "claims": [
+    {
+      "id": "WORKERS-STOP-REACHES-LATE-PROCESSES-4663",
+      "area": "digital workers",
+      "claim": "Once the stop of a digital worker has returned, no process of the run it stopped runs the worker: one that is still being started, or that waits to replace the worker's own for an upgrade, finds that its run may not use the profile any more, though its input is still open. A later run isn't touched. A stop ends only a replacement that is part of its own run, never an agent that someone else started with the profile (issue #4663).",
+      "tests": [
+        "workers::a_process_of_a_stopped_run_that_comes_late_never_runs_the_worker",
+        "lib::workers::a_stop_takes_back_its_own_runs_leave_to_use_the_profile",
+        "lib::workers::a_stop_ends_only_a_replacement_that_is_part_of_its_own_run"
+      ]
+    },
+    {
+      "id": "WORKERS-STUCK-PARTS-DONT-SPREAD-4663",
+      "area": "digital workers",
+      "claim": "What is stuck in one part of a digital worker's start or stop doesn't hold up the rest. A stop doesn't itself wait for the peers, which may be locked, before it ends the worker's process. A start that is stuck doesn't block the owner's agent, is waited for only so long, and can be stopped. A start that is asked for once the owner's agent stops, fails and starts nothing. A pause or resume that timed out never reaches the worker later, and the request to quit after it still does. A look at the lock of a worker's profile that is stuck holds up neither its stop, which gives up in time, nor any other. A program that ends processes, such as taskkill, is waited for only so long once it was ended itself (issue #4663).",
+      "tests": [
+        "lib::workers::a_stop_ends_the_workers_process_though_the_peers_are_locked",
+        "lib::workers::a_start_that_is_stuck_is_waited_for_only_so_long_and_can_be_stopped",
+        "lib::workers::a_start_once_the_owners_agent_stops_fails_and_starts_nothing",
+        "lib::workers::a_line_its_asker_gave_up_on_never_reaches_the_worker_and_quit_still_does",
+        "lib::workers::a_look_at_the_lock_that_is_stuck_holds_up_neither_its_stop_nor_others",
+        "lib::evidence::a_program_that_outlasts_its_end_is_waited_for_only_so_long"
+      ]
+    },
+    {
+      "id": "PROFILE-OLD-KEY-NOT-COPIED-AFTER-DELETION-4663",
+      "area": "digital workers",
+      "claim": "An identity key kept under an older keyring service is copied to the current one only under the lock that the profile's deletion holds: a look at a digital worker while it is deleted doesn't bring its key back for the next one of its name (issue #4663).",
+      "tests": [
+        "home_identity::a_key_under_an_older_service_isnt_copied_while_its_profile_is_deleted"
+      ]
+    },
+    {
+      "id": "PROFILE-DELETION-FAILS-WHOLE-4663",
+      "area": "digital workers",
+      "claim": "The deletion of a profile that can't get the lock of its identity deletes none of the profile's sign-ins and secrets (issue #4663).",
+      "tests": [
+        "lib::profile::a_profile_whose_identity_is_locked_keeps_its_secrets_when_its_deletion_fails"
+      ]
+    }
+  ]
+}

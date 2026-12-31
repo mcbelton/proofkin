@@ -75,6 +75,18 @@ section is the source.
   lessons and names each merged or dropped lesson with why. It needs your approval,
   the repository's `pr_labels` and CI, as lessons do, and closing it without merging declines
   it ([the compaction](skills.md#the-boss-offers-a-compaction-of-the-development-skill)).
+- **Your own peer's word says who opened a compaction, never that it is good**
+  ([#4732](https://github.com/mcbelton/proofkin/issues/4732)). The boss takes over an open
+  compaction only on the word of a connected peer that is
+  [your own](internet-p2p.md#your-own-peers), sent over their authenticated connection. That
+  word replaces only the boss's own record of having opened it: the commit still has to pass the
+  checks of **Follow it**, again whenever it changes, and the merge still needs your approval.
+  The word of another person's peer and any text on GitHub count for nothing. The row names the
+  peer and says that this is on its word
+  ([taking over a compaction](skills.md#the-boss-takes-over-its-own-peers-compaction)). A
+  connected boss's word that it tends a repository only makes its worker draft no compaction for
+  it; the worker still proposes its own waiting lessons
+  ([which agent tends a repository's lessons](skills.md#which-agent-tends-a-repositorys-lessons)).
 - **A peer that isn't yours repairs only after you confirm**
   ([#2889](https://github.com/mcbelton/proofkin/issues/2889),
   [#2854](https://github.com/mcbelton/proofkin/issues/2854),
