@@ -63,6 +63,70 @@ fn a_backtrace_in_a_test_names_its_file_and_line() {
     );
 }
 
+/// Issue #4914: no build of this repository downloads the Copilot runtime, because
+/// .cargo/config.toml tells copilot-sdk's build script to skip it. What that script printed is
+/// compiled into the SDK this test links: only a build that fetched the runtime looks for it in
+/// `COPILOT_CLI_EXTRACT_DIR`. So a child process of this test puts a runtime there, and the SDK
+/// must not find it. That reads no file of the target folder, where older builds leave theirs
+/// and which the CI jobs that run the tests from an archive don't have.
+#[test]
+fn no_build_of_this_repository_downloads_the_copilot_runtime() {
+    const CHILD: &str = "PROOFKIN_TEST_SDK_RUNTIME_LOOKUP";
+    if std::env::var_os(CHILD).is_some() {
+        let process = copilot_sdk::SpawnedProcessOptions::new();
+        let options = copilot_sdk::ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+            .with_runtime(copilot_sdk::RuntimeConnection::SpawnedStdio(process));
+        let started = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(copilot_sdk::Client::start(options));
+        let Err(error) = started else {
+            panic!("the SDK started a runtime that isn't one");
+        };
+        assert!(
+            matches!(error.kind(), copilot_sdk::ErrorKind::BinaryNotFound { .. }),
+            "copilot-sdk was built with the runtime its build script downloads: {error}"
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let wrapper = format!("copilot-runtime{}", std::env::consts::EXE_SUFFIX);
+    for file in [wrapper.as_str(), "runtime.node"] {
+        std::fs::write(dir.path().join(file), "not a runtime").unwrap();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "no_build_of_this_repository_downloads_the_copilot_runtime",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("COPILOT_CLI_EXTRACT_DIR", dir.path())
+        .env_remove("COPILOT_CLI_PATH")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Every build gets the setting from the repository, not from its own environment.
+    let config = repo_file(".cargo/config.toml").replace("\r\n", "\n");
+    let (_, env) = config
+        .split_once("\n[env]\n")
+        .expect("an [env] table in .cargo/config.toml");
+    assert!(
+        env.lines()
+            .take_while(|line| !line.starts_with('['))
+            .any(|line| line == "COPILOT_SKIP_CLI_DOWNLOAD = \"1\""),
+        "{config}"
+    );
+}
+
 #[test]
 fn the_troubleshooting_guide_sets_up_a_faster_windows_worker_and_says_how_to_measure() {
     let guide = repo_file("docs/troubleshooting.md").replace("\r\n", "\n");

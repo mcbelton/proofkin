@@ -4,3 +4,12 @@
 # builds on a Windows worker" in docs/troubleshooting.md).
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Keep copilot-sdk's build script from downloading a Copilot runtime (any value does). Proofkin
+# never uses it: it always starts the Copilot CLI it found itself (COPILOT_CLI_PATH, else
+# `copilot` on PATH). A model's shell has neither the network to download it nor the user's
+# cache folder it is kept in. Set here, for every build, and not in some builds' environment:
+# Cargo reruns the script when the value changes, so builds inside and outside the sandbox
+# would keep rebuilding the crate for each other.
+[env]
+COPILOT_SKIP_CLI_DOWNLOAD = "1"

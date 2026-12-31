@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "NO-RUNTIME-DOWNLOAD-4914-1",
+      "area": "evidence",
+      "claim": "No build of this repository downloads the Copilot runtime: .cargo/config.toml sets COPILOT_SKIP_CLI_DOWNLOAD for copilot-sdk's build script, so the SDK built here has no runtime of its own to look for and doesn't find one put where a downloaded one would be (issue #4914).",
+      "tests": [
+        "build_profiles::no_build_of_this_repository_downloads_the_copilot_runtime"
+      ]
+    },
+    {
+      "id": "NO-RUNTIME-DOWNLOAD-4914-2",
+      "area": "evidence",
+      "claim": "Without a Copilot CLI (no COPILOT_CLI_PATH and no copilot on PATH), finding it and starting a client both fail with \"Copilot CLI not found; install it or set COPILOT_CLI_PATH\", even where there is a runtime the SDK could have downloaded (issue #4914).",
+      "tests": [
+        "lib::llm::copilot::cli::without_a_copilot_cli_a_start_says_so_and_how_to_get_one"
+      ]
+    }
+  ]
+}
