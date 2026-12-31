@@ -1042,7 +1042,7 @@ impl Follow<'_> {
         let Some(repair) = &pull.repair else {
             return Ok(false);
         };
-        let running = matches!(repair.state, RepairState::Assigned | RepairState::Running);
+        let running = repair.runs();
         let by_round = match repair.state {
             RepairState::Assigned | RepairState::Running => true,
             RepairState::Ended | RepairState::Waiting => repair.head == pull.commit,

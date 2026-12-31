@@ -2239,6 +2239,7 @@ impl Tended {
         let mut compactions = Vec::new();
         let mut ending = false;
         let repos = repos.unwrap_or_default().repos;
+        let told = self.compactions.as_deref().unwrap_or_default();
         for repo in &repos {
             match Store::read(&profile.dir, repo) {
                 Ok(store) => {
@@ -2256,15 +2257,24 @@ impl Tended {
         if read {
             match takeover::unlinked(profile, &repos) {
                 Ok(unlinked) => {
-                    for repo in unlinked {
+                    // A repair round may still run there: the boss follows it until its file
+                    // can be read and says otherwise.
+                    let kept = |known: &&Known| known.taken_over_in(&unlinked.unreadable);
+                    compactions.extend(told.iter().filter(kept).cloned());
+                    for repo in unlinked.repos {
                         // Before its file is read: a look that just ended may have sent a round.
                         let turn = proposals::try_tending(profile, &repo);
                         let looking = turn.is_none();
                         ending |= looking;
                         match Store::read(&profile.dir, &repo) {
-                            Ok(store) => {
-                                compactions.extend(Known::of(&repo, false, &store, looking));
-                            }
+                            Ok(store) => match Known::of(&repo, false, &store, looking) {
+                                Some(known) => compactions.push(known),
+                                None if looking => {}
+                                None => {
+                                    let released = takeover::release(profile, &repo, &store, told);
+                                    read &= released.is_ok();
+                                }
+                            },
                             Err(_) => read = false,
                         }
                     }

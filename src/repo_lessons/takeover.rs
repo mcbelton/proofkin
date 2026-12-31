@@ -21,8 +21,10 @@
 //! goes on waiting: the boss may still act on GitHub, also once it is no longer marked as its
 //! owner's own there. Its owner may then have the peer go on ([`LeftTo::disowned`]). A boss whose
 //! lessons are turned off, or whose repository is unlinked, starts nothing more on it
-//! ([`withdrawn`]) and says that it follows it until its look and its repair round ended. So does
-//! one that no longer marks the peer as its owner's own.
+//! ([`withdrawn`]) and says that it follows it until its look and its repair round ended, also a
+//! round of a repair it stopped ([`Repair::unfinished`]). So does one that no longer marks the
+//! peer as its owner's own. With lessons on or the repository linked again, it acts on it only
+//! once the peer left it again.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -36,9 +38,7 @@ use super::compaction::{self, At, REVIEW, Whose};
 use super::merge::{RECHECK, short};
 use super::proposals::{By, audit, try_tending};
 use super::repair::{self, Workers};
-use super::{
-    DIR, Following, Github, LessonsPull, Repair, RepairState, Store, development_skill, line,
-};
+use super::{DIR, Following, Github, LessonsPull, Repair, Store, development_skill, line};
 use crate::Profile;
 use crate::github::{Repo, RepoStore};
 use crate::protocol::LessonsCompaction;
@@ -162,9 +162,7 @@ enum Due {
 
 impl LessonsPull {
     pub(super) fn repair_runs(&self) -> bool {
-        self.repair
-            .as_ref()
-            .is_some_and(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
+        self.repair.as_ref().is_some_and(Repair::runs)
     }
 
     /// Whether another of its owner's agents may act on it, so that this one only waits: the
@@ -210,14 +208,24 @@ pub(super) fn end_round(
     }
 }
 
+/// What the saved lessons say of repositories that aren't linked any more.
+#[derive(Default)]
+pub(super) struct Unlinked {
+    /// Those with a compaction the boss took over, as far as their file names them: without
+    /// their clone.
+    pub(super) repos: Vec<Repo>,
+    /// The folder names of the files that can't be parsed: what they say isn't known.
+    pub(super) unreadable: Vec<String>,
+}
+
 /// The repositories not among the `linked` ones of `profile` any more whose saved lessons have a
-/// compaction the boss took over, as far as that file names them: without their clone.
-pub(super) fn unlinked(profile: &Profile, linked: &[Repo]) -> Result<Vec<Repo>> {
+/// compaction the boss took over.
+pub(super) fn unlinked(profile: &Profile, linked: &[Repo]) -> Result<Unlinked> {
+    let mut unlinked = Unlinked::default();
     let entries = match std::fs::read_dir(profile.dir.join(DIR)) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(unlinked),
         entries => entries?,
     };
-    let mut repos = Vec::new();
     for entry in entries {
         let path = entry?.path();
         let name = path.file_stem().and_then(|name| name.to_str());
@@ -230,6 +238,7 @@ pub(super) fn unlinked(profile: &Profile, linked: &[Repo]) -> Result<Vec<Repo>> 
         };
         // One that can't be parsed stays so: it must not hold back what peers are told of others.
         let Ok(store) = serde_json::from_slice::<Store>(&saved) else {
+            unlinked.unreadable.push(name.to_owned());
             continue;
         };
         let taken = (store.pull.as_ref()).is_some_and(|pull| pull.opened_by.is_some());
@@ -238,7 +247,7 @@ pub(super) fn unlinked(profile: &Profile, linked: &[Repo]) -> Result<Vec<Repo>> 
             && taken
             && !linked.iter().any(is_linked)
         {
-            repos.push(Repo {
+            unlinked.repos.push(Repo {
                 name: name.to_owned(),
                 slug: slug.to_owned(),
                 host: host.to_owned(),
@@ -247,14 +256,37 @@ pub(super) fn unlinked(profile: &Profile, linked: &[Repo]) -> Result<Vec<Repo>> 
             });
         }
     }
-    Ok(repos)
+    Ok(unlinked)
+}
+
+/// Has the peer that opened the compaction the boss took over in `repo`, which isn't linked any
+/// more, leave it once more before the boss acts on it again, should `repo` be linked again: its
+/// peers are told next that the boss no longer follows it. Only if the peer may have left it: it
+/// did, or was told that the boss followed it, as `told` says. The caller has `repo`'s tending
+/// turn, so no look acts on it.
+pub(super) fn release(profile: &Profile, repo: &Repo, store: &Store, told: &[Known]) -> Result<()> {
+    let Some(peer) = store.pull.as_ref().and_then(|pull| pull.opened_by.as_ref()) else {
+        return Ok(());
+    };
+    if !peer.left
+        && !told
+            .iter()
+            .any(|known| known.opened_by.as_ref() == Some(peer))
+    {
+        return Ok(());
+    }
+    Store::update(&profile.dir, repo, |store| {
+        if let Some(peer) = (store.pull.as_mut()).and_then(|pull| pull.opened_by.as_mut()) {
+            peer.again();
+        }
+    })
 }
 
 /// Goes on with the repair rounds that the boss sent before it restarted on compactions it took
 /// over in repositories unlinked since, only to learn when they end: no look tends those.
 pub(crate) fn end_unlinked(profile: &Profile, workers: &dyn Workers, now: u64) -> Result<()> {
     let linked = RepoStore::load(&profile.repos_path())?.repos;
-    for repo in unlinked(profile, &linked)? {
+    for repo in unlinked(profile, &linked)?.repos {
         if let Some(_one) = try_tending(profile, &repo) {
             let store = Store::read(&profile.dir, &repo)?;
             end_round(profile, &repo, false, &store, Some(workers), now)?;
@@ -635,6 +667,8 @@ fn edit(
 /// A compaction this agent follows, as it tells its peers of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Known {
+    /// The folder name its repository's saved lessons are kept under.
+    folder: String,
     said: LessonsCompaction,
     opened_by: Option<OpenedBy>,
     left_to: Option<LeftTo>,
@@ -652,6 +686,7 @@ impl Known {
         let pull = (store.pull.as_ref()).filter(|pull| tends || acts(pull))?;
         // One its owner asked this agent to follow isn't one it can say it opened.
         (pull.compaction && !pull.foreign_compaction() && !pull.on_ask).then(|| Self {
+            folder: repo.name.clone(),
             said: LessonsCompaction {
                 host: repo.host.clone(),
                 repository: repo.slug.clone(),
@@ -662,6 +697,11 @@ impl Known {
             opened_by: pull.opened_by.clone(),
             left_to: pull.left_to.clone(),
         })
+    }
+
+    /// Whether the boss took it over, in the repository of one of `folders`.
+    pub(super) fn taken_over_in(&self, folders: &[String]) -> bool {
+        self.opened_by.is_some() && folders.contains(&self.folder)
     }
 
     /// Whether this agent opened it, rather than took it over.

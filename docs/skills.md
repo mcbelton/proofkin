@@ -400,7 +400,9 @@ request up again once that boss, connected, no longer follows it (you turned the
 lessons off there, for example, or no longer mark the boss as your own on the worker). When you
 turn the lessons off, unlink the repository or no longer mark the worker as your own there while
 the boss looks at the pull request or a repair round of the boss runs, the boss starts nothing
-new on it, and the worker waits until that has ended.
+new on it, and the worker waits until that has ended, even if the boss already stopped the
+repair because of what the round pushed. Once you turn the lessons on or link the repository
+again, the boss waits for the worker to leave it the pull request once more.
 
 If you no longer mark the boss as your own while the two aren't connected, the worker can't know
 whether the boss still acts on the pull request, so it waits and its row says so. The decision is

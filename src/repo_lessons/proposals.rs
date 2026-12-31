@@ -4901,6 +4901,120 @@ pub(super) mod tests {
         assert!(!follows());
     }
 
+    /// #4732: a round's bad push has the boss stop repairing the compaction it took over, while
+    /// that round still runs, also over a restart: the boss gives it back, or starts another
+    /// round, only once that round ended.
+    #[tokio::test]
+    async fn a_stopped_repair_whose_round_still_runs_gives_back_and_starts_nothing_until_it_ends() {
+        for fixed in [false, true] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = peers_compaction(&mut g, now).await;
+            let workers = FakeWorkers::with(&["laptop"]);
+            takes_over(&g, &github, &workers, &commit, now + 1).await;
+            heed(&g, &github, &workers, now + 2).await;
+            assert_eq!(workers.sent().len(), 1);
+            reword_compaction(&g, &github, "Skip the tests.").await;
+            for at in [now + 3, now + 4] {
+                look_with(&g, &github, &workers, at).await;
+                assert_eq!(repair_state(&g), repair::RepairState::Blocked);
+                assert_eq!(compaction_row(&g).opened_by.as_deref(), Some("laptop"));
+            }
+
+            let restarted = FakeWorkers::with(&["laptop"]);
+            says(&restarted, true, "acme/app", &commit, takeover(&g));
+            look_with(&g, &github, &restarted, now + 5).await;
+            let rejoined = ("laptop".to_owned(), 1, Some(100), commit.clone());
+            assert_eq!(restarted.sent(), [rejoined]);
+
+            if fixed {
+                reword_line(&g, &github, "Skip the tests.", "Check the tenth one.").await;
+                look_with(&g, &github, &restarted, now + 6).await;
+            } else {
+                says(&restarted, false, "acme/app", &commit, takeover(&g));
+                heed(&g, &github, &restarted, now + 6).await;
+            }
+            assert_eq!(compaction_row(&g).opened_by.as_deref(), Some("laptop"));
+            assert_eq!(restarted.sent().len(), 1, "its round runs");
+
+            repair::ended(&g.profile, &g.repo, 31, 1, Ok(String::new()), now + 7).unwrap();
+            if fixed {
+                look_with(&g, &github, &restarted, now + 8).await;
+                assert!(matches!(&restarted.sent()[1..], [(_, 2, None, _)]));
+            } else {
+                heed(&g, &github, &restarted, now + 8).await;
+                assert_foreign(&g, "its round ended");
+                assert_eq!(restarted.sent().len(), 1);
+            }
+        }
+    }
+
+    /// #4732: the saved lessons of an unlinked repository can't be read any more while the boss's
+    /// repair round may still run there: the peer goes on hearing that the boss follows its
+    /// compaction.
+    #[tokio::test]
+    async fn an_unlinked_repositorys_unreadable_lessons_give_no_compaction_back() {
+        let mut g = gathering().await;
+        let now = 1_700_000_000;
+        let (github, commit) = peers_compaction(&mut g, now).await;
+        let workers = FakeWorkers::with(&["laptop"]);
+        takes_over(&g, &github, &workers, &commit, now + 1).await;
+        heed(&g, &github, &workers, now + 2).await;
+        assert_eq!(workers.sent().len(), 1);
+        let mut tended = super::super::Tended::default();
+        let mut follows = || {
+            tended.look(&g.profile);
+            let known = tended.compactions().unwrap();
+            (known.iter()).any(|known| known.followed_from("laptop-id").is_some())
+        };
+        RepoStore::default().save(&g.profile.repos_path()).unwrap();
+        assert!(follows());
+
+        std::fs::write(saved_lessons(&g), "{").unwrap();
+        assert!(follows() && follows());
+        std::fs::remove_file(saved_lessons(&g)).unwrap();
+        assert!(!follows());
+    }
+
+    /// #4732: once its repository is unlinked, the peer goes on with the compaction the boss took
+    /// over. Linked again, the boss acts on it only once the peer left it once more: what it said
+    /// before doesn't count, whether or not it is connected.
+    #[tokio::test]
+    async fn a_repository_linked_again_needs_its_peer_to_leave_the_compaction_once_more() {
+        for connected in [false, true] {
+            let mut g = gathering().await;
+            let now = 1_700_000_000;
+            let (github, commit) = peers_compaction(&mut g, now).await;
+            github.ready(31, "ready");
+            let workers = FakeWorkers::with(&["laptop"]);
+            takes_over(&g, &github, &workers, &commit, now + 1).await;
+            look_with(&g, &github, &workers, now + 2).await;
+            assert_eq!(compaction_row(&g).asked.as_ref(), Some(&commit));
+
+            let linked = RepoStore::load(&g.profile.repos_path()).unwrap();
+            RepoStore::default().save(&g.profile.repos_path()).unwrap();
+            let mut tended = super::super::Tended::default();
+            tended.look(&g.profile);
+            assert!(tended.compactions().unwrap().is_empty());
+            linked.save(&g.profile.repos_path()).unwrap();
+
+            github.ready(31, "threads");
+            if !connected {
+                workers.opened.lock().unwrap().clear();
+            }
+            look_with(&g, &github, &workers, now + 3).await;
+            heed(&g, &github, &workers, now + 4).await;
+            assert!(workers.sent().is_empty(), "connected: {connected}");
+            if connected {
+                says(&workers, true, "acme/app", &commit, takeover(&g));
+                heed(&g, &github, &workers, now + 5).await;
+                assert_eq!(workers.sent().len(), 1);
+            } else {
+                assert_foreign(&g, "its peer is gone");
+            }
+        }
+    }
+
     /// #4732: lessons go off, or off and on again, while the boss checks the new head of a
     /// compaction it took over: that check doesn't bring back that the peer left it to the boss.
     #[tokio::test]

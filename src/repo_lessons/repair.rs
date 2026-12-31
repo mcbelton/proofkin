@@ -297,6 +297,10 @@ pub struct Repair {
     /// [`round`](Self::round) counts only those before it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub idle: bool,
+    /// The boss stopped repairing a compaction while its round still ran: that round's worker
+    /// may still push until the round ends, so no other agent may act on it before (#4732).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished: bool,
     /// When its state last changed (Unix seconds).
     pub at_unix: u64,
 }
@@ -724,9 +728,13 @@ fn kept(r: &mut Repair, rejoinable: &[Worker], peers: &[Candidate], now: u64) ->
             return Kept::Away;
         }
     }
+    r.away_unix = 0;
+    if r.unfinished {
+        r.unfinished = false;
+        return Kept::Gone;
+    }
     r.state = RepairState::Ended;
     r.progress = Some(format!("{} isn't connected to go on with it", r.worker));
-    r.away_unix = 0;
     r.at_unix = now;
     Kept::Gone
 }
@@ -749,8 +757,13 @@ fn decide(
     let reason = needs.why();
     if let Some(r) = repair.as_mut() {
         let pushed = r.head != needs.head;
-        if r.state == RepairState::Blocked && (pushed || asked.is_some()) && r.round < MAX_ROUNDS {
-            // Someone else pushed, or its owner asks for a round: the boss tries again.
+        if r.state == RepairState::Blocked
+            && !r.unfinished
+            && (pushed || asked.is_some())
+            && r.round < MAX_ROUNDS
+        {
+            // Someone else pushed, or its owner asks for a round: the boss tries again, once the
+            // round before ended.
             *r = Repair {
                 head: needs.head.clone(),
                 tries: 0,
@@ -962,6 +975,7 @@ fn start(
         last_refusal,
         asked,
         idle: false,
+        unfinished: false,
         at_unix: now,
     });
     Next::Send {
@@ -1077,7 +1091,7 @@ pub(super) fn needed(
         let waited = |repair: &Option<Repair>| {
             repair
                 .as_ref()
-                .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
+                .filter(|r| r.runs())
                 .map(|r| r.task)
                 .filter(|&task| task != 0 && !workers.live(task))
         };
@@ -1178,10 +1192,10 @@ pub(super) fn needed(
         };
         let starts = matches!(&send, Some((.., rejoin)) if !rejoin);
         // A round that goes on compares with the commit it started from.
-        let settled = open.repair.as_ref().is_some_and(|r| {
-            r.head == needs.head
-                && (starts || !matches!(r.state, RepairState::Assigned | RepairState::Running))
-        });
+        let settled = open
+            .repair
+            .as_ref()
+            .is_some_and(|r| r.head == needs.head && (starts || !r.runs()));
         if let Some(checked) = checked.filter(|_| settled) {
             // The round before may have pushed this head and ended while the boss looked, or
             // been lost: saved with what the repair does next, or the next look would take the
@@ -1199,11 +1213,7 @@ pub(super) fn needed(
         }
         // Computed after a refused ask put its repair back as it was, as it then lets go of
         // nothing.
-        let after = open
-            .repair
-            .as_ref()
-            .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
-            .map(|r| r.task);
+        let after = open.repair.as_ref().filter(|r| r.runs()).map(|r| r.task);
         let released = kept_before.filter(|&task| after != Some(task));
         Some((send, told, answer, released, open.clone()))
     })?;
@@ -1251,8 +1261,7 @@ pub(super) fn recover(
     let kept_round = |repair: &Option<Repair>| {
         repair
             .as_ref()
-            .filter(|r| matches!(r.state, RepairState::Assigned | RepairState::Running))
-            .filter(|r| !workers.live(r.task))
+            .filter(|r| r.runs() && !workers.live(r.task))
             .map(|r| (r.task, r.round))
     };
     let Some((task, round)) = kept_round(&pull.repair) else {
@@ -1405,7 +1414,11 @@ pub fn ended(
     now: u64,
 ) -> Result<()> {
     on_round(profile, repo, number, round, |r| {
-        if matches!(r.state, RepairState::Assigned | RepairState::Running) {
+        if r.unfinished {
+            // The boss stopped repairing it before: why stays its blocker.
+            r.unfinished = false;
+            r.away_unix = 0;
+        } else if matches!(r.state, RepairState::Assigned | RepairState::Running) {
             r.state = RepairState::Ended;
             r.away_unix = 0;
             r.at_unix = now;
@@ -1479,7 +1492,8 @@ pub fn ended(
 
 /// Stops lessons pull request `number`'s repair because of `why`, if it has one: the boss
 /// leaves it to its owner. A round of it sent before this process restarted, which `workers`
-/// named to its worker to keep (#2848), is let go of.
+/// named to its worker to keep (#2848), is let go of. A compaction's round goes on to its end
+/// instead ([`Repair::unfinished`]): the agent that opened it may act on it only then (#4732).
 pub(super) fn block(
     profile: &Profile,
     repo: &Repo,
@@ -1490,12 +1504,12 @@ pub(super) fn block(
 ) -> Result<()> {
     let round = edit(profile, repo, number, |pull| {
         let r = pull.repair.as_mut()?;
-        let task =
-            matches!(r.state, RepairState::Assigned | RepairState::Running).then_some(r.task);
+        let task = r.runs().then_some(r.task);
+        r.unfinished = pull.compaction && task.is_some();
         r.state = RepairState::Blocked;
         r.blocker = Some(why.to_owned());
         r.at_unix = now;
-        task
+        task.filter(|_| !r.unfinished)
     })?
     .flatten();
     if let (Some(workers), Some(task)) = (workers, round)
@@ -1513,7 +1527,7 @@ pub(super) fn block(
 pub(super) fn closed(pull: &LessonsPull, workers: Option<&dyn Workers>) {
     let Some(workers) = workers else { return };
     if let Some(r) = &pull.repair
-        && matches!(r.state, RepairState::Assigned | RepairState::Running)
+        && r.runs()
         && r.task != 0
         && !workers.live(r.task)
     {
@@ -1522,10 +1536,13 @@ pub(super) fn closed(pull: &LessonsPull, workers: Option<&dyn Workers>) {
 }
 
 impl Repair {
+    /// Whether its worker may still act on its round, also once the boss stopped repairing it.
+    pub(super) fn runs(&self) -> bool {
+        self.unfinished || matches!(self.state, RepairState::Assigned | RepairState::Running)
+    }
+
     pub(crate) fn waited(&self, now: u64) -> bool {
-        matches!(self.state, RepairState::Assigned | RepairState::Running)
-            && self.task != 0
-            && (self.away_unix == 0 || now < self.away_unix + AWAY)
+        self.runs() && self.task != 0 && (self.away_unix == 0 || now < self.away_unix + AWAY)
     }
 }
 
@@ -3342,6 +3359,7 @@ pub(super) mod tests {
             last_refusal: None,
             asked: false,
             idle: false,
+            unfinished: false,
             at_unix: 0,
         };
         let listed = candidates(peers.clone(), Some(&away));

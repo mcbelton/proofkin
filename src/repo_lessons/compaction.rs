@@ -996,10 +996,13 @@ struct Rewrite {
     shortened: Vec<Shorten>,
 }
 
-/// The edits of a list that have the form asked for. The boss can't match any other to its
-/// lesson, which keeps its line.
+/// The edits of a list that have the form asked for: none of one that isn't a list, as when the
+/// model says null for no edits. The boss can't match any other to its lesson, which keeps its
+/// line.
 fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Vec<T>, D::Error> {
-    let edits = Vec::<Value>::deserialize(from)?;
+    let Value::Array(edits) = Value::deserialize(from)? else {
+        return Ok(Vec::new());
+    };
     Ok(edits
         .into_iter()
         .filter_map(|edit| serde_json::from_value(edit).ok())
@@ -1533,6 +1536,19 @@ fn replacement(text: &str, evidence: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #4732.
+    #[test]
+    fn a_list_of_edits_that_is_no_list_counts_as_empty() {
+        for other in ["null", r#""none""#, "4", "{}"] {
+            let answer = format!(
+                r#"{{"merged": {other}, "dropped": {other}, "shortened": [{{"lesson": 4, "text": "Check."}}]}}"#
+            );
+            let edits = written(&answer).unwrap().edits();
+            assert_eq!(edits.len(), 1, "{other}");
+            assert_eq!(edits[0].lessons, [4]);
+        }
+    }
 
     #[test]
     fn a_compaction_must_save_lf_bytes_and_account_for_the_original_lessons() {
