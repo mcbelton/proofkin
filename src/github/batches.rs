@@ -775,7 +775,7 @@ mod tests {
     /// What a run's expressions see: an `event` on `git_ref`, after its jobs ended with
     /// `outcome` (`success`, `failure`, or `cancelled` as GitHub ends a job at its time limit,
     /// with the run not cancelled), and `changes` (which runs only on pull requests) ended with
-    /// `changes` and said `image`.
+    /// `changes` and said `image`, and that the version isn't all that changed.
     fn run_values(
         event: &str,
         git_ref: &str,
@@ -793,6 +793,7 @@ mod tests {
             ("always()", Value::Bool(true)),
             ("needs.changes.result", text(changes)),
             ("needs.changes.outputs.image", text(image)),
+            ("needs.changes.outputs.version-bump", text("")),
         ]
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))

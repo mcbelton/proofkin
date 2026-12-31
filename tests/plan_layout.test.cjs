@@ -14,6 +14,12 @@
 //   arrow drawn once, one that skips a layer too;
 // - `sizes`: never under 100%: long names and titles wrap so nothing is cut, a view narrower
 //   than a card scrolls sideways, and a long plan grows downward.
+// The lines on a plan's card in Tasks (#4825), from its chips' boxes, which the cases make up:
+// - `card-links`: a fan-out, a fan-in, a step with no relation to its column, implied and unknown
+//   names, a cycle, and lines that share their way or keep apart;
+// - `card-states`: each status's line, a path for each state, and one step's own lines;
+// - `card-clear`: no line crosses a chip, past several columns too, for the plans in playbooks/
+//   and the cases' own, with chips of one to three lines.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -405,7 +411,270 @@ function sizesCases() {
   assert.throws(() => L.layout(chain, { width: 0, measure }), /width/);
 }
 
-const sections = { parts: partsCases, implied: impliedCases, fan: fanCases, sizes: sizesCases };
+// ---------- the lines on a plan's card (#4825) ----------
+
+/// The boxes of `graph`'s chips as a card has them: columns `gap` px apart lined up at their
+/// tops, chips 6 px apart, each `heights[id]` px tall (28 by default) and `widths[id]` px wide.
+function chipBoxes(graph, { gap = 24, heights = {}, widths = {} } = {}) {
+  const boxes = {};
+  let left = 0;
+  for (const column of graph.columns) {
+    let top = 0;
+    for (const id of column) {
+      boxes[id] = { left, top, width: widths[id] ?? 100, height: heights[id] ?? 28 };
+      top += boxes[id].height + 6;
+    }
+    left += Math.max(...column.map((id) => widths[id] ?? 100)) + gap;
+  }
+  return boxes;
+}
+
+const named = (list) => plain(list.map((c) => `${c.from}->${c.to}`));
+
+/// The short straight stretches path data `d` goes along, a curve as twenty of them.
+function stretches(d) {
+  const out = [];
+  let at = null;
+  for (const [, what, args] of d.matchAll(/([A-Z])([^A-Z]+)/g)) {
+    const n = args.trim().split(" ").map(Number);
+    assert.ok("MLQ".includes(what) && n.length === (what === "Q" ? 4 : 2) && n.every(Number.isFinite), `${what}${args} in ${d}`);
+    const end = n.slice(-2);
+    if (what === "L") out.push([at, end]);
+    if (what === "Q") {
+      let last = at;
+      for (let i = 1; i <= 20; i += 1) {
+        const [t, u] = [i / 20, 1 - i / 20];
+        const next = [0, 1].map((k) => u * u * at[k] + 2 * u * t * n[k] + t * t * end[k]);
+        out.push([last, next]);
+        last = next;
+      }
+    }
+    at = end;
+  }
+  return out;
+}
+
+/// The half pixels each straight stretch of `parts` ([[x, y], [x, y]]) covers, one by one.
+function covered(parts) {
+  const cells = [];
+  for (const [p, q] of parts) {
+    if (p[0] !== q[0] && p[1] !== q[1]) continue;
+    const along = p[1] === q[1] ? 0 : 1;
+    const [from, to] = [p[along], q[along]].sort((a, b) => a - b);
+    for (let at = Math.ceil(from * 2); at < Math.floor(to * 2); at += 1) cells.push(`${along} ${p[1 - along]} ${at}`);
+  }
+  return cells;
+}
+
+/// What every card's lines must be: one for each connection, from its step's right side to the
+/// next one's left, only across and down, turning between the columns with rounded corners, and
+/// neither a line's segment nor a path's curve inside any chip.
+function clear(graph, boxes, label) {
+  const lines = L.cardLines(graph, boxes);
+  assert.deepEqual(named(lines.connections), named(graph.links), `${label}: a line for each connection`);
+  const chips = Object.entries(boxes);
+  // Path data is rounded to a hundredth of a pixel.
+  const inside = ([p, q], b) => Math.max(p[0], q[0]) > b.left + 0.02 && Math.min(p[0], q[0]) < b.left + b.width - 0.02
+    && Math.max(p[1], q[1]) > b.top + 0.02 && Math.min(p[1], q[1]) < b.top + b.height - 0.02;
+  for (const c of lines.connections) {
+    const name = `${label}: ${c.from} -> ${c.to}`;
+    assert.ok(c.points, `${name} is drawn`);
+    const [s, t, first, last] = [boxes[c.from], boxes[c.to], c.points[0], c.points.at(-1)];
+    assert.ok(first.x === s.left + s.width && first.y > s.top && first.y < s.top + s.height, `${name} leaves on the right`);
+    assert.ok(last.x === t.left && last.y > t.top && last.y < t.top + t.height, `${name} enters on the left`);
+    c.points.slice(1).forEach((q, i) => {
+      const p = c.points[i];
+      assert.ok(p.x === q.x || p.y === q.y, `${name} goes across and down`);
+      if (p.x === q.x) {
+        assert.ok(chips.every(([, b]) => p.x < b.left || p.x > b.left + b.width), `${name} turns between the columns`);
+      }
+      for (const [id, b] of chips) assert.ok(!inside([[p.x, p.y], [q.x, q.y]], b), `${name} crosses ${id}`);
+    });
+    assert.ok(c.points.every((p) => p.y >= lines.top && p.y <= lines.bottom), `${name} is in the room it asks for`);
+    assert.ok(c.points.slice(1, -1).every((p) => p.r > 0), `${name} has rounded corners`);
+  }
+  for (const d of Object.values(lines.paths)) {
+    for (const s of stretches(d)) for (const [id, b] of chips) assert.ok(!inside(s, b), `${label}: a path crosses ${id}`);
+  }
+  // Lines run along each other only where that joins no steps that aren't: lines from one step or
+  // to one step, or from steps that are all joined to the same ones.
+  const joined = new Set(named(graph.links));
+  const along = (c) => c.points.slice(1).map((q, i) => [c.points[i], q]);
+  lines.connections.forEach((p, i) => {
+    for (const q of lines.connections.slice(i + 1)) {
+      if (p.from === q.from || p.to === q.to) continue;
+      if (joined.has(`${p.from}->${q.to}`) && joined.has(`${q.from}->${p.to}`)) continue;
+      const both = along(p).some(([a, b]) => along(q).some(([c, d]) => [["x", "y"], ["y", "x"]].some(([k, o]) => a[k] === b[k]
+        && c[k] === d[k] && Math.abs(a[k] - c[k]) < 0.5
+        && Math.min(Math.max(a[o], b[o]), Math.max(c[o], d[o])) - Math.max(Math.min(a[o], b[o]), Math.min(c[o], d[o])) > 1)));
+      assert.ok(!both, `${label}: ${named([p, q]).join(" and ")} run along each other`);
+    }
+  });
+  return lines;
+}
+
+function cardLinksCases() {
+  // A fan-out from plan, a fan-in to join, and docs, which has nothing to do with join.
+  const fan = L.cardGraph(stepsOf([
+    "plan Plan",
+    "a1 after plan One",
+    "a2 after plan Two",
+    "docs after plan Docs",
+    "join after a1,a2,plan Together",
+    "check after join Check",
+    "ship after check,docs Ship",
+  ]));
+  assert.deepEqual(plain(fan.columns), [["plan"], ["a1", "a2", "docs"], ["join"], ["check"], ["ship"]]);
+  const wanted = ["plan->a1", "plan->a2", "plan->docs", "a1->join", "a2->join", "join->check", "docs->ship", "check->ship"];
+  assert.deepEqual(named(fan.links), wanted, "plan -> join is implied by plan -> a1 -> join");
+  const lines = clear(fan, chipBoxes(fan), "the fan");
+  const line = (from, to) => lines.connections.find((c) => c.from === from && c.to === to).points;
+  assert.equal(line("plan", "a2")[1].x, line("plan", "docs")[1].x, "a fan-out shares its way");
+  assert.equal(line("a1", "join").length, 2, "a step level with the next has a straight line");
+  // What lines share is drawn once, so that dashes stay dashes; and all of each line is drawn.
+  for (const [state, d] of Object.entries(lines.paths)) {
+    const cells = covered(stretches(d));
+    assert.equal(cells.length, new Set(cells).size, `${state}: a stretch is drawn twice`);
+  }
+  assert.ok(lines.paths.waiting && !lines.paths.done && !lines.paths.running, "a plan without status hasn't started");
+  // The same input gives the same output, from a Map too.
+  assert.deepEqual(plain(L.cardLines(fan, new Map(Object.entries(chipBoxes(fan))))), plain(lines));
+
+  // A fan-in of three shares its way into the step.
+  const joined = L.cardGraph(stepsOf(["a A", "b B", "c C", "all after a,b,c All"]));
+  const into = clear(joined, chipBoxes(joined), "a fan-in").connections.filter((c) => c.from !== "a");
+  assert.equal(into[0].points[1].x, into[1].points[1].x, "a fan-in shares its way");
+
+  // A step with no relation to its column: nothing joins it to the steps before or after it.
+  const alone = L.cardGraph(stepsOf(["rule Rule", "share Share", "docs after rule Docs", "ship after docs Ship"]));
+  assert.deepEqual(plain(alone.columns), [["rule", "share"], ["docs"], ["ship"]]);
+  assert.deepEqual(named(clear(alone, chipBoxes(alone), "alone").connections), ["rule->docs", "docs->ship"]);
+
+  // Three in a row need no line from the first to the last, however long the way that implies it.
+  const row = L.cardGraph(stepsOf(["a A", "b after a B", "c after a,b C", "d after a,b,c D"]));
+  assert.deepEqual(named(row.links), ["a->b", "b->c", "c->d"]);
+  // A name the card has no step for, a step's own and a link that closes a cycle join nothing.
+  const odd = L.cardGraph(stepsOf(["a after gone,a A", "b after a,gone B", "c after d C", "d after c D"]));
+  assert.deepEqual(named(odd.links), ["a->b", "c->d"]);
+  const none = L.cardGraph([]);
+  assert.deepEqual(plain(none), { columns: [], links: [] });
+  assert.deepEqual(plain(L.cardLines(none, {})), {
+    connections: [], paths: { waiting: "", done: "", running: "" }, top: 0, bottom: 0,
+  });
+
+  // Lines with no step in common don't run along each other, or they would seem to join steps
+  // that aren't joined: where two change places, and where one step has two and another has one.
+  for (const plan of [["a A", "b B", "x after b X", "y after a Y"], ["a A", "b B", "x after a,b X", "y after a Y"]]) {
+    const graph = L.cardGraph(stepsOf(plan));
+    clear(graph, chipBoxes({ columns: [["a", "b"], ["x", "y"]] }), plan.join("; "));
+  }
+
+  // A chip that isn't measured, or is hidden, has no line; the others keep theirs.
+  const boxes = chipBoxes(fan);
+  delete boxes.a1;
+  boxes.docs = { left: 0, top: 0, width: 0, height: 0 };
+  const some = L.cardLines(fan, boxes).connections;
+  assert.deepEqual(named(some), wanted);
+  assert.deepEqual(named(some.filter((c) => c.points)), ["plan->a2", "a2->join", "join->check", "check->ship"]);
+  // Steps shown as a list, one column under another, leave no gap for lines.
+  const list = Object.fromEntries(plain(fan.columns).flat().map((id, i) => [id, { left: 0, top: i * 34, width: 300, height: 28 }]));
+  assert.ok(L.cardLines(fan, list).connections.every((c) => c.points === null));
+}
+
+function cardStatesCases() {
+  // Done when the step it leaves passed, running while that runs, and not started for any other.
+  for (const status of [...Object.keys(L.STATUSES), null]) {
+    const graph = L.cardGraph([{ id: "a", status }, { id: "b", after: ["a"], status: "waiting" }]);
+    const state = status === "done" || status === "running" ? status : "waiting";
+    assert.deepEqual(plain(graph.links), [{ from: "a", to: "b", state }], String(status));
+    const { paths } = L.cardLines(graph, chipBoxes(graph));
+    assert.deepEqual(Object.keys(paths).filter((s) => paths[s]), [state], `${status}: only its state has a path`);
+  }
+
+  const status = { plan: "done", a: "done", b: "running", c: "failed", join: "waiting", ship: "waiting" };
+  const graph = L.cardGraph(stepsOf([
+    "plan Plan", "a after plan A", "b after plan B", "c after plan C", "join after a,b,c Join", "ship after join Ship",
+  ]).map((s) => ({ ...s, status: status[s.id] })));
+  const lines = clear(graph, chipBoxes(graph), "states");
+  const by = (state) => named(lines.connections.filter((c) => c.state === state));
+  assert.deepEqual(by("done"), ["plan->a", "plan->b", "plan->c", "a->join"]);
+  assert.deepEqual(by("running"), ["b->join"]);
+  assert.deepEqual(by("waiting"), ["c->join", "join->ship"]);
+
+  // One step's own lines, into it and out of it, with paths of their own.
+  const own = L.cardLinesOf(lines, "b");
+  assert.deepEqual(named(own.connections), ["plan->b", "b->join"]);
+  assert.equal(own.paths.running, lines.paths.running, "b's is the only running one");
+  assert.equal(own.paths.waiting, "");
+  assert.notEqual(own.paths.done, lines.paths.done, "without plan's other lines");
+  const [first, last] = [own.connections[0].points[0], own.connections[0].points.at(-1)];
+  assert.ok(own.paths.done.startsWith(`M${first.x} ${first.y}L`) && own.paths.done.endsWith(`L${last.x} ${last.y}`),
+    `the whole of its line, what it shares with others too: ${own.paths.done}`);
+  assert.equal(own.paths.done.split("M").length, 2, "in one go");
+  assert.deepEqual(plain(L.cardLinesOf(lines, "gone")), { connections: [], paths: { waiting: "", done: "", running: "" } });
+}
+
+function cardClearCases() {
+  // Past several columns: s goes to t past x and y, through the 6 px between them, and past
+  // three columns of one chip, under them.
+  const steps = [{ id: "a" }, { id: "s" }, { id: "b" }, { id: "x", after: ["a"] }, { id: "y", after: ["b"] }, { id: "t", after: ["x", "s", "y"] }];
+  const between = L.cardGraph(steps);
+  const boxes = chipBoxes(between);
+  boxes.t.top = 17;
+  const through = clear(between, boxes, "between two chips").connections.find((c) => c.from === "s").points;
+  assert.ok(through.some((p, i) => i && p.y === through[i - 1].y && p.y === 31 && p.x > boxes.x.left + boxes.x.width),
+    `between x and y: ${JSON.stringify(through)}`);
+  const long = L.cardGraph(stepsOf(["a A", "s S", "b after a B", "c after b C", "d after c D", "t after d,s T"]));
+  for (const height of [28, 62]) {
+    const { connections, bottom } = clear(long, chipBoxes(long, { heights: { c: height } }), `three columns, c ${height} px tall`);
+    const under = connections.find((c) => c.from === "s").points;
+    const c = under.filter((p) => p.y > height);
+    assert.ok(c.length >= 2, `under c: ${JSON.stringify(under)}`);
+    assert.ok(bottom >= height + 8 || height === 28, "and says how far down it goes");
+  }
+
+  // The plans in playbooks/ and the cases' own, with chips of one, two and three lines.
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", "plan-text.js"), "utf8"), sandbox, { filename: "plan-text.js" });
+  const planText = vm.runInContext("planText", sandbox);
+  const folder = path.join(__dirname, "..", "playbooks");
+  const plans = fs.readdirSync(folder).filter((name) => name.endsWith(".plan"))
+    .map((name) => [name, plain(planText.parsePlan(fs.readFileSync(path.join(folder, name), "utf8")).steps)]);
+  assert.ok(plans.length > 10 && plans.every(([, list]) => list.length), "the playbooks' plans");
+  plans.push(["plan 698", stepsOf(PLAN_698)], ["between", steps]);
+  // And plans of twelve steps with many ways past each other, made by a fixed rule.
+  let seed = 7;
+  const pick = (n) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return Math.floor((seed / 2147483648) * n);
+  };
+  for (let k = 0; k < 40; k += 1) {
+    plans.push([`made plan ${k}`, Array.from({ length: 12 }, (_, i) => ({
+      id: `s${i}`, after: Array.from({ length: pick(4) }, () => `s${pick(i + 1)}`),
+    }))]);
+  }
+  for (const [name, list] of plans) {
+    const graph = L.cardGraph(list);
+    const ids = plain(graph.columns).flat();
+    assert.deepEqual([...ids].sort(), list.map((s) => s.id).sort(), `${name}: each step is in a column`);
+    const sizes = (of) => Object.fromEntries(ids.map((id, i) => [id, of[i % of.length]]));
+    for (const gap of [18, 40]) {
+      const at = `${name}, ${gap} px apart`;
+      clear(graph, chipBoxes(graph, { gap }), at);
+      clear(graph, chipBoxes(graph, { gap, heights: sizes([28, 62.4, 45.2]), widths: sizes([90, 131.7, 64, 200]) }), `${at}, chips of all sizes`);
+      for (const tall of ids) clear(graph, chipBoxes(graph, { gap, heights: { [tall]: 62 } }), `${at}, ${tall} of three lines`);
+    }
+  }
+}
+
+const sections = {
+  parts: partsCases,
+  implied: impliedCases,
+  fan: fanCases,
+  sizes: sizesCases,
+  "card-links": cardLinksCases,
+  "card-states": cardStatesCases,
+  "card-clear": cardClearCases,
+};
 const section = process.argv[2];
 assert.ok(sections[section], `unknown section ${section}`);
 Promise.resolve()

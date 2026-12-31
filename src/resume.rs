@@ -2196,6 +2196,7 @@ pub async fn connect(
     )
     .await?;
     agent.say_branch_needs(profile);
+    agent.watch_lessons_tended(profile, Duration::from_secs(3));
     let trust = profile.trust()?;
     for peer in &trust.peers {
         let (agent, addr) = (agent.clone(), peer.addr());

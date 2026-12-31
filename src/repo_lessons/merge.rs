@@ -47,7 +47,7 @@ use super::proposals::{
 };
 use super::{
     Github, Lesson, MAX_SKILL_BYTES, RepairState, Store, development_skill, git, git_output,
-    git_stdout, has_commit, lf_bytes, line, scope,
+    git_stdout, has_commit, lf_bytes, line, scope, takeover,
 };
 use crate::Profile;
 use crate::github::Repo;
@@ -70,7 +70,7 @@ const OFF: &str = "left to you: the boss doesn't merge this repository's lessons
                    (merge off)";
 const CHECKING: &str = "waiting for GitHub checks to finish";
 const CI_STARTING: &str = "waiting for GitHub checks to start";
-const RECHECK: &str = "waiting for the boss to check GitHub again";
+pub(super) const RECHECK: &str = "waiting for the boss to check GitHub again";
 const ASKING: &str = "ready: waiting for your approval";
 const APPROVED: &str = "approved: the boss checks it again before merging";
 /// What a lessons pull request waits for during its grace period.
@@ -308,6 +308,10 @@ pub struct Following {
     /// Why the boss only watches a compaction it has no commit for (#4460), as it last looked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unfollowed: Option<Unfollowed>,
+    /// Why the boss couldn't take over a compaction that its owner's own peer says it opened
+    /// (#4732), while that peer says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_taken: Option<String>,
 }
 
 impl Following {
@@ -507,6 +511,20 @@ pub(super) async fn follow(
         return Ok(Followed::default());
     }
     let mode = mode.for_pull(pull.compaction);
+    // Before a kept round is sent again: the boss that took it over repairs it now.
+    if let Some(boss) = &pull.left_to {
+        let follow = Follow {
+            github,
+            workers,
+            profile,
+            repo,
+            by,
+            pull: &pull,
+            now,
+        };
+        follow.wait(boss.words())?;
+        return Ok(Followed::default());
+    }
     // A round sent before a restart goes on, whether or not a repair is still needed (#2848).
     super::repair::recover(profile, repo, &pull, workers, now)?;
     // That may have ended the round.
@@ -518,12 +536,20 @@ pub(super) async fn follow(
     };
     let follow = Follow {
         github,
+        workers,
         profile,
         repo,
         by,
         pull: &pull,
         now,
     };
+    if let Some(peer) = pull.opened_by.as_ref().filter(|peer| !peer.left) {
+        follow.wait(format!(
+            "waiting for {}, which opened it, to leave it to this boss",
+            peer.name
+        ))?;
+        return Ok(Followed::default());
+    }
     if mode == MergeMode::Off {
         follow.wait(OFF.into())?;
         return Ok(Followed::default());
@@ -543,7 +569,7 @@ pub(super) async fn follow(
     // boss followed it on without an error, which would lose what it said.
     let failed = follow.ci_failed(&readiness);
     let mut followed = follow
-        .after_readiness(workers, asked, stored, mode, readiness)
+        .after_readiness(asked, stored, mode, readiness)
         .await?;
     if let Some((head, told)) = failed {
         follow.following(|following| following.ci_failed = Some(head))?;
@@ -600,7 +626,7 @@ impl Follow<'_> {
             return Ok(None);
         }
         let labels = pr_labels(repo, &pull.base).await?;
-        if labels.is_empty() {
+        if labels.is_empty() || self.withdrawn()? {
             return Ok(None);
         }
         Store::update(&self.profile.dir, repo, |store| {
@@ -618,12 +644,11 @@ impl Follow<'_> {
         ))))
     }
 
-    /// Follows it on, once GitHub said how ready it is: `readiness`, with `workers` to repair
-    /// it, with the round its owner `asked` for if they did, under merge setting `mode`, which
-    /// was `stored` when the boss started to follow it.
+    /// Follows it on, once GitHub said how ready it is: `readiness`, with the round its owner
+    /// `asked` for if they did, under merge setting `mode`, which was `stored` when the boss
+    /// started to follow it.
     async fn after_readiness(
         &self,
-        workers: Option<&dyn super::repair::Workers>,
         asked: Option<&super::repair::RepairAsk>,
         stored: MergeMode,
         mode: MergeMode,
@@ -631,7 +656,7 @@ impl Follow<'_> {
     ) -> Result<Followed> {
         let (github, profile, repo, pull, now) =
             (self.github, self.profile, self.repo, self.pull, self.now);
-        let follow = self;
+        let (follow, workers) = (self, self.workers);
         if let Readiness::Waiting(why) = readiness {
             // It names no head: an approval is shown only for the one the branch is at.
             let head = match pull.following.approved {
@@ -654,6 +679,9 @@ impl Follow<'_> {
         let base = github.fetch(repo).await?;
         let head = github.fetch_branch(repo, &pull.branch).await?;
         follow.saw(Some(head.clone()))?;
+        if let Some(followed) = follow.check_again(&head).await? {
+            return Ok(followed);
+        }
         let lines = match follow.gate(&base, &head).await? {
             Gate::Left(reason) => {
                 if matches!(readiness, Readiness::Repair(_)) {
@@ -705,16 +733,18 @@ impl Follow<'_> {
             follow.wait(format!("ready to merge; {why}"))?;
             return Ok(Followed::default());
         }
+        let withdrawn = follow.withdrawn()?;
         let since = Store::update(&profile.dir, repo, |store| {
             let changed = store.merge != stored;
             let open = store
                 .pull
                 .as_mut()
                 .filter(|open| open.number == pull.number)?;
-            let following = &mut open.following;
             // Held, or its merge setting changed, while the boss looked: it doesn't merge it
-            // now.
-            if changed || following.held.is_some() {
+            // now. Nor while another agent may act on it (#4732).
+            let waits = withdrawn || open.is_anothers();
+            let following = &mut open.following;
+            if changed || following.held.is_some() || waits {
                 return Some(None);
             }
             Some(Some(match &following.ready {
@@ -843,6 +873,7 @@ enum Gate {
 /// A lessons pull request the boss follows.
 struct Follow<'a> {
     github: &'a dyn Github,
+    workers: Option<&'a dyn super::repair::Workers>,
     profile: &'a Profile,
     repo: &'a Repo,
     by: &'a By,
@@ -893,6 +924,29 @@ impl Follow<'_> {
             following.asking = None;
         })?;
         Ok(())
+    }
+
+    /// Has a compaction the boss took over from its peer pass its checks again at `head`, when
+    /// something other than the boss's repair rounds moved it there (#4732): what it said, as
+    /// the next look goes on from there. None when it still is at a commit the boss checked.
+    async fn check_again(&self, head: &str) -> Result<Option<Followed>> {
+        let (repo, pull) = (self.repo, self.pull);
+        let Some(peer) = pull.opened_by.as_ref().filter(|_| head != pull.commit) else {
+            return Ok(None);
+        };
+        let after = file_at(&repo.path, head, &pull.file).await?;
+        if pull.repair_runs() || self.repaired(head, &after).await? {
+            return Ok(None);
+        }
+        takeover::check_again(self.github, self.profile, repo, self.by, pull, peer, head)
+            .await
+            .map(|said| Some(Followed::said(said)))
+    }
+
+    /// Whether the boss may start nothing more on it (see [`takeover::withdrawn`]), as once its
+    /// owner turned lessons off or unlinked the repository while the boss looked.
+    fn withdrawn(&self) -> Result<bool> {
+        takeover::withdrawn(self.profile, self.repo, self.pull.number, self.workers)
     }
 
     /// Whether its diff from `base` at `head` changes only the development skill's Lessons
@@ -988,7 +1042,7 @@ impl Follow<'_> {
         let Some(repair) = &pull.repair else {
             return Ok(false);
         };
-        let running = matches!(repair.state, RepairState::Assigned | RepairState::Running);
+        let running = repair.runs();
         let by_round = match repair.state {
             RepairState::Assigned | RepairState::Running => true,
             RepairState::Ended | RepairState::Waiting => repair.head == pull.commit,
@@ -1022,7 +1076,9 @@ impl Follow<'_> {
             {
                 open.commit = head.to_owned();
                 open.size_warning = size_warning(&before, after);
-                store.compaction.pushed(&pull.branch, head);
+                if open.opened_by.is_none() {
+                    store.compaction.pushed(&pull.branch, head);
+                }
             }
         })?;
         Ok(true)
@@ -1253,14 +1309,18 @@ impl Follow<'_> {
                 repo.branch, pull.branch
             );
             let merge = checkout.commit_merge(tree.trim(), base, &message).await?;
+            if self.withdrawn()? {
+                return Ok(None);
+            }
             self.github
                 .push_on(repo, &pull.branch, head, &merge)
                 .await?;
-            anyhow::Ok(merge)
+            anyhow::Ok(Some(merge))
         }
         .await;
         let merge = match merged {
-            Ok(merge) => merge,
+            Ok(Some(merge)) => merge,
+            Ok(None) => return Ok(Followed::default()),
             Err(error) if pull.compaction => {
                 let why = line(&format!("{error:#}"));
                 return self
@@ -1283,7 +1343,7 @@ impl Follow<'_> {
                 open.labels.extend_from_slice(&added);
                 open.size_warning = warning.clone();
                 open.base = base.to_owned();
-                if open.compaction {
+                if open.compaction && open.opened_by.is_none() {
                     store.compaction.pushed(&open.branch, &merge);
                 }
                 open.following.ready = None;
@@ -1379,6 +1439,9 @@ impl Follow<'_> {
             following: Following::opened(),
             repair: None,
             rewritten: Vec::new(),
+            opened_by: None,
+            left_to: None,
+            on_ask: false,
         };
         let old = pull.number;
         Store::update(&self.profile.dir, repo, |store| {
@@ -1518,7 +1581,7 @@ impl Follow<'_> {
 }
 
 /// The first 12 characters of `commit`.
-fn short(commit: &str) -> &str {
+pub(super) fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 

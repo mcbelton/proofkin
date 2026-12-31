@@ -822,11 +822,25 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   maintenance round, an evidence run's report and what a peer asks you to approve. It can copy
   results and errors, has a **Cancel** button on running tasks, and links each plan step,
   and each task kept as evidence, to its **Evidence run**. A plan is one card with a bar of
-  its steps, its steps in the order they run, **View graph** (its steps as a
+  its steps, its steps in the order they can run, **View graph** (its steps as a
   [graph](plans.md#the-plan-graph), live), **Cancel plan** and **Evidence run**, and
   **Resume…** once its run stopped (see [Resume…](#web-ui-resume) below); a
   [team step](plans.md#team-steps-handing-work-down-a-level) shows its lead's team steps under it,
-  live. **Plans**, in the panel's head, shows every plan as one graph, with how they wait for
+  live. On the card, a line joins each step to each step that waits for it: solid from a step
+  that passed, thick and dashed from one that is running, dotted from one that hasn't started
+  or didn't pass. Point at a step, or move the focus to it, to bring out its own lines. A step
+  with no line waits for no other. The steps stay in one row: a wide plan scrolls sideways in its
+  card, whose edge fades where there is more. The card scrolls to the running step when you first
+  see it and when another step starts, and otherwise stays where you scroll it. A card of 480 px
+  or less, as on a phone or in the **Tasks** panel at its first width, has no lines: it lists the
+  steps from top to bottom in the order they run, each with the steps it waits for, such as "after
+  rule and docs". Widen or maximize the panel to see the lines. Tab goes through the steps and
+  their buttons in the same order in both forms, each step scrolled wholly into view, and a screen
+  reader hears the same words. The
+  lines run from the right side of a chip to the left side of the next, and their states differ
+  by more than colour; the colours follow the light and dark themes and the system's high-contrast
+  colours. Nothing in the lines is animated. The page itself never scrolls sideways.
+  **Plans**, in the panel's head, shows every plan as one graph, with how they wait for
   each other ([the Plans view](plans.md#the-plans-view)). The latest 200 tasks are kept
   in the profile (`tasks.json`, long results cut at 32,000 characters) and come back
   after a restart; one the agent stopped in the middle comes back cancelled, saying so,
@@ -2772,6 +2786,12 @@ scope became **Private**; the preview's heading sizes and its code without ligat
 are attached to the test results as `new-topic-empty-961x920-light` and
 `new-topic-empty-961x920-dark`: in CI, they are in the HTML report of the `ux` workflow's
 `ux-report` artifact.
+The `plan-card` project (`e2e/tests/plan-card.spec.mjs`, #4825) goes through a plan's card in
+Tasks with Tab and Shift+Tab, at 640 px, where the card's row has more steps than fit. The page
+and the browser do the scrolling, never the test. Each stop must come in the order the steps run,
+with its focus ring clear of the card's edges and of what fades there, and with its step's own lines
+reaching only the steps it is joined to. Enter on **Move…** opens the dialog, Escape gives the
+focus back, and Enter on a step shows that step.
 The `recoverable-light` and `recoverable-dark` projects (`e2e/tests/recoverable.spec.mjs`)
 check an Undo and busy buttons (#2672, #2670) in Settings › Inbox, on agents of their own.
 **Remove** on a handler removes it at once, with no confirm; an **Undo** shows on the Inbox
@@ -2878,6 +2898,7 @@ npx playwright test --project streams    # the page's connections: five tabs, hi
 npx playwright test --project page-scroll    # the page never scrolls past its panes, or behind a dialog
 npx playwright test --project dialogs    # the confirm dialog's contract and closing a changed form
 npx playwright test --project kb-new-dialog-light --project kb-new-dialog-dark    # New topic's fit, file, messages and what follows Save
+npx playwright test --project plan-card    # Tab through a plan's card that scrolls sideways
 npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
 npx playwright test --project inbox-settings-light --project inbox-settings-dark    # Inbox settings and Assigned work
@@ -2984,6 +3005,13 @@ updates run as they do in a tab someone is looking at. Through the DevTools prot
   names the largest parts that have an id.
 - **Static files**: whether each of the page's own files came compressed and may be cached
   (fresh with `max-age` or `immutable`, or with an `ETag` or `Last-Modified` to check it again).
+
+A second test opens the live-shaped fixture with 50 more plans of 12 steps each, all running
+(#4825). It holds the first view to the same 5,000 elements. Then it maximizes Tasks, so the
+cards in view draw the lines between their steps, and for 20 seconds changes two steps of each of
+those cards every second, one of which redraws its lines. The budgets `cold-longest-task`,
+`live-longest-task` and `elements` judge it with the limits, margins and modes they have for the
+rest. Its verdicts are in the test's output and annotations, not in the report.
 
 A long task is a main-thread task over 50 ms. The check names it by the page's functions that
 ran it, from the trace's CPU profile, such as `onEvent › renderTasks › el`, and splits its time

@@ -217,6 +217,14 @@ records it, and the flow waits for its trigger again.
 
 ## The checks on the merge commit
 
+In Proofkin's own repository, the bump's pull request skips CI's long jobs (#4838): the tests
+on Linux and Windows, the image and the latency check. `scripts/ci_version_bump.py` tells both
+workflows that its whole diff is the package's own version line in `Cargo.toml` and in
+`Cargo.lock`. `fmt-clippy` still runs, and the required checks pass on its result, saying that
+main runs the skipped jobs. Main runs everything on the merge commit, and the tag waits for it.
+[How long CI takes](troubleshooting.md#how-long-ci-takes) has the rule. Another repository's
+CI runs what its own workflows say.
+
 When the bump's pull request has merged, the boss waits for the default branch's required
 workflows (the ones `--workflow` names, else those the branch's protection requires) to
 finish on the **merge commit**.

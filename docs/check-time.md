@@ -251,8 +251,9 @@ it runs again after the model, on the final tree.
 ## CI's strict latency gates
 
 Issue [#4185](https://github.com/mcbelton/proofkin/issues/4185). The `ci` workflow's `latency`
-job holds three times to strict limits on every pull request and push to `main`, each in a
-step of its own:
+job holds three times to strict limits on every push to `main` and every pull request but those
+that [change only skills or the version](troubleshooting.md#how-long-ci-takes), each in a step
+of its own:
 
 | Gate | Fails at | Tests |
 | --- | --- | --- |

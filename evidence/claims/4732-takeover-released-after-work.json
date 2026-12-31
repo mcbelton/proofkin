@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "lessons-takeover-released-after-work-4732",
+      "area": "skills",
+      "claim": "When the boss's owner unlinks a repository, or no longer marks the peer that opened a compaction as their own, while the boss acts on that compaction, the boss starts no repair round, push or merge on it any more, and the peer goes on with it only once the boss's look and repair round ended, also after a restart (issue #4732)",
+      "tests": [
+        "lib::repo_lessons::proposals::a_takeover_withdrawn_while_the_boss_looks_starts_nothing_and_is_followed_until_then",
+        "lib::repo_lessons::proposals::unlinking_gives_a_compaction_back_only_once_the_boss_stopped_acting_on_it",
+        "lib::agent::lessons_tended::a_connected_worker_no_longer_its_boss_owners_own_waits_until_the_boss_is_done"
+      ]
+    },
+    {
+      "id": "lessons-compaction-left-during-draft-4732",
+      "area": "skills",
+      "claim": "A worker whose boss begins to tend the repository while the worker's model writes a compaction asks the model no more and opens no compaction, and still proposes its waiting lessons (issue #4732)",
+      "tests": [
+        "lib::repo_lessons::proposals::a_boss_that_tends_during_a_model_call_gets_the_compaction_its_worker_drafted"
+      ]
+    },
+    {
+      "id": "lessons-compaction-long-circle-4732",
+      "area": "skills",
+      "claim": "Agents that are each other's bosses in a circle too long for one word to name still settle on whom each leaves a compaction to, and at least one of them compacts (issue #4732)",
+      "tests": [
+        "lib::agent::lessons_tended::a_circle_longer_than_the_agents_a_word_names_still_has_one_that_compacts"
+      ]
+    }
+  ]
+}

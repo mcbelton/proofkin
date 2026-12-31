@@ -11,7 +11,9 @@
 // plan grows downward. Only a card's title can be held to a few lines, when the drawing asks
 // (it shows the whole elsewhere): its last line then ends with "…". The Plans view (#1499,
 // ui/plans-view.js) lays out its plans and its peers with it too: with `sideBySide`, the steps
-// no links join sit side by side rather than stacked, and its cards have no kind line.
+// no links join sit side by side rather than stacked, and its cards have no kind line. A plan's
+// card in Tasks (#4825) takes its columns and the lines between its chips from here too
+// (cardGraph, cardLines, cardLinesOf and cardOthers), from the boxes the page measured.
 "use strict";
 
 const planLayout = (() => {
@@ -717,5 +719,366 @@ const planLayout = (() => {
     };
   }
 
-  return { SIZE, FONTS, KINDS, STATUSES, REST, layout, wrap };
+  // ---------- the lines on a plan's card in Tasks ----------
+
+  /// The card's distances, in CSS pixels.
+  const LINES = {
+    radius: 8, // a corner's, where there is room for it
+    lane: 8, // between lines side by side in a gap between columns, where there is room for it
+    pass: 5, // between lines side by side past a column
+    clear: 3, // between a line and the chips it goes between
+    edge: 8, // between a line over or under a column and the column
+    close: 3, // lines nearer than this look like one
+    port: 6, // how far from its middle a line enters a chip whose middle another line needs
+  };
+
+  const clamped = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+  const mean = (list) => list.reduce((sum, v) => sum + v, 0) / list.length;
+  const hundredth = (v) => Math.round(v * 100) / 100;
+
+  /// The columns of the card of plan `list` ([{ id, after, status }], in plan order), left to
+  /// right, each its steps' names top to bottom, and its connections: { from, to, state } for
+  /// each `after` no longer way implies. A connection is "done" once the step it leaves passed,
+  /// "running" while that runs, else "waiting".
+  function cardGraph(list) {
+    const steps = readSteps(Array.from(list ?? [], ({ id, after, status }) => ({ id, after, status })), null);
+    const { dag } = cutCycles(steps.length, readLinks(steps));
+    const { needed } = reduce(steps.length, dag);
+    needed.sort((a, b) => a.to - b.to || a.from - b.from);
+    const before = steps.map(() => []);
+    for (const l of dag) before[l.to].push(l.from);
+    const columns = readLayers(steps.map((s) => s.index), before, steps.map(() => 0), 0);
+    const stateOfLine = (s) => (s.status === "done" || s.status === "running" ? s.status : "waiting");
+    return {
+      columns: columns.map((column) => column.map((v) => steps[v].id)),
+      links: needed.map((l) => ({ from: steps[l.from].id, to: steps[l.to].id, state: stateOfLine(steps[l.from]) })),
+    };
+  }
+
+  /// Places `passes`, the lines that go past a column of `chips` (top to bottom): each in the
+  /// space over, between or under the chips that takes it least out of its way from `from` to
+  /// `to`, as straight on as it can, under them rather than over them when it is the same.
+  function placePasses(passes, chips) {
+    const spaces = [{ lo: -Infinity, hi: chips[0].top - LINES.edge }];
+    let bottom = chips[0].bottom;
+    for (const chip of chips.slice(1)) {
+      const room = chip.top - bottom;
+      if (room > 1) {
+        const lo = bottom + Math.min(LINES.clear, room / 2);
+        spaces.push({ lo, hi: Math.max(lo, chip.top - Math.min(LINES.clear, room / 2)) });
+      }
+      bottom = Math.max(bottom, chip.bottom);
+    }
+    spaces.push({ lo: bottom + LINES.edge, hi: Infinity });
+    for (const s of spaces) Object.assign(s, { most: Math.floor((s.hi - s.lo) / LINES.pass) + 1, passes: [] });
+    passes.sort((a, b) => a.from - b.from || a.to - b.to);
+    for (const p of passes) {
+      let best = null;
+      let least = Infinity;
+      for (const s of spaces) {
+        if (s.passes.length >= s.most) continue;
+        const y = clamped(p.from, s.lo, s.hi);
+        const way = Math.abs(y - p.from) + Math.abs(y - p.to);
+        if (way <= least) [best, least] = [s, way];
+      }
+      best.passes.push(p);
+    }
+    for (const s of spaces) {
+      let least = s.lo;
+      for (const p of s.passes) {
+        p.in = Math.max(clamped(p.from, s.lo, s.hi), least);
+        least = p.in + LINES.pass;
+      }
+      let most = s.hi;
+      for (const p of [...s.passes].reverse()) {
+        p.in = Math.min(p.in, most);
+        p.out = p.in;
+        most = p.in - LINES.pass;
+      }
+    }
+  }
+
+  /// The order, left to right, in which `nets` (see placeNets) turn in their gap: one that
+  /// leaves a chip level with a chip another net enters turns before that one does. Where two
+  /// nets each have to turn first, one of the chips is entered off its middle: null then, as
+  /// the nets have to be read again.
+  function turnOrder(nets) {
+    const rules = [];
+    for (const first of nets) {
+      for (const then of nets) {
+        if (first === then) continue;
+        for (const to of then.to) {
+          if (first.from.some((n) => Math.abs(n.out - to.in) < LINES.close)) rules.push({ first, then, to });
+        }
+      }
+    }
+    const order = [];
+    let rest = nets;
+    while (rest.length) {
+      const held = rules.filter((r) => rest.includes(r.first) && rest.includes(r.then));
+      let net = rest.find((n) => !held.some((r) => r.then === n));
+      if (!net) {
+        const free = held.filter((r) => r.to.chip && !r.to.moved);
+        const rule = free.find((r) => !r.first.to.includes(r.to)) ?? free[0];
+        if (rule) {
+          const { to, then } = rule;
+          const by = Math.min(LINES.port, to.tall / 4);
+          to.in += mean(then.from.map((n) => n.out)) < to.in ? -by : by;
+          to.moved = true;
+          return null;
+        }
+        [net] = rest;
+      }
+      order.push(net);
+      rest = rest.filter((n) => n !== net);
+    }
+    return order;
+  }
+
+  /// Gives each of `nets` (lines that share their way through the gap between two columns, from
+  /// `left` to `right`) the `x` it goes up and down at, null for one that goes straight on. Nets
+  /// that would run into each other get lanes of their own.
+  function placeNets(nets, left, right) {
+    let order = null;
+    // Each chip is moved once at most, so this ends.
+    while (!order) {
+      for (const net of nets) {
+        const ys = [...net.from.map((n) => n.out), ...net.to.map((n) => n.in)];
+        Object.assign(net, { lo: Math.min(...ys), hi: Math.max(...ys), lane: 0, x: null });
+      }
+      order = turnOrder(nets.filter((net) => net.lo !== net.hi));
+    }
+    let lanes = 1;
+    order.forEach((net, i) => {
+      for (const other of order.slice(0, i)) {
+        if (net.lo <= other.hi + LINES.close && other.lo <= net.hi + LINES.close) net.lane = Math.max(net.lane, other.lane + 1);
+      }
+      lanes = Math.max(lanes, net.lane + 1);
+    });
+    const apart = Math.min(LINES.lane, (right - left) / (lanes + 1));
+    for (const net of order) net.x = (left + right) / 2 + (net.lane - (lanes - 1) / 2) * apart;
+  }
+
+  const isBox = (b) => [b?.left, b?.top, b?.width, b?.height].every(Number.isFinite) && b.width > 0 && b.height > 0;
+
+  /// The chips of card `graph` that `boxes` has a size for, by step name, and the columns they
+  /// make: each its chips top to bottom, where it starts and ends, and the lines that pass it. A
+  /// chip's sides are its whole box's; lines leave it at `end` and enter it at `start`, where it
+  /// is `tall` high.
+  function readChips(graph, boxes) {
+    const chips = new Map();
+    const columns = [];
+    for (const names of graph.columns) {
+      const own = [];
+      for (const id of names) {
+        const box = choiceOf(boxes, id);
+        if (!isBox(box)) continue;
+        const { left, top, width, height } = box;
+        const joins = isBox(box.chip) ? box.chip : box;
+        const middle = joins.top + joins.height / 2;
+        const chip = {
+          chip: true, col: columns.length, left, right: left + width, top, bottom: top + height, in: middle, out: middle,
+          start: joins.left, end: joins.left + joins.width, tall: joins.height,
+        };
+        chips.set(id, chip);
+        own.push(chip);
+      }
+      if (!own.length) continue;
+      own.sort((a, b) => a.top - b.top);
+      columns.push({
+        chips: own, passes: [], left: Math.min(...own.map((c) => c.left)), right: Math.max(...own.map((c) => c.right)),
+      });
+    }
+    return { chips, columns };
+  }
+
+  /// Adds to each of `ways` ([chip, chip], or null) the places where it passes the columns in
+  /// between. Lines share their way there: those to one step, else those from one step.
+  function passColumns(ways, columns) {
+    const long = ways.filter((way) => way && way[1].col - way[0].col > 1);
+    const ends = new Map();
+    for (const [, b] of long) ends.set(b, (ends.get(b) ?? 0) + 1);
+    const passes = new Map();
+    for (const way of long) {
+      const [a, b] = way;
+      const owner = ends.get(b) > 1 ? b : a;
+      const own = passes.get(owner) ?? passes.set(owner, new Map()).get(owner);
+      const between = [];
+      for (let col = a.col + 1; col < b.col; col += 1) {
+        if (!own.has(col)) {
+          const pass = { col, own, before: new Set(), ends: new Set(), in: 0, out: 0 };
+          own.set(col, pass);
+          columns[col].passes.push(pass);
+        }
+        const pass = own.get(col);
+        pass.before.add(between.at(-1) ?? a);
+        pass.ends.add(b);
+        between.push(pass);
+      }
+      way.splice(1, 0, ...between);
+    }
+    for (const { passes: own, chips } of columns) {
+      for (const p of own) {
+        // One that comes past the column before too goes straight on, or two could change places.
+        p.from = p.own.get(p.col - 1)?.out ?? mean([...p.before].map((n) => n.out));
+        p.to = mean([...p.ends].map((n) => n.in));
+      }
+      if (own.length) placePasses(own, chips);
+    }
+  }
+
+  /// The lines between the chips of card `graph` (cardGraph's). `boxes` (a Map or an object, by
+  /// step name) has each chip's { left, top, width, height } in CSS pixels, all from one corner,
+  /// with the box its lines join as `chip` where that is only a part of it.
+  /// A line leaves a chip's right side, turns in the gaps between columns and enters the next
+  /// chip's left side; past a column it goes between its chips, or over or under them. Lines
+  /// from one step or to one step share their way. What it gives is in docs/plan-layout.md.
+  function cardLines(graph, boxes) {
+    const { chips, columns } = readChips(graph, boxes);
+    const ways = graph.links.map((l) => {
+      const [a, b] = [chips.get(l.from), chips.get(l.to)];
+      if (!a || !b) return null;
+      for (let col = a.col; col < b.col; col += 1) if (columns[col + 1].left <= columns[col].right) return null;
+      return [a, b];
+    });
+    passColumns(ways, columns);
+
+    // In each gap, what leaves for the same places is one net, with one way up and down.
+    const next = columns.map(() => new Map());
+    for (const way of ways.filter(Boolean)) {
+      for (let i = 0; i + 1 < way.length; i += 1) {
+        const from = next[way[i].col];
+        (from.get(way[i]) ?? from.set(way[i], new Set()).get(way[i])).add(way[i + 1]);
+      }
+    }
+    const netOf = new Map();
+    const corner = new Map();
+    next.forEach((from, col) => {
+      const nets = [];
+      for (const [node, to] of from) {
+        let net = nets.find((n) => n.to.length === to.size && n.to.every((t) => to.has(t)));
+        if (!net) {
+          net = { from: [], to: [...to] };
+          nets.push(net);
+        }
+        net.from.push(node);
+        netOf.set(node, net);
+      }
+      if (!nets.length) return;
+      const [left, right] = [columns[col].right, columns[col + 1].left];
+      placeNets(nets, left, right);
+      // A corner stays in its gap, so that it cuts no chip's corner.
+      for (const { x } of nets) if (x !== null) corner.set(x, Math.min(LINES.radius, x - left, right - x));
+    });
+
+    const connections = graph.links.map((l, k) => {
+      const way = ways[k];
+      if (!way) return { ...l, points: null };
+      const points = [[way[0].end, way[0].out]];
+      for (let i = 0; i + 1 < way.length; i += 1) {
+        const { x } = netOf.get(way[i]);
+        if (x !== null) points.push([x, way[i].out], [x, way[i + 1].in]);
+      }
+      points.push([way.at(-1).start, way.at(-1).in]);
+      return { ...l, points: rounded(simplify(points), corner) };
+    });
+    const ys = [
+      ...[...chips.values()].flatMap((c) => [c.top, c.bottom]),
+      ...connections.flatMap((c) => (c.points ?? []).map((p) => p.y)),
+    ];
+    return {
+      connections,
+      paths: pathsOf(connections),
+      top: ys.length ? Math.min(...ys) : 0,
+      bottom: ys.length ? Math.max(...ys) : 0,
+    };
+  }
+
+  /// `points` with the radius `r` of the corner at each (0 at the ends): what `corner` has for
+  /// its x at most, and no more than its two sides have room for.
+  function rounded(points, corner) {
+    const last = points.length - 1;
+    // A side with a corner at both its ends has half of it for each.
+    const side = (i) => (Math.abs(points[i].x - points[i - 1].x) + Math.abs(points[i].y - points[i - 1].y))
+      / (i > 1 && i < last ? 2 : 1);
+    return points.map((p, i) => ({ ...p, r: i > 0 && i < last ? Math.min(corner.get(p.x), side(i), side(i + 1)) : 0 }));
+  }
+
+  /// One SVG path's data for each state of `connections`, "" for a state none has. What lines of
+  /// a state share is in it once, so that a dashed line stays dashed there.
+  function pathsOf(connections) {
+    const paths = {};
+    for (const state of ["waiting", "done", "running"]) {
+      paths[state] = pathOnce(connections.filter((c) => c.state === state && c.points).map((c) => c.points));
+    }
+    return paths;
+  }
+
+  /// The data of one SVG path through each of `lines` ([{ x, y, r }]), each stretch in it once,
+  /// but for what they share with the lines `over` it, drawn on their own.
+  function pathOnce(lines, over = []) {
+    const covered = new Map();
+    const curves = new Set();
+    let d = "";
+    let pen = "";
+    let drawn = false;
+    const draw = (from, by, to) => {
+      if (!drawn) return;
+      const [start, end] = [`${from.x} ${from.y}`, `${to.x} ${to.y}`];
+      if (pen !== start) d += `M${start}`;
+      d += `${by}${end}`;
+      pen = end;
+    };
+    /// The straight line from `a` to `b`, but for what is drawn of it already.
+    const straight = (a, b) => {
+      const along = a.y === b.y ? "x" : "y";
+      const key = along === "x" ? `y${a.y}` : `x${a.x}`;
+      const before = covered.get(key) ?? covered.set(key, []).get(key);
+      const [lo, hi] = [Math.min(a[along], b[along]), Math.max(a[along], b[along])];
+      if (lo === hi) return;
+      let parts = [[lo, hi]];
+      for (const [from, to] of before) {
+        parts = parts.flatMap(([p, q]) => (to <= p || from >= q ? [[p, q]] : [[p, from], [to, q]].filter(([m, n]) => m < n)));
+      }
+      before.push([lo, hi]);
+      if (a[along] > b[along]) parts = parts.reverse().map(([p, q]) => [q, p]);
+      for (const [p, q] of parts) draw({ ...a, [along]: p }, "L", { ...a, [along]: q });
+    };
+    const toward = (p, q) => ({
+      x: hundredth(p.x + Math.sign(q.x - p.x) * p.r), y: hundredth(p.y + Math.sign(q.y - p.y) * p.r),
+    });
+    for (const [k, points] of [...over, ...lines].entries()) {
+      drawn = k >= over.length;
+      let at = toward(points[0], points[0]);
+      for (let i = 1; i < points.length; i += 1) {
+        const p = points[i];
+        const from = toward(p, points[i - 1]);
+        straight(at, from);
+        if (i === points.length - 1) break;
+        at = toward(p, points[i + 1]);
+        const by = `Q${hundredth(p.x)} ${hundredth(p.y)} `;
+        const key = `${from.x} ${from.y} ${by}${at.x} ${at.y}`;
+        if (!curves.has(key)) draw(from, by, at);
+        curves.add(key);
+      }
+    }
+    return d;
+  }
+
+  /// Step `id`'s own lines of `lines` (cardLines'), into it and out of it, with paths of their
+  /// own, to draw over the rest while the step is pointed at or focused.
+  function cardLinesOf(lines, id) {
+    const connections = lines.connections.filter((c) => c.from === id || c.to === id);
+    return { connections, paths: pathsOf(connections) };
+  }
+
+  /// One SVG path's data for the lines of `lines` (cardLines') that aren't step `id`'s own, to
+  /// draw dimmed under those: without what they share, or it would show through a dotted line.
+  function cardOthers(lines, id) {
+    const placed = lines.connections.filter((c) => c.points);
+    const own = placed.filter((c) => c.from === id || c.to === id);
+    return pathOnce(placed.filter((c) => !own.includes(c)).map((c) => c.points), own.map((c) => c.points));
+  }
+
+  return { SIZE, FONTS, KINDS, STATUSES, REST, layout, wrap, cardGraph, cardLines, cardLinesOf, cardOthers };
 })();

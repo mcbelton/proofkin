@@ -338,6 +338,83 @@ never with their text, a thread's text or a secret. It records:
 - each lesson remembered as rejected, with why and its pull request;
 - each switch change: who turned lessons on or off, and from where.
 
+### Which agent tends a repository's lessons
+
+Several of your agents may have the same repository linked, with lessons on. An agent tends its
+lessons only once it has worked on them
+([#4732](https://github.com/mcbelton/proofkin/issues/4732)): it has gathered from a merged
+pull request of the repository, has a lesson waiting for it, or has its own lessons pull request
+open. Its own files say so, before it asks GitHub or a model anything. Any other agent makes no
+GitHub request and no model run for the repository's lessons, even when the development skill is
+nearly full. It doesn't follow another boss's compaction either, and drops the record of one that
+an earlier release kept, so that it no longer shows a row for it. The exception is one that your
+own connected agent says it opened
+([below](#the-boss-takes-over-its-own-peers-compaction)). A repair you ask for, **Follow it** and
+**Decline…** work as before.
+
+A worker leaves [the compaction](#the-boss-offers-a-compaction-of-the-development-skill) to its
+boss while the boss is connected and says that it tends the same repository, on the same GitHub
+host. The boss's word follows changes while they stay connected, and only your own agents are
+told. The worker still proposes the lessons it gathered itself and follows that pull request to
+its end. A waiting lesson that doesn't fit the skill stays in the queue. It offers the compaction
+itself, as before, when its boss:
+
+- only has the repository linked, without having gathered a lesson for it;
+- isn't connected, or has the repository's lessons off;
+- runs a release that doesn't say which repositories it tends.
+
+Of two of your agents, the boss is the one that the other lets do more: control or upgrade it,
+or else run tasks on it. If each lets the other do the same, one of them counts as the boss, so
+they never both leave the compaction to each other. Three or more agents can be each other's
+bosses in a circle. They tell each other whom they leave the compaction to, and the one of them
+with the lowest endpoint id offers it. In a circle of more than 33 agents, which no longer say
+all of them, more than one may offer it.
+
+A worker whose boss begins to tend the repository while the worker's model writes a compaction
+doesn't ask the model again and doesn't open the pull request. It still proposes the lessons that
+wait.
+
+### The boss takes over its own peer's compaction
+
+When a worker already opened a compaction, its boss can finish it
+([#4732](https://github.com/mcbelton/proofkin/issues/4732)). While they are connected, the worker
+tells its boss which open compaction it opened: the GitHub host, repository, pull request number
+and the last commit it knows. The boss takes the pull request over only when all of these hold:
+
+- the peer that says so is connected now and is [your own](internet-p2p.md#your-own-peers);
+  another person's peer on the allowlist doesn't count;
+- the boss has the repository linked, with lessons on, and the pull request is open there into
+  the linked branch;
+- its head on GitHub passes the checks that **Follow it** makes. A head that someone pushes later
+  is checked again before the boss goes on.
+
+The title, description, branch name, author and comments on GitHub never count as a sign of who
+opened it: anyone can write them, and your agents may share one GitHub account.
+
+The boss first waits for the worker to leave the pull request to it. Then it repairs its review
+threads, asks for your approval and merges it, as with a compaction it opened. Meanwhile the
+worker doesn't repair it, ask for approval or merge it, and an approval you gave the worker no
+longer counts. If the worker runs a repair round, it finishes that first. If the boss disconnects
+later, the worker goes on waiting, because the boss may still act on GitHub. It takes the pull
+request up again once that boss, connected, no longer follows it (you turned the repository's
+lessons off there, for example, or no longer mark the boss as your own on the worker). When you
+turn the lessons off, unlink the repository or no longer mark the worker as your own there while
+the boss looks at the pull request or a repair round of the boss runs, the boss starts nothing
+new on it, and the worker waits until that has ended, even if the boss already stopped the
+repair because of what the round pushed. Once you turn the lessons on or link the repository
+again, the boss waits for the worker to leave it the pull request once more.
+
+If you no longer mark the boss as your own while the two aren't connected, the worker can't know
+whether the boss still acts on the pull request, so it waits and its row says so. The decision is
+yours: choose **Follow it** there to have the worker go on now, once you know that the boss no
+longer acts on it, or wait until the boss connects and gives it back.
+
+The boss gives the pull request back when a later head fails the checks, when the worker is
+connected but no longer says that it opened it or is no longer your own, or when the worker
+disconnects before it left it. A compaction that fails any of this stays foreign, and its row
+says why if its head failed the checks. Between releases that don't exchange this, each boss
+follows its own compactions as before.
+
 ### The lessons pull request
 
 Once 5 lessons wait for a repository, or the oldest has waited a week, the boss opens one pull
@@ -417,15 +494,41 @@ dropped.
 ### The boss offers a compaction of the development skill
 
 When the development skill itself exceeds 90% of its limit (58,983 bytes or more with LF
-line endings) and has lessons, the boss offers a compaction as a lessons pull request
+line endings) and has lessons, [the agent that tends them](#which-agent-tends-a-repositorys-lessons)
+offers a compaction as a lessons pull request
 ([#3682](https://github.com/mcbelton/proofkin/issues/3682)). The first offer doesn't
 require a refused lesson, five waiting lessons or a week's wait.
 
 Only the development skill's `## Lessons` section changes. The model combines duplicates,
 shortens wordy lessons and drops lessons about code that no longer exists. The pull request
-names each merged or dropped lesson and says why. The boss checks that the file shrinks.
+names each merged or dropped lesson and says why.
 It aims for under 80% (at most 52,428 bytes with LF line endings). If keeping valid guidance
 means missing that target, the pull request says so.
+
+**A new line that fails its check costs that line, not the compaction**
+([#4732](https://github.com/mcbelton/proofkin/issues/4732)). The boss checks each new line on
+its own and keeps those that pass. It asks the model once more for the others only, with each
+one's original and why it failed, such as not being shorter or having more than 300 characters.
+A lesson with no valid new line after that keeps its original line and evidence, and the pull
+request says how many did. The boss then checks that every lesson not dropped with a reason is
+still there with all its evidence. The pull request opens only if the skill is back at 90% of
+its limit or less, where no compaction is due. Otherwise the attempt fails, and the boss says
+how many lines it shortened and the skill's size before and after.
+
+**After a failed attempt, the boss waits longer each time**
+([#4732](https://github.com/mcbelton/proofkin/issues/4732)): 1 hour, then 2, 4, 8 and 16, then
+a day between attempts at most. An attempt fails when the model gives no usable answer, when the
+skill would still be over 90% of its limit, or when the pull request can't be opened. The boss
+keeps the count, the last reason, the time of the next attempt and the version of the skill
+they were for, so a restart changes none of them. It starts again from no failures once a
+compaction opens, or once the skill changes on the linked branch, which it looks for once an
+hour while it waits. The repository's **Lessons** dialog says how many attempts failed in a row,
+why the last one did and when the next may start. Lessons don't wait for it: after a failed
+attempt, and until the next one, the boss proposes the lessons that are due and still fit the
+skill, and the others stay in the queue. Only when GitHub may yet show the pull request of the
+last attempt do all of them wait. A worker whose boss
+[makes the room instead](#which-agent-tends-a-repositorys-lessons) does the same, but makes no
+next attempt of its own, and its dialog says nothing of the failed ones.
 
 **The boss follows the compaction it opens** as it follows any lessons pull request
 ([#4460](https://github.com/mcbelton/proofkin/issues/4460)). It records the commit it pushed
@@ -497,11 +600,16 @@ fails those checks or shares no history with the linked branch, **Follow it** re
 shows the reason (the sentences above, for a branch that isn't this boss's or shares no history),
 changing nothing. Once followed, the row stops saying why and shows the pull request as any lessons pull
 request. For another boss's compaction there is no **Follow it**: review it on GitHub or decline
-it.
+it. One that your own connected peer says it opened needs none: the boss takes it over by itself,
+as below, or the row says why it can't. **Follow it** also shows, without **Decline…**, for a
+compaction that this agent [left to a boss](#the-boss-takes-over-its-own-peers-compaction) you no
+longer mark as your own.
 
-**Another boss's compaction stays foreign.** The boss never follows it or asks for approval, and
-the row says what it does to new lessons. They wait in the queue for at most 24 hours from the
-pull request's creation on GitHub ("New lessons wait until it is merged, closed or declined, for
+**Another boss's compaction stays foreign**, unless the boss
+[takes it over from your own peer](#the-boss-takes-over-its-own-peers-compaction). The boss never
+follows it or asks for approval, and the row says what it does to new lessons. They wait in the
+queue for at most 24 hours from the pull request's creation on GitHub ("New lessons wait until it
+is merged, closed or declined, for
 at most 24 hours from its creation"). After that, the boss fits them while space remains in the
 skill and refuses those that don't fit ("It was created over 24 hours ago: new lessons are fitted
 while space remains in the skill"). Once GitHub says it merged, new lessons wait however old it
@@ -974,13 +1082,19 @@ request, the round and the commit) and when each was kept:
 - **In the open pull request**, with a link to it on GitHub, and why its merge waits;
 - **Rejected**, with the pull request each was rejected in, and why.
 
+Over them, it says when the boss's last attempts to
+[make room in the development skill](#the-boss-offers-a-compaction-of-the-development-skill)
+failed: how many in a row, why the last one did, and when the next may start.
+
 **Settings › GitHub and the tracker › Merging** lists each linked repository's open lessons
 pull request under **Lessons pull requests**, with who merges it, why it waits from the moment
 it opens (for example *waiting for GitHub checks to finish*), and when the boss looks again.
 **Check now** starts a check or joins one in progress. The row updates when it finishes.
 For a compaction the boss only watches, the row says why it isn't followed, offers **Decline…**
 instead of **Hold**, and **Follow it** when its branch is this boss's. It also says whether new
-lessons wait for it or, 24 hours after its creation, are fitted.
+lessons wait for it or, 24 hours after its creation, are fitted. For one the boss took over from
+your own peer, the row names that peer and says that this is on that peer's word. For one left to
+a boss you no longer mark as your own, it says so and offers **Follow it**.
 
 **Approve merge…** shows when the boss asks for your approval, with the commit it asks about: your
 approval is for that commit, and is refused once the boss asks about another. Right after you
@@ -1012,7 +1126,10 @@ and `POST /api/lessons/pulls/{number}/repair` with an optional
 `{"worker": "<name or id>", "confirm": true, "repository": "owner/name"}`: it answers 409 with
 `{"error": …, "confirm": true}` for a worker that isn't yours until you confirm it. Both
 `GET /api/lessons/pulls` and the repository's lessons list the open lessons pull request's
-possible workers in `workers`.
+possible workers in `workers`. The repository's lessons also have `compaction_failures` while
+attempts to make room in the development skill fail, no lessons pull request is open and this
+agent's boss doesn't make the room instead: `failed` (how many in a row), `why` (the last reason)
+and `next_unix` (when the next may start, in Unix seconds).
 
 ## Built-in skills from practice
 
