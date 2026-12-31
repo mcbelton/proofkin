@@ -27,6 +27,7 @@ use super::holder_waits::{
     Elsewhere, HolderWaits, Look, Patience, Presence, about_to_take, awaiting_upgrade,
     disconnected, fails, holder_of, other_makes, patience, presence,
 };
+use super::left_work::{self, Taking, taking_left};
 use super::live_squads::LiveSquads;
 use super::m365::{
     apply_changes, ask_workiq, change_previews, evidence_labels, m365_refusal, proposal_problem,
@@ -78,7 +79,7 @@ use crate::agent::{Agent, Delivered, PeerGone, PeerInfo, PeerPaused, RunSection}
 use crate::check_history::CheckHistory;
 use crate::evidence::Evidence;
 use crate::knowledge::{KnowledgeBase, union_labels};
-use crate::llm::LlmTask;
+use crate::llm::{LlmTask, TakenUp};
 use crate::project::StepRepo;
 use crate::protocol::{
     ControlOrigin, ControlState, ControlStatus, Origin, Phase, Progress, Rank, Waiting,
@@ -272,6 +273,9 @@ impl ReadyRun {
         run.workiq = ctx.work_log.records();
         // Kept even when nothing is held, so its resume doesn't fall back to the audit log.
         run.holds = Some(super::RunHolds::of(&ctx.pauses.now()));
+        let snapshot = ctx.retries.now();
+        run.keep_retries(&snapshot);
+        run.retries = snapshot;
         if let Some(t) = tracking {
             let known = t.tracked.problems.len();
             let tracked = on_heap(|| t.finish(&run)).await;
@@ -1653,9 +1657,12 @@ pub(crate) async fn run_plan_reporting(
     let mut move_changes = ctx.moves.subscribe();
     // Its owner trying a failed step again now wakes it (#2962).
     let mut retry_changes = ctx.retries.subscribe();
-    // A step tried again now before a restart goes on from its work where that is (#2962).
-    for (id, retried) in ctx.retries.now().retried {
+    // A step tried again now before a restart goes on from its work where that is (#2962),
+    // unless another member is given it as a patch (#4837).
+    let retries = ctx.retries.now();
+    for (id, retried) in retries.retried.clone() {
         if !states.get(&id).is_some_and(StepState::finished)
+            && !retries.as_patch(&id)
             && let Some(original) = plan.steps.iter().find(|step| step.id == id)
         {
             retry_on_member(
@@ -2181,7 +2188,9 @@ pub(crate) async fn run_plan_reporting(
                         work
                     };
                     clocks.insert(id.clone(), clock.clone());
+                    let taking = Taking::of(agent, ctx, step, rejoined, &clock);
                     let work = within_pauses(clock, ctx.pauses.clone(), id.clone(), !step.pr, work);
+                    let work = taking_left(taking, work);
                     let agent = agent.clone();
                     running.spawn(async move {
                         let (result, section) = taken_in(agent, None, work).await;
@@ -3421,8 +3430,17 @@ pub(crate) async fn run_plan_reporting(
                         }
                         task.patch = kept.patch.clone().or(task.patch.take());
                     }
-                    // Tried again now (#2962): it goes on from the work its timeout cut short.
+                    // Tried again now (#2962), or resumed on the member that kept it (#4837): it
+                    // goes on from the work its timeout cut short. Another member is given that
+                    // work as a patch, if there is one.
+                    let mut taken_up = None;
+                    if rework.is_none() && patch_from.as_deref() != Some(step.id.as_str()) {
+                        let refusal = || left_work::refusal(&peer, step);
+                        taken_up = ctx.retries.placed(&step.id, &peer.name, runs_dir, refusal);
+                        goes_on |= taken_up.is_some();
+                    }
                     if rework.is_none()
+                        && !ctx.retries.now().as_patch(&step.id)
                         && let Some(retried) = ctx.retries.of(&step.id)
                     {
                         task.prompt = format!("{}\n\n{}", task.prompt, retried.prompt());
@@ -3436,7 +3454,8 @@ pub(crate) async fn run_plan_reporting(
                     // whose work it can't read back that way lets it change none.
                     let own_earlier = (patch_from.as_deref() == Some(step.id.as_str()))
                         .then(|| task.patch.clone())
-                        .flatten();
+                        .flatten()
+                        .or_else(|| taken_up.as_ref().map(|(_, patch)| patch.clone()));
                     let kept_patch = |id: &str| -> anyhow::Result<Option<String>> {
                         if id == step.id {
                             return Ok(own_earlier.clone());
@@ -3475,6 +3494,14 @@ pub(crate) async fn run_plan_reporting(
                         states.insert(step.id.clone(), state);
                         changed = true;
                         continue;
+                    }
+                    if let Some((work, patch)) = taken_up {
+                        task.taken_up = Some(Box::new(TakenUp {
+                            member: work.peer,
+                            patch,
+                            changes: fan_in::may_change(plan, &step.id, &recorded)
+                                .unwrap_or_default(),
+                        }));
                     }
                     // Work it goes on with from an earlier task keeps what that one's started
                     // from.
@@ -3766,6 +3793,7 @@ pub(crate) async fn run_plan_reporting(
                     // Its timeout counts from when its member says its task runs (#1629).
                     clock = StepClock::at_member(step.timeout);
                     let progress = clock.clone().reporting(progress);
+                    let progress = ctx.retries.clone().hearing(step.id.clone(), progress);
                     let delegation = delegation.keeping_logs();
                     // Moved, a pull request step's peer hands on a round in progress (#1600).
                     let (hand_over, handing_over) = hand_over_channel(step);
@@ -3811,8 +3839,8 @@ pub(crate) async fn run_plan_reporting(
                     .map(|why| format!("moved here: {why}"))
                     .or(again);
                 let more_time = timeout_resumes.note(&step.id);
-                // Tried again now, its timeout having cut it short (#2962).
-                let tried_again = ctx.retries.of(&step.id).map(|retried| retried.note());
+                // Tried again now (#2962) or resumed (#4837), its timeout having cut it short.
+                let tried_again = ctx.retries.note(&step.id);
                 // Sent again after this agent restarted, its peer having stopped it (#1991).
                 let restarted = restarts.note(&step.id);
                 // On the code model now, having run out of time (#3830).
@@ -3876,7 +3904,9 @@ pub(crate) async fn run_plan_reporting(
                 // nor Microsoft 365 changes being made (none is made again).
                 let stoppable = !step.pr && step.applies_changes().is_none();
                 clocks.insert(id.clone(), clock.clone());
+                let taking = Taking::of(agent, ctx, step, sent_task, &clock);
                 let work = within_pauses(clock, ctx.pauses.clone(), id.clone(), stoppable, work);
+                let work = taking_left(taking, work);
                 let agent = agent.clone();
                 running.spawn(async move {
                     let _label = label;
@@ -5090,8 +5120,9 @@ pub(crate) async fn run_plan_reporting(
                     (Some(more), Some(note)) => Some(format!("{more}; {note}")),
                     (more, note) => more.or(note),
                 };
-                // And that its owner tried it again now (#2962).
-                let note = match (ctx.retries.of(&id).map(|retried| retried.note()), note) {
+                // And that its owner tried it again now (#2962), or what its resume went on from
+                // (#4837).
+                let note = match (ctx.retries.note(&id), note) {
                     (Some(again), Some(note)) => Some(format!("{again}; {note}")),
                     (again, note) => again.or(note),
                 };
@@ -5174,12 +5205,17 @@ pub(crate) async fn run_plan_reporting(
                     ..
                 } = &state
                     && original.availability.is_none()
-                    && super::TimedOut::of_error(error).is_some()
+                    && let Some(timed_out) = super::TimedOut::of_error(error)
                     && let Some(did) = did
                 {
+                    let left = ctx.retries.take_left(&id);
                     let work = CutWork {
+                        patch: left.patch,
+                        no_patch: left.no_patch,
                         peer: peer.clone(),
                         task_id,
+                        cut_at: Some(timed_out.timeout),
+                        share: original.share.clone(),
                         ..did
                     };
                     ctx.retries.cut(&id, work);
@@ -5236,6 +5272,10 @@ pub(crate) async fn run_plan_reporting(
                     .is_some_and(|fact| fact.trusted)
                     && reported_by_own(agent, ctx, states.get(&id));
                 ctx.lessons.observe(&id, &mut progress, own);
+                // One taken up again after a restart says here that it started over (#4837).
+                if let Some(why) = &progress.patch_refused {
+                    ctx.retries.patch_refused(&id, why);
+                }
                 if let Some(wait) = machine_waits.get_mut(&id) {
                     wait.saw(&progress, std::time::Instant::now());
                 }

@@ -537,6 +537,13 @@ impl StepClock {
         }
     }
 
+    /// Whether the member's last report of the model's activity has it change anything.
+    pub(super) fn progressed(&self) -> bool {
+        let clock = self.state.lock().unwrap();
+        let activity = clock.activity.as_ref();
+        activity.is_some_and(|activity| activity.edits > 0 || !activity.files.is_empty())
+    }
+
     /// `report`, with this clock taking in first what the member says (see
     /// [`StepClock::saw`]).
     pub(super) fn reporting(self, mut report: impl FnMut(Progress)) -> impl FnMut(Progress) {

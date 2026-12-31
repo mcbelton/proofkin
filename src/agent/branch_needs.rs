@@ -181,23 +181,28 @@ struct Looked {
     version: Option<u64>,
     going: Vec<(PathBuf, Option<SystemTime>, u64)>,
     resuming: Resuming,
+    peers: BTreeMap<String, String>,
     words: Arc<Words>,
 }
 
 impl Looked {
-    /// Looks again, with the runs `resuming` others now, working the words out anew only when a
-    /// run changed. It blocks.
+    /// Looks again, with the runs `resuming` others and the endpoint ids of `peers` by name now,
+    /// working the words out anew only when any of it changed. It blocks.
     fn again(
         self,
         index: &Arc<RunIndex>,
         profile: &Profile,
         boss: &str,
         resuming: Resuming,
+        peers: BTreeMap<String, String>,
     ) -> Self {
         let (runs, progress) = (profile.runs_dir(), profile.runs_in_progress_dir());
         // The journals first, as `resuming`: a run is saved before its journal goes.
         let going = journals(&progress);
-        if self.version == Some(index.version()) && self.going == going && self.resuming == resuming
+        if self.version == Some(index.version())
+            && self.going == going
+            && self.resuming == resuming
+            && self.peers == peers
         {
             return self;
         }
@@ -212,15 +217,17 @@ impl Looked {
             tracked: None,
             finished: BTreeMap::new(),
             running: BTreeMap::new(),
+            retries: crate::plan::Retries::default(),
         }));
         let (version, saved) = index.kept();
-        let words = branch_needs::words(boss, &saved, &plans, |run, step| {
+        let words = branch_needs::words(boss, &saved, &plans, &peers, |run, step| {
             runs.join(run).join(format!("{step}.patch")).is_file()
         });
         Self {
             version: Some(version),
             going,
             resuming,
+            peers,
             words: Arc::new(words),
         }
     }
@@ -257,10 +264,19 @@ impl Inner {
         loop {
             connected.borrow_and_update();
             let resumes = resuming.borrow_and_update().clone();
+            let peers: BTreeMap<String, String> = {
+                let trust = self.trust.lock().unwrap();
+                let ids = trust
+                    .peers
+                    .iter()
+                    .map(|p| (p.name.clone(), p.id.to_string()));
+                ids.collect()
+            };
             let (last, index, profile, boss) =
                 (looked.clone(), index.clone(), profile.clone(), boss.clone());
-            let look =
-                tokio::task::spawn_blocking(move || last.again(&index, &profile, &boss, resumes));
+            let look = tokio::task::spawn_blocking(move || {
+                last.again(&index, &profile, &boss, resumes, peers)
+            });
             match look.await {
                 Ok(now) => {
                     looked = now;
@@ -362,11 +378,14 @@ mod tests {
     use super::*;
     use crate::agent::tests::{grant, local_peer};
     use crate::agent::{Agent, AgentConfig};
-    use crate::audit::AuditLog;
-    use crate::branch_needs::tests::{done, failed, merged, on_issue_10, ran, run};
+    use crate::audit::{AuditEntry, AuditLog, Outcome};
+    use crate::branch_needs::tests::{
+        UNFINISHED, cut_short, done, failed, merged, on_issue_10, ran, run, timed_out,
+    };
     use crate::branch_needs::{Kept, MergedPull};
     use crate::housekeeping::tests::{keeper, task_branch};
-    use crate::housekeeping::{Folder, Housekeeping, InUse};
+    use crate::housekeeping::{Folder, Housekeeping, InUse, Policy};
+    use crate::llm::{Access, LlmTask, Provider};
     use crate::plan::StepState;
     use crate::shares::DATA_SHARE;
 
@@ -481,6 +500,100 @@ mod tests {
         assert!(removed.name.ends_with(&branch), "{removed:?}");
         let landed = "its plan's pull request #9 merged ";
         assert!(removed.why.starts_with(landed), "{removed:?}");
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Issue #4837: a worker keeps the branch of a step whose timeout ended its run, past the
+    /// limit for unfinished work, as its boss says a resume may go on from it. Its boss's word
+    /// has it removed once the step passed in a resume, once a resume's newer kept work replaced
+    /// it, and once its run can't be resumed any more; the newer work's branch stays.
+    #[tokio::test]
+    async fn a_timed_out_steps_branch_stays_until_its_boss_says_no_resume_needs_it() {
+        let root = tempfile::tempdir().unwrap();
+        let open = |name: &str| Profile::open_in(root.path(), name).unwrap();
+        let (at_boss, at_worker) = (open("boss"), open("worker"));
+        let (boss_key, worker_key) = (SecretKey::generate(), SecretKey::generate());
+        let (boss_id, worker_id) = (boss_key.public(), worker_key.public());
+        let repo = crate::worktree::tests::repo().await;
+        let log = AuditLog::new(at_worker.audit_path());
+        let now = SystemTime::now();
+        let mut left = Vec::new();
+        for (task_id, run) in [(1, "r1"), (2, "r2"), (3, "r3"), (4, "r2-again")] {
+            let task = LlmTask::new(Provider::Copilot, "Fix it");
+            let stopped = Ok("It was cancelled.".to_owned());
+            let access = Some(Access::Full);
+            let mut entry =
+                AuditEntry::new("boss", &boss_id, task_id, &task, access, &stopped, now);
+            entry.outcome = Outcome::Cancelled;
+            entry.origin = Some(format!("step fix of run {run}"));
+            log.record(&entry);
+            let branch = format!("p2p/boss/{task_id}-{}", entry.ts_ms / 1000);
+            task_branch(repo.path(), &branch, "Fix it (unfinished)");
+            left.push(format!("{DATA_SHARE}: {branch}"));
+        }
+        // No limit, so only what the boss says keeps a branch.
+        let keeper = Housekeeping {
+            policy: Policy {
+                branches: Duration::ZERO,
+                ..Policy::default()
+            },
+            folders: vec![Folder {
+                name: DATA_SHARE.into(),
+                repo: repo.path().to_owned(),
+                base: None,
+            }],
+            audit: Some(at_worker.audit_path()),
+            branch_needs: Some(at_worker.branch_needs_path()),
+            ..keeper(root.path())
+        };
+        let ended = |id: &str, states: &[(&str, StepState)], cut: &[(u64, u64)]| {
+            timed_out(id, (boss_id, worker_id), states, cut_short(cut))
+        };
+        let broke = [("fix", failed())];
+        for (task_id, id) in [(1, "r1"), (2, "r2"), (3, "r3")] {
+            let run = ended(id, &broke, &[(task_id, 3)]);
+            run.save(&at_boss.runs_dir()).unwrap();
+        }
+        let config = agent("worker", &worker_key, ("boss", boss_id), &at_worker);
+        let (worker, _we) = Agent::bind(config).await.unwrap();
+        let config = agent("boss", &boss_key, ("worker", worker_id), &at_boss);
+        let (boss, _be) = Agent::bind(config).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        kept_once(&at_worker, boss_id, 1..=3, |need| *need == UNFINISHED).await;
+        let record = keeper.run(&InUse::default());
+        assert!(record.removed.is_empty(), "{record:?}");
+
+        let passed = [
+            ("fix", done(worker_id, boss_id, 9, Some("patch"))),
+            ("ship", failed()),
+        ];
+        let mut again = [
+            ended("r1-again", &passed, &[]),
+            ended("r2-again", &broke, &[(4, 2)]),
+            ended("r3-again", &broke, &[]),
+        ];
+        for (run, earlier) in again.iter_mut().zip(["r1", "r2", "r3"]) {
+            run.resumes = Some(earlier.into());
+        }
+        again[2].plan_text = "fix @worker:app no-longer-an-option=1 colour\nfix twice".into();
+        for run in again {
+            run.save(&at_boss.runs_dir()).unwrap();
+        }
+        for (task_id, need) in [
+            (1, Need::StepPassed),
+            (2, Need::Replaced),
+            (3, Need::NotResumable),
+            (4, UNFINISHED),
+        ] {
+            kept_once(&at_worker, boss_id, task_id..=task_id, |said| *said == need).await;
+        }
+        let record = keeper.run(&InUse::default());
+        let removed: Vec<&str> = record.removed.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(removed, left[..3], "{record:?}");
+        let plan = keeper.plan(&InUse::default(), SystemTime::now());
+        assert_eq!(plan.kept.len(), 1, "{plan:?}");
+        assert_eq!(plan.kept[0].name, left[3]);
         boss.shutdown().await;
         worker.shutdown().await;
     }

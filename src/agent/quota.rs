@@ -243,6 +243,7 @@ mod tests {
             counted: None,
             sessions: None,
             step,
+            left: std::sync::Arc::default(),
         }
     }
 

@@ -108,10 +108,15 @@ type Inherited = BTreeMap<String, Option<(String, String)>>;
 
 /// What a worktree hands on as it goes, when asked to before (see [`Worktree::hand_on`]):
 /// what is left in it, as a patch from its base. A pull request step's review or CI-fix round
-/// hands its work on so when its requester moves the step to another peer (#1600).
+/// hands its work on so when its requester moves the step to another peer (#1600), and another
+/// step's task when its requester stops it: the commit its branch keeps (#4837, see
+/// [`Handover::of_kept_commit`]).
 #[derive(Debug, Default)]
 pub struct Handover {
     asked: AtomicBool,
+    /// It hands on what the worktree committed as it went ([`Worktree::keep_unfinished`]),
+    /// nothing if it committed nothing.
+    committed: bool,
     left: StdMutex<Option<String>>,
     /// The worktree that went, when what is left in it couldn't be read.
     unread: StdMutex<Option<UnreadWorktree>>,
@@ -141,6 +146,16 @@ impl UnreadWorktree {
 }
 
 impl Handover {
+    /// One that hands on the commit the worktree keeps of its unfinished work as it goes
+    /// ([`Worktree::keep_unfinished`]), and so only work its step may commit: none when that
+    /// commit is refused.
+    pub(crate) fn of_kept_commit() -> Self {
+        Self {
+            committed: true,
+            ..Self::default()
+        }
+    }
+
     /// Asks the worktree for what is left in it once it goes.
     pub fn ask(&self) {
         self.asked.store(true, Ordering::SeqCst);
@@ -2178,6 +2193,57 @@ impl Worktree {
         self.apply_with(patch, made_by, false).await
     }
 
+    /// Applies `patch` as [`Self::apply_for_step`] does, before anything else changed in the
+    /// worktree, but whole or not at all: when it is refused, doesn't apply or would leave
+    /// conflicts, every file it changes is put back as the worktree's commit has it (#4837).
+    pub(crate) async fn apply_whole(&self, patch: &str, made_by: &[String]) -> Result<()> {
+        let error = match self.apply_for_step(patch, made_by).await {
+            Ok(applied) if applied.conflicts.is_empty() => return Ok(()),
+            Ok(applied) => anyhow::anyhow!(
+                "it conflicts with the repository as it is now in {}",
+                conflicts_named(&applied.conflicts)
+            ),
+            Err(error) => error,
+        };
+        self.undo_patch(patch)
+            .await
+            .context("putting back the files a patch that doesn't apply changed")?;
+        Err(error)
+    }
+
+    async fn undo_patch(&self, patch: &str) -> Result<()> {
+        git(
+            &self.path,
+            &self.hooks,
+            &["reset", "-q", "--hard", &self.base],
+        )
+        .await?;
+        self.inherited.lock().unwrap().clear();
+        let file = self.path.with_extension("undone.patch");
+        std::fs::write(&file, patch)?;
+        let file_arg = file.to_string_lossy().into_owned();
+        let args = ["apply", "--numstat", "-z", &file_arg];
+        let listing = git(&self.path, &self.hooks, &args).await;
+        let _ = std::fs::remove_file(&file);
+        // One git can't read changed nothing.
+        let Ok(listing) = listing else {
+            return Ok(());
+        };
+        let mut paths = numstat_paths(&listing);
+        // One outside the worktree was refused before anything changed.
+        paths.retain(|path| {
+            let mut parts = Path::new(path).components();
+            parts.all(|part| matches!(part, std::path::Component::Normal(_)))
+        });
+        // A few at a time: a command line has a length limit.
+        for chunk in paths.chunks(100) {
+            let mut args = vec!["--literal-pathspecs", "clean", "-fdqx", "--"];
+            args.extend(chunk.iter().map(String::as_str));
+            git(&self.path, &self.hooks, &args).await?;
+        }
+        Ok(())
+    }
+
     /// Merges `patch`, another step's work, onto the worktree's files after the work already
     /// in them, which isn't committed: a fan-in's, which starts from the first step it applies
     /// and merges the others' onto it, in order (#2309). As [`Worktree::apply_for_step`] does,
@@ -3312,6 +3378,13 @@ fn left_patch(path: &Path, hooks: &Path, base: &str) -> Result<Option<String>> {
     Ok((!patch.is_empty()).then_some(patch))
 }
 
+/// What worktree `path`'s commit changes since `base`, as a binary patch: None if nothing. It
+/// blocks.
+fn commit_patch(path: &Path, hooks: &Path, base: &str) -> Result<Option<String>> {
+    let patch = git_blocking(path, hooks, &["diff", "--binary", base, "HEAD"])?;
+    Ok((!patch.is_empty()).then_some(patch))
+}
+
 /// Removes worktree `path` of `repo` with what is in it. It blocks.
 fn remove_worktree(repo: &Path, hooks: &Path, path: &Path) {
     let path = path.to_string_lossy();
@@ -3326,7 +3399,8 @@ impl Drop for Worktree {
     /// the worktree. One it couldn't hand on what is left of stays (see [`UnreadWorktree`]).
     fn drop(&mut self) {
         let mut stays = false;
-        if let Some(to) = self.handover.take().filter(|to| to.asked()) {
+        let handover = self.handover.take().filter(|to| to.asked());
+        if let Some(to) = handover.as_ref().filter(|to| !to.committed) {
             match left_patch(&self.path, &self.hooks, &self.base) {
                 Ok(left) => *to.left.lock().unwrap() = left,
                 Err(error) => {
@@ -3344,13 +3418,21 @@ impl Drop for Worktree {
                 }
             }
         }
-        if let Some(message) = self.unfinished.take()
-            && let Err(error) = self.commit_left(&message)
-        {
-            eprintln!(
-                "could not keep the unfinished work in {}: {error:#}",
-                self.path.display()
-            );
+        if let Some(message) = self.unfinished.take() {
+            let kept = self.commit_left(&message).and_then(|_| {
+                let Some(to) = handover.as_ref().filter(|to| to.committed) else {
+                    return Ok(());
+                };
+                let left = commit_patch(&self.path, &self.hooks, &self.base)?;
+                *to.left.lock().unwrap() = left;
+                Ok(())
+            });
+            if let Err(error) = kept {
+                eprintln!(
+                    "could not keep the unfinished work in {}: {error:#}",
+                    self.path.display()
+                );
+            }
         }
         if self.keep_caches
             && let Err(error) = self.save_caches()
@@ -5203,6 +5285,89 @@ pub(crate) mod tests {
         done.commit("done").await.unwrap();
         drop(done);
         assert_eq!(subject("p2p/boss/9-1").await, "done");
+    }
+
+    /// Issue #4837: a stopped task's worktree hands on the commit it keeps, and only that: not
+    /// what the commit leaves out, nor anything when its step may not commit the work.
+    #[tokio::test]
+    async fn a_stopped_tasks_kept_commit_is_what_its_worktree_hands_on() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let mut handed = Vec::new();
+        for (branch, asked, file) in [
+            ("p2p/boss/7-1", true, "new.txt"),
+            ("p2p/boss/8-1", false, "new.txt"),
+            ("p2p/boss/9-1", true, ".proofkin/skills/own.md"),
+        ] {
+            let mut wt = Worktree::create(repo.path(), root.path(), branch)
+                .await
+                .unwrap();
+            wt.limit_to_step(&[]);
+            wt.keep_unfinished("Half done (unfinished)".into());
+            let to = Arc::new(Handover::of_kept_commit());
+            wt.hand_on(to.clone());
+            write_file(&wt.path, file, "half\n");
+            write_file(&wt.path, "__pycache__/a.pyc", "\0");
+            if asked {
+                to.ask();
+            }
+            drop(wt);
+            handed.push(to.take());
+        }
+        let patch = handed[0].as_deref().expect("the commit is handed on");
+        assert!(patch.contains("+++ b/new.txt") && !patch.contains("__pycache__"));
+        assert_eq!(handed[1..], [None, None]);
+    }
+
+    /// Issue #4837: work handed on whole that conflicts with the folder, or changes a file it may
+    /// not, leaves nothing behind: neither its other files nor conflict markers.
+    #[tokio::test]
+    async fn a_whole_patch_that_doesnt_apply_leaves_the_folder_as_it_was() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let hooks = root.path().join(".no-hooks");
+        let make = |branch: &'static str| Worktree::create(repo.path(), root.path(), branch);
+        let patch_of = |file: &'static str| {
+            let made = make("p2p/boss/made");
+            async move {
+                let mut wt = made.await.unwrap();
+                wt.keep_unfinished("half".into());
+                let to = Arc::new(Handover::of_kept_commit());
+                wt.hand_on(to.clone());
+                write_file(&wt.path, file, "theirs\n");
+                write_file(&wt.path, "sub/new.txt", "new\n");
+                to.ask();
+                let path = wt.path.clone();
+                drop(wt);
+                assert!(!path.exists());
+                to.take().unwrap()
+            }
+        };
+        let conflicts = patch_of("a.txt").await;
+        git(repo.path(), &hooks, &["branch", "-D", "p2p/boss/made"])
+            .await
+            .unwrap();
+        let refused = patch_of(".proofkin/skills/own.md").await;
+        write_file(repo.path(), "a.txt", "ours\n");
+        commit_all(repo.path(), &hooks, "ours").await;
+
+        let wt = make("p2p/boss/next").await.unwrap();
+        for (patch, why) in [
+            (conflicts.as_str(), "it conflicts with the repository"),
+            (&refused, ".proofkin/skills/own.md"),
+            ("not a patch", ""),
+        ] {
+            let error = wt.apply_whole(patch, &[]).await.unwrap_err();
+            assert!(format!("{error:#}").contains(why), "{error:#}");
+            let status = ["status", "--porcelain", "--ignored"];
+            let status = git(&wt.path, &wt.hooks, &status).await.unwrap();
+            assert_eq!(status, "", "{why}");
+            let text = std::fs::read_to_string(wt.path.join("a.txt")).unwrap();
+            assert_eq!(text, "ours\n");
+        }
+        let made_by = [".proofkin/skills/own.md".to_owned()];
+        wt.apply_whole(&refused, &made_by).await.unwrap();
+        assert!(wt.path.join("sub/new.txt").is_file());
     }
 
     #[tokio::test]

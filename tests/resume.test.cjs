@@ -1,15 +1,16 @@
 // Cases for resuming a plan run that stopped (ui/resume.js): what the Resume… dialog lists as
 // reused and run as each failed step goes on, the request it sends, and when a plan's card in
-// Tasks and the evidence run dialog offer Resume… or link the runs. tests/ui.rs runs this
-// with node.
+// Tasks and the evidence run dialog offer Resume… or link the runs. And, in the dialog itself on
+// the fake page of tests/fake-page.cjs, the work each step goes on from and its Start over
+// instead (#4837). tests/ui.rs runs this with node.
 const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
 const code = fs.readFileSync(path.join(__dirname, "..", "ui", "resume.js"), "utf8");
-const { resumeLists, resumeAsk, resumeSendsBack, resumeSendBackText, resumeOnlyAgainText, resumeStaysText, resumeOffer, resumeRunState } =
-  vm.runInThisContext(`${code}\n;({ resumeLists, resumeAsk, resumeSendsBack, resumeSendBackText, resumeOnlyAgainText, resumeStaysText, resumeOffer, resumeRunState })`);
+const { resumeLists, resumeAsk, resumeSendsBack, resumeSendBackText, resumeOnlyAgainText, resumeStaysText, resumeOffer, resumeRunState, resumeKeptText } =
+  vm.runInThisContext(`${code}\n;({ resumeLists, resumeAsk, resumeSendsBack, resumeSendBackText, resumeOnlyAgainText, resumeStaysText, resumeOffer, resumeRunState, resumeKeptText })`);
 
 // A run where design, impl and docs finished, the review failed and ship didn't run, as
 // GET /api/runs/ID/resume-preview says (src/resume.rs Resumed::preview). The review builds on
@@ -144,4 +145,152 @@ assert.deepStrictEqual(resumeRunState(details(true), led),
 assert.strictEqual(resumeRunState(details(true), [{ ...led[0], for_peer: undefined }]).offer, true);
 assert.strictEqual(resumeRunState(details(true), [{ ...led[0], run: "r9" }]).offer, true, "another run's");
 
-console.log("ok: resuming a run");
+// The work a timeout cut short that a step goes on from (#4837), by how it gets it.
+const work = (how, more = {}) => ({ edits: 87, member: "belton-devbox", how, reason: null, ...more });
+assert.strictEqual(resumeKeptText(work("member")), "Goes on from 87 edits kept on belton-devbox");
+assert.strictEqual(resumeKeptText(work("member", { edits: 1 })), "Goes on from 1 edit kept on belton-devbox");
+assert.strictEqual(resumeKeptText(work("patch")), "Goes on from 87 edits kept on belton-devbox, handed on as a patch");
+assert.strictEqual(resumeKeptText(work("over", { reason: "belton-devbox is offline." })),
+  "Starts over, without the 87 edits kept on belton-devbox: belton-devbox is offline");
+assert.strictEqual(resumeKeptText(work("over")), "Starts over, without the 87 edits kept on belton-devbox");
+// Only the files its edits changed are known.
+assert.strictEqual(resumeKeptText(work("member", { edits: 0 })), "Goes on from the work kept on belton-devbox");
+assert.strictEqual(resumeKeptText(work("over", { edits: 0 })), "Starts over, without the work kept on belton-devbox");
+assert.strictEqual(resumeKeptText(undefined), null);
+
+/// The dialog on the fake page: `open(steps, failed)` opens it on a run of those, `over(step)`
+/// is that step's Start over instead, and `resume()` sends the request and gives its body.
+function dialogPage() {
+  const { Element, Node, document, $, fire, mount } = require("./fake-page.cjs");
+  const { loadApp } = require("./app-loader.cjs");
+  const ui = path.join(__dirname, "..", "ui");
+  Object.defineProperties(Element.prototype, {
+    type: { get() { return this.getAttribute("type") ?? ""; }, set(v) { this.setAttribute("type", v); } },
+    tagName: { get() { return this.localName.toUpperCase(); } },
+    childElementCount: { get() { return this.children.length; } },
+  });
+  let shown;
+  let sent;
+  const sandbox = Object.assign(loadApp({}), {
+    document, Node, HTMLElement: Element, signIn: Promise.resolve(), authLost: false, token: "token",
+    SESSION_ENDED: "The session ended", UNREACHABLE: "The agent can't be reached",
+    fetch: async (url, options = {}) => {
+      if (options.method === "POST") sent = JSON.parse(options.body);
+      return { ok: true, status: 200, statusText: "", json: async () => (options.method === "POST" ? { plan: 4 } : shown) };
+    },
+    toast: () => {}, openRun: () => {}, state: { tasks: [], runs: [], peers: [], squads: [] },
+  });
+  vm.runInContext(code, sandbox, { filename: "resume.js" });
+  mount(fs.readFileSync(path.join(ui, "index.html"), "utf8"), "dialog", 'id="resume-dialog"');
+  document.body.append(sandbox.el("dialog", { id: "run-dialog" }), sandbox.el("h2", { id: "tasks-h", tabindex: "-1" }));
+  $("#resume-form").reset = () => {};
+  sandbox.initResumeDialog();
+  const pick = (input, checked = true) => {
+    input.checked = checked;
+    return fire(input, "change");
+  };
+  return {
+    $, pick, document, fire,
+    over: (id) => document.getElementById(`resume-over-${id}`),
+    fieldset: (id) => $("#resume-failed").querySelectorAll("fieldset")
+      .find((f) => f.querySelector("legend").textContent.startsWith(`Step ${id} `)),
+    open: (steps, failed) => {
+      shown = { steps, failed, reused: [], runs: steps.map((s) => s.step) };
+      return sandbox.openResumeDialog("r1", null);
+    },
+    resume: async () => {
+      sent = null;
+      await fire($("#resume-form"), "submit");
+      return sent;
+    },
+  };
+}
+
+async function keptWork() {
+  const { $, pick, document, fire, over, fieldset, open, resume } = dialogPage();
+  const stopped = (id, kept_work, more = {}) => ({
+    step: id, peer: "w1", on: "@w1:app", movable: false, places: [], send_back: [], runs_if_sent_back: [], kept_work, ...more,
+  });
+  // As GET /api/runs/ID/resume-preview has them: kept work on the step's row of `steps` only.
+  const show = (...failed) => open(
+    failed.map((f) => ({ step: f.step, status: "failed", after: [], ...(f.kept_work ? { kept_work: f.kept_work } : {}) })),
+    failed.map(({ kept_work: _, ...f }) => f),
+  );
+  const kept = (id) => fieldset(id).querySelector(".resume-kept");
+
+  // Each step says its own, beside its name; only one with work to go on from can start over.
+  const markup = "<img src=x onerror=alert(1)><b>w</b>";
+  await show(stopped("build", work("member")), stopped("lint", work("patch", { edits: 1 })),
+    stopped("test", work("over", { member: markup, reason: `${markup} is offline` })), stopped("docs"));
+  assert.strictEqual(kept("build").textContent, "Goes on from 87 edits kept on belton-devbox.");
+  assert.strictEqual(kept("lint").textContent, "Goes on from 1 edit kept on belton-devbox, handed on as a patch.");
+  assert.strictEqual(kept("test").textContent, `Starts over, without the 87 edits kept on ${markup}: ${markup} is offline.`);
+  assert.strictEqual(kept("test").querySelectorAll("*").length, 0, "text, not HTML");
+  assert.strictEqual(kept("docs"), null);
+  assert.deepStrictEqual($("#resume-failed").querySelectorAll('input[type="checkbox"]').map((i) => i.id),
+    ["resume-over-build", "resume-over-lint"]);
+  for (const id of ["build", "lint"]) {
+    assert.strictEqual(over(id).checked, false);
+    assert.strictEqual(over(id).getAttribute("aria-label"), `Start over instead: step ${id}`);
+    assert.strictEqual(over(id).closest("label").textContent, "Start over instead");
+    assert.strictEqual(over(id).getAttribute("aria-describedby"), kept(id).id);
+  }
+
+  // The request names the steps chosen, and none when none is, one chosen and left again too.
+  const two = () => show(stopped("build", work("member")), stopped("lint", work("patch")));
+  await two();
+  assert.deepStrictEqual(await resume(), { steps: {} });
+  await two();
+  await pick(over("lint"));
+  assert.strictEqual(over("build").checked, false, "for its own step only");
+  assert.deepStrictEqual(await resume(), { steps: {}, start_over: ["lint"] });
+  await two();
+  await pick(over("lint"));
+  await pick(over("build"));
+  assert.deepStrictEqual(await resume(), { steps: {}, start_over: ["build", "lint"] });
+  await two();
+  await pick(over("build"));
+  await pick(over("build"), false);
+  assert.deepStrictEqual(await resume(), { steps: {} });
+
+  // Its work sent back, a step does it anew: Start over instead waits for Run it again.
+  const sends = () => show(stopped("build", work("member"), { send_back: ["impl"], runs_if_sent_back: ["impl", "build"] }));
+  const how = (value) => pick(fieldset("build").querySelector(`input[value="${value}"]`));
+  await sends();
+  await pick(over("build"));
+  await how("send_back");
+  assert.ok(over("build").disabled);
+  assert.deepStrictEqual(await resume(), { steps: { build: { how: "send_back" } } });
+  await sends();
+  await pick(over("build"));
+  await how("send_back");
+  await how("again");
+  assert.ok(!over("build").disabled);
+  assert.deepStrictEqual(await resume(), { steps: {}, start_over: ["build"] });
+
+  // Sent to another place, a step may not get that work there: the dialog doesn't say it does.
+  await show(stopped("build", work("member"), { movable: true, places: ["@fast:app"] }));
+  const on = (value) => {
+    const select = document.getElementById("resume-on-build");
+    select.value = value;
+    return fire(select, "change");
+  };
+  await on("@fast:app");
+  assert.strictEqual(kept("build").textContent,
+    "On @fast:app, it goes on from 87 edits kept on belton-devbox if it can. If not, it starts over and its card says why.");
+  await on("");
+  assert.strictEqual(kept("build").textContent, "Goes on from 87 edits kept on belton-devbox.");
+
+  // A step that never got to run in this run may have work from the one before it.
+  await open([{ step: "design", status: "failed", after: [] }, { step: "build", status: "skipped", after: ["design"], kept_work: work("member") }],
+    [stopped("design")]);
+  assert.strictEqual(fieldset("build").querySelector("legend").textContent, "Step build didn't run");
+  assert.strictEqual(kept("build").textContent, "Goes on from 87 edits kept on belton-devbox.");
+  await pick(over("build"));
+  assert.deepStrictEqual(await resume(), { steps: {}, start_over: ["build"] });
+}
+
+keptWork().then(() => console.log("ok: resuming a run"), (err) => {
+  console.error(err);
+  process.exit(1);
+});

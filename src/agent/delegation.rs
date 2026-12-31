@@ -20,6 +20,7 @@ use crate::protocol::{Message, Origin, Phase, Progress, Rank};
 use crate::pulls::RoundRequest;
 use crate::pulls::reviews::Ask;
 use crate::shares::ShareInfo;
+use crate::worktree::MAX_PATCH_BYTES;
 
 /// How a task sent to a peer counts as this agent's work while a restart waits (#1800): a
 /// plan step, or a lessons repair round (#2848), as a step on a peer; any other is part of
@@ -388,6 +389,88 @@ pub(super) struct Stopping {
 /// How long a stop told to a peer is remembered while nobody waits for its answer.
 const STOP_KEPT: Duration = Duration::from_secs(600);
 
+/// How long a step its timeout cancelled waits for its peer's answer to the stop, which hands on
+/// the work it kept (#4837), before it ends without it.
+pub(crate) const LEFT_WAIT: Duration = Duration::from_secs(60);
+
+/// The work a task its requester stopped keeps on its branch, as its peer's answer to the stop
+/// hands it on (#4837).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum LeftWork {
+    /// It kept none, or its peer didn't hand it on.
+    #[default]
+    None,
+    /// The commit it kept, as a patch from the commit it started on.
+    Patch(String),
+    /// A patch over [`MAX_PATCH_BYTES`], so it wasn't sent.
+    TooLarge,
+}
+
+impl LeftWork {
+    /// What a peer's answer hands on: its `patch`, or that it was `too_large`.
+    pub(super) fn answered(patch: Option<String>, too_large: bool) -> Self {
+        match patch.filter(|patch| !patch.is_empty()) {
+            Some(patch) if patch.len() > MAX_PATCH_BYTES => Self::TooLarge,
+            Some(patch) => Self::Patch(patch),
+            None if too_large => Self::TooLarge,
+            None => Self::None,
+        }
+    }
+}
+
+/// Keeps what the peer of a task hands on of its work once it is told to stop, for
+/// [`LeftWatch::take`] (#4837). Dropped, nothing is kept.
+pub(crate) struct LeftWatch {
+    inner: Arc<Inner>,
+    task_id: u64,
+}
+
+impl LeftWatch {
+    /// What the task's peer handed on, once the task was told to stop: waits for its answer at
+    /// most `wait`, and not for a peer that is no longer connected.
+    pub(crate) async fn take(self, wait: Duration) -> LeftWork {
+        let mut wake = self.inner.stops.subscribe();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let peer = {
+                let stopping = self.inner.stopping.lock().unwrap();
+                stopping.get(&self.task_id).map(|s| s.peer)
+            };
+            let waits =
+                peer.is_some_and(|peer| self.inner.peers.lock().unwrap().contains_key(&peer));
+            let now = tokio::time::Instant::now();
+            if !waits || now >= deadline {
+                break;
+            }
+            // A peer that goes away doesn't wake this: look again now and then.
+            let look = now + Duration::from_millis(500);
+            let _ = tokio::time::timeout_at(look.min(deadline), wake.changed()).await;
+        }
+        let mut left = self.inner.left_work.lock().unwrap();
+        left.get_mut(&self.task_id)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for LeftWatch {
+    fn drop(&mut self) {
+        self.inner.left_work.lock().unwrap().remove(&self.task_id);
+    }
+}
+
+impl Agent {
+    /// Keeps what the peer of task `task_id` hands on of its work once the task is told to stop.
+    pub(crate) fn watch_left(&self, task_id: u64) -> LeftWatch {
+        let mut left = self.inner.left_work.lock().unwrap();
+        left.insert(task_id, LeftWork::None);
+        LeftWatch {
+            inner: self.inner.clone(),
+            task_id,
+        }
+    }
+}
+
 impl Inner {
     /// Task `task_id` of run `run` was told to stop at `peer`.
     fn stop_told(&self, task_id: u64, peer: EndpointId, run: String) {
@@ -410,10 +493,14 @@ impl Inner {
         }
     }
 
-    /// `peer` answered task `task_id` after it was told to stop: it has stopped.
-    pub(super) fn stop_answered(&self, peer: &EndpointId, task_id: u64) {
+    /// `peer` answered task `task_id` after it was told to stop: it has stopped, and hands on
+    /// `left` of its work.
+    pub(super) fn stop_answered(&self, peer: &EndpointId, task_id: u64, left: LeftWork) {
         let mut stopping = self.stopping.lock().unwrap();
         if stopping.get(&task_id).is_some_and(|s| &s.peer == peer) {
+            if let Some(kept) = self.left_work.lock().unwrap().get_mut(&task_id) {
+                *kept = left;
+            }
             stopping.remove(&task_id);
             drop(stopping);
             self.stops.send_replace(());

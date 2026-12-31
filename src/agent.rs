@@ -68,6 +68,7 @@ pub use catalogs::Published;
 pub use chat::PrivateChat;
 use connections::{accept_loop, dial, dial_with, refused_task};
 pub use delegation::Delegation;
+pub(crate) use delegation::{LEFT_WAIT, LeftWatch, LeftWork};
 pub use devbox_wakes::DevboxWake;
 #[cfg(test)]
 pub(crate) use devbox_wakes::testing as devbox_testing;
@@ -1269,6 +1270,9 @@ struct ServedTask {
     /// How many files a fan-in's merge left conflicted (#3830): each progress it reports after
     /// that says so.
     conflicts: Option<u32>,
+    /// Why it starts over instead of going on from the work it was handed as a patch (#4837):
+    /// each progress it reports after that says so.
+    patch_refused: Option<Box<str>>,
     /// The activity log of the attempt it runs now, or of its pull request step's latest
     /// round's (#2783): each progress it reports carries it.
     log: Option<crate::step_activity::AttemptLog>,
@@ -1422,6 +1426,17 @@ struct TaskRun {
     /// The pull request step it is, whose rounds count once toward its requester's hourly
     /// quota (see [`quota::StepKey`]).
     step: Option<quota::StepKey>,
+    /// What its worktree hands on of the work it keeps once its requester stops it (#4837).
+    left: Arc<crate::worktree::Handover>,
+}
+
+/// What a task its requester stopped hands on to it.
+#[derive(Debug)]
+enum HandedOn {
+    /// A pull request step's review or CI-fix round in progress (#1600).
+    Round(crate::pulls::MovedRound),
+    /// The work its branch keeps (#4837).
+    Work(delegation::LeftWork),
 }
 
 /// What serving a peer's task produced.
@@ -1577,6 +1592,9 @@ struct Inner {
     /// A run's steps this agent told their peers to stop, by task id, until each peer answers
     /// that it stopped (see [`Agent::stops_confirmed`], #2620).
     stopping: Mutex<HashMap<u64, delegation::Stopping>>,
+    /// What the peers of the stopped tasks this agent waits for hand on of their work, by
+    /// task (see [`Agent::watch_left`], #4837).
+    left_work: Mutex<HashMap<u64, delegation::LeftWork>>,
     /// Wakes [`Agent::stops_confirmed`] when a peer answers a stop.
     stops: watch::Sender<()>,
     worktrees_dir: PathBuf,
@@ -1885,6 +1903,7 @@ impl Agent {
             github_events: config.github_events,
             kept: Mutex::new(HashSet::new()),
             stopping: Mutex::new(HashMap::new()),
+            left_work: Mutex::new(HashMap::new()),
             stops: watch::Sender::new(()),
             worktrees_dir: config.worktrees_dir,
             approvals: Mutex::new(BTreeMap::new()),

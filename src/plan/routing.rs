@@ -877,12 +877,7 @@ fn left_out(
     }
     let work = kept?;
     let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
-    let edits = peer.shares.iter().any(|share| {
-        share.name == folder
-            && share.worktrees
-            && share.access >= crate::llm::Access::WorkspaceWrite
-    });
-    if work.patch.is_some() && !edits {
+    if work.patch.is_some() && !edits_in_worktrees(peer, folder) {
         return Some(format!(
             "its kept work needs edit access in a folder shared with --worktrees; '{folder}' on \
              {} isn't",
@@ -890,6 +885,16 @@ fn left_out(
         ));
     }
     recipients?.refusal_for_labels(step, &work.labels, &peer.name, &peer.id)
+}
+
+/// Whether a task `peer` runs in its `folder` works in a worktree this agent may edit: only
+/// there does it apply earlier work.
+pub(super) fn edits_in_worktrees(peer: &PeerInfo, folder: &str) -> bool {
+    peer.shares.iter().any(|share| {
+        share.name == folder
+            && share.worktrees
+            && share.access >= crate::llm::Access::WorkspaceWrite
+    })
 }
 
 /// Why `peer` would turn `step` down for its model or reasoning effort, as [`admits_step`] says

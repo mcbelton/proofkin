@@ -71,6 +71,9 @@ Each failed step runs again where the plan put it, unless you say otherwise:
   proofkin runs resume <run-id> --profile alice
   proofkin runs resume <run-id> --on review=@fast:app --profile alice
   proofkin runs resume <run-id> --model review=claude-opus-5.5 --effort review=high --profile alice
+A step its timeout cut short goes on from the work its member kept, while that member is
+connected and may take it. To ignore that work:
+  proofkin runs resume <run-id> --start-over build --profile alice
 Send a failed step's work back with what it found: the model steps whose work it built on
 are done again first (each from its own work, told the failed step's result), then it runs
 again:
@@ -93,6 +96,10 @@ card › Resume…). Sign-offs for you (approve @me) are answered here: /approve
         /// Run this failed step again at another reasoning effort (repeatable).
         #[arg(long = "effort", value_name = "STEP=EFFORT")]
         effort: Vec<String>,
+        /// Start this step over: it ignores its kept work, which its timeout cut short
+        /// (repeatable).
+        #[arg(long = "start-over", value_name = "STEP")]
+        start_over: Vec<String>,
         /// What you add for the steps whose work is sent back.
         #[arg(long)]
         note: Option<String>,
@@ -169,6 +176,7 @@ pub(super) async fn run_runs(command: RunsCommand) -> Result<()> {
             on,
             model,
             effort,
+            start_over,
             note,
             wait,
             network,
@@ -176,6 +184,7 @@ pub(super) async fn run_runs(command: RunsCommand) -> Result<()> {
         } => {
             let profile = Profile::open(&profile.name)?;
             let ask = proofkin::resume::Ask::of_cli(&send_back, &on, &model, &effort, note)?;
+            let ask = with_start_over(ask, start_over);
             resume_run(&profile, &id, &ask, Duration::from_secs(wait), network).await?;
         }
         RunsCommand::List { profile } => {
@@ -450,6 +459,9 @@ async fn resume_run(
             found.join(" and ")
         );
     }
+    for line in kept_work_lines(&resumed.runs, &ready.retries.now()) {
+        println!("  {line}");
+    }
     let answering = tokio::spawn(answer_signoffs(agent.clone()));
     let cancellation = RunCancellation::default();
     let run = ready.run_cancellable(&agent, cancellation.clone(), print_step);
@@ -486,6 +498,31 @@ async fn resume_run(
     proofkin::tracker::close_what_ended(profile, &run).await;
     agent.shutdown().await;
     Ok(())
+}
+
+/// `ask`, whose `steps`, one for each `--start-over`, ignore their kept work (#4837).
+fn with_start_over(ask: proofkin::resume::Ask, steps: Vec<String>) -> proofkin::resume::Ask {
+    proofkin::resume::Ask {
+        start_over: steps,
+        ..ask
+    }
+}
+
+/// What `proofkin runs resume` says of each of the steps `runs` with kept work, as the resume
+/// decided it in `retries` (#4837): what it goes on from, or why it starts over.
+fn kept_work_lines(runs: &[String], retries: &proofkin::plan::Retries) -> Vec<String> {
+    use proofkin::plan::How;
+    let said = |step: &String| {
+        let work = retries.goes_on.get(step)?;
+        let said = match (work.how, &work.reason) {
+            (How::Member, _) => format!("Goes on from {}", work.kept()),
+            (How::Patch, _) => format!("Goes on from {}, handed on as a patch", work.kept()),
+            (How::Over, Some(why)) => format!("Starts over: {why}"),
+            (How::Over, None) => "Starts over".to_owned(),
+        };
+        Some(format!("step {step}: {said}"))
+    };
+    runs.iter().filter_map(said).collect()
 }
 
 /// A read waiting for a line must not hold up the exit after Ctrl+C.
@@ -600,5 +637,84 @@ mod tests {
         ]));
         assert!(!parse(&["runs", "verify", "20261115-1"]));
         assert!(!parse(&["runs", "verify"]));
+    }
+
+    /// Issue #4837: `--start-over` takes one step each time, all of which the resume gets, and
+    /// one that isn't a step it runs again is refused by name before any peer is dialed.
+    #[test]
+    fn runs_resume_start_over_names_one_step_each_time_and_refuses_an_unknown_one() {
+        use proofkin::plan::{Plan, StepState};
+        use proofkin::resume::{Ask, prepare_profile};
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let text = "build @w:app Build it\ntest @w:app Test it";
+        let failed = StepState::failed(Some("w".into()), "it broke".into());
+        let states = ["build", "test"].map(|step| (step.to_owned(), failed.clone()));
+        let plan = Plan::parse(text).unwrap();
+        let mut run =
+            proofkin::runs::RunRecord::new("boss", "boss-id", text, &plan, &states.into(), 0);
+        run.id = "run-1".into();
+        run.save(&profile.runs_dir()).unwrap();
+
+        let ask = |flags: &[&str]| {
+            let args = ["proofkin", "runs", "resume", "run-1", "--profile", "boss"];
+            let cli = Cli::try_parse_from([&args, flags].concat()).unwrap();
+            let Some(Command::Runs(RunsCommand::Resume { start_over, .. })) = cli.command else {
+                panic!("not runs resume");
+            };
+            with_start_over(Ask::default(), start_over)
+        };
+        let prepare = |ask: &Ask| prepare_profile(&profile, "run-1", "boss-id", ask).map(|_| ());
+        let once = ask(&["--start-over", "build"]);
+        assert_eq!(once.start_over, ["build"]);
+        prepare(&once).unwrap();
+        let twice = ask(&["--start-over", "build", "--start-over", "test"]);
+        assert_eq!(twice.start_over, ["build", "test"]);
+        prepare(&twice).unwrap();
+        let unknown = ask(&["--start-over", "build", "--start-over", "biuld"]);
+        assert_eq!(
+            format!("{:#}", prepare(&unknown).unwrap_err()),
+            "step biuld can't start over: it isn't a step this resume of run run-1 runs again"
+        );
+    }
+
+    /// Issue #4837: a resume says for each step with kept work, in plan order, what it goes on
+    /// from or why it starts over, and nothing for a step without.
+    #[test]
+    fn runs_resume_says_what_each_step_with_kept_work_goes_on_from() {
+        use proofkin::plan::{GoesOn, How, Retries};
+
+        let work = |edits, how, reason: Option<&str>| GoesOn {
+            edits,
+            member: "belton-devbox".into(),
+            how,
+            reason: reason.map(Into::into),
+        };
+        let retries = Retries {
+            goes_on: [
+                ("build", work(87, How::Member, None)),
+                ("docs", work(1, How::Member, None)),
+                ("api", work(87, How::Patch, None)),
+                (
+                    "test",
+                    work(5, How::Over, Some("belton-devbox isn't connected")),
+                ),
+            ]
+            .map(|(step, work)| (step.to_owned(), work))
+            .into(),
+            ..Retries::default()
+        };
+        let runs = ["test", "build", "lint", "docs", "api"].map(str::to_owned);
+        assert_eq!(
+            kept_work_lines(&runs, &retries),
+            [
+                "step test: Starts over: belton-devbox isn't connected",
+                "step build: Goes on from 87 edits kept on belton-devbox",
+                "step docs: Goes on from 1 edit kept on belton-devbox",
+                "step api: Goes on from 87 edits kept on belton-devbox, handed on as a patch",
+            ]
+        );
+        assert!(kept_work_lines(&runs, &Retries::default()).is_empty());
     }
 }

@@ -1,0 +1,19 @@
+{
+  "claims": [
+    {
+      "id": "BRANCH-NEEDS-UNFINISHED-WORK",
+      "area": "housekeeping",
+      "claim": "A run's boss counts the branch with the unfinished work of a step its timeout cut short as needed while the run or a resume of it goes on, and once it ended, while it may be resumed (#4837). It says so to the step's worker, and that the branch is no longer needed once the step passed in the run or in a resume, once a later attempt's kept work replaced it, or once the run's plan can't be resumed. The worker's housekeeping keeps the branch past its limit until its boss says one of those three, removes it the limit after its task ended then, and keeps it when it can't learn whether a resume needs it: the boss said nothing, or the audit log can't be read.",
+      "tests": [
+        "lib::branch_needs::unfinished_work_a_timeout_cut_short_is_needed_while_a_resume_may_go_on_from_it",
+        "lib::branch_needs::unfinished_work_is_no_longer_needed_once_its_step_passed",
+        "lib::branch_needs::unfinished_work_is_no_longer_needed_once_newer_kept_work_replaced_it",
+        "lib::branch_needs::unfinished_work_is_no_longer_needed_once_its_run_cant_be_resumed",
+        "lib::housekeeping::a_stopped_steps_unfinished_work_stays_unless_its_boss_said_no_resume_needs_it",
+        "lib::housekeeping::a_timed_out_steps_branch_goes_once_its_boss_said_no_resume_needs_it",
+        "lib::housekeeping::an_earlier_attempts_unfinished_work_goes_by_the_later_attempt_of_its_step",
+        "lib::agent::branch_needs::a_timed_out_steps_branch_stays_until_its_boss_says_no_resume_needs_it"
+      ]
+    }
+  ]
+}

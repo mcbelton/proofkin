@@ -4,16 +4,23 @@
 //! once it is done. Only this takes back skipped steps. What a run needs for it, the work each
 //! timeout cut short and each step tried again so, is kept with the run's checkpoint, so it
 //! outlives a restart of the boss.
+//!
+//! A run that resumes a stopped one goes on from that work too (#4837): the stopped run's record
+//! keeps it, and the resumed run starts with its steps as if tried again now (see
+//! [`Retries::go_on`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use super::left_work::{KeptPatch, Left};
 use super::step_clock::TimedOut;
-use super::{Plan, StepState, timeout_text};
+use super::{Plan, Step, StepState, timeout_text};
+use crate::protocol::Progress;
 
 /// What a step's attempt did before its timeout cancelled it, as its member last reported.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,12 +36,82 @@ pub struct CutWork {
     /// The files those edits changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// The timeout that cut it short, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_at: Option<u64>,
+    /// The folder it worked in, whose repository has that branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<String>,
+    /// The patch of that work its member handed on when it stopped, to go on from it on another
+    /// member (#4837).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<KeptPatch>,
+    /// Why it handed on none, if that is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_patch: Option<String>,
 }
 
 impl CutWork {
     /// Whether it made progress: work its member kept.
     pub fn progressed(&self) -> bool {
         self.edits > 0 || !self.files.is_empty()
+    }
+}
+
+/// How a step of a resumed run goes on from the work an earlier attempt left (see [`GoesOn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum How {
+    /// On the member that kept the work, from its branch there.
+    Member,
+    /// On another member, given the work as a patch.
+    Patch,
+    /// It starts over, without that work.
+    Over,
+}
+
+/// What a step of a resumed run goes on from (#4837): the work its timeout cut short in an
+/// earlier attempt. A step without kept work has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoesOn {
+    /// The edits that attempt made.
+    pub edits: u64,
+    /// The member that kept them.
+    pub member: String,
+    pub how: How,
+    /// Why it starts over, though there is kept work.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+impl GoesOn {
+    fn of(work: &CutWork, how: How, reason: Option<String>) -> Self {
+        Self {
+            edits: work.edits,
+            member: work.peer.clone(),
+            how,
+            reason,
+        }
+    }
+
+    /// The kept work and where it is: "87 edits kept on belton-devbox".
+    pub fn kept(&self) -> String {
+        match self.edits {
+            0 => format!("the work kept on {}", self.member),
+            1 => format!("1 edit kept on {}", self.member),
+            edits => format!("{edits} edits kept on {}", self.member),
+        }
+    }
+
+    /// What its card and result say of it.
+    pub fn text(&self) -> String {
+        let kept = self.kept();
+        match (self.how, &self.reason) {
+            (How::Member, _) => format!("goes on from {kept}"),
+            (How::Patch, _) => format!("goes on from {kept}, given to it as a patch"),
+            (How::Over, Some(why)) => format!("starts over without {kept}: {why}"),
+            (How::Over, None) => format!("starts over without {kept}"),
+        }
     }
 }
 
@@ -61,11 +138,96 @@ pub struct Retries {
     /// The steps tried again now, by step.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retried: BTreeMap<String, Retried>,
+    /// In a run that resumes another, what each step with kept work goes on from, by step
+    /// (#4837). Runs kept by earlier releases don't say.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub goes_on: BTreeMap<String, GoesOn>,
+    /// What each step tried again more than once did in the attempts before the one `retried`
+    /// has, oldest first: their branches are told from it (see [`crate::branch_needs`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub earlier: BTreeMap<String, Vec<CutWork>>,
 }
 
 impl Retries {
     pub fn is_empty(&self) -> bool {
-        self.cut.is_empty() && self.retried.is_empty()
+        self.cut.is_empty()
+            && self.retried.is_empty()
+            && self.goes_on.is_empty()
+            && self.earlier.is_empty()
+    }
+
+    /// The newest work kept of step `id`: what its last attempt did before its timeout cut it
+    /// short, or, if that did nothing, what that attempt went on from.
+    pub fn kept(&self, id: &str) -> Option<&CutWork> {
+        let went_on_from = self.retried.get(id).map(|retried| &retried.work);
+        [self.cut.get(id), went_on_from]
+            .into_iter()
+            .flatten()
+            .find(|work| work.progressed())
+    }
+
+    /// `step`, of a run that resumes another, goes on from `work` on the member that kept it, as
+    /// one tried again now does, with the timeout the resume gives it.
+    pub(crate) fn go_on(&mut self, step: &Step, work: CutWork) {
+        self.go_on_as(step, work, How::Member);
+    }
+
+    /// `step`, of a run that resumes another, goes on from `work` on another member than the
+    /// one that kept it, which is given its patch.
+    pub(crate) fn take_up(&mut self, step: &Step, work: CutWork) {
+        self.go_on_as(step, work, How::Patch);
+    }
+
+    fn go_on_as(&mut self, step: &Step, work: CutWork, how: How) {
+        let given = step
+            .timeout
+            .or_else(|| super::fan_in::default_timeout(step))
+            .or(work.cut_at)
+            .unwrap_or_default();
+        self.goes_on
+            .insert(step.id.clone(), GoesOn::of(&work, how, None));
+        let retried = Retried {
+            cut_at: work.cut_at.unwrap_or(given),
+            timeout: given,
+            work,
+            taken_back: Vec::new(),
+        };
+        self.retried.insert(step.id.clone(), retried);
+    }
+
+    /// Step `id`, of a run that resumes another, starts over because of `reason`, though `work`
+    /// was kept. That stays its newest work until an attempt leaves other work.
+    pub(crate) fn start_over(&mut self, id: &str, work: CutWork, reason: String) {
+        self.drop_kept(id, &work, reason);
+        self.cut.insert(id.to_owned(), work);
+    }
+
+    /// Step `id`, of a run that resumes another, starts over because of `reason`, and nothing
+    /// goes on from `work` any more.
+    pub(crate) fn drop_kept(&mut self, id: &str, work: &CutWork, reason: String) {
+        self.retried.remove(id);
+        let over = GoesOn::of(work, How::Over, Some(reason));
+        self.goes_on.insert(id.to_owned(), over);
+    }
+
+    /// Whether the member step `id` runs on is given the work it goes on from as a patch.
+    pub(crate) fn as_patch(&self, id: &str) -> bool {
+        let goes_on = self.goes_on.get(id);
+        goes_on.is_some_and(|goes_on| goes_on.how == How::Patch)
+    }
+
+    /// The work each timeout cut short, by step, a step's oldest first.
+    pub(crate) fn cuts(&self) -> impl Iterator<Item = (&str, &CutWork)> {
+        let earlier = self
+            .earlier
+            .iter()
+            .flat_map(|(step, works)| works.iter().map(move |work| (step.as_str(), work)));
+        let retried = self
+            .retried
+            .iter()
+            .map(|(step, r)| (step.as_str(), &r.work));
+        let cut = self.cut.iter().map(|(step, work)| (step.as_str(), work));
+        earlier.chain(retried).chain(cut)
     }
 }
 
@@ -116,9 +278,9 @@ pub fn eligible(
         _ => None,
     };
     let timed_out = timed_out.ok_or(NotEligible::NotTimedOut)?;
-    match retries.cut.get(id) {
-        Some(cut) if cut.progressed() => Ok(timed_out),
-        _ => Err(NotEligible::NoProgress),
+    match retries.kept(id) {
+        Some(_) => Ok(timed_out),
+        None => Err(NotEligible::NoProgress),
     }
 }
 
@@ -175,10 +337,11 @@ pub(crate) fn retry(
     for step in std::iter::once(id).chain(taken_back.iter().map(String::as_str)) {
         states.insert(step.to_owned(), StepState::Waiting);
     }
+    let work = retries.kept(id).cloned().unwrap_or_default();
     Ok(Retried {
-        cut_at: timed_out.timeout,
+        cut_at: work.cut_at.unwrap_or(timed_out.timeout),
         timeout: timed_out.doubled(),
-        work: retries.cut.get(id).cloned().unwrap_or_default(),
+        work,
         taken_back,
     })
 }
@@ -381,6 +544,9 @@ pub struct RunRetries {
     tx: Arc<tokio::sync::watch::Sender<Retries>>,
     changing: Arc<Mutex<()>>,
     keep: Arc<Mutex<Option<KeepRetries>>>,
+    /// What came of taking the patch of each step its timeout just cut short, until its run
+    /// keeps that with its work (see [`super::left_work`]).
+    left: Arc<Mutex<BTreeMap<String, Left>>>,
     /// The steps asked to be tried again now, not answered yet; none once its run takes no
     /// more.
     asks: Arc<Mutex<Option<Vec<Waiting>>>>,
@@ -410,6 +576,7 @@ impl RunRetries {
             tx: Arc::new(tokio::sync::watch::Sender::new(retries)),
             changing: Arc::default(),
             keep: Arc::default(),
+            left: Arc::default(),
             asks: Arc::new(Mutex::new(Some(Vec::new()))),
             doing: Arc::new(Mutex::new((
                 Doing {
@@ -611,11 +778,109 @@ impl RunRetries {
         }
     }
 
-    /// Step `id`'s attempt its timeout cancelled did `work`.
+    /// Step `id`'s attempt its timeout cancelled did `work`. If that is nothing, the work an
+    /// earlier attempt left stays the newest.
     pub(crate) fn cut(&self, id: &str, work: CutWork) {
         self.change(&[], |retries| {
-            retries.cut.insert(id.to_owned(), work);
+            if work.progressed() || retries.kept(id).is_none() {
+                retries.cut.insert(id.to_owned(), work);
+            }
         });
+    }
+
+    /// Keeps `left` until the run takes in that step `id`'s timeout cut it short.
+    pub(super) fn keep_left(&self, id: &str, left: Left) {
+        self.left.lock().unwrap().insert(id.to_owned(), left);
+    }
+
+    /// What came of taking the patch of step `id`'s work, once.
+    pub(super) fn take_left(&self, id: &str) -> Left {
+        self.left.lock().unwrap().remove(id).unwrap_or_default()
+    }
+
+    /// Step `id` is sent to `peer`. If its resume found work of it to go on from, it does so
+    /// from its branch on the member that kept it. Another member is given its patch, kept in
+    /// `runs_dir`: that work and the patch then. If there is none, or `refusal` says why `peer`
+    /// can't take it, the step starts over instead, and says why.
+    pub(super) fn placed(
+        &self,
+        id: &str,
+        peer: &str,
+        runs_dir: Option<&Path>,
+        refusal: impl FnOnce() -> Option<String>,
+    ) -> Option<(CutWork, String)> {
+        let now = self.now();
+        let how = now.goes_on.get(id)?.how;
+        let work = now.retried.get(id)?.work.clone();
+        let next = if work.peer == peer {
+            How::Member
+        } else {
+            How::Patch
+        };
+        let patch = match next {
+            How::Patch => match (work.patch_in(runs_dir), refusal()) {
+                (Ok(patch), None) => Some(patch),
+                (Err(why), _) | (_, Some(why)) => {
+                    let reason = match how {
+                        How::Member => {
+                            format!("{} couldn't take it when it started, and {why}", work.peer)
+                        }
+                        How::Patch | How::Over => why,
+                    };
+                    self.change(&[], |retries| retries.start_over(id, work, reason));
+                    return None;
+                }
+            },
+            How::Member | How::Over => None,
+        };
+        if next != how {
+            self.change(&[], |retries| {
+                if let Some(goes_on) = retries.goes_on.get_mut(id) {
+                    goes_on.how = next;
+                }
+            });
+        }
+        patch.map(|patch| (work, patch))
+    }
+
+    /// Step `id`'s member couldn't apply the patch of the work it was to go on from, because of
+    /// `why` in its words: it started over. Its member says so with each report.
+    pub(super) fn patch_refused(&self, id: &str, why: &str) {
+        let now = self.now();
+        if now.as_patch(id)
+            && let Some(retried) = now.retried.get(id)
+        {
+            let why = crate::runs::one_line(&crate::redact::redact(why).0);
+            let why: String = why.chars().filter(|c| !c.is_control()).take(200).collect();
+            let reason = format!("its patch doesn't apply there: {why}");
+            let work = retried.work.clone();
+            self.change(&[], |retries| retries.start_over(id, work, reason));
+        }
+    }
+
+    /// `report`, step `id`'s, with these retries taking in first that its member started over
+    /// (see [`Self::patch_refused`]): so its result, which comes after, finds it said.
+    pub(super) fn hearing(
+        self,
+        id: String,
+        mut report: impl FnMut(Progress),
+    ) -> impl FnMut(Progress) {
+        move |progress| {
+            if let Some(why) = &progress.patch_refused {
+                self.patch_refused(&id, why);
+            }
+            report(progress);
+        }
+    }
+
+    /// What step `id`'s card and result say of the attempt before it, if it was tried again now
+    /// or a resume found kept work of it.
+    pub(super) fn note(&self, id: &str) -> Option<String> {
+        let now = self.tx.borrow();
+        match now.goes_on.get(id) {
+            Some(goes_on) => Some(goes_on.text()),
+            None => now.retried.get(id).map(Retried::note),
+        }
     }
 
     /// Step `id` is tried again now as `retried` says.
@@ -625,7 +890,11 @@ impl RunRetries {
             .collect();
         self.change(&again, |retries| {
             retries.cut.remove(id);
-            retries.retried.insert(id.to_owned(), retried);
+            retries.goes_on.remove(id);
+            if let Some(before) = retries.retried.insert(id.to_owned(), retried) {
+                let earlier = retries.earlier.entry(id.to_owned()).or_default();
+                earlier.push(before.work);
+            }
         });
     }
 
@@ -697,6 +966,98 @@ mod tests {
         assert!(idle.take_asks().is_empty());
     }
 
+    /// Issue #4837: what a run going on kept before resumes went on from cut-short work still
+    /// loads, so the run is taken up after its boss was upgraded, and its work is still there to
+    /// go on from.
+    #[test]
+    fn retries_an_earlier_release_kept_still_load() {
+        let work = serde_json::json!({ "peer": "w", "task_id": 7, "edits": 3 });
+        let kept = serde_json::json!({
+            "cut": { "a": work },
+            "retried": { "b": { "cut_at": 60, "timeout": 120, "work": work } },
+        });
+        let kept: Retries = serde_json::from_value(kept).unwrap();
+        assert!(kept.goes_on.is_empty());
+        for step in ["a", "b"] {
+            assert_eq!(kept.kept(step).unwrap().edits, 3, "{step}");
+        }
+    }
+
+    /// Issue #4837: a resumed step whose member can't take it any more as it starts goes to
+    /// another. With no patch of the work, it starts over there and says why; the work stays for
+    /// the next resume. Sent to its member, it goes on.
+    #[test]
+    fn a_resumed_step_sent_to_another_member_starts_over_and_keeps_the_work() {
+        let plan = Plan::parse("a #any:app timeout=1h Build it").unwrap();
+        let work = CutWork {
+            peer: "w1".into(),
+            task_id: Some(7),
+            edits: 1,
+            ..CutWork::default()
+        };
+        let mut resumed = Retries::default();
+        resumed.go_on(&plan.steps[0], work.clone());
+        let retries = RunRetries::new(resumed.clone());
+        let placed = |peer: &str| retries.placed("a", peer, None, || None);
+        assert_eq!(placed("w1"), None);
+        assert_eq!(retries.now(), resumed);
+        assert_eq!(retries.note("a").unwrap(), "goes on from 1 edit kept on w1");
+
+        assert_eq!(placed("w2"), None);
+        assert_eq!(retries.of("a"), None, "its prompt names no earlier attempt");
+        assert_eq!(
+            retries.note("a").unwrap(),
+            "starts over without 1 edit kept on w1: w1 couldn't take it when it started, and \
+             there is no patch of that work"
+        );
+        assert_eq!(retries.now().kept("a"), Some(&work));
+    }
+
+    /// Issue #4837: a resumed step placed on another member than the one that kept its work is
+    /// given the patch of it, however often it moves. Once that member says the patch doesn't
+    /// apply, or when it has unresolved conflicts, the step starts over and says why.
+    #[test]
+    fn a_resumed_step_starts_over_once_its_patch_is_refused_or_has_conflicts() {
+        let runs = tempfile::tempdir().unwrap();
+        let plan = Plan::parse("a #any:app timeout=1h Build it").unwrap();
+        let resumed = |patch: &str| {
+            let work = CutWork {
+                peer: "w1".into(),
+                task_id: Some(7),
+                edits: 1,
+                patch: Some(KeptPatch::save(runs.path(), "run-1", patch).unwrap()),
+                ..CutWork::default()
+            };
+            let mut resumed = Retries::default();
+            resumed.go_on(&plan.steps[0], work.clone());
+            (RunRetries::new(resumed), work)
+        };
+        let (retries, work) = resumed("a patch");
+        let placed = |peer: &str| retries.placed("a", peer, Some(runs.path()), || None);
+        let how = || retries.now().goes_on["a"].how;
+        let given = Some((work.clone(), "a patch".to_owned()));
+        assert_eq!((placed("w2"), how()), (given.clone(), How::Patch));
+        assert_eq!((placed("w1"), how()), (None, How::Member));
+        retries.patch_refused("a", "not one it was given");
+        assert_eq!((placed("w3"), how()), (given, How::Patch));
+
+        retries.patch_refused("a", "it conflicts\nin `a.txt`");
+        let over = retries.now();
+        assert_eq!(over.goes_on["a"].how, How::Over);
+        assert_eq!(
+            over.goes_on["a"].reason.as_deref(),
+            Some("its patch doesn't apply there: it conflicts in `a.txt`")
+        );
+        assert_eq!(over.kept("a"), Some(&work), "the next resume can try it");
+        retries.patch_refused("a", "said again");
+        assert_eq!((placed("w2"), retries.now()), (None, over));
+
+        let (retries, _) = resumed("+<<<<<<< ours\n+=======\n");
+        assert_eq!(retries.placed("a", "w2", Some(runs.path()), || None), None);
+        let reason = retries.now().goes_on["a"].reason.clone().unwrap();
+        assert!(reason.ends_with("and that work has unresolved conflicts"));
+    }
+
     /// How long an ask waits for its run in these tests, and the page's own limit.
     const WAIT: Duration = Duration::from_secs(3);
     const PAGE_LIMIT: Duration = Duration::from_secs(15);
@@ -725,7 +1086,7 @@ mod tests {
                 peer: "w".into(),
                 task_id: Some(7),
                 edits: 3,
-                files: Vec::new(),
+                ..CutWork::default()
             };
             let cut = Retries {
                 cut: BTreeMap::from([("a".to_owned(), work)]),

@@ -22,7 +22,7 @@ use crate::llm::policy::Workspace;
 use crate::protocol::{Phase, RoundSignIn};
 use crate::pulls::maintenance::{CommentUpdates, UnreadStop};
 use crate::pulls::{MovedRound, Opened, RoundRequest};
-use crate::worktree::{Handover, MAX_PATCH_BYTES, Worktree};
+use crate::worktree::{Applied, Handover, MAX_PATCH_BYTES, Worktree};
 
 /// A review or CI-fix round a pull request step runs (#1600): which round it is, where its
 /// worktree hands on what it changed and hadn't committed when its requester stops the step to
@@ -38,6 +38,26 @@ pub(super) struct RoundHere {
     /// Why its try stopped, when it hands on its work for the round's next try here (#1677,
     /// see [`PullAsks::keep_round`]).
     stopped: Option<String>,
+}
+
+/// Applies the work another peer handed on as `patch` in `wt`, where it may hold only the
+/// `.proofkin/` files `may_change` names, as [`Worktree::apply_for_step`] does: a moved round's
+/// (#1600), which may leave conflicts for its model, or with `whole` a step's whose time ran out
+/// (#4837), which leaves nothing in `wt` unless all of it applies. Else why it doesn't, in one
+/// redacted line.
+pub(super) async fn apply_handed(
+    wt: &Worktree,
+    patch: &str,
+    may_change: &[String],
+    whole: bool,
+) -> Result<Applied, String> {
+    let applied = if whole {
+        let applied = wt.apply_whole(patch, may_change).await;
+        applied.map(|()| Applied::default())
+    } else {
+        wt.apply_for_step(patch, may_change).await
+    };
+    applied.map_err(|error| crate::runs::one_line(&crate::redact::redact(&format!("{error:#}")).0))
 }
 
 /// What a round's model answered, the model and its provider (none: the round's own).
@@ -681,14 +701,12 @@ impl Inner {
             .and_then(|workspace| self.round_files(id, task_id, &workspace, pull_changes, allow))
             .map(|(files, _)| files)
             .unwrap_or_default();
-        let applied = match wt.apply_for_step(&moved.patch, &files).await {
+        let applied = match apply_handed(wt, &moved.patch, &files, false).await {
             Ok(applied) => applied,
-            Err(error) => {
-                let why = crate::redact::redact(&format!("{error:#}")).0;
+            Err(why) => {
                 let note = format!(
-                    "{round}: couldn't apply what {whose} changed and hadn't committed ({}), so \
-                     the round starts over",
-                    crate::runs::one_line(&why)
+                    "{round}: couldn't apply what {whose} changed and hadn't committed ({why}), \
+                     so the round starts over"
                 );
                 self.pull_progress(id, task_id, opened, &note);
                 return None;

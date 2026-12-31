@@ -696,6 +696,7 @@ impl Agent {
                 output,
                 evidence: Some(Box::new(evidence)),
                 patch: None,
+                patch_too_large: false,
                 refused: false,
                 stopped: None,
                 model: None,

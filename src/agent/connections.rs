@@ -11,13 +11,14 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::approvals::ApprovalAsk;
+use super::delegation::LeftWork;
 use super::devbox_wakes::Hold;
 use super::tasks::clean_stop_reason;
 use super::{
-    DISCONNECT_GRACE, Delivered, Departure, Event, HELLO_WAIT, HOLD_ALERTS_FOR, Inner, Outage,
-    PauseSource, PeerHandle, PeerLoad, PullAsks, REPAIR_WAIT, RecentResult, SETTLE_WAIT, Served,
-    ServedTask, TaskKey, TaskStop, is_plan_step, is_repair, lead, peer_control, peer_reviews,
-    peer_upgrade, refusals, stopped_on_purpose,
+    DISCONNECT_GRACE, Delivered, Departure, Event, HELLO_WAIT, HOLD_ALERTS_FOR, HandedOn, Inner,
+    Outage, PauseSource, PeerHandle, PeerLoad, PullAsks, REPAIR_WAIT, RecentResult, SETTLE_WAIT,
+    Served, ServedTask, TaskKey, TaskStop, is_plan_step, is_repair, lead, peer_control,
+    peer_reviews, peer_upgrade, refusals, stopped_on_purpose,
 };
 use crate::check_slots::machine_id;
 use crate::evidence::sha256_hex;
@@ -661,6 +662,18 @@ impl Inner {
         task_id: u64,
         result: Result<Delivered, String>,
     ) {
+        self.complete_or_take_left(peer, task_id, result, false);
+    }
+
+    /// [`Inner::complete_pending`], from a peer that said whether the work it kept was
+    /// `too_large` to send with its answer (#4837).
+    fn complete_or_take_left(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        result: Result<Delivered, String>,
+        too_large: bool,
+    ) {
         let mut pending = self.pending.lock().unwrap();
         // Only the peer the task was sent to may answer it.
         if pending.get(&task_id).is_some_and(|p| &p.peer == peer)
@@ -671,8 +684,10 @@ impl Inner {
             return;
         }
         drop(pending);
-        // The answer to a task this agent told to stop says that it has (#2620).
-        self.stop_answered(peer, task_id);
+        // The answer to a task this agent told to stop says that it has (#2620), and hands on the
+        // work it kept (#4837).
+        let patch = result.ok().and_then(|delivered| delivered.patch);
+        self.stop_answered(peer, task_id, LeftWork::answered(patch, too_large));
     }
 
     /// What `peer` says of task `task_id`, which this agent gave it: for the task's
@@ -1020,6 +1035,7 @@ impl Inner {
                 checks_tool: None,
                 opening_warning: None,
                 conflicts: None,
+                patch_refused: None,
                 log: None,
                 reporter: Default::default(),
                 time_left: None,
@@ -1628,6 +1644,13 @@ impl Inner {
                     .running
                     .get(&(*peer, task_id))
                     .and_then(|task| task.conflicts);
+            }
+            // And that it starts over without the work it was handed (#4837).
+            if progress.patch_refused.is_none() {
+                progress.patch_refused = served
+                    .running
+                    .get(&(*peer, task_id))
+                    .and_then(|task| task.patch_refused.clone());
             }
             // And the activity log of its attempt or round, as it is now (#2783).
             if progress.log.is_none() {
@@ -2273,6 +2296,7 @@ async fn run_connection(
                             output: peer_upgrade::UPGRADING.into(),
                             evidence: None,
                             patch: None,
+                            patch_too_large: false,
                             refused: true,
                             stopped: Some(peer_upgrade::UPGRADING.into()),
                             model: None,
@@ -2384,6 +2408,7 @@ async fn run_connection(
                             ),
                             evidence: None,
                             patch: None,
+                            patch_too_large: false,
                             refused: true,
                             stopped: None,
                             model: None,
@@ -2500,6 +2525,7 @@ async fn run_connection(
                     output,
                     evidence,
                     patch,
+                    patch_too_large,
                     refused,
                     stopped,
                     model,
@@ -2576,7 +2602,7 @@ async fn run_connection(
                             .then(|| inner.sign_in_answered(peer_id, &name, task_id, &answer))
                             .flatten()
                     });
-                    inner.complete_pending(
+                    inner.complete_or_take_left(
                         &peer_id,
                         task_id,
                         Ok(Delivered {
@@ -2607,6 +2633,7 @@ async fn run_connection(
                                 .collect(),
                             answer,
                         }),
+                        patch_too_large,
                     );
                     inner.upgrade_steps_changed(peer_id);
                 }
@@ -2988,6 +3015,7 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         output,
         evidence: None,
         patch: None,
+        patch_too_large: false,
         refused: true,
         stopped: None,
         model: None,
@@ -3015,7 +3043,7 @@ impl Inner {
         result: Result<Served>,
         refused: bool,
         machine_stop: Option<String>,
-        moved: Option<crate::pulls::MovedRound>,
+        handed: Option<HandedOn>,
     ) -> Message {
         let quota = self.answer_quota(peer, result.as_ref().err());
         match result {
@@ -3025,6 +3053,7 @@ impl Inner {
                 output: served.output,
                 evidence: Some(Box::new(served.evidence)),
                 patch: served.patch,
+                patch_too_large: false,
                 refused: false,
                 stopped: served.stopped,
                 model: served.model,
@@ -3047,12 +3076,25 @@ impl Inner {
                 let answer = e
                     .downcast_ref::<super::tasks::GaveUp>()
                     .and_then(|gave_up| gave_up.answer(&output));
+                // A round in progress its requester stopped to move the step goes with it
+                // (#1600), and so does the work another stopped step keeps (#4837).
+                let (moved, left) = match handed {
+                    Some(HandedOn::Round(moved)) => (Some(moved), LeftWork::None),
+                    Some(HandedOn::Work(left)) => (None, left),
+                    None => (None, LeftWork::None),
+                };
+                let patch_too_large = left == LeftWork::TooLarge;
+                let patch = match left {
+                    LeftWork::Patch(patch) => Some(patch),
+                    LeftWork::None | LeftWork::TooLarge => None,
+                };
                 Message::TaskResult {
                     task_id,
                     ok: false,
                     output,
                     evidence: None,
-                    patch: None,
+                    patch,
+                    patch_too_large,
                     refused: refused || model_refused.is_some(),
                     stopped: machine_stop.or_else(|| {
                         e.downcast_ref::<crate::github::PushRefused>()
@@ -3060,8 +3102,6 @@ impl Inner {
                     }),
                     model: None,
                     usage: None,
-                    // A round in progress its requester stopped to move the step goes with it
-                    // (#1600).
                     round: moved.map(Box::new),
                     model_refused,
                     failed_sign_ins: None,
@@ -4560,6 +4600,7 @@ pub(super) mod tests {
                     output: "cached answer".into(),
                     evidence: None,
                     patch: None,
+                    patch_too_large: false,
                     refused: false,
                     stopped: None,
                     model: None,
@@ -4673,6 +4714,7 @@ pub(super) mod tests {
                 output: "done".into(),
                 evidence: Some(Box::new(evidence)),
                 patch: None,
+                patch_too_large: false,
                 refused: false,
                 stopped: None,
                 model: None,

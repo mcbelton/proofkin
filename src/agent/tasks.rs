@@ -9,10 +9,13 @@ use tokio::sync::oneshot;
 
 use super::approvals::{ApprovalAsk, CHANGES_ASKED};
 use super::check_run::StepChecks;
+use super::delegation::LeftWork;
 use super::pull_rounds::{CheckBaseline, checks_to_run, ci_runs_tests};
 use super::quota::{QuotaReached, StepKey};
 use super::slots::WaitKind;
-use super::{Agent, Event, HOUR, Inner, Served, TaskRun, TaskStop, lead, workspace};
+use super::{
+    Agent, Event, HOUR, HandedOn, Inner, Served, TaskRun, TaskStop, lead, moved_rounds, workspace,
+};
 use crate::audit::{AuditEntry, Outcome, QuestionFailure};
 use crate::authorship;
 use crate::evidence::{
@@ -27,7 +30,9 @@ use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::{DATA_SHARE, Share, effective_access};
 use crate::step_activity::EventKind;
 use crate::trust::TrustedPeer;
-use crate::worktree::{UNFINISHED, Worktree, branch_part, conflicts_named};
+use crate::worktree::{
+    Handover, MAX_PATCH_BYTES, UNFINISHED, Worktree, branch_part, conflicts_named,
+};
 
 /// What a step's progress says while its last attempt goes on past its model's time limit
 /// (#2490).
@@ -440,7 +445,7 @@ impl Inner {
                 share.name
             );
         }
-        if (task.patch.is_some() || task.fan_in.is_some())
+        if (task.patch.is_some() || task.fan_in.is_some() || task.taken_up.is_some())
             && !(share.worktrees && access >= Access::WorkspaceWrite)
         {
             bail!(
@@ -454,6 +459,13 @@ impl Inner {
             bail!(
                 "a task merges the work of other steps only onto the earlier work it starts from"
             );
+        }
+        // Only a step a model runs goes on from an earlier attempt's work, which a fan-in's or
+        // finished work's isn't (#4837).
+        if task.taken_up.is_some()
+            && (!task.runs_model() || task.fan_in.is_some() || task.kept_work)
+        {
+            bail!("a task goes on from an earlier attempt's work only when its model edits files");
         }
         // The work context its signed evidence will record must be in its prompt.
         if let Err(e) = crate::evidence::context_uses(&task.prompt, &task.context) {
@@ -559,8 +571,8 @@ impl Inner {
 
     /// Runs a peer's task until it finishes or `cancel` fires, then audits it and
     /// reports the outcome. Also says whether it was refused before running, why the machine
-    /// stopped it if it did, and, for a pull request step its requester stopped to move it, the
-    /// review or CI-fix round in progress it hands on (#1600).
+    /// stopped it if it did, and what one its requester stopped hands on: a pull request step's
+    /// review or CI-fix round in progress (#1600), another's kept work (#4837).
     pub(super) async fn serve_task(
         self: &Arc<Self>,
         id: &EndpointId,
@@ -569,12 +581,7 @@ impl Inner {
         task: LlmTask,
         origin: Option<Origin>,
         cancel: oneshot::Receiver<TaskStop>,
-    ) -> (
-        Result<Served>,
-        bool,
-        Option<String>,
-        Option<crate::pulls::MovedRound>,
-    ) {
+    ) -> (Result<Served>, bool, Option<String>, Option<HandedOn>) {
         let clock = std::time::SystemTime::now();
         let mut run = TaskRun {
             granted: None,
@@ -582,6 +589,16 @@ impl Inner {
             counted: None,
             sessions: self.task_sessions(id, task_id),
             step: StepKey::of(&task, origin.as_ref()),
+            left: Arc::new(Handover::of_kept_commit()),
+        };
+        let left = run.left.clone();
+        // Asked before its work is dropped, and its worktree with it (#4837).
+        let cancel = async {
+            let cause = cancel.await;
+            if matches!(cause, Ok(TaskStop::Requested)) {
+                left.ask();
+            }
+            cause
         };
         let mut stop = None;
         let mut machine_stop = None;
@@ -769,7 +786,12 @@ impl Inner {
             },
         };
         let _ = self.events.send(event);
-        (result, refused, machine_stop, moved)
+        let handed = match moved {
+            Some(moved) => Some(HandedOn::Round(moved)),
+            None if requested => Some(HandedOn::Work(left_work(&left))),
+            None => None,
+        };
+        (result, refused, machine_stop, handed)
     }
 
     pub(super) fn peer_task_in_progress(&self) -> crate::keep_awake::WorkGuard {
@@ -824,6 +846,7 @@ impl Inner {
                 || task.attempts.is_some()
                 || task.patch.is_some()
                 || task.fan_in.is_some()
+                || task.taken_up.is_some()
                 || task.join_retry.is_some()
                 || task.pull_request.is_some()
                 || !task.context.is_empty()
@@ -960,6 +983,7 @@ impl Inner {
                 ctx,
                 &share,
                 &run.leftovers,
+                &run.left,
             )
             .await
         };
@@ -1732,6 +1756,7 @@ impl Inner {
         mut ctx: TaskContext,
         share: &Share,
         leftovers: &workspace::Leftovers,
+        left: &Arc<Handover>,
     ) -> Result<Served> {
         let use_worktree = share.worktrees && ctx.access >= Access::WorkspaceWrite;
         let _folder = (!use_worktree).then(|| self.workspaces.folder(&ctx.workspace, leftovers));
@@ -1782,6 +1807,11 @@ impl Inner {
                 &unfinished,
                 &[authorship::co_author(task.provider)],
             ));
+            // And goes to the task's requester when that stops it (#4837), unless it may hold
+            // Microsoft 365 content: only a signed result says whose that may be.
+            if !ctx.mcp.values().any(|def| def.workiq) {
+                wt.hand_on(left.clone());
+            }
             ctx.workspace = wt.path.clone();
             Some(wt)
         } else {
@@ -1804,8 +1834,44 @@ impl Inner {
         // made) is merged onto the worktree's commit, its conflicts left for the model. It may
         // change the files in `.proofkin/` the steps that made it name, as the plan allowed
         // them to (#2795); from an older requester, those the task's step names.
+        // Handed the work of an attempt cut short elsewhere, which holds that earlier work, it
+        // goes on from it, or starts as it would without it and says why (#4837).
+        let took_up = match (&task.taken_up, &worktree) {
+            (Some(taken), Some(wt)) => {
+                let (note, took_up) = match moved_rounds::apply_handed(
+                    wt,
+                    &taken.patch,
+                    &taken.changes,
+                    true,
+                )
+                .await
+                {
+                    Ok(_) => (
+                        format!(
+                            "goes on from the work {} kept, handed on here",
+                            taken.member
+                        ),
+                        Some(taken.as_ref()),
+                    ),
+                    Err(why) => {
+                        let mut served = self.served.lock().unwrap();
+                        if let Some(served) = served.running.get_mut(&(*id, task_id)) {
+                            served.patch_refused = Some(why.as_str().into());
+                        }
+                        let note = format!(
+                            "starts over without {}'s work: its patch doesn't apply here: {why}",
+                            taken.member
+                        );
+                        (note, None)
+                    }
+                };
+                self.send_progress(id, task_id, Progress::new(Phase::Running, &note));
+                took_up
+            }
+            _ => None,
+        };
         let applied = match (&task.patch, &worktree) {
-            (Some(patch), Some(wt)) => {
+            (Some(patch), Some(wt)) if took_up.is_none() => {
                 let made_by = task.patch_changes.as_deref().unwrap_or(&task.changes);
                 wt.apply_for_step(patch, made_by).await?
             }
@@ -2078,7 +2144,10 @@ impl Inner {
             .unwrap_or_default();
         // A fan-in's join, from a requester that says so or by the work it merges (#2974).
         let joins = task.join_retry.is_some() || fan_in.is_some();
-        let task_prompt = if applied.conflicts.is_empty() && joined.is_empty() {
+        let task_prompt = if let (Some(taken), Some(wt)) = (took_up, &worktree) {
+            let changes = wt.diff_stat().await.unwrap_or_default();
+            crate::evidence::taken_up_prompt(&own_prompt, &taken.member, &changes, &taken.patch)
+        } else if applied.conflicts.is_empty() && joined.is_empty() {
             own_prompt
         } else if task.kept_work {
             crate::evidence::kept_merge_prompt(
@@ -3338,6 +3407,12 @@ Your task:
     }
 }
 
+/// What a stopped task's worktree handed on in `left` as it went.
+fn left_work(left: &Handover) -> LeftWork {
+    let too_large = left.size().is_some_and(|size| size > MAX_PATCH_BYTES);
+    LeftWork::answered(left.take(), too_large)
+}
+
 /// What a step's progress says once attempt `used` of `attempts` started over for `why`: it is
 /// no new try.
 pub(super) fn started_over(why: &str, (used, attempts): (u32, u32)) -> String {
@@ -3380,6 +3455,7 @@ fn check_reads_only(task: &LlmTask) -> Result<()> {
         || !task.left_to_ci.is_empty()
         || task.patch.is_some()
         || task.fan_in.is_some()
+        || task.taken_up.is_some()
     {
         bail!(
             "a task that only reads has its model read its folder: no MCP server, checks or \
@@ -4048,6 +4124,7 @@ mod tests {
             checks_tool: None,
             opening_warning: None,
             conflicts: None,
+            patch_refused: None,
             log: None,
             reporter: Default::default(),
             time_left: None,
@@ -4105,6 +4182,7 @@ mod tests {
             checks_tool: None,
             opening_warning: None,
             conflicts: None,
+            patch_refused: None,
             log: None,
             reporter: Default::default(),
             time_left: None,
@@ -4166,6 +4244,7 @@ mod tests {
             checks_tool: None,
             opening_warning: None,
             conflicts: None,
+            patch_refused: None,
             log: None,
             reporter: round,
             time_left: None,
@@ -4238,6 +4317,7 @@ mod tests {
                 counted: None,
                 sessions: None,
                 step: None,
+                left: Arc::default(),
             };
             let task = LlmTask::new(crate::llm::Provider::Copilot, "edit").in_share("desk");
             let (context, _) = agent.inner.admit_task(&boss, &task, &mut run)?;

@@ -216,6 +216,10 @@ pub enum Message {
         /// The task's commit as a patch (folders shared with `--worktrees`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         patch: Option<String>,
+        /// Its requester stopped it, and the work its branch keeps is too large to send as
+        /// `patch` (#4837). Older peers don't say.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        patch_too_large: bool,
         /// The task never ran: the worker refused it (or stopped before it started),
         /// so another worker may take it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2094,6 +2098,11 @@ pub struct Progress {
     /// conflicted for its model as it started, 0 for none (#3830). Older agents don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts: Option<u32>,
+    /// Why the step starts over instead of going on from the work of an earlier attempt that it
+    /// was handed as a patch ([`crate::llm::LlmTask::taken_up`], #4837). Boxed, as
+    /// `merge_method`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_refused: Option<Box<str>>,
     /// For a pull request step: the report of the maintenance round that just ended, as
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3412,6 +3421,7 @@ mod tests {
             output: "done".into(),
             evidence: None,
             patch: None,
+            patch_too_large: false,
             refused: false,
             stopped: None,
             model: Some("claude-sonnet-5.5".into()),
@@ -3530,6 +3540,7 @@ mod tests {
             output: output.into(),
             evidence: Some(Box::new(evidence)),
             patch: Some("diff of kept changes".into()),
+            patch_too_large: false,
             refused: false,
             stopped: Some(output.into()),
             model: None,

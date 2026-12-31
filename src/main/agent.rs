@@ -1374,6 +1374,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
                                 run.peer_ids = proofkin::runs::peer_ids(&agent);
                                 run.workiq = ctx.work_log.records();
                                 run.holds = Some(proofkin::plan::RunHolds::of(&ctx.pauses.now()));
+                                let snapshot = ctx.retries.now();
+                                run.keep_retries(&snapshot);
+                                run.retries = snapshot;
                                 if let Some(tracking) = tracking {
                                     let tracked = tracking.finish(&run).await;
                                     for line in tracked.describe() {

@@ -1331,6 +1331,7 @@ impl Run {
             let Some(crate::runs::StepRecord {
                 step: ended,
                 state: StepState::Done { evidence, .. },
+                ..
             }) = run.steps.iter().find(|s| s.step.id == *step)
             else {
                 self.close_problems

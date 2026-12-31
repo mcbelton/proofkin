@@ -212,6 +212,13 @@ pub struct LlmTask {
     /// placement doesn't send them such a step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_in: Option<FanIn>,
+    /// The work an earlier attempt of the step left on another member when its timeout cut it
+    /// short (#4837). The worker applies it in place of [`LlmTask::patch`], which it holds, and
+    /// its model goes on from it; or, when it doesn't apply whole, starts as it would without it
+    /// and says why ([`crate::protocol::Progress::patch_refused`]). Workers before
+    /// [`TAKEN_UP_SINCE`] ignore it, so they aren't sent one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_up: Option<Box<TakenUp>>,
     /// A fan-in step's join (`apply=a,b`, #2974): each attempt after one whose checks failed
     /// runs on the plan's code model ([`JoinRetry`]), told the failures and that it may change
     /// what they name. Its result names the checks run on the joined work. Older workers ignore
@@ -328,6 +335,23 @@ pub const FAN_IN_SINCE: &str = "0.56.17";
 /// The first release whose workers run a task that only reads ([`LlmTask::read_only`])
 /// read-only, whatever their requester may do in its folder.
 pub const READ_ONLY_SINCE: &str = "0.56.26";
+
+/// The first release whose workers go on from the work an earlier attempt left on another
+/// member ([`LlmTask::taken_up`]).
+pub const TAKEN_UP_SINCE: &str = "0.56.46";
+
+/// The work an earlier attempt of a step left on another member ([`LlmTask::taken_up`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakenUp {
+    /// The member that made it, for the step's prompt.
+    pub member: String,
+    /// The commit that member kept, as a patch from the commit it was made on.
+    pub patch: String,
+    /// The files of `.proofkin/` it may change, as [`LlmTask::patch_changes`] says for
+    /// [`LlmTask::patch`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
+}
 
 /// What a step that applies the work of several earlier steps (`apply=a,b`, #2309) merges onto
 /// the first one's work, [`LlmTask::patch`]: each other step's, in the order the step names
@@ -452,6 +476,7 @@ impl LlmTask {
             patch: None,
             kept_work: false,
             fan_in: None,
+            taken_up: None,
             join_retry: None,
             mcp: Vec::new(),
             team: None,

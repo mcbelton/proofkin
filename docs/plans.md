@@ -1227,6 +1227,7 @@ proofkin runs resume <id> --profile boss                        # run the steps 
 proofkin runs resume <id> --on review=@fast:app --profile boss  # ... on another peer or folder
 proofkin runs resume <id> --model review=claude-opus-5.5 --effort review=high --profile boss
 proofkin runs resume <id> --send-back review --note "keep the API as it is" --profile boss
+proofkin runs resume <id> --start-over build --profile boss     # ... without the work it kept
 ```
 
 - **What is reused**: the steps that finished keep their signed results and their work (their
@@ -1240,6 +1241,35 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   `#any:folder` for the least busy peer that can run it), for example a faster worker for
   a review that ran out of time. For a step with `apply=`, the places on peers other than
   the one that made that work are listed first.
+- **A step its timeout cut short goes on from its work** (#4837): when its timeout cancelled it
+  after it made edits, the run keeps a note of the unfinished work the peer kept on the task's
+  branch. A step that runs again goes on from the newest such work, not from nothing, and its
+  prompt says so as **Try again now** does. It goes to the member that kept the work, while that
+  one is online and may take the step, on the branch that has it. If it isn't, or the step now
+  runs on another peer, the boss hands the work on as a patch (*goes on from 87 edits kept on
+  belton-devbox, given to it as a patch*). The boss takes the patch from the commit the first
+  member kept, as it answers the stop, and keeps it in `runs/<id>/unfinished/` in its profile
+  folder, so that member can be offline by the time of the resume. The patch goes in whole or not
+  at all, and the model gets its text as external content. The step starts over, and its card says
+  why, when there is no such patch (its member went away before it answered, or runs an older
+  Proofkin), when it is over 4 MB, holds unresolved conflicts or doesn't apply there, when the new
+  peer runs Proofkin before 0.56.46 or doesn't share the folder for editing with `--worktrees`,
+  when the step now runs in another folder, when a step whose work it applies runs again or it
+  sends its work back, or when an automatic resume moves a fan-in that ran out of time to the plan's code model. A fan-in's
+  work and work that may hold Microsoft 365 content are never handed on. A step that timed out
+  with nothing done starts over without a note. Automatic, queued, web UI and command line resumes
+  behave the same, and so does a step whose resume timed out again: it goes on from the newest kept
+  work, or from the earlier work when that attempt did nothing. The card, the **Resume…** dialog and
+  `proofkin runs resume` say what it goes on from (*Goes on from 87 edits kept on belton-devbox*).
+  In the dialog each step that goes on from kept work has its own **Start over instead**, off by
+  default, which ignores that step's kept work only. `proofkin runs resume --start-over STEP` does the same (repeat
+  it for more), and `POST /api/runs/{id}/resume` takes `start_over`, a list of step ids such as
+  `["build"]`. A step that the resume doesn't run again is refused. The run's `run.json` keeps what
+  each step went on from, as `kept_work`: its `edits`, the `member` that kept them, `how` (`member`,
+  `patch` when another peer was given the work, or `over` when it started over) and the `reason` it
+  started over. `proofkin runs resume` prints a line for each such step as it starts (*step build:
+  Goes on from 87 edits kept on belton-devbox*, the same with "handed on as a patch", or *step
+  build: Starts over:* and why).
 - **A new timeout**: a step that runs again can run with another timeout than the plan
   gives it, written as the plan's `timeout=` (such as `2h`; at most 7 days), say a step that
   needs more time, whether its timeout cancelled it, it was cancelled by hand or it failed.
@@ -1308,7 +1338,9 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   (or `{"how": "again", "on": "@fast:app"}` for a step, `{"how": "again", "timeout": "2h"}`
   to run it with a new timeout, and `{"how": "again", "model": "claude-opus-5.5", "effort":
   "high"}` to run it on another model or at another effort), answering as `POST /api/plans`
-  does.
+  does. Beside `steps`, `"start_over": ["build"]` lists the steps that start over without
+  their kept work (none when absent). `POST /api/runs/{id}/queued-resume` takes it too; a step
+  it names that finishes before the resume is made is left out.
   `GET /api/runs/{id}/resume-preview` says what resuming it would reuse and run, how each step
   ended and the steps it runs after, and for each failed step the steps its work could be
   sent back to, what would run then, its timeout as it ran (`timeout_secs`), whether it
@@ -1316,7 +1348,10 @@ proofkin runs resume <id> --send-back review --note "keep the API as it is" --pr
   with unless you choose others (its own, else the plan's, else its agent's model; null for
   its peer's default), and, when its timeout cancelled it, how long it ran and had
   waited (`timed_out`: `ran_secs` and `waited_secs`, null where its run didn't say); or
-  why it can't be resumed (`refused`).
+  why it can't be resumed (`refused`). In `steps`, each step with kept work has `kept_work`,
+  as [its card](plan-view-data.md#each-step) has once the run is resumed: what it would go on
+  from if the run were resumed now, each step where it ran. The resume decides it again when
+  it starts.
   If `placements_pending` is true,
   `GET /api/runs/{id}/resume-preview/placements` lists the other peers and folders each
   step can use as `{"failed": [{"step": "review", "places": ["@fast:app"]}]}`.
@@ -1496,7 +1531,10 @@ While the boss runs, it resumes a plan that stopped because a peer stopped or co
 not be reached, the worker reported a stopped model run or check (such as a timeout or
 an out-of-memory error), or GitHub still refused a pull request push after its retries,
 or a step's own `timeout=` cancelled it (#2961): such a step runs again with twice the
-timeout it ran with, at most 7 days.
+timeout it ran with, at most 7 days. Such a resume goes on from the newest work the timeout
+cut short, as a manual one does ([resuming a run](#run-resume)): on the member that kept it
+while that one is online and may take the step, else from a patch the boss hands on, else the
+step starts over and its card says why.
 A dropped connection alone doesn't stop a step: the boss gives the worker up to 15 minutes
 (900 s) of awake time away, added up over its drops while the step waits until it stays back
 that long, to reconnect before failing the step, and a step whose model has started keeps
