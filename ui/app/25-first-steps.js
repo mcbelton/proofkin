@@ -3670,6 +3670,8 @@ function drawTaskList() {
   }
   taskCardsPrune(state.tasks, plans);
   planLinesPrune(plans);
+  // Also when no card is drawn, as when the filters hide them all: those are watched no more.
+  planLinesAsk();
   // The checkbox that had the focus has it again, its card now on the page, wherever it moved.
   taskClearRefocus(list, focusedPick);
   restartRefocus(focusedRestart);
@@ -3762,10 +3764,13 @@ function planLinesOf(planId, steps, statusOf) {
   const byId = new Map();
   list.forEach(({ id }, i) => (byId.get(id) ?? byId.set(id, []).get(id)).push(steps[i]));
   of.columns = of.graph.columns.map((col) => col.map((id) => ({ id, step: byId.get(id).shift() })));
-  const running = list.filter((_, i) => steps[i].status === "running").map((s) => s.id);
-  of.reveal = running.find((id) => !of.running.includes(id)) ?? (running.includes(of.reveal) ? of.reveal : null);
-  // Kept while none runs, so that a step that runs once more doesn't scroll the card again.
-  if (running.length) of.running = running;
+  // One shown as Waiting doesn't run: it is in its peer's queue, or waits for its checks, say.
+  const going = list.filter((_, i) => steps[i].status === "running");
+  const running = going.filter((s) => s.status !== "waiting").map((s) => s.id);
+  const kept = going.map((s) => s.id).filter((id) => of.running.includes(id) && !running.includes(id));
+  of.reveal = running.find((id) => !of.running.includes(id)) ?? (going.some((s) => s.id === of.reveal) ? of.reveal : null);
+  // Kept while it waits or none runs, so that a step that runs once more doesn't scroll the card again.
+  if (running.length) of.running = [...running, ...kept];
   return of;
 }
 
@@ -3876,8 +3881,9 @@ function planLinesSeen(entries) {
 /** Draws the lines of `cards` whose steps, their states or their sizes changed, and scrolls each
  * card to a step that started, else to where it was. The step with the focus stays in view: none
  * that starts scrolls it away, and it is shown again once the card got another width or its own
- * place in the row changed, as when a step before it grew. A list has no lines, and keeps its row's
- * scroll for when it is one again. Every size is read before any is changed. */
+ * place in the row changed, as when a step before it grew, unless the person had scrolled it out of
+ * view by then. A list has no lines, and keeps its row's scroll for when it is one again. Every size
+ * is read before any is changed. */
 function planLinesDraw(cards) {
   const half = (v) => Math.round(v * 2) / 2;
   const boxOf = (box, from) => (
@@ -3930,7 +3936,8 @@ function planLinesDraw(cards) {
     if (focused && of.watched.contains(focused)) {
       const id = focused.getAttribute("data-step");
       const [was, is] = [before?.get(id), boxes.get(id)];
-      of.reveal = resized || was?.left !== is?.left || was?.width !== is?.width ? id : null;
+      const shown = !was || (start + was.left < of.left + room && start + was.left + was.width > of.left);
+      of.reveal = resized || (shown && (was?.left !== is?.left || was?.width !== is?.width)) ? id : null;
     }
     // The row's end has the room its start has.
     of.most = Math.max(0, start + of.width + start - room);

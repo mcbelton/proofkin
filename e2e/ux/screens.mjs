@@ -64,14 +64,17 @@ async function openTasks(page, plans) {
   await expect(page.locator(`#plan-graph-btn-${plans.running}`)).toBeVisible();
 }
 
+/** Scrolls `card`'s head to the middle, its steps under it in view, where alone their lines are
+ * drawn. Scrolled to its steps, the pane's sticky head may cover part of the card's buttons. */
+const showCard = (card) => card.locator(".plan-head").evaluate((head) => head.scrollIntoView({ block: "center" }));
+
 /** Opens CARD_PLAN's card in Tasks (#4825), its steps in their order. */
 async function openCardPlan(page, plans) {
   await serveCardPlan(page);
   await openTasks(page, plans);
   const card = page.locator(`#plan-${CARD_PLAN.id}`);
   await expect(card.locator(".step-chip > .mono")).toHaveText(CARD_PLAN.listed.map(([step]) => step));
-  // Lines are drawn only in a card in view.
-  await card.locator(".plan-graph").scrollIntoViewIfNeeded();
+  await showCard(card);
   return card;
 }
 
@@ -445,7 +448,10 @@ export const SCREENS = [
       // A card with room for its columns (#4825) joins its steps by lines, a path for each state:
       // under the chat at 1024 px, and in the Tasks pane maximized at 1440.
       const card = await openCardPlan(page, plans);
-      if (page.viewportSize().width > 1024) await page.locator("#tasks-pane-max").click();
+      if (page.viewportSize().width > 1024) {
+        await page.locator("#tasks-pane-max").click();
+        await showCard(card);
+      }
       for (const state of ["done", "running", "waiting"]) {
         await expect(card.locator(`svg.plan-lines > .plan-line.${state}`)).toHaveCount(1);
       }

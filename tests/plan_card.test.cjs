@@ -478,9 +478,14 @@ const cases = {
     crossesNone(svg, on.boxes(7));
     assert.equal(svg.getAttribute("aria-hidden"), "true");
     assert.equal(on.graph(7).querySelectorAll("svg").length, 1, "one drawing a card");
-    // It is drawn from the corner of the first column, where it is.
+    // It is drawn from the corner of the first column, which holds it, but placed from the row, past
+    // the row's padding: placed from the column, it would overflow that.
     assert.ok(svg.parentNode === on.graph(7).children[0]);
     assert.equal(svg.style.top, `${svg.getAttribute("viewBox").split(" ")[1]}px`);
+    const [row, drawn] = [cssOf(".plan-graph"), cssOf(".plan-lines")];
+    assert.deepEqual([row.position, cssOf(".plan-col").position, drawn.position], ["relative", undefined, "absolute"]);
+    assert.ok(!/\.plan-col:first-child[^{}]*\{[^}]*position/.test(appCss), "the first column doesn't place it");
+    assert.ok(row.padding.startsWith(`${drawn["margin-top"]} ${drawn.left} `), `${row.padding} is left out`);
     // The chips keep their names and peers, and what joins them is no longer said by columns.
     assert.deepEqual(on.graph(7).querySelectorAll(".step-chip").map((c) => c.textContent).sort(),
       Object.keys(FAN).map((name) => `${name} helper:app`).sort());
@@ -568,6 +573,32 @@ const cases = {
     assert.ok(one() !== made, "the card was made again");
     assert.equal(one().scrollLeft, 120);
     assert.deepEqual(past(), ["more-left", "more-right"]);
+
+    // A step still in its peer's queue shows as Waiting: the card goes to the one that runs, and to
+    // the queued one once that starts. One that waits and goes on hasn't started again.
+    const names = Array.from({ length: 9 }, (_, i) => `part${i + 1}`);
+    const parts = planTasks(10, Object.fromEntries(names.map((name, i) =>
+      [name, [[1, 8].includes(i) ? "running" : "waiting", ...(i ? [names[i - 1]] : [])]])));
+    const [early, late] = [parts[1], parts[8]];
+    const at = () => on.graph(10).scrollLeft;
+    const inRow = (step) => {
+      const [box, card] = [on.chip(10, step).getBoundingClientRect(), on.graph(10).getBoundingClientRect()];
+      return box.left >= card.left && box.right <= card.right;
+    };
+    for (const part of parts) {
+      on.context.applyEvent({ type: "task", task: part === early ? { ...part, progress: { phase: "queued", text: "Queued" } } : part });
+    }
+    await on.settle();
+    on.frame();
+    assert.ok(inRow("part9") && !inRow("part2"), `scrolled to ${at()}, not to the queued step`);
+    await on.update(early);
+    assert.ok(inRow("part2") && !inRow("part9"), "the queued step started");
+    on.graph(10).scrollLeft = 200;
+    on.graph(10).dispatchEvent(new on.Event("scroll"));
+    await on.update({ ...late, progress: { phase: "pull_request", waiting: "github", text: "Waiting for checks" } });
+    assert.ok(on.graph(10).querySelector('[data-focus="plan-step:10:part9"]').classList.contains("waiting"));
+    await on.update(late);
+    assert.equal(at(), 200);
     on.settled();
     return "nine columns stay in one row, scrolled to the running step, and where the person scrolls them";
   },
@@ -809,6 +840,12 @@ const cases = {
     assert.ok(graph() !== was && on.document.activeElement === stops().at(-1), "made again, with the focus");
     stops().at(-1).dispatchEvent(Object.assign(new on.Event("focusin"), { relatedTarget: null }));
     assert.equal(graph().scrollLeft, 0);
+    // Nor does a step before it that ends, and gets narrower as it loses its Move….
+    const { left } = on.boxes(7).get("tell");
+    await on.update({ ...planTasks(7, steps).find((t) => t.step === "ship"), status: "done" });
+    assert.ok(on.boxes(7).get("tell").left < left, "the step with the focus moved in the row");
+    assert.equal(stepOf(on.document.activeElement), "tell");
+    assert.equal(graph().scrollLeft, 0);
 
     // Wide chips, there and back: Chromium leaves one where it is once 32 px of it show.
     for (const name of nine) on.wide.set(`8:${name}`, 247);
@@ -933,6 +970,18 @@ const cases = {
     assert.equal(watched(on.views).length, 5);
     assert.ok([...watched(on.views), ...watched(on.sizes)].every((n) => n.isConnected));
     assert.ok(drawn().length === inView().length && drawn().every(on.inView), `${drawn().length} drawn`);
+    // Nor is one that the filters hide with all the others, in view or not, until it shows again.
+    assert.ok(inView().length < 5);
+    const low = on.$('#task-filter-host [data-param="priority"][data-chip="low"]');
+    low.click();
+    await on.settle();
+    assert.equal(on.graphs().length, 0);
+    assert.deepEqual([watched(on.views).length, watched(on.sizes).length], [0, 0]);
+    low.click();
+    await on.settle();
+    on.frame();
+    assert.equal(watched(on.views).length, on.graphs().length);
+    assert.ok(drawn().length > 0 && drawn().length === inView().length && drawn().every(on.inView), `${drawn().length} drawn`);
     on.settled();
     return "of 50 plans only the cards in view have lines, and an update that changes none draws nothing";
   },
