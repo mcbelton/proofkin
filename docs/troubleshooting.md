@@ -1881,6 +1881,51 @@ minutes by a running agent: the **Tracker** card lists it under *Left open until
 sub-issues close*, and **Check now** (`proofkin tracker sync --profile boss`) closes what can
 be closed at once.
 
+### A stopped run whose issue is closed
+
+A run that was cancelled or failed leaves its issues open, back to do. Once every issue it
+worked on (its `track: #N`, and those its steps name with
+`issue=#N`) is closed, by anyone and for any reason, the agent closes as not planned the issues
+that run made: its step issues, and its own issue if it made one
+([#4674](https://github.com/mcbelton/proofkin/issues/4674)). It looks when the run ends, then on
+each periodic tracker check and **Check now**, so the issue may close before the run ends or long
+after. One comment says why, on the issue the run was tracked on; an issue you named with
+`track: #N` gets the comment and no other change:
+
+```text
+⏹️ Plan 136 (run `20261205-235915-688d4`) ended without finishing, and the issue it worked on, #10, is closed, so what it left won't be done. The issues it made for that are closed as not planned: #11, #12.
+```
+
+The run's issues stay open:
+
+- while one of the issues it worked on is open or can't be read, or when its plan named none;
+- while the run is resumed, in the web UI or a terminal, or waits to be, by itself or as you
+  queued it, and while another plan running in the agent uses one of them. A run that stopped
+  for a reason the agent resumes it for by itself is left alone for an hour, unless its resume
+  is written down sooner;
+- when another ended run that didn't finish worked on it (`issue=#N` or `track: #N`): that issue
+  stays, and the others close;
+- while a later run that didn't finish took one of its step issues over, until every issue that
+  run worked on is closed too. If this machine has no record of that run, the issues stay open,
+  and after 7 days the feed and the run's problems say so: close by hand what isn't planned;
+- when the number is another issue's now, as in a repository made again under the same name;
+- when the run's record doesn't say that it made them (`tracked.made` in its `run.json`). Runs
+  that ended before the release with #4674 kept no such list. An issue a person or your own
+  account filed isn't on it, nor is an issue a plan names, a step issue taken over from an
+  earlier run, one the run found again by its text after GitHub didn't answer whether it made
+  it, or an issue that continues a full one.
+
+It happens once for each time a run ends, so an issue you reopen afterwards stays open. If GitHub
+fails a call, the next checks try again for up to 7 days, with no second comment, and the feed
+says what failed. A closed issue that is on the board goes to *Done*. A **Resume** while the
+agent is closing them is refused, for that run and for any other tracked on one of them, such as
+a later run that took a step issue over: resume it again once that is done. **Resume** on such a run
+reopens the issue it was tracked on at once (its own, or the `track: #N` one), and a step's
+when the step runs again; nothing closes them this way while the resumed run goes on, and when
+it ends the same way, it decides again with a comment of its own. A run tracked in Azure Boards
+follows the same rule for its Tasks, with differences
+([Closing what a stopped run left](azure-devops.md#closing-what-a-stopped-run-left)).
+
 ### Leftover step issues, board status and new issues
 
 These rules keep the tracker true to the plans that ran

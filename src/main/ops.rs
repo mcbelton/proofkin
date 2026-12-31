@@ -162,6 +162,7 @@ pub(super) fn start_schedules(
         let ready = proofkin::plan::ReadyRun::for_schedule(&agent, &owner, &s)?;
         let agent = agent.clone();
         let retries = retries.clone();
+        let owner = owner.clone();
         let runs = owner.runs_dir();
         Ok(Box::pin(async move {
             println!("=== scheduled plan '{}' started ({}) ===", s.name, s.when);
@@ -169,6 +170,7 @@ pub(super) fn start_schedules(
             let mut outcome = Outcome::from_run(&run);
             let evidence = if runs.join(&run.id).join("run.json").is_file() {
                 retries.saved(&run);
+                proofkin::tracker::close_what_ended(&owner, &run).await;
                 format!("runs show {}", run.id)
             } else {
                 outcome.run_id = None;
