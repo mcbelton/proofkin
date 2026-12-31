@@ -787,6 +787,10 @@ pub struct TestTime {
     /// the harness had a thread free for it, as the tests before it finished, to its own finish.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub within: Vec<u64>,
+    /// With times of both kinds, which each is, oldest first: true for one of `within`. Empty
+    /// with one kind, and in a file written before this was kept.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<bool>,
 }
 
 impl TestTime {
@@ -794,6 +798,40 @@ impl TestTime {
     pub(crate) fn typical_millis(&self) -> Option<u64> {
         let times: Vec<u64> = self.millis.iter().chain(&self.within).copied().collect();
         median(&times)
+    }
+
+    /// Adds the time of its last run, and drops the oldest over [`TEST_TIMES_KEPT`], of
+    /// whichever kind it is.
+    fn add(&mut self, took: Took) {
+        let is_within = matches!(took, Took::Within(_));
+        let of_within = self.order.iter().filter(|within| **within).count();
+        let of_itself = self.order.len() - of_within;
+        if (of_itself, of_within) != (self.millis.len(), self.within.len()) {
+            // Without a kept order, the other kind's times count as the older ones.
+            let (same, others) = if is_within {
+                (self.within.len(), self.millis.len())
+            } else {
+                (self.millis.len(), self.within.len())
+            };
+            self.order = vec![!is_within; others];
+            self.order.resize(others + same, is_within);
+        }
+        match took {
+            Took::Itself(millis) => self.millis.push(millis),
+            Took::Within(millis) => self.within.push(millis),
+        }
+        self.order.push(is_within);
+        let over = self.order.len().saturating_sub(TEST_TIMES_KEPT);
+        for within in self.order.drain(..over) {
+            if within {
+                self.within.remove(0);
+            } else {
+                self.millis.remove(0);
+            }
+        }
+        if self.millis.is_empty() || self.within.is_empty() {
+            self.order.clear();
+        }
     }
 }
 
@@ -917,14 +955,7 @@ impl TestTimes {
                 };
                 let test = binary.tests.entry(name).or_default();
                 test.at_ms = at_ms;
-                let (times, others, millis) = match took {
-                    Took::Itself(millis) => (&mut test.millis, &mut test.within, millis),
-                    Took::Within(millis) => (&mut test.within, &mut test.millis, millis),
-                };
-                push_last(times, millis, TEST_TIMES_KEPT);
-                // It replaces the oldest of the other kind, which would else never age.
-                let over = (times.len() + others.len()).saturating_sub(TEST_TIMES_KEPT);
-                others.drain(..over);
+                test.add(took);
             }
         }
         if let Some(check) = run.check {
@@ -1244,6 +1275,26 @@ mod tests {
         assert_eq!(typical(Took::Within(720_000)), 720_000);
         assert_eq!(typical(Took::Itself(2_000)), 720_000);
         assert_eq!(typical(Took::Itself(2_000)), 2_000);
+
+        // Interleaved, the oldest goes, not the oldest of the other runner's.
+        let mut test = TestTime::default();
+        test.add(Took::Itself(1_000));
+        test.add(Took::Within(720_000));
+        test.add(Took::Within(720_000));
+        // The order is still known after a restart.
+        let kept = serde_json::to_string(&test).unwrap();
+        let mut test: TestTime = serde_json::from_str(&kept).unwrap();
+        test.add(Took::Itself(2_000));
+        assert_eq!(test.millis, [2_000]);
+        assert_eq!(test.within, [720_000, 720_000]);
+        assert_eq!(test.typical_millis(), Some(720_000));
+
+        // A file from before the order was kept is still read: the other runner's go first.
+        let old = r#"{"at_ms":1,"millis":[1000],"within":[720000,720000]}"#;
+        let mut test: TestTime = serde_json::from_str(old).unwrap();
+        test.add(Took::Within(3_000));
+        assert!(test.millis.is_empty());
+        assert_eq!(test.within, [720_000, 720_000, 3_000]);
     }
 
     /// Issue #4668: the times kept are bounded: the last runs of each binary, test and check,

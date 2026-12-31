@@ -213,7 +213,7 @@ fn choice_of(dir: &Path, selection: Selection, ci: Option<&PullRequestCi>) -> Ch
 /// of the folder's Rust files a Cargo target holds.
 fn too_many(dir: &Path, selected: &[Selected], ci: &PullRequestCi) -> Option<String> {
     let binaries = selected_binaries(dir, selected);
-    let why = if let Some(run) = stopped_run(&binaries, selected, &ci.times) {
+    let why = if let Some(run) = stopped_run(dir, &binaries, selected, &ci.times) {
         format!(
             "the time limit stopped their last run on this worker after {}, {}",
             crate::check_history::span(run.millis),
@@ -381,8 +381,10 @@ fn holds(
 /// The last run of exactly the tests `selected`, of `binaries`, when the time limit stopped it
 /// after over [`LEAVE_OVER`]: they take at least that long, however short the times of those
 /// that finished. A shorter limit's stop doesn't say that they take over that. None once each
-/// of them has passed in a later run, whose times then say how long they take.
+/// of them has passed in a later run, in every program that has it ([`programs`]): their times
+/// then say how long they take.
 fn stopped_run<'t>(
+    dir: &Path,
     binaries: &[Binaries],
     selected: &[Selected],
     times: &'t TestTimes,
@@ -393,9 +395,10 @@ fn stopped_run<'t>(
         .iter()
         .rfind(|run| run.selection.as_ref() == Some(&id) && run.tells_time())
         .filter(|run| run.at_least && u128::from(run.millis) > LEAVE_OVER.as_millis())?;
-    let finished_since = binaries.iter().all(|binary| {
-        binary.tests.iter().all(|test| {
-            let mut recorded = binary.files.iter().filter_map(|f| times.binaries.get(f));
+    let mut programs = binaries.iter().flat_map(|of| programs(dir, of, times));
+    let finished_since = programs.all(|program| {
+        program.tests.iter().all(|test| {
+            let mut recorded = program.files.iter().filter_map(|f| times.binaries.get(f));
             recorded.any(|b| b.tests.get(*test).is_some_and(|t| t.at_ms > last.at_ms))
         })
     });
@@ -503,8 +506,9 @@ fn program_estimate(binaries: &Binaries, program: &Program, ci: &PullRequestCi) 
     let mut total = 0u64;
     for mut names in batches(binaries.unit, &binaries.tests, true) {
         names.retain(|name| program.tests.contains(name));
-        // The harness starts them by name.
+        // The harness starts them by name, and one named twice, for two programs, only once.
         names.sort_unstable();
+        names.dedup();
         let times = names
             .iter()
             .map(|name| recorded.get(name).copied().unwrap_or(typical));
@@ -2967,6 +2971,14 @@ mod more;
         let left = choose(dir.path(), &both, Some(&ci(times(7), 1)));
         let why = left.left_to_ci.unwrap();
         assert!(why.contains("an estimated 20 min"), "{why}");
+
+        // Both changed: each program runs its test of that name once, 10 minutes in all.
+        let both = [
+            added("src/bin/one.rs", slow),
+            added("src/bin/two/main.rs", slow),
+        ];
+        let runs = choose(dir.path(), &both, Some(&ci(times(4), 1)));
+        assert_eq!((runs.selection.tests.len(), runs.left_to_ci), (2, None));
     }
 
     /// Issue #4668: with no test times, the last run of `changed` that ran the same binaries
@@ -3083,6 +3095,54 @@ mod more;
         assert_eq!(choice(&times, &change), None);
         times.runs[0].millis += 1;
         assert!(choice(&times, &change).is_some());
+    }
+
+    /// Issue #4668: when the time limit stopped a package's programs, a later pass of a test in
+    /// one of them says nothing of another's test of that name. A program that doesn't have the
+    /// test isn't waited for.
+    #[test]
+    fn a_stopped_selection_runs_again_only_once_every_program_passed_its_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = "fn main() {}\n#[cfg(test)]\nmod tests {\n#[test]\nfn slow() {}\n}\n";
+        std::fs::create_dir_all(dir.path().join("src/bin")).unwrap();
+        for (file, text) in [
+            ("Cargo.toml", ""),
+            ("src/bin/one.rs", slow),
+            ("src/bin/two.rs", slow),
+            ("src/bin/three.rs", "fn main() {}\n"),
+        ] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        let change = [FileChange {
+            path: "src/bin/one.rs".into(),
+            before: None,
+            after: Some(slow.into()),
+        }];
+        let selected = select(dir.path(), &change).tests;
+        let (one, two) = ("src/bin/one.rs", "src/bin/two.rs");
+        // Both have a short time from before the stop.
+        let mut times = test_times(&[(one, "tests::slow", 1_000), (two, "tests::slow", 1_000)]);
+        let stopped = times.binaries[one].at_ms;
+        times.runs = vec![CheckTime {
+            at_ms: stopped,
+            at_least: true,
+            selection: Some(selection_id(&selected)),
+            ..run_of(CHANGED, &[one, two], 30)
+        }];
+        let left =
+            |times: &TestTimes| choose(dir.path(), &change, Some(&ci(times.clone(), 8))).left_to_ci;
+        let passed = |times: &mut TestTimes, file: &str| {
+            let tests = &mut times.binaries.get_mut(file).unwrap().tests;
+            tests.get_mut("tests::slow").unwrap().at_ms = stopped + 1;
+        };
+        passed(&mut times, one);
+        assert!(left(&times).is_some_and(|why| why.contains("the time limit stopped")));
+        // Nor when the other has never finished it: its file says that it has it.
+        let mut never = times.clone();
+        never.binaries.remove(two);
+        assert!(left(&never).is_some_and(|why| why.contains("the time limit stopped")));
+        passed(&mut times, two);
+        assert_eq!(left(&times), None);
     }
 
     /// Issue #4668: a change to `src/agent/pull_rounds.rs` runs its own unit tests, which stay

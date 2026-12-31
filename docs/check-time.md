@@ -140,8 +140,8 @@ estimates how long its tests take on the clock from the times below:
 When the time limit stopped the last run of exactly the same tests after more than 10 minutes,
 they take at least that long, even if those that finished were quick. The next run leaves them
 to CI, saying *the time limit stopped their last run on this worker after 30 min*, until each
-of them has passed in a later run. A stop after 10 minutes or less doesn't say that they take
-longer than that, so they run again.
+of them has passed in a later run, in each of a package's programs that has it. A stop after 10
+minutes or less doesn't say that they take longer than that, so they run again.
 
 ## What `changed` runs after a merge
 
