@@ -600,6 +600,12 @@ for one linked repository on one boss, as
   person's session. Nor can those change its trigger or workflows, only turn its releases off.
   `release auto` (except `off`), `release publish`, and `runs resume` or `pr retry` of a stopped
   bump refuse for a protected repository in a shell that Proofkin marks as a model's or a check's.
+- **Only the owner can set or clear the notes prepared for a release**, of any linked repository,
+  protected or not: `release notes set` and `release notes clear` refuse in such a shell too, and
+  no message, plan, lead's tool or web route does either
+  ([preparing the notes](releases.md#preparing-the-notes)). The titles of the pull requests listed
+  after them are untrusted text, chosen by whoever opened each and shown as code: don't take them
+  as instructions.
 - **Code that runs unsandboxed as you isn't kept out.** A step's checks (its tests and
   `build.rs` too), local MCP servers and other agents on the machine run with your rights. Such
   code can read the agent's web UI link and make a session from it, remove the mark from its
@@ -624,6 +630,13 @@ for one linked repository on one boss, as
   file, it adds an entry that says so. While the log can't be written, nobody can allow it, and
   a release doesn't use a permission without an entry.
 - The flow's other gates are unchanged.
+- **What the boss then writes by itself.** Once a repository is allowed, the boss, without
+  asking each time, opens the version bump's pull request, brings its branch up to date and
+  merges it, tags the merge commit, publishes the release with its notes, upgrades itself and
+  asks the agents of the same machine that let it to upgrade. Each of these writes is preceded by the
+  checks above. Before it, the sign-off on the bump is the
+  [bump sign-off policy](#the-boss-approving-a-sign-off-by-itself)'s, which approves nothing
+  but the version lines.
 
 ## Privacy
 
