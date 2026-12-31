@@ -1288,9 +1288,11 @@ ship after ok pr @alice:shop
   head, the step decides, without a model, whether its failed GitHub Actions jobs failed only on
   tests that look unrelated to the pull request. That needs all of this for every failed test:
   - the job's whole log names it, and nothing else failed there, such as a build;
-  - it passed on main's latest finished run of the same workflow;
-  - the pull request doesn't change the test's own file;
-  - it timed out, or the pull request changes nothing the test's file and module depend on.
+  - it passed on main's latest finished run of the same workflow, as that run's evidence reports
+    say. They tell it only for a test that a claim names, and a cancelled run tells nothing;
+  - the pull request changes neither the test's own file nor anything that its file and module
+    depend on, such as `Cargo.lock`. If the test timed out, a dependency that can't be told
+    doesn't matter, nor do files under `ui/` that a crate only embeds or mentions.
 
   For example, `ui::page_loads` passes on main and times out on a pull request that changes only
   `ui/app.js`. Once the workflow completes, the step re-runs its failed jobs once per head,
@@ -1306,7 +1308,8 @@ ship after ok pr @alice:shop
   - **GitHub doesn't re-run it**: the CI fix starts as without this rule.
 
   Anything in doubt goes to the CI fix at once, and the card says why, e.g. "not re-running the
-  failed jobs first: the pull request changes `tests/ui.rs`, the file of `ui::page_loads`". The
+  failed jobs first: the pull request changes `tests/ui.rs`, the file of `ui::page_loads`". If
+  the failed checks change while the step judges them, it judges them again. The
   re-run of a job GitHub stopped doesn't use this one up. A head with no CI fix left doesn't get
   this re-run.
 - **The model a round runs on** (#2269). A CI fix or review round picks its model and

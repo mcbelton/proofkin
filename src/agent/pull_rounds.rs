@@ -2152,11 +2152,15 @@ impl Inner {
                                 return Ok(CiWork::Dropped(note, same_head));
                             }
                             AtSlot::Failing(failing) => {
-                                if look.waits_for(&failing)
-                                    && let Some(work) = CiWork::of_flakes(
-                                        look.start(&repo, &creds, opened.number).await?,
-                                    )
-                                {
+                                // The next look judges the new set.
+                                if !look.waits_for(&failing) {
+                                    return Ok(CiWork::Waiting(
+                                        "the failed checks changed; judging them again".to_owned(),
+                                    ));
+                                }
+                                if let Some(work) = CiWork::of_flakes(
+                                    look.start(&repo, &creds, opened.number).await?,
+                                ) {
                                     return Ok(work);
                                 }
                             }

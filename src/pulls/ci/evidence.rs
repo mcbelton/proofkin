@@ -205,8 +205,8 @@ pub(crate) async fn read_tests(dir: &Path) -> Option<Vec<CiTests>> {
     (!runs.is_empty()).then_some(runs)
 }
 
-/// How each test evidence report `report` names went: those the claims cite, those no claim
-/// names, as passed, and those that failed.
+/// How each test went that evidence report `report` says it of: those the claims cite and those
+/// that failed. Of a test no claim names (`orphan_tests`) it doesn't say whether it was ignored.
 fn tests_of(report: &Value) -> Option<CiTests> {
     let windows = report["meta"]["platform"].as_str()?.starts_with("Windows");
     let mut tests = BTreeMap::new();
@@ -221,10 +221,6 @@ fn tests_of(report: &Value) -> Option<CiTests> {
             };
             tests.insert(item["id"].as_str()?.to_owned(), ran.to_owned());
         }
-    }
-    for test in report["orphan_tests"].as_array().into_iter().flatten() {
-        let test = test.as_str()?.to_owned();
-        tests.entry(test).or_insert_with(|| "ok".to_owned());
     }
     for test in report["failed_tests"].as_array().into_iter().flatten() {
         tests.insert(test["id"].as_str()?.to_owned(), "FAILED".to_owned());
@@ -370,6 +366,22 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_test_no_claim_names_is_not_taken_as_passed() {
+        let report = json!({
+            "meta": { "platform": "Linux-6.8" },
+            "claims": [{ "id": "UI", "evidence": [
+                { "kind": "test", "id": "ui::loads", "status": "pass" },
+                { "kind": "test", "id": "ui::waits", "status": "ignored" },
+            ] }],
+            "orphan_tests": ["ui::ignored_or_passed", "ui::saves"],
+            "failed_tests": [{ "id": "ui::saves" }],
+        });
+        let went = [("loads", "ok"), ("saves", "FAILED"), ("waits", "ignored")];
+        let went = went.map(|(test, how)| (format!("ui::{test}"), how.to_owned()));
+        assert_eq!(tests_of(&report).unwrap().tests, BTreeMap::from(went));
     }
 
     /// The test id PR #2232's CHAT-INDEX-5 cites, and the one the claims gate knows its test

@@ -204,10 +204,10 @@ impl UnrelatedLook {
                 return Ok(held.pending.wait(&now.status, past, timeout));
             }
             // GitHub re-runs every failed job of a run: those that failed since count too.
-            let failed = crate::fix_main::failed_run_jobs(creds, slug, run.get()).await?;
-            changed |= failed
-                .iter()
-                .any(|(id, _)| !held.record.jobs.iter().any(|job| job.job.get() == *id));
+            // Unless GitHub lists all its jobs, they are judged again, which then says so.
+            let failed = crate::fix_main::all_failed_jobs(creds, slug, run.get()).await?;
+            let judged = |id: u64| held.record.jobs.iter().any(|job| job.job.get() == id);
+            changed |= failed.is_none_or(|failed| failed.iter().any(|(id, _)| !judged(*id)));
         }
         if changed {
             let name = &held.pending.checks[0].name;
@@ -522,7 +522,8 @@ async fn gather(
         runs.insert(run, None);
     }
     for (run, now) in &mut runs {
-        for (id, name) in crate::fix_main::failed_run_jobs(creds, slug, run.get()).await? {
+        let failed = crate::fix_main::all_failed_jobs(creds, slug, run.get()).await?;
+        for (id, name) in failed.context("GitHub didn't list all jobs of a failed run")? {
             let id = NonZeroU64::new(id).context("GitHub gave a failed job no ID")?;
             if logs.iter().any(|(check, _)| check.job == Some((*run, id))) {
                 continue;
@@ -654,7 +655,8 @@ async fn gather(
 }
 
 /// Whether a job with runner `labels` ran on Windows. Main's reports tell only Windows from
-/// other systems, so its results on Linux would count for a job on macOS: that one fails.
+/// other systems, so its results on Linux would count for a job on macOS, or on a runner whose
+/// labels name no system: those fail.
 fn on_windows(labels: &[Value]) -> Result<bool> {
     let has = |system: &str| {
         let mut labels = labels.iter().filter_map(Value::as_str);
@@ -664,7 +666,12 @@ fn on_windows(labels: &[Value]) -> Result<bool> {
         !has("macos"),
         "main's results don't say how its tests went on macOS"
     );
-    Ok(has("windows"))
+    let windows = has("windows");
+    ensure!(
+        windows || has("ubuntu") || has("linux"),
+        "the labels of a failed job's runner don't say which system it ran on"
+    );
+    Ok(windows)
 }
 
 async fn rest(api: &GhApi, endpoint: &str) -> Result<Value> {
@@ -672,15 +679,17 @@ async fn rest(api: &GhApi, endpoint: &str) -> Result<Value> {
 }
 
 /// How each test went on the default branch's latest finished run of `workflow`, from its
-/// evidence reports: none when it has none to read.
+/// evidence reports: none when it has none to read. Fails when that run was cancelled: a test
+/// may have failed in it, which an older run doesn't tell.
 async fn main_tests(
     repo: &Repo,
     creds: &GithubCredentials,
     workflow: u64,
 ) -> Result<Option<Vec<CiTests>>> {
-    let Some((run, _)) = crate::fix_main::completed_push(creds, repo, workflow).await? else {
+    let Some((run, cancelled)) = crate::fix_main::last_push(creds, repo, workflow).await? else {
         return Ok(None);
     };
+    ensure!(!cancelled, "main's latest finished run was cancelled");
     let target = format!("{}/{}", creds.host, repo.slug);
     let read = async |dir: &Path| evidence::read_tests(dir).await;
     Ok(with_evidence_reports(creds, &target, &run.to_string(), read).await)
@@ -849,5 +858,13 @@ mod tests {
         assert_eq!(on(json!(["self-hosted", "Windows"])), Some(true));
         assert_eq!(on(json!(["macos-15"])), None);
         assert_eq!(on(json!(["self-hosted", "macOS"])), None);
+    }
+
+    #[test]
+    fn a_job_whose_runner_labels_name_no_system_is_not_judged() {
+        let on = |labels: Value| on_windows(labels.as_array().unwrap()).ok();
+        assert_eq!(on(json!(["self-hosted", "build-01"])), None);
+        assert_eq!(on(json!(["self-hosted", "Linux", "build-01"])), Some(false));
+        assert_eq!(on(json!(["windows-2025-16core"])), Some(true));
     }
 }

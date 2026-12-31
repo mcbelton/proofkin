@@ -278,6 +278,10 @@ function answerForPeers() {
   if (!pullRequest) refuse(`unexpected query ${op}`);
   answer({ data: { viewer: { login: "boss" }, repository: { pullRequest } } });
 }
+// What GitHub reports once the step read how main's tests went, while it judges a failure.
+if (state.afterMainReport && prior.some((call) => call.op === "MainReport")) {
+  Object.assign(state, state.afterMainReport);
+}
 // Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead: a list
 // gives it for each re-run in turn.
 const reruns = prior.filter((call) => call.op === "RerunFailedJobs").length;
@@ -899,15 +903,20 @@ if (runsEndpoint === "repos/acme/app/actions/runs/123/jobs?filter=latest&per_pag
   console.log(JSON.stringify({ total_count: jobs.length, jobs }));
   process.exit(0);
 }
-// The jobs of the failed checks' run 42: `state.pullJobs`, or those the checks name.
-if (runsEndpoint === "repos/acme/app/actions/runs/42/jobs?filter=latest&per_page=100") {
+// The jobs of the failed checks' run 42: `state.pullJobs`, or those the checks name. GitHub
+// counts `state.unlistedJobs` more than it lists.
+const jobsPage = runsEndpoint.match(
+  /^repos[/]acme[/]app[/]actions[/]runs[/]42[/]jobs[?]filter=latest&per_page=100(?:&page=(\d+))?$/);
+if (jobsPage) {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   const jobs = state.pullJobs ?? (state.checks ?? []).flatMap((check) => {
     const id = check.detailsUrl?.match(/\/actions\/runs\/42\/job\/(\d+)$/)?.[1];
     return id ? [{ id: Number(id), name: check.name,
       conclusion: check.conclusion?.toLowerCase() ?? null }] : [];
   });
-  console.log(JSON.stringify({ total_count: jobs.length, jobs }));
+  const end = Number(jobsPage[1] ?? 1) * 100;
+  console.log(JSON.stringify({ total_count: jobs.length + (state.unlistedJobs ?? 0),
+    jobs: jobs.slice(end - 100, end) }));
   process.exit(0);
 }
 const runsMatch = runsEndpoint.match(

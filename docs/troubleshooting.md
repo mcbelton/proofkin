@@ -1416,16 +1416,22 @@ flaky, with both runs, and no CI fix is spent.
 The re-run happens only when every condition holds, and in any doubt the failure goes to the
 CI fix, as before. Check these, in the failed job's log and on main's runs:
 
-- A failed test failed on main's latest finished run too, or main's latest run didn't run it:
-  it isn't known to pass on main.
+- A failed test failed on main's latest finished run too, or that run's evidence reports don't
+  say how it went, as for a test that no claim names: it isn't known to pass on main.
+- Main's latest finished run was cancelled: re-run it, or wait for the next one.
 - The pull request changes the test's own file.
-- The test didn't time out, and the pull request changes a file the test's file or its crate
-  module depends on.
+- The pull request changes a file the test's file or its crate module depends on, or one that
+  affects every test, such as `Cargo.lock`. That holds for a test that timed out too, except for
+  files under `ui/` that a crate only embeds or mentions.
 - The failure names no test, or something else failed in the job too, such as a build.
-- GitHub gave no log of the job or only part of it, or main's run has no evidence report.
-- The test didn't time out, and what it depends on can't be told, as when it computes a file's
-  path or starts a script.
+- GitHub gave no log of the job or only part of it, didn't list all jobs of the failed run, or
+  main's run has no evidence report.
+- The test didn't time out, and what it depends on can't be told, as when its code or its module
+  reads a file whose path is computed or held in a variable, or starts a script, or when the
+  package's `Cargo.toml` can't be read or doesn't tell its targets.
 - The job ran on macOS: main's evidence reports don't tell its results there from Linux's.
+- The labels of the job's runner name no system, as `[self-hosted, build-01]`: add `windows` or
+  `linux` to them.
 - The head's one re-run was already used, by this rule or as [a known flake's
   re-run](pull-request-steps.md#known-flakes).
 

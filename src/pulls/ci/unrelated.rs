@@ -1,8 +1,9 @@
 //! Whether a pull request's failed CI looks unrelated to its change (#4664), from what was read
 //! of it: [`decide`] asks GitHub nothing. It says so only when every failed job's log names every
 //! failure, each of those tests passed on main's latest finished run of the same workflow, the
-//! change leaves the test's own file alone, and either the test timed out or the change leaves
-//! alone all the test depends on ([`Graph`]). Anything it can't tell goes to the model.
+//! change leaves alone the test's own file and all the test depends on ([`Graph`]). A test that
+//! timed out may depend on something that can't be told, or on changed files of `ui/` that the
+//! crate only embeds or mentions. Anything else it can't tell goes to the model.
 //! [`super::unrelated_rerun`] acts on it.
 
 use std::cell::OnceCell;
@@ -351,6 +352,8 @@ fn unnamed_failure(text: &str) -> bool {
     }
 }
 
+const NOT_REPORTED: &str = "its evidence reports don't say how the test went";
+
 fn passed_on_main(job: &FailedJob<'_>, id: &str) -> Result<(), Why> {
     let main = job.main.ok_or_else(|| Why::MainUnread {
         job: job.check.name.clone(),
@@ -361,7 +364,7 @@ fn passed_on_main(job: &FailedJob<'_>, id: &str) -> Result<(), Why> {
         .filter_map(|run| run.tests.get(id))
         .peekable();
     let how = if results.peek().is_none() {
-        "it isn't among the tests that ran"
+        NOT_REPORTED
     } else {
         match results.find(|result| *result != "ok") {
             None => return Ok(()),
@@ -378,7 +381,7 @@ fn passed_on_main(job: &FailedJob<'_>, id: &str) -> Result<(), Why> {
 struct Packages<'a> {
     tree: &'a Tree<'a>,
     /// Each by its folder (empty for the repository's root), with its source once it's needed.
-    graphs: BTreeMap<String, OnceCell<Graph<'a>>>,
+    graphs: BTreeMap<String, (Manifest, OnceCell<Graph<'a>>)>,
 }
 
 impl<'a> Packages<'a> {
@@ -387,7 +390,11 @@ impl<'a> Packages<'a> {
             .files
             .iter()
             .filter(|file| file_name(file) == "Cargo.toml")
-            .map(|file| (folder(file).to_owned(), OnceCell::new()))
+            .map(|file| {
+                let package = folder(file);
+                let manifest = Manifest::of(tree, package);
+                (package.to_owned(), (manifest, OnceCell::new()))
+            })
             .collect();
         Self { tree, graphs }
     }
@@ -421,9 +428,9 @@ impl<'a> Packages<'a> {
         }
         let mut places = Vec::new();
         if let Some((target, name)) = id.split_once("::") {
-            for (package, graph) in &self.graphs {
-                if self.tree.files.iter().any(|f| roots(package, target, f)) {
-                    let graph = graph.get_or_init(|| Graph::of(self.tree, package));
+            for (package, (manifest, graph)) in &self.graphs {
+                if manifest.targets.iter().any(|t| t.id == target) {
+                    let graph = graph.get_or_init(|| Graph::of(self.tree, package, manifest));
                     places.extend(graph.find(target, name).into_iter().map(|at| (graph, at)));
                 }
             }
@@ -438,9 +445,6 @@ impl<'a> Packages<'a> {
                 file: file.clone(),
             });
         }
-        if timed_out {
-            return Ok(());
-        }
         let on = |file: &String| Why::DependencyChanged {
             test: test(),
             file: file.clone(),
@@ -448,12 +452,13 @@ impl<'a> Packages<'a> {
         if let Some(file) = changed.iter().find(|f| self.for_every_test(graph, f)) {
             return Err(on(file));
         }
-        let unknown = match graph.depends_on(own, changed) {
+        let unknown = match graph.depends_on(own, changed, timed_out) {
             Ok(None) => self.another_crate(&graph.package, changed),
             Ok(unknown) => unknown,
             Err(file) => return Err(on(file)),
         };
-        match unknown {
+        // A timeout excuses what isn't known, never what is known to have changed.
+        match unknown.filter(|_| !timed_out) {
             None => Ok(()),
             Some(what) => Err(Why::DependencyUnknown { test: test(), what }),
         }
@@ -501,19 +506,16 @@ impl<'a> Packages<'a> {
     }
 }
 
-/// Whether `file` is the root of target `target`, as evidence ids name it, of `package`.
-fn roots(package: &str, target: &str, file: &str) -> bool {
-    let Some(rest) = within(file, package) else {
-        return false;
-    };
-    match (target, rest.split('/').collect::<Vec<_>>().as_slice()) {
-        ("lib", ["src", "lib.rs"]) | ("bin", ["src", "main.rs"] | ["src", "bin", _, "main.rs"]) => {
-            true
-        }
-        ("bin", ["src", "bin", file]) => file.ends_with(".rs"),
-        (target, ["tests", file]) => file.strip_suffix(".rs") == Some(target),
-        (target, ["tests", name, "main.rs"]) => *name == target,
-        _ => false,
+/// The target of `package`, as evidence ids name it, that Cargo finds at `file` by itself.
+fn usual_target<'f>(package: &str, file: &'f str) -> Option<&'f str> {
+    let parts: Vec<&str> = within(file, package)?.split('/').collect();
+    match parts[..] {
+        ["src", "lib.rs"] => Some("lib"),
+        ["src", "main.rs"] | ["src", "bin", _, "main.rs"] => Some("bin"),
+        ["src", "bin", file] => file.ends_with(".rs").then_some("bin"),
+        ["tests", file] => file.strip_suffix(".rs"),
+        ["tests", name, "main.rs"] => Some(name),
+        _ => None,
     }
 }
 
@@ -570,8 +572,9 @@ struct Graph<'a> {
     library: String,
     /// The build script's file.
     build: Option<String>,
-    /// Each target's root, by target.
-    targets: Vec<String>,
+    /// What its manifest doesn't tell of these.
+    unknown: Option<String>,
+    targets: Vec<Target>,
     modules: Vec<Module>,
     /// The modules at each path of a target: more than one where `cfg` picks the file.
     paths: BTreeMap<(usize, Vec<String>), Vec<usize>>,
@@ -588,40 +591,25 @@ struct Module {
 }
 
 impl<'a> Graph<'a> {
-    fn of(tree: &'a Tree<'a>, package: &str) -> Self {
-        let at = |path: &str| resolved(package, path).unwrap_or_default();
-        let manifest = (tree.read)(&at("Cargo.toml")).unwrap_or_default();
-        let manifest = Manifest::of(&manifest);
-        let build = at(manifest.build.as_deref().unwrap_or("build.rs"));
-        let build = Some(build).filter(|file| tree.files.contains(file));
-        let is_root = |file: &str| {
-            within(file, package).is_some_and(|rest| {
-                let test = rest.strip_prefix("tests/").map(|test| {
-                    test.strip_suffix("/main.rs")
-                        .or_else(|| test.strip_suffix(".rs"))
-                        .unwrap_or_default()
-                });
-                let target = test.filter(|test| !test.contains('/'));
-                ["lib", "bin"]
-                    .into_iter()
-                    .chain(target)
-                    .any(|target| roots(package, target, file))
-            })
-        };
+    fn of(tree: &'a Tree<'a>, package: &str, manifest: &Manifest) -> Self {
+        let mut targets = manifest.targets.clone();
+        targets.extend(manifest.build.clone().map(|root| Target {
+            id: String::new(),
+            root,
+        }));
         let mut graph = Self {
             tree,
             package: package.to_owned(),
-            library: manifest.library.unwrap_or_default(),
-            targets: (tree.files.iter())
-                .filter(|file| is_root(file) || Some(*file) == build.as_ref())
-                .cloned()
-                .collect(),
-            build,
+            library: manifest.library.clone(),
+            build: manifest.build.clone(),
+            unknown: manifest.unknown.clone(),
+            targets,
             modules: Vec::new(),
             paths: BTreeMap::new(),
         };
         for target in 0..graph.targets.len() {
-            graph.add(target, Vec::new(), graph.targets[target].clone(), true);
+            let root = graph.targets[target].root.clone();
+            graph.add(target, Vec::new(), root, true);
         }
         graph
     }
@@ -695,7 +683,7 @@ impl<'a> Graph<'a> {
         let function = name.rsplit("::").next().unwrap_or(name);
         let mut found = Vec::new();
         for (index, module) in self.modules.iter().enumerate() {
-            if !roots(&self.package, target, &self.targets[module.target])
+            if self.targets[module.target].id != target
                 || !module.source.functions.contains(function)
             {
                 continue;
@@ -727,7 +715,7 @@ impl<'a> Graph<'a> {
                 child.push(first.to_owned());
                 if !self.paths.contains_key(&(target, child)) {
                     let library = (self.targets.iter())
-                        .position(|root| roots(&self.package, "lib", root))
+                        .position(|target| target.id == "lib")
                         .filter(|_| first == self.library);
                     let Some(library) = library else {
                         return &[];
@@ -756,22 +744,24 @@ impl<'a> Graph<'a> {
     }
 
     /// Whether the test in module `own` depends on a file of `changed`: `Err` with that file, or
-    /// what can't be told of its dependencies, if anything.
+    /// what can't be told of its dependencies, if anything. If it `timed_out`, changed files of
+    /// `ui/` that are only embedded or mentioned don't count.
     fn depends_on<'c>(
         &self,
         own: usize,
         changed: &'c [String],
+        timed_out: bool,
     ) -> Result<Option<String>, &'c String> {
         let is_binary = |i: &usize| {
             let m = &self.modules[*i];
-            m.path.is_empty() && roots(&self.package, "bin", &self.targets[m.target])
+            m.path.is_empty() && self.targets[m.target].id == "bin"
         };
         let mut next = vec![own];
         next.extend(
             (0..self.modules.len()).filter(|i| Some(&self.modules[*i].file) == self.build.as_ref()),
         );
         let mut seen = BTreeSet::new();
-        let mut unknown = None;
+        let mut unknown = self.unknown.clone();
         while let Some(index) = next.pop() {
             if !seen.insert(index) {
                 continue;
@@ -791,7 +781,7 @@ impl<'a> Graph<'a> {
                     return Err(file);
                 }
             }
-            let read = self.reads(module, changed)?;
+            let read = self.reads(module, changed, timed_out)?;
             unknown = unknown.or_else(|| module.unknown.clone()).or(read);
             next.extend(&module.children);
             for (scope, path) in &source.paths {
@@ -818,6 +808,7 @@ impl<'a> Graph<'a> {
         &self,
         module: &Module,
         changed: &'c [String],
+        timed_out: bool,
     ) -> Result<Option<String>, &'c String> {
         let file = &module.file;
         let mut unknown = module.source.unknown.map(|what| format!("{file} {what}"));
@@ -853,7 +844,21 @@ impl<'a> Graph<'a> {
                 Some(start) => within(f, &path).is_some_and(|rest| rest.starts_with(start)),
                 None => f == path || (folders && inside(f, &path)),
             };
-            if let Some(file) = changed.iter().find(|f| covers(f)) {
+            // A text that nothing opens or joins may be no path at all.
+            let guessed = matches!(
+                read.from,
+                From::Mentioned {
+                    opened: false,
+                    joined: false
+                }
+            );
+            let excused = |f: &str| {
+                timed_out
+                    && (read.embedded || guessed)
+                    && !f.ends_with(".rs")
+                    && within(f, &self.package).is_some_and(|rest| rest.starts_with("ui/"))
+            };
+            if let Some(file) = changed.iter().find(|f| covers(f) && !excused(f)) {
                 return Err(file);
             }
             let script =
@@ -870,40 +875,220 @@ impl<'a> Graph<'a> {
     }
 }
 
-/// What a `Cargo.toml` says that the source depends on.
-#[derive(Default)]
+/// A target of a package.
+#[derive(Debug, Clone)]
+struct Target {
+    /// As evidence ids name it: `lib`, `bin` for every binary, or an integration test's name.
+    /// Empty for the build script.
+    id: String,
+    root: String,
+}
+
+/// What a package's `Cargo.toml` says that its source depends on.
 struct Manifest {
-    library: Option<String>,
+    /// The library's name in a `use`.
+    library: String,
+    /// The build script's file.
     build: Option<String>,
+    targets: Vec<Target>,
+    /// What can't be told of these.
+    unknown: Option<String>,
+}
+
+/// A `[[bin]]`, a `[[test]]` or the `[lib]` of a manifest.
+#[derive(Default)]
+struct Given {
+    kind: String,
+    name: Option<String>,
+    path: Option<String>,
 }
 
 impl Manifest {
-    fn of(text: &str) -> Self {
-        let mut manifest = Self::default();
-        let mut section = "";
-        for line in text.lines().map(str::trim) {
-            if line.starts_with('[') {
-                section = line;
+    fn of(tree: &Tree<'_>, package: &str) -> Self {
+        let at = |path: &str| resolved(package, path).unwrap_or_default();
+        let exists = |file: &String| tree.files.contains(file);
+        let manifest = at("Cargo.toml");
+        let text = (tree.read)(&manifest);
+        let mut unknown = text.is_none().then(|| format!("{manifest} can't be read"));
+        let mut name = None;
+        let mut build = Some("build.rs".to_owned());
+        let mut lib = Given {
+            kind: "lib".to_owned(),
+            ..Given::default()
+        };
+        let mut given: Vec<Given> = Vec::new();
+        let mut section = Vec::new();
+        for statement in statements(&text.unwrap_or_default()) {
+            if let [Toml::Mark('['), rest @ ..] = &statement[..] {
+                section = names(rest);
+                if let ([Toml::Mark('['), ..], [kind]) = (rest, &section[..])
+                    && matches!(kind.as_str(), "bin" | "test")
+                {
+                    given.push(Given {
+                        kind: kind.clone(),
+                        ..Given::default()
+                    });
+                }
                 continue;
             }
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
+            let equals = statement.iter().position(|t| *t == Toml::Mark('='));
+            let (key, value) = statement.split_at(equals.unwrap_or(statement.len()));
+            let key = [section.clone(), names(key)].concat();
+            let key: Vec<&str> = key.iter().map(String::as_str).collect();
+            let text = match value {
+                [_, Toml::Text(text)] => Some(text.clone()),
+                _ => None,
             };
-            let value = value.trim().strip_prefix('"');
-            let Some((value, _)) = value.and_then(|value| value.split_once('"')) else {
-                continue;
-            };
-            match (section, key.trim()) {
-                ("[package]", "name") if manifest.library.is_none() => {
-                    manifest.library = Some(value.replace('-', "_"));
-                }
-                ("[lib]", "name") => manifest.library = Some(value.to_owned()),
-                ("[package]", "build") => manifest.build = Some(value.to_owned()),
-                _ => {}
+            let mut told = text.is_some();
+            match (&key[..], given.last_mut()) {
+                (["package", "name"], _) => name = text,
+                (["lib", "name"], _) => lib.name = text,
+                (["lib", "path"], _) => lib.path = text,
+                (["bin" | "test", "name"], Some(target)) => target.name = text,
+                (["bin" | "test", "path"], Some(target)) => target.path = text,
+                (["package", "build"], _) => match value {
+                    [_, Toml::Word(word)] if word == "false" => (build, told) = (None, true),
+                    [_, Toml::Word(word)] if word == "true" => told = true,
+                    _ => build = text,
+                },
+                // All of it in one value, such as an inline table.
+                (["package" | "lib" | "bin" | "test"], _) => told = false,
+                _ => told = true,
+            }
+            if !told {
+                let key = key.join(".");
+                unknown.get_or_insert_with(|| format!("{key} of {manifest} can't be read"));
             }
         }
-        manifest
+
+        let mut targets: Vec<Target> = (tree.files.iter())
+            .filter_map(|file| {
+                let id = usual_target(package, file)?.to_owned();
+                let root = file.clone();
+                Some(Target { id, root })
+            })
+            .collect();
+        let library = lib.name.clone();
+        if lib.name.is_some() || lib.path.is_some() {
+            given.push(lib);
+        }
+        for Given { kind, name, path } in given {
+            let name = name.unwrap_or_default();
+            let found = if let Some(path) = path {
+                let (id, root) = (if kind == "test" { &name } else { &kind }, at(&path));
+                // It takes the place of the one Cargo would find by itself.
+                targets.retain(|t| t.root != root && (kind == "bin" || t.id != *id));
+                let found = exists(&root);
+                let id = id.clone();
+                targets.push(Target { id, root });
+                found
+            } else if kind == "bin" {
+                let named = [
+                    format!("src/bin/{name}.rs"),
+                    format!("src/bin/{name}/main.rs"),
+                ];
+                exists(&at("src/main.rs")) || named.iter().any(|root| exists(&at(root)))
+            } else {
+                let id = if kind == "test" { &name } else { &kind };
+                targets.iter().any(|t| t.id == *id)
+            };
+            if !found {
+                unknown.get_or_insert_with(|| {
+                    format!("the file of {kind} target {name} of {manifest} can't be told")
+                });
+            }
+        }
+        let library = library.or_else(|| Some(name?.replace('-', "_")));
+        if library.is_none() {
+            unknown.get_or_insert_with(|| format!("{manifest} doesn't name its package"));
+        }
+        Self {
+            library: library.unwrap_or_default(),
+            build: build.map(|build| at(&build)).filter(exists),
+            targets,
+            unknown,
+        }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Toml {
+    /// A bare key, or a value without quotes.
+    Word(String),
+    Text(String),
+    Mark(char),
+}
+
+/// The headers and settings of TOML `text`, without its comments.
+fn statements(text: &str) -> Vec<Vec<Toml>> {
+    let (mut found, mut statement) = (Vec::new(), Vec::new());
+    let mut depth = 0usize;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let mut quotes = ["\"\"\"", "'''", "\"", "'"].into_iter();
+        if let Some(quote) = quotes.find(|quote| rest.starts_with(quote)) {
+            let (string, read, after) = toml_string(&rest[quote.len()..], quote);
+            statement.push(Toml::Text(string));
+            if !read {
+                // It is no value on its own then.
+                statement.push(Toml::Mark('\\'));
+            }
+            rest = after;
+            continue;
+        }
+        if c == '#' {
+            rest = rest.find('\n').map_or("", |end| &rest[end..]);
+            continue;
+        }
+        let end = rest.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'));
+        let (word, after) = rest.split_at(end.unwrap_or(rest.len()));
+        if !word.is_empty() {
+            statement.push(Toml::Word(word.to_owned()));
+            rest = after;
+            continue;
+        }
+        match c {
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            '\n' if depth == 0 => found.push(std::mem::take(&mut statement)),
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            statement.push(Toml::Mark(c));
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    found.push(statement);
+    found.retain(|statement| !statement.is_empty());
+    found
+}
+
+/// The TOML string that `text` starts with, up to `quote`; whether each escape in it was read;
+/// and what follows it.
+fn toml_string<'t>(text: &'t str, quote: &str) -> (String, bool, &'t str) {
+    let (mut string, mut read, mut rest) = (String::new(), true, text);
+    while !rest.starts_with(quote) {
+        let mut chars = rest.chars();
+        match chars.next() {
+            Some('\\') if quote.starts_with('"') => match chars.next() {
+                Some(c @ ('\\' | '"')) => string.push(c),
+                _ => read = false,
+            },
+            Some(c) => string.push(c),
+            None => return (string, false, ""),
+        }
+        rest = chars.as_str();
+    }
+    (string, read, &rest[quote.len()..])
+}
+
+/// The parts of a TOML key or header.
+fn names(tokens: &[Toml]) -> Vec<String> {
+    let names = tokens.iter().filter_map(|token| match token {
+        Toml::Word(name) | Toml::Text(name) => Some(name.clone()),
+        Toml::Mark(_) => None,
+    });
+    names.collect()
 }
 
 /// A module declared without its body: `mod name;`.
@@ -1065,6 +1250,12 @@ impl Source {
                         ("current_dir", _) if code.after_colons(at) => {
                             source.unknown = Some(BY_COMPUTED_PATH);
                         }
+                        (name, _)
+                            if code.opens(at, || source.imports_from_fs(name))
+                                && !code.told_path(at + 1) =>
+                        {
+                            source.unknown = Some(BY_COMPUTED_PATH);
+                        }
                         _ => {}
                     }
                     source.runs_binary |= word.starts_with("cargo_bin");
@@ -1082,6 +1273,11 @@ impl Source {
             at += 1;
         }
         source
+    }
+
+    fn imports_from_fs(&self, name: &str) -> bool {
+        let mut paths = self.paths.iter();
+        paths.any(|(_, path)| matches!(&path[..], [.., fs, last] if fs == "fs" && last == name))
     }
 
     /// Reads string `text` at `at`: a file's path, perhaps.
@@ -1265,6 +1461,64 @@ impl Code {
             at += 3;
         }
         path
+    }
+
+    /// Whether the word at `at` is a function that reads what is at the path it is given.
+    /// `imported` says whether the file imports it from an `fs` module.
+    fn opens(&self, at: usize, imported: impl Fn() -> bool) -> bool {
+        let called = self.is(at + 1, '(');
+        let method = at >= 1 && self.is(at - 1, '.');
+        let owner = if at >= 3 && self.after_colons(at) {
+            self.word(at - 3)
+        } else {
+            None
+        };
+        match self.word(at) {
+            Some("open") if method => called && !self.is(at + 2, ')'),
+            // Of a path, which it isn't given but called on.
+            Some("read_dir") if method => called,
+            Some("open") => owner == Some("File"),
+            Some("read" | "read_to_string" | "read_dir" | "copy" | "canonicalize") => {
+                let defined = at >= 1 && self.word(at - 1) == Some("fn");
+                let bare = called && !method && !defined && !self.after_colons(at);
+                owner == Some("fs") || (bare && imported())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the first argument of the call whose bracket is at `open` says which file it is,
+    /// or the folder it is in, so that [`Source::text`] or [`Code::in_package`] reads it.
+    fn told_path(&self, open: usize) -> bool {
+        if !self.is(open, '(') {
+            return false;
+        }
+        let mut at = open + 1;
+        while self.is(at, '&') {
+            at += 1;
+        }
+        let ends = |at: usize| self.is(at, ')') || self.is(at, ',');
+        if let Some(text) = self.text(at) {
+            return ends(at + 1) && !text.contains(char::is_whitespace);
+        }
+        let path = self.path(at);
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        let bracket = at + (path.len() * 3).saturating_sub(2);
+        let told = match path[..] {
+            ["format"] => {
+                let start = self.text(at + 3).map_or("", |text| known_start(text).0);
+                let folder = start.contains('/') && !start.contains(char::is_whitespace);
+                folder && ends(self.closing(at + 2) + 1)
+            }
+            [.., "Path", "new"] | [.., "PathBuf", "from"] => {
+                let after = self.closing(bracket) + 1;
+                // What is joined to a folder is in it.
+                let joined = self.is(after, '.') && self.word(after + 1) == Some("join");
+                (ends(after) || joined) && self.told_path(bracket)
+            }
+            _ => false,
+        };
+        told || (open..self.closing(open)).any(|at| self.text(at) == Some("CARGO_MANIFEST_DIR"))
     }
 
     /// Whether the `impl` at `at` starts a block, rather than a type.
@@ -1639,6 +1893,56 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_test_goes_to_the_model_when_the_change_edits_what_it_depends_on() {
+        for changed in [
+            "src/page.rs",
+            "src/text.rs",
+            "tests/common/mod.rs",
+            "tests/data/list.txt",
+            "Cargo.lock",
+            "build.rs",
+            ".config/nextest.toml",
+        ] {
+            let decision = on_change(&[TIMEOUT, EXIT], &["ui/app.js", changed]);
+            assert_eq!(decision, depends("ui::page_loads", changed));
+        }
+        // What can't be told of a test hides no change that is known.
+        let unknown = "mod gone;\nuse app::page::Page;\n#[test]\nfn page_loads() {}\n";
+        let decision = decided(
+            &[log(&[TIMEOUT, EXIT])],
+            Some(&passed()),
+            &["src/text.rs"],
+            &[("tests/ui.rs", unknown)],
+        );
+        assert_eq!(decision, depends("ui::page_loads", "src/text.rs"));
+    }
+
+    #[test]
+    fn a_timed_out_test_that_reads_a_changed_ui_file_itself_goes_to_the_model() {
+        let on = |uses: &str| {
+            let test = format!("#[test]\nfn links_work() {{ {uses} }}\n");
+            let failed = log(&["TIMEOUT [ 300.012s] app::docs links_work", EXIT]);
+            let files = [("tests/docs.rs", test.as_str())];
+            decided(&[failed], Some(&passed()), &["ui/app.js"], &files)
+        };
+        for uses in [
+            "std::fs::read_to_string(\"ui/app.js\");",
+            "std::fs::read_dir(\"ui\");",
+            "root().join(\"ui/app.js\");",
+            "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"ui/app.js\");",
+        ] {
+            assert_eq!(on(uses), depends("docs::links_work", "ui/app.js"), "{uses}");
+        }
+        for uses in [
+            "include_str!(\"../ui/app.js\");",
+            "step(\"ui\");",
+            "assert_eq!(files, [\"ui/app.js\"]);",
+        ] {
+            assert_eq!(on(uses), unrelated("docs::links_work", true), "{uses}");
+        }
+    }
+
+    #[test]
     fn only_a_test_every_line_says_timed_out_counts_as_timed_out() {
         let listed = "TEST FAILED            ui::page_loads";
         let ui = ["ui/app.js"];
@@ -1745,8 +2049,93 @@ mod tests {
             "list(\"tests\");",
             "glob(\"tests/data/*.txt\");",
             "scratch().join(\"docs\");",
+            "std::fs::read(\"tests/data/list.txt\");",
+            "File::open(&Path::new(\"tests/data/list.txt\"));",
+            "fs::read_to_string(std::path::Path::new(\"tests\").join(name));",
+            "fs::read_to_string(format!(\"tests/data/{name}.txt\"));",
+            "fs::read_dir(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/tests/data\"));",
+            "file.read_to_string(&mut text);",
         ] {
             assert_eq!(on(read), unrelated("docs::links_work", false), "{read}");
+        }
+    }
+
+    #[test]
+    fn a_targets_file_and_name_come_from_the_manifest() {
+        let on = |manifest: &str, files: &[(&str, &str)], changed: &str| {
+            let files = [files, &[("Cargo.toml", manifest)]].concat();
+            decided(&[log(&[FAIL, EXIT])], Some(&passed()), &[changed], &files)
+        };
+        let uses =
+            |library: &str| format!("use {library}::page::Page;\n#[test]\nfn page_loads() {{}}\n");
+        for (library, manifest) in [
+            ("app", "[package]\nname = 'app'\n"),
+            ("my_app", "[ package ] # ours\n\"name\"='my-app'\n"),
+            ("app", "package.name = \"app\"\n"),
+            ("core", "[package]\nname = \"app\"\n[lib]\nname = 'core'\n"),
+            (
+                "app",
+                "[package]\ndescription = \"\"\"\n[lib]\nname = \"no\"\n\"\"\"\nname = \"app\"\n",
+            ),
+        ] {
+            let test = uses(library);
+            let decision = on(manifest, &[("tests/ui.rs", &test)], "src/text.rs");
+            assert_eq!(
+                decision,
+                depends("ui::page_loads", "src/text.rs"),
+                "{manifest}"
+            );
+        }
+
+        let manifest = "[package]\nname = \"app\"\nbuild = false\n[lib]\npath = 'lib/app.rs'\n\
+                        [[bin]]\nname = \"app\"\npath = \"cmd/app.rs\"\n\
+                        [[test]]\nname = \"ui\"\npath = \"suite/page.rs\"\n";
+        let test = format!("{}fn run() {{ env!(\"CARGO_BIN_EXE_app\"); }}", uses("app"));
+        let files = [
+            ("lib/app.rs", "pub mod page;"),
+            ("lib/page.rs", "pub struct Page;"),
+            ("cmd/app.rs", "mod args;\nfn main() {}"),
+            ("cmd/args.rs", ""),
+            ("suite/page.rs", test.as_str()),
+        ];
+        for changed in ["lib/page.rs", "cmd/args.rs"] {
+            let decision = on(manifest, &files, changed);
+            assert_eq!(decision, depends("ui::page_loads", changed));
+        }
+        for changed in ["src/page.rs", "tests/ui.rs"] {
+            let decision = on(manifest, &files, changed);
+            assert_eq!(decision, unrelated("ui::page_loads", false), "{changed}");
+        }
+        assert_eq!(
+            on(manifest, &files, "suite/page.rs"),
+            Decision::Model(Why::OwnFileChanged {
+                test: "ui::page_loads".to_owned(),
+                file: "suite/page.rs".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_manifest_that_does_not_tell_its_targets_goes_to_the_model_unless_the_test_timed_out() {
+        for manifest in [
+            "",
+            "package = { name = \"app\" }\n",
+            "[package]\nname = \"\\u0061pp\"\n",
+            "[package]\nname = \"app\"\n[lib]\npath = \"lib/gone.rs\"\n",
+            "[package]\nname = \"app\"\n[[bin]]\nname = \"tool\"\n",
+            "[package]\nname = \"app\"\nbuild = [\"a.rs\", \"b.rs\"]\n",
+        ] {
+            let on = |line| {
+                let files = [("Cargo.toml", manifest)];
+                let logs = [log(&[line, EXIT])];
+                decided(&logs, Some(&passed()), &["docs/guide.md"], &files)
+            };
+            let failed = on(FAIL);
+            assert!(
+                matches!(failed, Decision::Model(Why::DependencyUnknown { .. })),
+                "{manifest}: {failed:?}"
+            );
+            assert_eq!(on(TIMEOUT), unrelated("ui::page_loads", true), "{manifest}");
         }
     }
 
@@ -1758,6 +2147,27 @@ mod tests {
                 "a computed path",
                 "fn root() -> &'static Path { Path::new(env!(\"CARGO_MANIFEST_DIR\")) }",
             ),
+            (
+                "a path from the environment",
+                "fn a() { std::fs::read_to_string(std::env::var(\"GUIDE\").unwrap()); }",
+            ),
+            (
+                "a path in parts",
+                "fn a() { fs::read_to_string(\"doc\".to_owned() + \"s/guide.md\"); }",
+            ),
+            (
+                "a path in a variable",
+                "use std::fs::read;\nfn a(path: &Path) { read(path); }",
+            ),
+            (
+                "a path whose folder is filled in",
+                "fn a() { File::open(format!(\"doc{end}\")); }",
+            ),
+            (
+                "paths read one by one",
+                "fn a() { paths.iter().map(std::fs::read_to_string); }",
+            ),
+            ("a folder in a variable", "fn a() { path.read_dir(); }"),
             ("a computed embed", "const A: &str = include_str!($file);"),
             ("a module without a file", "mod gone;"),
             ("a script", "fn run() { node(\"ui/parts/one.js\"); }"),
@@ -1804,13 +2214,13 @@ mod tests {
             not_passed(&main_ran(&[("ui::page_loads", "ignored")])),
             "ignored"
         );
-        let absent = "it isn't among the tests that ran";
-        assert_eq!(not_passed(&main_ran(&[("ui::page_saves", "ok")])), absent);
-        assert_eq!(not_passed(&[]), absent);
+        let absent = main_ran(&[("ui::page_saves", "ok")]);
+        assert_eq!(not_passed(&absent), NOT_REPORTED);
+        assert_eq!(not_passed(&[]), NOT_REPORTED);
         // It passed there on Windows only, and this job ran on Linux.
         let mut windows = passed();
         windows[0].windows = true;
-        assert_eq!(not_passed(&windows), absent);
+        assert_eq!(not_passed(&windows), NOT_REPORTED);
         let mut both = passed();
         both.extend(main_ran(&[("ui::page_loads", "FAILED")]));
         assert_eq!(not_passed(&both), "FAILED");

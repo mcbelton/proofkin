@@ -17903,6 +17903,39 @@ fn a_failed_test_main_fails_too_goes_straight_to_the_ci_fix() {
     );
 }
 
+/// Main's older run passed the test, but it may have failed in the newer one before that was
+/// cancelled.
+#[test]
+fn a_failure_is_not_judged_by_main_when_its_latest_run_was_cancelled() {
+    with_fake_gh(
+        "a_failure_is_not_judged_by_main_when_its_latest_run_was_cancelled",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("pass");
+            let cancelled = main_push(501, 9, &f.reviewer.initial, Some("cancelled"));
+            f.state["runs"].as_array_mut().unwrap().push(cancelled);
+            f.goes_straight_to_the_ci_fix("main's latest finished run was cancelled")
+                .await;
+        },
+    );
+}
+
+/// Another job that GitHub doesn't list may have failed for the change.
+#[test]
+fn failed_jobs_github_lists_in_part_are_not_rerun() {
+    with_fake_gh(
+        "failed_jobs_github_lists_in_part_are_not_rerun",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("pass");
+            // It lists them all until the step judged the failure.
+            f.state["afterMainReport"] = json!({ "unlistedJobs": 1 });
+            f.goes_straight_to_the_ci_fix("GitHub didn't list all jobs of a failed run")
+                .await;
+        },
+    );
+}
+
 /// After the restart the re-run fails just as before: it would look unrelated again.
 #[test]
 fn after_a_restart_an_unrelated_failure_is_neither_rerun_nor_commented_on_again() {
@@ -18014,6 +18047,67 @@ fn a_ci_fix_after_a_failed_rerun_past_its_time_limit_goes_on_with_its_edits_and_
                     assert!(first.contains("CI log line 102 of the first run"));
                 }
             }
+            f.shutdown().await;
+        },
+    );
+}
+
+/// CI's collecting job fails while the step judges the failure of the test's own job.
+#[test]
+fn a_check_that_fails_while_an_unrelated_failure_is_judged_is_judged_too() {
+    with_fake_gh(
+        "a_check_that_fails_while_an_unrelated_failure_is_judged_is_judged_too",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("pass");
+            let checks = |[part, all]: [u64; 2], conclusion: &str| {
+                json!([
+                    actions_check("test", 42, part, true, Some(conclusion)),
+                    actions_check("test-all", 42, all, true, Some(conclusion)),
+                ])
+            };
+            f.state["checkLogs"]["720"] = json!(f.page_log("the collecting job"));
+            f.state["afterMainReport"] = json!({ "checks": checks([713, 720], "FAILURE") });
+            f.state["rerun"] = f.page_rerun(Some("SUCCESS"));
+            f.state["rerun"]["checks"] = checks([714, 721], "SUCCESS");
+            let run = f.start();
+            f.says_after(0, "the failed checks changed; judging them again")
+                .await;
+            wait_for("the passing re-run", || !f.ready_comments().is_empty()).await;
+            f.finish(run, true).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.ci_comments().is_empty());
+            assert!(f.unrelated_comment().starts_with("Flaky tests on"));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// GitHub lists a run's jobs 100 a page: the failed one, and its re-run, are on the second.
+#[test]
+fn the_rerun_of_an_unrelated_failure_in_a_run_of_over_100_jobs_is_read() {
+    with_fake_gh(
+        "the_rerun_of_an_unrelated_failure_in_a_run_of_over_100_jobs_is_read",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::UiChange, Vec::new()).await;
+            f.time_out_page("pass");
+            let jobs = |id: u64, conclusion: &str| {
+                let others = (0..100).map(|n| {
+                    json!({"id": 1000 + n, "name": format!("part {n}"), "conclusion": "success"})
+                });
+                let test = json!({"id": id, "name": "test", "conclusion": conclusion});
+                Value::Array(others.chain([test]).collect())
+            };
+            f.state["pullJobs"] = jobs(713, "failure");
+            f.state["rerun"] = f.page_rerun(Some("SUCCESS"));
+            f.state["rerun"]["pullJobs"] = jobs(714, "success");
+            let run = f.start();
+            wait_for("the passing re-run", || !f.ready_comments().is_empty()).await;
+            f.finish(run, true).await;
+            assert_eq!(f.calls("RerunFailedJobs").len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0);
+            assert!(f.unrelated_comment().starts_with("Flaky tests on"));
             f.shutdown().await;
         },
     );
