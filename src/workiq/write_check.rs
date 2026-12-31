@@ -345,11 +345,17 @@ impl ChannelCheck {
     pub async fn post(self, client: &Client) -> ChannelReport {
         let context = CallContext::command();
         let arguments = self.change.arguments();
-        let answer = match client.call_tool_in(&context, CREATE_TOOL, arguments).await {
-            Ok(result) => Answer::of(&result),
-            Err(error) => Answer::of_error(&error, CHANNELS_OWN),
+        let (answer, failure) = match client.call_tool_in(&context, CREATE_TOOL, arguments).await {
+            Ok(result) => (Answer::of(&result), failure_in(CREATE_TOOL, &result)),
+            Err(error) => (
+                Answer::of_error(&error, CHANNELS_OWN),
+                error.downcast::<WorkIqError>().ok(),
+            ),
         };
+        let by_policy = failure.is_some_and(|failure| failure.class == Class::DeniedByPolicy);
         ChannelReport {
+            channel_id: self.preview.channel_id,
+            denied: by_policy && matches!(answer, Answer::Refused { .. }),
             marker: self.preview.marker,
             account: self.preview.account,
             team: self.preview.team,
@@ -415,10 +421,7 @@ impl Answer {
     /// The answer in `tool`'s `result` when its status says that it failed (see
     /// [`Answer::of_error`]).
     pub(super) fn failed(tool: &str, result: &ToolResult, own: &str) -> Option<Self> {
-        let status = status_of(result).filter(|status| *status >= 400)?;
-        let (answer, _) = result.answer_with_status();
-        let entity = answer.pointer("/results/0").unwrap_or(&answer);
-        let error = WorkIqError::entity(tool, status, entity, result.ids.clone());
+        let error = failure_in(tool, result)?;
         Some(Self::of_error(&error.into(), own))
     }
 
@@ -523,6 +526,11 @@ pub struct ChannelReport {
     pub answer: Answer,
     /// What stays unknown after it.
     pub unknown: String,
+    #[serde(skip)]
+    pub(super) channel_id: String,
+    /// Whether a policy refused it, for [`super::channel_refusals`].
+    #[serde(skip)]
+    pub(super) denied: bool,
 }
 
 impl ChannelReport {
@@ -594,6 +602,19 @@ fn status_of(result: &ToolResult) -> Option<u16> {
         number(answer.pointer("/results/0/statusCode"))
             .map(|status| u16::try_from(status).unwrap_or(u16::MAX))
     })
+}
+
+/// The error in `tool`'s `result` when its status says that it failed.
+fn failure_in(tool: &str, result: &ToolResult) -> Option<WorkIqError> {
+    let status = status_of(result).filter(|status| *status >= 400)?;
+    let (answer, _) = result.answer_with_status();
+    let entity = answer.pointer("/results/0").unwrap_or(&answer);
+    Some(WorkIqError::entity(
+        tool,
+        status,
+        entity,
+        result.ids.clone(),
+    ))
 }
 
 /// Whether `status` says that the call did what it was for.

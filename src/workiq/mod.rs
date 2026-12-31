@@ -16,6 +16,7 @@ pub mod account;
 pub mod audit;
 pub mod catalog;
 pub mod changes;
+pub mod channel_refusals;
 pub mod client;
 pub mod content;
 pub mod context;

@@ -188,10 +188,16 @@ fn only_the_owner_at_a_terminal() -> Result<()> {
 
 /// Shows the owner the one message the check posts in `channel`, posts it once they typed yes,
 /// and says what Work IQ answered. What it asks goes to stderr, so `json` stays alone on stdout.
-async fn check_channel(profile: &Profile, account: &str, channel: &str, json: bool) -> Result<()> {
+async fn check_channel(
+    profile: &Profile,
+    account: &proofkin::profile::WorkIqAccount,
+    channel: &str,
+    json: bool,
+) -> Result<()> {
+    use proofkin::workiq::channel_refusals;
     use proofkin::workiq::write_check::ChannelCheck;
     let client = proofkin::workiq::context::client_for_profile(profile)?;
-    let check = ChannelCheck::prepare(&client, channel, account).await?;
+    let check = ChannelCheck::prepare(&client, channel, &account.upn).await?;
     eprint!(
         "{}Post it? Type yes to post it: ",
         check.preview().describe()
@@ -202,6 +208,9 @@ async fn check_channel(profile: &Profile, account: &str, channel: &str, json: bo
         bail!("nothing was posted");
     }
     let report = check.post(&client).await;
+    if let Err(e) = channel_refusals::keep(profile, account, &report) {
+        eprintln!("note: couldn't keep the answer for messages to code owners: {e:#}");
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -408,7 +417,7 @@ pub(super) async fn run_workiq(command: WorkiqCommand) -> Result<()> {
                 );
             }
             if let Some(channel) = channel {
-                return check_channel(&profile, &signed_in.upn, &channel, json).await;
+                return check_channel(&profile, &signed_in, &channel, json).await;
             }
             let check = WriteCheck {
                 mail,

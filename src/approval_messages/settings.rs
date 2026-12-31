@@ -36,6 +36,7 @@ use crate::settings_history::{self, Values};
 use crate::shares::ShareInfo;
 use crate::store::FileLock;
 use crate::workiq::audit::Audit;
+use crate::workiq::channel_refusals;
 
 /// The settings' file in the profile's folder.
 pub const FILE: &str = "approval-messages.json";
@@ -649,13 +650,17 @@ pub struct WorkIq {
     /// Why it has no Work IQ account to send with, if it has none.
     pub no_account: Option<String>,
     pub policy: Policy,
+    /// The IDs of the channels where the policy refused the account's last check, whatever
+    /// `policy` says.
+    pub refused: Vec<String>,
     pub budgets: Vec<Budget>,
 }
 
 impl WorkIq {
-    /// What it lets `profile` send now, in the run `run` if one is given, with what is known
-    /// of the tenant's `policy`. Outside a run, only the day's budget counts the calls.
-    pub fn of(profile: &Profile, run: Option<&str>, policy: Policy) -> Self {
+    /// What it lets `profile` send now, in the run `run` if one is given. Of the tenant's
+    /// policy, only the channels it refused are known. Outside a run, only the day's budget
+    /// counts the calls.
+    pub fn of(profile: &Profile, run: Option<&str>) -> Self {
         let audit = Audit::for_profile(profile);
         let used = audit.usage(run);
         let budget = |per, calls: u32, used| Budget {
@@ -668,10 +673,25 @@ impl WorkIq {
         if let Some(calls) = used.run {
             budgets.push(budget(Per::Run, audit.budget().per_run(), calls));
         }
+        let (no_account, refused) = match profile.workiq_account() {
+            Ok((holder, account)) => (None, channel_refusals::of(&holder, &account)),
+            Err(e) => (Some(format!("{e:#}")), Vec::new()),
+        };
         Self {
-            no_account: profile.workiq_account().err().map(|e| format!("{e:#}")),
-            policy,
+            no_account,
+            policy: Policy::NotKnown,
+            refused,
             budgets,
+        }
+    }
+
+    /// What is known of the tenant's policy for messages in `channel`.
+    fn policy_in(&self, channel: Option<&ChannelRef>) -> Policy {
+        let id = channel.and_then(|channel| channel.channel_id.as_ref());
+        if id.is_some_and(|id| self.refused.contains(id)) {
+            Policy::Denied
+        } else {
+            self.policy
         }
     }
 
@@ -700,7 +720,9 @@ impl Limit {
             Self::NoAccount(why) => why.clone(),
             Self::Policy => "the tenant's Work IQ policy doesn't allow messages in Teams \
                              channels: an admin can change it in the Microsoft 365 admin center \
-                             (Agents, Tools, Work IQ MCP); it takes up to 24 hours to apply"
+                             (Agents, Tools, Work IQ MCP); it takes up to 24 hours to apply. \
+                             Then check the channel again (`proofkin workiq check-writes \
+                             --channel`): its refusal holds until a check posts there"
                 .to_owned(),
             Self::Budget(budget) => budget.describe(),
         }
@@ -742,7 +764,8 @@ impl Effective {
             limits.push(Limit::NoChannel);
         }
         limits.extend(workiq.no_account.clone().map(Limit::NoAccount));
-        if workiq.policy == Policy::Denied {
+        let policy = workiq.policy_in(settings.channel());
+        if policy == Policy::Denied {
             limits.push(Limit::Policy);
         }
         let tightest = workiq.tightest();
@@ -761,7 +784,7 @@ impl Effective {
                 if let Some(budget) = tightest {
                     shown.push_str(&format!(": {}", budget.describe()));
                 }
-                if workiq.policy == Policy::NotKnown {
+                if policy == Policy::NotKnown {
                     shown.push_str(
                         "; whether the tenant's Work IQ policy allows it isn't known until the \
                          first message",
@@ -846,6 +869,7 @@ mod tests {
         WorkIq {
             no_account: None,
             policy,
+            refused: Vec::new(),
             budgets: vec![budget(Per::Day, 200, day), budget(Per::Run, 25, run)],
         }
     }
@@ -1183,7 +1207,7 @@ mod tests {
         let audit = Audit::for_profile(&boss);
         drop(audit.begin(&context, "create_entity", &json!({})).unwrap());
         let left = |run| -> Vec<u32> {
-            let workiq = WorkIq::of(&boss, run, Policy::NotKnown);
+            let workiq = WorkIq::of(&boss, run);
             assert!(workiq.no_account.is_some());
             workiq.budgets.iter().map(|budget| budget.left).collect()
         };

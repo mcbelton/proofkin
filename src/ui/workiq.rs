@@ -21,6 +21,7 @@ use crate::profile::{Profile, WorkIqAccount, WorkIqConnection};
 use crate::runs::one_line;
 use crate::workiq::account::{account_line, logout};
 use crate::workiq::audit::{Audit, set_budget};
+use crate::workiq::channel_refusals;
 use crate::workiq::content::read_agents;
 use crate::workiq::context::client_for_profile;
 use crate::workiq::doctor::Doctor;
@@ -296,6 +297,10 @@ pub(super) async fn post_channel(
         let report = shown.check.post(&client).await;
         let level = if report.posted() { "info" } else { "warn" };
         state.system(level, one_line(&report.describe()));
+        if let Err(e) = channel_refusals::keep(&profile, &shown.account, &report) {
+            let error = format!("Couldn't keep the answer for messages to code owners: {e:#}");
+            state.system("warn", one_line(&error));
+        }
         report
     });
     let report = posting.await.map_err(internal)?;

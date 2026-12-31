@@ -19,7 +19,7 @@ use super::{ApiError, AppState, Shared, bad_request, internal, is_local_request}
 use crate::approval_messages as messages;
 use crate::approval_messages::NotAgreed;
 use crate::approval_messages::settings::{
-    ApprovalMessages, Change, Connections, Listed, Policy, WorkIq, owners_only,
+    ApprovalMessages, Change, Connections, Listed, WorkIq, owners_only,
 };
 use crate::inbox::repos::{ChannelRef, Invalid};
 use crate::profile::Profile;
@@ -146,7 +146,7 @@ pub(super) async fn list(State(s): State<AppState>, req: Request) -> Result<Json
     let why_not = owner_here(&s, is_local_request(&s, &req)).err();
     let profile = s.profile_now();
     let connections = connections(&s, &profile)?;
-    let workiq = WorkIq::of(&profile, None, Policy::default());
+    let workiq = WorkIq::of(&profile, None);
     let repos: Vec<Value> = ApprovalMessages::load(&profile)
         .map_err(failed)?
         .listed(&connections, &workiq)

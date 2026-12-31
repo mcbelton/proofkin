@@ -61,7 +61,7 @@ function renderApprovalMessages() {
   };
   const nodes = [];
   if (error) {
-    nodes.push(el("p", { class: "form-error", role: "alert", text: `Couldn't read these settings: ${error}` }),
+    nodes.push(el("p", { class: "form-error", role: "alert" }, ...wholeWords(`Couldn't read these settings: ${error}`)),
       el("button", {
         type: "button", class: "btn small", "data-icon": "refresh", "data-action": "again",
         onclick: (e) => busyButton(e.currentTarget, "Trying again…", loadApprovalMessages),
@@ -187,7 +187,7 @@ async function approvalLower(row, action, change, done) {
 /// (they turn on, go to another channel or start to mention the whole one), the agent first
 /// checks the channel, changes nothing and answers 409 with what the owner agrees to (`agree`),
 /// such as that people outside the organization can read it. The page asks in those words, with
-/// `ask`'s title and action, and sends them back as `agreed`: should the agent's differ by then,
+/// `ask`'s title, action and `irreversible`, and sends them back as `agreed`: should the agent's differ by then,
 /// it asks again with the new ones. Resolves null when the owner says no, or when what asked no
 /// longer `shows`.
 async function approvalAgreed(ask, send, shows) {
@@ -200,7 +200,7 @@ async function approvalAgreed(ask, send, shows) {
       if (!agree) throw err;
       if (!shows() || $("#confirm-dialog").open) return null;
       const body = [...(agreed ? ["This changed since you looked."] : []), ...agree].join("\n");
-      if (!(await confirmDialog({ ...ask, body, irreversible: true })) || !shows()) return null;
+      if (!(await confirmDialog({ ...ask, body })) || !shows()) return null;
       agreed = agree;
     }
   }
@@ -505,10 +505,10 @@ function approvalChange(open) {
 /// What the owner is asked before `change` makes the messages of `repo` reach more: the title and
 /// the action, as the agent says the effect.
 function approvalAsk(repo, change) {
-  if (change.on) return { title: `Turn on messages to the code owners of ${repo}?`, confirm: "Turn on messages" };
-  if (change.channel) return { title: `Change the channel for messages of ${repo}?`, confirm: "Change the channel" };
-  if (change.mention_channel) return { title: `Mention the whole channel for ${repo}?`, confirm: "Mention the whole channel" };
-  return { title: `Change the messages to the code owners of ${repo}?`, confirm: "Change the messages" };
+  if (change.on) return { title: `Turn on messages to the code owners of ${repo}?`, confirm: "Turn on messages", irreversible: true };
+  if (change.channel) return { title: `Change the channel for messages of ${repo}?`, confirm: "Change the channel", irreversible: true };
+  if (change.mention_channel) return { title: `Mention the whole channel for ${repo}?`, confirm: "Mention the whole channel", irreversible: true };
+  return { title: `Change the messages to the code owners of ${repo}?`, confirm: "Change the messages", irreversible: true };
 }
 
 async function submitApprovalMessages(e) {

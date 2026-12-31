@@ -1001,7 +1001,8 @@ the settings and sends a test message to the owner only; pull request steps don'
   command; no plan step, test or worker posts in a real channel. Both go through the audited
   Work IQ client and count against its budgets.
 - **The tenant's policy still applies.** Work IQ's policy allows no changes by default; a
-  refusal is a decision, and is told as such.
+  refusal is a decision, and is told as such. One of a channel check stops the messages in that
+  channel until a check posts there.
 
 ## Known limits
 

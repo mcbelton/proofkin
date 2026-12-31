@@ -425,9 +425,10 @@ const NOTIFY_ACTIONS = ["on", "set", "off", "reset", "test"];
 
 /** `lower`, a command in lower case, without each repository, project or profile it names that is
  * called as one of NOTIFY_ACTIONS (`--repo on`), so that the name isn't taken for the action: only
- * in one command with no escaped space (as without_named in src/llm/policy.rs, which says why). */
+ * in one command with no escaped space or tab and no `:::` (as without_named in
+ * src/llm/policy.rs, which says why). */
 function withoutNamed(lower) {
-  if (!oneCommand(lower) || lower.includes("^") || lower.includes("\\ ")) return lower;
+  if (!oneCommand(lower) || /\^|\\[ \t]|:::/.test(lower)) return lower;
   const options = ["--repo", "--project", "--profile"];
   const named = (value) => NOTIFY_ACTIONS.includes(value.replace(/^(["'])(.*)\1$/, "$2"));
   const kept = [];

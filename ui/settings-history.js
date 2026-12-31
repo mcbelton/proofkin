@@ -409,7 +409,7 @@ async function restoreSettingsHistory(item, button) {
   let answer;
   try {
     answer = await busyButton(button, "Restoring…", () => (messages
-      ? approvalAgreed({ title: `Restore the previous value of ${item.label}?`, confirm: "Restore previous value" },
+      ? approvalAgreed({ title: `Restore the previous value of ${item.label}?`, confirm: "Restore previous value", irreversible: true },
         (agreed) => send(agreed ? { agreed } : {}), () => $("#settings-history-dialog").open)
       : confirmAsYou((confirm) => send({ confirm, ...(shell ? { allow_shell: true } : {}) }))));
   } catch (err) {

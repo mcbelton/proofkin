@@ -34,8 +34,8 @@ use crate::workiq::context::client_for_profile;
 use crate::workiq::notice;
 use crate::workiq::write_check::Answer;
 use settings::{
-    ApprovalMessages, Change, Connections, HISTORY_KEY, Limit, Listed, Policy, RepoMessages,
-    Setting, WorkIq, owners_only, set_all_if,
+    ApprovalMessages, Change, Connections, HISTORY_KEY, Limit, Listed, RepoMessages, Setting,
+    WorkIq, owners_only, set_all_if,
 };
 
 /// What the checks before messages are turned on can't tell.
@@ -84,7 +84,7 @@ pub struct Changed {
 impl Changed {
     /// It as the settings list a repository, with what limits it now.
     pub fn listed(&self, profile: &Profile, connections: &Connections) -> Listed {
-        let workiq = WorkIq::of(profile, None, Policy::default());
+        let workiq = WorkIq::of(profile, None);
         Listed::of(self.settings.clone(), connections, &workiq)
     }
 

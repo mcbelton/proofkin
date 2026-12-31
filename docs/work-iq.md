@@ -1363,7 +1363,10 @@ your first 25 teams). It is looked up among the teams the account is a member of
    - **posted**, with the message's ID and link when Work IQ gave them. The message stays in the
      channel: delete it in Teams when you like.
    - **refused**, and why. A policy's refusal is a decision, so it isn't tried again: an admin
-     can change the tenant's Work IQ policy. A channel's own settings can refuse too.
+     can change the tenant's Work IQ policy. A channel's own settings can refuse too. The refusal
+     is kept for that account and channel (`workiq-channel-refusals.json` in the profile's
+     folder) and stops the [messages to code owners](#messages-to-code-owners) there until a
+     check posts in the channel.
    - **no clear answer** (a lost connection, a timeout, a server error, an error Work IQ gives
      only in words or an answer that doesn't say): the message may be there. Look in the channel for the marker; it isn't tried again.
    - **not sent**, when the profile's budget is used up.
@@ -1432,7 +1435,8 @@ proofkin repo notify off --project store --profile me    # each of the project's
 
 **Settings › Merging › Ask code owners for approval** (`#settings/merging/approval-messages`)
 has a row for each repository. It says whether messages are on, what stops them now (no
-channel, no connected peer with the repository, or the day's Work IQ budget used up), where each
+channel, no connected peer with the repository, a policy that refused the last
+[check of the channel](#checking-a-teams-channel), or the day's Work IQ budget used up), where each
 value comes from, and its last change, with **History…**.
 
 - **Set up…** or **Edit…** opens a dialog where you choose the channel from your teams or type

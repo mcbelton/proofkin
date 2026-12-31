@@ -5,7 +5,7 @@
 
 use anyhow::ensure;
 use proofkin::approval_messages::settings::{
-    ApprovalMessages, Change, Connections, Listed, Place, Policy, Setting, WorkIq, owners_only,
+    ApprovalMessages, Change, Connections, Listed, Place, Setting, WorkIq, owners_only,
 };
 use proofkin::approval_messages::{self as messages, Changed};
 use proofkin::github::RepoStore;
@@ -250,7 +250,7 @@ async fn notify(
                 notes.push(format!("{e:#}"));
             }
             let saved = ApprovalMessages::load(profile)?;
-            let workiq = WorkIq::of(profile, None, Policy::default());
+            let workiq = WorkIq::of(profile, None);
             let listed: Vec<Listed> = repos
                 .iter()
                 .map(|repo| Listed::of(saved.of(repo), connections, &workiq))
@@ -621,7 +621,7 @@ mod tests {
         // As `GET /api/approval-messages` lists the repository.
         let listed = || {
             let saved = ApprovalMessages::load(&profile).unwrap();
-            let workiq = WorkIq::of(&profile, None, Policy::default());
+            let workiq = WorkIq::of(&profile, None);
             saved.listed(&web, &workiq)[0].to_json()
         };
         let changed = async |given: &[&str]| {
@@ -659,6 +659,65 @@ mod tests {
             ["default", "set", "default"]
         );
         assert_eq!(changed(&["reset", "channel"]).await, ["default"; 3]);
+    }
+
+    /// #4783: once a policy refused the check of a channel, the command shows that messages in
+    /// it are stopped and exits with 1, for that account and that channel alone, until a check
+    /// posts there. A check without a clear answer changes neither.
+    #[tokio::test]
+    async fn a_refused_channel_check_makes_the_command_exit_with_1_until_one_posts() {
+        use proofkin::workiq::channel_refusals;
+        use proofkin::workiq::context::client_for_profile;
+        use proofkin::workiq::write_check::ChannelCheck;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = signed_in(dir.path());
+        let repos = folders(&[("github.com", "acme/web"), ("github.com", "acme/api")]);
+        for (repo, channel) in [
+            ("acme/web", "Payments/Releases"),
+            ("acme/api", "Payments/General"),
+        ] {
+            let on = ["on", "--repo", repo, "--channel", channel];
+            assert!(run(&profile, &repos, &on, true).await.0.unwrap().ok);
+        }
+        // The fake Work IQ answers as the file named `answer` in its folder says, else it posts.
+        let check = async |answer: Option<&str>| {
+            let (holder, account) = profile.workiq_account().unwrap();
+            let client = client_for_profile(&profile).unwrap();
+            let check = ChannelCheck::prepare(&client, "Payments/Releases", &account.upn)
+                .await
+                .unwrap();
+            let marker = answer.map(|name| dir.path().join(name));
+            if let Some(marker) = &marker {
+                std::fs::write(marker, "").unwrap();
+            }
+            let report = check.post(&client).await;
+            if let Some(marker) = &marker {
+                std::fs::remove_file(marker).unwrap();
+            }
+            assert_eq!(report.posted(), answer.is_none(), "{}", report.describe());
+            channel_refusals::keep(&holder, &account, &report).unwrap();
+        };
+        let ok = async |profile: &Profile, repo: &str| {
+            let (shown, _) = run(profile, &repos, &["--repo", repo], false).await;
+            let shown = shown.unwrap();
+            let refused = shown.text.contains("Work IQ policy doesn't allow messages");
+            assert_eq!(refused, !shown.ok, "{}", shown.text);
+            shown.ok
+        };
+
+        check(Some("no-answer")).await;
+        assert!(ok(&profile, "acme/web").await);
+        check(Some("refuse")).await;
+        check(Some("no-answer")).await;
+        assert!(!ok(&profile, "acme/web").await);
+        assert!(ok(&profile, "acme/api").await);
+        let mut other = profile.clone();
+        other.config.workiq.as_mut().unwrap().upn = "bob@contoso.example".into();
+        assert!(ok(&other, "acme/web").await);
+
+        check(None).await;
+        assert!(ok(&profile, "acme/web").await);
     }
 
     /// #4783: a project's repositories are turned on with one question, all or none. One that

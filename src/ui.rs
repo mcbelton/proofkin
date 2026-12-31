@@ -2525,7 +2525,14 @@ async fn start_inner(
         let mut peer_settings = tokio::time::interval(Duration::from_secs(1));
         peer_settings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let approval_file = ApprovalMessages::path(&pump.info.profile);
-        let mut approval_seen = standin_versions::stamp(&approval_file);
+        let refusals_file = crate::workiq::channel_refusals::path(&pump.info.profile);
+        let stamps = move || {
+            (
+                standin_versions::stamp(&approval_file),
+                standin_versions::stamp(&refusals_file),
+            )
+        };
+        let mut approval_seen = stamps();
         loop {
             let event = tokio::select! {
                 event = events.recv() => event,
@@ -2551,7 +2558,7 @@ async fn start_inner(
                     // It may wait for the peers' lock. On a runtime thread, that would hold up
                     // the timers and requests of everyone else, such as a state read's limit.
                     let s = pump.clone();
-                    let file = approval_file.clone();
+                    let stamps = stamps.clone();
                     let looked = tokio::task::spawn_blocking(move || {
                         s.publish_peers(true);
                         s.refresh_ui_hosts();
@@ -2559,15 +2566,16 @@ async fn start_inner(
                         // meanwhile is found once one is.
                         let connected = (s.tx.receiver_count() > 0)
                             .then(|| approval_messages::connections(&s, &s.profile_now()).ok());
-                        (standin_versions::stamp(&file), connected)
+                        (stamps(), connected)
                     });
                     match looked.await {
-                        // Saved in a page, by a restore or by the CLI (#4783), or a repository
-                        // was connected or disconnected, or a peer that may have one came or went.
-                        Ok((file, connected)) => {
+                        // Saved in a page, by a restore or by the CLI (#4783), or a channel's
+                        // check was refused or posts again, or a repository was connected or
+                        // disconnected, or a peer that may have one came or went.
+                        Ok((files, connected)) => {
                             let connected = connected.unwrap_or_else(|| connected_seen.clone());
-                            if file != approval_seen || connected != connected_seen {
-                                approval_seen = file;
+                            if files != approval_seen || connected != connected_seen {
+                                approval_seen = files;
                                 connected_seen = connected;
                                 pump.send(json!({ "type": "approval-messages" }));
                             }

@@ -1817,10 +1817,12 @@ const NOTIFY_ACTIONS: [&str; 5] = ["on", "set", "off", "reset", "test"];
 /// `lower`, a command in lower case, without each repository, project or profile it names that is
 /// called as one of [`NOTIFY_ACTIONS`] (`--repo on`, `--profile="test"`), so that the name isn't
 /// taken for the action. Only a value written out right after its option goes, and only in a
-/// command that can't start another, which could take the word from there (`xargs`, a loop), and
-/// has no escaped space, which could make the option the end of another value.
+/// command that can't start another, which could take the word from there (`xargs`, a loop, GNU
+/// parallel's `:::`), and has no escaped space or tab, which could make the option the end of
+/// another value.
 fn without_named(lower: &str) -> String {
-    if !one_command(lower) || lower.contains('^') || lower.contains("\\ ") {
+    let unsure = ["^", "\\ ", "\\\t", ":::"];
+    if !one_command(lower) || unsure.iter().any(|part| lower.contains(part)) {
         return lower.to_owned();
     }
     let options = ["--repo", "--project", "--profile"];
@@ -2510,7 +2512,15 @@ pub(crate) mod tests {
                 messages,
             ),
             (
+                "proofkin repo notify --channel a/b\\\t--repo test --repo app",
+                messages,
+            ),
+            (
                 "echo --repo on | xargs -n1 proofkin repo notify --repo app",
+                messages,
+            ),
+            (
+                "parallel proofkin repo notify --repo app ::: --repo off",
                 messages,
             ),
             ("sh -c 'proofkin repo notify --repo test off'", messages),

@@ -187,7 +187,9 @@ for (const [bad, why] of [
   ['proofkin repo notify --repo app --profile "" on', /change or test messages to code owners/],
   ["proofkin repo notify --repo= on", /change or test messages to code owners/],
   ["proofkin repo notify --channel a/b\\ --repo on --repo app", /change or test messages to code owners/],
+  ["proofkin repo notify --channel a/b\\\t--repo test --repo app", /change or test messages to code owners/],
   ["echo --repo on | xargs -n1 proofkin repo notify --repo app", /change or test messages to code owners/],
+  ["parallel proofkin repo notify --repo app ::: --repo off", /change or test messages to code owners/],
   ["sh -c 'proofkin repo notify --repo test off'", /change or test messages to code owners/],
   ["proofkin workiq check-writes --account a@contoso.com --channel=A/B", /post in a Teams channel to check it/],
 ]) {

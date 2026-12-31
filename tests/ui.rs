@@ -35298,6 +35298,68 @@ fn teams_channel(team: &str, channel: &str) -> Value {
     json!({ "team": team, "channel": channel })
 }
 
+/// A policy's refusal of a channel's check (#4783) stops the messages to code owners in that
+/// channel, and in no other, until a check posts there. Open pages hear of both.
+#[tokio::test]
+async fn a_channel_check_the_policy_refused_stops_messages_there_until_one_posts() {
+    const CHECK: &str = "/api/workiq/channel-check";
+    const POST: &str = "/api/workiq/channel-check/post";
+    let page = ApprovalMessagesPage::new().await;
+    let mut events = ui_events(page.port, "/api/events", &page.token).await;
+    let mut heard = async |of: &str| {
+        let changed = event_where(&mut events, |event| event["type"] == "approval-messages");
+        let heard = tokio::time::timeout(wait(), changed).await;
+        assert!(heard.is_ok(), "nothing was heard of {of}");
+    };
+    let check = async || {
+        let channel = json!({ "channel": "Payments/Releases" });
+        let shown = page.call("POST", CHECK, channel).await;
+        assert_eq!(shown.status, 200, "{}", shown.body);
+        let confirm = json!({ "marker": shown.json()["marker"] });
+        page.call("POST", POST, confirm).await.json()["result"].clone()
+    };
+    let web = async || {
+        let listed = page.call("GET", APPROVAL_MESSAGES, Value::Null).await;
+        listed.json()["repos"][0].clone()
+    };
+    let set = async |values: Value| {
+        let set = page.set(values).await;
+        assert_eq!(set.status, 200, "{}", set.body);
+        set.json()
+    };
+
+    let releases = teams_channel("Payments", "Releases");
+    let on = set(json!({ "on": true, "channel": releases })).await;
+    assert_eq!(on["sends"], true, "{on}");
+    heard("the channel").await;
+
+    page.mark("refuse");
+    assert_eq!(check().await, "refused");
+    heard("the refusal").await;
+    let stopped = web().await;
+    assert_eq!(
+        (&stopped["on"], &stopped["sends"]),
+        (&json!(true), &json!(false)),
+        "{stopped}"
+    );
+    let limit = stopped["limits"][0].as_str().unwrap();
+    assert!(limit.contains("Work IQ policy doesn't allow"), "{stopped}");
+
+    let general = set(json!({ "channel": teams_channel("Payments", "General") })).await;
+    assert_eq!(general["sends"], true, "{general}");
+    heard("the other channel").await;
+    let back = set(json!({ "channel": releases })).await;
+    assert_eq!(back["sends"], false, "{back}");
+    heard("the channel again").await;
+
+    std::fs::remove_file(page.cli_state.path().join("refuse")).unwrap();
+    assert_eq!(check().await, "posted");
+    heard("the post").await;
+    let sends = web().await;
+    assert_eq!(sends["sends"], true, "{sends}");
+    page.agent.shutdown().await;
+}
+
 /// Messages to code owners (#4783) are read with the page's access token only, and changed,
 /// tested and given a channel only by the owner in a page at this machine: not by a page
 /// opened through another address, nor by a digital worker, nor by a file in the repository.
