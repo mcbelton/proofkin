@@ -2,14 +2,24 @@
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 const andList = new Intl.ListFormat(undefined, { type: "conjunction" });
 const DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+/** How a schedule's run ended: its tag's class, its words and its icon. */
 const LAST_STATUS = {
-  running: ["running", "Running"],
-  passed: ["done", "Passed"],
-  failed: ["failed", "Failed"],
-  "not-run": ["cancelled", "Didn't start"],
-  missed: ["failed", "Missed"],
-  cancelled: ["cancelled", "Cancelled"],
+  running: ["running", "Running", "▸"],
+  passed: ["done", "Passed", "✓"],
+  // It ended with no claim proven: neither a pass nor a failure (#4569).
+  unverified: ["unverified", "done · nothing proven", "○"],
+  failed: ["failed", "Failed", "✕"],
+  "not-run": ["cancelled", "Didn't start", "⊘"],
+  missed: ["failed", "Missed", "✕"],
+  cancelled: ["cancelled", "Cancelled", "⊘"],
 };
+
+/** The tag of a run that ended as `status`: its icon, which screen readers skip, and its words. */
+function scheduleRunTag(status) {
+  const [cls, label, glyph] = LAST_STATUS[status] ?? ["skipped", status];
+  return el("span", { class: `tag ${cls}` },
+    glyph ? el("span", { class: "status-icon", "data-glyph": glyph, "aria-hidden": "true" }) : null, label);
+}
 
 function scheduleOffset(seconds) {
   const minutes = Math.floor(Math.abs(seconds) / 60);
@@ -334,12 +344,12 @@ function scheduleHistory(s) {
   return el("div", { class: "last-run" },
     earlier.length ? el("span", { class: "muted small", text: "Earlier runs, newest first" }) : null,
     ...earlier.map((run) => {
-      const [cls, label] = LAST_STATUS[run.status] ?? ["skipped", run.status];
+      const label = LAST_STATUS[run.status]?.[1] ?? run.status;
       const title = `${label} · ${when(run.started_unix)} · ${run.id}`;
       return el("button", {
         type: "button", class: "btn link small", title, "aria-label": `Open run: ${title}`,
         onclick: () => openRun(run.id, { title: s.name, verdict: label }),
-      }, el("span", { class: `tag ${cls}`, text: label }));
+      }, scheduleRunTag(run.status));
     }),
     el("button", {
       type: "button", class: "btn link small", onclick: () => showScheduleRuns(s.name),
@@ -416,10 +426,10 @@ function renderSchedules(schedules, zone = state.scheduleZone) {
       }, "Show in Tasks") : null;
       if (started || show) last = el("div", { class: "last-run" }, started, show);
     } else if (s.last_status && s.last_status !== "running") {
-      const [cls, label] = LAST_STATUS[s.last_status] ?? ["skipped", s.last_status];
+      const label = LAST_STATUS[s.last_status]?.[1] ?? s.last_status;
       last = el("div", { class: "last-run" },
         el("span", { class: "muted small", text: skip ? "Previous run" : "Last run" }),
-        el("span", { class: `tag ${cls}`, text: label }),
+        scheduleRunTag(s.last_status),
         s.last_run_unix ? el("span", { class: "muted small" }, timeEl(s.last_run_unix)) : null,
         s.last_run_id ? el("button", {
           type: "button", class: "btn link small", onclick: () => openRun(s.last_run_id, { title: s.name, verdict: label }),

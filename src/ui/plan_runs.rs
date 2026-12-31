@@ -3846,7 +3846,7 @@ mod tests {
         }
         let (_, schedules) = boss.get("/api/schedules").await;
         let cli: ScheduleListing = serde_json::from_value(schedules.clone()).unwrap();
-        for (i, status, count) in [(0, "failed", "0/1"), (1, "passed", "1/1")] {
+        for (i, status, count) in [(0, "failed", "0/1"), (1, "unverified", "1/1")] {
             let row = &schedules["schedules"][i];
             let verdict =
                 format!("NO CLAIMS: {count} steps done (add claim: lines to prove something)");

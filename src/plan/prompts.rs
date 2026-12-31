@@ -13,6 +13,11 @@ pub struct Earlier<'a> {
     pub output: &'a str,
 }
 
+/// What each model step's task ends with (#4569): how its model says that it couldn't do the
+/// work, which fails the step (see `answers`). It says nothing of the step's `expect=`.
+pub const NOT_DONE_NOTE: &str = "\n\nIf you couldn't do the work this task asks for, end your \
+answer with the line `NOT DONE: <why>` (as plain text, without the backticks), and only then.";
+
 /// `text` cut to `max` characters, saying so.
 pub(crate) fn cut_text(text: &str, max: usize) -> String {
     let mut cut: String = text.chars().take(max).collect();

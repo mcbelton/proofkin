@@ -1339,7 +1339,9 @@ When a run is tracked:
   step that may hold Microsoft 365 content ended with stays off GitHub (a `workiq=` or
   `@workiq` step, one with `mcp=workiq` or a Microsoft 365 knowledge topic, one whose
   evidence names labels, and the steps after them): its comment says it is in the run's
-  record instead. The step's or model's words in these comments, and in a pull request step's
+  record instead. So does why a pull request step failed when the model that made its branch
+  again [couldn't do its work](plans.md#step-answers) (#4569). The step's or model's words in
+  these comments, and in a pull request step's
   description, have remote images and HTML comments removed, and Proofkin's own text around
   them (run and evidence links, signature, check marks) is left as it is ([Markdown Proofkin
   posts](security-model.md)). A sign-off's note, its approver's own words, is posted as written. A plan

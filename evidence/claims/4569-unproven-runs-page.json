@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "UI-UNPROVEN-RUNS-4569",
+      "area": "web ui",
+      "claim": "The Schedules panel shows a run the agent reports as unverified as \"done · nothing proven\", as a schedule's last run, among its earlier runs and in the Last run filter, in a neutral style that differs from a passed and a failed run by its words and icon as well as its color. The plan editor, builder and designer read expect=PATTERN on a model step as one value, commas included, and keep it as written when another part of the step changes. A failed step's card says why it failed before its details open, and its details give the whole error, both as plain text even when they hold HTML or Markdown (#4569).",
+      "tests": [
+        "ui::a_scheduled_run_that_proved_nothing_shows_apart_from_passed_and_failed_runs",
+        "ui::the_plan_editor_keeps_plans_valid",
+        "ui::the_plan_designer_edits_steps_from_the_keyboard_with_undo_and_redo",
+        "ui::a_failed_steps_card_says_why_as_plain_text"
+      ]
+    }
+  ]
+}

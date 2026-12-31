@@ -3,6 +3,8 @@
 //! the spec import fills in plans from Spec Kit features in the UI and over MCP.
 
 mod common;
+#[path = "common/told.rs"]
+mod told;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -34,6 +36,7 @@ impl Executor for Echo {
     }
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<proofkin::Ran> {
+        let task = &told::as_written(task);
         if task.prompt == "hang" {
             std::future::pending::<()>().await;
         }

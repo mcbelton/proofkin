@@ -5,6 +5,11 @@
 //! ([`super::tidy::schedule_gaps`]), and what is left then is taken out without it
 //! ([`super::tidy::for_schedule`]).
 //!
+//! Without claims, only a step's `expect=` can tell a run that did its work from one whose model
+//! merely answered (#4569). The model is asked for one, and a draft without it goes back once for
+//! it ([`expect_gap`]). A draft that still has none is warned, as its schedule would be: only the
+//! model can tell its step which words to answer with.
+//!
 //! The owner's words count only when they say it of the plan itself, since a sign-off lost by
 //! mistake is worse than one too many: "the importer runs every night" and "the release
 //! schedule" say nothing of the plan. A draft that only the words made one for a schedule says so
@@ -16,7 +21,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::{Request, subject_of, tidy};
-use crate::plan::Problem;
+use crate::plan::{Plan, Problem, unjudged_schedule};
 
 /// What the prompt asks of every plan about its claims and sign-offs. It comes after the
 /// examples, which have both.
@@ -26,18 +31,24 @@ const RULES: &str = "## Claims, and plans for a schedule\n\n\
     A plan for a schedule runs again and again with nobody there. It gets no `approve` step, no \
     `claim:` line and no `claims=`, whatever the format and the examples show: each run would \
     wait for a person, and the schedule skips its slots meanwhile. Its steps keep their \
-    `verify=` checks. The one sign-off it keeps is the owner's own that an `@workiq apply=STEP` \
-    step needs. A plan is for a schedule only when the owner says so of the plan itself, such as \
+    `verify=` checks. Without claims, only `expect=` tells a run that did its work from one that \
+    didn't: give one to the step that does the plan's work, such as `expect=*word*`, and end \
+    what to do with the word to answer with once the work is done, also when there was nothing \
+    to do. Take a word that an answer about work that failed wouldn't have: `expect=*synced*` \
+    also matches \"not synced\", which `expect=*sync-complete*` doesn't. The one sign-off it \
+    keeps is the owner's own that an `@workiq apply=STEP` step needs. A plan is for a schedule only when the owner says so of the plan itself, such as \
     \"a plan for a schedule\". One about code or a job that runs again and again, about a \
     release schedule or about Proofkin's schedule code isn't: it keeps its claims and sign-offs.";
 
 /// What the prompt adds when the plan is known to be for a schedule.
-const THIS_ONE: &str = "\n\nThis plan is for a schedule: write it without claims and sign-offs.";
+const THIS_ONE: &str = "\n\nThis plan is for a schedule: write it without claims and sign-offs, \
+    and with an `expect=` on the step that does its work.";
 
 /// What a plan written again for a schedule is told besides the owner's note, since it is
 /// otherwise to keep every step and claim.
 pub(super) const REDRAFT: &str = "The plan is for a schedule: leave out its claims and \
-    sign-offs, also those your last plan has.";
+    sign-offs, also those your last plan has, and if no step has an `expect=`, give one to the \
+    step that does its work.";
 
 /// What [`Problem::code`] says of a draft that only the owner's words made one for a schedule.
 pub(super) const READ_AS: &str = "read_as_for_schedule";
@@ -74,6 +85,19 @@ pub(super) fn notice() -> Problem {
         details: Vec::new(),
         fixes: Vec::new(),
     }
+}
+
+/// What sends plan `text`, for a schedule, back to the model once when no step of it has an
+/// `expect=` (#4569). Claims it still has don't count: they are taken out.
+pub(super) fn expect_gap(text: &str) -> Option<String> {
+    unjudged_schedule(&Plan::parse_lines(&tidy::for_schedule(text)).0)?;
+    Some(
+        "it is for a schedule and no step has an `expect=`: nothing tells a run that did its work \
+         from one that didn't. Give the step that does the work one, such as `expect=*word*`, \
+         and end what it does with the word to answer with once the work is done, also when \
+         there was nothing to do"
+            .to_owned(),
+    )
 }
 
 /// How often a plan runs, after "runs".

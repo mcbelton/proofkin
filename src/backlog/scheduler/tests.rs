@@ -194,6 +194,7 @@ impl Fake {
                 model: None,
                 note: None,
                 machine_stop: None,
+                judged: None,
             }
         };
         let states = plan
