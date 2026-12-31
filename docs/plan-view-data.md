@@ -92,7 +92,7 @@ these fields, each only when there is something to say:
 | --- | --- |
 | `command` | The whole command, at most its first 4 KB. |
 | `exit_code` | What the command exited with, when it ran. |
-| `output` | With `exit_code`: the last 30 lines of its output, at most their last 4 KB. For a command in the background, that is the output of every read of its shell, not only the last. Copilot saves an output too long for its model in a file of the session's own ([long outputs](security-model.md#the-shell-sandbox-full)): its end is read from there, and left out when it can't be read. As a command can print Copilot's note about that file itself, it is also left out when the file is a link or doesn't start as the note shows. |
+| `output` | With `exit_code`: the last 30 lines of its output, at most their last 4 KB. For a command in the background, that is the output of every read of its shell, not only the last. Copilot saves an output too long for its model in a file of the session's own ([long outputs](security-model.md#the-shell-sandbox-full)): its end is read from there, and left out when it can't be read, or when the session has no such file and the output was cut. As a command can print Copilot's note about that file itself, it is also left out when the file is a link or doesn't start as the note shows. |
 | `error` | When the shell call itself failed or was refused: the tool's error, at most its first 4 KB. |
 
 One attempt keeps at most 32 KB of them in all, for its newest failed commands: an older failed

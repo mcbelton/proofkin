@@ -310,7 +310,6 @@ impl SdkExecutor {
                 task,
                 ctx.access,
                 &ctx.workspace,
-                ctx.own_worktree,
                 &ctx.mcp,
                 allowed,
                 activity,
@@ -362,9 +361,7 @@ mod tests {
     use super::*;
     use crate::gh_auth::GhCli;
     use crate::gh_auth::expiring_gh::ExpiringGh;
-    use crate::llm::copilot::fake_cli::{
-        FAILS_AT_LENGTH, FakeCli, GitHub, HOLDS, SEES, SEES_TOO, Saves,
-    };
+    use crate::llm::copilot::fake_cli::{FAILS_AT_LENGTH, FakeCli, GitHub, HOLDS, SEES, SEES_TOO};
     use crate::llm::policy::temp_folder;
     use crate::llm::{Access, Executor};
 
@@ -594,31 +591,47 @@ mod tests {
         assert_eq!(agent.github.asked().len(), 1);
     }
 
-    /// Issue #4836: a step's session is told to save long outputs in the temp folder of its
-    /// own worktree, which is there by then, when it is created and when it is resumed, and the
-    /// folder goes with the run.
+    /// Issue #4836: a step's session saves long outputs in the same private folder in the Copilot
+    /// home when it is created and when it is resumed. A script that its model runs can put a link
+    /// in place of its temp folder meanwhile, and nothing is written where the link leads.
     #[tokio::test]
-    async fn a_steps_session_saves_long_outputs_in_its_temp_folder_created_or_resumed() {
+    async fn a_steps_session_saves_no_long_output_through_a_link_its_model_makes() {
+        use crate::llm::policy::tests::link_dir;
         for access in [Access::WorkspaceWrite, Access::Full] {
             let agent = Agent::new(Some(HOUR), true).await;
-            let task = LlmTask::new(Provider::Copilot, format!("mend the roof {HOLDS}"));
-            let mut ctx = TaskContext::new(access, agent.folder());
-            ctx.own_worktree = true;
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::fs::write(elsewhere.path().join("notes.txt"), "the owner's").unwrap();
+            let prompt = format!("mend the roof {HOLDS} {FAILS_AT_LENGTH}");
+            let task = LlmTask::new(Provider::Copilot, prompt);
+            let ctx = TaskContext::new(access, agent.folder());
             let renew = async {
                 until(|| agent.github.asked().len() == 1).await;
+                link_dir(elsewhere.path(), &temp_folder(agent.folder()));
                 agent.expire();
                 agent.github.let_go();
             };
             let (ran, ()) = tokio::join!(agent.executor.execute(&task, &ctx), renew);
             assert_eq!(ran.unwrap().output, "done");
-            let temp = std::path::absolute(temp_folder(agent.folder())).unwrap();
-            let saves = ["session.create", "session.resume"].map(|method| Saves {
-                method: method.to_owned(),
-                folder: Some(temp.clone()),
-                made: true,
-            });
-            assert_eq!(agent.github.saves(), saves, "{access}");
-            assert!(!temp.exists(), "{access}");
+
+            let saves = agent.github.saves();
+            let methods: Vec<_> = saves.iter().map(|saves| saves.method.as_str()).collect();
+            assert_eq!(methods, ["session.create", "session.resume"], "{access}");
+            let folder = saves[0].folder.clone().unwrap();
+            let all = agent.source.home.join("proofkin-outputs");
+            assert_eq!(folder.parent(), Some(all.as_path()), "{access}");
+            for saves in &saves {
+                assert_eq!(saves.folder.as_ref(), Some(&folder), "{access}");
+                assert!(saves.made, "{access}");
+            }
+            let told = agent.github.told.lock().unwrap().clone();
+            assert_eq!(told.len(), 1, "{access}");
+            let saved = told[0].saved.clone().unwrap();
+            assert_eq!(saved.parent(), Some(folder.as_path()), "{access}");
+            assert!(told[0].reads.contains(&(saved, true)), "{access}");
+            assert!(!folder.exists(), "{access}");
+            let left = std::fs::read_dir(elsewhere.path()).unwrap();
+            let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+            assert_eq!(left, ["notes.txt"], "{access}");
         }
     }
 

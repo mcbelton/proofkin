@@ -1,6 +1,5 @@
-//! Outputs too long for the model of a session that may not write in its workspace, or shares it
-//! with others (#4836): the CLI saves them in a private folder of the session's own, or, where it
-//! has none, they are cut.
+//! Outputs too long for a session's model (#4836): the CLI saves them in a private folder of the
+//! session's own, out of reach of the model's shell, or, where it has none, they are cut.
 
 use std::path::{Path, PathBuf};
 
@@ -124,6 +123,15 @@ fn remove_left_over(home: &Path, all: &Path) {
 /// CLI shows whole by default.
 pub(super) const SHOWN: usize = 20 * 1024;
 
+/// How the note starts that [`cut_to`] ends a cut output with.
+const CUT: &str = "[Proofkin cut this output: ";
+
+/// Whether [`cut_to`] cut `output`, by its last line.
+pub(super) fn was_cut(output: &str) -> bool {
+    let last = output.lines().next_back();
+    last.is_some_and(|last| last.starts_with(CUT))
+}
+
 /// What of `text`, an output or a part of one, its model gets as `show` shows it, when `left`
 /// bytes of the output may still be shown: all of it, or its start and that it was cut.
 pub(super) fn cut_to(text: &str, left: &mut usize, show: &dyn Fn(&str) -> String) -> String {
@@ -137,7 +145,7 @@ pub(super) fn cut_to(text: &str, left: &mut usize, show: &dyn Fn(&str) -> String
         .unwrap_or_default();
     *left = 0;
     let note = format!(
-        "[Proofkin cut this output: {end} of its {} bytes are shown, and the rest wasn't saved. \
+        "{CUT}{end} of its {} bytes are shown, and the rest wasn't saved. \
          To see more, narrow your command or search: fewer files, lines or results.]",
         text.len()
     );

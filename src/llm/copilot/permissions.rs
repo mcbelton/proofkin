@@ -23,7 +23,8 @@ use super::*;
 /// external-content envelope (see [`crate::boundary`]): they come from outside the task,
 /// e.g. a web page. At `full` access, each shell command runs with its temp folder the
 /// model's own ([`with_temp_folder`]). In a session without a folder for long outputs, each
-/// tool's result is cut to what the model may get ([`cut_to`]), and says so.
+/// tool's result is cut to what the model may get ([`cut_to`]), and says so; a shell tool's still
+/// ends with how its command did ([`split_status`]).
 pub(super) struct TaskHooks {
     pub(super) access: Access,
     pub(super) workspace: Workspace,
@@ -79,8 +80,9 @@ impl SessionHooks for TaskHooks {
     ) -> Option<PostToolUseOutput> {
         let Some(tool) = input.tool_name.strip_prefix("mcp-") else {
             let long = self.cuts_outputs && input.tool_result.to_string().len() > SHOWN;
+            let shell = SHELL_TOOLS.contains(&input.tool_name.as_str());
             return long.then(|| PostToolUseOutput {
-                modified_result: Some(cut(input.tool_result, &str::to_owned)),
+                modified_result: Some(cut(input.tool_result, shell, &str::to_owned)),
                 ..Default::default()
             });
         };
@@ -93,7 +95,9 @@ impl SessionHooks for TaskHooks {
         let source = format!("mcp:{tool}");
         let result = if self.cuts_outputs {
             // What Proofkin says of the cut is outside the envelope.
-            cut(input.tool_result, &|s| crate::boundary::wrap(&source, s))
+            cut(input.tool_result, false, &|s| {
+                crate::boundary::wrap(&source, s)
+            })
         } else {
             spotlight(&source, input.tool_result)
         };
@@ -110,9 +114,28 @@ pub(crate) fn spotlight(source: &str, result: Value) -> Value {
 }
 
 /// `result` with the texts the model reads as `show` shows them, cut to [`SHOWN`] bytes in all.
-fn cut(result: Value, show: &dyn Fn(&str) -> String) -> Value {
+/// The status line that ends a text of a `shell` tool is kept, and not counted.
+fn cut(result: Value, shell: bool, show: &dyn Fn(&str) -> String) -> Value {
     let mut left = SHOWN;
-    each_text(result, &mut left, &|s, left| cut_to(s, left, show))
+    each_text(result, &mut left, &|s, left| {
+        let (output, status) = if shell { split_status(s) } else { (s, "") };
+        cut_to(output, left, show) + status
+    })
+}
+
+/// The longest a shell tool's status line is, in bytes: a longer last line is its command's.
+const STATUS: usize = 256;
+
+/// A shell tool's result `text` as its command's output and the line after it that says how the
+/// command ended, or in which shell it runs on ([`command_output`]), with the line break before
+/// it. The line is empty if there is none.
+fn split_status(text: &str) -> (&str, &str) {
+    let said = text.trim_end();
+    let status = &said[command_output(said).len()..];
+    if status.is_empty() || status.len() > STATUS {
+        return (text, "");
+    }
+    said.split_at(said.len() - status.len())
 }
 
 /// `result` with every text the model reads as `show` gives it; its shape is kept. `show` gets
@@ -1652,6 +1675,30 @@ mod tests {
         assert!(enveloped.starts_with("<external_content"));
         assert!(note.contains("narrow your command"), "{note}");
         assert!(texts[2].starts_with("[Proofkin cut this output: 0 of its "));
+
+        // How a shell's command ended, or the shell it runs on in, stays (#4836).
+        for (tool, status) in [
+            ("powershell", "<exited with exit code 101>"),
+            ("bash", "<command started in background with shellId: b>"),
+            ("read_powershell", "<shellId: 4 is still running>"),
+            ("read_bash", "<shellId: b completed with exit code 2>"),
+        ] {
+            let said = format!("{}\n{status}\n", "#".repeat(SHOWN + 1));
+            let whole = json!({ "textResultForLlm": said, "resultType": "success" });
+            let cut = shown(true, tool, &whole).await.unwrap();
+            let text = cut["textResultForLlm"].as_str().unwrap();
+            let (output, last) = text.rsplit_once('\n').unwrap();
+            assert_eq!(last, status, "{tool}");
+            assert_eq!(output.matches('#').count(), SHOWN, "{tool}");
+            assert!(crate::llm::copilot::was_cut(output), "{tool}: {output}");
+            // Another tool's last line is only what it found.
+            let cut = shown(true, "grep", &whole).await.unwrap();
+            assert!(!cut.to_string().contains(status), "{cut}");
+        }
+        // Nor does a command get a long last line of its own shown as such a line.
+        let said = format!("<{} exit code 1>", "#".repeat(SHOWN + 1));
+        let cut = shown(true, "bash", &json!(said)).await.unwrap();
+        assert_eq!(cut.as_str().unwrap().matches('#').count(), SHOWN - 1);
 
         // Its fields share the limit too, though each is shorter than it.
         let text = "#".repeat(SHOWN / 4 * 3);

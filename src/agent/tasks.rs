@@ -1783,7 +1783,6 @@ impl Inner {
                 &[authorship::co_author(task.provider)],
             ));
             ctx.workspace = wt.path.clone();
-            ctx.own_worktree = true;
             Some(wt)
         } else {
             None

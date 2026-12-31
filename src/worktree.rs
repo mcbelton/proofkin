@@ -836,8 +836,8 @@ pub(crate) fn remove_idle_caches(
 /// The part of new file `path` that is a build or tool cache: its cache folder
 /// (`scripts/__pycache__/`), or the file itself; none if it isn't in one. A folder named
 /// like a cache that the base commit has (`tracked` says) is the project's own, but for the
-/// model's temp folder: a new file there, which can hold unredacted output such as the Copilot
-/// CLI's saved tool outputs, is left out by itself.
+/// model's temp folder: a new file there, which can hold unredacted output of the model's
+/// commands, is left out by itself.
 fn cache_part(path: &str, tracked: &dyn Fn(&str) -> bool) -> Option<String> {
     let parts: Vec<&str> = path.split('/').collect();
     let (dirs, name) = parts.split_at(parts.len() - 1);
@@ -5804,7 +5804,7 @@ pub(crate) mod tests {
         repos
     }
 
-    /// #4836: a long output the Copilot runtime saved in the model's temp folder is in none of
+    /// #4836: a long output saved in the model's temp folder is in none of
     /// a step's changed files, diff and commit, and the real change beside it is in each: also
     /// where the repository has files in that folder, or the model committed the file itself.
     #[tokio::test]

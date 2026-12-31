@@ -28,8 +28,7 @@ use tokio::time::Instant;
 use super::activity::{CallTimeout, ModelSilent, PROBE_LIMIT};
 use super::images::{ImageFile, ImageFiles};
 use super::policy::{
-    BuildTools, RustToolchain, SAVED_OUTPUT, TEMP_DIR, Workspace, home_secret_paths, patch_paths,
-    temp_folder,
+    BuildTools, RustToolchain, SAVED_OUTPUT, Workspace, home_secret_paths, patch_paths, temp_folder,
 };
 use super::{Access, ActivityReporter, LlmTask, Provider, Ran, Usage};
 use crate::mcp::McpServer;
@@ -38,7 +37,7 @@ use crate::protocol::{ActivityCheck, ActivityCheckStatus};
 
 pub use cli::{CliCheck, check_cli, find_copilot_cli};
 use cli::{client_options, shell_env, start_client};
-use outputs::{PrivateOutputs, SHOWN, cut_to, shared_folders};
+use outputs::{PrivateOutputs, SHOWN, cut_to, shared_folders, was_cut};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
 };
@@ -337,31 +336,6 @@ fn shell_temp(access: Access, question_only: bool, workspace: &Path) -> Option<P
         .flatten()
 }
 
-/// Whether a session at `access` saves its long outputs in the temp folder of its workspace
-/// ([`output_folder`]): one that may write there, in a worktree of its own. In a folder it shares,
-/// other sessions would read them, or remove them with the folder, and the owner would commit
-/// what a crash left. A chat question has no workspace of its own.
-fn saves_in_workspace(access: Access, question_only: bool, own_worktree: bool) -> bool {
-    own_worktree && access >= Access::WorkspaceWrite && !question_only
-}
-
-/// The folder where the CLI saves outputs too long for the model of a session in `workspace`
-/// that saves them there ([`saves_in_workspace`]): the model's temp folder, which it may read,
-/// made if missing. A link or a file in its place is refused, as the outputs would go elsewhere.
-fn output_folder(workspace: &Path) -> Result<PathBuf> {
-    let making = || format!("making {TEMP_DIR} for the model's long outputs");
-    let folder = std::path::absolute(temp_folder(workspace)).with_context(making)?;
-    let made = std::fs::create_dir(&folder);
-    match std::fs::symlink_metadata(&folder) {
-        Ok(found) if found.is_dir() => Ok(folder),
-        Ok(_) => bail!(
-            "{TEMP_DIR} in the workspace is a link or a file, so the model's long outputs can't \
-             be saved there: remove it"
-        ),
-        Err(error) => Err(made.err().unwrap_or(error)).with_context(making),
-    }
-}
-
 /// `options`, with the CLI saving outputs too long for the model in `folder`, or without one
 /// saving none ([`TaskHooks`] cuts them). A resumed session gets it too ([`resume_options`]).
 fn saving_outputs_in(options: CreateSessionOptions, folder: Option<&Path>) -> CreateSessionOptions {
@@ -619,10 +593,11 @@ impl CopilotBackend {
         super::images::takes(Provider::Copilot, model, listed.as_slice())
     }
 
-    /// The private folder for the long outputs of a session that doesn't save them in
-    /// `workspace` ([`saves_in_workspace`]). None for a chat question, whose model has no tool to
-    /// read a file with; nor if it can't be made, or would be in a folder shared now. Without
-    /// one, long outputs are cut rather than saved where others or the owner have their files.
+    /// The private folder for the long outputs of a session in `workspace`. It is never in the
+    /// workspace, even one of the task's own: the CLI writes there outside the sandbox, and a
+    /// script the model runs could put a link in the folder's place. None for a chat question,
+    /// whose model has no tool to read a file with; nor if it can't be made, or would be in a
+    /// folder shared now. Without one, long outputs are cut.
     fn private_outputs(&self, question_only: bool, workspace: &Path) -> Option<PrivateOutputs> {
         if question_only {
             return None;
@@ -642,7 +617,7 @@ impl CopilotBackend {
             .ok()
     }
 
-    /// Runs `task` in `workspace`, a folder that others may use too, with `access` (tools, permissions and sandbox follow
+    /// Runs `task` in `workspace` with `access` (tools, permissions and sandbox follow
     /// it) and the MCP servers `mcp`, on its model (if it names one) out of `allowed`
     /// (empty: any). The result names the models that answered, as the CLI's usage
     /// events say (else the one the task asked for). Its session's log is kept while it runs;
@@ -660,22 +635,20 @@ impl CopilotBackend {
         timing: Option<&super::timing::TimingRecorder>,
     ) -> Result<Ran> {
         self.run_from(
-            task, access, workspace, false, mcp, allowed, activity, sessions, timing, None,
+            task, access, workspace, mcp, allowed, activity, sessions, timing, None,
         )
         .await
         .map_err(|failed| failed.error)
     }
 
-    /// [`Self::run`], in the task's own worktree if it is an `own_worktree`, going on with what a
-    /// run on another CLI `left`, if there was one: in its session, or from the start in the same
-    /// folder if that is gone.
+    /// [`Self::run`], going on with what a run on another CLI `left`, if there was one: in its
+    /// session, or from the start in the same folder if that is gone.
     #[allow(clippy::too_many_arguments)]
     async fn run_from(
         &self,
         task: &LlmTask,
         access: Access,
         workspace: &Path,
-        own_worktree: bool,
         mcp: &BTreeMap<String, McpServer>,
         allowed: &[String],
         activity: Option<&ActivityReporter>,
@@ -709,12 +682,13 @@ impl CopilotBackend {
             cuts_outputs: false,
             closed: Default::default(),
         };
-        let in_workspace = saves_in_workspace(access, task.question_only, own_worktree);
         let (temp, images, private, earlier) = match left {
             Some(left) => (left.temp, left.images, left.outputs, left.session),
             None => {
                 // The model's temp folder goes when its run does, unless it was there before.
-                let temp = (in_workspace || policy.temp.is_some())
+                let temp = policy
+                    .temp
+                    .is_some()
                     .then(|| TempFolderGuard::new(temp_folder(workspace)));
                 // Its images, in its temp folder until its run ends, are attached to its
                 // message.
@@ -726,15 +700,8 @@ impl CopilotBackend {
                 )
             }
         };
-        let private = match private {
-            None if !in_workspace => self.private_outputs(task.question_only, workspace),
-            private => private,
-        };
-        let outputs = match &private {
-            Some(private) => Some(private.folder().to_owned()),
-            None if in_workspace => Some(output_folder(workspace)?),
-            None => None,
-        };
+        let private = private.or_else(|| self.private_outputs(task.question_only, workspace));
+        let outputs = private.as_ref().map(|private| private.folder().to_owned());
         if let Some(private) = &private {
             policy.workspace = policy.workspace.with_outputs(private.folder());
         }
@@ -1507,10 +1474,13 @@ fn command_output(result: &str) -> &str {
 
 /// What the command printed, by a shell tool's `result`, which `said` this to the model. Of an
 /// output too long for the model, `result` has only the start, so this is the end of the file
-/// the CLI saved it in, in `folder` ([`ActivityEvents::outputs`]): none when that can't be read,
-/// as the start isn't why a command failed.
+/// the CLI saved it in, in `folder` ([`ActivityEvents::outputs`]): none when that can't be read
+/// or Proofkin cut the output ([`was_cut`]), as the start isn't why a command failed.
 fn shell_output(result: &Value, said: &str, folder: Option<&Path>) -> Option<String> {
     let said = command_output(said);
+    if was_cut(said) {
+        return None;
+    }
     let detailed = result["detailedContent"].as_str().map(command_output);
     match saved_in(said).or_else(|| detailed.and_then(saved_in)) {
         Some((path, start)) => saved_end(path, start, folder),
@@ -3234,38 +3204,57 @@ mod tests {
         fake_cli::saved_output(&std::env::temp_dir(), text)
     }
 
-    /// Issue #4836: a step's command that fails with a long output keeps the output's end in
-    /// its Activity, from the file the CLI saved in the step's own temp folder, which goes with
-    /// the run.
-    #[tokio::test]
-    async fn a_steps_failed_command_keeps_the_end_of_the_output_saved_in_its_temp_folder() {
+    /// The line that a step's Activity has of its command which failed with a long output, on a
+    /// CLI whose Copilot home is `home`, if it has one; and what its model got.
+    async fn fails_at_length(
+        home: Option<&Path>,
+    ) -> (crate::step_activity::LogLine, fake_cli::Told) {
         use crate::step_activity::AttemptLog;
         let workspace = tempfile::tempdir().unwrap();
-        let fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
+        let mut fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
+        if let Some(home) = home {
+            fake = fake.in_home(home.to_owned());
+        }
         let task = LlmTask::new(Provider::Copilot, fake_cli::FAILS_AT_LENGTH);
         let log = AttemptLog::new(None, Some(1));
         let activity = ActivityReporter::logging(log.clone());
-        let mcp = BTreeMap::new();
-        let ran = fake.backend.run_from(
-            &task,
-            Access::Full,
-            workspace.path(),
-            true,
-            &mcp,
-            &[],
-            Some(&activity),
-            None,
-            None,
-            None,
-        );
-        let ran = ran.await.map_err(|failed| failed.error);
-        assert_eq!(ran.unwrap().output, "done");
-        let lines = log.snapshot().lines;
+        let (access, dir, mcp) = (Access::Full, workspace.path(), BTreeMap::new());
+        let ran = (fake.backend).run(&task, access, dir, &mcp, &[], Some(&activity), None, None);
+        assert_eq!(ran.await.unwrap().output, "done");
+        assert_eq!(names(workspace.path()), [""; 0]);
+        let mut lines = log.snapshot().lines;
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0].failure.exit_code, Some(1));
+        let told = fake.told.lock().unwrap().pop().expect("a long output");
+        (lines.remove(0), told)
+    }
+
+    /// Issue #4836: a step's command that fails with a long output keeps the output's end in
+    /// its Activity, from the file the CLI saved in the session's private folder, which goes with
+    /// the run.
+    #[tokio::test]
+    async fn a_steps_failed_command_keeps_the_end_of_the_output_saved_in_its_private_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let (line, told) = fails_at_length(Some(home.path())).await;
+        assert_eq!(line.failure.exit_code, Some(1));
         let last: Vec<String> = (19_971..=20_000).map(|n| format!("line {n}")).collect();
-        assert_eq!(lines[0].failure.output, Some(last.join("\n")));
-        assert!(!temp_folder(workspace.path()).exists());
+        assert_eq!(line.failure.output, Some(last.join("\n")));
+        let all = home.path().join("proofkin-outputs");
+        assert!(told.saved.unwrap().starts_with(&all));
+        assert_eq!(names(&all), [""; 0]);
+    }
+
+    /// Issue #4836: a step's command that fails with a long output is a failed one in its Activity
+    /// too where the session has no folder for the output, which is then cut. The line has its exit
+    /// code, and no output, as the start isn't why it failed.
+    #[tokio::test]
+    async fn a_steps_failed_command_whose_output_is_cut_keeps_its_exit_code() {
+        let (line, told) = fails_at_length(None).await;
+        assert_eq!(told.saved, None);
+        assert!(told.output.contains("[Proofkin cut this output: "));
+        assert!(told.output.ends_with("\n<exited with exit code 1>"));
+        assert_eq!(line.ok, Some(false));
+        assert_eq!(line.failure.exit_code, Some(1));
+        assert_eq!(line.failure.output, None);
     }
 
     /// Runs a command with a long output on `fake` in `workspace`, for a chat question if it is a
@@ -3576,75 +3565,61 @@ mod tests {
         assert_eq!(told().await.saved, None);
     }
 
-    /// Issue #4836: a step's model may read and search an output saved in its temp folder. One
+    /// Issue #4836: a step's model may read an output saved in its session's private folder. One
     /// in the machine's temp folder stays refused.
     #[test]
-    fn a_steps_model_may_read_and_search_its_saved_output_but_none_in_the_machines_temp() {
+    fn a_steps_model_may_read_its_saved_output_but_none_in_the_machines_temp() {
         let (dir, ws) = workspace();
-        let own = output_folder(dir.path()).unwrap();
-        let (own, _) = fake_cli::saved_output(&own, "error[E0425]");
+        let home = tempfile::tempdir().unwrap();
+        let private = PrivateOutputs::make(home.path(), dir.path(), &[]).unwrap();
+        let ws = ws.with_outputs(private.folder());
+        let (own, _) = fake_cli::saved_output(private.folder(), "error[E0425]");
         let (machines, _) = saved_output("error[E0425]");
         for (file, allowed) in [(&own, true), (&machines, false)] {
-            let path = file.path().to_str().unwrap();
-            let read = json!({ "kind": "read", "path": path });
+            let read = json!({ "kind": "read", "path": file.path() });
             for access in [Access::WorkspaceWrite, Access::Full] {
                 let refused = refusal(access, &ws, Some(&Read), &read);
                 assert_eq!(refused.is_none(), allowed, "{refused:?}");
             }
-            for search in ["Select-String error", "grep error"] {
-                let command = format!("{search} '{path}'");
-                let shell = json!({
-                    "kind": "shell", "fullCommandText": command, "possiblePaths": [path],
-                });
-                let refused = refusal(Access::Full, &ws, Some(&Shell), &shell);
-                assert_eq!(refused.is_none(), allowed, "{command}: {refused:?}");
-            }
         }
     }
 
-    /// Issue #4836: a step's long outputs are neither saved nor read through a link in place of
-    /// its temp folder, and never go to the machine's temp folder instead.
+    /// Issue #4836: a link in place of a workspace's temp folder isn't removed when a run ends, even
+    /// once it leads nowhere.
     #[test]
-    fn a_link_in_place_of_a_steps_temp_folder_is_refused_for_its_outputs() {
+    fn a_link_in_place_of_the_temp_folder_stays_when_the_run_ends() {
         use crate::llm::policy::tests::link_dir;
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let temp = temp_folder(dir.path());
-        let (file, said) = fake_cli::saved_output(elsewhere.path(), &fake_cli::long_output());
-        let read = |folder: &Path| {
-            let (path, start) = saved_in(&said).unwrap();
-            saved_end(path, start, Some(folder))
-        };
-        assert!(read(elsewhere.path()).unwrap().ends_with("line 20000"));
-
         link_dir(elsewhere.path(), &temp);
-        assert!(temp.join(file.path().file_name().unwrap()).is_file());
-        assert_eq!(read(&temp), None);
-        let error = output_folder(dir.path()).unwrap_err();
-        let told = ".proofkin-tmp in the workspace is a link";
-        assert!(error.to_string().starts_with(told), "{error:#}");
-        // Nor is it removed when a run ends, even once it leads nowhere.
-        drop(file);
         elsewhere.close().unwrap();
         drop(TempFolderGuard::new(temp.clone()));
         assert!(std::fs::symlink_metadata(&temp).is_ok());
     }
 
-    /// Issue #4836: in a step's temp folder too, a file is read only if it is no link and starts
-    /// as the CLI's note shows; one that is only in the machine's temp folder isn't read, nor by a
-    /// session that saves none.
+    /// Issue #4836: a saved output is read only if neither it nor its folder is a link and it
+    /// starts as the CLI's note shows; one that is only in the machine's temp folder isn't read,
+    /// nor by a session that saves none.
     #[test]
-    fn a_steps_saved_output_is_read_only_if_it_is_no_link_and_starts_as_its_note_shows() {
+    fn a_saved_output_is_read_only_if_it_is_no_link_and_starts_as_its_note_shows() {
+        use crate::llm::policy::tests::link_dir;
         let dir = tempfile::tempdir().unwrap();
-        let folder = output_folder(dir.path()).unwrap();
+        let folder = dir.path().join("outputs");
+        std::fs::create_dir(&folder).unwrap();
         let text = fake_cli::long_output();
-        let read = |said: &str| {
+        let read_in = |folder: &Path, said: &str| {
             let (path, start) = saved_in(said).unwrap();
-            saved_end(path, start, Some(&folder))
+            saved_end(path, start, Some(folder))
         };
-        let (_file, said) = fake_cli::saved_output(&folder, &text);
+        let read = |said: &str| read_in(&folder, said);
+        let (file, said) = fake_cli::saved_output(&folder, &text);
         assert!(read(&said).unwrap().ends_with("line 20000"));
         assert_eq!(read(&said.replace("line 7\n", "line x\n")), None);
+        let linked = dir.path().join("linked");
+        link_dir(&folder, &linked);
+        assert!(linked.join(file.path().file_name().unwrap()).is_file());
+        assert_eq!(read_in(&linked, &said), None);
         let (_machines, said) = saved_output(&text);
         assert_eq!(read(&said), None);
         let (path, start) = saved_in(&said).unwrap();

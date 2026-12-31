@@ -201,7 +201,7 @@ mod tests {
         assert!(!out.contains("same.txt") && !out.contains("build.o"));
     }
 
-    /// #4836: what the Copilot runtime saves in the model's temp folder isn't a change of the
+    /// #4836: an output saved in the model's temp folder isn't a change of the
     /// task's, in a folder without a worktree too. A folder of that name deeper down is.
     #[tokio::test]
     async fn a_saved_tool_output_in_the_temp_folder_isnt_a_changed_file() {
