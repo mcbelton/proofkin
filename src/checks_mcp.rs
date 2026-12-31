@@ -27,7 +27,7 @@ use tokio::io::{
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::changed_tests::{Builds, Outcome, PullRequestCi, Start, Target};
+use crate::changed_tests::{Builds, Outcome, Start, Target};
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::mcp::McpServer;
@@ -711,7 +711,9 @@ impl RunLog {
 /// named-test build, a claims gate and a perf run without its baseline aren't candidates.
 pub(crate) enum ToolCheck<'a> {
     Command(&'a str, &'a str),
-    Changed(&'a Start<'a>, Option<PullRequestCi>),
+    /// From where, and whether it leaves a selection too large for this worker to the pull
+    /// request's CI.
+    Changed(&'a Start<'a>, bool),
 }
 
 impl ToolCheck<'_> {
@@ -761,11 +763,8 @@ impl ToolCheck<'_> {
                 for path in [start.prefix, start.repo, start.root] {
                     field(&mut hash, path.as_os_str().as_encoded_bytes());
                 }
-                hash.update([u8::from(ci.is_some())]);
-                field(
-                    &mut hash,
-                    &serde_json::to_vec(&ci.and_then(|c| c.suite_millis))?,
-                );
+                // Not the times it estimates from: each run records its own.
+                hash.update([u8::from(*ci)]);
                 "cargo test"
             }
         };
@@ -1006,10 +1005,6 @@ pub struct Offers {
     /// runtime's does (#2790).
     #[arg(long, requires = "changed_from")]
     pub changed_ci: bool,
-    /// With --changed-ci: the folder's check that runs its whole suite with the test command,
-    /// whose recorded time on this worker estimates how long the selection takes.
-    #[arg(long, value_name = "CHECK", requires = "changed_from")]
-    pub suite_check: Option<String>,
     /// Offer tests the model names.
     #[arg(long)]
     pub named_tests: bool,
@@ -1051,31 +1046,10 @@ impl Offers {
 
     /// Has its check changed leave a selection too large for this worker to the pull request's
     /// CI, as the runtime's does where the task's work goes to a pull request whose CI runs the
-    /// folder's tests (#2790): estimated from this worker's recorded time for the folder's
-    /// suite check of `checks` ([`suite_check`]). Only where it offers check changed.
-    pub fn leave_to_ci(&mut self, checks: &BTreeMap<String, String>) {
-        if self.changed_from.is_some() {
-            self.changed_ci = true;
-            self.suite_check = suite_check(checks).map(str::to_owned);
-        }
-    }
-
-    /// The pull request CI its check changed leaves a selection too large for this worker to
-    /// ([`Offers::leave_to_ci`]), with the suite's recorded time in `slots`, as the runtime's
-    /// check reads it when it runs.
-    fn changed_ci(
-        &self,
-        slots: Option<&CheckSlots>,
-    ) -> Option<crate::changed_tests::PullRequestCi> {
-        self.changed_ci
-            .then(|| crate::changed_tests::PullRequestCi {
-                suite_millis: slots
-                    .zip(self.suite_check.as_deref())
-                    .and_then(|(slots, name)| {
-                        let command = self.test_command.as_deref()?;
-                        slots.history(name, command).typical_millis()
-                    }),
-            })
+    /// folder's tests (#2790), by the test times this worker recorded
+    /// ([`crate::changed_tests::choose`]). Only where it offers check changed.
+    pub fn leave_to_ci(&mut self) {
+        self.changed_ci = self.changed_from.is_some();
     }
 
     /// Where check `changed` compares the workspace from, if it is offered.
@@ -1085,6 +1059,7 @@ impl Offers {
             prefix: self.changed_prefix.as_deref().unwrap_or(Path::new("")),
             repo: self.changed_repo.as_deref()?,
             root: self.changed_root.as_deref()?,
+            passed: None,
         })
     }
 
@@ -1119,9 +1094,6 @@ impl Offers {
         }
         if self.changed_ci {
             args.push("--changed-ci".to_owned());
-        }
-        if let Some(name) = &self.suite_check {
-            args.extend(["--suite-check".to_owned(), name.clone()]);
         }
         if let Some(command) = &self.test_command {
             args.extend(["--test-command".to_owned(), command.clone()]);
@@ -1186,17 +1158,6 @@ pub fn test_command(checks: &BTreeMap<String, String>) -> Option<&str> {
         .chain(checks.values())
         .map(String::as_str)
         .find(|command| TestCommand::parse(command).is_some())
-}
-
-/// The name of the folder's check, of its `checks`, that runs its whole suite with its test
-/// command ([`test_command`]): the one whose recorded time on this worker estimates how long
-/// check changed's selection takes (see [`crate::changed_tests::choose`]).
-pub fn suite_check(checks: &BTreeMap<String, String>) -> Option<&str> {
-    let command = test_command(checks)?;
-    checks
-        .iter()
-        .find(|(_, c)| c.as_str() == command)
-        .map(|(name, _)| name.as_str())
 }
 
 /// Whether a call naming `item` in the workspace `dir` would run it, with what `offers` offers:
@@ -2127,8 +2088,9 @@ impl Checks {
             // As the runtime runs it after the model, from the commit the task started from, and
             // leaving to CI what it does: a pass on fewer tests than it selected says so (#2790).
             Asked::Changed => {
-                let ci = self.offers.changed_ci(self.slots.as_ref().ok());
+                let ci = self.offers.changed_ci;
                 let run = crate::changed_tests::run_reporting(
+                    self.slots.as_ref(),
                     &self.dir,
                     self.offers.start(),
                     ci,
@@ -3920,7 +3882,6 @@ pub(crate) mod tests {
                 changed_repo: Some(repo.into()),
                 changed_root: Some(root.into()),
                 changed_ci: false,
-                suite_check: None,
                 named_tests: true,
                 test_command: Some("cargo test --locked".into()),
                 claims_tests: None,
@@ -4629,7 +4590,7 @@ pub(crate) mod tests {
         let start = offered(dir, &base, Some("cargo test"));
         server = server.with_offers(start.clone());
         let start = start.start().unwrap();
-        let changed = || ToolCheck::Changed(&start, None);
+        let changed = || ToolCheck::Changed(&start, false);
         let named = call_with(&mut server, json!({"tests": ["lib::passes"]})).await;
         assert_eq!(named["isError"], false, "{named}");
         assert!(runs.reuse(dir, changed()).await.is_none());
@@ -4640,22 +4601,41 @@ pub(crate) mod tests {
             reused.passed && reused.output.contains("`tests::passes`"),
             "{reused:?}"
         );
-        let ci = ToolCheck::Changed(&start, Some(PullRequestCi::default()));
-        assert!(runs.reuse(dir, ci).await.is_none());
+        let ci = || ToolCheck::Changed(&start, true);
+        assert!(runs.reuse(dir, ci()).await.is_none());
         let moved = Start {
             commit: "another",
             ..start
         };
         assert!(
-            runs.reuse(dir, ToolCheck::Changed(&moved, None))
+            runs.reuse(dir, ToolCheck::Changed(&moved, false))
                 .await
                 .is_none()
         );
         server.offers.changed_ci = true;
+        let home = tempfile::tempdir().unwrap();
+        server.slots = Ok(slots_with_times(home.path(), dir, &[("tests::passes", 11)]).await);
         let deferred = call(&mut server, CHANGED).await;
         assert!(text_of(&deferred).contains("left to CI:"), "{deferred}");
-        let ci = ToolCheck::Changed(&start, Some(PullRequestCi::default()));
-        assert!(runs.reuse(dir, ci).await.is_none());
+        assert!(runs.reuse(dir, ci()).await.is_none());
+    }
+
+    /// Check slots of the Proofkin home `home`, which has recorded that these tests of the
+    /// library in the folder `dir` took so many minutes.
+    async fn slots_with_times(home: &Path, dir: &Path, tests: &[(&str, u64)]) -> CheckSlots {
+        let tests: Vec<(&str, &str, u64)> = tests
+            .iter()
+            .map(|(name, minutes)| ("src/lib.rs", *name, minutes * 60_000))
+            .collect();
+        let run = crate::check_history::testing::tests_took(&tests);
+        let folder = crate::changed_tests::times_folder(dir).await;
+        crate::check_history::TestTimes::record(home, &folder, run, |_| true).unwrap();
+        CheckSlots {
+            home: home.to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 0,
+            gauge: None,
+        }
     }
 
     /// Runs git with `args` in `dir`, as a test's author, and what it printed.
@@ -4744,12 +4724,11 @@ pub(crate) mod tests {
     /// Issue #2790: a worker gives the tool of a task whose work goes to a pull request whose CI
     /// runs the tests what its check changed needs to choose the tests as the runtime's does:
     /// for the same change, both select the same tests, and both run them, or both leave them
-    /// to that CI, from this worker's recorded time for the folder's suite check, or with none
-    /// recorded, from the share of the suite selected. The tool's answer then says what the
-    /// runtime's check says.
+    /// to that CI, from the test times this worker recorded. The tool's answer then says what
+    /// the runtime's check says.
     #[tokio::test]
     async fn the_tool_and_the_runtime_choose_the_same_changed_tests_and_leave_the_same_to_ci() {
-        let (repo, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (repo, target) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let dir = repo.path();
         let units = |n: usize| {
             let tests: String = (0..n)
@@ -4761,6 +4740,8 @@ pub(crate) mod tests {
         write_files(
             dir,
             &[
+                (".cargo/config.toml", "[net]\noffline = true\n"),
+                (".gitignore", "/target\nCargo.lock\n"),
                 ("Cargo.toml", FIXTURE_MANIFEST),
                 ("src/lib.rs", "mod a;\nmod b;\n"),
                 ("src/a.rs", &units(2)),
@@ -4781,14 +4762,8 @@ pub(crate) mod tests {
         ]);
         let start = Some((base.as_str(), Path::new("")));
         let mut offers = Offers::full_access(start, dir, &dir.join("co"), &folder);
-        let slots = CheckSlots {
-            home: home.path().to_path_buf(),
-            limit: std::num::NonZeroUsize::MIN,
-            quick_secs: 0,
-            gauge: None,
-        };
-        assert_eq!(offers.changed_ci(Some(&slots)), None);
-        offers.leave_to_ci(&folder);
+        assert!(!offers.changed_ci);
+        offers.leave_to_ci();
         // As `proofkin task-checks` reads it back from its arguments.
         #[derive(clap::Parser)]
         struct TaskChecks {
@@ -4799,73 +4774,54 @@ pub(crate) mod tests {
         let offers = <TaskChecks as clap::Parser>::try_parse_from(args)
             .unwrap()
             .offers;
-        assert_eq!(offers.suite_check.as_deref(), Some("test"));
+        assert!(offers.changed_ci);
 
-        // With a recorded time for the suite check, and with none, the tool and the runtime
-        // choose alike: 4 of 6 tests of a 9-minute suite run (an estimated 6 minutes), of a
-        // 16-minute one are left to CI (an estimated 10 min 40 s), and with no time recorded
-        // are left to CI (more than a third of the suite).
-        let record = |minutes: u64| {
-            let id = format!(
-                "test:{}",
-                crate::evidence::sha256_hex(b"cargo test --locked")
-            );
-            let mut runs = serde_json::Map::new();
-            runs.insert(
-                id,
-                json!([{ "millis": minutes * 60_000, "finished": true }]),
-            );
-            let file = home.path().join("check-slots/durations.json");
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, Value::Object(runs).to_string()).unwrap();
-        };
-        for (minutes, left) in [(Some(9), false), (Some(16), true), (None, true)] {
-            if let Some(minutes) = minutes {
-                record(minutes);
-            } else {
-                std::fs::remove_file(home.path().join("check-slots/durations.json")).unwrap();
-            }
-            let runtime = crate::changed_tests::PullRequestCi {
-                suite_millis: minutes.map(|m| m * 60_000),
+        let threads = crate::changed_tests::test_threads(&[]);
+        for (minutes, left) in [(11, true), (0, false)] {
+            let home = tempfile::tempdir().unwrap();
+            let names: Vec<String> = (0..4).map(|i| format!("b::tests::t{i}")).collect();
+            let tests: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), minutes)).collect();
+            let slots = slots_with_times(home.path(), dir, &tests).await;
+            let folder = crate::changed_tests::times_folder(dir).await;
+            let ci = crate::changed_tests::PullRequestCi {
+                times: crate::check_history::TestTimes::load(home.path(), &folder),
+                threads,
             };
-            let tool = offers.changed_ci(Some(&slots));
-            assert_eq!(tool, Some(runtime), "{minutes:?}");
-            let by_tool = crate::changed_tests::choose(dir, &changes, tool.as_ref());
-            let by_runtime = crate::changed_tests::choose(dir, &changes, Some(&runtime));
-            assert_eq!(by_tool, by_runtime, "{minutes:?}");
-            assert_eq!(by_tool.selection.tests.len(), 4);
-            assert_eq!(by_tool.left_to_ci.is_some(), left, "{minutes:?}");
-        }
+            let choice = crate::changed_tests::choose(dir, &changes, Some(&ci));
+            assert_eq!(choice.selection.tests.len(), 4);
+            assert_eq!(choice.left_to_ci.is_some(), left, "{choice:?}");
 
-        // With none recorded, the tool's run of check changed says what the runtime's does.
-        let start = offers.start().unwrap();
-        let runtime = crate::changed_tests::run(
-            dir,
-            Some(start),
-            Some(crate::changed_tests::PullRequestCi::default()),
-            RUN_TIMEOUT,
-            &[],
-            |_| {},
-        )
-        .await;
-        assert!(runtime.passed, "{}", runtime.output);
-        assert!(
-            runtime
-                .output
-                .starts_with("left to CI: changed selects 4 of 6 tests (more than 1 in 3 "),
-            "{}",
-            runtime.output
-        );
-        let mut server = Checks::new(dir.to_path_buf(), BTreeMap::new()).with_offers(offers);
-        server.slots = Ok(slots);
-        let left = call(&mut server, "changed").await;
-        let text = text_of(&left);
-        assert_eq!(left["isError"], false, "{text}");
-        assert!(
-            text.starts_with("check changed passed (exit code 0, ")
-                && text.ends_with(&format!("; 9 of 10 runs left\n\n{}", runtime.output)),
-            "{text}"
-        );
+            let env = cargo_target(target.path());
+            let (runtime, _) = crate::changed_tests::run_reporting(
+                Ok(&slots),
+                dir,
+                offers.start(),
+                true,
+                RUN_TIMEOUT,
+                &env,
+                &mut Builds::default(),
+                |_| {},
+            )
+            .await;
+            assert!(runtime.passed, "{}", runtime.output);
+            let expected = choice
+                .left_to_ci
+                .unwrap_or_else(|| "Ran the 4 tests".into());
+            assert!(runtime.output.starts_with(&expected), "{}", runtime.output);
+
+            let mut server =
+                Checks::new(dir.to_path_buf(), BTreeMap::new()).with_offers(offers.clone());
+            server.slots = Ok(slots);
+            server.env = env;
+            let ran = call(&mut server, "changed").await;
+            let text = text_of(&ran);
+            assert_eq!(ran["isError"], false, "{text}");
+            assert!(
+                text.starts_with("check changed passed (exit code 0, ")
+                    && text.contains(&runtime.output),
+                "{text}"
+            );
+        }
     }
 
     /// Issue #2790: a run of check changed through the tool that couldn't run a test it
