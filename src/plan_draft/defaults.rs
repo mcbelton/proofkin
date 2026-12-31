@@ -135,7 +135,8 @@ impl DraftDefaults {
 /// Drafted plan `text` with `merge=owner` on each pull request step whose merge a project's or
 /// a repository's setting keeps with the owner, in place of a `merge=hold`, and `delegate: off`
 /// when one keeps its sign-offs. A setting that can't be read keeps both, as the rule says
-/// ([`crate::owner_keeps`]).
+/// ([`crate::owner_keeps`]). A repository that isn't known now adds neither, which would stay
+/// once its peer is back: the boss reads the settings again before it merges or signs.
 pub(super) fn with_owner_keeps(text: &str, available: &Available) -> String {
     let Some(profile) = &available.profile else {
         return text.to_owned();
@@ -148,6 +149,7 @@ pub(super) fn with_owner_keeps(text: &str, available: &Available) -> String {
         .filter(|step| step.pr && !step.merge_owner)
         .filter(|step| {
             Settings::of_merge(profile, &plan, step, peers, squads)
+                .of_known()
                 .merges_kept()
                 .is_some()
         })
@@ -156,6 +158,7 @@ pub(super) fn with_owner_keeps(text: &str, available: &Available) -> String {
     let sign_offs = !plan.steps.is_empty()
         && !plan.delegate_off
         && Settings::of_sign_offs(profile, &plan, &[], peers, Some(squads))
+            .of_known()
             .sign_offs_kept()
             .is_some();
     let lines: Vec<&str> = text.lines().collect();

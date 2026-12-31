@@ -15,7 +15,8 @@
 //!   they require one (#2496);
 //! - not while a merge freeze or a failing-main hold holds the repository's merges;
 //! - not when the repository's setting keeps merges with its owner (#4620), or can't be read:
-//!   one the boss added to the merge queue before that, it takes out.
+//!   one the boss added to the merge queue before that, it takes out first, whatever its CI and
+//!   the review of its diff say since.
 //!
 //! One that a plan takes over, or supersedes, isn't merged. One that changes a version's first
 //! non-zero number, which Cargo and npm count as breaking (lopdf 0.38 to 0.42), isn't merged
@@ -27,7 +28,7 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use super::review::{Diffs, review_pull};
-use super::{BotPull, Github, Planner, State, Update, clip, now_ms, record};
+use super::{BotPull, Github, Handled, Planner, Records, State, Update, clip, now_ms, record};
 use crate::github::{MergeStart, Repo, StillMay};
 use crate::profile::{PlanMergeQueue, Profile};
 use crate::project::StepRepo;
@@ -86,6 +87,85 @@ fn named(updates: &[Update]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Why `repo` keeps the merges of its bots' pull requests with its owner (#4620), if it does.
+fn kept_by(profile: &Profile, repo: &Repo) -> Option<String> {
+    let repo = StepRepo {
+        host: Some(repo.host.clone()),
+        slug: repo.slug.clone(),
+    };
+    crate::owner_keeps::keeps_merge_outside_plans(profile, repo)
+}
+
+/// Takes bot pull request `pull` of `repo` out of its base branch's merge queue, where the boss
+/// added it earlier as `had` says, once the repository keeps its merges with its owner (#4620).
+/// While it can't, the feed says once that the queue will still merge it, and the next look tries
+/// again. Returns whether that was all to do with it now.
+pub(super) async fn withdraw(
+    profile: &Profile,
+    merges: &dyn Merges,
+    planner: &dyn Planner,
+    repo: &Repo,
+    pull: &BotPull,
+    had: &Handled,
+) -> Result<bool> {
+    let Some(at) = had.queued_at() else {
+        return Ok(false);
+    };
+    let Some(why) = kept_by(profile, repo) else {
+        return Ok(false);
+    };
+    let (bot, them) = (&had.bot, format!("{}#{}", repo.slug, pull.number));
+    if let Err(e) = merges.dequeue(repo, pull, at).await {
+        let (at_ms, stays) = match &had.state {
+            State::Queued { at_ms, stays, .. } => (*at_ms, *stays),
+            // What a plan does with it stays recorded.
+            State::Taking { .. } | State::Taken { .. } | State::Failed { .. } => return Err(e),
+            _ => (now_ms(), false),
+        };
+        if !stays {
+            let state = State::Queued {
+                head: at.to_owned(),
+                at_ms,
+                stays: true,
+            };
+            record(profile, repo, pull, bot, state)?;
+            let failed = clip(&crate::redact::redact(&format!("{e:#}")).0, 300);
+            planner.tell(
+                "warn",
+                &format!(
+                    "{bot}'s pull request {them} is in its base branch's merge queue already, \
+                     which will merge it, though {why}: the boss couldn't take it out ({failed})"
+                ),
+            );
+        }
+        return Ok(true);
+    }
+    let left = matches!(had.state, State::Queued { .. });
+    Records::update(&profile.dir, repo, |records| {
+        if let Some(handled) = records.pulls.get_mut(&pull.number) {
+            handled.in_queue = None;
+            if left {
+                handled.state = State::Held {
+                    why: why.clone(),
+                    head: at.to_owned(),
+                };
+            }
+        }
+    })?;
+    // Its owner heard already of one that waits for them for another reason.
+    if left {
+        planner.tell(
+            "info",
+            &format!(
+                "{bot}'s pull request {them} waits for you at {}: it is no longer in its base \
+                 branch's merge queue, as {why}",
+                short(at)
+            ),
+        );
+    }
+    Ok(true)
 }
 
 /// Follows bot pull request `pull` of `repo`, whose CI passes, as `by`, which the boss last
@@ -151,42 +231,8 @@ pub(super) async fn follow(
         ));
     }
     // The repository may keep merges with its owner (#4620), asked again right before the merge.
-    let kept = || {
-        let repo = StepRepo {
-            host: Some(repo.host.clone()),
-            slug: repo.slug.clone(),
-        };
-        crate::owner_keeps::keeps_merge_outside_plans(profile, repo)
-    };
+    let kept = || kept_by(profile, repo);
     if let Some(why) = kept() {
-        // Kept since the boss added it to the merge queue: it takes it out, or says once that
-        // the queue will still merge it, and tries again at the next look.
-        if let Some(State::Queued {
-            head: at,
-            at_ms,
-            stays,
-        }) = had
-            && let Err(e) = merges.dequeue(repo, pull, at).await
-        {
-            if !stays {
-                let state = State::Queued {
-                    head: at.clone(),
-                    at_ms: *at_ms,
-                    stays: true,
-                };
-                record(profile, repo, pull, bot, state)?;
-                let failed = clip(&crate::redact::redact(&format!("{e:#}")).0, 300);
-                planner.tell(
-                    "warn",
-                    &format!(
-                        "{bot}'s pull request {them} is in its base branch's merge queue \
-                         already, which will merge it, though {why}: the boss couldn't take it \
-                         out ({failed})"
-                    ),
-                );
-            }
-            return Ok(());
-        }
         return hold(why);
     }
     if merge_hold(profile, repo)?.is_some() {

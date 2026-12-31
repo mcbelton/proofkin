@@ -314,7 +314,6 @@ impl GithubCredentials {
             .filter(|head| full_commit_id(head))
             .context("GitHub didn't identify the pull request's head")?;
         seen.ci = Some(unattended_ci(pr));
-        seen.head = Some(head.to_owned());
         if pr["mergeable"].as_str() == Some("CONFLICTING") {
             bail!("merge conflicts need to be resolved");
         }
@@ -1424,8 +1423,6 @@ pub(crate) struct UnattendedSeen {
     pub(crate) bare: Option<(String, std::time::Instant)>,
     /// How CI stands on its head, which its step's card shows (#1399).
     pub(crate) ci: Option<crate::protocol::Ci>,
-    /// Its head, once its host reported it open.
-    pub(crate) head: Option<String>,
     /// Set by the caller under the strict merge queue: a head GitHub reports `BEHIND` its base
     /// branch, as when branch protection requires branches to be up to date, is otherwise
     /// ready, and the queue brings it up to date in its turn (#3115).

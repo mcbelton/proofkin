@@ -6,7 +6,8 @@
 //! - the stricter setting always wins: each can keep merges or sign-offs with the owner, and
 //!   none can give the boss what another keeps;
 //! - a setting that can't be read, such as a damaged file or a project that is no longer there,
-//!   keeps both with the owner;
+//!   keeps both with the owner. That of a repository that isn't known now keeps only what some
+//!   repository's setting keeps;
 //! - each [`Decision`] says who, which setting decided and why, in a sentence. When several
 //!   keep it, it names one that can't be read, else the closest to the work: the step, the plan,
 //!   the project, the repository, then the boss's.
@@ -154,13 +155,45 @@ pub(crate) struct Kept {
     pub unread: bool,
 }
 
-/// One setting, or why it couldn't be read.
+/// One setting, or that it couldn't be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Setting {
     by: SetBy,
     /// Whose it is, in words.
     name: String,
-    keeps: Result<OwnerKeeps, String>,
+    keeps: Result<OwnerKeeps, Unread>,
+}
+
+/// A setting that couldn't be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unread {
+    why: String,
+    /// What it may keep, so keeps.
+    keeps: OwnerKeeps,
+    /// It isn't known whose it is: that of a repository that isn't known now.
+    unknown: bool,
+}
+
+impl Unread {
+    /// One that can't be read at all, such as a damaged file, which may keep both.
+    fn both(why: String) -> Self {
+        Self {
+            why,
+            keeps: OwnerKeeps {
+                merge_owner: true,
+                delegate_off: true,
+            },
+            unknown: false,
+        }
+    }
+}
+
+/// What keeps merges or sign-offs with the owner.
+struct Keeper {
+    by: SetBy,
+    why: String,
+    /// It couldn't be read.
+    unread: bool,
 }
 
 /// The settings that hold for a piece of work, but for its plan's and its step's own.
@@ -171,8 +204,8 @@ impl Settings {
     /// Reads, as saved now, the setting of boss `profile`, of `project` (what the plan's
     /// `project:` names) and of each of `repos`, the repositories the work is in: a pull
     /// request's own, or for a sign-off those its plan's steps work in. None in `repos` is a
-    /// repository that isn't known now, such as that of a peer that isn't connected: once any
-    /// repository has a setting, it may be that one's, so it counts as one that can't be read.
+    /// repository that isn't known now, such as that of a peer that isn't connected: it may be
+    /// any that has a setting, so it keeps what one of those keeps, and nothing else.
     pub fn read(profile: &Profile, project: Option<&str>, repos: &[Option<StepRepo>]) -> Self {
         let mut found = vec![Setting {
             by: SetBy::Boss,
@@ -182,7 +215,9 @@ impl Settings {
                     merge_owner: boss.config.plan_merge == PlanMerge::Owner,
                     delegate_off: !boss.config.delegate_signoffs,
                 }),
-                Err(_) => Err("the boss's setting couldn't be read".to_owned()),
+                Err(_) => Err(Unread::both(
+                    "the boss's setting couldn't be read".to_owned(),
+                )),
             },
         }];
         let mut repository = |name: String, keeps| {
@@ -204,22 +239,34 @@ impl Settings {
                 if repos.contains(&None) && !kept.is_empty() {
                     let why = "the repository's setting couldn't be read, as it isn't known which \
                                repository this is";
-                    repository(unnamed(), Err(why.to_owned()));
+                    let unread = Unread {
+                        why: why.to_owned(),
+                        keeps: OwnerKeeps {
+                            merge_owner: kept.all().any(|(_, keeps)| keeps.merge_owner),
+                            delegate_off: kept.all().any(|(_, keeps)| keeps.delegate_off),
+                        },
+                        unknown: true,
+                    };
+                    repository(unnamed(), Err(unread));
                 }
             }
             Err(_) => repository(
                 unnamed(),
-                Err("the repositories' settings couldn't be read".to_owned()),
+                Err(Unread::both(
+                    "the repositories' settings couldn't be read".to_owned(),
+                )),
             ),
         }
         if let Some(name) = project {
             let keeps = match ProjectStore::load(&profile.projects_path()) {
                 Ok(store) => store.get(name).map(|project| project.keeps).ok_or_else(|| {
-                    format!(
+                    Unread::both(format!(
                         "project {name}'s setting couldn't be read, as there is no such project"
-                    )
+                    ))
                 }),
-                Err(_) => Err(format!("project {name}'s setting couldn't be read")),
+                Err(_) => Err(Unread::both(format!(
+                    "project {name}'s setting couldn't be read"
+                ))),
             };
             found.push(Setting {
                 by: SetBy::Project,
@@ -230,8 +277,9 @@ impl Settings {
         Self(found)
     }
 
-    /// The settings that hold for the pull request of `step` in `plan`, by the folders that
-    /// connected `peers` share.
+    /// The settings that hold for the pull request of `step` in `plan`: those of each repository
+    /// it may be in, by the folders that connected `peers` share (see
+    /// [`crate::project::step_repos`]).
     pub(crate) fn of_merge(
         profile: &Profile,
         plan: &Plan,
@@ -239,7 +287,7 @@ impl Settings {
         peers: &[PeerInfo],
         squads: &SquadStore,
     ) -> Self {
-        let repos = step_repos(step, peers, Some(squads));
+        let repos = step_repos(step, peers, Some(squads), allowed(profile).as_deref());
         Self::read(profile, plan.project.as_deref(), &repos)
     }
 
@@ -254,30 +302,35 @@ impl Settings {
         peers: &[PeerInfo],
         squads: Option<&SquadStore>,
     ) -> Self {
-        let allowed: Option<Vec<String>> = (profile.trust().ok())
-            .map(|trust| trust.peers.iter().map(|peer| peer.name.clone()).collect());
-        let repos = work_repos(plan, done, peers, squads, allowed.as_deref());
+        let repos = work_repos(plan, done, peers, squads, allowed(profile).as_deref());
         Self::read(profile, plan.project.as_deref(), &repos)
+    }
+
+    /// These, without what a repository that isn't known now may keep: for what is written down
+    /// and stays once it is known.
+    pub(crate) fn of_known(mut self) -> Self {
+        self.0
+            .retain(|setting| !setting.keeps.as_ref().is_err_and(|unread| unread.unknown));
+        self
     }
 
     /// What keeps merges with the owner, leaving out the step's own word and the boss's own
     /// setting.
     pub(crate) fn merges_kept(&self) -> Option<Kept> {
         let keeper = self.keeper("merges", |keeps| keeps.merge_owner, None);
-        self.kept(keeper, owner_merges)
+        Self::kept(keeper, owner_merges)
     }
 
     /// What keeps sign-offs with the owner, leaving out the plan's and the step's own word and
     /// the boss's own setting.
     pub(crate) fn sign_offs_kept(&self) -> Option<Kept> {
         let keeper = self.keeper("sign-offs", |keeps| keeps.delegate_off, None);
-        self.kept(keeper, owner_signs_off)
+        Self::kept(keeper, owner_signs_off)
     }
 
-    fn kept(&self, keeper: Option<(SetBy, String)>, says: fn(&str) -> String) -> Option<Kept> {
-        let (from, why) = keeper?;
-        let unread = self.0.iter().any(|setting| setting.keeps.is_err());
-        (unread || from != SetBy::Boss).then(|| Kept {
+    fn kept(keeper: Option<Keeper>, says: fn(&str) -> String) -> Option<Kept> {
+        let Keeper { by, why, unread } = keeper?;
+        (unread || by != SetBy::Boss).then(|| Kept {
             why: says(&why),
             unread,
         })
@@ -290,19 +343,26 @@ impl Settings {
         what: &str,
         keeps: impl Fn(&OwnerKeeps) -> bool,
         said: Option<(SetBy, &str)>,
-    ) -> Option<(SetBy, String)> {
-        let unread = self
-            .0
-            .iter()
-            .find_map(|setting| Some((setting.by, setting.keeps.as_ref().err()?.clone())));
-        let said = said.map(|(by, says)| (by, says.to_owned()));
+    ) -> Option<Keeper> {
+        let unread = self.0.iter().find_map(|setting| {
+            let unread = setting.keeps.as_ref().err()?;
+            keeps(&unread.keeps).then(|| Keeper {
+                by: setting.by,
+                why: unread.why.clone(),
+                unread: true,
+            })
+        });
+        let said = said.map(|(by, says)| Keeper {
+            by,
+            why: says.to_owned(),
+            unread: false,
+        });
         // The closest to the work is last.
         let kept = self.0.iter().rev().find_map(|setting| {
-            setting.keeps.as_ref().is_ok_and(&keeps).then(|| {
-                (
-                    setting.by,
-                    format!("{} keeps {what} with the owner", setting.name),
-                )
+            setting.keeps.as_ref().is_ok_and(&keeps).then(|| Keeper {
+                by: setting.by,
+                why: format!("{} keeps {what} with the owner", setting.name),
+                unread: false,
             })
         });
         unread.or(said).or(kept)
@@ -326,7 +386,7 @@ pub fn who_merges(settings: &Settings, step: &Step) -> Decision {
 pub(crate) fn who_merges_with(settings: &Settings, step_keeps: bool) -> Decision {
     let said = step_keeps.then_some((SetBy::Step, "the step says merge=owner"));
     match settings.keeper("merges", |keeps| keeps.merge_owner, said) {
-        Some((from, why)) => Decision {
+        Some(Keeper { by: from, why, .. }) => Decision {
             who: Who::Owner,
             from,
             why: owner_merges(&why),
@@ -352,7 +412,14 @@ pub(crate) fn keeps_merge_outside_plans(profile: &Profile, repo: StepRepo) -> Op
         .retain(|setting| setting.by != SetBy::Boss || setting.keeps.is_err());
     settings
         .keeper("merges", |keeps| keeps.merge_owner, None)
-        .map(|(_, why)| why)
+        .map(|keeper| keeper.why)
+}
+
+/// The names on `profile`'s allowlist, which are the members of `#any`; none when it can't be
+/// read.
+fn allowed(profile: &Profile) -> Option<Vec<String>> {
+    let peers = profile.trust().ok()?.peers;
+    Some(peers.into_iter().map(|peer| peer.name).collect())
 }
 
 /// Who answers the sign-off of `step` in `plan`. The boss leaves some sign-offs to the owner
@@ -366,7 +433,7 @@ pub fn who_signs_off(settings: &Settings, plan: &Plan, step: &Step) -> Decision 
             .then_some((SetBy::Plan, "the plan says delegate: off"))
     };
     match settings.keeper("sign-offs", |keeps| keeps.delegate_off, said) {
-        Some((from, why)) => Decision {
+        Some(Keeper { by: from, why, .. }) => Decision {
             who: Who::Owner,
             from,
             why: owner_signs_off(&why),
@@ -651,6 +718,77 @@ pub(crate) mod tests {
         assert_eq!(from(&[None]), kept);
         set_repo(&profile, setting(false));
         assert_eq!(from(&[None]), free, "no repository keeps anything");
+    }
+
+    /// A pull request step's merge follows the repositories of every peer that may open it:
+    /// each of its squad's members, those of the squad it falls back to, and one that is away,
+    /// whose repository isn't known.
+    #[test]
+    fn a_merge_is_kept_by_the_repository_of_any_peer_that_may_open_the_pull_request() {
+        use crate::project::tests::peer;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = free_boss(dir.path());
+        set_repo(&profile, change(MergeKept::Owner, DelegateKept::Default));
+        let peers = [
+            peer("dev", &[("web", "acme/api")]),
+            peer("ops", &[("web", "acme/web")]),
+        ];
+        let mut squads = SquadStore::default();
+        for (name, members) in [("both", ["dev", "ops"]), ("team", ["dev", "away"])] {
+            let members = members.map(str::to_owned).to_vec();
+            squads.set(name, members).unwrap();
+        }
+        // Who merges, and whether that is for a repository that isn't known.
+        for (target, kept) in [
+            ("@dev:web", None),
+            ("@ops:web", Some(false)),
+            ("#both:web", Some(false)),
+            ("#team:web", Some(true)),
+            ("@dev:web or #both", Some(false)),
+            ("@dev:web or #team", Some(true)),
+        ] {
+            let mut plan = plan(false, false);
+            let ship = plan.steps.iter_mut().find(|s| s.id == "ship").unwrap();
+            let work = Plan::parse(&format!("work {target} Add it")).unwrap();
+            ship.target = work.steps[0].target.clone();
+            ship.fallback.clone_from(&work.steps[0].fallback);
+            let ship = plan.steps.iter().find(|s| s.id == "ship").unwrap();
+            let settings = Settings::of_merge(&profile, &plan, ship, &peers, &squads);
+            let found = settings.merges_kept().map(|kept| kept.unread);
+            assert_eq!(found, kept, "{target}");
+        }
+    }
+
+    /// A repository that isn't known keeps only what some repository's setting keeps, merges
+    /// and sign-offs apart.
+    #[test]
+    fn a_repository_that_isnt_known_keeps_only_what_some_repository_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = free_boss(dir.path());
+        let plan = plan(false, false);
+        let owners = || {
+            let settings = Settings::read(&profile, None, &[None]);
+            [merges(&settings, &plan), signs_off(&settings, &plan)]
+                .map(|decision| decision.who == Who::Owner)
+        };
+        set_repo(&profile, change(MergeKept::Owner, DelegateKept::Default));
+        assert_eq!(owners(), [true, false]);
+        set_repo(&profile, change(MergeKept::Default, DelegateKept::Off));
+        assert_eq!(owners(), [false, true]);
+        // Another repository keeps the merges.
+        let api = change(MergeKept::Owner, DelegateKept::Default);
+        crate::repo_settings::change_keeps(&profile, "github.com/acme/api", api).unwrap();
+        assert_eq!(owners(), [true, true]);
+
+        let settings = Settings::read(&profile, None, &[None]);
+        assert!(settings.sign_offs_kept().unwrap().unread);
+        assert_eq!(settings.clone().of_known().sign_offs_kept(), None);
+        assert_eq!(settings.of_known().merges_kept(), None);
+        std::fs::write(RepoKeeps::path(&profile.dir), "{").unwrap();
+        assert_eq!(owners(), [true, true], "a damaged file may keep both");
+        let settings = Settings::read(&profile, None, &[None]).of_known();
+        assert!(settings.sign_offs_kept().is_some());
     }
 
     #[test]

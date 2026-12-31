@@ -1472,7 +1472,6 @@ impl AzureRepos {
         let evaluations = self.evaluations(pull.number).await?;
         let builds = builds_of(&evaluations)?;
         seen.ci = Some(with_builds(status_of(&pr, pull.number), &builds).ci());
-        seen.head = Some(head.clone());
         if pr["mergeStatus"].as_str() == Some("conflicts") {
             bail!("merge conflicts need to be resolved");
         }

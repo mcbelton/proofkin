@@ -1792,9 +1792,10 @@ with you: `plan_merge owner` and `delegate off` on the boss, `--merge owner` and
   merges with the owner.** It names the step, the plan, the project, the repository or the
   boss, and when several keep it, the one closest to the work. When the boss merges, it says
   that its setting lets it. A sign-off's card says the same of who answers it.
-- **A setting that can't be read keeps both with you**, such as a damaged file, a project
-  that is no longer there or a repository the boss doesn't know yet because its peer isn't
-  connected. The card says that the setting couldn't be read, and which. It is read again for
+- **A setting that can't be read keeps both with you**, such as a damaged file or a project
+  that is no longer there. For a repository the boss doesn't know yet because its peer isn't
+  connected, what some repository's setting keeps stays with you, merges and sign-offs apart.
+  The card says that the setting couldn't be read, and which. It is read again for
   each decision, so a change reaches a running boss without a restart.
 - It doesn't change what you may do: you merge on GitHub as before, and
   [**Merge anyway**](merge-rules.md#who-merges) stays your own merge.
@@ -1880,8 +1881,9 @@ CI passes needs no plan: the boss reviews its diff and merges it.
   supersedes isn't merged. Each one waits for you in a repository that
   [keeps merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner), or whose
   setting can't be read: the boss doesn't ask the bot to rebase it either, and takes one that
-  is in GitHub's merge queue out of it at its next look. When it can't, the activity says once
-  that the queue will still merge it.
+  is in GitHub's merge queue out of it at its next look, whatever its CI or the review say by
+  then. When it can't, the activity says once that the queue will still merge it, and the boss
+  tries again at each look.
 - **Major version updates wait for you.** An update that changes a version's first number
   (tokio 1.40 to 2.0; lopdf 0.38 to 0.42 isn't one), one Renovate marks major, or one whose
   packages and versions Proofkin can't read, isn't taken over on its own: the activity says

@@ -48,6 +48,10 @@ const CHECKING_FOR: Duration = Duration::from_secs(2 * 60);
 /// How long the queues keep the pull request found to break a batch or train (see [`Broke`]).
 const BROKE_FOR: Duration = Duration::from_secs(60 * 60);
 
+/// How long the queues keep that the boss added a pull request to GitHub's merge queue (see
+/// [`OnGithub`]).
+const ON_GITHUB_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// What a queued pull request waits for besides its turn (#3041), as its plan last saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,8 +161,14 @@ impl Entry {
         self.head.is_some() && self.branch.is_some() && self.asks.is_some()
     }
 
+    /// Whether the boss merges it only by its owner's Merge anyway (#4620), which may end before
+    /// the merge: only its own plan sees that, so it is never tested in a batch.
+    fn by_anyway(&self) -> bool {
+        self.asks.as_ref().is_some_and(|asks| asks.anyway)
+    }
+
     fn batchable(&self) -> bool {
-        self.has_head() && !self.alone && self.waits.is_none()
+        self.has_head() && !self.alone && !self.by_anyway() && self.waits.is_none()
     }
 
     fn member(&self) -> Member {
@@ -360,6 +370,23 @@ pub struct Checked {
     pub at: u64,
 }
 
+/// A ready pull request the boss added to GitHub's merge queue, and the head it added (#4620):
+/// its plan takes it out once a setting keeps its merge with its owner, though a batch added it
+/// or this agent restarted since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnGithub {
+    pub run: String,
+    pub step: String,
+    /// The repository's queue: its host and owner/repo, in lowercase.
+    pub repo: String,
+    pub slug: String,
+    pub number: u64,
+    pub url: String,
+    pub head: String,
+    /// When (milliseconds since the Unix epoch).
+    pub at: u64,
+}
+
 /// The profile's merge queues.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Queues {
@@ -376,6 +403,9 @@ pub struct Queues {
     /// The pull requests found to break batches lately, newest last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broke: Vec<Broke>,
+    /// The pull requests the boss added to GitHub's merge queue, until it finds them out of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_github: Vec<OnGithub>,
     /// How many batches the profile's plans made: the next one's number follows.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub batches_made: u64,
@@ -790,6 +820,26 @@ impl Queues {
         }
     }
 
+    /// Records that the boss added a step's pull request to GitHub's merge queue.
+    pub fn added_to_github(&mut self, added: OnGithub) {
+        self.on_github
+            .retain(|on| !(on.run == added.run && on.step == added.step));
+        self.on_github.push(added);
+    }
+
+    /// The step's pull request in GitHub's merge queue, if the boss added it there.
+    pub fn on_github(&self, run: &str, step: &str) -> Option<&OnGithub> {
+        self.on_github
+            .iter()
+            .find(|on| on.run == run && on.step == step)
+    }
+
+    /// Records that the step's pull request is no longer in GitHub's merge queue at `head`.
+    pub fn left_github(&mut self, run: &str, step: &str, head: &str) {
+        self.on_github
+            .retain(|on| !(on.run == run && on.step == step && on.head == head));
+    }
+
     /// Takes the steps' pull requests out of their queues.
     pub fn leave(&mut self, run: &str, steps: &[&str]) {
         self.entries
@@ -971,6 +1021,8 @@ impl Queues {
         self.batches.retain(|batch| fresh(batch.seen, now));
         self.outcomes.retain(|outcome| fresh(outcome.seen, now));
         self.broke.retain(|broke| within(broke.at, now, BROKE_FOR));
+        self.on_github
+            .retain(|on| within(on.at, now, ON_GITHUB_FOR));
         self.checked.retain(|checked| {
             let holds = if checked.checking {
                 CHECKING_FOR
@@ -1032,7 +1084,10 @@ impl Queues {
         // are tested on top of it in a train (#3041). One that goes alone for another reason
         // than its turn doesn't lead a train.
         let train = line.first().is_some_and(|first| {
-            first.waits == Some(Waits::Ci) && first.has_head() && (!first.alone || first.alone_turn)
+            first.waits == Some(Waits::Ci)
+                && first.has_head()
+                && !first.by_anyway()
+                && (!first.alone || first.alone_turn)
         });
         let members: Vec<Member> = if train {
             line.iter()
@@ -1630,6 +1685,32 @@ mod tests {
             keep_batch(&path, &train, Stage::Testing).unwrap(),
             Err("#5 waits for more than CI on its head".to_owned())
         );
+    }
+
+    /// Issue #4620: one the boss merges only by its owner's Merge anyway takes its turn alone,
+    /// and leads no train, as only its own plan sees that the click ended.
+    #[test]
+    fn a_merge_anyway_is_never_tested_or_merged_in_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        let anyway = |entry: Entry| {
+            entry.with_asks(MergeAsk {
+                anyway: true,
+                ..MergeAsk::default()
+            })
+        };
+        join(&path, anyway(ready(5, "a"))).unwrap();
+        for (number, step) in [(9, "b"), (7, "c")] {
+            join(&path, ready(number, step)).unwrap();
+        }
+        set_trigger(&path, APP, None).unwrap();
+        assert_eq!(turn(&path, "r1", "a", 4).unwrap().1, Turn::Alone);
+        set_waits(&path, "a", Some(Waits::Ci));
+        assert_eq!(turn(&path, "r1", "b", 4).unwrap().1, Turn::Wait, "no train");
+        leave(&path, "r1", &["a"]).unwrap();
+        // One behind the others ends their batch.
+        join(&path, anyway(ready(11, "d"))).unwrap();
+        assert_eq!(numbers(&led(&path, "b", 4)), [9, 7]);
     }
 
     /// Issue #3041: a train that fails CI is split as a batch is; the pull request that leaves

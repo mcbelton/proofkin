@@ -132,8 +132,9 @@ rules allow:
   wait for a person. On each look the boss asks again who merges it: once a setting keeps the
   merge with its owner, the boss takes the pull request out of the queue and leaves it to them.
   When GitHub doesn't let it, the card says that the queue will still merge it, with why, and
-  the boss tries again at its next look. One the queue merged before that stays recorded as the
-  boss's merge.
+  the boss tries again at its next look. That holds too for one a batch added to the queue, and
+  after the boss restarts, though it no longer follows the pull request there. One the queue
+  merged before that stays recorded as the boss's merge.
 - **Never bypassing.** The boss never asks GitHub to bypass the rules (no `--admin`). GitHub
   may call a pull request clean for an account that could bypass them. So before it merges,
   the boss checks the rules itself: the approvals they require, their conversations resolved
@@ -152,10 +153,11 @@ it, and nothing here merges it for you.
 **Merge anyway…** stays your own merge, with its confirmation
 ([Fix main first](fix-main-first.md#in-the-web-ui)): where a project's or a repository's setting
 keeps merges with you, the boss still makes that one merge for you once you confirm it, and no
-other. It counts for the ready commit its card showed you, and for the boss's own update of that
-commit from the base branch. A new push, another break of main or a setting that starts to keep
-the merge with you after your click ends it: the merge is yours again, and while main fails the
-card offers **Merge anyway…** again.
+other. It counts for the ready commit its card showed you alone. Any other head, the boss's own
+update from the base branch included, another break of main or a setting that starts to keep the
+merge with you after your click ends it: the merge is yours again, and while main fails the card
+offers **Merge anyway…** again. The boss looks once more right before it merges, and takes a pull
+request that is in GitHub's merge queue by then out of it.
 
 ## Azure Repos branch policies
 

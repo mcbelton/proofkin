@@ -188,6 +188,11 @@ async function heldCases() {
   assert.equal(byClass(done, "merge-anyway-done").textContent, "Released: it merges once it's ready");
   assert.ok(drawn >= 2, "the cards are drawn again");
 
+  // Once the boss no longer holds it, that release is used: held again, it is offered again.
+  assert.equal(byClass(card(held()), "merge-anyway-done").textContent, "Released: it merges once it's ready");
+  card(unheld);
+  assert.equal(button(card(held())).textContent, "Merge anyway…");
+
   // One a setting keeps with its owner (#4620) is offered again, though it was released before
   // that, and is merged at the head its card shows, and no other: a new push offers it again.
   const kept = held();
@@ -200,6 +205,20 @@ async function heldCases() {
   assert.equal(button(card(kept)), undefined);
   kept.progress.ready_pull_request.head = "d".repeat(40);
   assert.equal(button(card(kept)).textContent, "Merge anyway…");
+
+  // The boss drops the release once the setting changes, or another issue holds the merge: back
+  // at its owner's, or at the issue it was for, it is offered again.
+  for (const change of [
+    (progress) => { progress.merge_by = { who: "boss", from: "boss", why: "The boss merges." }; },
+    (progress) => { progress.main_failing = 8; },
+  ]) {
+    await button(card(kept)).on.click();
+    assert.equal(button(card(kept)), undefined);
+    const changed = structuredClone(kept);
+    change(changed.progress);
+    assert.equal(button(card(changed)).textContent, "Merge anyway…");
+    assert.equal(button(card(kept)).textContent, "Merge anyway…");
+  }
 
   // A refusal shows in the agent's words, and Merge anyway… stays.
   answer = async () => {

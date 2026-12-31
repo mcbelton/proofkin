@@ -138,6 +138,44 @@ pub(crate) fn hooks_refusal(access: Access) -> Option<&'static str> {
         .then_some("check hooks runs the repository's own git hooks, so it needs full access")
 }
 
+/// The repository linked to `share` among `repos`, as [`ShareInfo::repo`] names it.
+pub(crate) fn repo_of(share: &Share, repos: &[Repo]) -> Option<String> {
+    repos
+        .iter()
+        .find(|r| r.name == share.name && r.path == share.path)
+        .map(|r| {
+            if r.host.eq_ignore_ascii_case(default_host()) {
+                r.slug.clone()
+            } else {
+                format!("{}/{}", r.host, r.slug)
+            }
+        })
+}
+
+/// The host and slug of `repo`, named as [`ShareInfo::repo`] is; none when it isn't
+/// well-formed.
+pub(crate) fn repo_parts(repo: &str) -> Option<(&str, &str)> {
+    let (first, rest) = repo.split_once('/')?;
+    let (host, slug) = if rest.contains('/') {
+        if first.is_empty()
+            || !first
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
+            return None;
+        }
+        (first, rest)
+    } else {
+        (default_host(), repo)
+    };
+    let on_azure =
+        crate::repo_account::RepoHost::of_host(host) == crate::repo_account::RepoHost::AzureRepos;
+    if on_azure {
+        return crate::repo_account::valid_azure_slug(slug).then_some((host, slug));
+    }
+    valid_repo_slug(slug).then_some((host, slug))
+}
+
 /// What a peer learns about a share: its name, its repository, the access it would get
 /// and the names of its checks and MCP servers it may use. Local paths, commands
 /// and server definitions are never sent.
@@ -225,26 +263,7 @@ impl ShareInfo {
     }
 
     pub(crate) fn repo_parts(&self) -> Option<(&str, &str)> {
-        let repo = self.repo.as_deref()?;
-        let (first, rest) = repo.split_once('/')?;
-        let (host, slug) = if rest.contains('/') {
-            if first.is_empty()
-                || !first
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-            {
-                return None;
-            }
-            (first, rest)
-        } else {
-            (default_host(), repo)
-        };
-        let on_azure = crate::repo_account::RepoHost::of_host(host)
-            == crate::repo_account::RepoHost::AzureRepos;
-        if on_azure {
-            return crate::repo_account::valid_azure_slug(slug).then_some((host, slug));
-        }
-        valid_repo_slug(slug).then_some((host, slug))
+        repo_parts(self.repo.as_deref()?)
     }
 
     /// What the boss's Peers list warns about this folder, as its agent last measured it:
@@ -954,16 +973,7 @@ impl ShareStore {
                     .iter()
                     .filter(|(_, server)| server.offered(access) && uses(server))
                     .collect();
-                let repo = repos
-                    .iter()
-                    .find(|r| r.name == s.name && r.path == s.path)
-                    .map(|r| {
-                        if r.host.eq_ignore_ascii_case(default_host()) {
-                            r.slug.clone()
-                        } else {
-                            format!("{}/{}", r.host, r.slug)
-                        }
-                    });
+                let repo = repo_of(s, repos);
                 ShareInfo {
                     name: s.name.clone(),
                     access,

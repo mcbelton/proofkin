@@ -515,14 +515,10 @@ pub fn plan_repos(
 }
 
 /// Every repository `plan`'s steps work in, for a setting that any of them may have (see
-/// [`crate::owner_keeps::Settings::read`]). A step finished in `done` worked in the one that the
-/// peer that signed its evidence has linked to its folder. Any other works in those that the
-/// connected peers that share its folder have linked to it, those of the squad it falls back to
-/// (`or #squad`) included, and maybe in another while a member of either squad isn't connected.
-/// None for one that isn't known now: no connected peer shares
-/// the folder, or the peer can't tell; a step without a folder, or in one linked to no
-/// repository, has none. `squads` and `allowed`, the allowlist's names, which are `#any`'s
-/// members, are none when they can't be read.
+/// [`crate::owner_keeps::Settings::read`]). A step finished in `done` worked in the one its
+/// record says its folder was linked to then ([`crate::evidence::Evidence::repo`]), and any
+/// other in those that [`step_repos`] tells. None for one that isn't known: a finished step's
+/// record doesn't say, or as `step_repos` says.
 pub(crate) fn work_repos(
     plan: &Plan,
     done: &[(String, StepState)],
@@ -531,59 +527,61 @@ pub(crate) fn work_repos(
     allowed: Option<&[String]>,
 ) -> Vec<Option<StepRepo>> {
     let of = |step: &Step| {
-        let folder = step.share.as_deref()?;
         let state = done.iter().find(|(id, _)| *id == step.id);
-        if let Some((_, StepState::Done { peer, evidence, .. })) = state
+        if let Some((_, StepState::Done { evidence, .. })) = state
+            && step.share.is_some()
             && step.target != Target::Workiq
         {
-            let worked = peers.iter().find(|info| match evidence {
-                Some(signed) => info.id.to_string() == signed.signer_id,
-                None => info.name == *peer,
-            });
-            let folder = (evidence.as_ref())
-                .and_then(|signed| signed.share.as_deref())
-                .unwrap_or(folder);
-            let share = worked.and_then(|info| info.shares.iter().find(|s| s.name == folder));
-            return Some(share.map_or_else(|| vec![None], |share| share_repos([share])));
-        }
-        let connected = |name: &String| peers.iter().any(|info| info.name == *name);
-        let fallback = (step.fallback.as_ref()).map(|to| Target::Squad(to.squad.clone()));
-        let mut repos = Vec::new();
-        for target in std::iter::once(&step.target).chain(&fallback) {
-            let all_connected = match target {
-                Target::Peer(_) | Target::Workiq => true,
-                Target::Squad(name) if squads.is_some_and(|squads| squads.is_any(name)) => {
-                    allowed.is_some_and(|names| names.iter().all(connected))
-                }
-                Target::Squad(name) => squads
-                    .and_then(|squads| squads.get(name))
-                    .is_some_and(|squad| squad.members.iter().all(connected)),
+            return match evidence.as_ref().and_then(|record| record.repo.as_deref()) {
+                Some("") => Vec::new(),
+                Some(repo) => vec![linked_repo(crate::shares::repo_parts(repo))],
+                None => vec![None],
             };
-            let mut found = target_repos(target, folder, peers, squads);
-            if !all_connected {
-                found.push(None);
-            }
-            for repo in found {
-                if !repos.contains(&repo) {
-                    repos.push(repo);
-                }
-            }
         }
-        Some(repos)
+        step_repos(step, peers, squads, allowed)
     };
-    plan.steps.iter().filter_map(of).flatten().collect()
+    plan.steps.iter().flat_map(of).collect()
 }
 
-/// The repositories `step` may work in, as its connected members tell: those that the peers
-/// that share its folder have linked to it, or none known when no connected peer shares it.
+/// The repositories `step` may work in: those that the connected peers that share its folder
+/// have linked to it, those of the squad it falls back to (`or #squad`) included, and maybe
+/// another while a member of either squad isn't connected. None for one that isn't known now:
+/// no connected peer shares the folder, or the peer can't tell; a step without a folder, or in
+/// one linked to no repository, has none. `squads` and `allowed`, the allowlist's names, which
+/// are `#any`'s members, are none when they can't be read.
 pub(crate) fn step_repos(
     step: &Step,
     peers: &[PeerInfo],
     squads: Option<&SquadStore>,
+    allowed: Option<&[String]>,
 ) -> Vec<Option<StepRepo>> {
-    (step.share.as_deref()).map_or_else(Vec::new, |folder| {
-        target_repos(&step.target, folder, peers, squads)
-    })
+    let Some(folder) = step.share.as_deref() else {
+        return Vec::new();
+    };
+    let connected = |name: &String| peers.iter().any(|info| info.name == *name);
+    let fallback = (step.fallback.as_ref()).map(|to| Target::Squad(to.squad.clone()));
+    let mut repos = Vec::new();
+    for target in std::iter::once(&step.target).chain(&fallback) {
+        let all_connected = match target {
+            Target::Peer(_) | Target::Workiq => true,
+            Target::Squad(name) if squads.is_some_and(|squads| squads.is_any(name)) => {
+                allowed.is_some_and(|names| names.iter().all(connected))
+            }
+            Target::Squad(name) => squads
+                .and_then(|squads| squads.get(name))
+                .is_some_and(|squad| squad.members.iter().all(connected)),
+        };
+        let mut found = target_repos(target, folder, peers, squads);
+        if !all_connected {
+            found.push(None);
+        }
+        for repo in found {
+            if !repos.contains(&repo) {
+                repos.push(repo);
+            }
+        }
+    }
+    repos
 }
 
 /// The repositories that `target`'s connected members have linked to `folder` (see
@@ -617,13 +615,16 @@ fn share_repos<'a>(shares: impl IntoIterator<Item = &'a ShareInfo>) -> Vec<Optio
     shares
         .into_iter()
         .filter(|share| share.repo.is_some() || share.repo_unknown)
-        .map(|share| {
-            share.repo_parts().map(|(host, slug)| StepRepo {
-                host: Some(host.to_owned()),
-                slug: slug.to_owned(),
-            })
-        })
+        .map(|share| linked_repo(share.repo_parts()))
         .collect()
+}
+
+/// The repository of a link's host and slug.
+fn linked_repo(parts: Option<(&str, &str)>) -> Option<StepRepo> {
+    parts.map(|(host, slug)| StepRepo {
+        host: Some(host.to_owned()),
+        slug: slug.to_owned(),
+    })
 }
 
 /// Each folder connected `peers` share that is linked to `repo`, as steps name it
@@ -1086,41 +1087,52 @@ pub(crate) mod tests {
         }
     }
 
-    /// Finished work was done where the peer that signed it works, not where the rest of its
-    /// squad does.
+    /// Finished work stays in the repository its folder was linked to then, wherever its
+    /// peer's folder is linked now and wherever the rest of its squad works.
     #[test]
-    fn finished_work_is_in_the_repository_of_the_peer_that_signed_it() {
+    fn finished_work_is_in_the_repository_its_record_names() {
         use crate::evidence::{Evidence, EvidenceKind};
 
         let key = iroh::SecretKey::from_bytes(&[7; 32]);
-        let mut dev = peer("dev", &[("web", "acme/web")]);
+        // Its folder was relinked since the work was done.
+        let mut dev = peer("dev", &[("web", "acme/other")]);
         dev.id = key.public();
-        let mut ops = peer("ops", &[("web", "")]);
-        ops.shares[0].repo = None;
-        ops.id = iroh::SecretKey::from_bytes(&[8; 32]).public();
+        let peers = [dev, peer("ops", &[("web", "acme/ops")])];
         let mut squads = SquadStore::default();
         squads.set("team", strings(&["dev", "ops"])).unwrap();
         let plan = Plan::parse("work #team:web Add it\nok after work approve @me Fine?").unwrap();
-        let mut signed = Evidence::new(EvidenceKind::Task, "dev", key.public(), ops.id, 7);
-        signed.share = Some("web".into());
-        let mut state = done();
-        if let StepState::Done { evidence, .. } = &mut state {
-            *evidence = Some(signed.sign("done", &key));
+        let work = |repo: Option<&str>, peers: &[PeerInfo]| {
+            let mut signed =
+                Evidence::new(EvidenceKind::Task, "dev", key.public(), key.public(), 7);
+            signed.share = Some("web".into());
+            signed.repo = repo.map(str::to_owned);
+            let mut state = done();
+            if let StepState::Done { evidence, .. } = &mut state {
+                *evidence = Some(signed.sign("done", &key));
+            }
+            let finished = [("work".to_owned(), state)];
+            work_repos(&plan, &finished, peers, Some(&squads), None)
+        };
+        let on = |host: &str| {
+            Some(StepRepo {
+                host: Some(host.into()),
+                slug: "acme/web".into(),
+            })
+        };
+        for peers in [&peers[..], &[]] {
+            assert_eq!(work(Some("acme/web"), peers), [on("github.com")]);
+            assert_eq!(
+                work(Some("ghe.example/acme/web"), peers),
+                [on("ghe.example")]
+            );
+            assert_eq!(work(Some(""), peers), [], "linked to no repository then");
+            assert_eq!(work(None, peers), [None], "an older record doesn't say");
         }
-        let finished = [("work".to_owned(), state)];
-        let work = |peers: &[PeerInfo]| work_repos(&plan, &finished, peers, Some(&squads), None);
-        let web = Some(StepRepo {
-            host: Some("github.com".into()),
-            slug: "acme/web".into(),
-        });
-        let both = [dev.clone(), ops.clone()];
-        assert_eq!(work(&both), std::slice::from_ref(&web));
-        assert_eq!(work(std::slice::from_ref(&dev)), [web]);
-        assert_eq!(work(&[ops]), [None], "the peer that did it isn't connected");
-        // It is, but can't read what its folders are linked to.
-        dev.shares[0].repo = None;
-        dev.shares[0].repo_unknown = true;
-        assert_eq!(work(&[dev]), [None]);
+        let unsigned = [("work".to_owned(), done())];
+        assert_eq!(
+            work_repos(&plan, &unsigned, &peers, Some(&squads), None),
+            [None]
+        );
     }
 
     #[test]

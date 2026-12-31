@@ -3603,7 +3603,7 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
   [main is failing](fix-main-first.md#the-merge-hold), **Merge anyway…** asks first, as
   always, then the boss merges that one, though its project or repository keeps merges with you.
   It counts [for the ready commit you saw](merge-rules.md#who-merges): a new push, another break
-  of main or a setting made after your click ends it.
+  of main or a setting made after your click ends it. Only you can release such a merge.
   With `merge=owner` on the step, or automatic merges off, you merge it on GitHub.
 - **Merges outside plans** follow the repository's setting too: the boss leaves
   [dependency bots' pull requests](pull-request-steps.md#dependency-bots-pull-requests) to you,
@@ -3616,12 +3616,15 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
   sign-offs are turned on, and again before it signs, and before each answer to a declined
   comment.
 - A step works in the repository that the connected peers have linked to its folder, and a
-  finished one worked in the repository of the peer that signed its evidence. A pinned step that
-  isn't finished also counts the repositories of its `or #squad` fallback. The
-  boss can't tell which one that is while that peer or, for a step that isn't finished, a member
-  of its squad or fallback isn't connected (for `#any`, any peer on the allowlist), while no
-  connected peer shares the folder, or while the peer can't read its own repository links. Once
-  any repository has a setting, the sign-off then waits for you, also after the peer is back.
+  finished one worked in the repository its evidence names: the one its folder was linked to when
+  the work started, even if the folder is linked to another now. A step that isn't finished
+  counts the repositories of every member of its squad, and a pinned one those of its `or #squad`
+  fallback. The boss can't tell which one that is when a finished step's evidence doesn't say, as
+  from a peer of an older release. Nor can it, for a step that isn't finished, while a member of
+  its squad or fallback isn't connected (for `#any`, any peer on the allowlist), while no
+  connected peer shares the folder, or while the peer can't read its own repository links. While
+  any repository's setting keeps sign-offs with you, the sign-off then waits for you: that
+  repository may be this one. A setting that keeps only merges doesn't hold it.
   A pinned step without `or #squad` counts only its own peer until it finishes.
 - A pull request step's progress says who merges it as `merge_by`, for example
   `{"who": "owner", "from": "project", "why": "The owner merges: project shop keeps merges with
@@ -3629,7 +3632,8 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
   in words, also when a setting couldn't be read.
 - A draft gets `merge=owner` on each pull request step a setting holds for, in place of a
   `merge=hold`, and `delegate: off` when one keeps its sign-offs, even when your goal mentions
-  neither.
+  neither. It gets neither only because a repository isn't known now: that would stay once the
+  peer is back, and the boss reads the settings again before it merges or asks for the sign-off.
 - The plan check notes each pull request step and each sign-off of yours (`@me`) that a
   project's or a repository's setting keeps with you, and why. A plan without `merge=owner` or
   `delegate: off` still checks out.
@@ -3652,7 +3656,9 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
   there. Set the new name (`proofkin inbox repo set <new name> --merge owner`), and the old one
   back to `default`.
 - A setting that can't be read, such as a damaged file or a project that is no longer there,
-  keeps both with the owner. Drafts then say so too, and the plan check warns.
+  keeps both with the owner. Drafts then say so too, and the plan check warns. While it isn't
+  known which repository the work is in, only what some repository's setting keeps stays with
+  you.
 - `proofkin project list`, `proofkin inbox repo list`, `proofkin repo list` and
   `proofkin repo show` show the setting. A change needs no restart.
 - In the web UI, the project form (**New project** and **Change…**) shows and changes a
@@ -3816,7 +3822,7 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   - a `pr` step that starts with its merge held (`merge=hold`);
   - a sign-off of yours or a `pr` step that its project or repository
     [keeps with you](#keep-merges-and-sign-offs-with-the-owner), or whose setting can't be read,
-    as when no connected peer shares its folder and a repository has a setting.
+    as when no connected peer shares its folder and a repository's setting keeps them.
 
   Such a plan is **refused until you confirm it**, with a warning for each step, for example
   "each run waits for your sign-off in step confirm, and the schedule skips its slots

@@ -475,6 +475,7 @@ index 3456789..4567890 100644
         let mut evidence = Evidence::new(EvidenceKind::Task, "worker", key.public(), boss, 7);
         evidence.provider = Some(Provider::Codex);
         evidence.share = Some("app".into());
+        evidence.repo = Some("example/widgets".into());
         evidence.git = Some(GitCommit {
             branch: "release".into(),
             base: base.into(),

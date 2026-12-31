@@ -404,8 +404,24 @@ pub struct Handled {
     pub url: String,
     /// The bot that opened it: Dependabot or Renovate.
     pub bot: String,
+    /// The commit at which the boss added it to its base branch's merge queue, where it may be
+    /// yet, whatever `state` says since (#4620): its CI, or the review of its diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_queue: Option<String>,
     #[serde(flatten)]
     pub state: State,
+}
+
+impl Handled {
+    /// The commit at which it may be in its base branch's merge queue, as the boss added it.
+    /// An older release kept only [`State::Queued`].
+    fn queued_at(&self) -> Option<&str> {
+        match &self.state {
+            State::Queued { head, .. } => Some(head),
+            State::Merged { .. } => None,
+            _ => self.in_queue.as_deref(),
+        }
+    }
 }
 
 /// What the boss did with one linked repository's bot pull requests, by number.
@@ -663,15 +679,18 @@ pub struct Taken {
     pub bot: &'static str,
 }
 
-/// Records `state` for pull request `pull` of `repo`, which `bot` opened.
+/// Records `state` for pull request `pull` of `repo`, which `bot` opened. One in its merge queue
+/// is kept as such.
 fn record(profile: &Profile, repo: &Repo, pull: &BotPull, bot: &str, state: State) -> Result<()> {
-    let handled = Handled {
-        title: clip(&pull.title, MAX_TITLE),
-        url: pull.url.clone(),
-        bot: bot.to_owned(),
-        state,
-    };
     Records::update(&profile.dir, repo, |records| {
+        let had = records.pulls.get(&pull.number);
+        let handled = Handled {
+            title: clip(&pull.title, MAX_TITLE),
+            url: pull.url.clone(),
+            bot: bot.to_owned(),
+            in_queue: had.and_then(Handled::queued_at).map(str::to_owned),
+            state,
+        };
         records.pulls.insert(pull.number, handled);
     })
 }
@@ -725,12 +744,16 @@ pub async fn take(
         {
             return false;
         }
+        let in_queue = (records.pulls.get(&number))
+            .and_then(Handled::queued_at)
+            .map(str::to_owned);
         records.pulls.insert(
             number,
             Handled {
                 title: title.clone(),
                 url: pull.url.clone(),
                 bot: bot.to_owned(),
+                in_queue,
                 state: State::Taking { at_ms: now },
             },
         );
@@ -803,7 +826,8 @@ pub struct Looked {
 
 /// One look (see the module's docs), as `by`: for each linked GitHub repository whose owner let
 /// the boss take over its bot pull requests, its open Dependabot and Renovate pull requests. One
-/// that updates a major version, or that it can't read, waits for its owner, which the feed says
+/// in the merge queue whose merges its repository now keeps with its owner leaves it, whatever its
+/// CI and its diff's review say ([`merging::withdraw`]). One that updates a major version, or that it can't read, waits for its owner, which the feed says
 /// once; one whose CI passes is reviewed and merged through `merges` ([`merging::follow`]); one
 /// whose CI fails is taken over ([`take`]), at most [`MAX_DRAFTS`] in a look, and one that
 /// couldn't be is tried again [`RETRY_MS`] later. What it did with the pull requests no longer
@@ -850,7 +874,21 @@ pub async fn look(
         let now = now_ms();
         for (pull, bot) in bots {
             let them = format!("{}#{}", repo.slug, pull.number);
-            let had = records.get(&pull.number).map(|handled| &handled.state);
+            let handled = records.get(&pull.number);
+            if let Some(handled) = handled {
+                match merging::withdraw(profile, merges, planner, repo, &pull, handled).await {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(e) => {
+                        looked.problems.push(format!(
+                            "couldn't take {them} out of its merge queue: {}",
+                            clip(&crate::redact::redact(&format!("{e:#}")).0, 300)
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let had = handled.map(|handled| &handled.state);
             if let Verdict::Wait(why) = judge(&pull.title, &pull.body) {
                 let told = matches!(
                     had,
@@ -1787,6 +1825,82 @@ mod tests {
         assert!(matches!(state(), State::Held { .. }));
         assert_eq!(said("waits for you"), 1);
         assert_eq!(*merger.merged.lock().unwrap(), [(40, head)]);
+    }
+
+    /// Issue #4620: a bot's pull request is in GitHub's merge queue, and before its repository
+    /// starts to keep merges with its owner, its CI runs again, its diff can't be read or its
+    /// review holds it, or a new title names a major version. The boss takes it out all the same,
+    /// also when it couldn't at first.
+    #[tokio::test]
+    async fn a_queued_bot_pull_request_is_taken_out_whatever_its_ci_and_review_say() {
+        use crate::owner_keeps::{KeepsChange, MergeKept};
+
+        let title = "Bump lopdf from 0.38.0 to 0.38.1";
+        let head = "a".repeat(40);
+        let bot = ["dependabot[bot]"];
+        for case in ["CI", "diff", "review", "title"] {
+            let root = tempfile::tempdir().unwrap();
+            let profile = Profile::open_in(root.path(), "alice").unwrap();
+            profile.save().unwrap();
+            let app = repo(root.path(), "app", "acme/app");
+            RepoStore {
+                repos: vec![app.clone()],
+            }
+            .save(&profile.repos_path())
+            .unwrap();
+            crate::repo_lessons::set_deps(&profile, &app, true, &owner(), "the web UI").unwrap();
+            let mut host = Host(
+                vec![pull(40, "dependabot", title, Ci::Passing)],
+                BTreeMap::new(),
+            );
+            let mut merger = Merger {
+                diffs: BTreeMap::from([(40, cargo_diff("lopdf", "0.38.0", "0.38.1", &head, &bot))]),
+                queue: true,
+                ..Merger::default()
+            };
+            let boss = Boss::default();
+            look(&profile, &host, &merger, &boss, &owner())
+                .await
+                .unwrap();
+            assert_eq!(*merger.merged.lock().unwrap(), [(40, head.clone())]);
+
+            match case {
+                "CI" => host.0[0].ci = Ci::Pending,
+                "diff" => merger.diffs.clear(),
+                "review" => {
+                    let by = ["dependabot[bot]", "mallory"];
+                    let diff = cargo_diff("lopdf", "0.38.0", "0.38.1", &head, &by);
+                    merger.diffs.insert(40, diff);
+                }
+                _ => host.0[0].title = "Bump lopdf from 0.38.0 to 1.0.0".to_owned(),
+            }
+            look(&profile, &host, &merger, &boss, &owner())
+                .await
+                .unwrap();
+            let change = KeepsChange {
+                merge: Some(MergeKept::Owner),
+                delegate: None,
+            };
+            crate::repo_settings::change_keeps(&profile, "github.com/acme/app", change).unwrap();
+            merger.stuck = Some("the queue is locked");
+            for _ in 0..2 {
+                look(&profile, &host, &merger, &boss, &owner())
+                    .await
+                    .unwrap();
+            }
+            let told = boss.told.lock().unwrap().clone();
+            let stuck = told.iter().filter(|t| t.contains("the queue is locked"));
+            assert_eq!(stuck.count(), 1, "{case}: {told:?}");
+            merger.stuck = None;
+            for _ in 0..2 {
+                look(&profile, &host, &merger, &boss, &owner())
+                    .await
+                    .unwrap();
+            }
+            let taken = merger.dequeued.lock().unwrap().clone();
+            assert_eq!(taken, [(40, head.clone())], "{case}: once");
+            assert_eq!(merger.merged.lock().unwrap().len(), 1, "{case}");
+        }
     }
 
     /// Issue #2529: the plan that takes over a bot's failing pull request holds, under the text

@@ -106,6 +106,13 @@ impl MergeRule {
         }
     }
 
+    /// The same question, its owner's Merge anyway standing or not as `anyway` says.
+    pub(super) fn with_anyway(&self, anyway: bool) -> Self {
+        let mut rule = self.clone();
+        rule.ask.anyway = anyway;
+        rule
+    }
+
     pub(super) fn boss_may(&self, profile: &Profile) -> bool {
         self.read(profile).boss_may
     }

@@ -641,6 +641,7 @@ impl Inner {
             .clone()
             .ok_or_else(|| anyhow!("{} doesn't open pull requests", self.name))?;
         let (ctx, share) = self.admit_task(id, task, run)?;
+        let repo = self.repo_now(&share);
         if !share.pull_requests {
             bail!(
                 "folder '{}' on {} doesn't take pull request steps; its owner allows them with: proofkin share pull-requests {}",
@@ -1066,6 +1067,7 @@ impl Inner {
                 task_id,
             );
             evidence.share = Some(share.name.clone());
+            evidence.repo = repo;
             evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
             evidence.checks = asked.opening_timeouts;
             if merged

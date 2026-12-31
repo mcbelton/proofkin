@@ -3118,6 +3118,13 @@ impl Inner {
             .repos)
     }
 
+    /// The repository `share` is linked to now, for [`Evidence::repo`]: empty for none, and none
+    /// when it can't be read.
+    fn repo_now(&self, share: &crate::shares::Share) -> Option<String> {
+        let repos = self.read_linked_repos().ok()?;
+        Some(crate::shares::repo_of(share, &repos).unwrap_or_default())
+    }
+
     /// The owner's own besides the allowlist's marks (see
     /// [`crate::trust::TrustStore::owns`]): as the profile has them now when this agent
     /// checks repository access, else as configured; for a digital worker, with its owner's

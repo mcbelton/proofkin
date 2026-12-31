@@ -1314,8 +1314,8 @@ async function takeDepsPull(r, p) {
 }
 
 /** Merge anyway (#1879), by `mergeAnywayKey`: the releases under way, whose buttons stay
- * busy and say so while the cards are drawn again, and those done, until the boss's next
- * word on the pull request. */
+ * busy and say so while the cards are drawn again, and those done, until its card no longer
+ * says that main is failing, or shows another key. */
 const mergeAnyways = { going: new Set(), done: new Set() };
 
 /** The key in `mergeAnyways` of plan step `t`'s release from the failing main its card shows. A
@@ -1331,8 +1331,15 @@ function mergeAnywayKey(t) {
 function mergeAnywayNode(t, planGoing) {
   const issue = t.progress?.main_failing;
   const pr = t.progress?.pull?.url ?? t.pull?.url;
-  if (!issue || !t.pull_request || t.plan == null || t.for_peer || !planGoing || !pr) return null;
   const key = mergeAnywayKey(t);
+  // No longer held, or for another head, issue or setting (#4620), its release is over: back at
+  // what it was for, it needs a new one.
+  if (t.pull_request && t.plan != null && !t.for_peer) {
+    for (const done of mergeAnyways.done) {
+      if (done !== key && done.startsWith(`${t.plan}:${t.step}:`)) mergeAnyways.done.delete(done);
+    }
+  }
+  if (!issue || !t.pull_request || t.plan == null || t.for_peer || !planGoing || !pr) return null;
   if (mergeAnyways.done.has(key)) {
     return el("span", { class: "muted small merge-anyway-done", text: "Released: it merges once it's ready" });
   }

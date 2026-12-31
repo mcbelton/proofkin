@@ -1009,6 +1009,7 @@ impl Inner {
             .clone()
             .ok_or_else(|| anyhow!("{} doesn't run team plans", self.name))?;
         let (ctx, share) = self.admit_task(id, task, run)?;
+        let repo = self.repo_now(&share);
         // The folder's own team plan, else one its model writes, with this agent's first
         // provider.
         let writer = if share.team.is_some() {
@@ -1146,6 +1147,7 @@ impl Inner {
             task_id,
         );
         evidence.share = Some(share.name.clone());
+        evidence.repo = repo;
         evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
         // Checked when the team step was admitted.
         evidence.context =
@@ -1733,6 +1735,7 @@ impl Inner {
         share: &Share,
         leftovers: &workspace::Leftovers,
     ) -> Result<Served> {
+        let repo = self.repo_now(share);
         let use_worktree = share.worktrees && ctx.access >= Access::WorkspaceWrite;
         let _folder = (!use_worktree).then(|| self.workspaces.folder(&ctx.workspace, leftovers));
         // Another person's knowledge in the task waits for this agent's owner to keep it.
@@ -3107,6 +3110,7 @@ Your task:
         );
         evidence.provider = Some(task.provider);
         evidence.share = Some(share.name.clone());
+        evidence.repo = repo;
         evidence.prompt_sha256 = sha256_hex(task.prompt.as_bytes());
         // Checked when the task was admitted.
         evidence.context =

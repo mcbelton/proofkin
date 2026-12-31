@@ -841,13 +841,21 @@ fn retry_merge(
 
 /// Releases pull request `pr` (its number or URL) from the hold of its repository's failing
 /// main (#1879, Merge anyway): the boss merges it once it is ready, though main is failing.
+/// Only its owner releases one that a setting keeps with them (#4620).
 pub(super) async fn merge_anyway_pull_request(
     State(s): State<AppState>,
-    body: Result<Json<MergePullRequest>, axum::extract::rejection::JsonRejection>,
+    req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
+    use axum::extract::FromRequest;
+
+    let local = super::is_local_request(&s, &req);
+    let caller = req.extensions().get::<super::sessions::Caller>().cloned();
+    let asker = OwnerAsker::identify(&s, local, caller).await?;
+    let Json(ask) = Json::<MergePullRequest>::from_request(req, &())
+        .await
+        .map_err(|error| bad_request(error.body_text()))?;
     let (plan, step) = pull_request_step(&s, &ask.pr)?;
-    let message = merge_anyway(&s, plan, &step, ask.head.as_deref())?;
+    let message = merge_anyway(&s, plan, &step, &asker, ask.head.as_deref())?;
     Ok(Json(json!({ "message": message })))
 }
 
@@ -855,12 +863,14 @@ pub(super) async fn merge_anyway_pull_request(
 /// that says its repository's main is failing, as its card shows it: audited and said in the
 /// activity. Where a setting keeps the merge with its owner (#4620), the boss merges its ready
 /// head for them, and no other. What to tell the owner, or a 404 for a plan that isn't running
-/// here or an unknown step, and a 409 when no failing main holds it, it was released already, or
-/// `head`, which its card showed, isn't its ready head now.
+/// here or an unknown step, a 403 when `asker` isn't the owner of a kept merge, and a 409 when
+/// no failing main holds it, it was released already, or a kept merge's `head`, which its card
+/// showed, is missing or isn't its ready head now.
 fn merge_anyway(
     shared: &Shared,
     plan: u64,
     step: &str,
+    asker: &OwnerAsker,
     head: Option<&str>,
 ) -> Result<String, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
@@ -898,6 +908,7 @@ fn merge_anyway(
         )));
     };
     let released = if kept {
+        asker.require_owner("merge a pull request a setting keeps with them")?;
         let Some(ready) = ready else {
             return Err(super::changed_since(format!(
                 "{}: pull request #{} has no head ready to merge now",
@@ -905,13 +916,23 @@ fn merge_anyway(
                 pull.number
             )));
         };
-        if head.is_some_and(|head| !head.trim().eq_ignore_ascii_case(&ready)) {
-            return Err(super::changed_since(format!(
-                "{}: pull request #{}'s head is {ready} now, not {}",
-                crate::approval_bound::CHANGED_SINCE,
-                pull.number,
-                head.unwrap_or_default().trim()
-            )));
+        match crate::approval_bound::check(&ready, head) {
+            Ok(()) => {}
+            Err(crate::approval_bound::Stale::Missing) => {
+                return Err(super::changed_since(format!(
+                    "name the head of pull request #{} you merge, as its card shows it: its head \
+                     is {ready} now",
+                    pull.number
+                )));
+            }
+            Err(crate::approval_bound::Stale::Changed) => {
+                return Err(super::changed_since(format!(
+                    "{}: pull request #{}'s head is {ready} now, not {}",
+                    crate::approval_bound::CHANGED_SINCE,
+                    pull.number,
+                    head.unwrap_or_default().trim()
+                )));
+            }
         }
         control.pauses.merge_anyway_of(step, issue, &ready)
     } else {
@@ -3553,7 +3574,9 @@ mod tests {
 
     /// Merge anyway on a merge a setting keeps with its owner (#4620) is for the ready head the
     /// step's card shows: a 409 without one or for another, and the click is kept with that
-    /// head. Where the boss merges by itself it only releases the pull request, at any head.
+    /// head. Only the owner's click counts: a 403 for someone else signed in, a link's session
+    /// or the stand-in. Where the boss merges by itself it only releases the pull request, at any
+    /// head and for anyone the web UI lets in.
     #[tokio::test]
     async fn merge_anyway_on_a_kept_merge_is_for_the_head_the_card_shows() {
         let (_root, _profile, agent, server, pauses) = owner_merge_setup(false).await;
@@ -3578,14 +3601,32 @@ mod tests {
                 });
             }
         };
-        let ask = |head: Option<&str>| match merge_anyway(&s, 5, "ship", head) {
-            Ok(_) => 200,
-            Err((status, _)) => status.as_u16(),
-        };
+        let owner = OwnerAsker::Owner { by: "you".into() };
+        let asked_by =
+            |asker: &OwnerAsker, head: Option<&str>| match merge_anyway(&s, 5, "ship", asker, head)
+            {
+                Ok(_) => 200,
+                Err((status, _)) => status.as_u16(),
+            };
+        let ask = |head: Option<&str>| asked_by(&owner, head);
         show(Who::Owner, None);
         assert_eq!(ask(None), 409);
         show(Who::Owner, Some(&ready));
         assert_eq!(ask(Some(&"d".repeat(40))), 409);
+        for missing in [None, Some(" ")] {
+            assert_eq!(
+                ask(missing),
+                409,
+                "{missing:?}: a page from before the upgrade"
+            );
+        }
+        for other in [
+            OwnerAsker::Peer("mallory".into()),
+            OwnerAsker::LinkSession,
+            OwnerAsker::StandIn,
+        ] {
+            assert_eq!(asked_by(&other, Some(&ready)), 403, "{other:?}");
+        }
         assert_eq!(pauses.merged_anyway("ship"), None);
         assert_eq!(ask(Some(&ready)), 200);
         assert_eq!(pauses.merged_anyway("ship"), Some(3));
@@ -3593,7 +3634,7 @@ mod tests {
         assert_eq!(ask(Some(&ready)), 409, "released already");
 
         show(Who::Boss, Some(&ready));
-        assert_eq!(ask(None), 200);
+        assert_eq!(asked_by(&OwnerAsker::Peer("mallory".into()), None), 200);
         assert_eq!(pauses.merged_anyway_head("ship"), None);
         agent.shutdown().await;
         server.stopped().await.unwrap();

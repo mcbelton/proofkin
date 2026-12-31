@@ -297,8 +297,8 @@ pub struct Paused {
     pub merged_anyway: BTreeMap<String, u64>,
     /// The ready head each of those clicks was for, as its card showed it, where a project's or
     /// a repository's setting keeps the merge with its owner (#4620): the boss makes that merge
-    /// for them while the ready head is that one, or its own update of it from the base branch.
-    /// A click without one only releases the pull request from main's hold.
+    /// for them while the ready head is that one. A click without one only releases the pull
+    /// request from main's hold.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub merged_anyway_heads: BTreeMap<String, String>,
     /// Pull request steps whose `.proofkin/` change its owner approved with Merge as owner
@@ -704,18 +704,6 @@ impl RunPauses {
     /// the merge with them (see [`Self::merge_anyway_of`]).
     pub fn merged_anyway_head(&self, id: &str) -> Option<String> {
         self.tx.borrow().merged_anyway_heads.get(id).cloned()
-    }
-
-    /// Has the click for step `id`'s head `from` count for `to`, the boss's update of it from
-    /// the base branch.
-    pub(crate) fn move_merge_anyway(&self, id: &str, from: &str, to: &str) {
-        self.change(|p| match p.merged_anyway_heads.get_mut(id) {
-            Some(head) if head == from => {
-                to.clone_into(head);
-                true
-            }
-            _ => false,
-        });
     }
 
     /// Drops step `id`'s click that was for head `head`, or that named none: whether there was

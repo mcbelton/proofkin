@@ -6812,6 +6812,36 @@ mod tests {
         assert!(said.is_empty(), "{said:?}");
     }
 
+    /// #4620: a draft whose work may be in a repository that isn't known now, that of a squad's
+    /// member that is away, gets no `delegate: off` or `merge=owner`, which would stay once the
+    /// member is back. The check still says that the owner signs off and merges now.
+    #[tokio::test]
+    async fn a_draft_keeps_nothing_with_the_owner_only_because_a_repository_isnt_known() {
+        let (mut f, profile) = two_repos();
+        set_repo(&profile, setting(true));
+        let members = ["alice", "away"].map(str::to_owned).to_vec();
+        f.available.squads.set("team", members).unwrap();
+        let written = "claim: C-1 Empty lines are kept\n\
+                       fix #team:app Fix the parser\n\
+                       ok after fix approve @me claims=C-1 Are empty lines kept?\n\
+                       ship after ok pr #team:app Keep empty lines";
+        let request = goal("Keep empty lines");
+        let (plan, said, _) = drafted_as(written, &request, &f.available).await;
+        assert_eq!(plan, written);
+        let waits = ["The owner signs off", "The owner merges"].map(|who| {
+            let why = "the repository's setting couldn't be read, as it isn't known which \
+                       repository this is.";
+            (format!("{who}: {why}"), false)
+        });
+        assert_eq!(said, BTreeMap::from(waits));
+
+        // Known work in the repository that keeps them still gets both.
+        let known = written.replace("#team:app", "#team:web");
+        let (plan, _, _) = drafted_as(&known, &request, &f.available).await;
+        let kept = known.replace("pr #team:web", "pr #team:web merge=owner");
+        assert_eq!(plan, format!("delegate: off\n{kept}"));
+    }
+
     /// #4620: with no setting of the project or a repository, the draft and its prompt are as
     /// they were, also when the boss's own setting leaves merges and sign-offs to the owner.
     #[tokio::test]

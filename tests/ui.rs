@@ -13745,6 +13745,12 @@ async fn a_repository_that_keeps_sign_offs_leaves_those_of_plans_in_no_project_t
     let approval = delegated_handoff(&page, why).await;
     assert!(model.prompts.lock().unwrap().is_empty());
     answer_signoff(&page, &approval, false).await;
+    // Finished work there too, by what the worker's evidence says.
+    let finished = "impl @worker:app build it\nok after impl approve @me Fine?";
+    submit_review_plan(&page, finished).await;
+    let approval = delegated_handoff(&page, why).await;
+    assert!(model.prompts.lock().unwrap().is_empty());
+    answer_signoff(&page, &approval, false).await;
 
     change_keeps(&profile, "github.com/acme/web", sign_offs_kept(false)).unwrap();
     change_keeps(&profile, "github.com/acme/api", sign_offs_kept(true)).unwrap();

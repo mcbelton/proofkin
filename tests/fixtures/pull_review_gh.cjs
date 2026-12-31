@@ -620,6 +620,11 @@ if (args.includes("repos/acme/app/pulls/7/update-branch")) {
     record({ op: "BossUpdateBranch", variables: { head: expected, base: main, gone: true } });
     refuse("Head ref does not exist");
   }
+  // With `state.pushBeforeUpdate`, someone pushes that commit as the boss asks (#4620).
+  if (state.pushBeforeUpdate && !prior.some((c) => c.op === "BossUpdateBranch")) {
+    execFileSync("git", ["--git-dir", state.origin, "update-ref", `refs/heads/${state.branch}`,
+      state.pushBeforeUpdate]);
+  }
   if (expected !== head()) {
     record({ op: "BossUpdateBranch", variables: { head: expected, base: main, moved: true } });
     refuse("expected head sha didn't match current head ref.");
