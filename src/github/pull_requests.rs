@@ -2,6 +2,7 @@
 //! before it merges it, the merge, and opening pull requests.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::pulls::body::{Current, HeadChecks, Host, Update};
@@ -1095,11 +1096,7 @@ impl GithubCredentials {
             return Ok(MergeStart::Queued);
         }
         if needs.merge_queue {
-            if !still_may() {
-                return Ok(MergeStart::Kept);
-            }
-            may(MergeWrite::Queue)?;
-            return self.enqueue_plan_pull(id, ready).await;
+            return self.enqueue_plan_pull(id, ready, still_may, may).await;
         }
         let Some(method) = rules.method() else {
             bail!(
@@ -1254,18 +1251,38 @@ impl GithubCredentials {
     }
 
     /// Adds pull request `id` to its base branch's merge queue at its ready head (#2496).
-    /// GitHub's refusal is a [`MergeRefusal`].
-    async fn enqueue_plan_pull(&self, id: &str, ready: &ReadyPullRequest) -> Result<MergeStart> {
+    /// GitHub's refusal is a [`MergeRefusal`]. It asks `still_may`, then `may`, once it has each
+    /// token it tries, right before the request (see [`Self::merge_plan_pull`]).
+    async fn enqueue_plan_pull(
+        &self,
+        id: &str,
+        ready: &ReadyPullRequest,
+        still_may: StillMay<'_>,
+        may: &MayMerge<'_>,
+    ) -> Result<MergeStart> {
+        let kept = AtomicBool::new(false);
+        let allowed = || {
+            if !still_may() {
+                kept.store(true, Ordering::Relaxed);
+                bail!("its owner merges it");
+            }
+            may(MergeWrite::Queue)
+        };
         let reply = GhApi::new(self.clone())
-            .graphql(
+            .graphql_if(
                 "mutation EnqueuePullRequest($id: ID!, $head: GitObjectID!) {
                     enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) {
                         mergeQueueEntry { position }
                     }
                 }",
-                serde_json::json!({ "id": id, "head": ready.head }),
+                &serde_json::json!({ "id": id, "head": ready.head }),
+                &allowed,
             )
-            .await?;
+            .await;
+        if kept.into_inner() {
+            return Ok(MergeStart::Kept);
+        }
+        let reply = reply?;
         if let Some(error) = reply.errors.first() {
             return Err(MergeRefusal::new(error.message.clone()).into());
         }

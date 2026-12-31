@@ -13655,14 +13655,18 @@ async fn answer_signoff(page: &ChatPage, approval: &str, approved: bool) {
 const SHOP_KEEPS: &str = "The owner signs off: project shop keeps sign-offs with the owner.";
 
 /// A project that keeps its sign-offs (#4620) leaves its plans' to the owner with delegation
-/// on, also once delegation is turned off and on; a plan outside it is delegated.
+/// on, also once delegation is turned off and on, until it no longer keeps them; a plan outside
+/// it is delegated.
 #[tokio::test]
 async fn a_project_that_keeps_sign_offs_leaves_them_to_the_owner_and_others_are_delegated() {
     let home = tempfile::tempdir().unwrap();
     let profile = signoff_profile(home.path());
     profile.set_delegate_signoffs(true).unwrap();
     shop_keeps_sign_offs(&profile, true);
-    let model = Arc::new(SignoffReviewer::new([Ok("APPROVE\nOutside the project.")]));
+    let model = Arc::new(SignoffReviewer::new([
+        Ok("APPROVE\nOutside the project."),
+        Ok("APPROVE\nThe project no longer keeps it."),
+    ]));
     let (page, server) =
         signoff_page_with_executor(profile.clone(), None, Some(model.clone())).await;
     submit_review_plan(&page, "project: shop\nok approve @me Review it").await;
@@ -13679,8 +13683,10 @@ async fn a_project_that_keeps_sign_offs_leaves_them_to_the_owner_and_others_are_
     assert_eq!(model.prompts.lock().unwrap().len(), 1);
     assert_eq!(delegated_handoff(&page, SHOP_KEEPS).await, approval);
     assert_eq!(page.agent.approvals().len(), 1);
-    answer_signoff(&page, &approval, true).await;
+    // Once the project no longer keeps it, the boss answers the one that waits.
+    shop_keeps_sign_offs(&profile, false);
     runs_listed(page.port, &page.token, 2).await;
+    assert_eq!(model.prompts.lock().unwrap().len(), 2);
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
 }

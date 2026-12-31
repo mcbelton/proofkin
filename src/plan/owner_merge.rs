@@ -38,7 +38,8 @@ impl MergeAsk {
 
     /// Who merges `step`'s pull request of `repo` by the settings as saved now. A Merge anyway
     /// made before one of them kept the merge with its owner is dropped, and one made since goes
-    /// no further once none does: neither says anything about a setting made after it.
+    /// no further once none that it overrides does, whoever merges then: neither says anything
+    /// about a setting made after it.
     pub(super) fn settle(
         plan: &Plan,
         step: &Step,
@@ -49,7 +50,7 @@ impl MergeAsk {
         let ruling = Self::of(plan, step, pauses).in_repo(repo).read(profile);
         if ruling.kept_by_place {
             pauses.drop_merge_anyway(&step.id, None);
-        } else if ruling.decision.who == Who::Boss {
+        } else {
             pauses.unbind_merge_anyway(&step.id);
         }
         ruling
@@ -273,6 +274,51 @@ mod tests {
             patch: patch.map(str::to_owned),
             ..ChangedFile::default()
         }
+    }
+
+    /// Issue #4620: a Merge anyway on a merge its project keeps is no longer for that merge once
+    /// the project lets it go, also while the boss leaves every merge to its owner: the project
+    /// keeping merges again doesn't revive it.
+    #[test]
+    fn a_merge_anyway_ends_with_the_setting_it_overrides_whoever_merges_then() {
+        use crate::owner_keeps::{KeepsChange, MergeKept};
+        use crate::project::{Project, ProjectStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(dir.path(), "boss").unwrap();
+        profile.config.plan_merge = PlanMerge::Auto;
+        profile.save().unwrap();
+        let shop = |merge| {
+            let shop = Project::new("shop", &["acme/web".to_owned()], &[], None).unwrap();
+            let change = KeepsChange {
+                merge: Some(merge),
+                delegate: None,
+            };
+            ProjectStore::update(&profile.projects_path(), |store| {
+                Ok(store.replace(shop, change))
+            })
+            .unwrap();
+        };
+        let plan = Plan::parse("project: shop\nimpl @w:app Build\nship after impl pr @w:app Ship")
+            .unwrap();
+        let step = &plan.steps[1];
+        let pauses = RunPauses::default();
+        let settle = |profile: &Profile| MergeAsk::settle(&plan, step, &pauses, None, profile);
+
+        shop(MergeKept::Owner);
+        pauses.merge_anyway_of("ship", 3, "h1");
+        assert!(settle(&profile).boss_may);
+        let mut left = profile.clone();
+        left.config.plan_merge = PlanMerge::Owner;
+        left.save().unwrap();
+        shop(MergeKept::Default);
+        assert!(!settle(&left).boss_may);
+        assert_eq!(pauses.merged_anyway_head("ship"), None);
+
+        profile.save().unwrap();
+        shop(MergeKept::Owner);
+        assert!(!settle(&profile).boss_may);
+        assert_eq!(pauses.merged_anyway("ship"), None);
     }
 
     /// The hash of a `.proofkin/` change stays the same for another head with the same change

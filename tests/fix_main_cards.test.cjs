@@ -220,6 +220,14 @@ async function heldCases() {
     assert.equal(button(card(kept)).textContent, "Merge anyway…");
   }
 
+  // So it is once its card has left the merge queue meanwhile, as for a CI-fix round.
+  await button(card(kept)).on.click();
+  assert.equal(button(card(kept)), undefined);
+  const fixing = structuredClone(kept);
+  for (const gone of ["merge_queue", "main_failing", "ready_pull_request"]) delete fixing.progress[gone];
+  assert.equal(line(card(fixing)), undefined);
+  assert.equal(button(card(kept)).textContent, "Merge anyway…");
+
   // A refusal shows in the agent's words, and Merge anyway… stays.
   answer = async () => {
     throw new Error("pull request #13 was already released to merge anyway");

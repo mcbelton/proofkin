@@ -1238,6 +1238,13 @@ if (boss && state.onBossCall?.op === op) {
   fs.writeFileSync(`${saved}.new`, text);
   fs.renameSync(`${saved}.new`, saved);
 }
+// GitHub refuses the token of the boss's first call of `state.staleToken` (HTTP 401): Proofkin asks
+// gh for the token again, then would make the call once more.
+if (boss && state.staleToken === op && !prior.some((c) => c.op === `Boss${op}`)) {
+  record({ op: `Boss${op}`, variables });
+  fs.writeSync(2, "gh: Bad credentials (HTTP 401)" + String.fromCharCode(10));
+  process.exit(1);
+}
 
 switch (op) {
   case "OpenedFrom":

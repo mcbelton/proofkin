@@ -619,12 +619,12 @@ fn target_repos(
     share_repos(shared)
 }
 
-/// The repository each of `shares` is linked to, or none for one that can't be told; one linked
-/// to no repository is left out.
+/// The repository each of `shares` is linked to, or none for one that can't be told, as when its
+/// agent doesn't say that it read its links; one linked to no repository is left out.
 fn share_repos<'a>(shares: impl IntoIterator<Item = &'a ShareInfo>) -> Vec<Option<StepRepo>> {
     shares
         .into_iter()
-        .filter(|share| share.repo.is_some() || share.repo_unknown)
+        .filter(|share| share.repo.is_some() || !share.links_read)
         .map(|share| linked_repo(share.repo_parts()))
         .collect()
 }
@@ -1037,6 +1037,10 @@ pub(crate) mod tests {
     fn a_plans_work_is_in_every_repository_its_folders_are_linked_to_and_unknown_when_offline() {
         let mut dev = peer("dev", &[("web", "acme/web"), ("notes", "")]);
         dev.shares[1].repo = None;
+        dev.shares[1].links_read = true;
+        let mut old = dev.shares[1].clone();
+        (old.name, old.links_read) = ("old".into(), false);
+        dev.shares.push(old);
         let peers = [dev, peer("ops", &[("web", "ghe.example/acme/web")])];
         let mut squads = SquadStore::default();
         squads
@@ -1084,6 +1088,8 @@ pub(crate) mod tests {
             // Linked to no repository, which is known.
             ("work @dev:notes Add it", vec![]),
             ("work @dev Add it", vec![]),
+            // An older agent doesn't say whether it could read its links.
+            ("work @dev:old Add it", vec![None]),
             // Only a peer that isn't connected could tell.
             ("work @away:web Add it", vec![None]),
             ("work #team:api Add it", vec![None]),

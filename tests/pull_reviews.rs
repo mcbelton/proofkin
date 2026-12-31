@@ -2358,9 +2358,10 @@ impl Fixture {
     /// [`Fixture::unattended_merge_plan`], its run's pauses and origin as `ctx` has them.
     fn unattended_plan_in(&mut self, steps: &[&str], ctx: RunContext) -> MergePlan {
         let profile = self.queue_profile(PlanMergeQueue::Strict);
+        let run = ctx.run_id.clone();
         let mut ctx = RunContext {
             owner_profile: Some(profile),
-            run_id: Some("boss-merge-test".into()),
+            run_id: run.or_else(|| Some("boss-merge-test".into())),
             ..ctx
         };
         ctx.resume.pulls.insert(
@@ -5181,9 +5182,9 @@ fn a_kept_merge_anyway_ends_with_any_new_head_even_the_bosss_own_update() {
 }
 
 /// Issue #4620: the project starts to keep merges with its owner while the boss reads the review
-/// threads, its last look at the pull request before it merges it, or while the merge itself
-/// reads GitHub once more. It asks the setting again after that, and neither merges it nor adds
-/// it to GitHub's merge queue.
+/// threads, its last look at the pull request before it merges it, while the merge itself
+/// reads GitHub once more, or while GitHub refuses the boss's token as it adds it to its merge
+/// queue. It asks the setting again after that, and neither merges it nor adds it to that queue.
 #[test]
 fn a_setting_made_during_the_last_check_before_a_merge_keeps_it_with_the_owner() {
     with_fake_gh(
@@ -5194,6 +5195,7 @@ fn a_setting_made_during_the_last_check_before_a_merge_keeps_it_with_the_owner()
                 ("ReopenedReviewThreads", false, true),
                 ("PlanPullMerge", false, false),
                 ("PlanPullMerge", true, true),
+                ("EnqueuePullRequest", true, true),
             ] {
                 let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
                 let profile = f.queue_profile(PlanMergeQueue::Strict);
@@ -5202,6 +5204,9 @@ fn a_setting_made_during_the_last_check_before_a_merge_keeps_it_with_the_owner()
                 let kept = fs::read_to_string(&path).unwrap();
                 project_merges(&profile, "shop", MergeKept::Default);
                 f.state["onBossCall"] = json!({"op": op, "path": path, "text": kept});
+                if op == "EnqueuePullRequest" {
+                    f.state["staleToken"] = json!(op);
+                }
                 if by_queue {
                     f.state["rules"] = json!([{"type": "merge_queue", "parameters": {}}]);
                 }
@@ -5249,8 +5254,17 @@ fn a_setting_made_in_githubs_merge_queue_takes_the_pull_request_out_of_it() {
                      it out for you (the queue is locked)",
                 )
                 .await;
-                // Who merges it says so too, though the boss still follows it in the queue.
+                // Who merges it says so too, though the boss still follows it in the queue, and
+                // follows the setting while the queue's words stay the same.
                 assert_eq!(run.merge_by()["why"], SHOP_KEEPS);
+                let kept = fs::read_to_string(profile.projects_path()).unwrap();
+                fs::write(profile.projects_path(), "{").unwrap();
+                wait_for("the card to say that the setting can't be read", || {
+                    let why = run.merge_by()["why"].to_string();
+                    why.contains("project shop's setting couldn't be read")
+                })
+                .await;
+                fs::write(profile.projects_path(), kept).unwrap();
                 f.state["dequeueRefusal"] = Value::Null;
                 f.save();
                 run.shows("ready for you to merge", None).await;
@@ -5378,15 +5392,16 @@ fn a_batch_leaves_no_kept_pull_request_in_githubs_merge_queue() {
 }
 
 /// Issue #4620: the boss restarts while the pull request is in GitHub's merge queue, and doesn't
-/// follow it there again, as its merge was interrupted. Once its repository keeps merges with
-/// its owner, the boss takes it out; while GitHub refuses, its card says that the queue will
-/// still merge it.
+/// follow it there again, as its merge was interrupted, or its run stopped and was resumed as
+/// another. Once its repository keeps merges with its owner, the boss takes it out, though its
+/// checks block it by then; while GitHub refuses, its card says that the queue will still merge
+/// it.
 #[test]
 fn a_restart_leaves_no_kept_pull_request_in_githubs_merge_queue() {
     with_fake_gh(
         "a_restart_leaves_no_kept_pull_request_in_githubs_merge_queue",
         async |gh| {
-            for unattended in [false, true] {
+            for (unattended, resumed) in [(false, false), (true, false), (true, true)] {
                 let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
                 f.state["rules"] = json!([{"type": "merge_queue", "parameters": {}}]);
                 f.state["dequeueRefusal"] = json!("the queue is locked");
@@ -5401,6 +5416,7 @@ fn a_restart_leaves_no_kept_pull_request_in_githubs_merge_queue() {
                     };
                     if let Some(sent) = sent {
                         ctx.resume.sent.insert("ship".into(), sent);
+                        ctx.run_id = resumed.then(|| "resumed-merge-test".into());
                     }
                     if unattended {
                         return f.unattended_plan_in(&[SHIP], ctx);
@@ -5423,6 +5439,10 @@ fn a_restart_leaves_no_kept_pull_request_in_githubs_merge_queue() {
                 run.says("the boss's previous merge attempt was interrupted")
                     .await;
                 assert!(f.calls("BossDequeuePullRequest").is_empty());
+                if unattended {
+                    f.state["mergeStateStatus"] = json!("BLOCKED");
+                    f.save();
+                }
 
                 let owner = merge_kept(MergeKept::Owner);
                 change_keeps(&profile, "github.com/acme/app", owner).unwrap();

@@ -48,10 +48,6 @@ const CHECKING_FOR: Duration = Duration::from_secs(2 * 60);
 /// How long the queues keep the pull request found to break a batch or train (see [`Broke`]).
 const BROKE_FOR: Duration = Duration::from_secs(60 * 60);
 
-/// How long the queues keep that the boss added a pull request to GitHub's merge queue (see
-/// [`OnGithub`]).
-const ON_GITHUB_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
 /// What a queued pull request waits for besides its turn (#3041), as its plan last saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -385,9 +381,10 @@ pub struct Checked {
     pub at: u64,
 }
 
-/// A ready pull request the boss added to GitHub's merge queue, and the head it added (#4620):
-/// its plan takes it out once a setting keeps its merge with its owner, though a batch added it
-/// or this agent restarted since.
+/// A ready pull request the boss added to GitHub's merge queue, or is about to, and the head it
+/// added (#4620): its plan takes it out once a setting keeps its merge with its owner, though a
+/// batch added it, this agent restarted or its run was resumed since. It is kept until GitHub says
+/// that the pull request left the queue, merged or closed, however long that takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnGithub {
     pub run: String,
@@ -855,6 +852,25 @@ impl Queues {
             .retain(|on| !(on.run == run && on.step == step && on.head == head));
     }
 
+    /// Records that the step's pull request merged or closed, which ended the step: none of its
+    /// heads is in GitHub's merge queue.
+    pub fn ended_on_github(&mut self, run: &str, step: &str) {
+        self.on_github
+            .retain(|on| !(on.run == run && on.step == step));
+    }
+
+    /// Gives pull request `number` of the repository `repo` (its key), which `step` of `run` took
+    /// over from another run, to that step where the boss added it to GitHub's merge queue for the
+    /// other run.
+    pub fn adopt_on_github(&mut self, repo: &str, number: u64, run: &str, step: &str) {
+        for on in &mut self.on_github {
+            if on.repo == repo && on.number == number {
+                run.clone_into(&mut on.run);
+                step.clone_into(&mut on.step);
+            }
+        }
+    }
+
     /// Takes the steps' pull requests out of their queues.
     pub fn leave(&mut self, run: &str, steps: &[&str]) {
         self.entries
@@ -1036,8 +1052,6 @@ impl Queues {
         self.batches.retain(|batch| fresh(batch.seen, now));
         self.outcomes.retain(|outcome| fresh(outcome.seen, now));
         self.broke.retain(|broke| within(broke.at, now, BROKE_FOR));
-        self.on_github
-            .retain(|on| within(on.at, now, ON_GITHUB_FOR));
         self.checked.retain(|checked| {
             let holds = if checked.checking {
                 CHECKING_FOR
@@ -1700,6 +1714,34 @@ mod tests {
             keep_batch(&path, &train, Stage::Testing).unwrap(),
             Err("#5 waits for more than CI on its head".to_owned())
         );
+    }
+
+    /// Issue #4620: the queues keep that a pull request is in GitHub's merge queue for as long as
+    /// GitHub doesn't say that it left, also for the run that takes it over from a stopped one.
+    #[test]
+    fn a_pull_request_in_githubs_merge_queue_is_kept_until_it_ends_and_follows_a_resumed_run() {
+        let mut queues = Queues::default();
+        let long_ago = now_ms() - 30 * 24 * 60 * 60 * 1000;
+        for (number, step) in [(5, "a"), (9, "b")] {
+            queues.added_to_github(OnGithub {
+                run: "stopped".into(),
+                step: step.into(),
+                repo: APP.into(),
+                slug: "acme/app".into(),
+                number,
+                url: format!("https://github.com/acme/app/pull/{number}"),
+                head: "h".into(),
+                at: long_ago,
+            });
+        }
+        queues.drop_stale(now_ms());
+        queues.adopt_on_github(APP, 5, "resumed", "ship");
+        assert!(queues.on_github("stopped", "a").is_none());
+        assert_eq!(queues.on_github("resumed", "ship").unwrap().number, 5);
+        assert_eq!(queues.on_github("stopped", "b").unwrap().number, 9);
+        queues.ended_on_github("resumed", "ship");
+        assert!(queues.on_github("resumed", "ship").is_none());
+        assert_eq!(queues.on_github.len(), 1);
     }
 
     /// Issue #4620: one the boss merges only by its owner's Merge anyway takes its turn alone,

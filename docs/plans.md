@@ -3613,8 +3613,9 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
   `delegate: off`, and so do the review comments a worker declined on its pull requests. The
   sign-off's card says which setting keeps it, or that one couldn't be read. A release bump's
   sign-off waits too. The boss reads the settings when it asks for a sign-off, when delegated
-  sign-offs are turned on, and again before it signs, and before each answer to a declined
-  comment.
+  sign-offs are turned on, every few seconds while a setting keeps the sign-off with you, and
+  again before it signs, and before each answer to a declined comment. Once nothing keeps one
+  that waits, the boss answers it as it would have.
 - A step works in the repository that the connected peers have linked to its folder, and a
   finished one worked in the repository its evidence names: the one its folder was linked to when
   the work started, even if the folder is linked to another now. A step that isn't finished
@@ -3622,7 +3623,8 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
   fallback. The boss can't tell which one that is when a finished step's evidence doesn't say, as
   from a peer of an older release. Nor can it, for a step that isn't finished, while a member of
   its squad or fallback isn't connected (for `#any`, any peer on the allowlist), while no
-  connected peer shares the folder, or while the peer can't read its own repository links. While
+  connected peer shares the folder, or while the peer can't read its own repository links or, on
+  an older release, names no repository for the folder. While
   any repository's setting keeps sign-offs with you, the sign-off then waits for you: that
   repository may be this one. A setting that keeps only merges doesn't hold it.
   A pinned step without `or #squad` counts only its own peer until it finishes.

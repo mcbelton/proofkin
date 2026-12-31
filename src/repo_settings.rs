@@ -306,7 +306,7 @@ struct KeptRepo {
 /// their owner. The boss's setting holds for one that isn't in it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoKeeps {
-    #[serde(default)]
+    // Required: a file without it can't be read as one that keeps nothing.
     repos: Vec<KeptRepo>,
 }
 
@@ -679,15 +679,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let profile = profile(dir.path());
         let path = RepoKeeps::path(&profile.dir);
-        std::fs::write(&path, "{\"repos\": [").unwrap();
-        let change = KeepsChange {
-            merge: Some(MergeKept::Default),
-            delegate: None,
-        };
-        assert!(change_keeps(&profile, "acme/web", change).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"repos\": [");
-        let shown = describe_keeps(&profile, &repo("github.com", "acme/web"));
-        assert_eq!(shown, UNREADABLE);
+        // One without `repos` isn't one that keeps nothing.
+        for damaged in ["{\"repos\": [", "{\"repositories\": []}", "{}"] {
+            std::fs::write(&path, damaged).unwrap();
+            let change = KeepsChange {
+                merge: Some(MergeKept::Default),
+                delegate: None,
+            };
+            assert!(change_keeps(&profile, "acme/web", change).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+            let shown = describe_keeps(&profile, &repo("github.com", "acme/web"));
+            assert_eq!(shown, UNREADABLE);
+        }
     }
 
     #[test]

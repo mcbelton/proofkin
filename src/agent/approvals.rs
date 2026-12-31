@@ -62,6 +62,9 @@ pub struct ApprovalInfo {
 /// A local sign-off's snapshot of the earlier work it covers, in plan order.
 pub(crate) type ApprovalSteps = Arc<[(String, crate::plan::StepState)]>;
 
+/// How often a sign-off that a setting keeps with its owner reads whether it still does (#4620).
+const KEPT_REREAD: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// How a person answers an approval request (see [`Agent::answer`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -336,25 +339,27 @@ impl Agent {
         let reply = self.await_reply(target, task_id, rx);
         if let (Some(id), Some(steps), Some(review)) = (local, steps, review) {
             if let Some(bump) = &review.release_bump {
-                if let Some(why) = self.kept_for_owner(&review, &steps) {
-                    self.set_approval_review_reason(id, Some(why));
-                    return reply.await;
-                }
-                let result = if review.interrupted {
-                    Err(anyhow!("the sign-off was superseded before the restart"))
-                } else {
-                    bump.check(self, &steps, &review.profile).await
+                tokio::pin!(reply);
+                let result = loop {
+                    if let Some(answer) = self
+                        .while_kept_for_owner(id, &review, &steps, reply.as_mut())
+                        .await
+                    {
+                        return answer;
+                    }
+                    if review.interrupted {
+                        break Err(anyhow!("the sign-off was superseded before the restart"));
+                    }
+                    let checked = bump.check(self, &steps, &review.profile).await;
+                    // The check may have fetched from the host: the settings as saved now decide.
+                    if checked.is_err() || self.kept_for_owner(&review, &steps).is_none() {
+                        break checked;
+                    }
                 };
                 let log = AuditLog::new(review.profile.audit_path());
                 let entry = bump.audit(self, task_id, ask, &review.origin, &steps, &result);
                 let decision = match result {
                     Ok(note) => {
-                        // The check may have fetched from the host: the settings as saved now
-                        // decide.
-                        if let Some(why) = self.kept_for_owner(&review, &steps) {
-                            self.set_approval_review_reason(id, Some(why));
-                            return reply.await;
-                        }
                         self.answer_as(
                             id,
                             Answer::Approve,
@@ -393,23 +398,40 @@ impl Agent {
         let mut setting = self.inner.delegate_signoffs.lock().unwrap().subscribe();
         let mut just_asked = true;
         loop {
+            let first = std::mem::take(&mut just_asked);
+            let was_kept = self.kept_for_owner(review, steps).is_some();
+            if let Some(answer) = self
+                .while_kept_for_owner(id, review, steps, reply.as_mut())
+                .await
+            {
+                return answer;
+            }
             match self.reload_delegate_setting(&review.profile) {
                 Ok((profile, observed)) => {
                     setting = observed;
-                    if let Some(why) = self.kept_for_owner(review, steps) {
-                        self.set_approval_review_reason(id, Some(why));
-                    } else if profile.config.delegate_signoffs {
+                    if profile.config.delegate_signoffs {
                         tokio::select! {
                             biased;
                             result = &mut reply => return result,
                             result = self.review_approval(id, review, ask, steps, profile) => {
                                 match result {
                                     Ok(()) => return reply.await,
-                                    Err(error) => self.approval_review_failed(id, review, &error),
+                                    Err(error) => {
+                                        self.approval_review_failed(id, review, &error);
+                                        // Reviewed again once a setting made meanwhile is gone.
+                                        if self.kept_for_owner(review, steps).is_some() {
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    } else if just_asked {
+                    } else if was_kept {
+                        self.set_approval_review_reason(
+                            id,
+                            Some("delegated sign-offs are off".to_owned()),
+                        );
+                    } else if first {
                         self.set_approval_review_reason(
                             id,
                             Some("delegated sign-offs were off when this was asked".to_owned()),
@@ -418,7 +440,6 @@ impl Agent {
                 }
                 Err(error) => self.approval_review_failed(id, review, &error),
             }
-            just_asked = false;
             // An answer ends this wait; withdrawing the request drops both futures.
             tokio::select! {
                 biased;
@@ -467,7 +488,8 @@ impl Agent {
     /// Why the sign-off stays with its owner by the settings as saved now (#4620): its
     /// project's or a repository's, or one that can't be read. None when nothing keeps it, or
     /// only the boss's own setting, which the owner can turn on while it waits. `steps` is the
-    /// finished work the sign-off covers.
+    /// finished work the sign-off covers: the run's other finished steps count too, each in the
+    /// repository it ran in.
     fn kept_for_owner(
         &self,
         review: &crate::signoff::Review,
@@ -475,13 +497,36 @@ impl Agent {
     ) -> Option<String> {
         let (profile, plan) = (&review.profile, &review.plan);
         let squads = crate::plan::SquadStore::load(&profile.squads_path()).ok();
-        let settings = Settings::of_sign_offs(profile, plan, steps, &self.peers(), squads.as_ref());
+        let finished = review.finished.lock().unwrap().clone();
+        let done: Vec<_> = steps.iter().chain(finished.iter()).cloned().collect();
+        let settings = Settings::of_sign_offs(profile, plan, &done, &self.peers(), squads.as_ref());
         let decision = who_signs_off(&settings, plan, &review.step);
         let only_off = decision.from == SetBy::Boss
             && profile
                 .reload()
                 .is_ok_and(|boss| !boss.config.delegate_signoffs);
         (decision.who == Who::Owner && !only_off).then_some(decision.why)
+    }
+
+    /// Shows why approval `id` stays with its owner (see [`Self::kept_for_owner`]) for as long
+    /// as it does, rereading the settings and the connected peers every [`KEPT_REREAD`]. Its
+    /// `reply` if that comes first, none once nothing keeps it.
+    async fn while_kept_for_owner(
+        &self,
+        id: u64,
+        review: &crate::signoff::Review,
+        steps: &ApprovalSteps,
+        mut reply: std::pin::Pin<&mut impl Future<Output = Result<Delivered>>>,
+    ) -> Option<Result<Delivered>> {
+        while let Some(why) = self.kept_for_owner(review, steps) {
+            self.set_approval_review_reason(id, Some(why));
+            tokio::select! {
+                biased;
+                answer = &mut reply => return Some(answer),
+                () = tokio::time::sleep(KEPT_REREAD) => {}
+            }
+        }
+        None
     }
 
     pub(crate) fn review_executor(&self) -> Option<&dyn Executor> {

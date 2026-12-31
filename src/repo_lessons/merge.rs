@@ -53,7 +53,7 @@ use super::{
     git_stdout, has_commit, lf_bytes, line, scope, takeover,
 };
 use crate::Profile;
-use crate::github::{MergeStart, Repo};
+use crate::github::{MergeRefusal, MergeStart, Repo};
 use crate::project::StepRepo;
 use crate::worktree::Worktree;
 
@@ -289,7 +289,8 @@ pub struct Following {
     /// The head whose merge its owner approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved: Option<String>,
-    /// The head the boss last added to GitHub's merge queue (#4620).
+    /// The head the boss last added to GitHub's merge queue, or asked GitHub to merge, which may
+    /// have added it there (#4620).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued: Option<String>,
     /// What the boss last told of it, so that it tells each once.
@@ -1609,6 +1610,12 @@ impl Follow<'_> {
         let (repo, pull) = (self.repo, self.pull);
         self.ready_waiting("merging")?;
         let still_may = || self.approved(head) || self.kept().is_none();
+        // Recorded first: GitHub's merge queue may take it though the boss stops before it
+        // records the answer (#4620).
+        let before = self
+            .following(|following| following.queued.replace(head.to_owned()))?
+            .flatten();
+        let not_queued = || self.following(|following| following.queued = before.clone());
         match self.github.merge(repo, pull, id, head, &still_may).await {
             Ok(MergeStart::Merged) => {}
             Ok(MergeStart::Queued) => {
@@ -1621,6 +1628,7 @@ impl Follow<'_> {
                 return Ok(Followed::default());
             }
             Ok(MergeStart::Kept) => {
+                not_queued()?;
                 let Some(because) = self.kept() else {
                     self.ready_waiting(RECHECK)?;
                     return Ok(Followed::default());
@@ -1628,6 +1636,11 @@ impl Follow<'_> {
                 return self.ask(head, Some(&because), passed);
             }
             Err(error) => {
+                // Without a clear answer, the queue may have taken it.
+                let refused = error.downcast_ref::<MergeRefusal>();
+                if refused.is_some_and(|refused| refused.passes().is_none()) {
+                    not_queued()?;
+                }
                 self.ready_waiting(
                     "merge not confirmed: waiting for the boss to check GitHub again",
                 )?;
@@ -2860,9 +2873,17 @@ mod tests {
         let said = tend(&g, &github, MergeMode::Auto, now + GRACE).await;
         assert_eq!(said, std::slice::from_ref(&asks));
         assert!(asked_of_queue().is_empty());
+        assert_eq!(open_pull(&g).unwrap().following.queued, None);
 
         keeps(MergeKept::Default);
         *github.queues.lock().unwrap() = true;
+        // The boss has recorded the head by the time it asks GitHub.
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (profile, repo, seen) = (g.profile.clone(), g.repo.clone(), recorded.clone());
+        *github.in_merge.lock().unwrap() = Some(Box::new(move || {
+            let pull = Store::read(&profile.dir, &repo).unwrap().pull;
+            *seen.lock().unwrap() = pull.unwrap().following.queued;
+        }));
         assert!(
             tend(&g, &github, MergeMode::Auto, now + 2 * GRACE)
                 .await
@@ -2871,6 +2892,7 @@ mod tests {
         assert_eq!(asked_of_queue(), ["queued #31"]);
         let head = open_pull(&g).unwrap().following.queued;
         assert!(head.is_some());
+        assert_eq!(*recorded.lock().unwrap(), head);
 
         keeps(MergeKept::Owner);
         *github.stuck.lock().unwrap() = Some("the queue is locked");

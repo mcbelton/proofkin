@@ -62,11 +62,17 @@ const DECLINE_DECISIONS: &str = "The owner decided these, each on its date and w
     asks for what one rules out doesn't hold. Don't quote them in a reason: the reasons are \
     posted on GitHub.";
 
+/// A run's finished steps, which it keeps current while its sign-offs wait.
+pub(crate) type FinishedSteps = std::sync::Arc<std::sync::Mutex<ApprovalSteps>>;
+
 pub(crate) struct Review {
     pub(crate) profile: Profile,
     /// The plan and its sign-off step, to ask who signs it off (see [`crate::owner_keeps`]).
     pub(crate) plan: Plan,
     pub(crate) step: Step,
+    /// The run's finished steps as of now, also those the sign-off doesn't cover, for the
+    /// repositories they ran in.
+    pub(crate) finished: FinishedSteps,
     pub(crate) release_bump: Option<crate::plan::ReleaseBump>,
     pub(crate) origin: String,
     pub(crate) criteria: String,
@@ -1358,6 +1364,7 @@ mod tests {
             profile: profile.clone(),
             step: plan.steps[0].clone(),
             plan,
+            finished: FinishedSteps::default(),
             release_bump: None,
             origin: "step build of run test".into(),
             criteria: "Review it".into(),
@@ -1439,6 +1446,7 @@ mod tests {
             profile: profile.clone(),
             step: plan.steps[0].clone(),
             plan,
+            finished: FinishedSteps::default(),
             release_bump: None,
             origin: "step ok of run test".into(),
             criteria: "Review it".into(),
@@ -1548,6 +1556,7 @@ mod tests {
             profile: profile.clone(),
             step: plan.steps[0].clone(),
             plan,
+            finished: FinishedSteps::default(),
             release_bump: None,
             origin: "Delegated sign-off ok of run test".into(),
             criteria: "Run the 200-run loops on Linux and Windows.".into(),

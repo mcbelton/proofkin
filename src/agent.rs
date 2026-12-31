@@ -3083,7 +3083,7 @@ impl Inner {
         let share_tools = self.share_tools.lock().unwrap();
         let repo_checks = self.repo_checks.lock().unwrap();
         for share in &mut shares {
-            share.repo_unknown = unread;
+            share.links_read = !unread;
             share.toolchain = toolchains.get(&share.name).cloned();
             share.tools = share_tools.get(&share.name).cloned().unwrap_or_default();
             share.github_check = repo_checks

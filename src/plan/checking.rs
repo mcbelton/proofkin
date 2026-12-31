@@ -2686,7 +2686,7 @@ mod tests {
             name: name.into(),
             access,
             repo: None,
-            repo_unknown: false,
+            links_read: true,
             checks: checks.iter().map(|c| (*c).to_owned()).collect(),
             worktrees,
             cargo_lock: false,
@@ -4232,7 +4232,7 @@ ship after build pr #any:app",
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
                 repo: None,
-                repo_unknown: false,
+                links_read: true,
                 checks: Vec::new(),
                 worktrees: false,
                 cargo_lock: false,
@@ -4335,7 +4335,7 @@ ship after build pr #any:app",
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
                 repo: None,
-                repo_unknown: false,
+                links_read: true,
                 checks: Vec::new(),
                 worktrees: false,
                 cargo_lock: false,
@@ -4490,7 +4490,7 @@ ship after build pr #any:app",
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
                 repo: None,
-                repo_unknown: false,
+                links_read: true,
                 checks: Vec::new(),
                 worktrees: false,
                 cargo_lock: false,
@@ -5167,6 +5167,7 @@ ship after build pr #any:app",
         let mut peer = any_peer("w", vec![Provider::Copilot], &["web", "app", "docs"]);
         for share in &mut peer.shares {
             share.pull_requests = true;
+            share.links_read = true;
         }
         peer.shares[0].repo = Some("acme/web".into());
         peer.shares[1].repo = Some("acme/app".into());

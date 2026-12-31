@@ -29,7 +29,7 @@ use serde_json::json;
 
 use super::review::{Diffs, review_pull};
 use super::{BotPull, Github, Handled, Planner, Records, State, Update, clip, now_ms, record};
-use crate::github::{MergeStart, Repo, StillMay};
+use crate::github::{MergeRefusal, MergeStart, Repo, StillMay};
 use crate::profile::{PlanMergeQueue, Profile};
 use crate::project::StepRepo;
 use crate::protocol::ReadyPullRequest;
@@ -90,7 +90,7 @@ fn named(updates: &[Update]) -> String {
 }
 
 /// Why `repo` keeps the merges of its bots' pull requests with its owner (#4620), if it does.
-fn kept_by(profile: &Profile, repo: &Repo) -> Option<String> {
+pub(super) fn kept_by(profile: &Profile, repo: &Repo) -> Option<String> {
     let repo = StepRepo {
         host: Some(repo.host.clone()),
         slug: repo.slug.clone(),
@@ -166,6 +166,46 @@ pub(super) async fn withdraw(
         );
     }
     Ok(true)
+}
+
+/// Records that the boss is about to ask for the merge of `pull` of `repo` at `head`, which may
+/// add it to its base branch's merge queue: [`withdraw`] finds it there though the boss stops
+/// before it records the answer (#4620). Returns what the boss had recorded of it.
+fn intend(
+    profile: &Profile,
+    repo: &Repo,
+    pull: &BotPull,
+    bot: &str,
+    head: &str,
+) -> Result<Option<Handled>> {
+    Records::update(&profile.dir, repo, |records| {
+        let had = records.pulls.get(&pull.number).cloned();
+        let mut handled = had.clone().unwrap_or_else(|| Handled {
+            title: clip(&pull.title, super::MAX_TITLE),
+            url: pull.url.clone(),
+            bot: bot.to_owned(),
+            in_queue: None,
+            state: State::Queued {
+                head: head.to_owned(),
+                at_ms: now_ms(),
+                stays: false,
+            },
+        });
+        handled.in_queue = Some(head.to_owned());
+        records.pulls.insert(pull.number, handled);
+        had
+    })
+}
+
+/// Puts back what the boss `had` recorded of `pull` of `repo` before [`intend`]: the merge queue
+/// didn't take it.
+fn not_queued(profile: &Profile, repo: &Repo, pull: &BotPull, had: Option<Handled>) -> Result<()> {
+    Records::update(&profile.dir, repo, |records| {
+        match had {
+            Some(had) => records.pulls.insert(pull.number, had),
+            None => records.pulls.remove(&pull.number),
+        };
+    })
 }
 
 /// Follows bot pull request `pull` of `repo`, whose CI passes, as `by`, which the boss last
@@ -277,12 +317,21 @@ pub(super) async fn follow(
         return hold(why);
     }
     let still_may = || kept().is_none();
+    let before = intend(profile, repo, pull, bot, &head)?;
     let merged = match merges.merge(repo, pull, &id, &head, &still_may).await {
         Ok(MergeStart::Merged) => true,
         Ok(MergeStart::Queued) => false,
         // Back at the boss's setting already, the next look merges it.
-        Ok(MergeStart::Kept) => return kept().map_or(Ok(()), hold),
+        Ok(MergeStart::Kept) => {
+            not_queued(profile, repo, pull, before)?;
+            return kept().map_or(Ok(()), hold);
+        }
         Err(e) => {
+            // Without a clear answer, the queue may have taken it.
+            if (e.downcast_ref::<MergeRefusal>()).is_some_and(|refused| refused.passes().is_none())
+            {
+                not_queued(profile, repo, pull, before)?;
+            }
             let why = clip(&crate::redact::redact(&format!("{e:#}")).0, 300);
             return hold(format!("its merge was refused: {why}"));
         }

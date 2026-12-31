@@ -1365,6 +1365,17 @@ function mergeAnywayKey(t) {
   return `${t.plan}:${t.step}:${issue}:${by?.who ?? ""}:${ready?.head ?? ""}`;
 }
 
+/** Forgets the releases of plan step `t` that are over: its card, in the merge queue or not, no
+ * longer shows what they were for (another head, issue or setting, or none, #4620). Back at it,
+ * the pull request needs a new one. */
+function forgetMergeAnyways(t) {
+  if (!t.pull_request || t.plan == null || t.for_peer || typeof mergeAnyways === "undefined") return;
+  const key = mergeAnywayKey(t);
+  for (const done of mergeAnyways.done) {
+    if (done !== key && done.startsWith(`${t.plan}:${t.step}:`)) mergeAnyways.done.delete(done);
+  }
+}
+
 /** A ready pull request held while its repository's main is failing (`progress.main_failing`,
  * the issue that says so): Merge anyway… for its owner while its plan runs, or that it was
  * released; none for another pull request. */
@@ -1372,13 +1383,6 @@ function mergeAnywayNode(t, planGoing) {
   const issue = t.progress?.main_failing;
   const pr = t.progress?.pull?.url ?? t.pull?.url;
   const key = mergeAnywayKey(t);
-  // No longer held, or for another head, issue or setting (#4620), its release is over: back at
-  // what it was for, it needs a new one.
-  if (t.pull_request && t.plan != null && !t.for_peer) {
-    for (const done of mergeAnyways.done) {
-      if (done !== key && done.startsWith(`${t.plan}:${t.step}:`)) mergeAnyways.done.delete(done);
-    }
-  }
   if (!issue || !t.pull_request || t.plan == null || t.for_peer || !planGoing || !pr) return null;
   if (mergeAnyways.done.has(key)) {
     return el("span", { class: "muted small merge-anyway-done", text: "Released: it merges once it's ready" });

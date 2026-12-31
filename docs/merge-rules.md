@@ -133,8 +133,10 @@ rules allow:
   merge with its owner, the boss takes the pull request out of the queue and leaves it to them.
   When GitHub doesn't let it, the card says that the queue will still merge it, with why, and
   the boss tries again at its next look. That holds too for one a batch added to the queue, and
-  after the boss restarts, though it no longer follows the pull request there. One the queue
-  merged before that stays recorded as the boss's merge.
+  after the boss restarts or the run is resumed, though it no longer follows the pull request
+  there, and whether or not its checks block it by then: the boss records the pull request before
+  it adds it to the queue, until GitHub says that it left. One the queue merged before that stays
+  recorded as the boss's merge.
 - **Never bypassing.** The boss never asks GitHub to bypass the rules (no `--admin`). GitHub
   may call a pull request clean for an account that could bypass them. So before it merges,
   the boss checks the rules itself: the approvals they require, their conversations resolved

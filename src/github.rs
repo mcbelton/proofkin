@@ -52,11 +52,11 @@ pub(crate) use git::{PUSH_PROGRESS, PushRefused, first_line, no_hooks_path};
 pub use jobs::JobRerun;
 pub(crate) use labeled::{LABELED_CHECKS_WAIT, LabeledChecks};
 pub use proof::{Proof, ProofContext, branch_proof};
-pub use pull_requests::login_ok;
 pub(crate) use pull_requests::{
-    BranchUpdate, CHECKS_FAILED, MergeRefusal, MergeStart, PlanMergeCheck, PullState, QueueState,
-    ReviewPull, StillMay, UnattendedPull, UnattendedSeen, pull_head_author,
+    BranchUpdate, CHECKS_FAILED, MergeRefusal, PlanMergeCheck, PullState, QueueState, ReviewPull,
+    UnattendedPull, UnattendedSeen, pull_head_author,
 };
+pub use pull_requests::{MergeStart, StillMay, login_ok};
 use pull_requests::{full_commit_id, safe_branch};
 pub(crate) use transient::{
     Repeat, Transient, UNREADABLE, http_status, retry_transient, retry_wait, secondary_rate_limit,

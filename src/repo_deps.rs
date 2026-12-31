@@ -827,11 +827,12 @@ pub struct Looked {
 /// One look (see the module's docs), as `by`: for each linked GitHub repository whose owner let
 /// the boss take over its bot pull requests, its open Dependabot and Renovate pull requests. One
 /// in the merge queue whose merges its repository now keeps with its owner leaves it, whatever its
-/// CI and its diff's review say ([`merging::withdraw`]). One that updates a major version, or that it can't read, waits for its owner, which the feed says
-/// once; one whose CI passes is reviewed and merged through `merges` ([`merging::follow`]); one
-/// whose CI fails is taken over ([`take`]), at most [`MAX_DRAFTS`] in a look, and one that
-/// couldn't be is tried again [`RETRY_MS`] later. What it did with the pull requests no longer
-/// open is forgotten.
+/// CI and its diff's review say ([`merging::withdraw`]), also once its owner let the boss take over
+/// none any more. One that updates a major version, or that it can't read, waits for its owner,
+/// which the feed says once; one whose CI passes is reviewed and merged through `merges`
+/// ([`merging::follow`]); one whose CI fails is taken over ([`take`]), at most [`MAX_DRAFTS`] in a
+/// look, and one that couldn't be is tried again [`RETRY_MS`] later. What it did with the pull
+/// requests no longer open is forgotten.
 pub async fn look(
     profile: &Profile,
     host: &dyn BotPulls,
@@ -843,11 +844,21 @@ pub async fn look(
     let repos = RepoStore::load(&profile.repos_path())?;
     let mut drafted = 0;
     for repo in repos.repos.iter().filter(|repo| on_github(repo)) {
-        match deps_on(profile, repo) {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(e) => {
-                looked.problems.push(format!("{}: {e:#}", repo.slug));
+        let on = deps_on(profile, repo).unwrap_or_else(|e| {
+            looked.problems.push(format!("{}: {e:#}", repo.slug));
+            false
+        });
+        // Off, only those it queued before still concern the boss (#4620).
+        if !on {
+            match handled(profile, repo) {
+                Ok(had) if had.values().any(|handled| handled.queued_at().is_some()) => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    looked.problems.push(format!("{}: {e:#}", repo.slug));
+                    continue;
+                }
+            }
+            if merging::kept_by(profile, repo).is_none() {
                 continue;
             }
         }
@@ -887,6 +898,9 @@ pub async fn look(
                         continue;
                     }
                 }
+            }
+            if !on {
+                continue;
             }
             let had = handled.map(|handled| &handled.state);
             if let Verdict::Wait(why) = judge(&pull.title, &pull.body) {
@@ -1200,6 +1214,8 @@ mod tests {
         stuck: Option<&'static str>,
         /// What happens as a merge reads the host, before it merges.
         before_merge: Option<Box<dyn Fn() + Send + Sync>>,
+        /// The merge request gets no answer.
+        silent: bool,
     }
 
     #[async_trait]
@@ -1242,6 +1258,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((pull.number, head.to_owned()));
+            if self.silent {
+                bail!("no answer");
+            }
             Ok(if self.queue {
                 MergeStart::Queued
             } else {
@@ -1825,6 +1844,65 @@ mod tests {
         assert!(matches!(state(), State::Held { .. }));
         assert_eq!(said("waits for you"), 1);
         assert_eq!(*merger.merged.lock().unwrap(), [(40, head)]);
+    }
+
+    /// Issue #4620: the boss has recorded that GitHub's merge queue may hold a bot's pull request
+    /// by the time it asks for its merge, so it takes one out whose merge request got no answer,
+    /// also once its owner turned its bots' pull requests off for the boss.
+    #[tokio::test]
+    async fn a_bot_pull_request_leaves_the_merge_queue_with_no_answer_and_the_setting_off() {
+        use crate::owner_keeps::{KeepsChange, MergeKept};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "alice").unwrap();
+        profile.save().unwrap();
+        let app = repo(root.path(), "app", "acme/app");
+        RepoStore {
+            repos: vec![app.clone()],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        crate::repo_lessons::set_deps(&profile, &app, true, &owner(), "the web UI").unwrap();
+        let title = "Bump lopdf from 0.38.0 to 0.38.1";
+        let host = Host(
+            vec![pull(40, "dependabot", title, Ci::Passing)],
+            BTreeMap::new(),
+        );
+        let head = "a".repeat(40);
+        let bot = ["dependabot[bot]"];
+        let recorded = std::sync::Arc::new(Mutex::new(None));
+        let merger = Merger {
+            diffs: BTreeMap::from([(40, cargo_diff("lopdf", "0.38.0", "0.38.1", &head, &bot))]),
+            queue: true,
+            silent: true,
+            before_merge: Some(Box::new({
+                let (profile, app, recorded) = (profile.clone(), app.clone(), recorded.clone());
+                move || {
+                    let handled = super::handled(&profile, &app).unwrap();
+                    *recorded.lock().unwrap() = handled[&40].queued_at().map(str::to_owned);
+                }
+            })),
+            ..Merger::default()
+        };
+        let boss = Boss::default();
+        look(&profile, &host, &merger, &boss, &owner())
+            .await
+            .unwrap();
+        assert_eq!(*recorded.lock().unwrap(), Some(head.clone()));
+
+        crate::repo_lessons::set_deps(&profile, &app, false, &owner(), "the web UI").unwrap();
+        let change = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: None,
+        };
+        crate::repo_settings::change_keeps(&profile, "github.com/acme/app", change).unwrap();
+        for _ in 0..2 {
+            look(&profile, &host, &merger, &boss, &owner())
+                .await
+                .unwrap();
+        }
+        assert_eq!(*merger.dequeued.lock().unwrap(), [(40, head)]);
+        assert_eq!(merger.merged.lock().unwrap().len(), 1);
     }
 
     /// Issue #4620: a bot's pull request is in GitHub's merge queue, and before its repository

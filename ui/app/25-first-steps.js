@@ -2132,6 +2132,7 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
   if (inLine) node.append(inLine);
   const noChecksTool = checksToolGap(t);
   if (noChecksTool) node.append(checksToolGapNode(noChecksTool));
+  forgetMergeAnyways(t);
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
     // Held while its repository's main is failing (#1879): its owner may merge it anyway.

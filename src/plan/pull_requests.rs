@@ -18,6 +18,7 @@ use crate::llm::Provider;
 use crate::model_refusals::Refusal;
 use crate::project::StepRepo;
 use crate::pulls::body::Section;
+use crate::signoff::FinishedSteps;
 use crate::trust::TrustStore;
 
 /// Earlier results and the work the approval was asked about, in plan order.
@@ -34,6 +35,29 @@ pub(super) fn signoff_steps(
             _ => None,
         })
         .collect()
+}
+
+/// Keeps `finished` to the steps of `plan` that are done in `states`.
+pub(super) fn note_finished(
+    finished: &FinishedSteps,
+    plan: &Plan,
+    states: &BTreeMap<String, StepState>,
+) {
+    let done = || {
+        (plan.steps.iter()).filter_map(|step| match states.get(&step.id) {
+            Some(state @ StepState::Done { .. }) => Some((&step.id, state)),
+            _ => None,
+        })
+    };
+    let mut finished = finished.lock().unwrap();
+    if !done()
+        .map(|(id, _)| id)
+        .eq(finished.iter().map(|(id, _)| id))
+    {
+        *finished = done()
+            .map(|(id, state)| (id.clone(), state.clone()))
+            .collect();
+    }
 }
 
 /// Whether sign-off `step` is one the boss's model may answer when the owner's profile
@@ -60,13 +84,15 @@ pub(crate) fn delegable(
 /// Keeps the review criteria for every eligible sign-off, even when delegation is
 /// off: the boss can take it up later while the same approval request is open. `sent_back`
 /// is what earlier sign-offs of the step were sent back for (see
-/// [`crate::signoff::Review::sent_back`]).
+/// [`crate::signoff::Review::sent_back`]), and `finished` the run's finished steps (see
+/// [`note_finished`]).
 pub(super) fn delegated_review(
     plan: &Plan,
     step: &Step,
     earlier: &std::collections::BTreeSet<String>,
     ctx: &RunContext,
     sent_back: &[String],
+    finished: &FinishedSteps,
 ) -> Option<crate::signoff::Review> {
     let profile = ctx.owner_profile.as_ref()?;
     if !delegable(plan, step, earlier) {
@@ -84,6 +110,7 @@ pub(super) fn delegated_review(
         profile: profile.clone(),
         plan: plan.clone(),
         step: step.clone(),
+        finished: finished.clone(),
         release_bump: ctx
             .release_bump
             .as_ref()
@@ -1689,7 +1716,15 @@ mod tests {
         for (pr, expected) in [("ship after final", true), ("ship after inspect", false)] {
             let plan = Plan::parse(&format!("{work}\n{pr} pr @worker:app")).unwrap();
             let earlier = ancestors(&plan, "ok");
-            let review = delegated_review(&plan, &plan.steps[2], &earlier, &ctx, &[]).unwrap();
+            let review = delegated_review(
+                &plan,
+                &plan.steps[2],
+                &earlier,
+                &ctx,
+                &[],
+                &FinishedSteps::default(),
+            )
+            .unwrap();
             assert_eq!(review.pull_request_ci, expected);
             assert_eq!(review.earlier.len(), 2);
             let build = &review.earlier[0];
