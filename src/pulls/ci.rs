@@ -1181,8 +1181,8 @@ impl CiLog {
 /// saved of each check, for the round's prompt to name: none of a check whose job's log
 /// wasn't available. The checkout's files are the pull request's, so a temp folder there that
 /// is a link, which could lead elsewhere, is refused. So is one where the pull request has
-/// files ([`has_temp_files`]), which the fix's commit would take with CI's: then it changes
-/// nothing there, and without a job's log it saves nothing.
+/// files ([`has_temp_files`]), which CI's could replace and the fix's commit then take: then it
+/// changes nothing there, and without a job's log it saves nothing.
 pub(crate) async fn save_logs(
     checkout: &Path,
     logs: &[(&str, &CiLog)],
@@ -1201,7 +1201,7 @@ pub(crate) async fn save_logs(
         if logs.iter().any(|(_, log)| log.wholes().next().is_some()) {
             bail!(
                 "the pull request has files in {TEMP_DIR}/, so CI's log isn't saved there, \
-                 where the fix's commit would take it"
+                 where the fix's commit could take it"
             );
         }
         return Ok(vec![Vec::new(); logs.len()]);
@@ -1251,7 +1251,7 @@ pub(crate) async fn save_logs(
 
 /// Whether the index of `checkout`, a pull request's checkout, has files in the model's temp
 /// folder ([`TEMP_DIR`]), named in any case, as a file system that ignores case finds them
-/// there. A commit leaves that folder out only while it has none. A folder that isn't a
+/// there. A commit leaves new files there out, but takes changes to those. A folder that isn't a
 /// checkout has none.
 async fn has_temp_files(checkout: &Path) -> Result<bool> {
     if !tokio::fs::try_exists(checkout.join(".git")).await? {
@@ -4541,11 +4541,11 @@ mod tests {
         assert!(!prompt.contains("reproduce the failure"), "{prompt}");
     }
 
-    /// Issue #1657: a fix's commit leaves the model's temp folder out only while the pull
-    /// request has no files there. Where it has some, in any case of the folder's name, a
-    /// CI-fix round saves nothing there and clears nothing: with the job's log it stops, and
-    /// with CI's evidence report standing in for it, it goes on. Where it has none, the fix's
-    /// commit takes nothing the round saved.
+    /// Issue #1657: a fix's commit leaves new files in the model's temp folder out, but takes
+    /// changes to files the pull request has there. Where it has some, in any case of the
+    /// folder's name, a CI-fix round saves nothing there and clears nothing: with the job's log
+    /// it stops, and with CI's evidence report standing in for it, it goes on. Where it has
+    /// none, the fix's commit takes nothing the round saved.
     #[tokio::test]
     async fn a_ci_fix_saves_no_log_where_the_pull_request_has_files_in_its_temp_folder() {
         let git = |dir: &Path, args: &[&str]| {
@@ -4603,7 +4603,7 @@ mod tests {
             assert_eq!(
                 format!("{:#}", saved.unwrap_err()),
                 "the pull request has files in .proofkin-tmp/, so CI's log isn't saved there, \
-                 where the fix's commit would take it"
+                 where the fix's commit could take it"
             );
             assert!(report.save(&wt.path, "test").await.unwrap().is_empty());
             let file = std::fs::read_to_string(wt.path.join(kept)).unwrap();

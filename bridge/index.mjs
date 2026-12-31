@@ -127,9 +127,11 @@ function within(path, folder) {
 
 /**
  * Whether `target`, a resolved path in workspace `root`, is in one of Proofkin's profile folders
- * that the workspace itself isn't in (a worktree in a PROOFKIN_HOME of its own works on its files).
+ * that the workspace itself isn't in (a worktree in a PROOFKIN_HOME of its own works on its files),
+ * or among the long outputs of Copilot sessions.
  */
 function inProfile(root, target) {
+  if (target.toLowerCase().split(sep).includes(PRIVATE_OUTPUTS)) return true;
   return profileFolders().some((folder) => {
     const resolved = real(folder);
     return within(target, resolved) && !within(root, resolved);
@@ -555,6 +557,9 @@ const HOME_SECRETS = [
   ".config/gh", ".git-credentials", ".netrc", ".npmrc", ".pypirc",
 ];
 
+// The folder of Copilot sessions' long tool outputs, as in src/llm/policy.rs: no Claude session's.
+const PRIVATE_OUTPUTS = ".proofkin-outputs";
+
 /** How Claude names MCP servers and tools in `mcp__<server>__<tool>`. */
 const mcpName = (name) => String(name).replace(/[^a-zA-Z0-9_-]/g, "_");
 
@@ -810,7 +815,7 @@ export function claudeMcp(mcp) {
 export function claudeSandbox(access) {
   if (access !== "full") return undefined;
   const home = homedir();
-  const denyRead = HOME_SECRETS.map((rel) => join(home, rel)).filter((p) => existsSync(p));
+  const denyRead = [...HOME_SECRETS, PRIVATE_OUTPUTS].map((rel) => join(home, rel)).filter((p) => existsSync(p));
   for (const root of [process.env.PROOFKIN_HOME, process.env.P2PAGENTS_HOME]) {
     if (root && existsSync(root)) denyRead.push(root);
   }

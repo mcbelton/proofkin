@@ -219,8 +219,8 @@ run of other characters, at most 60 of them. The log of `checks / formatting` is
 `.proofkin-tmp/ci/checks-formatting.log`.
 
 - The round clears `.proofkin-tmp/ci/` first, so no file of an earlier round can mislead it.
-- `.proofkin-tmp/` is the model's temp folder, which a commit leaves out while the pull request
-  has no files there: the round's fix never commits the log.
+- `.proofkin-tmp/` is the model's temp folder. A commit leaves new files there out, so the
+  round's fix never commits the log.
 - When the job's log wasn't available and the round read the failed tests of CI's evidence
   report instead, it saves nothing.
 - An Azure Pipelines build's log is saved the same way; the prompt calls it the build's whole
@@ -230,10 +230,10 @@ run of other characters, at most 60 of them. The log of `checks / formatting` is
   ([other CI apps](#other-ci-apps)).
 - The worktree's files are the pull request's. If its `.proofkin-tmp` is a link, the round
   stops rather than clear or write a folder the link leads to.
-- If the pull request has files in `.proofkin-tmp/` (its name in any case), the fix's commit
-  would take CI's files with them, so the round saves and clears nothing there. It stops,
-  saying `the pull request has files in .proofkin-tmp/`; with CI's evidence report standing in
-  for the log, it goes on. Remove those files from the pull request, then try again.
+- If the pull request has files in `.proofkin-tmp/` (its name in any case), CI's files could
+  replace them and end up in the fix's commit, so the round saves and clears nothing there.
+  It stops, saying `the pull request has files in .proofkin-tmp/`; with CI's evidence report
+  standing in for the log, it goes on. Remove those files from the pull request, then try again.
 
 The prompt names each saved file and its length after the failed check's name, so the model can
 search it:

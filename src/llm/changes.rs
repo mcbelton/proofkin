@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use anyhow::Result;
 
 use super::Access;
+use super::policy::TEMP_DIR;
 
 /// Folders not worth scanning (build output, dependencies, VCS data).
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "__pycache__"];
@@ -47,6 +48,7 @@ impl Snapshot {
             let Ok(entries) = std::fs::read_dir(root.join(&rel)) else {
                 continue;
             };
+            let at_top = rel.as_os_str().is_empty();
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let rel = rel.join(&name);
@@ -54,7 +56,10 @@ impl Snapshot {
                     continue;
                 };
                 if kind.is_dir() {
-                    if !SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
+                    let name = name.to_string_lossy();
+                    // The model's temp folder, at the workspace's top, isn't the task's work.
+                    let temp = at_top && name.eq_ignore_ascii_case(TEMP_DIR);
+                    if !temp && !SKIP_DIRS.contains(&name.as_ref()) {
                         stack.push(rel);
                     }
                 } else if kind.is_file() {
@@ -194,6 +199,28 @@ mod tests {
         assert!(out.contains("- modified `src/lib.rs`"));
         assert!(out.contains("- added `src/new.rs`"));
         assert!(!out.contains("same.txt") && !out.contains("build.o"));
+    }
+
+    /// #4836: an output saved in the model's temp folder isn't a change of the
+    /// task's, in a folder without a worktree too. A folder of that name deeper down is.
+    #[tokio::test]
+    async fn a_saved_tool_output_in_the_temp_folder_isnt_a_changed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_path_buf();
+        let saved = "1798679583878-copilot-tool-output-a1b2c3.txt";
+        let (out, _) = track_changes(&ws, Access::Full, async {
+            for folder in [".proofkin-tmp", "docs/.proofkin-tmp"] {
+                std::fs::create_dir_all(ws.join(folder)).unwrap();
+                std::fs::write(ws.join(folder).join(saved), "output").unwrap();
+            }
+            std::fs::write(ws.join("real.txt"), "change").unwrap();
+            Ok("done".to_owned())
+        })
+        .await
+        .unwrap();
+        let listed: Vec<&str> = out.lines().filter(|l| l.starts_with("- ")).collect();
+        let deeper = format!("- added `docs/.proofkin-tmp/{saved}`");
+        assert_eq!(listed, [deeper.as_str(), "- added `real.txt`"]);
     }
 
     #[tokio::test]
