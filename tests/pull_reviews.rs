@@ -24,8 +24,8 @@ use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, JobRerun,
 use proofkin::llm::ActivityReporter;
 use proofkin::owner_keeps::{DelegateKept, KeepsChange, MergeKept};
 use proofkin::plan::{
-    Journal, MoveAsk, OwnerMergeApproval, Plan, RunContext, RunPauses, SentStep, SquadStore,
-    StepState, Target, merge_queue, run_plan_with,
+    Journal, MoveAsk, OwnerMergeApproval, Plan, ReleaseBump, RunContext, RunPauses, SentStep,
+    SquadStore, StepState, Target, merge_queue, run_plan_with,
 };
 use proofkin::profile::{CopilotAuth, GithubAuth, PlanMerge, PlanMergeQueue};
 use proofkin::project::{Project, ProjectStore};
@@ -8769,6 +8769,123 @@ fn during_a_real_break_a_ready_pull_request_waits_while_the_fix_merges_until_the
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
             merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The automatic release of v1.2.4 of acme/app, which the boss links: its version bump is pull
+/// request #9, which merges next unless the release is `paused` by hand.
+fn release_merges(f: &Fixture, profile: &Profile, paused: bool) {
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: f.clone.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+    let mut flow = json!({
+        "stage": "merge",
+        "entered_ms": 1,
+        "version": "1.2.4",
+        "run": "release-run",
+        "plan_id": 42,
+        "pull_request": { "number": 9, "url": "https://github.com/acme/app/pull/9" },
+        "drafting": false,
+        "submitting": false,
+        "scheduled_from_ms": 1,
+    });
+    if paused {
+        flow["paused"] = json!({ "by_hand": { "by": "you", "from": "test", "since_ms": 2 } });
+    }
+    let kept = json!({
+        "repository": "github.com/acme/app",
+        "release_auto": { "enabled": true, "trigger": "after-set", "workflows": [] },
+        "release_flow": flow,
+    });
+    let dir = profile.dir.join("repo-lessons");
+    fs::create_dir_all(&dir).unwrap();
+    let whole = dir.join("app.json.new");
+    fs::write(&whole, kept.to_string()).unwrap();
+    fs::rename(whole, dir.join("app.json")).unwrap();
+}
+
+/// Issue #4743: while a release's version bump (#9) is about to merge, the boss doesn't merge
+/// another plan's ready pull request #7, whose card says so. Once the release is paused, #7
+/// merges.
+#[test]
+fn a_ready_pull_request_waits_while_a_release_merges_its_bump_and_merges_once_it_is_paused() {
+    with_fake_gh(
+        "a_ready_pull_request_waits_while_a_release_merges_its_bump_and_merges_once_it_is_paused",
+        async |gh| {
+            const HELD: &str = "held: release v1.2.4 is merging its version bump (#9)";
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            release_merges(&f, &profile, false);
+            let run = f.queue_plan(&profile, "update=off ci=off");
+            run.queue_says(HELD).await;
+            run.says(HELD).await;
+            f.wait_polls(3).await;
+            assert!(f.calls("MergeAttempt").is_empty(), "the bump merges first");
+            assert!(!run.task.is_finished());
+            release_merges(&f, &profile, true);
+            assert!(
+                matches!(run.finish().await, StepState::Done { output, .. } if output.contains("was merged"))
+            );
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            merged_once(&f, &profile);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4743: CI fails on the pull request of a release's version bump, whose step doesn't say
+/// `ci=off`. No model is asked to fix it and nothing is pushed: the release takes care of it.
+#[test]
+fn a_release_bump_whose_ci_fails_gets_no_model_round() {
+    with_fake_gh(
+        "a_release_bump_whose_ci_fails_gets_no_model_round",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+            let profile = fail_checks_after_rounds(&mut f, false);
+            // Left alone, a failure counts once every job is over.
+            f.state["ciRollup"] = json!("FAILURE");
+            f.save();
+            let run = f.run_merge_plan(
+                &[
+                    "track: off",
+                    "impl @worker:app Signed work",
+                    "ship after impl pr @worker:app update=off",
+                ],
+                RunContext {
+                    owner_profile: Some(profile),
+                    run_id: Some("boss-merge-test".into()),
+                    release_bump: Some(ReleaseBump {
+                        repository: RepoRef::parse("acme/app").unwrap(),
+                        signoff: "ok".into(),
+                        old: "1.2.3".parse().unwrap(),
+                        new: "1.2.4".parse().unwrap(),
+                    }),
+                    ..RunContext::default()
+                },
+            );
+            wait_for("the failed CI to be left to the release", || {
+                run.updates.lock().unwrap().iter().any(|p| {
+                    p.ci == Some(Ci::Failing) && p.retry_state == Some(PullRetryState::Disabled)
+                })
+            })
+            .await;
+            f.wait_polls(3).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 0, "no model");
+            assert!(f.ci_comments().is_empty());
+            assert_eq!(f.head(), f.signed, "nothing was pushed");
+            f.state["state"] = json!("MERGED");
+            f.save();
+            run.finish().await;
             f.shutdown().await;
         },
     );

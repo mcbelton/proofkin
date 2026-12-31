@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-CARD-PAUSED-4743",
+      "area": "ui",
+      "claim": "A release's card in Tasks tells one that is being fixed from one paused by hand and one that needs its owner. It says what failed, what fixes it, with a link, what the release waits for and what was tried, and names the version that takes its place or the unfinished one it replaces. Pause and Resume show only where the agent takes them, keep the keyboard focus on the card and show an error there. Resuming a release whose fix isn't in asks first, in the agent's words: Cancel sends nothing, and the action sends the token of exactly what was shown.",
+      "tests": [
+        "ui::a_release_card_tells_being_fixed_from_paused_by_hand_and_needs_you",
+        "ui::a_release_cards_pause_and_resume_send_once_and_show_their_error_on_the_card",
+        "ui::resuming_a_release_without_its_fix_asks_first_and_cancel_sends_nothing"
+      ]
+    }
+  ]
+}

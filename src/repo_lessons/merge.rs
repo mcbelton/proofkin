@@ -884,15 +884,17 @@ impl Follow<'_> {
     }
 }
 
-/// A merge freeze or failing-main hold that holds `repo`'s merges now, in words, as plan pull
-/// requests are held.
+/// A merge freeze, a failing main or a release's version bump that holds `repo`'s merges now, in
+/// words, as plan pull requests are held.
 pub(crate) fn merge_hold(profile: &Profile, repo: &Repo) -> Result<Option<String>> {
     let current = profile.reload()?;
     if let Some(freeze) = &current.config.plan_merge_freeze {
         return Ok(Some(format!("held by {} until released", freeze.by)));
     }
-    Ok(crate::fix_main::hold::holding(&current, &repo.slug, &[])
-        .map(crate::fix_main::hold::held_words))
+    use crate::fix_main::hold::{held_words, holding, release_holding};
+    Ok(holding(&current, &repo.slug, &[])
+        .map(held_words)
+        .or_else(|| release_holding(&current, &repo.slug, None, &[], None)))
 }
 
 /// Why `line`, lesson `lesson`'s line in a lessons pull request, fails the lesson checks.

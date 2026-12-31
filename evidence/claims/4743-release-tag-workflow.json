@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-REPAIR-TAG-WORKFLOW-4743",
+      "area": "evidence",
+      "claim": "When the workflow an automatic release's tag starts fails, the boss re-runs its failed jobs once. If they pass, it publishes that version. If they fail again, it pauses the release for the fix of a P0 issue, and the fix goes out as the next patch version, unless that workflow passed meanwhile. A tag never moves and is never made twice, also when the boss restarts between the failure and the fix or GitHub's answer to a write is lost. A cancelled workflow, one it can't read and a failed fix need the owner, and end by themselves once the workflow passes or the issue is fixed.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_tags_workflow_that_passes_on_its_one_re_run_lets_the_release_go_on",
+        "lib::repo_lessons::release_flow::a_tags_workflow_that_fails_twice_goes_out_fixed_as_the_next_patch_version",
+        "lib::repo_lessons::release_flow::a_restart_between_a_tags_failure_and_its_fix_moves_no_tag_and_makes_none_twice",
+        "lib::repo_lessons::release_flow::a_tags_workflow_that_someone_got_to_pass_meanwhile_is_released_as_it_is",
+        "lib::repo_lessons::release_flow::a_cancelled_or_unread_workflow_of_a_tag_needs_the_owner_until_it_passes",
+        "lib::repo_lessons::release_flow::a_failed_fix_of_a_tags_workflow_asks_the_owner_until_its_issue_is_fixed"
+      ]
+    },
+    {
+      "id": "RELEASE-NEXT-VERSION-4743",
+      "area": "evidence",
+      "claim": "The release whose tag's workflow failed stays an unpublished draft, with one note that names the version that takes its place; if GitHub refuses the note, the boss asks again after ten minutes. The next version counts its repairs from zero. Its record, its card and the audit log name the release it replaces, also after a restart or when its bump is given up, and the ordinary upgrade doesn't install the replaced one. If that version fails at its tag's workflow too, after its one re-run, the release needs its owner, with what was tried in both, and the boss starts no fix and no further version, also after a restart. Once a version was published, the one after it replaces no earlier one.",
+      "tests": [
+        "lib::repo_lessons::release_flow::an_unfinished_release_stays_a_draft_whose_note_names_the_version_that_replaces_it",
+        "lib::repo_lessons::release_flow::a_note_that_github_refused_is_asked_for_again_only_after_ten_minutes",
+        "lib::repo_lessons::release_flow::the_next_version_counts_its_repairs_from_zero_and_names_the_release_it_replaces",
+        "lib::repo_lessons::release_flow::giving_up_the_next_version_never_goes_back_to_the_tag_it_replaces",
+        "lib::repo_lessons::release_flow::a_second_version_in_a_row_that_fails_at_its_tag_asks_the_owner_also_after_a_restart",
+        "lib::repo_lessons::release_flow::a_release_after_a_published_one_that_failed_its_deploy_replaces_no_earlier_tag"
+      ]
+    },
+    {
+      "id": "RELEASE-ASSETS-HOLD-4743",
+      "area": "evidence",
+      "claim": "A missing asset, a wrong checksum, and provenance that doesn't verify, is of another version or leaves an archive out each put an automatic release in Needs you with what is wrong. The boss re-runs, repairs and re-tags nothing for it, also after its profile is loaded again.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_wrong_asset_checksum_or_provenance_asks_the_owner_and_nothing_repairs_it"
+      ]
+    }
+  ]
+}

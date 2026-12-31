@@ -54,7 +54,7 @@ pub(crate) use labeled::{LABELED_CHECKS_WAIT, LabeledChecks};
 pub use proof::{Proof, ProofContext, branch_proof};
 pub(crate) use pull_requests::{
     BranchUpdate, CHECKS_FAILED, MergeRefusal, PlanMergeCheck, PullState, QueueState, ReviewPull,
-    UnattendedPull, UnattendedSeen, pull_head_author,
+    UnattendedPull, UnattendedSeen, pull_head_author, update_pull_branch,
 };
 pub use pull_requests::{MergeStart, StillMay, login_ok};
 use pull_requests::{full_commit_id, safe_branch};

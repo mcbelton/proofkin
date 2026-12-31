@@ -5,8 +5,9 @@ use std::fmt::{self, Display, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -20,6 +21,7 @@ use crate::gh_auth::GhCli;
 use crate::workiq::client::http_client_builder;
 
 pub mod attestation;
+pub mod deploys;
 
 const MAX_RELEASE: usize = 1024 * 1024;
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
@@ -207,6 +209,17 @@ pub trait PeerUpdater: Send + Sync {
     /// ends, it leaves the installed binary as it was.
     async fn install(&self, version: Version) -> Result<Installed>;
 
+    /// Install `to`, the version that ran before `from`, again in place of `from`, which
+    /// doesn't work here, and prepare its restart as [`Self::install`] does.
+    async fn go_back(&self, _from: Version, _to: Version) -> Result<Installed> {
+        bail!("this updater does not go back to an earlier release")
+    }
+
+    /// The version line the installed binary prints now.
+    async fn installed(&self) -> Result<String> {
+        bail!("this updater does not read the installed release")
+    }
+
     /// How long an agent, which takes no tasks while it installs, gives [`Self::install`]
     /// before it drops it and goes on with the release it runs.
     fn install_limit(&self) -> Duration {
@@ -302,6 +315,23 @@ async fn token_from(gh: &GhCli) -> Option<String> {
     Some(token.into_string())
 }
 
+/// The new release was downloaded and checked, but doesn't run on this machine.
+#[derive(Debug)]
+pub struct DoesntRun(pub String);
+
+impl Display for DoesntRun {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let why = &self.0;
+        write!(
+            formatter,
+            "the new binary doesn't run here ({why}); nothing was changed"
+        )
+    }
+}
+
+impl std::error::Error for DoesntRun {}
+
+#[derive(Clone)]
 pub struct ReleaseUpdater {
     repo: &'static str,
     api_base: Url,
@@ -351,6 +381,32 @@ impl ReleaseUpdater {
         ReleaseSource::configured(config.release_source.as_deref())
     }
 
+    /// Starts the agent again once it has ended, holding the installation `lock` until then: no
+    /// other profile can replace this release between the swap and the spawn.
+    fn restart(&self, lock: Option<File>) -> Restart {
+        let updater = self.clone();
+        let service = crate::service::running_under_service();
+        Box::new(move || {
+            let _lock = lock;
+            if service {
+                // The normal shutdown path returns 75; the supervisor starts the new image.
+                return Ok(());
+            }
+            let child = updater.spawn()?;
+            *RESTARTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((updater, child));
+            Ok(())
+        })
+    }
+
+    fn spawn(&self) -> Result<Child> {
+        let mut child = None;
+        self.command.spawn_with(|command| {
+            child = Some(command.spawn()?);
+            Ok(())
+        })?;
+        child.context("the agent didn't start")
+    }
+
     fn upgrade<'a>(&'a self, source: Option<&'a ReleaseSource>) -> Upgrade<'a> {
         Upgrade {
             repo: self.repo,
@@ -367,6 +423,28 @@ impl ReleaseUpdater {
             allow_unattested: false,
         }
     }
+}
+
+/// The agent this process started in its place, without the sign-in service.
+static RESTARTED: Mutex<Option<(ReleaseUpdater, Child)>> = Mutex::new(None);
+
+/// Called once this process's agent has ended. When it started a release that the automatic
+/// releases are trying here (#4743), waits until that has started, and starts the version before
+/// it again if it doesn't.
+pub async fn watch_restart() -> Result<()> {
+    let restarted = RESTARTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some((updater, child)) = restarted else {
+        return Ok(());
+    };
+    let start = || updater.spawn();
+    let delay = deploys::TRY_AGAIN;
+    if let Some(said) = deploys::watch(&updater.profile, &updater, child, delay, start).await? {
+        eprintln!("{said}");
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -388,23 +466,33 @@ impl PeerUpdater for ReleaseUpdater {
         if let Some(refusal) = image_refusal() {
             bail!("{refusal}");
         }
+        deploys::refuse(&self.profile, version)?;
         let source = self.source()?;
         let (note, lock) = self
             .upgrade(source.as_ref())
-            .install(version, try_binary, try_binary)
+            .install(version, try_binary, try_binary, || {
+                deploys::refuse(&self.profile, version)
+            })
             .await?;
-        let command = self.command.clone();
-        let service = crate::service::running_under_service();
-        let restart: Restart = Box::new(move || {
-            // No other profile can replace this release between the swap and the spawn.
-            let _lock = lock;
-            if service {
-                // The normal shutdown path returns 75; the supervisor starts the new image.
-                return Ok(());
-            }
-            command.spawn_with(|command| command.spawn().map(drop))
-        });
+        let restart = self.restart(lock);
         Ok(Installed { restart, note })
+    }
+
+    async fn go_back(&self, from: Version, to: Version) -> Result<Installed> {
+        if let Some(refusal) = image_refusal() {
+            bail!("{refusal}");
+        }
+        let source = self.source()?;
+        let from = from.to_string();
+        let mut upgrade = self.upgrade(source.as_ref());
+        upgrade.current_version = &from;
+        let (note, lock) = upgrade.go_back(to, try_binary, try_binary).await?;
+        let restart = self.restart(lock);
+        Ok(Installed { restart, note })
+    }
+
+    async fn installed(&self) -> Result<String> {
+        try_binary(&self.command.exe).await
     }
 }
 
@@ -564,24 +652,68 @@ impl Upgrade<'_> {
     /// just installed it), nothing is downloaded or installed: the agent restarts onto it.
     /// While another process installs a release there, the agent waits for it, up to
     /// [`INSTALL_WAIT`], then restarts onto the release it installed, or goes on installing
-    /// `version` when that isn't it.
+    /// `version` when that isn't it. `allowed` is asked each time the agent has the lock, and
+    /// its error stops the install: another agent may have gone back from `version` meanwhile.
     pub async fn install(
         self,
         version: Version,
         try_new: impl AsyncFnOnce(&Path) -> Result<String>,
         try_installed: impl AsyncFn(&Path) -> Result<String>,
+        allowed: impl Fn() -> Result<()>,
     ) -> Result<(Option<String>, Option<File>)> {
+        self.install_over(None, version, try_new, try_installed, allowed)
+            .await
+    }
+
+    /// [`Self::install`], but only in place of the current version, which failed, or of a binary
+    /// that can't say its version: another one, installed there meanwhile, stays.
+    pub async fn go_back(
+        self,
+        to: Version,
+        try_new: impl AsyncFnOnce(&Path) -> Result<String>,
+        try_installed: impl AsyncFn(&Path) -> Result<String>,
+    ) -> Result<(Option<String>, Option<File>)> {
+        let from = self.current_version.parse()?;
+        self.install_over(Some(from), to, try_new, try_installed, || Ok(()))
+            .await
+    }
+
+    async fn install_over(
+        self,
+        from: Option<Version>,
+        version: Version,
+        try_new: impl AsyncFnOnce(&Path) -> Result<String>,
+        try_installed: impl AsyncFn(&Path) -> Result<String>,
+        allowed: impl Fn() -> Result<()>,
+    ) -> Result<(Option<String>, Option<File>)> {
+        let lock_if_allowed = async |exe: &Path| {
+            let locked = lock_for_agent(exe, version, &try_installed).await?;
+            allowed()?;
+            anyhow::Ok(locked)
+        };
         let exe = self
             .exe
             .canonicalize()
             .map_err(|error| replace_error(self.exe, error))?;
         // A lock file means a proofkin process installs releases here, or did.
         if (with_suffix(&exe, LOCK_SUFFIX).exists() || runs(&exe, version, &try_installed).await)
-            && let Locked::Installed(lock) = lock_for_agent(&exe, version, &try_installed).await?
+            && let Locked::Installed(lock) = lock_if_allowed(&exe).await?
         {
             return Ok((Some(ALREADY_INSTALLED_NOTE.to_owned()), Some(lock)));
         }
-        let take_lock = async |exe: &Path| lock_for_agent(exe, version, &try_installed).await;
+        let take_lock = async |exe: &Path| {
+            let locked = lock_if_allowed(exe).await?;
+            if let (Some(from), Locked::Install(_)) = (from, &locked)
+                && let Ok(now) = try_installed(exe).await
+            {
+                ensure!(
+                    now == format!("proofkin {from}"),
+                    "{} is {now} now, not the v{from} to go back from; nothing was changed",
+                    shown(exe)
+                );
+            }
+            Ok(locked)
+        };
         let outcome = self
             .run_with_lock(Some(version), try_new, take_lock)
             .await?;
@@ -651,6 +783,26 @@ impl Upgrade<'_> {
             });
         }
 
+        let passed_over = || -> Result<Option<Outcome>> {
+            let Some(root) = self.profiles_root else {
+                return Ok(None);
+            };
+            let Some(failed) = deploys::failed_in(root, version)? else {
+                return Ok(None);
+            };
+            let why = failed.passed_over();
+            ensure!(requested.is_none(), "{why}; nothing was changed");
+            Ok(Some(Outcome {
+                result: format!("{why}. This proofkin stays {current}; nothing changed{note}"),
+                lock: None,
+                github_cli,
+                already: false,
+            }))
+        };
+        if let Some(outcome) = passed_over()? {
+            return Ok(outcome);
+        }
+
         let (archive, _) = self.fetch(&http, &release, version).await?;
 
         let lock = match take_lock(&exe).await? {
@@ -664,6 +816,10 @@ impl Upgrade<'_> {
                 });
             }
         };
+        // An agent can have gone back from it during the download.
+        if let Some(outcome) = passed_over()? {
+            return Ok(outcome);
+        }
         #[cfg(windows)]
         clean_old(&exe);
         let staged = Staged::unpack(&exe, &archive)?;
@@ -674,7 +830,7 @@ impl Upgrade<'_> {
             Ok(())
         });
         if let Err(why) = result {
-            bail!("the new binary doesn't run here ({why:#}); nothing was changed");
+            return Err(DoesntRun(format!("{why:#}")).into());
         }
         staged.install(&exe)?;
 
@@ -1504,6 +1660,44 @@ mod tests {
             lock_for_agent(&exe, older, &read).await.unwrap(),
             Locked::Install(_)
         ));
+    }
+
+    /// Another agent of the install goes back from the version while this one waits for the lock.
+    #[tokio::test]
+    async fn an_agent_doesnt_take_a_version_that_failed_while_it_waited_for_the_lock() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "worker").unwrap();
+        profile.save().unwrap();
+        let version: Version = "0.2.0".parse().unwrap();
+        let print = "echo proofkin 0.2.0";
+        let exe = fake_gh(home.path(), "installed", print, print);
+        let updater = ReleaseUpdater {
+            repo: "test/proofkin",
+            // Nothing answers there.
+            api_base: Url::parse("http://127.0.0.1:1/").unwrap(),
+            token: None,
+            token_env: "GH_TOKEN",
+            command: RestartCommand {
+                exe: exe.clone(),
+                args: Vec::new(),
+                profile: profile.name.clone(),
+            },
+            profile: profile.clone(),
+            trust: attestation::TrustRoot::sigstore(),
+        };
+        let other = lock_installation(&exe.canonicalize().unwrap()).unwrap();
+        let goes_back = async {
+            deploys::fail(&profile, version, deploys::Kind::Start, "exit code: 1").unwrap();
+            drop(other);
+        };
+        let (installed, ()) = tokio::join!(updater.install(version), goes_back);
+        let Err(error) = installed else {
+            panic!("it took the version that failed");
+        };
+        assert!(
+            error.to_string().contains("v0.2.0 isn't installed again"),
+            "{error:#}"
+        );
     }
 
     /// The updater an agent installs releases with, idle or at a boss's request, looks them

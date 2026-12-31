@@ -20,11 +20,42 @@ pub(crate) mod windows;
 pub use supervisor::{Retry, run};
 
 pub const SERVICE_ENV: &str = "PROOFKIN_SERVICE";
+/// Set by a service that puts the last version back when a new one doesn't start (#4743). One
+/// that an older Proofkin started keeps running through upgrades, and doesn't.
+const GOES_BACK_ENV: &str = "PROOFKIN_SERVICE_GOES_BACK";
 pub const RESTART_EXIT: u8 = 75;
 const SETTINGS_FILE: &str = "service.json";
 
 pub fn running_under_service() -> bool {
     std::env::var(SERVICE_ENV).is_ok_and(|value| value == "1")
+}
+
+/// Tells the agent that `command` starts what runs it.
+fn mark(command: &mut tokio::process::Command) {
+    for name in [SERVICE_ENV, GOES_BACK_ENV] {
+        tokio::process::Command::env(command, name, "1");
+    }
+}
+
+/// Refuses to deploy a release under a service that couldn't go back from it.
+pub(crate) fn ensure_goes_back(profile: &Profile) -> Result<()> {
+    goes_back(profile, |name| {
+        std::env::var_os(name).is_some_and(|value| value == "1")
+    })
+}
+
+fn goes_back(profile: &Profile, set: impl Fn(&str) -> bool) -> Result<()> {
+    if !set(SERVICE_ENV) || set(GOES_BACK_ENV) {
+        return Ok(());
+    }
+    let settings = read_settings(&settings_path(profile))?;
+    let args = settings.map_or_else(Vec::new, |settings| settings.args);
+    bail!(
+        "the sign-in service that runs the boss was started by an older Proofkin, which can't put \
+         the last version back if the new one doesn't start: run `{}`, then turn automatic \
+         releases off and on",
+        reinstall_command(&profile.name, &args)
+    )
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -270,6 +301,30 @@ mod tests {
             reinstall_command("-x", &[]),
             "proofkin service install --profile=-x"
         );
+    }
+
+    #[test]
+    fn a_service_started_before_it_could_go_back_deploys_no_release() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        fs::create_dir_all(&profile.dir).unwrap();
+        fs::write(
+            settings_path(&profile),
+            br#"{"args": ["--ui"], "working_dir": "."}"#,
+        )
+        .unwrap();
+        let mut command = tokio::process::Command::new("proofkin");
+        mark(&mut command);
+        let marked = |name: &str| {
+            let mut set = command.as_std().get_envs();
+            set.any(|(key, value)| key == name && value.is_some_and(|value| value == "1"))
+        };
+        assert!(marked(SERVICE_ENV));
+        goes_back(&profile, marked).unwrap();
+        goes_back(&profile, |_| false).unwrap();
+        let why = goes_back(&profile, |name| name == SERVICE_ENV).unwrap_err();
+        let install = "`proofkin service install --profile boss -- --ui`";
+        assert!(why.to_string().contains(install), "{why}");
     }
 
     #[test]

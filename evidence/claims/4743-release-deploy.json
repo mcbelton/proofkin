@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-DEPLOY-GOES-BACK-4743",
+      "area": "evidence",
+      "claim": "When the version an automatic release deployed doesn't start, what started it puts back the last version that ran: the sign-in service, or without it the process that installed the release. When that version runs but fails its check, the boss goes back once it is idle. A binary that doesn't run on the machine is never put in place. A start that fails while no release is being tried changes no version.",
+      "tests": [
+        "lib::repo_lessons::release_flow::deploy::a_version_that_doesnt_start_goes_back_and_gets_one_p0_issue",
+        "lib::repo_lessons::release_flow::deploy::a_version_that_doesnt_run_on_this_machine_is_never_swapped_in_and_gets_an_issue",
+        "lib::repo_lessons::release_flow::deploy::a_version_that_fails_its_check_goes_back_and_gets_one_p0_issue",
+        "lib::upgrade::deploys::starts_that_fail_go_back_only_while_a_release_is_tried_and_installed",
+        "lib::upgrade::deploys::without_a_service_the_installing_process_starts_the_version_before_again",
+        "lib::service::supervisor::a_deployed_release_that_keeps_failing_to_start_goes_back_to_the_version_before",
+        "lib::agent::peer_upgrade::going_back_waits_for_idle_and_restarts_onto_the_version_before"
+      ]
+    },
+    {
+      "id": "RELEASE-DEPLOY-PASSES-OVER-FAILED-4743",
+      "area": "evidence",
+      "claim": "A version the boss went back from isn't installed again on that machine: not after a restart, with automatic releases turned off and on, by an automatic upgrade or by --upgrade, and each says why. A later version installs normally.",
+      "tests": [
+        "lib::repo_lessons::release_flow::deploy::a_failed_version_isnt_installed_again_after_a_restart_or_with_releases_turned_on_again",
+        "lib::repo_lessons::release_flow::deploy::the_next_release_starts_once_the_issue_closes_and_installs_a_later_version",
+        "lib::agent::peer_upgrade::an_automatic_upgrade_passes_over_a_failed_version_and_installs_a_later_one",
+        "upgrade::a_version_that_failed_after_an_automatic_deploy_is_passed_over_with_the_reason"
+      ]
+    },
+    {
+      "id": "RELEASE-DEPLOY-ISSUE-4743",
+      "area": "evidence",
+      "claim": "A deployed version that failed gets one P0 issue: the open one of the same failure, else a new one. A marker copied into someone else's issue doesn't count.",
+      "tests": [
+        "lib::repo_lessons::release_flow::deploy::an_open_issue_of_the_same_failure_is_used_again_but_not_a_copy_of_its_marker"
+      ]
+    }
+  ]
+}

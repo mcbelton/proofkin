@@ -1,0 +1,67 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-RECHECK-COMMIT-4743",
+      "area": "evidence",
+      "claim": "A newer commit that a release goes on with after a fix isn't tagged while a required job is skipped on it, also when that shows only after it was chosen or its checks passed, and after a restart.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_chosen_commit_whose_required_job_is_skipped_before_its_tag_isnt_tagged"
+      ]
+    },
+    {
+      "id": "RELEASE-RECHECK-DEPLOY-4743",
+      "area": "evidence",
+      "claim": "A version that another agent of the install goes back from during its download, or while the installer waits for the lock, isn't installed again. Without a sign-in service, a process that can't be made counts as a failed start and is tried again, before and after going back.",
+      "tests": [
+        "upgrade::a_version_that_fails_while_it_downloads_is_passed_over",
+        "lib::upgrade::an_agent_doesnt_take_a_version_that_failed_while_it_waited_for_the_lock",
+        "lib::upgrade::deploys::an_agent_whose_process_cant_be_made_is_tried_again_before_and_after_going_back"
+      ]
+    },
+    {
+      "id": "RELEASE-RECHECK-PAGES-4743",
+      "area": "evidence",
+      "claim": "A tag's release counts as absent only once every page of the repository's releases was read.",
+      "tests": [
+        "lib::release_publish::a_tags_release_is_looked_for_on_every_page_before_it_counts_as_absent"
+      ]
+    },
+    {
+      "id": "RELEASE-MERGE-CHECKED-4743",
+      "area": "evidence",
+      "claim": "A deployed version counts as released, and is offered to other agents, only once it passed its check, also one its owner installed by hand. One that goes back is neither. While the boss still checks a version, no agent is asked to upgrade, not even for the last release or by automatic peer upgrades.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_version_is_released_and_offered_to_agents_only_once_it_passed_its_check",
+        "lib::repo_lessons::release_flow::a_newer_version_installed_by_hand_must_pass_the_check_too",
+        "lib::repo_lessons::release_flow::no_agent_is_asked_for_the_last_release_while_the_boss_still_checks_the_next",
+        "lib::agent::peer_upgrade::a_boss_asks_older_peers_by_itself_only_once_its_new_version_passed_its_check"
+      ]
+    },
+    {
+      "id": "RELEASE-MERGE-WORKFLOWS-4743",
+      "area": "evidence",
+      "claim": "A named workflow is found by its file also when GitHub shows its runs under another name, while it is re-run, paused for a fix and looked for on newer commits, and its latest attempt decides there too. A paused release names its pause in the status and on its card, not a workflow it waits for.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_named_workflow_whose_runs_have_another_name_is_repaired_and_found_on_the_fix",
+        "lib::repo_lessons::release_flow::a_paused_release_says_who_paused_it_instead_of_the_workflow_it_waits_for"
+      ]
+    },
+    {
+      "id": "RELEASE-MERGE-NOTES-4743",
+      "area": "evidence",
+      "claim": "Notes prepared for a version whose tag's workflow failed go out with the version that takes its place, unless that has its own. The release holds while they can't be read.",
+      "tests": [
+        "lib::repo_lessons::release_flow::notes_prepared_for_a_replaced_version_go_out_with_the_next_unless_it_has_its_own"
+      ]
+    },
+    {
+      "id": "RELEASE-MERGE-MISSES-4742",
+      "area": "evidence",
+      "claim": "An agent that missed three requests in a row is asked again only an hour after the last, and one that refused only after six hours, also after the boss restarted or forgot the answer.",
+      "tests": [
+        "lib::repo_lessons::release_flow::an_agent_that_missed_three_requests_is_asked_again_only_after_an_hour",
+        "lib::repo_lessons::release_flow::a_refusal_holds_for_six_hours_also_once_the_boss_forgot_the_answer"
+      ]
+    }
+  ]
+}

@@ -1344,6 +1344,18 @@ async fn open_pulls_of(
     .unwrap_or_default()
 }
 
+/// A fresh retry of a release's stopped bump isn't the original release checkpoint: its sign-off
+/// must not fall through to ordinary model delegation. The release still takes care of its
+/// failed CI, so its pull request gets no model round for it (#4743).
+fn keep_to_the_release(ready: &mut Plan, progress: &PlanProgress) {
+    if progress.via.as_deref() == Some(release_flow::VIA) && progress.release_bump.is_none() {
+        ready.delegate_off = true;
+        for step in ready.steps.iter_mut().filter(|step| step.pr) {
+            step.ci_off = true;
+        }
+    }
+}
+
 /// How long a run that goes on after a restart waits for its peers to connect again
 /// before its steps that didn't start yet are sent.
 const RESUME_WAIT: Duration = Duration::from_secs(30);
@@ -1394,11 +1406,7 @@ async fn run_plan_here(
     let via = progress.via.clone();
     let schedule = progress.schedule.clone();
     let release = via.as_deref() == Some(release_flow::VIA) || progress.release_bump.is_some();
-    // A fresh retry of a stopped run isn't the original release checkpoint.
-    // Its sign-off must not fall through to ordinary model delegation.
-    if release && progress.release_bump.is_none() {
-        ready.delegate_off = true;
-    }
+    keep_to_the_release(&mut ready, &progress);
     let squads = shared.squads.lock().unwrap().clone();
     let resuming = progress.resumes.clone();
     // Tracked runs get their issues before their steps start; one that goes on after a
@@ -2524,6 +2532,24 @@ pub(super) fn start_scheduler(
 mod tests {
     use super::*;
     use crate::agent::AgentConfig;
+
+    /// Issue #4743: the owner, or the boss itself, can resume a release's stopped bump plan. Its
+    /// failed CI is still the release's to repair.
+    #[test]
+    fn a_resumed_release_bump_still_gets_no_model_round_for_its_ci() {
+        let text = "bump @w:app Bump to 1.2.4\nok after bump approve @me Check it\n\
+                    ship after ok pr @w:app Bump to 1.2.4";
+        for (via, left) in [(release_flow::VIA, true), ("Develop", false)] {
+            let mut ready = Plan::parse(text).unwrap();
+            let progress = PlanProgress {
+                via: Some(via.into()),
+                ..PlanProgress::default()
+            };
+            keep_to_the_release(&mut ready, &progress);
+            let ship = ready.steps.iter().find(|step| step.pr).unwrap();
+            assert_eq!((ship.ci_off, ready.delegate_off), (left, left), "{via}");
+        }
+    }
 
     #[tokio::test]
     async fn only_the_plan_owner_can_mark_review_threads_handled() {
