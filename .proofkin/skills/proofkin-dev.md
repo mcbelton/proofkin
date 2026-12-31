@@ -27,6 +27,12 @@ includes with `include_str!`. Integration tests are in `tests/*.rs`, unit tests 
   change, by name (`cargo test --locked --lib <module>::<test>`, or
   `cargo test --locked --test agents <test>` for one in `tests/agents.rs`), never the whole
   suite: it takes 10 to 15 minutes, and the pull request's CI runs it.
+- Don't put a script or a file's text inside a shell command (no `@' ... '@ | python -`, no
+  heredoc): the check of your commands reads it as paths and refuses it, with the calls sent
+  beside it (#4822). Edit files with the edit tool. For a script, create
+  `.proofkin-tmp/<name>.py` with the create tool, then run `python .proofkin-tmp/<name>.py`.
+  Search with the grep tool, or in single quotes without escapes (`'one|two'`, not
+  `"one\|two\""`). Name paths from the workspace's top: no `cd`, no `..`, no `src\*\*\*.rs`.
 - If Proofkin refuses your shell commands, say so in your report and leave the tests to the
   checks below. Keep working by reading and editing files.
 - When you finish, the folder's owner runs the checks your step names on your work, and you
