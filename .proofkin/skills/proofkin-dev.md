@@ -33,6 +33,8 @@ includes with `include_str!`. Integration tests are in `tests/*.rs`, unit tests 
   `.proofkin-tmp/<name>.py` with the create tool, then run `python .proofkin-tmp/<name>.py`.
   Search with the grep tool, or in single quotes without escapes (`'one|two'`, not
   `"one\|two"`). Name paths from the workspace's top: no `cd`, no `..`, no `src\*\*\*.rs`.
+  Never set `TMP` or `TEMP` in a command: Proofkin does that in front of each one, and setting
+  them again is refused.
 - If Proofkin refuses your shell commands, say so in your report and leave the tests to the
   checks below. Keep working by reading and editing files.
 - When you finish, the folder's owner runs the checks your step names on your work, and you
