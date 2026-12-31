@@ -798,11 +798,21 @@ follow-up's turns, but only if the label policy allows it
 - **What Proofkin closes and comments on the tracker, unasked**
   ([#2813](https://github.com/mcbelton/proofkin/issues/2813),
   [#2814](https://github.com/mcbelton/proofkin/issues/2814),
-  [#2975](https://github.com/mcbelton/proofkin/issues/2975)). On the tracker it keeps for a
+  [#2975](https://github.com/mcbelton/proofkin/issues/2975),
+  [#4674](https://github.com/mcbelton/proofkin/issues/4674)). On the tracker it keeps for a
   run, it closes as not planned a step issue that an earlier failed, skipped or superseded
   run left open only once the issue it was made for (the run's `track: #N`, or every issue the
   run worked on when it made its own issue) was closed as completed by a later plan whose pull
-  requests merged, and those of a resolved *Fix main first* incident. Step issues still needed
+  requests merged, and those of a resolved *Fix main first* incident. It also closes as not
+  planned the issues a cancelled or failed run made, once every issue its plan named is closed,
+  by anyone who can close them, and the run isn't being resumed. It closes only what the run
+  recorded as it made them, never an issue by its author, label or title, so an issue a person
+  opened or a plan names stays open. It posts one comment on the run's issue that says why. In
+  Azure Boards it sets the Tasks the run made to their Removed state (their Completed one, with
+  the comment saying the work wasn't done, where the process has no Removed) once the work item
+  the plan names is closed, and only comments on that work item
+  ([Closing what a stopped run left](azure-devops.md#closing-what-a-stopped-run-left)). Step
+  issues still needed
   for another issue's work stay open, a plan that passes but leaves its issue open supersedes
   nothing, and a resuming run still takes over its step issues. A failed run stays in *Needs
   you* until every issue it worked on is finished that way, and its card says which of its

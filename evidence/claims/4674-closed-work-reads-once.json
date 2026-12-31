@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-CLOSED-WORK-READS-ONCE",
+      "area": "tracker",
+      "claim": "While the boss closes what ended runs made (#4674), it reads each saved run's record once for the whole look, however many Azure Boards Tasks it closes and so checks again whether to, also in a proofkin tracker sync of its own, where nothing else keeps the index of the runs open.",
+      "tests": [
+        "lib::tracker::boards::a_look_that_closes_many_tasks_reads_each_saved_run_once"
+      ]
+    }
+  ]
+}

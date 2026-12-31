@@ -1253,6 +1253,10 @@ pub(super) fn settle_tracked_runs(shared: &AppState) {
                 }
                 Err(err) => eprintln!("settling run issues in other repositories: {err:#}"),
             }
+            match tracker::close_ended_runs(&profile, &notify).await {
+                Ok(closed) => closed_any |= closed > 0,
+                Err(err) => eprintln!("closing what ended runs left: {err:#}"),
+            }
             // The Tracker card lists the runs left open.
             if closed_any {
                 s.tracker_state.changed();
