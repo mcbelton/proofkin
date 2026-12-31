@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "lessons-go-on-after-failed-compaction-4732",
+      "area": "skills",
+      "claim": "After a failed attempt to compact a development skill, in the same look and until the next attempt, the boss proposes the waiting lessons that are due and still fit the skill; the others stay in its queue (issue #4732). A worker whose boss makes the room does the same.",
+      "tests": [
+        "lib::repo_lessons::proposals::a_failed_compaction_holds_back_no_lesson_that_still_fits",
+        "lib::repo_lessons::proposals::a_workers_failed_compactions_hold_back_no_lesson_while_its_boss_makes_the_room"
+      ]
+    },
+    {
+      "id": "lessons-old-foreign-record-dropped-4732",
+      "area": "skills",
+      "claim": "An agent that doesn't tend a repository's lessons drops the record of another boss's compaction that an earlier release kept there, merged or not, without a GitHub request, unless its owner's own connected peer names that compaction; it can then take over the one its own worker opens (issue #4732)",
+      "tests": [
+        "lib::repo_lessons::proposals::an_agent_drops_a_foreign_compaction_that_an_earlier_release_recorded"
+      ]
+    },
+    {
+      "id": "lessons-left-to-disowned-boss-4732",
+      "area": "skills",
+      "claim": "A worker that left its compaction to a boss which its owner no longer marks as their own, also when they did so while the two were apart, goes on waiting and its row says why. It acts on the pull request again only once the owner chooses Follow it there, or once that boss, connected again, no longer says that it follows it (issue #4732). The web UI's row for it offers Follow it, says what that does and shows a refusal, without Decline.",
+      "tests": [
+        "lib::repo_lessons::proposals::a_worker_waits_for_a_boss_no_longer_its_owners_own_until_one_of_them_decides",
+        "lib::agent::lessons_tended::a_worker_waits_until_a_boss_no_longer_its_owners_own_gives_its_compaction_back",
+        "ui::a_linked_repositorys_development_lessons_show_by_state_with_their_evidence_and_their_switch"
+      ]
+    }
+  ]
+}

@@ -686,8 +686,25 @@ function renderRepoLessons(shown) {
   if (rejected.length) {
     groups.push(repoLessonsGroup("rejected", "Rejected", ["They are never proposed again."], rejected));
   }
-  $("#repo-lessons-list").replaceChildren(...(groups.length ? groups
+  $("#repo-lessons-list").replaceChildren(...[repoLessonsNoRoom(shown)].filter(Boolean), ...(groups.length ? groups
     : [el("p", { class: "muted small", text: repoLessonsEmpty(shown) })]));
+}
+
+/** That the boss couldn't make room in the development skill of the dialog's repository
+ * (`shown`): how many attempts failed in a row, why the last did and when the next may start
+ * (#4732). Null while none failed. */
+function repoLessonsNoRoom(shown) {
+  const failures = shown.compaction_failures;
+  if (!failures?.failed) return null;
+  const { failed, why, next_unix: next } = failures;
+  const count = failed === 1
+    ? "The boss's last attempt to make room in the development skill failed"
+    : `The boss's last ${failed} attempts to make room in the development skill failed`;
+  const reason = /[.!?…]$/.test(why) ? why : `${why}.`;
+  const when = next * 1000 > Date.now() ? `after ${stamp(next * 1000)}` : "at its next check";
+  return el("p", { class: "small", "data-repo-lessons-no-room": "" },
+    el("strong", { text: "Warning: " }),
+    `${count}. ${failed === 1 ? "The reason" : "The last reason"}: ${reason} It tries again ${when}, or sooner if the skill changes on the linked branch.`);
 }
 
 /** A group of the dialog's lessons: `title` with how many, then `note` (text and links),

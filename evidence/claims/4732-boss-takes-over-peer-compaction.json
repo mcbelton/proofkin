@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-COMPACTION-TAKEN-OVER-4732",
+      "area": "skills",
+      "claim": "The boss takes over an open lessons compaction that a connected peer of its owner's own says it opened, in a linked repository with lessons on, once its head passes the checks of Follow it; it then repairs its review threads, asks for approval and merges it as its own (issue #4732). It stays foreign when another person's peer says so, when only GitHub's title, description or branch name does, when the peer names another repository or is no longer connected, when the repository isn't linked or has its lessons off, and when its head fails the checks. A head that changes later is checked again, and one that fails ends the takeover, even if an earlier head was approved. A takeover that ends while the boss looks at the pull request gets no repair round, no push on its branch and no merge from that look.",
+      "tests": [
+        "lib::repo_lessons::proposals::the_boss_takes_over_the_compaction_its_own_connected_peer_says_it_opened",
+        "lib::repo_lessons::proposals::a_compaction_no_own_connected_peer_names_stays_foreign",
+        "lib::repo_lessons::proposals::a_compaction_is_not_taken_over_in_a_repository_not_linked_or_with_lessons_off",
+        "lib::repo_lessons::proposals::a_named_compaction_whose_head_fails_the_checks_stays_foreign_until_one_passes",
+        "lib::repo_lessons::proposals::a_compaction_taken_over_is_checked_again_when_its_head_changes",
+        "lib::repo_lessons::proposals::a_takeover_that_ends_while_the_boss_looks_gets_no_repair_round_push_or_merge",
+        "lib::repo_lessons::proposals::the_word_of_an_own_peer_no_longer_connected_takes_nothing_over"
+      ]
+    },
+    {
+      "id": "LESSONS-COMPACTION-WORKER-STANDS-BACK-4732",
+      "area": "skills",
+      "claim": "A worker tells its boss over their connection which compaction it opened, and the boss acts on it only after the worker said that it left it (issue #4732). While the boss follows it, also while the boss is away, the worker doesn't repair it, ask for its approval or merge it; it goes on once its connected boss no longer follows it. A repair round the worker already runs ends first. The boss tells another person's peer nothing, knows that peer's word from its owner's own, and drops a word with its connection.",
+      "tests": [
+        "lib::repo_lessons::proposals::a_worker_stands_back_while_its_boss_follows_the_compaction_it_opened",
+        "lib::agent::lessons_tended::a_boss_and_its_worker_hand_over_a_compaction_only_over_their_connection"
+      ]
+    },
+    {
+      "id": "LESSONS-COMPACTION-PEER-WORD-LOOKS-4732",
+      "area": "skills",
+      "claim": "The web UI's boss looks at what a peer says of a compaction once when that changes, never twice at a time, and at the same word again only at the pull request's next timed look (issue #4732). What another person's peer says, or what is said of another repository, brings no look.",
+      "tests": [
+        "lib::ui::repo_lessons::a_peers_new_word_is_looked_at_once_and_the_same_word_waits_for_the_timed_look",
+        "lib::repo_lessons::proposals::only_a_word_that_counts_has_the_boss_look_at_a_compaction_again"
+      ]
+    }
+  ]
+}
