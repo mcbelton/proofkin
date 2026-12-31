@@ -1086,7 +1086,10 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
 - **Writes only inside the workspace** (plus temp folders and toolchain caches such as
   Cargo's registry), so a command can't change files elsewhere, even when obfuscated.
 - **No network**: no outbound or local-network connections, so nothing can be uploaded and
-  nothing downloaded. Builds work when their dependencies are already cached.
+  nothing downloaded. Builds work when their dependencies are already cached and no build
+  script downloads anything. Builds of Proofkin's own repository don't download the Copilot
+  runtime, so they work in a model's shell
+  ([a model's own builds](troubleshooting.md#a-worker-that-cant-build)).
 - **No way out**: requests to run a command outside the sandbox are refused.
 - **Credential folders unreadable** (`~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gh`,
   `~/.proofkin`, ...): for Copilot wherever the sandbox reports the `denied_paths`

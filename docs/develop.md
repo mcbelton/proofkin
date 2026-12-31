@@ -22,7 +22,10 @@ How to build, test and release Proofkin from its source. The
 
 You only need the tools and credentials for the providers you enable. Rust crates
 (`tokio`, `serde`, `clap`, `copilot-sdk`, ...) are downloaded by Cargo, and the
-Claude and Codex CLIs are bundled inside their npm packages.
+Claude and Codex CLIs are bundled inside their npm packages. Builds of this repository don't
+download the Copilot runtime that `copilot-sdk`'s build script otherwise fetches:
+`COPILOT_SKIP_CLI_DOWNLOAD` in `.cargo/config.toml` turns that off for every build, since
+Proofkin starts the Copilot CLI you installed (`COPILOT_CLI_PATH`, else `copilot` on `PATH`).
 
 ## Setup on Windows
 

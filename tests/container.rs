@@ -253,6 +253,7 @@ fn ci_builds_the_image_only_on_main_or_when_what_it_is_built_from_changes_with_a
         "scripts/image-smoke.sh",
         "Cargo.toml",
         "Cargo.lock",
+        "'.cargo/**'",
     ] {
         assert!(
             filter.contains(&format!("              - {input}\n")),
@@ -303,6 +304,11 @@ fn ci_builds_the_image_only_on_main_or_when_what_it_is_built_from_changes_with_a
         .collect();
     assert_eq!(builds.len(), 2, "{dockerfile}");
     assert!(manifest < builds[0] && builds[0] < sources && sources < builds[1]);
+    // Cargo's settings before the first build: they keep it from downloading a runtime (#4914).
+    let settings = dockerfile
+        .find("\nCOPY .cargo .cargo\n")
+        .expect(".cargo copied");
+    assert!(settings < builds[0], "{dockerfile}");
     assert!(dockerfile.contains("COPY vendor vendor\n"), "{dockerfile}");
     assert!(
         dockerfile.contains("RUN touch src/main.rs src/lib.rs \\\n"),
