@@ -2576,7 +2576,7 @@ mod tests {
                 kill,
                 async { output.read_to_end(&mut captured).await.map(drop) },
                 |_| std::future::pending(),
-                |_| std::future::ready(()),
+                || std::future::ready(()),
             );
             tokio::pin!(ended);
             assert!(
