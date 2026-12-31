@@ -406,12 +406,17 @@ fn stopped_run<'t>(
 }
 
 /// What [`CheckTime::selection`] is for the tests `selected`: the same for the same tests, in
-/// any order.
+/// any order. A name selected twice in one command, for two programs, counts once, as every
+/// program runs it either way; in two commands ([`batches`]) it runs, and counts, twice.
 fn selection_id<'a>(selected: impl IntoIterator<Item = &'a Selected>) -> String {
-    let mut tests: Vec<(&str, String, &str)> = selected
-        .into_iter()
-        .map(|t| (t.unit.package.as_str(), t.unit.target.args(), &*t.name))
-        .collect();
+    let mut tests: Vec<(&str, String, &str)> = Vec::new();
+    for (unit, names) in by_unit(selected) {
+        for batch in batches(unit, &names, true) {
+            let names: BTreeSet<&str> = batch.into_iter().collect();
+            let named = |name| (unit.package.as_str(), unit.target.args(), name);
+            tests.extend(names.into_iter().map(named));
+        }
+    }
     tests.sort_unstable();
     crate::evidence::sha256_hex(format!("{tests:?}").as_bytes())
 }
@@ -1492,23 +1497,25 @@ impl Source {
             }
             Self::Nextest(id) => {
                 let (name, target) = id.split_once("::").unwrap_or((id, ""));
-                let files = match target.split_once('/') {
+                let files = |folder: &str| match target.split_once('/') {
                     None if target.is_empty() => vec!["src/lib.rs".to_owned()],
                     None => vec![
                         format!("tests/{target}.rs"),
                         format!("tests/{target}/main.rs"),
                     ],
-                    Some(("bin", bin)) => vec![
-                        format!("src/bin/{bin}.rs"),
-                        format!("src/bin/{bin}/main.rs"),
-                        "src/main.rs".to_owned(),
-                    ],
-                    Some(_) => return None,
+                    Some(("bin", bin)) => {
+                        let manifest = dir.join(folder).join("Cargo.toml");
+                        let manifest = std::fs::read_to_string(manifest).unwrap_or_default();
+                        program_files(&manifest, name, bin)
+                    }
+                    Some(_) => Vec::new(),
                 };
                 let found = packages
                     .iter()
                     .filter(|(_, package)| package == name)
-                    .filter_map(|(folder, _)| files.iter().find_map(|file| within(folder, file)))
+                    .filter_map(|(folder, _)| {
+                        files(folder).iter().find_map(|file| within(folder, file))
+                    })
                     .collect();
                 (found, Vec::new())
             }
@@ -1642,13 +1649,49 @@ fn package_name(manifest: &str) -> Option<String> {
         .skip_while(|line| *line != "[package]")
         .skip(1)
         .take_while(|line| !line.starts_with('['))
-        .find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            let value = value.trim();
-            let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-            let name = value[1..].split_once(quote)?.0;
-            (key.trim() == "name").then(|| name.to_owned())
-        })
+        .find_map(|line| toml_string(line, "name"))
+        .map(str::to_owned)
+}
+
+/// The string that `line` of a TOML file gives `key`.
+fn toml_string<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let (name, value) = line.split_once('=')?;
+    let value = value.trim();
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let text = value[1..].split_once(quote)?.0;
+    (name.trim() == key).then_some(text)
+}
+
+/// The files in the folder of `package` that can be the root of its program `bin`: the `path`
+/// its `[[bin]]` table in the package's `manifest` gives, or else where Cargo looks for it.
+/// Only the program named like the package can be `src/main.rs` without saying so.
+fn program_files(manifest: &str, package: &str, bin: &str) -> Vec<String> {
+    let mut tables: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+    let mut in_table = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_table = line.split('#').next().map(str::trim) == Some("[[bin]]");
+            if in_table {
+                tables.push((None, None));
+            }
+        } else if let Some((name, path)) = tables.last_mut().filter(|_| in_table) {
+            *name = name.or(toml_string(line, "name"));
+            *path = path.or(toml_string(line, "path"));
+        }
+    }
+    let table = tables.iter().find(|(name, _)| *name == Some(bin));
+    if let Some((_, Some(path))) = table {
+        let path = path.replace('\\', "/");
+        return vec![path.strip_prefix("./").unwrap_or(&path).to_owned()];
+    }
+    let mut files = vec![
+        format!("src/bin/{bin}.rs"),
+        format!("src/bin/{bin}/main.rs"),
+    ];
+    if bin == package {
+        files.push("src/main.rs".to_owned());
+    }
+    files
 }
 
 /// Reads the lines a check sends to the sender returned, as they come, and sends them on to
@@ -3145,6 +3188,58 @@ mod more;
         assert_eq!(left(&times), None);
     }
 
+    /// Issue #4668: `--bins` runs a name in every program, so changing one or both of the
+    /// programs with a test of that name selects the same run, and a stop of one is the other's.
+    /// Names that fill several commands run again in each that has them, which is another run.
+    #[test]
+    fn a_stopped_selection_is_the_same_for_one_or_both_programs_with_its_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let hang = "fn main() {}\n#[cfg(test)]\nmod tests {\n#[test]\nfn hang() {}\n}\n";
+        let (one, two) = ("src/bin/one.rs", "src/bin/two.rs");
+        std::fs::create_dir_all(dir.path().join("src/bin")).unwrap();
+        for (file, text) in [("Cargo.toml", ""), (one, hang), (two, hang)] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        let changed = |file: &str| FileChange {
+            path: file.into(),
+            before: None,
+            after: Some(hang.into()),
+        };
+        let (first, both) = ([changed(one)], [changed(one), changed(two)]);
+        for (stopped, next) in [(&first[..], &both[..]), (&both[..], &first[..])] {
+            let selected = select(dir.path(), stopped).tests;
+            assert_eq!(selected.len(), stopped.len());
+            let mut times = test_times(&[(one, "tests::hang", 1_000), (two, "tests::hang", 1_000)]);
+            times.runs = vec![CheckTime {
+                at_ms: times.binaries[one].at_ms,
+                at_least: true,
+                selection: Some(selection_id(&selected)),
+                ..run_of(CHANGED, &[one, two], 30)
+            }];
+            let why = choose(dir.path(), next, Some(&ci(times, 8))).left_to_ci;
+            assert!(
+                why.as_ref()
+                    .is_some_and(|why| why.contains("the time limit stopped")),
+                "{why:?}"
+            );
+        }
+
+        let many: Vec<Selected> = (0..100)
+            .map(|i| Selected {
+                unit: Unit {
+                    package: String::new(),
+                    target: Target::Bins,
+                },
+                name: format!("tests::{}_{i}", "long".repeat(20)),
+                added: true,
+            })
+            .collect();
+        assert_ne!(
+            selection_id(&many),
+            selection_id(many.iter().chain(many.iter()))
+        );
+    }
+
     /// Issue #4668: a change to `src/agent/pull_rounds.rs` runs its own unit tests, which stay
     /// under 10 minutes on the clock by times that add up to more, whatever the rest of the
     /// suite takes.
@@ -3982,6 +4077,58 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; fini
         assert!(run.binaries.iter().all(|b| b.all_named));
         let check = run.check.unwrap();
         assert!(check.failed && check.millis == 5_000, "{check:?}");
+    }
+
+    /// Issue #4668: nextest names a program, not its file, so its times go to the file the
+    /// manifest gives that name, or that Cargo finds by it. `src/main.rs` is no other program's:
+    /// one whose file isn't known records nothing, and the primary program keeps its tests.
+    #[test]
+    fn nextest_times_of_a_program_go_to_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = "[package]\nname = \"app\"\n";
+        let helper = "\n[[bin]] # Not under src/bin.\nname = \"helper\"\npath = \
+                      \"./tools/helper.rs\"\n\n[dependencies]\npath = \"src/main.rs\"\n";
+        let renamed = "\n[[bin]]\npath = 'src/main.rs'\nname = 'cli'\n";
+        for (file, text) in [
+            ("src/main.rs", ""),
+            ("src/bin/found.rs", ""),
+            ("src/bin/helper.rs", ""),
+            ("tools/helper.rs", ""),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let main = "src/main.rs";
+        for (tables, bin, file) in [
+            (helper, "helper", Some("tools/helper.rs")),
+            (helper, "found", Some("src/bin/found.rs")),
+            (helper, "app", Some(main)),
+            (helper, "other", None),
+            (renamed, "cli", Some(main)),
+            // A form of the manifest it doesn't read.
+            ("\n[[ bin ]]\nname = \"cli\"\n", "cli", None),
+        ] {
+            let manifest = format!("{package}{tables}");
+            std::fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let earlier =
+                crate::check_history::testing::tests_took(&[(main, "tests::kept", MINUTE)]);
+            TestTimes::record(home.path(), "app", earlier, |_| true).unwrap();
+            let lines = format!(
+                "    Starting 1 test across 1 binary\n        PASS [   0.004s] (1/1) \
+                 app::bin/{bin} tests::adds\n     Summary [   0.005s] 1 test run: 1 passed, 0 \
+                 skipped\n"
+            );
+            let run = read(&lines, None, false, dir.path());
+            let names: Vec<&str> = run.binaries.iter().map(|b| b.name.as_str()).collect();
+            assert_eq!(names, Vec::from_iter(file), "{bin}");
+            assert_eq!(run.check.is_some(), file.is_some(), "{bin}");
+            TestTimes::record(home.path(), "app", run, |_| true).unwrap();
+            let times = TestTimes::load(home.path(), "app");
+            let kept = times.binaries[main].tests.contains_key("tests::kept");
+            assert_eq!(kept, file != Some(main), "{bin}");
+        }
     }
 
     /// Issue #4668: how soon a test failed isn't recorded as what it takes, whichever runner

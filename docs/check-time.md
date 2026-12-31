@@ -192,8 +192,10 @@ keeps:
 - **each test's last three times**, over both runners. `cargo test` doesn't say how long a test
   took, so this is the most it can have taken: from when a thread was free for it, as the tests
   before it finished, to its own finish. `cargo nextest` says each test's own time, but no
-  binary's. A test that failed or was stopped keeps its earlier times: how soon it failed isn't
-  how long it takes;
+  binary's. It names a program, not its file, so the times go to the `path` of the program's
+  `[[bin]]` table, or to where Cargo looks for that name; with no such file, none are kept. A
+  test that failed or was stopped keeps its earlier times: how soon it failed isn't how long it
+  takes;
 - **the last 30 runs** of `changed` and of the suite: the time their binaries ran, without the
   build or the wait for a slot, which binaries those were and which took longest, whether a
   test failed, and, for `changed`, a hash of the tests it selected.
