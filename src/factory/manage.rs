@@ -433,7 +433,7 @@ pub async fn deploy(
         );
         print_restarts(profile, std::slice::from_ref(&worker)).await;
         if no_canary {
-            host.supervisor.start(&worker)?;
+            host.supervisor.start(&worker).await?;
             println!("{worker} takes work; it starts with your agent from now on");
             return Ok(());
         }

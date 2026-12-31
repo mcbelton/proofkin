@@ -3208,6 +3208,7 @@ async fn machine_invite_routes_require_the_ui_token_and_a_boss_and_validate_setu
     let page = invite_page(&profile).await;
     let mut worker = Profile::open_in(home.path(), "worker").unwrap();
     worker.config.owner = Some(profile.name.clone());
+    std::fs::create_dir_all(&worker.dir).unwrap();
     let worker_page = invite_page(&worker).await;
     let state = worker_page.call("GET", "/api/state", None).await.json();
     assert_eq!(state["me"]["can_invite"], false);
