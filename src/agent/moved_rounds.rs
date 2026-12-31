@@ -19,7 +19,7 @@ use super::{Inner, PullAsks};
 use crate::awake::counted;
 use crate::llm::Provider;
 use crate::llm::policy::Workspace;
-use crate::protocol::RoundSignIn;
+use crate::protocol::{Phase, RoundSignIn};
 use crate::pulls::maintenance::{CommentUpdates, UnreadStop};
 use crate::pulls::{MovedRound, Opened, RoundRequest};
 use crate::worktree::{Handover, MAX_PATCH_BYTES, Worktree};
@@ -417,14 +417,26 @@ impl Inner {
         Some((time.left + more).saturating_sub(time.at.elapsed().min(TIME_HEARD)))
     }
 
+    /// Whether step `task_id` runs its checks after its model now, in time that its requester
+    /// leaves out of its `timeout=` (#2004): while it merges, that time counts as merging.
+    fn checks_uncounted(&self, id: &EndpointId, task_id: u64) -> bool {
+        let last = self.last_progress.lock().unwrap();
+        last.get(&(*id, task_id))
+            .is_some_and(|last| last.phase == Phase::Checking && !last.merging)
+    }
+
     /// Waits until step `task_id`'s `timeout=` is about to end the round that starts now, with
     /// enough of it left to keep the round's edits and report them (#4664): forever for a step
-    /// without one. How long that took, in awake time.
+    /// without one, and never while its checks run in time that doesn't count. How long that
+    /// took, in awake time.
     pub(super) async fn near_timeout(&self, id: &EndpointId, task_id: u64) -> Duration {
         let mut kept = None;
         let mut ran = Duration::ZERO;
         loop {
-            let asked = match self.step_left(id, task_id) {
+            let left = self
+                .step_left(id, task_id)
+                .filter(|_| !self.checks_uncounted(id, task_id));
+            let asked = match left {
                 Some(left) => {
                     let keep = *kept.get_or_insert(TIME_TO_KEEP.min(left / 2));
                     if left <= keep {

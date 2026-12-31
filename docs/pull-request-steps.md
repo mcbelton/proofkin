@@ -1604,7 +1604,9 @@ ship after ok pr @alice:shop
     of what is left), so that it can keep its edits and say what they are: `the round neared the
     end of its step's time limit after 35 minutes, having changed …`. If the timeout then
     cancels the step, its error repeats that. The worker keeps the edits for up to a day, and
-    the step goes on from them if it comes back there. A worker on an older release doesn't end
+    the step goes on from them if it comes back there. The round doesn't end so while its checks
+    run after the model, as that time doesn't count toward the timeout, except while it merges
+    its base branch in. A worker on an older release doesn't end
     a round before the timeout.
 - A review round or CI fix calls GitHub again when a call fails for a moment (#1588): a TLS
   handshake timeout, a connection reset or refused, a timeout, a host name that doesn't

@@ -10299,6 +10299,62 @@ mod tests {
         fx.agent.shutdown().await;
     }
 
+    /// Step 7 as `fx`'s agent serves it, with `left` of its `timeout=`.
+    fn serve_step(fx: &TimingOut, left: Duration) {
+        let key = (fx.requester, 7);
+        let step = crate::agent::ServedTask {
+            cancel: None,
+            plan_step: true,
+            repair: false,
+            label: None,
+            awaiting_replay: None,
+            named: None,
+            branch: None,
+            sessions: Default::default(),
+            work: Default::default(),
+            checks_tool: None,
+            opening_warning: None,
+            conflicts: None,
+            log: None,
+            reporter: Default::default(),
+            time_left: None,
+        };
+        let inner = &fx.agent.inner;
+        inner.served.lock().unwrap().running.insert(key, step);
+        inner.hear_time_left(key, left.as_secs(), 0);
+    }
+
+    /// Issue #4664: a round near its step's `timeout=` isn't ended while its checks run, as that
+    /// time doesn't count toward the timeout, unless it merges: then it counts as merging.
+    #[tokio::test]
+    async fn a_round_near_its_timeout_is_not_ended_while_its_checks_run() {
+        const LEFT: Duration = Duration::from_secs(2);
+        let fx = TimingOut::new(Staller::new(0, true, None)).await;
+        let inner = &fx.agent.inner;
+        let report = |phase| {
+            let progress = Progress::new(phase, "running check test");
+            inner.send_progress(&fx.requester, 7, progress);
+        };
+        let soon = Duration::from_secs(20);
+
+        report(Phase::Checking);
+        serve_step(&fx, LEFT);
+        let mut ending = Box::pin(inner.near_timeout(&fx.requester, 7));
+        let checked = tokio::time::timeout(LEFT * 3 / 2, &mut ending).await;
+        assert!(checked.is_err(), "its checks were cut short: {checked:?}");
+        report(Phase::Running);
+        let worked = tokio::time::timeout(soon, ending).await;
+        assert!(worked.is_ok(), "its model's time counts again");
+
+        fx.asks.merging.store(true, Ordering::SeqCst);
+        report(Phase::Checking);
+        serve_step(&fx, LEFT);
+        let merged = tokio::time::timeout(soon, inner.near_timeout(&fx.requester, 7)).await;
+        assert!(merged.is_ok(), "the time it merges counts");
+        inner.served.lock().unwrap().running.clear();
+        fx.agent.shutdown().await;
+    }
+
     /// Issue #4664: a model session that doesn't stop never holds up a round that its step's
     /// `timeout=` is about to end: the round says what it kept within the time left. Its edits
     /// stay here even if its step ends while it still waits for the session.
@@ -10310,30 +10366,11 @@ mod tests {
             let (wt, _) = fx.worktree().await;
             std::fs::write(wt.path.join("a.txt"), "one\nrun 1\n").unwrap();
             let inner = &fx.agent.inner;
-            let key = (fx.requester, 7);
-            let step = crate::agent::ServedTask {
-                cancel: None,
-                plan_step: true,
-                repair: false,
-                label: None,
-                awaiting_replay: None,
-                named: None,
-                branch: None,
-                sessions: Default::default(),
-                work: Default::default(),
-                checks_tool: None,
-                opening_warning: None,
-                conflicts: None,
-                log: None,
-                reporter: Default::default(),
-                time_left: None,
-            };
-            inner.served.lock().unwrap().running.insert(key, step);
             let reporter = ActivityReporter::default();
             reporter.stopping(tokio::spawn(std::future::pending()));
-            inner.hear_time_left(key, LEFT.as_secs(), 0);
+            serve_step(&fx, LEFT);
             let stopping = inner.stopped_at_limit(
-                (&key.0, key.1, TIMING_OUT_ROUND),
+                (&fx.requester, 7, TIMING_OUT_ROUND),
                 &wt,
                 PullTask::Ci(&fx.failures, None, &fx.head),
                 Some(&fx.asks),

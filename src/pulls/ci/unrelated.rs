@@ -1761,24 +1761,46 @@ fn after_comment(text: &str) -> &str {
 /// The string whose text `text` starts with, and what follows its closing quote.
 fn string(text: &str) -> (String, &str) {
     let mut string = String::new();
-    let mut chars = text.char_indices();
-    while let Some((at, c)) = chars.next() {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
         match c {
-            '"' => return (string, &text[at + 1..]),
-            '\\' => match chars.next() {
-                // The string goes on at the next line's text.
-                Some((_, '\n' | '\r')) => {
-                    let rest = chars.as_str().trim_start();
-                    let (more, after) = self::string(rest);
-                    return (string + &more, after);
+            '"' => return (string, rest),
+            // The string goes on at the next line's text.
+            '\\' if rest.starts_with(['\n', '\r']) => rest = rest.trim_start(),
+            '\\' => {
+                if let Some((c, after)) = escaped(rest) {
+                    string.push(c);
+                    rest = after;
                 }
-                Some((_, c)) => string.push(c),
-                None => break,
-            },
+            }
             c => string.push(c),
         }
     }
     (string, "")
+}
+
+/// The character of the escape that `text` starts with, after its backslash, and what follows
+/// it; none for one that Rust doesn't have.
+fn escaped(text: &str) -> Option<(char, &str)> {
+    let c = text.chars().next()?;
+    let rest = &text[c.len_utf8()..];
+    Some(match c {
+        'n' => ('\n', rest),
+        'r' => ('\r', rest),
+        't' => ('\t', rest),
+        '0' => ('\0', rest),
+        'x' => {
+            let code = u8::from_str_radix(rest.get(..2)?, 16).ok()?;
+            (char::from(code), &rest[2..])
+        }
+        'u' => {
+            let (code, after) = rest.strip_prefix('{')?.split_once('}')?;
+            let code = u32::from_str_radix(&code.replace('_', ""), 16).ok()?;
+            (char::from_u32(code)?, after)
+        }
+        c => (c, rest),
+    })
 }
 
 /// What follows a character (`a'`, `\n'`) or, of a lifetime, its quote.
@@ -2152,6 +2174,23 @@ mod tests {
             decided(&[failed], Some(&passed()), &["src/other.rs"], &files),
             depends("docs::links_work", "src/other.rs")
         );
+        // A path can have escapes.
+        for uses in [
+            "include_str!(\"../docs/gu\\x69de.md\");",
+            "include_str!(\"../docs/gu\\u{69}de.md\");",
+            "include_str!(\"../docs/\\u{00_67}uide\\x2Emd\");",
+            "include_str!(\"../docs/\\\n    guide.md\");",
+            "std::fs::read(\"docs\\\\gu\\x69de.md\");",
+        ] {
+            let test = format!("#[test]\nfn links_work() {{ {uses} }}\n");
+            let failed = log(&["FAIL [   0.412s] app::docs links_work", EXIT]);
+            let files = [("tests/docs.rs", test.as_str())];
+            assert_eq!(
+                decided(&[failed], Some(&passed()), &["docs/guide.md"], &files),
+                depends("docs::links_work", "docs/guide.md"),
+                "{uses}"
+            );
+        }
     }
 
     #[test]
