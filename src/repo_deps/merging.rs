@@ -13,7 +13,8 @@
 //!   rebased head;
 //! - only as the base branch's rules allow, never bypassing them, through its merge queue when
 //!   they require one (#2496);
-//! - not while a merge freeze or a failing-main hold holds the repository's merges.
+//! - not while a merge freeze or a failing-main hold holds the repository's merges;
+//! - not when the repository's setting keeps merges with its owner (#4620), or can't be read.
 //!
 //! One that a plan takes over, or supersedes, isn't merged. One that changes a version's first
 //! non-zero number, which Cargo and npm count as breaking (lopdf 0.38 to 0.42), isn't merged
@@ -28,6 +29,7 @@ use super::review::{Diffs, review_pull};
 use super::{BotPull, Github, Planner, State, Update, clip, now_ms, record};
 use crate::github::Repo;
 use crate::profile::{PlanMergeQueue, Profile};
+use crate::project::StepRepo;
 use crate::pulls::retry::PullRef;
 use crate::repo_lessons::{By, audit_repo, merge_hold};
 use crate::tracker::GhApi;
@@ -136,6 +138,17 @@ pub(super) async fn follow(
             named(&breaking)
         ));
     }
+    // The repository may keep merges with its owner (#4620), asked again right before the merge.
+    let kept = || {
+        let repo = StepRepo {
+            host: Some(repo.host.clone()),
+            slug: repo.slug.clone(),
+        };
+        crate::owner_keeps::keeps_merge_outside_plans(profile, repo)
+    };
+    if let Some(why) = kept() {
+        return hold(why);
+    }
     if merge_hold(profile, repo)?.is_some() {
         return Ok(());
     }
@@ -174,6 +187,9 @@ pub(super) async fn follow(
         // Its head moved since the review: the next look reviews the new one.
         Ready::Ready { .. } | Ready::Waiting(_) => return Ok(()),
     };
+    if let Some(why) = kept() {
+        return hold(why);
+    }
     let merged = match merges.merge(repo, pull, &id, &head).await {
         Ok(merged) => merged,
         Err(e) => {

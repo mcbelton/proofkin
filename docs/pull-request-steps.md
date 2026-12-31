@@ -1640,7 +1640,8 @@ ship after ok pr @alice:shop
   **Ready to merge** comment per head commit when GitHub reports `CLEAN`, the head is green,
   no review thread that counts is unresolved, and the Copilot review it requested for that
   head is no longer pending. Both say who merges it: **ready to merge: boss merges it once it's
-  green** when the boss merges it on its own (`plan_merge auto` without `merge=owner`), else
+  green** when the boss merges it on its own (`plan_merge auto` and nothing that
+  [keeps it with you](#who-merges-and-signs-off), such as `merge=owner`), else
   **ready for you to merge**. Green means at least one CI check ran and passed: GitHub
   reports a check on the head other than Proofkin's own `proofkin` status, and the required
   checks (or all checks when none are required) passed. A cancelled check run counts for
@@ -1728,7 +1729,10 @@ ship after ok pr @alice:shop
   the model returns when it has too little to judge, isn't asked
   again. When delegation is off or the worker doesn't report declines, a person decides
   as before. Use `delegate=off` on the pull request step or `delegate: off` on the plan to
-  keep these decisions for people.
+  keep these decisions for people. They also stay with people when the plan's project or the
+  pull request's repository
+  [keeps its sign-offs with the owner](plans.md#keep-merges-and-sign-offs-with-the-owner), or
+  when its setting can't be read.
 - Only opening the pull request needs the peer that signed the work. On [resume](plans.md#plan-resume),
   a peer taking over an open pull request fetches its branch and follows it only if the
   branch still contains the signed commit. It never opens a replacement pull request.
@@ -1761,13 +1765,39 @@ ship after ok pr @alice:shop
   as GitHub counts it, whether or not another run of its job replaced it, and the boss
   doesn't re-run it ([cancelled checks](cancelled-checks.md)).
   To move it to a peer that comes online later,
-  stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`), the
-  boss only tells you when it is ready to merge.
+  stop the waiting step and use **Resume…**. In `plan_merge owner` (or `merge=owner`, or when
+  its project or repository keeps merges with you), the boss only tells you when it is ready to
+  merge.
 - It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `approvers=`,
   `labels=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or
   `merge=hold` and `delegate=off`. It needs edit access (`workspace-write` or `full`) in the
   folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
+
+## Who merges and signs off
+
+([#4620](https://github.com/mcbelton/proofkin/issues/4620).) The boss, the project, the
+repository, the plan and the step can each keep a pull request's merge and its plan's sign-offs
+with you: `plan_merge owner` and `delegate off` on the boss, `--merge owner` and
+`--delegate off` on a project or a repository
+([keep merges and sign-offs with the owner](plans.md#keep-merges-and-sign-offs-with-the-owner)),
+`merge=owner` and `delegate=off` on the step, `delegate: off` on the plan.
+
+- **The stricter wins**, whoever starts the plan: a project's or a repository's setting holds
+  for its plans when you, a peer or the scheduler start them, and a plan or a step can add to
+  it but never give the boss what another keeps. A step with no `merge=` in a project that
+  keeps merges with you waits for you, though the boss is on `auto`; a pull request outside
+  that project still merges as the boss's setting says.
+- **The card says who and why**, in one sentence: **The owner merges: project shop keeps
+  merges with the owner.** It names the step, the plan, the project, the repository or the
+  boss, and when several keep it, the one closest to the work. When the boss merges, it says
+  that its setting lets it. A sign-off's card says the same of who answers it.
+- **A setting that can't be read keeps both with you**, such as a damaged file, a project
+  that is no longer there or a repository the boss doesn't know yet because its peer isn't
+  connected. The card says that the setting couldn't be read, and which. It is read again for
+  each decision, so a change reaches a running boss without a restart.
+- It doesn't change what you may do: you merge on GitHub as before, and
+  [**Merge anyway**](merge-rules.md#who-merges) stays your own merge.
 
 ## Pull requests a plan supersedes
 
@@ -1847,7 +1877,9 @@ CI passes needs no plan: the boss reviews its diff and merges it.
   queue when they require one; and not while merges are frozen or main is failing. The
   activity and the audit say so. One the review holds, or whose merge is refused, waits for
   you, which the activity says once for each commit, with why; one a plan takes over or
-  supersedes isn't merged.
+  supersedes isn't merged. Each one waits for you in a repository that
+  [keeps merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner), or whose
+  setting can't be read: the boss doesn't ask the bot to rebase it either.
 - **Major version updates wait for you.** An update that changes a version's first number
   (tokio 1.40 to 2.0; lopdf 0.38 to 0.42 isn't one), one Renovate marks major, or one whose
   packages and versions Proofkin can't read, isn't taken over on its own: the activity says

@@ -1595,6 +1595,72 @@ mod tests {
         assert!(matches!(&after[&45].state, State::Queued { head: at, .. } if *at == head('9')));
     }
 
+    /// Issue #4620: the boss neither merges a green, reviewed bot pull request of a repository
+    /// that keeps merges with its owner, nor asks the bot to rebase one that is behind. The feed
+    /// says why once. Back at the boss's setting, the next look merges it, though the boss leaves
+    /// its plans' pull requests to its owner.
+    #[tokio::test]
+    async fn a_repository_that_keeps_merges_leaves_its_bots_pull_requests_to_its_owner() {
+        use crate::owner_keeps::{KeepsChange, MergeKept};
+        use crate::profile::{PlanMerge, PlanMergeQueue};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(root.path(), "alice").unwrap();
+        profile.config.plan_merge = PlanMerge::Owner;
+        profile.config.plan_merge_queue = PlanMergeQueue::Strict;
+        profile.save().unwrap();
+        let app = repo(root.path(), "app", "acme/app");
+        RepoStore {
+            repos: vec![app.clone()],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        crate::repo_lessons::set_deps(&profile, &app, true, &owner(), "the web UI").unwrap();
+        let title = "Bump lopdf from 0.38.0 to 0.38.1";
+        let host = Host(
+            vec![pull(40, "dependabot", title, Ci::Passing)],
+            BTreeMap::new(),
+        );
+        let head = "a".repeat(40);
+        let bot = ["dependabot[bot]"];
+        let mut merger = Merger {
+            diffs: BTreeMap::from([(40, cargo_diff("lopdf", "0.38.0", "0.38.1", &head, &bot))]),
+            behind: BTreeSet::from([head.clone()]),
+            ..Merger::default()
+        };
+        let boss = Boss::default();
+        let keeps = |merge| {
+            let change = KeepsChange {
+                merge: Some(merge),
+                delegate: None,
+            };
+            crate::repo_settings::change_keeps(&profile, "github.com/acme/app", change).unwrap();
+        };
+
+        keeps(MergeKept::Owner);
+        for _ in 0..2 {
+            look(&profile, &host, &merger, &boss, &owner())
+                .await
+                .unwrap();
+        }
+        assert!(merger.merged.lock().unwrap().is_empty());
+        assert!(merger.rebased.lock().unwrap().is_empty());
+        let why = "its CI passes, but repository github.com/acme/app keeps merges with the owner";
+        let told = boss.told.lock().unwrap().clone();
+        assert_eq!(
+            told.iter().filter(|t| t.contains(why)).count(),
+            1,
+            "{told:?}"
+        );
+
+        keeps(MergeKept::Default);
+        merger.behind.clear();
+        look(&profile, &host, &merger, &boss, &owner())
+            .await
+            .unwrap();
+        assert_eq!(*merger.merged.lock().unwrap(), vec![(40, head)]);
+    }
+
     /// Issue #2529: the plan that takes over a bot's failing pull request holds, under the text
     /// of its step that redoes the update, the pull request's failing jobs and their failed
     /// steps' logs as CI's output in an envelope, since steps can't read pull requests; a log gh

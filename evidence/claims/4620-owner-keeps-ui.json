@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-KEEPS-UI-4620",
+      "area": "ui",
+      "claim": "The web UI's project form keeps a project's merges, its sign-offs or both with its owner (issue #4620), for a new project and one being changed, with a labelled checkbox for each whose hint says that the boss's setting applies while it isn't ticked. It sends only what the owner changed. Its route saves that, leaves the rest as it is, refuses a setting it doesn't know, and returns the setting in its answer and in the page's state. A pull request step's card says who merges and why from the step's merge_by, also when a setting couldn't be read, as text and never as HTML; without merge_by the card is as it was.",
+      "tests": [
+        "ui::the_project_forms_route_saves_and_returns_what_stays_with_the_owner",
+        "ui::the_project_form_takes_hosts_and_shows_each_error_by_its_field",
+        "ui::a_proofkin_change_left_to_its_owner_shows_its_diff_and_merges_as_owner_after_asking"
+      ]
+    }
+  ]
+}

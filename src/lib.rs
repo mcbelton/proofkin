@@ -73,6 +73,7 @@ pub mod network;
 pub mod ops;
 pub mod outbound;
 pub mod overrides;
+pub mod owner_keeps;
 pub mod peer_names;
 pub mod peer_usage;
 pub mod perf;

@@ -3537,14 +3537,18 @@ pub(crate) async fn run_plan_reporting(
                                     .as_ref()
                                     .and_then(|profile| profile.reload().ok()?.github_user())
                                     .or_else(|| ctx.recipients.github.clone());
-                                // The peer says who merges it: this boss (as `Merges` does,
-                                // with `plan_merge auto`), unless the step leaves it to its owner.
-                                ask.boss_merges = !step.merge_owner
-                                    && ctx.owner_profile.as_ref().is_some_and(|profile| {
-                                        profile.reload().is_ok_and(|profile| {
-                                            profile.config.plan_merge
-                                                == crate::profile::PlanMerge::Auto
-                                        })
+                                // The peer says who merges it, by the settings as saved now
+                                // (#4620); `Merges` asks them again before it merges.
+                                ask.boss_merges =
+                                    ctx.owner_profile.as_ref().is_some_and(|profile| {
+                                        super::merges::boss_merges_on(
+                                            profile,
+                                            ctx,
+                                            plan,
+                                            step,
+                                            &peer,
+                                            task.share.as_deref(),
+                                        )
                                     });
                                 // Cancelling CI on a conflicting head is this boss's setting.
                                 ask.ci_cancel_off =

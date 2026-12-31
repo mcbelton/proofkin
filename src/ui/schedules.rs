@@ -250,6 +250,10 @@ pub struct ScheduleMessages {
     pub notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<ScheduleStart>,
+    /// The decisions each run needs, by the settings and the connected peers' folders: only in
+    /// the answer to a schedule check, and none from an agent of an older release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_waits: Option<crate::schedule::PersonWaits>,
 }
 
 /// `schedule add` saves the same anchor the agent used for the first slot.
@@ -282,6 +286,7 @@ impl ScheduleMessages {
             warnings,
             notes,
             start: None,
+            person_waits: None,
         }
     }
 }
@@ -315,12 +320,7 @@ fn with_person_waits(
 ) -> Result<Value, ApiError> {
     let plan = Plan::parse(text)
         .map_err(|e| bad_request(format!("the scheduled plan is invalid: {e:#}")))?;
-    let profile = s
-        .info
-        .profile
-        .reload()
-        .map_err(|e| internal(format!("{e:#}")))?;
-    let found = crate::schedule::person_waits(&plan, &profile.config);
+    let found = ops::PlanCheck::live(s).person_waits(&plan);
     if !found.delegated.is_empty() {
         answer["delegated"] = json!(found.delegated);
     }
@@ -355,6 +355,9 @@ pub(super) async fn check_schedule(
     };
     let problems = check_live(&s, &text).await?;
     let mut messages = ScheduleMessages::of(&problems);
+    messages.person_waits = Plan::parse(&text)
+        .ok()
+        .map(|plan| ops::PlanCheck::live(&s).person_waits(&plan));
     if let Some(when) = body.when {
         let when =
             crate::schedule::When::parse(&when).map_err(|e| bad_request(format!("{e:#}")))?;
@@ -373,9 +376,18 @@ pub(super) async fn check_schedule(
 pub(super) async fn check_offline(profile: &Profile, text: &str) -> Result<ScheduleMessages> {
     let plan = Plan::parse(text).context("the scheduled plan is invalid")?;
     let check = ops::PlanCheck::offline(profile)?;
-    Ok(ScheduleMessages::of(
-        &check.problems(text, &plan, true).await,
-    ))
+    let mut messages = ScheduleMessages::of(&check.problems(text, &plan, true).await);
+    messages.person_waits = Some(check.person_waits(&plan));
+    Ok(messages)
+}
+
+/// The decisions each run of plan `text` needs, by the saved profile alone.
+pub(super) fn person_waits_offline(
+    profile: &Profile,
+    text: &str,
+) -> Result<crate::schedule::PersonWaits> {
+    let plan = Plan::parse(text).context("the scheduled plan is invalid")?;
+    Ok(ops::PlanCheck::offline(profile)?.person_waits(&plan))
 }
 
 #[derive(Deserialize)]
@@ -650,6 +662,9 @@ pub(super) struct ProjectBody {
     /// `repos` in any form.
     #[serde(default)]
     first: Option<String>,
+    /// Whether its merges and sign-offs stay with the owner. What is left out stays as it is.
+    #[serde(default)]
+    keeps: crate::owner_keeps::KeepsChange,
 }
 
 impl ProjectBody {
@@ -665,7 +680,8 @@ impl ProjectBody {
 }
 
 /// `POST /api/projects`: creates or replaces a project (see [`crate::project`]). A refusal
-/// names the `field` it is about: `name`, `repos` (also for `order`) or `tracker`.
+/// names the `field` it is about: `name`, `repos` (also for `order`) or `tracker`. The answer
+/// has what it `keeps` with its owner, as saved.
 pub(super) async fn save_project(
     State(s): State<AppState>,
     Json(body): Json<ProjectBody>,
@@ -685,14 +701,15 @@ pub(super) async fn save_project(
         Some(first) => project.still_first(first),
         None => project,
     };
-    crate::project::ProjectStore::update(&s.info.profile.projects_path(), |store| {
-        store.set(project.clone());
-        Ok(())
+    let saved = crate::project::ProjectStore::update(&s.info.profile.projects_path(), |store| {
+        Ok(store.replace(project, body.keeps))
     })
     .map_err(|e| internal(format!("{e:#}")))?;
-    s.system("info", format!("Project {} saved", project.name));
+    s.system("info", format!("Project {} saved", saved.name));
     s.broadcast_peers();
-    Ok(Json(json!({ "name": project.name })))
+    Ok(Json(
+        json!({ "name": saved.name, "keeps": saved.keeps.shown() }),
+    ))
 }
 
 /// `DELETE /api/projects/{name}`: plans that name it no longer check out.

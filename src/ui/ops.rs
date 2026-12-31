@@ -414,6 +414,11 @@ impl<'a> PlanCheck<'a> {
         })
     }
 
+    /// The decisions each run of `plan` needs when it is scheduled.
+    pub(super) fn person_waits(&self, plan: &Plan) -> crate::schedule::PersonWaits {
+        crate::schedule::person_waits(plan, &self.profile, &self.peers, &self.squads)
+    }
+
     pub(super) async fn problems(
         &self,
         text: &str,

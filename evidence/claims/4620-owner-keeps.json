@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-KEEPS-DECISION-4620",
+      "area": "plans",
+      "claim": "One function decides who merges a pull request and one who signs off, from the boss's setting, the project's, the repository's and the plan's or the step's (issue #4620). In every combination the stricter wins, for merges and for sign-offs, and neither kind of setting changes the other. A repository's setting holds for plans in no project, only for work in that repository, and for work whose repository isn't known. A setting that can't be read (a damaged profile, project or repository settings file, or a project that is no longer there) keeps both with the owner, and the reason says it couldn't be read. A decision serializes as who, from and why.",
+      "tests": [
+        "lib::owner_keeps::the_strictest_setting_decides_who_merges_in_every_combination",
+        "lib::owner_keeps::the_strictest_setting_decides_who_signs_off_in_every_combination",
+        "lib::owner_keeps::a_repositorys_setting_holds_in_no_project_and_only_for_work_in_it",
+        "lib::owner_keeps::a_setting_that_cant_be_read_keeps_merges_and_sign_offs_with_the_owner",
+        "lib::owner_keeps::a_decision_serializes_as_who_from_and_why"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-SETTING-4620",
+      "area": "plans",
+      "claim": "proofkin project create and proofkin inbox repo set take --merge owner and --delegate off, and default for either goes back to the boss's setting (issue #4620). What is left out stays as it is, also when a project is replaced from the command line or in the web UI. proofkin project list and proofkin inbox repo list show the setting, also of a repository that isn't connected, and say when it can't be read. The next decision of a boss that is already running follows a change. Projects and repositories saved before this have no setting, so the boss's holds. A repository settings file that can't be read is never overwritten.",
+      "tests": [
+        "lib::owner_keeps::the_options_change_only_what_they_name_and_default_goes_back",
+        "lib::owner_keeps::going_back_to_the_bosss_setting_reaches_the_next_decision",
+        "lib::owner_keeps::settings_saved_before_this_change_keep_todays_behavior",
+        "lib::project::a_project_replaced_without_the_options_still_keeps_merges_and_sign_offs_with_its_owner",
+        "lib::repo_settings::a_repository_saves_what_stays_with_its_owner_until_it_goes_back_to_the_bosss_setting",
+        "lib::repo_settings::a_change_never_overwrites_repository_settings_that_cant_be_read",
+        "inbox::a_projects_and_a_repositorys_commands_save_and_show_what_stays_with_the_owner",
+        "ui::settings_makes_and_removes_a_project_of_three_repositories"
+      ]
+    }
+  ]
+}

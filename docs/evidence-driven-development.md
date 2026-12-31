@@ -710,6 +710,9 @@ review @alice:app verify=test Check the change:
   up to 200 characters of the reply, redacted and without control characters. The card also
   says if the model times out, fails, or asks for changes after the last round.
   Use `delegate=off` on a sign-off or `delegate: off` for the whole plan to keep it for you.
+  A project or a repository can
+  [keep its sign-offs with you](plans.md#keep-merges-and-sign-offs-with-the-owner) too; the
+  card then says which one does, or that its setting couldn't be read.
   Sign-offs on Microsoft 365 changes always wait for you. The boss signs the answer as
   your delegate; the card, feed, and audit log distinguish it from your own answer.
 - **Release bump sign-offs** (#3615): only a repository's release flow can enable this

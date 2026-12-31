@@ -1,8 +1,95 @@
 //! The `.proofkin/` change of a ready pull request whose merge the boss leaves to its owner
 //! (#3040): what its card shows for Merge as owner, and the hash the owner's approval holds.
+//! And [`MergeRule`]: whether the boss may merge a pull request by itself (#4620).
 
+use serde::{Deserialize, Serialize};
+
+use super::{Plan, RunPauses, Step};
+use crate::owner_keeps::{Decision, Settings, Who, who_merges_with};
+use crate::profile::{PlanMerge, Profile};
+use crate::project::StepRepo;
 use crate::protocol::{OwnerMerge, ReadyPullRequest};
 use crate::pulls::ChangedFile;
+
+/// What a pull request's plan says about who merges it. The merge queue keeps it with the pull
+/// request (#4620), as another plan may merge it in a batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeAsk {
+    /// The project its plan names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Its step says `merge=owner`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge_owner: bool,
+    /// Its owner clicked Merge anyway: the merge is theirs, which the boss only makes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anyway: bool,
+}
+
+impl MergeAsk {
+    pub(super) fn of(plan: &Plan, step: &Step, pauses: &RunPauses) -> Self {
+        Self {
+            project: plan.project.clone(),
+            merge_owner: step.merge_owner,
+            anyway: pauses.merged_anyway(&step.id).is_some(),
+        }
+    }
+
+    /// The question about a pull request of `repo`; none is a repository that isn't known.
+    pub(super) fn in_repo(self, repo: Option<StepRepo>) -> MergeRule {
+        MergeRule { ask: self, repo }
+    }
+}
+
+/// The question whether the boss may merge a pull request by itself, asked again right before
+/// each merge: the settings may have changed since the plan started.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct MergeRule {
+    ask: MergeAsk,
+    repo: Option<StepRepo>,
+}
+
+/// Who merges a pull request, by the settings as saved now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Ruling {
+    pub decision: Decision,
+    /// The boss makes the merge: by the settings, or as its owner's Merge anyway asked.
+    pub boss_may: bool,
+    /// Only its project's or its repository's setting, or one that couldn't be read, keeps it
+    /// with its owner: their Merge anyway has the boss merge it.
+    pub kept_by_place: bool,
+}
+
+impl MergeRule {
+    pub(super) fn read(&self, profile: &Profile) -> Ruling {
+        let settings = Settings::read(
+            profile,
+            self.ask.project.as_deref(),
+            std::slice::from_ref(&self.repo),
+        );
+        let mut decision = who_merges_with(&settings, self.ask.merge_owner);
+        let kept = decision.who == Who::Owner;
+        // `from` names one of the settings that keep it, so the boss's is read by itself.
+        let kept_by_place = kept
+            && !self.ask.merge_owner
+            && profile
+                .reload()
+                .is_ok_and(|boss| boss.config.plan_merge == PlanMerge::Auto);
+        let anyway = kept_by_place && self.ask.anyway;
+        if anyway {
+            decision.why += " With Merge anyway, they asked the boss to merge this one.";
+        }
+        Ruling {
+            boss_may: !kept || anyway,
+            kept_by_place,
+            decision,
+        }
+    }
+
+    pub(super) fn boss_may(&self, profile: &Profile) -> bool {
+        self.read(profile).boss_may
+    }
+}
 
 impl OwnerMerge {
     pub(super) fn at(&self, ready: &ReadyPullRequest) -> bool {

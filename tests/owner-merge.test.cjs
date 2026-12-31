@@ -3,7 +3,8 @@
 // which asks in its own dialog naming the files, then POSTs the files and the diff's hash to
 // the step's merge-as-owner route; a refusal shows on the card in the agent's words. Approved,
 // the card says it waits its turn in the merge queue; an approval dropped for a new diff shows
-// it and asks again. While it waits, the plan is under Needs you. app.js's taskNode and
+// it and asks again. While it waits, the plan is under Needs you. A pull request step's card also
+// says who merges and why, from its `merge_by` (#4620). app.js's taskNode and
 // task-groups.js run on the small fake page of tests/fake-page.cjs, the page's dialog mounted
 // from ui/index.html, with the agent's answers played by a fake fetch. tests/ui.rs runs this
 // with node.
@@ -215,6 +216,49 @@ async function ask(choose) {
     return fire($("#owner-merge-cancel"), "click");
   });
   assert.equal(document.querySelectorAll("img, script, b").length, 0, "no element from the diff or the file names");
+
+  // Who merges and why (#4620), in the boss's words, on a card that is otherwise as it was.
+  const mergeBy = () => card().querySelectorAll(".merge-by").map(words);
+  const showBy = (by, more = {}) => {
+    show(ownerMerge());
+    Object.assign(sandbox.state.tasks[0], { merge_by: by }, more);
+    sandbox.renderTasks();
+  };
+  show(ownerMerge());
+  assert.deepEqual(mergeBy(), [], "a step without it has no line");
+  const squeezed = (text) => text.replace(/\s+/g, "");
+  const before = squeezed(words(card()));
+  const unread = { who: "owner", from: "project", why: "The owner merges: project shop's setting couldn't be read." };
+  for (const [by, line] of [
+    [{ who: "owner", from: "project", why: "The owner merges: project shop keeps merges with the owner." },
+      "The owner merges: project shop keeps merges with the owner."],
+    [{ who: "boss", from: "boss", why: "The boss merges: its setting lets it." }, "The boss merges: its setting lets it."],
+    [unread, unread.why],
+    [{ who: "owner", from: "repository", why: "the repositories' settings couldn't be read" },
+      "The owner merges: the repositories' settings couldn't be read"],
+    [{ who: "owner", from: "step" }, "The owner merges."],
+  ]) {
+    showBy(by);
+    assert.deepEqual(mergeBy(), [line]);
+    assert.equal(squeezed(words(card())).replace(squeezed(line), ""), before, "the rest of the card is as it was");
+    assert.equal(button("Merge as owner…").getAttribute("aria-label"), "Merge as owner… step ship");
+  }
+  // Also from the step's progress, and while it waits; not once it is done, nor on another step.
+  showBy(undefined);
+  sandbox.state.tasks[0].progress.merge_by = unread;
+  sandbox.renderTasks();
+  assert.deepEqual(mergeBy(), [unread.why]);
+  showBy(unread, { status: "waiting", progress: undefined });
+  assert.deepEqual(mergeBy(), [unread.why]);
+  for (const more of [{ status: "done", finished_ms: 2 }, { pull_request: false }]) {
+    showBy(unread, more);
+    assert.deepEqual(mergeBy(), []);
+  }
+  // HTML in it, such as in a project's name, shows as written and makes no element.
+  const marked = 'The owner merges: project <b onclick="x()">shop</b> keeps merges with the owner.';
+  showBy({ who: "owner", from: "project", why: marked });
+  assert.deepEqual(mergeBy(), [marked]);
+  assert.equal(card().querySelectorAll("b").length, 0);
 
   // A plan that isn't going offers no merge.
   sandbox.planGoing = false;

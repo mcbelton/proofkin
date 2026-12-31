@@ -777,6 +777,8 @@ pub(super) async fn try_folder_checks(profile: &Profile, name: &str) -> Result<(
 
 pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
     use proofkin::github::{RepoStore, link, task_branches, unlink};
+    use proofkin::repo_account::RepoRef;
+    use proofkin::repo_settings::describe_keeps;
     match command {
         RepoCommand::Link {
             repo,
@@ -812,14 +814,18 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
             );
         }
         RepoCommand::List { profile } => {
-            for r in RepoStore::load(&Profile::open(&profile.name)?.repos_path())?.repos {
+            let profile = Profile::open(&profile.name)?;
+            for r in RepoStore::load(&profile.repos_path())?.repos {
+                let repo = RepoRef {
+                    host: r.host,
+                    slug: r.slug,
+                };
                 println!(
-                    "  {:<14} {}/{} ({})  {}",
+                    "  {:<14} {repo} ({})  {}  {}",
                     r.name,
-                    r.host,
-                    r.slug,
                     r.branch,
-                    r.path.display()
+                    r.path.display(),
+                    describe_keeps(&profile, &repo)
                 );
             }
         }
@@ -895,7 +901,9 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
         RepoCommand::Connect(args) => connect_repo(*args).await?,
         RepoCommand::Show { name, profile } => {
             let profile = Profile::open(&profile.name)?;
-            print!("{}", proofkin::repo_fit::fit(&profile, &name)?.text());
+            let seen = proofkin::repo_fit::gather(&profile, &name)?;
+            print!("{}", proofkin::repo_fit::report(&seen).text());
+            println!("{}", describe_keeps(&profile, &seen.repo));
         }
         RepoCommand::Sync { name, profile } => {
             let profile = Profile::open(&profile.name)?;

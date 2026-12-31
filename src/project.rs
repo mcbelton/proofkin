@@ -22,6 +22,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::PeerInfo;
+use crate::owner_keeps::{KeepsChange, OwnerKeeps};
 use crate::plan::{Plan, Problem, SquadStore, Step, StepState, Target};
 use crate::profile::Profile;
 use crate::repo_account::{AzureRepo, RepoHost};
@@ -157,6 +158,9 @@ pub struct Project {
     /// The repository given first, when the project has no tracker and another lands first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) first: Option<String>,
+    /// Whether its merges and its sign-offs stay with its owner (#4620).
+    #[serde(default, skip_serializing_if = "OwnerKeeps::is_unset")]
+    pub keeps: OwnerKeeps,
 }
 
 /// The repository a step works in.
@@ -236,6 +240,7 @@ impl Project {
             repos: landing.into_iter().map(Named::text).collect(),
             tracker,
             first,
+            keeps: OwnerKeeps::default(),
         })
     }
 
@@ -410,7 +415,17 @@ impl ProjectStore {
             repos: Vec::new(),
             tracker: None,
             first: None,
+            keeps: OwnerKeeps::default(),
         })
+    }
+
+    /// Adds `project`, or replaces the one of its name, and returns it as set: it keeps with
+    /// its owner what the one it replaces does, with `change` made.
+    pub fn replace(&mut self, mut project: Project, change: KeepsChange) -> Project {
+        let was = self.get(&project.name).map(|p| p.keeps).unwrap_or_default();
+        project.keeps = change.apply(was);
+        self.set(project.clone());
+        project
     }
 
     /// Adds `project`, or replaces the one of its name.
@@ -495,6 +510,57 @@ pub fn plan_repos(
     plan.steps
         .iter()
         .filter_map(|step| Some((step.id.clone(), step_repo(step, peers, squads)?)))
+        .collect()
+}
+
+/// Every repository `plan`'s steps work in, for a setting that any of them may have (see
+/// [`crate::owner_keeps::Settings::read`]): those the connected peers that share each step's
+/// folder have linked to it. None for a folder no connected peer shares, as its repository
+/// isn't known now; a step without a folder, or in one linked to no repository, has none.
+/// `squads` is none when they can't be read.
+pub(crate) fn work_repos(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: Option<&SquadStore>,
+) -> Vec<Option<StepRepo>> {
+    plan.steps
+        .iter()
+        .flat_map(|step| step_repos(step, peers, squads))
+        .collect()
+}
+
+/// The repositories `step` may work in, as [`work_repos`] finds them for each step of a plan.
+pub(crate) fn step_repos(
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: Option<&SquadStore>,
+) -> Vec<Option<StepRepo>> {
+    let Some(folder) = step.share.as_deref() else {
+        return Vec::new();
+    };
+    let members: Vec<&PeerInfo> = match &step.target {
+        Target::Peer(name) => peers.iter().filter(|p| &p.name == name).collect(),
+        Target::Squad(name) => squads
+            .and_then(|squads| squads.online(name, peers))
+            .unwrap_or_default(),
+        Target::Workiq => return Vec::new(),
+    };
+    let shared: Vec<_> = members
+        .into_iter()
+        .filter_map(|peer| peer.shares.iter().find(|share| share.name == folder))
+        .collect();
+    if shared.is_empty() {
+        return vec![None];
+    }
+    shared
+        .into_iter()
+        .filter(|share| share.repo.is_some())
+        .map(|share| {
+            share.repo_parts().map(|(host, slug)| StepRepo {
+                host: Some(host.to_owned()),
+                slug: slug.to_owned(),
+            })
+        })
         .collect()
 }
 
@@ -811,6 +877,7 @@ pub fn warnings(
 pub(crate) mod tests {
     use super::*;
     use crate::llm::{Access, Provider};
+    use crate::owner_keeps::{DelegateKept, MergeKept};
     use crate::plan::merge_queue::{self, Entry};
     use crate::shares::ShareInfo;
 
@@ -891,6 +958,49 @@ pub(crate) mod tests {
             pull: None,
             built_on: None,
         }
+    }
+
+    #[test]
+    fn a_plans_work_is_in_every_repository_its_folders_are_linked_to_and_unknown_when_offline() {
+        let mut dev = peer("dev", &[("web", "acme/web"), ("notes", "")]);
+        dev.shares[1].repo = None;
+        let peers = [dev, peer("ops", &[("web", "ghe.example/acme/web")])];
+        let mut squads = SquadStore::default();
+        squads
+            .set("team", strings(&["dev", "ops", "away"]))
+            .unwrap();
+        let on = |host: &str| {
+            Some(StepRepo {
+                host: Some(host.into()),
+                slug: "acme/web".into(),
+            })
+        };
+        let work = |step: &str, squads: Option<&SquadStore>| {
+            let plan = Plan::parse(&format!("{step}\nok after work approve @me Fine?")).unwrap();
+            work_repos(&plan, &peers, squads)
+        };
+        for (step, repos) in [
+            ("work @dev:web Add it", vec![on("github.com")]),
+            // Each connected member's, though they differ.
+            (
+                "work #team:web Add it",
+                vec![on("github.com"), on("ghe.example")],
+            ),
+            (
+                "work #any:web Add it",
+                vec![on("github.com"), on("ghe.example")],
+            ),
+            // Linked to no repository, which is known.
+            ("work @dev:notes Add it", vec![]),
+            ("work #team:notes Add it", vec![]),
+            ("work @dev Add it", vec![]),
+            // Only a peer that isn't connected could tell.
+            ("work @away:web Add it", vec![None]),
+            ("work #team:api Add it", vec![None]),
+        ] {
+            assert_eq!(work(step, Some(&squads)), repos, "{step}");
+        }
+        assert_eq!(work("work #team:web Add it", None), [None]);
     }
 
     #[test]
@@ -1446,6 +1556,39 @@ b-pr after b pr @ent:web
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
         // Another project's change keeps it as it was.
         assert_eq!(serde_json::to_string_pretty(&store).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_project_replaced_without_the_options_still_keeps_merges_and_sign_offs_with_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.json");
+        let replace = |repos: &[&str], change: KeepsChange| {
+            let shop = project(repos, None).unwrap();
+            ProjectStore::update(&path, |store| Ok(store.replace(shop, change))).unwrap()
+        };
+        let new = replace(&["acme/web"], KeepsChange::default());
+        assert!(new.keeps.is_unset());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("keeps"));
+
+        let kept = OwnerKeeps {
+            merge_owner: true,
+            delegate_off: true,
+        };
+        let change = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: Some(DelegateKept::Off),
+        };
+        assert_eq!(replace(&["acme/web"], change).keeps, kept);
+        let replaced = replace(&["acme/web", "acme/api"], KeepsChange::default());
+        assert_eq!(replaced.keeps, kept);
+        let saved = ProjectStore::load(&path).unwrap();
+        assert_eq!(saved.find("shop").unwrap(), &replaced);
+
+        let back = KeepsChange {
+            merge: Some(MergeKept::Default),
+            delegate: Some(DelegateKept::Default),
+        };
+        assert!(replace(&["acme/web"], back).keeps.is_unset());
     }
 
     #[test]

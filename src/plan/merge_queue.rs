@@ -27,6 +27,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub use super::owner_merge::MergeAsk;
+
 /// How long an entry stays without its plan marking it seen.
 pub const STALE: Duration = Duration::from_secs(5 * 60);
 
@@ -94,6 +96,10 @@ pub struct Entry {
     /// What it waits for besides its turn, if anything (#3041); see [`Waits`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<Waits>,
+    /// What its plan says about who merges it (#4620), which the boss asks again before it
+    /// merges it in a batch. None is an entry of an older release, which takes its turn alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<MergeAsk>,
 }
 
 impl Entry {
@@ -113,6 +119,7 @@ impl Entry {
             alone_turn: false,
             held: false,
             waits: None,
+            asks: Some(MergeAsk::default()),
         }
     }
 
@@ -129,6 +136,12 @@ impl Entry {
         self
     }
 
+    /// The entry, with what its plan says about who merges it (see [`Entry::asks`]).
+    pub fn with_asks(mut self, asks: MergeAsk) -> Self {
+        self.asks = Some(asks);
+        self
+    }
+
     fn is(&self, run: &str, step: &str) -> bool {
         self.run == run && self.step == step
     }
@@ -141,7 +154,7 @@ impl Entry {
     }
 
     fn has_head(&self) -> bool {
-        self.head.is_some() && self.branch.is_some()
+        self.head.is_some() && self.branch.is_some() && self.asks.is_some()
     }
 
     fn batchable(&self) -> bool {
@@ -156,6 +169,7 @@ impl Entry {
             url: self.url.clone(),
             head: self.head.clone().unwrap_or_default(),
             branch: self.branch.clone().unwrap_or_default(),
+            asks: self.asks.clone(),
         }
     }
 }
@@ -169,6 +183,9 @@ pub struct Member {
     pub url: String,
     pub head: String,
     pub branch: String,
+    /// What its plan says about who merges it (see [`Entry::asks`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<MergeAsk>,
 }
 
 impl Member {
@@ -1740,6 +1757,7 @@ mod tests {
             url: String::new(),
             head: String::new(),
             branch: String::new(),
+            asks: None,
         };
         let mut batch = Batch {
             repo: APP.into(),

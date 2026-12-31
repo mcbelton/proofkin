@@ -2092,6 +2092,11 @@ pub struct Progress {
     /// boss.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_owner: bool,
+    /// For a pull request step: who merges it, which setting decided and why (#4620), as the
+    /// boss last read the settings. Set by the boss. Boxed, as `usual`, to keep [`Message`]
+    /// small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_by: Option<Box<crate::owner_keeps::Decision>>,
     /// The boss is holding a ready merge for a plan sign-off, whether or not anyone was
     /// asked for it yet. Local to the boss: the peer still reports an ordinary merge wait.
     #[serde(skip)]

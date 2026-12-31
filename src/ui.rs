@@ -4633,9 +4633,10 @@ impl PlanProgress {
 /// `projects` as the page lists them: each one's repositories in the order their changes land,
 /// with the folders of connected `peers` linked to each, and what its runs are `tracked_in` (see
 /// [`crate::tracker::project_tracked_in`]; `names_tracker`: whether it names that tracker, else
-/// it is its first repository's; `first`: that repository, when another lands before it). A
-/// repository has its `slug` and its `host`: the one it names, else the one its folders report.
-/// That is null while none reports one, and when they report several, which `hosts` lists.
+/// it is its first repository's; `first`: that repository, when another lands before it), and
+/// what it `keeps` with its owner ([`crate::owner_keeps::OwnerKeeps::shown`]). A repository has
+/// its `slug` and its `host`: the one it names, else the one its folders report. That is null
+/// while none reports one, and when they report several, which `hosts` lists.
 fn listed_projects(
     projects: &[crate::project::Project],
     peers: &[PeerInfo],
@@ -4665,6 +4666,7 @@ fn listed_projects(
                 "tracker": tracked_in(project),
                 "names_tracker": project.tracker.is_some(),
                 "first": project.first,
+                "keeps": project.keeps.shown(),
                 "repos": repos,
             })
         })

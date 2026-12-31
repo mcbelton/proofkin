@@ -80,6 +80,8 @@ pub(super) fn delegated_review(
         .any(|pr| pr.pr && ancestors(plan, &pr.id).contains(&step.id));
     Some(crate::signoff::Review {
         profile: profile.clone(),
+        plan: plan.clone(),
+        step: step.clone(),
         release_bump: ctx
             .release_bump
             .as_ref()

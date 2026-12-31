@@ -602,14 +602,14 @@ fn verdict_steps_done(verdict: &str) -> Option<bool> {
 }
 
 /// A step of a scheduled plan that needs a decision in each run, and what to know of it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepWait {
     pub step: String,
     pub warning: String,
 }
 
 /// The decisions each run of a scheduled plan needs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonWaits {
     /// The steps that wait for a person: the schedule skips its slots meanwhile.
     pub waits: Vec<StepWait>,
@@ -617,21 +617,31 @@ pub struct PersonWaits {
     pub delegated: Vec<StepWait>,
 }
 
-/// The steps of `plan` that wait for a person when it runs with the settings `config`:
-/// sign-offs, and pull requests whose merge is left to the owner. A sign-off the boss's model
-/// answers, by the rule a run uses ([`crate::plan::delegable`]), is listed apart.
-pub fn person_waits(
+/// The steps of `plan` that wait for a person when boss `profile` runs it, by the settings as
+/// saved now and the folders that connected `peers` share: sign-offs, and pull requests whose
+/// merge is left to the owner. A sign-off the boss's model answers is listed apart. Both go by
+/// the rules a run uses ([`crate::owner_keeps`] and [`crate::plan::delegable`]).
+pub(crate) fn person_waits(
     plan: &crate::plan::Plan,
-    config: &crate::profile::ProfileConfig,
+    profile: &crate::profile::Profile,
+    peers: &[crate::agent::PeerInfo],
+    squads: &crate::plan::SquadStore,
 ) -> PersonWaits {
+    use crate::owner_keeps::{Settings, Who, who_merges, who_signs_off};
     use crate::plan::{Target, ancestors, delegable};
-    use crate::profile::PlanMerge;
 
+    let sign_offs = Settings::of_sign_offs(profile, plan, peers, squads);
+    let owner_merges = |step| {
+        let settings = Settings::of_merge(profile, plan, step, peers, squads);
+        who_merges(&settings, step).who == Who::Owner
+    };
     let mut found = PersonWaits::default();
     for step in &plan.steps {
         let id = &step.id;
         let wait = if step.approve {
-            if config.delegate_signoffs && delegable(plan, step, &ancestors(plan, id)) {
+            if who_signs_off(&sign_offs, plan, step).who == Who::Boss
+                && delegable(plan, step, &ancestors(plan, id))
+            {
                 found.delegated.push(StepWait {
                     step: id.clone(),
                     warning: format!("the sign-off in step {id} goes to the boss's model"),
@@ -642,7 +652,7 @@ pub fn person_waits(
                 Target::Peer(name) if name != "me" => format!("{name}'s sign-off in step {id}"),
                 _ => format!("your sign-off in step {id}"),
             }
-        } else if step.pr && (step.merge_owner || config.plan_merge == PlanMerge::Owner) {
+        } else if step.pr && owner_merges(step) {
             format!("you to merge the pull request of step {id}")
         } else if step.pr && step.merge_hold {
             format!("you to release the held merge in step {id}")
@@ -1206,14 +1216,15 @@ mod tests {
     /// profile's settings and what the plan keeps for its owner.
     #[test]
     fn a_plans_waits_for_a_person_follow_its_options_and_the_profiles_settings() {
-        use crate::profile::{PlanMerge, ProfileConfig};
+        use crate::profile::{PlanMerge, Profile};
 
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
         let listed = |text: &str, delegate_signoffs: bool, plan_merge: PlanMerge| {
-            let mut config: ProfileConfig = serde_json::from_str("{}").unwrap();
-            config.delegate_signoffs = delegate_signoffs;
-            config.plan_merge = plan_merge;
+            profile.set_delegate_signoffs(delegate_signoffs).unwrap();
+            profile.set_plan_merge(plan_merge).unwrap();
             let plan = crate::plan::Plan::parse(text).unwrap();
-            let found = person_waits(&plan, &config);
+            let found = person_waits(&plan, &profile, &[], &Default::default());
             let warnings = |steps: Vec<StepWait>| -> Vec<String> {
                 steps.into_iter().map(|wait| wait.warning).collect()
             };
@@ -1264,6 +1275,46 @@ mod tests {
         );
         assert_eq!(listed(&ship(""), true, auto), none);
         assert_eq!(listed("work @w Do it", false, owner), none);
+    }
+
+    /// Issue #4620: with a boss that merges and signs off by itself, a scheduled plan waits for
+    /// its owner where its project or a repository keeps either, or a setting can't be read, and
+    /// its sign-off isn't said to go to the boss's model. Work in another repository doesn't.
+    #[test]
+    fn a_scheduled_plan_waits_for_its_owner_where_a_project_or_repository_keeps_it() {
+        use crate::owner_keeps::tests::{free_boss, set_project, set_repo, setting};
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = free_boss(dir.path());
+        let peers = [crate::project::tests::peer(
+            "w",
+            &[("web", "acme/web"), ("app", "acme/app")],
+        )];
+        let waits = |project: &str, folder: &str| {
+            let text = format!(
+                "{project}work @w:{folder} Do it\nok after work approve @me Good?\n\
+                 ship after ok pr @w:{folder}"
+            );
+            let plan = crate::plan::Plan::parse(&text).unwrap();
+            let found = person_waits(&plan, &profile, &peers, &Default::default());
+            let steps =
+                |waits: Vec<StepWait>| waits.into_iter().map(|w| w.step).collect::<Vec<_>>();
+            (steps(found.waits), steps(found.delegated))
+        };
+        let kept = (vec!["ok".to_owned(), "ship".to_owned()], Vec::new());
+        let free = (Vec::new(), vec!["ok".to_owned()]);
+        let shop = "project: shop\n";
+
+        set_project(&profile, setting(true));
+        assert_eq!(waits(shop, "web"), kept);
+        assert_eq!(waits("", "web"), free);
+        set_project(&profile, setting(false));
+        assert_eq!(waits(shop, "web"), free);
+        set_repo(&profile, setting(true));
+        assert_eq!(waits("", "web"), kept);
+        assert_eq!(waits("", "app"), free);
+        std::fs::write(profile.projects_path(), "{").unwrap();
+        assert_eq!(waits(shop, "app"), kept);
     }
 
     #[test]

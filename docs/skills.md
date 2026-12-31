@@ -555,7 +555,9 @@ like `ask`:
   ask, as under `ask`: on a public repository anyone can comment, and lessons steer every later
   task. The fact a peer records says only whether a thread's authors were trusted, not who
   they were. Only the boss and your own peers' word counts: another person's peer judges a
-  thread by whom it trusts, so a lesson from a review round it ran asks you.
+  thread by whom it trusts, so a lesson from a review round it ran asks you. A repository that
+  [keeps merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner), or whose
+  setting can't be read, makes the boss ask too.
 - `ask` (the default): the boss asks you to approve the merge of the ready head.
 - `off`: you merge it, as before.
 

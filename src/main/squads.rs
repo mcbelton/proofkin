@@ -1,4 +1,5 @@
 use super::*;
+use proofkin::owner_keeps::KeepsChange;
 
 #[derive(Subcommand)]
 pub(super) enum SquadCommand {
@@ -40,7 +41,10 @@ examples:
 A repository without a host (acme/web) is the one of that name on any host its folders are on.
 A plan with `project: shop` is tracked in the project's tracker (by default its first --repo),
 and its pull requests merge in the project's order: in the first example acme/infra's first,
-then acme/api's, then acme/web's. Draft one with proofkin plan draft --project shop.")]
+then acme/api's, then acme/web's. Draft one with proofkin plan draft --project shop.
+With --merge owner its pull requests are the owner's to merge, and with --delegate off its
+sign-offs the owner's to answer, whatever the boss's setting; `default` goes back to that
+setting. Replacing the project without them keeps what it had.")]
     Create {
         name: String,
         /// A repository it links: owner/repo (on any host), host/owner/repo or an Azure Repos
@@ -63,9 +67,12 @@ then acme/api's, then acme/web's. Draft one with proofkin plan draft --project s
         #[arg(long, value_name = "TRACKER")]
         tracker: Option<String>,
         #[command(flatten)]
+        keeps: KeepsChange,
+        #[command(flatten)]
         profile: ProfileArg,
     },
-    /// List projects, with their repositories in the order their changes land.
+    /// List projects, with their repositories in the order their changes land, and whether
+    /// merges and sign-offs stay with their owner.
     List {
         #[command(flatten)]
         profile: ProfileArg,
@@ -163,20 +170,21 @@ pub(super) fn run_project(command: ProjectCommand) -> Result<()> {
             repo,
             order,
             tracker,
+            keeps,
             profile,
         } => {
             let profile = Profile::open(&profile.name)?;
             let project = Project::new(&name, &repo, &order, tracker.as_deref())?;
-            ProjectStore::update(&profile.projects_path(), |store| {
-                store.set(project.clone());
-                Ok(())
+            let project = ProjectStore::update(&profile.projects_path(), |store| {
+                Ok(store.replace(project, keeps))
             })?;
             println!(
-                "profile '{}': project {} = {}, in the order their changes land; tracked in {}",
+                "profile '{}': project {} = {}, in the order their changes land; tracked in {}; {}",
                 profile.name,
                 project.name,
                 project.repos.join(", "),
-                proofkin::tracker::project_tracked_in(&profile, &project, &[])
+                proofkin::tracker::project_tracked_in(&profile, &project, &[]),
+                project.keeps.describe()
             );
         }
         ProjectCommand::List { profile } => {
@@ -190,10 +198,11 @@ pub(super) fn run_project(command: ProjectCommand) -> Result<()> {
             }
             for project in store.projects {
                 println!(
-                    "  {:<12} {}; tracked in {}",
+                    "  {:<12} {}; tracked in {}; {}",
                     project.name,
                     project.repos.join(", "),
-                    proofkin::tracker::project_tracked_in(&profile, &project, &[])
+                    proofkin::tracker::project_tracked_in(&profile, &project, &[]),
+                    project.keeps.describe()
                 );
             }
         }

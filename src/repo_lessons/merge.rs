@@ -22,6 +22,8 @@
 //! learned from rounds that include a review thread someone other than the owner or a trusted
 //! peer wrote, cited or not, or that another person's peer reported, is treated as `ask`
 //! ([`Lesson::from_untrusted_review`], [`super::Trace::observe`]).
+//! So is each one of a repository whose setting keeps merges with its owner (#4620), or can't be
+//! read ([`crate::owner_keeps`]).
 //! A compaction always needs the owner's approval, even under `auto`. Only the exact
 //! compaction the boss validated and committed can pass its gate.
 //!
@@ -51,6 +53,7 @@ use super::{
 };
 use crate::Profile;
 use crate::github::Repo;
+use crate::project::StepRepo;
 use crate::worktree::Worktree;
 
 /// How long, in seconds, a lessons pull request stays ready before the boss merges it under
@@ -73,6 +76,8 @@ const CI_STARTING: &str = "waiting for GitHub checks to start";
 const RECHECK: &str = "waiting for the boss to check GitHub again";
 const ASKING: &str = "ready: waiting for your approval";
 const APPROVED: &str = "approved: the boss checks it again before merging";
+/// Why the boss asks before it merges a lesson learned from someone its owner doesn't trust.
+const UNTRUSTED: &str = "a lesson's evidence includes a review thread by someone you don't trust";
 /// What a lessons pull request waits for during its grace period.
 const GRACING: &str = "ready: the boss merges it once it has been ready for an hour, unless \
                        you hold or close it";
@@ -733,10 +738,24 @@ impl Follow<'_> {
         let untrusted = lines
             .iter()
             .any(|(lesson, _)| pull.lessons[*lesson].from_untrusted_review());
-        let asks = mode == MergeMode::Ask || untrusted;
+        // Read right before it merges. Its owner's approval of this head is their own click, so
+        // it merges whatever the repository's setting.
+        let kept = crate::owner_keeps::keeps_merge_outside_plans(
+            profile,
+            StepRepo {
+                host: Some(repo.host.clone()),
+                slug: repo.slug.clone(),
+            },
+        );
+        let asks = mode == MergeMode::Ask || untrusted || kept.is_some();
         let why = if asks {
             if pull.following.approved.as_deref() != Some(head.as_str()) {
-                return follow.ask(&head, mode == MergeMode::Auto, &passed);
+                let because = match kept {
+                    _ if mode != MergeMode::Auto => None,
+                    _ if untrusted => Some(UNTRUSTED.to_owned()),
+                    kept => kept,
+                };
+                return follow.ask(&head, because.as_deref(), &passed);
             }
             "its owner approved its merge"
         } else if now < since + GRACE {
@@ -1435,9 +1454,9 @@ impl Follow<'_> {
         })
     }
 
-    /// Asks its owner to approve its merge at `head`: told once. `untrusted`: it asks because
-    /// a lesson's evidence includes a review thread by someone the owner doesn't trust.
-    fn ask(&self, head: &str, untrusted: bool, passed: &[String]) -> Result<Followed> {
+    /// Asks its owner to approve its merge at `head`: told once, with why it asks though the
+    /// boss merges this repository's lessons pull requests (`because`).
+    fn ask(&self, head: &str, because: Option<&str>, passed: &[String]) -> Result<Followed> {
         let told = self.following(|following| {
             following.waiting = Some(if passed.is_empty() {
                 ASKING.into()
@@ -1454,8 +1473,8 @@ impl Follow<'_> {
             "Lessons pull request {} of {} is ready: approve its merge in the web UI",
             self.pull.url, self.repo.slug
         );
-        if untrusted {
-            said += " (a lesson's evidence includes a review thread by someone you don't trust)";
+        if let Some(because) = because {
+            said += &format!(" ({because})");
         }
         Ok(Followed::said(said))
     }
@@ -2624,6 +2643,47 @@ mod tests {
         assert_eq!(
             said[0],
             format!("Merged lessons pull request {URL} of acme/app: it was ready for an hour")
+        );
+    }
+
+    /// Issue #4620: under auto, the boss doesn't merge the lessons pull request of a repository
+    /// that keeps merges with its owner: it asks them once, saying why, however long the pull
+    /// request is ready, and merges the head they approve.
+    #[tokio::test]
+    async fn under_auto_a_repository_that_keeps_merges_has_the_boss_ask_its_owner_first() {
+        use crate::owner_keeps::{KeepsChange, MergeKept};
+
+        let g = gathering().await;
+        let github = FakeGithub::new(&g.merged);
+        let now = crate::runs::unix_now();
+        opened(&g, &github, now).await;
+        let change = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: None,
+        };
+        crate::repo_settings::change_keeps(&g.profile, "github.com/acme/app", change).unwrap();
+        github.ready(31, "ready");
+        let said = tend(&g, &github, MergeMode::Auto, now + GRACE).await;
+        assert_eq!(
+            said,
+            [format!(
+                "Lessons pull request {URL} of acme/app is ready: approve its merge in the web UI \
+                 (repository github.com/acme/app keeps merges with the owner)"
+            )]
+        );
+        assert!(
+            tend(&g, &github, MergeMode::Auto, now + 9 * GRACE)
+                .await
+                .is_empty()
+        );
+        assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
+
+        let asked = open_pull(&g).unwrap().following.asking.unwrap();
+        approve(&g.profile, &g.repo, &asked, &owner(), "the web UI").unwrap();
+        let said = tend(&g, &github, MergeMode::Auto, now + 9 * GRACE).await;
+        assert_eq!(
+            said[0],
+            format!("Merged lessons pull request {URL} of acme/app: its owner approved its merge")
         );
     }
 

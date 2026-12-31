@@ -292,6 +292,7 @@ fn the_inbox_commands_list_show_ignore_retriage_the_digest_and_repository_settin
         "{WIDGETS}: on; a work repository; \"The widget service\"; work items: issues of \
          contoso-labs/widgets (its own); Teams channels: Widgets/General; keywords: widget"
     );
+    let line = format!("{line}; merges and sign-offs: the boss's setting");
     assert_eq!(set.trim(), format!("profile 'alice': {line}"));
     assert_eq!(ok(home, "alice", &["repo", "list"]).trim(), line);
     let (refused, _, err) = inbox(
@@ -318,6 +319,92 @@ fn the_inbox_commands_list_show_ignore_retriage_the_digest_and_repository_settin
         assert!(!allowed, "{args:?}");
         assert!(err.contains("is a digital worker of 'alice'"), "{err}");
     }
+}
+
+/// `--merge owner` and `--delegate off` (#4620) save on a project and on a repository,
+/// connected or not, and the commands that show them show it; what is left out stays as it is,
+/// and `default` goes back to the boss's setting.
+#[test]
+fn a_projects_and_a_repositorys_commands_save_and_show_what_stays_with_the_owner() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "alice").unwrap();
+    seed(&profile);
+    let home = home.path();
+    let project = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+            .arg("project")
+            .args(args)
+            .args(["--profile", "alice"])
+            .env("PROOFKIN_HOME", home)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "project {args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    const UNSET: &str = "; merges and sign-offs: the boss's setting";
+    const MERGES: &str = "merges: owner; sign-offs: the boss's setting";
+    const BOTH: &str = "merges: owner; sign-offs: owner";
+
+    let create = ["create", "shop", "--repo", "acme/web"];
+    assert!(project(&create).trim().ends_with(UNSET));
+    let merges = project(&[&create[..], &["--merge", "owner"]].concat());
+    assert!(merges.trim().ends_with(MERGES), "{merges}");
+    let both = project(&[&create[..], &["--delegate", "off"]].concat());
+    assert!(both.trim().ends_with(BOTH), "{both}");
+    assert!(project(&create).trim().ends_with(BOTH), "replaced");
+    assert!(project(&["list"]).trim().ends_with(BOTH));
+    let back = ["--merge", "default", "--delegate", "default"];
+    project(&[&create[..], &back].concat());
+    assert!(project(&["list"]).trim().ends_with(UNSET));
+
+    let set =
+        |repo: &str, args: &[&str]| ok(home, "alice", &[&["repo", "set", repo], args].concat());
+    let merges = set(WIDGETS, &["--merge", "owner"]);
+    assert_eq!(
+        merges.trim(),
+        format!("profile 'alice': {WIDGETS}: {MERGES}")
+    );
+    let with_inbox = set(WIDGETS, &["--off", "--delegate", "off"]);
+    assert!(with_inbox.contains(": off; "), "{with_inbox}");
+    assert!(with_inbox.trim().ends_with(BOTH), "{with_inbox}");
+    // The Inbox's other settings leave it as it is.
+    assert!(set(WIDGETS, &["--on"]).trim().ends_with(BOTH));
+    let other = set("acme.ghe.com/acme/web", &["--delegate", "off"]);
+    assert!(
+        other.contains("no connected or linked repository"),
+        "{other}"
+    );
+    let listed = ok(home, "alice", &["repo", "list"]);
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 2, "{listed}");
+    assert!(lines[0].ends_with(BOTH), "{listed}");
+    assert_eq!(
+        lines[1],
+        "acme.ghe.com/acme/web: not connected; merges: the boss's setting; sign-offs: owner"
+    );
+    let json = || -> Value {
+        serde_json::from_str(&ok(home, "alice", &["repo", "list", "--json"])).unwrap()
+    };
+    let shown = json();
+    let owner = json!({ "merge": "owner", "delegate": "off" });
+    assert_eq!(
+        (&shown[0]["name"], &shown[0]["keeps"]),
+        (&json!(WIDGETS), &owner)
+    );
+    assert_eq!(shown[1]["name"], "acme.ghe.com/acme/web");
+    assert_eq!(shown[1]["connected"], false);
+    assert_eq!(
+        shown[1]["keeps"],
+        json!({ "merge": "default", "delegate": "off" })
+    );
+    set("acme.ghe.com/acme/web", &["--delegate", "default"]);
+    assert_eq!(json().as_array().unwrap().len(), 1, "nothing left to show");
+
+    std::fs::write(profile.dir.join("repo-settings.json"), "{").unwrap();
+    let listed = ok(home, "alice", &["repo", "list"]);
+    assert!(listed.contains("couldn't be read"), "{listed}");
+    assert_eq!(json()[0]["keeps"], Value::Null);
 }
 
 /// What Alice's review handler covers, for triage.

@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-KEEPS-SIGNOFFS-4620",
+      "area": "plans",
+      "claim": "With delegated sign-offs on, an approve @me step waits for the owner when the plan's project, or a repository its steps work in, keeps sign-offs with the owner, or when a setting can't be read, and its card says why (issue #4620). The boss's model isn't asked, a setting changed during its review leaves the sign-off to the owner, and turning delegation off and on doesn't hand over one the project keeps. A repository's setting holds for a plan in no project, by the folders connected peers linked to it. A folder no connected peer shares counts as a repository that isn't known. A release bump's sign-off follows the settings too. Plans outside the project and in other repositories are still delegated.",
+      "tests": [
+        "ui::a_project_that_keeps_sign_offs_leaves_them_to_the_owner_and_others_are_delegated",
+        "ui::a_project_that_starts_keeping_sign_offs_during_a_review_leaves_it_to_the_owner",
+        "ui::a_repository_that_keeps_sign_offs_leaves_those_of_plans_in_no_project_to_the_owner",
+        "ui::a_setting_that_cant_be_read_keeps_the_sign_off_with_the_owner_and_says_so",
+        "lib::project::a_plans_work_is_in_every_repository_its_folders_are_linked_to_and_unknown_when_offline",
+        "lib::plan::release_bump::a_repository_that_keeps_sign_offs_leaves_a_bump_to_its_owner"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-DECLINES-4620",
+      "area": "plans",
+      "claim": "With delegated sign-offs on, the review comments a worker declined wait for the owner when the plan's project or the pull request's repository keeps sign-offs with the owner, or when a setting can't be read (issue #4620): the boss's model isn't asked, nothing is posted and the pull request isn't merged. Another repository's setting changes nothing.",
+      "tests": [
+        "pull_reviews::declined_comments_wait_for_the_owner_where_a_project_or_repository_keeps_sign_offs"
+      ]
+    }
+  ]
+}

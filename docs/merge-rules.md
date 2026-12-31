@@ -91,7 +91,8 @@ requests it handled under it (the same as `proofkin repo deps`). It keeps that s
 the repository's merge settings and leaves them as they were. With it on, the boss merges a
 bot pull request whose CI passes once its diff passes a review, by the same rules as a plan's
 pull request: it never bypasses them, it uses the merge queue when they require one, and it
-waits while merges are frozen or main is failing. See
+waits while merges are frozen or main is failing. It leaves them to you when the repository
+[keeps merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner). See
 [Dependency bots' pull requests](pull-request-steps.md#dependency-bots-pull-requests).
 
 ## Conversations
@@ -104,6 +105,11 @@ the merge then waits for them, and the step says "writer to resolve 1 conversati
 are shown without `@`, so the card and progress don't mention anyone.
 
 ## How the boss merges
+
+Whether the boss merges a pull request by itself is a question of your settings, not of the
+branch's rules: a project or a repository can
+[keep merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner). The boss asks it
+again right before each merge, and before it adds a pull request to GitHub's merge queue.
 
 Issue #2496, part 2. The boss merges a plan's pull request only in ways the base branch's
 rules allow:
@@ -128,6 +134,20 @@ rules allow:
   the boss checks the rules itself: the approvals they require, their conversations resolved
   and their required checks passed on the head. It waits while any is missing. If they are
   still missing when its checks' wait ends, it leaves the merge to its owner and names them.
+
+## Who merges
+
+([#4620](https://github.com/mcbelton/proofkin/issues/4620).) Every merge the boss would do by
+itself respects who the pull request's merge is kept with: the boss's own setting, the
+project's, the repository's, the plan's and the step's, the stricter winning
+([who merges and signs off](pull-request-steps.md#who-merges-and-signs-off)). That includes
+the [merge queue](plans.md#the-merge-queue): a pull request that is kept with you doesn't join
+it, and nothing here merges it for you.
+
+**Merge anyway…** stays your own merge, with its confirmation
+([Fix main first](fix-main-first.md#in-the-web-ui)): where a project's or a repository's setting
+keeps merges with you, the boss still makes that one merge for you once you confirm it, and no
+other.
 
 ## Azure Repos branch policies
 

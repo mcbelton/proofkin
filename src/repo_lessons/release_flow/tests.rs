@@ -39,6 +39,8 @@ struct Fake {
     no_runs: bool,
     truncated: bool,
     restart_due: bool,
+    /// The plan it drafts, instead of [`PLAN`].
+    drafted: Option<&'static str>,
 }
 
 #[async_trait]
@@ -210,12 +212,12 @@ impl Boss for Fake {
         assert!(ask.plan().contains("1.2.3"));
         assert!(ask.note().contains("1.2.4"));
         self.calls.lock().unwrap().push("draft".into());
-        Ok(PLAN.into())
+        Ok(self.drafted.unwrap_or(PLAN).into())
     }
 
     async fn submit(&self, run: &str, plan: &str, bump: ReleaseBump) -> Result<u64> {
         assert!(!run.is_empty());
-        assert_eq!(plan, PLAN);
+        assert_eq!(plan, self.drafted.unwrap_or(PLAN));
         assert_eq!(bump.signoff, "ok");
         assert_eq!(bump.repository.slug, "example/app");
         assert_eq!(bump.old.to_string(), "1.2.3");
@@ -1062,6 +1064,24 @@ async fn only_the_selected_trigger_starts_a_bump_and_disabled_repositories_do_no
     tick(&p, &repo, &fake, &fake).await.unwrap();
     assert!(fake.calls.lock().unwrap().is_empty());
     assert!(cards(&p).unwrap().is_empty());
+}
+
+/// Issue #4620: a repository that keeps sign-offs and merges with its owner has its bump drafted
+/// with `delegate: off` and `merge=owner`: the release starts it, and waits for its owner there.
+#[tokio::test]
+async fn a_bump_whose_sign_off_and_merge_stay_with_the_owner_still_starts() {
+    let (_root, p, repo) = fixture(false);
+    let kept = "delegate: off\n\
+                bump @w:app Bump Cargo.toml and Cargo.lock to 1.2.4\n\
+                ok after bump approve @me Check the two version lines\n\
+                ship after ok pr @w:app merge=owner Bump to 1.2.4";
+    let fake = Fake {
+        drafted: Some(kept),
+        ..Default::default()
+    };
+    let merge = reach(&p, &repo, &fake, Stage::Merge).await;
+    assert_eq!(merge.plan.as_deref(), Some(kept));
+    assert_eq!(fake.called("submit"), 1);
 }
 
 #[tokio::test]

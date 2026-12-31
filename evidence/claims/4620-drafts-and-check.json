@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-KEEPS-DRAFT-4620",
+      "area": "plans",
+      "claim": "A plan drafted for a project or a repository that keeps merges with its owner has merge=owner on each pull request step the setting holds for, in place of a merge=hold, and one that keeps sign-offs has delegate: off, even when neither the goal nor the drafting model mentions them, and never twice. The drafting model is told of the setting and why. A repository's setting reaches only the pull requests in that repository, and the sign-offs of plans with work in it. A setting that can't be read keeps both with the owner. A draft for neither, and its prompt, are as they were (#4620).",
+      "tests": [
+        "lib::plan_draft::a_draft_for_a_project_that_keeps_merges_and_sign_offs_says_so",
+        "lib::plan_draft::a_draft_in_no_project_follows_a_repositorys_setting_only_for_work_in_it",
+        "lib::plan_draft::a_draft_without_a_projects_or_repositorys_setting_is_as_it_was",
+        "lib::plan_draft::a_draft_with_a_setting_that_cant_be_read_keeps_both_with_the_owner"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-CHECK-4620",
+      "area": "plans",
+      "claim": "The plan check says, for each pull request step and each sign-off of the owner's, when the setting of the plan's project or of the repository keeps it with the owner, with the rule's reason. A plan without merge=owner or delegate: off still checks out. A setting that can't be read is a warning that says so and that the owner merges and signs off. Without such a setting the check says nothing of it (#4620).",
+      "tests": [
+        "lib::plan::checking::the_plan_check_says_a_projects_setting_keeps_merges_and_sign_offs_with_the_owner",
+        "lib::plan::checking::the_plan_check_says_a_repositorys_setting_keeps_its_merges_with_the_owner_in_no_project",
+        "lib::plan::checking::the_plan_check_says_nothing_of_who_merges_without_a_projects_or_repositorys_setting",
+        "lib::plan::checking::the_plan_check_warns_that_the_owner_merges_when_a_setting_cant_be_read"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-SCHEDULES-4620",
+      "area": "plans",
+      "claim": "A scheduled plan is said to wait for its owner, and needs a confirmation, where its project or a repository keeps its merge or its sign-off with the owner or a setting can't be read, by the rule a run uses (issue #4620). Such a sign-off isn't said to go to the boss's model. The web UI, the schedule check and proofkin schedule add say the same. A folder no connected peer shares counts as a repository that isn't known.",
+      "tests": [
+        "lib::schedule::a_scheduled_plan_waits_for_its_owner_where_a_project_or_repository_keeps_it",
+        "ui::a_schedule_whose_sign_offs_are_delegated_is_saved_without_confirmation",
+        "ui::schedule_add_refuses_a_plan_that_waits_for_a_person_without_confirm_waits"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-RELEASE-4620",
+      "area": "plans",
+      "claim": "An automatic release starts a bump plan drafted with delegate: off and merge=owner, as drafts are for a repository that keeps sign-offs and merges with its owner (issue #4620), instead of holding the release for its draft.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_bump_whose_sign_off_and_merge_stay_with_the_owner_still_starts"
+      ]
+    }
+  ]
+}

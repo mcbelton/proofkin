@@ -323,6 +323,7 @@ mod tests {
     use super::*;
     use crate::audit::{AuditLog, Outcome};
     use crate::evidence::{Evidence, GitCommit, sha256_hex};
+    use crate::owner_keeps::{DelegateKept, KeepsChange};
     use crate::plan::pull_requests::delegated_review;
     use crate::plan::testing::boss_with;
     use crate::plan::{Plan, RunContext, ancestors};
@@ -538,6 +539,55 @@ index 3456789..4567890 100644
             assert!(answer.output.contains(&sha256_hex(patch.as_bytes())));
             agent.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_keeps_sign_offs_leaves_a_bump_to_its_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let keep = KeepsChange {
+            delegate: Some(DelegateKept::Off),
+            ..Default::default()
+        };
+        crate::repo_settings::change_keeps(&profile, "github.com/example/widgets", keep).unwrap();
+        let agent = boss_with(WORKER).await;
+        let plan = Plan::parse("bump @worker:app Bump\nok after bump approve @me Check").unwrap();
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("release".into()),
+            release_bump: Some(bump()),
+            ..Default::default()
+        };
+        let review =
+            delegated_review(&plan, &plan.steps[1], &ancestors(&plan, "ok"), &ctx, &[]).unwrap();
+        assert!(review.release_bump.is_some());
+        let steps = vec![("bump".into(), signed(agent.id(), "base", PATCH))].into();
+        let ask = ApprovalAsk::default();
+        let pending = agent.ask_approval(
+            None,
+            agent.new_task_id(),
+            &ask,
+            false,
+            Some(steps),
+            Some(review),
+            None,
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let request = agent.approvals().pop().unwrap();
+        assert_eq!(
+            request.delegation_error.as_deref(),
+            Some(
+                "The owner signs off: repository github.com/example/widgets keeps sign-offs \
+                 with the owner."
+            )
+        );
+        agent.answer_approval(request.id, true, "").await.unwrap();
+        let answer = pending.await.unwrap();
+        assert!(answer.ok && !answer.evidence.unwrap().delegated);
+        let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+        assert!(audit.is_empty(), "the bump wasn't refused: {audit:?}");
+        agent.shutdown().await;
     }
 
     #[tokio::test]

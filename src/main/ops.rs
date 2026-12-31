@@ -347,10 +347,7 @@ pub(super) async fn run_schedule(command: ScheduleCommand) -> Result<()> {
             if let Some(error) = messages.error {
                 bail!("{error}");
             }
-            let found = proofkin::schedule::person_waits(
-                &Plan::parse(&schedule.plan)?,
-                &profile.reload()?.config,
-            );
+            let found = messages.person_waits.unwrap_or_default();
             for wait in found.waits.iter().chain(&found.delegated) {
                 eprintln!("Warning: {}", wait.warning);
             }
