@@ -249,7 +249,9 @@ The release is in **Needs you**, with what was tried, when:
   pull request.
 
 If you [resume](#pausing-a-release) before the fix is in, the failed jobs run again on the bump
-as it is. If they fail, the release goes back to waiting for the same fix.
+as it is. If they fail, the release goes back to waiting for the same fix. If you merge or close
+the bump's pull request yourself meanwhile, the release waits for no fix: merged, it goes on at
+the checks of the merge commit; closed, it is in **Needs you**.
 
 **Other merges wait.** While the bump is about to merge, the boss merges no other pull request
 of that repository: a ready one says *held: release v1.2.4 is merging its version bump (#17)*.
@@ -290,15 +292,17 @@ issue. The same cases need you, and the two repairs are counted together. Once t
 closed as completed, the release goes on with the default branch's **newest commit** that still
 has the release's version in `Cargo.toml` and passes every required check:
 
-- It passes over a commit with another version, or with a required check that failed or is
-  missing.
+- It passes over a commit with another version, or with a required check that failed, is missing,
+  or was skipped or neutral: on a commit of documentation only, a skipped test says nothing about
+  the code.
 - It waits for a commit whose checks still run, even if the branch gets newer ones meanwhile.
-- If no commit would do for 90 minutes, the release is in **Needs you**. It still goes on by
-  itself once one does.
+- If no commit would do for 90 minutes, or the one it waits for still runs then, the release is
+  in **Needs you**. It still goes on by itself once one does.
 - If the branch has no newer commit, the boss re-runs the failed jobs, and only a pass counts.
 
 A release that needs you after its two repairs, or because Fix main first is off, looks for such
-a commit too, so a fix you put on the default branch lets it go on.
+a commit too, so a fix you put on the default branch lets it go on. If you turn Fix main first
+on, it is repaired as any other, unless it already had its two repairs.
 
 The boss saves the commit it chose before using it, and the audit log names it. If you
 [resume](#pausing-a-release) before the fix is in, the failed jobs run again on the commit the
@@ -312,7 +316,8 @@ A release can be paused in two ways, and both can be true at once:
   reads and starts nothing more for it. A bump plan or workflow already running goes on.
 - **Paused: being fixed.** Something failed and is being fixed. The card says what failed,
   what fixes it (an issue, a plan or a pull request) and what the release waits for. It
-  isn't in **Needs you**. Once the fix is in, this pause ends by itself; a pause by hand stays.
+  isn't in **Needs you**, unless the boss can't sign in to GitHub to see the fix. Once the fix
+  is in, this pause ends by itself; a pause by hand stays.
 
 ```powershell
 proofkin release pause --repo acme/shop --profile boss
@@ -324,7 +329,9 @@ yet, it first says what isn't fixed and asks; `--yes` answers for you. **Pause**
 on [the release card](#the-release-card) do the same. Until you confirm, nothing changes. After
 that, the failed check must run again and pass before the release goes on: GitHub's answer about
 its earlier run doesn't count, and no check is skipped. If it fails, the release waits for the
-same fix again, which doesn't count as another repair.
+same fix again, which doesn't count as another repair. Only its owner, from their own terminal
+or signed-in web UI, pauses or resumes the release of a
+[protected repository](#releasing-a-protected-repository).
 
 Once the tag is made, pausing and resuming by hand are refused, with the reason, also while the
 release is paused for a fix of its tag's workflow. A pause stays after a restart, and when you
@@ -334,10 +341,11 @@ of the release's stage or status.
 ### Pausing from the web API
 
 - `POST /api/repos/{name}/release/pause`, without a body
-- `POST /api/repos/{name}/release/resume`, with `{"confirm": "<token>"}` to confirm
+- `POST /api/repos/{name}/release/resume`, without a body, or with `{"confirm": "<token>"}` to
+  confirm
 
-Each answers `{"message", "release"}`, where `release` is the card. If nothing changed, it
-answers 409 with `{"error"}`. When a resume needs confirming, that answer also has
+For a protected repository, both answer 403 unless the owner's web UI session asks. Each answers
+`{"message", "release"}`, where `release` is the card. If nothing changed, it answers 409 with `{"error"}`. When a resume needs confirming, that answer also has
 `"confirm": {"text", "token"}`: show the text, and send the token back once the owner agrees.
 A token is for one failure, so an old one is asked about again.
 
@@ -390,7 +398,8 @@ goes out as the **next patch version**. Once the issue is closed as completed:
 
 1. The unfinished release, say v1.2.4, stays an unpublished draft with a note that v1.2.5 takes
    its place. If GitHub has no release for the tag, the boss makes that draft. If the workflow
-   had already published it before a later job failed, the boss makes it a draft again.
+   had already published it before a later job failed, the boss makes it a draft again as soon as
+   the failed jobs fail their re-run, so nobody installs it as Latest while the fix is made.
 2. The boss starts v1.2.5 at its version bump, without waiting for the trigger. Its two repairs
    are counted from zero, and its notes also have what was new in v1.2.4. Its card
    (`replaces`) and the audit log name v1.2.4.
@@ -406,6 +415,10 @@ off, as for [the bump's checks](#when-the-bumps-checks-fail), and when:
 - the workflow was cancelled or didn't finish within 90 minutes, or the boss can't read it.
   Re-run it on GitHub. The release goes on by itself once it passes.
 
+If you turn automatic releases off and back on after the workflow failed, the boss starts over
+with the next patch version, which takes this one's place. After a cancelled one, it still waits
+for that workflow.
+
 ## Deploy
 
 The boss upgrades only from the GitHub repository that built it. When idle, it checks
@@ -420,16 +433,22 @@ the web UI isn't asked. A source build cannot upgrade itself.
 
 The boss goes back to the last version that ran when the new one:
 
-- **doesn't start**: three starts fail in a row, or it isn't up after 10 minutes. The
+- **doesn't start**: three starts fail in a row, or it isn't up after 10 minutes. One that can't
+  read the profile's saved files, with those of its release, doesn't count as up. The
   [sign-in service](internet-p2p.md#running-an-agent-unattended) that starts the boss puts the
   last version back. Without the service, the process that installed the release stays until
   the new version is up, and does the same; a crash after that isn't watched. A binary that
-  doesn't run on this machine at all is never put in place.
-- **fails its check**: the boss goes back once it is idle.
+  doesn't run on this machine at all is never put in place. A service that an older Proofkin
+  started keeps running through upgrades and can't do this, so the boss deploys nothing under it:
+  the release is in **Needs you** until you run the `proofkin service install` command it names,
+  then turn automatic releases off and on.
+- **fails its check**: the boss goes back once it is idle, also if a later check passes.
 
 Going back installs the last version from the same release source, with the same checks as any
-installation. If that fails, for example because a mirror no longer has that version, the
-release says so in **Needs you** or the service's log does: install that version yourself.
+installation. If another version was installed meanwhile, that one stays. If going back fails,
+for example because a mirror no longer has that version, the release says so in **Needs you** or
+the service's log does: install that version yourself. Without the service, the process that
+installed the release tries again until it works.
 
 The failed version isn't installed again on this machine, also after a restart: not by the
 release, **Install new releases when idle**, another agent's request or `proofkin --upgrade`.
@@ -502,7 +521,7 @@ A release that doesn't go on says why:
 
 | Card | What it says |
 | --- | --- |
-| **Paused**, with **Paused: being fixed** | What failed, the issue, plan or pull request that fixes it, with a link, what the release waits for and what was tried. It isn't in **Needs you**. |
+| **Paused**, with **Paused: being fixed** | What failed, the issue, plan or pull request that fixes it, with a link, what the release waits for and what was tried. It isn't in **Needs you**, unless the boss can't sign in to GitHub. |
 | **Paused**, with **Paused by hand** | Who paused it, from where and when. A release can be paused both ways: the card then says both. |
 | **Needs you** | The hold reason, including when the boss can't sign in to GitHub, and what was tried. Its **Needs you** item opens the card. |
 | **Waiting** | Its failed check must run again: you resumed it without its fix, or the fix is in but changed no commit. |

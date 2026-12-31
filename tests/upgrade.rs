@@ -5678,6 +5678,33 @@ async fn simultaneous_upgrades_cannot_replace_each_others_verified_candidate() {
 }
 
 #[tokio::test]
+async fn going_back_replaces_only_the_version_that_failed() {
+    let (_dir, exe) = installed();
+    let github = GitHub::start(Release::default()).await;
+    let to = || "0.0.2".parse().unwrap();
+    let newer = b"proofkin 0.0.4";
+    fs::write(&exe, newer).unwrap();
+    let error = github
+        .upgrade(&exe, "0.0.3")
+        .go_back(to(), read_fake_version, read_installed_version)
+        .await
+        .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("is proofkin 0.0.4 now, not the v0.0.3 to go back from"),
+        "{error}"
+    );
+    assert_only_binary(&exe, newer);
+    fs::write(&exe, "proofkin 0.0.3").unwrap();
+    github
+        .upgrade(&exe, "0.0.3")
+        .go_back(to(), read_fake_version, read_installed_version)
+        .await
+        .unwrap();
+    assert_only_binary(&exe, NEW);
+}
+
+#[tokio::test]
 async fn a_staged_binary_left_by_an_interrupted_upgrade_is_replaced() {
     let (_dir, exe) = installed();
     fs::write(

@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -17,13 +18,15 @@ use tokio::time::Instant;
 
 use super::plan_controls::OwnerAsker;
 use super::sessions::{self, Caller};
-use super::{ApiError, AppState, Shared, draft_plan, factory, internal, plan_start, repo_skill};
+use super::{
+    ApiError, AppState, Shared, bad_request, draft_plan, factory, internal, plan_start, repo_skill,
+};
 use crate::agent::WorkKind;
 use crate::github::{Repo, RepoStore};
 use crate::plan::ReleaseBump;
 use crate::plan_draft::Ask;
 use crate::repo_lessons::By;
-use crate::repo_lessons::release_auto::{Settings, check_repo};
+use crate::repo_lessons::release_auto::{Settings, Shown, check_repo};
 pub(super) use crate::repo_lessons::release_flow::VIA;
 use crate::repo_lessons::release_flow::{self as flow, Boss, Progress};
 use crate::runs::RunRecord;
@@ -88,6 +91,7 @@ pub(super) async fn pause(
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let repo = repo_skill::linked(&profile, &name)?;
+    owner_if_protected(&s, &profile, &repo, caller.as_ref()).await?;
     let (by, from) = person(&s, caller).await?;
     let answer = flow::pause(&profile, &repo, &by, from).map_err(internal)?;
     answered(&s, &repo, answer)
@@ -105,15 +109,35 @@ pub(super) async fn resume(
     State(s): State<AppState>,
     Path(name): Path<String>,
     caller: Option<Extension<sessions::Caller>>,
-    body: Option<Json<Resume>>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let profile = s.profile_now();
     let repo = repo_skill::linked(&profile, &name)?;
+    owner_if_protected(&s, &profile, &repo, caller.as_ref()).await?;
     let (by, from) = person(&s, caller).await?;
-    let confirmed = body.and_then(|Json(body)| body.confirm);
+    // Some clients name a JSON body and send none.
+    let confirmed = if body.is_empty() {
+        None
+    } else {
+        let body: Resume = serde_json::from_slice(&body).map_err(bad_request)?;
+        body.confirm
+    };
     let answer =
         flow::resume(&profile, &repo, &by, from, confirmed.as_deref()).map_err(internal)?;
     answered(&s, &repo, answer)
+}
+
+/// Refuses anyone but the owner to pause or resume a protected repository's release.
+async fn owner_if_protected(
+    s: &AppState,
+    profile: &crate::Profile,
+    repo: &Repo,
+    caller: Option<&Extension<Caller>>,
+) -> Result<(), ApiError> {
+    if Shown::read(profile, repo).map_err(internal)?.protected {
+        permission_owner(s, caller.map(|Extension(caller)| caller.clone())).await?;
+    }
+    Ok(())
 }
 
 /// Who asks to change a protected repository's releases (#4742): the owner, from a session of
@@ -194,6 +218,7 @@ impl Boss for Hands {
         manifest: &str,
         reserve: &mut (dyn FnMut() -> Result<()> + Send),
     ) -> Result<()> {
+        crate::service::ensure_goes_back(&self.0.info.profile)?;
         self.0
             .agent
             .deploy_release(version, manifest, reserve)
@@ -201,27 +226,19 @@ impl Boss for Hands {
     }
 
     async fn check(&self, repo: &Repo) -> Result<()> {
-        let profile = &self.0.info.profile;
-        let saved = || -> Result<()> {
-            let now = profile.reload()?;
-            now.trust()?;
-            now.shares()?;
-            flow::read(&now, repo)?;
-            Ok(())
-        };
-        saved().context("it can't read the profile's saved files")?;
+        reads_saved(&self.0.info.profile, Some(repo))?;
         // Only a container listens elsewhere, and there the image's next tag is the upgrade.
         if self.0.listens_wide {
             return Ok(());
         }
-        let port = self.0.port.load(Ordering::Relaxed);
-        let mut answered = super::check_health(port).await;
+        let at = (self.0.listens_on, self.0.port.load(Ordering::Relaxed)).into();
+        let mut answered = super::running_ui::check_health_at(at).await;
         for _ in 1..CHECKS {
             if answered.is_ok() {
                 break;
             }
             tokio::time::sleep(CHECK_AGAIN).await;
-            answered = super::check_health(port).await;
+            answered = super::running_ui::check_health_at(at).await;
         }
         answered
     }
@@ -420,6 +437,7 @@ async fn look(s: &AppState, repo: &Repo) -> Result<()> {
 
 /// How often to see which repositories are due for a look.
 const ROUND: Duration = Duration::from_secs(10);
+const LISTENS_SOON: Duration = Duration::from_millis(500);
 
 /// One look per repository at a time, so a slow draft, download or deployment in one doesn't
 /// hold up the others.
@@ -472,12 +490,56 @@ async fn look_once(weak: Weak<Shared>, repo: Repo) -> Duration {
     flow::next_look(&s.info.profile, &repo).unwrap_or(ROUND)
 }
 
+/// Whether this version reads the profile's saved files, with those of the release of `repo`.
+fn reads_saved(profile: &crate::Profile, repo: Option<&Repo>) -> Result<()> {
+    let read = || -> Result<()> {
+        let now = profile.reload()?;
+        now.trust()?;
+        now.shares()?;
+        if let Some(repo) = repo {
+            flow::read(&now, repo)?;
+        }
+        Ok(())
+    };
+    read().context("it can't read the profile's saved files")
+}
+
 /// Tells what started this version, which a release may just have deployed, that it is up.
 fn note_started(s: &Shared) -> Result<()> {
     let Ok(running) = s.agent.version().parse() else {
         return Ok(());
     };
-    upgrade::deploys::started(&s.info.profile, running)
+    let source = option_env!("PROOFKIN_RELEASE_REPO");
+    note_version(&s.info.profile, running, source)
+}
+
+/// Notes that `running` is up. A look must read the release of `source`, the boss's own, before
+/// it can check a version that release deployed, and go back. So one that can't read it isn't
+/// noted: what started it then goes back, as from one that doesn't start.
+fn note_version(profile: &crate::Profile, running: Version, source: Option<&str>) -> Result<()> {
+    let trying = upgrade::deploys::trying(profile)?;
+    if trying.is_some_and(|trying| trying.version == running && !trying.started) {
+        let linked = RepoStore::load(&profile.repos_path())?.repos;
+        let own = linked.iter().find(|repo| {
+            repo.host.eq_ignore_ascii_case("github.com")
+                && source.is_some_and(|source| repo.slug.eq_ignore_ascii_case(source))
+        });
+        reads_saved(profile, own)?;
+    }
+    upgrade::deploys::started(profile, running)
+}
+
+/// Whether the looks can start: the web UI listens on `port`, and `note` told that this version
+/// is up. A look before that could check, or go back from, a version that still counts as one
+/// that doesn't start.
+fn is_up(up: &mut bool, port: u16, note: impl FnOnce() -> Result<()>) -> bool {
+    if !*up && port != 0 {
+        match note() {
+            Ok(()) => *up = true,
+            Err(error) => eprintln!("Noting the deployed release: {error:#}"),
+        }
+    }
+    *up
 }
 
 pub(super) fn start(s: &AppState) {
@@ -489,7 +551,7 @@ pub(super) fn start(s: &AppState) {
     let agent = s.agent.clone();
     tokio::spawn(async move {
         let mut looks = Looks::default();
-        let mut started = false;
+        let mut up = false;
         let mut round = tokio::time::interval(ROUND);
         loop {
             tokio::select! {
@@ -500,20 +562,19 @@ pub(super) fn start(s: &AppState) {
                 () = looks.ended() => {}
                 _ = round.tick() => {
                     let Some(s) = weak.upgrade() else { return };
-                    // The first round can come before the web UI listens.
-                    if !started && s.port.load(Ordering::Relaxed) != 0 {
-                        match note_started(&s) {
-                            Ok(()) => started = true,
-                            Err(error) => eprintln!("Noting the deployed release: {error:#}"),
+                    let port = s.port.load(Ordering::Relaxed);
+                    if is_up(&mut up, port, || note_started(&s)) {
+                        match RepoStore::load(&s.info.profile.repos_path()) {
+                            Ok(linked) => {
+                                looks.start(linked.repos, |repo| look_once(weak.clone(), repo));
+                            }
+                            Err(error) => {
+                                eprintln!("Reading automatic release repositories: {error:#}");
+                            }
                         }
-                    }
-                    match RepoStore::load(&s.info.profile.repos_path()) {
-                        Ok(linked) => {
-                            looks.start(linked.repos, |repo| look_once(weak.clone(), repo));
-                        }
-                        Err(error) => {
-                            eprintln!("Reading automatic release repositories: {error:#}");
-                        }
+                    } else if port == 0 {
+                        // The first round can come before the web UI listens.
+                        round.reset_after(LISTENS_SOON);
                     }
                 }
             }
@@ -564,15 +625,112 @@ mod tests {
         assert_eq!(looked.lock().unwrap()[3..], ["slow", "quick"]);
     }
 
+    #[test]
+    fn no_look_starts_before_this_version_is_noted_as_up() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let version = |text: &str| text.parse::<Version>().unwrap();
+        let new = version("1.2.4");
+        upgrade::deploys::try_version(&profile, new, version("1.2.3")).unwrap();
+        let note = || upgrade::deploys::started(&profile, new);
+        let started = || upgrade::deploys::trying(&profile).unwrap().unwrap().started;
+        let mut up = false;
+        assert!(!is_up(&mut up, 0, note), "it doesn't listen yet");
+        assert!(!started());
+
+        let file = profile.dir.parent().unwrap().join(".deploys.json");
+        let saved = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "{").unwrap();
+        assert!(!is_up(&mut up, 7420, note), "it couldn't be noted");
+        std::fs::write(&file, saved).unwrap();
+        assert!(is_up(&mut up, 7420, note) && started());
+        assert!(is_up(&mut up, 7420, || panic!("it is noted")));
+    }
+
+    #[test]
+    fn a_deployed_version_that_cant_read_its_release_isnt_noted_as_up() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let link = |name: &str| Repo {
+            name: name.into(),
+            slug: format!("example/{name}"),
+            host: "github.com".into(),
+            branch: "main".into(),
+            path: name.into(),
+        };
+        let repos = vec![link("app"), link("other")];
+        RepoStore { repos }.save(&profile.repos_path()).unwrap();
+        let stores = profile.dir.join("repo-lessons");
+        std::fs::create_dir_all(&stores).unwrap();
+        let unread = r#"{"release_flow": {"stage": "unknown"}}"#;
+        for name in ["app.json", "other.json"] {
+            std::fs::write(stores.join(name), unread).unwrap();
+        }
+        let version = |text: &str| text.parse::<Version>().unwrap();
+        let new = version("1.2.4");
+        let note = || note_version(&profile, new, Some("Example/App"));
+        note().unwrap();
+
+        upgrade::deploys::try_version(&profile, new, version("1.2.3")).unwrap();
+        let started = || upgrade::deploys::trying(&profile).unwrap().unwrap().started;
+        let why = format!("{:#}", note().unwrap_err());
+        assert!(why.contains("app.json"), "{why}");
+        assert!(!started());
+        // The release of another repository didn't deploy it.
+        std::fs::remove_file(stores.join("app.json")).unwrap();
+        note().unwrap();
+        assert!(started());
+    }
+
+    #[tokio::test]
+    async fn the_check_reaches_a_web_ui_on_another_loopback_address() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "boss").unwrap();
+        profile.save().unwrap();
+        let (server, agent) = serve(profile, root.path(), "127.0.0.2:0").await;
+        let repo = Repo {
+            name: "app".into(),
+            slug: "example/app".into(),
+            host: "github.com".into(),
+            branch: "main".into(),
+            path: "app".into(),
+        };
+        let checked = Hands(server.shared.clone()).check(&repo).await;
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+        checked.unwrap();
+    }
+
+    async fn serve(
+        profile: Profile,
+        root: &std::path::Path,
+        bind: &str,
+    ) -> (crate::ui::UiServer, Agent) {
+        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let info = UiInfo {
+            profile,
+            network: Network::Local,
+            serving: false,
+            access: Access::Full,
+            workspace: root.to_path_buf(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let server = crate::ui::start(agent.clone(), events, info, None, bind.parse().unwrap());
+        (server.await.unwrap(), agent)
+    }
+
     #[tokio::test]
     async fn a_bump_follows_the_run_that_resumed_its_stopped_plan() {
         let root = tempfile::tempdir().unwrap();
         let profile = Profile::open_in(root.path(), "boss").unwrap();
         profile.save().unwrap();
-        let mut config = AgentConfig::new("boss", profile.identity().unwrap());
-        config.network = Network::Local;
-        config.bind = Some("127.0.0.1:0".parse().unwrap());
-        let (agent, events) = Agent::bind(config).await.unwrap();
         let text = "retro: off\nok approve @me Bump?";
         let plan = crate::plan::Plan::parse(text).unwrap();
         let (first, second) = ("20261201-120000-000aa", "20261201-130000-000bb");
@@ -583,24 +741,7 @@ mod tests {
             saved.resumes = resumes.map(str::to_owned);
             saved.save(&profile.runs_dir()).unwrap();
         }
-        let server = crate::ui::start(
-            agent.clone(),
-            events,
-            UiInfo {
-                profile,
-                network: Network::Local,
-                serving: false,
-                access: Access::Full,
-                workspace: root.path().to_path_buf(),
-                providers: Vec::new(),
-                accounts: Vec::new(),
-                workers: None,
-            },
-            None,
-            "127.0.0.1:0".parse().unwrap(),
-        )
-        .await
-        .unwrap();
+        let (server, agent) = serve(profile, root.path(), "127.0.0.1:0").await;
         let hands = Hands(server.shared.clone());
         let progress = hands.progress(first).unwrap().unwrap();
         assert_eq!((progress.run.as_str(), progress.plan), (second, 4));

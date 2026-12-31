@@ -23,7 +23,7 @@ use crate::fix_main::github::{self as fixes, OpenIssue, Rerun, Run};
 use crate::fix_main::{self, P0};
 use crate::github::{BranchUpdate, update_pull_branch};
 use crate::outbound::code_span;
-use crate::release_publish::Prepared;
+use crate::release_publish::{Prepared, Tagged};
 use crate::repo_account::percent_encode;
 
 /// The most repairs of one release.
@@ -57,6 +57,10 @@ pub(super) struct Repair {
     /// The hold is about the tag's workflow, so looks go on: they write nothing twice.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     watches_tag: bool,
+    /// What failed at the tag's workflow and has no fix under way: turning automatic releases off
+    /// and on then starts the next version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_tag: Option<String>,
     stuck: Option<Stuck>,
 }
 
@@ -205,6 +209,22 @@ impl State {
     pub(super) fn watches_tag(&self) -> bool {
         let repair = &self.pauses.repair;
         self.stage == Stage::Publish && (repair.watches_tag || repair.stuck.is_some())
+    }
+
+    /// What failed at the workflow of its tag, when it needs its owner for that.
+    pub(super) fn failed_tag(&self) -> Option<&str> {
+        let held =
+            self.stage == Stage::Publish && self.hold.is_some() && self.pauses.for_fix.is_none();
+        let failed = self.pauses.repair.failed_tag.as_deref();
+        failed.filter(|_| held)
+    }
+
+    fn failed_twice(&self, runs: &[Run]) -> Result<String> {
+        let (_, at) = self.failed_at()?;
+        Ok(format!(
+            "{} failed on {at}, and its re-run didn't pass",
+            names(runs)
+        ))
     }
 
     fn next_version(&self) -> Result<String> {
@@ -381,8 +401,9 @@ impl Repairs<'_> {
             return Ok(Main::Waits);
         }
         let commit = state.main_commit()?.1.to_owned();
-        let checks = self.verdict(state, settings, &commit).await?;
+        let checks = self.verdict(state, settings, &commit, true).await?;
         if checks.green() {
+            state.pauses.repair.finds_commit = None;
             self.passed(state);
             return Ok(Main::Passed);
         }
@@ -475,9 +496,14 @@ impl Repairs<'_> {
             }
         }
         if !failed.is_empty() {
+            if state.pauses.repair.failed_tag.is_none() {
+                self.unpublish(state, &tagged, reserve).await?;
+                state.pauses.repair.failed_tag = Some(state.failed_twice(&failed)?);
+            }
             let failed = self.failure(state, &saved.commit, &failed, reserve).await?;
             return Ok(Main::Failed(failed));
         }
+        state.pauses.repair.failed_tag = None;
         let repair = &state.pauses.repair;
         let asked = repair.reruns.iter().map(|asked| asked.asked_ms).max();
         let since_ms = state.entered_ms.max(asked.unwrap_or_default());
@@ -494,6 +520,32 @@ impl Repairs<'_> {
             state.held_ms = None;
         }
         Ok(Main::Waits)
+    }
+
+    /// The workflow published the release before a later job of it failed: nobody should take that
+    /// version as Latest while it is fixed.
+    async fn unpublish(
+        &self,
+        state: &mut State,
+        tagged: &Tagged<'_>,
+        reserve: Reserve<'_>,
+    ) -> Result<()> {
+        let Some((id, release)) = tagged.release_if_any().await? else {
+            return Ok(());
+        };
+        if release["draft"] != false {
+            return Ok(());
+        }
+        state.about_to_write(reserve)?;
+        tagged
+            .make_draft(id)
+            .await
+            .context("making the release whose tag's workflow failed a draft")?;
+        self.audit(
+            state,
+            "its tag's workflow failed after it published the release, which is a draft again",
+        );
+        Ok(())
     }
 
     /// The next patch version takes this one's place: this one's release stays a draft with a note
@@ -539,9 +591,15 @@ impl Repairs<'_> {
         Ok(Main::Waits)
     }
 
-    async fn verdict(&self, state: &State, settings: &Settings, commit: &str) -> Result<Verdict> {
+    async fn verdict(
+        &self,
+        state: &State,
+        settings: &Settings,
+        commit: &str,
+        protection: bool,
+    ) -> Result<Verdict> {
         let (branch, _) = state.main_commit()?;
-        checks::verdict(self.hub, self.repo, settings, branch, commit).await
+        checks::verdict(self.hub, self.repo, settings, branch, commit, protection).await
     }
 
     /// Looks for main's newest commit that still has the release's version and passes every
@@ -553,6 +611,9 @@ impl Repairs<'_> {
         let version = state.version.clone().context("missing version")?;
         let mut finds = state.pauses.repair.finds_commit.clone().unwrap_or_default();
         let since_ms = *finds.since_ms.get_or_insert_with(now_ms);
+        let waited = Duration::from_millis(now_ms().saturating_sub(since_ms));
+        let in_time = finds.by_owner || waited < WAIT;
+        let minutes = WAIT.as_secs() / 60;
         let mut commits = self.newer_commits(&branch, &had).await?;
         let Some(newest) = commits.first().cloned() else {
             let repair = &mut state.pauses.repair;
@@ -583,14 +644,23 @@ impl Repairs<'_> {
                 if commit != had && self.version_at(&commit).await?.as_ref() != Some(&version) {
                     continue;
                 }
-                let checks = self.verdict(state, settings, &commit).await?;
+                // A check skipped on a newer commit says nothing about the code it is to release.
+                let checks = self
+                    .verdict(state, settings, &commit, commit == had)
+                    .await?;
                 if !checks.failed.is_empty() || !checks.missing.is_empty() {
                     continue;
                 }
                 if !checks.running.is_empty() {
+                    let why = format!(
+                        "The fix is in, but {minutes} minutes later the required checks of commit \
+                         {commit} of {branch} still run"
+                    );
+                    let why = state.told(&finds.what, &why);
                     finds.waits_on = Some(commit);
                     finds.none = None;
                     state.pauses.repair.finds_commit = Some(finds);
+                    ensure!(in_time, "{why}");
                     return Ok(false);
                 }
                 state.pauses.repair.finds_commit = None;
@@ -611,16 +681,16 @@ impl Repairs<'_> {
             finds.none = Some((newest, now_ms()));
         }
         let why = format!(
-            "The fix is in, but {} minutes later no newer commit of {branch} has version {version} \
-             and passes every required check",
-            WAIT.as_secs() / 60
+            "The fix is in, but {minutes} minutes later no newer commit of {branch} has version \
+             {version} and passes every required check"
         );
         let why = state.told(&finds.what, &why);
-        let waited = Duration::from_millis(now_ms().saturating_sub(since_ms));
-        let in_time = finds.by_owner || waited < WAIT;
+        // Once Fix main first is on, it can fix the failure of the commit the release has.
+        let repairs =
+            finds.by_owner && state.pauses.repairs < MOST && fix_main::on(&self.profile.reload()?);
         state.pauses.repair.finds_commit = Some(finds);
         ensure!(in_time, "{why}");
-        Ok(false)
+        Ok(repairs)
     }
 
     /// The commits `branch` itself got since `commit`, newest first: not those of the branches
@@ -735,6 +805,7 @@ impl Repairs<'_> {
         }
         let known = asked.is_some_and(|at| reruns[at].sent);
         let at = asked.unwrap_or(reruns.len());
+        self.gate.confirm(self.api, slug).await?;
         let reruns = &mut state.pauses.repair.reruns;
         let ask = Asked {
             run: run.id,
@@ -813,8 +884,7 @@ impl Repairs<'_> {
         if let Some(stuck) = &state.pauses.repair.stuck {
             bail!("{}", stuck.why);
         }
-        let (_, at) = state.failed_at()?;
-        let what = format!("{} failed on {at}, and its re-run didn't pass", names(runs));
+        let what = state.failed_twice(runs)?;
         if state.stage == Stage::Publish
             && let Some(old) = &state.pauses.replaces
         {
@@ -876,16 +946,19 @@ impl Repairs<'_> {
         }
         let taken = fix_main::State::load(self.profile)?;
         let files = state.pauses.repair.files;
-        let open: Vec<(u64, OpenIssue)> = fixes::open_with(self.api, slug, P0)
-            .await?
-            .into_iter()
-            .filter_map(|issue| {
-                let run = fix_main::run_of_repo_named(&issue.body, slug)?;
-                // Fix main first plans no other: anyone can write an issue.
-                (issue.bot || files == Some(run) || taken.took(slug, issue.number))
-                    .then_some((run, issue))
-            })
-            .collect();
+        let mut open = Vec::new();
+        for issue in fixes::open_with(self.api, slug, P0).await? {
+            let Some(run) = fix_main::run_of_repo_named(&issue.body, slug) else {
+                continue;
+            };
+            // Fix main first plans no other: anyone can write an issue.
+            if issue.bot
+                || taken.took(slug, issue.number)
+                || (files == Some(run) && fixes::is_mine(self.api, &issue).await?)
+            {
+                open.push((run, issue));
+            }
+        }
         let mut same = open
             .iter()
             .find(|(run, _)| runs.iter().any(|failed| failed.id == *run));
@@ -953,6 +1026,7 @@ impl Repairs<'_> {
             ),
         };
         body.push_str(&format!("\nFix it on the default branch. {then}\n"));
+        self.gate.confirm(self.api, slug).await?;
         state.pauses.repair.files = Some(first.id);
         state.about_to_write(reserve)?;
         let body = crate::redact::redact(&body).0;
@@ -1015,6 +1089,7 @@ impl Repairs<'_> {
         if waited.is_some_and(|ms| u128::from(ms) < ASK_AGAIN.as_millis()) {
             return Ok(false);
         }
+        self.gate.confirm(self.api, slug).await?;
         takes.asked_ms = Some(now_ms());
         takes.refused = None;
         state.pauses.repair.takes_main = Some(takes.clone());
@@ -1065,8 +1140,13 @@ impl Repairs<'_> {
     /// Looks whether the fix a paused release waits for is in, or failed. It only reads GitHub,
     /// so it goes on while the release is also paused by hand.
     pub(super) async fn watch(&self, state: &State) -> Result<()> {
-        let fix = state.pauses.for_fix.as_ref();
-        let Some(by) = fix.and_then(|fix| fix.fixed_by.as_ref()) else {
+        let Some(fix) = &state.pauses.for_fix else {
+            return Ok(());
+        };
+        if state.stage == Stage::Merge && self.bump_ended(state).await? {
+            return Ok(());
+        }
+        let Some(by) = &fix.fixed_by else {
             return Ok(());
         };
         if by.kind != FixerKind::Issue {
@@ -1104,6 +1184,35 @@ impl Repairs<'_> {
         self.fix_failed(by, &why)
     }
 
+    /// Whether a person merged or closed the bump's pull request while its failure was being
+    /// fixed. No fix can bring that release on any more, so that pause ends: the next look goes on
+    /// from the merge commit, whose own checks must pass, or needs the owner.
+    async fn bump_ended(&self, state: &State) -> Result<bool> {
+        let number = state.bump_pull()?;
+        let path = format!("repos/{}/pulls/{number}", self.repo.slug);
+        let pull = self.hub.get(&path).await?;
+        let how = if pull["merged"] == true {
+            "merged"
+        } else if pull["state"] == "closed" {
+            "closed without merging"
+        } else {
+            return Ok(false);
+        };
+        let ended = Store::update(&self.profile.dir, self.repo, |store| {
+            let flow = store.release_flow.as_mut()?;
+            (flow.stage == Stage::Merge && flow.pull_request == state.pull_request)
+                .then(|| flow.pauses.for_fix.take())
+                .flatten()
+        })?;
+        if ended.is_some() {
+            let words = format!(
+                "no longer paused for a fix: its version bump's pull request #{number} was {how}"
+            );
+            self.audit(state, &words);
+        }
+        Ok(true)
+    }
+
     /// The fix failed: that pause ends, and the release needs its owner. One by hand stays.
     fn fix_failed(&self, by: &Fixer, why: &str) -> Result<()> {
         let now = Store::update(&self.profile.dir, self.repo, |store| {
@@ -1116,6 +1225,9 @@ impl Repairs<'_> {
             let why = flow.told(&fix.what, "Its fix failed");
             flow.hold = Some(why.clone());
             flow.held_ms = Some(now_ms());
+            if flow.stage == Stage::Publish {
+                flow.pauses.repair.failed_tag = Some(fix.what.clone());
+            }
             flow.pauses.repair.stuck = Some(Stuck {
                 what: fix.what,
                 why: why.clone(),

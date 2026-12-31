@@ -440,7 +440,8 @@ pub async fn watch_restart() -> Result<()> {
         return Ok(());
     };
     let start = || updater.spawn();
-    if let Some(said) = deploys::watch(&updater.profile, &updater, child, start).await? {
+    let delay = deploys::TRY_AGAIN;
+    if let Some(said) = deploys::watch(&updater.profile, &updater, child, delay, start).await? {
         eprintln!("{said}");
     }
     Ok(())
@@ -483,7 +484,7 @@ impl PeerUpdater for ReleaseUpdater {
         let from = from.to_string();
         let mut upgrade = self.upgrade(source.as_ref());
         upgrade.current_version = &from;
-        let (note, lock) = upgrade.install(to, try_binary, try_binary).await?;
+        let (note, lock) = upgrade.go_back(to, try_binary, try_binary).await?;
         let restart = self.restart(lock);
         Ok(Installed { restart, note })
     }
@@ -656,6 +657,30 @@ impl Upgrade<'_> {
         try_new: impl AsyncFnOnce(&Path) -> Result<String>,
         try_installed: impl AsyncFn(&Path) -> Result<String>,
     ) -> Result<(Option<String>, Option<File>)> {
+        self.install_over(None, version, try_new, try_installed)
+            .await
+    }
+
+    /// [`Self::install`], but only in place of the current version, which failed, or of a binary
+    /// that can't say its version: another one, installed there meanwhile, stays.
+    pub async fn go_back(
+        self,
+        to: Version,
+        try_new: impl AsyncFnOnce(&Path) -> Result<String>,
+        try_installed: impl AsyncFn(&Path) -> Result<String>,
+    ) -> Result<(Option<String>, Option<File>)> {
+        let from = self.current_version.parse()?;
+        self.install_over(Some(from), to, try_new, try_installed)
+            .await
+    }
+
+    async fn install_over(
+        self,
+        from: Option<Version>,
+        version: Version,
+        try_new: impl AsyncFnOnce(&Path) -> Result<String>,
+        try_installed: impl AsyncFn(&Path) -> Result<String>,
+    ) -> Result<(Option<String>, Option<File>)> {
         let exe = self
             .exe
             .canonicalize()
@@ -666,7 +691,19 @@ impl Upgrade<'_> {
         {
             return Ok((Some(ALREADY_INSTALLED_NOTE.to_owned()), Some(lock)));
         }
-        let take_lock = async |exe: &Path| lock_for_agent(exe, version, &try_installed).await;
+        let take_lock = async |exe: &Path| {
+            let locked = lock_for_agent(exe, version, &try_installed).await?;
+            if let (Some(from), Locked::Install(_)) = (from, &locked)
+                && let Ok(now) = try_installed(exe).await
+            {
+                ensure!(
+                    now == format!("proofkin {from}"),
+                    "{} is {now} now, not the v{from} to go back from; nothing was changed",
+                    shown(exe)
+                );
+            }
+            Ok(locked)
+        };
         let outcome = self
             .run_with_lock(Some(version), try_new, take_lock)
             .await?;

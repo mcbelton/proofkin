@@ -10,9 +10,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
-use super::{
-    RESTART_EXIT, SERVICE_ENV, lock_supervisor, profile_args, read_settings, remove, settings_path,
-};
+use super::{RESTART_EXIT, lock_supervisor, profile_args, read_settings, remove, settings_path};
 use crate::Profile;
 use crate::upgrade::{PeerUpdater, ReleaseUpdater, deploys};
 
@@ -58,7 +56,7 @@ pub async fn run(name: &str, api_base: reqwest::Url) -> Result<()> {
             .args(&settings.args)
             .current_dir(&settings.working_dir);
         Command::env(&mut child, "PROOFKIN_HOME", &home);
-        Command::env(&mut child, SERVICE_ENV, "1");
+        super::mark(&mut child);
         child
     };
     #[cfg(unix)]

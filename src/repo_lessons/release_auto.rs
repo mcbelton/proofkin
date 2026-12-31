@@ -127,6 +127,15 @@ pub(crate) fn owners_own(what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuses to `what` (pause or resume) a protected repository's release in a model's shell or a
+/// check: a resume can start one, or pass one whose fix isn't in.
+pub fn check_pause(profile: &Profile, repo: &Repo, what: &str) -> Result<()> {
+    if Shown::read(profile, repo)?.protected {
+        owners_own(&format!("{what} a release of a protected repository"))?;
+    }
+    Ok(())
+}
+
 /// The settings as the command and the web UI show them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Shown {

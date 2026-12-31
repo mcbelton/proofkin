@@ -1,6 +1,6 @@
 use super::*;
 use proofkin::release_publish::Role;
-use proofkin::repo_lessons::release_auto::{Change, Shown, Trigger};
+use proofkin::repo_lessons::release_auto::{Change, Shown, Trigger, check_pause};
 use proofkin::repo_lessons::{By, ReleaseAnswer, pause_release, resume_release};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -146,6 +146,7 @@ pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
         ReleaseCommand::Pause { repo, profile } => {
             let profile = Profile::open(&profile.name)?;
             let repo = repo::linked_repo(&profile, &repo)?;
+            check_pause(&profile, &repo, "pause")?;
             match pause_release(&profile, &repo, &owner(&profile)?, FROM)? {
                 ReleaseAnswer::Done(said) => println!("{said}"),
                 ReleaseAnswer::Refused(why) => bail!("nothing changed: {why}"),
@@ -155,6 +156,7 @@ pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
         ReleaseCommand::Resume { repo, yes, profile } => {
             let profile = Profile::open(&profile.name)?;
             let repo = repo::linked_repo(&profile, &repo)?;
+            check_pause(&profile, &repo, "resume")?;
             resume(&profile, &repo, yes)?;
         }
         ReleaseCommand::Notes {

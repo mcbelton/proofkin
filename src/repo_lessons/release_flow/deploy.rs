@@ -57,17 +57,23 @@ impl State {
         self.gone_back(ctx, &failed, running, reserve).await
     }
 
-    /// The boss runs the release. Unless that passes its check, it goes back.
+    /// The boss runs the release. Unless that passes its check, it goes back. Once it failed that,
+    /// a later pass doesn't keep it: the boss was only too busy to go back yet.
     async fn check(&mut self, ctx: &Repairs<'_>, wanted: Version) -> Result<()> {
-        let Err(error) = ctx.boss.check(ctx.repo).await else {
+        let trying = deploys::trying(ctx.profile)?.filter(|trying| trying.version == wanted);
+        let known = deploys::failed(ctx.profile, wanted)?
+            .filter(|failed| trying.is_some() && failed.kind == Kind::Check);
+        let why = if let Some(failed) = known {
+            failed.why
+        } else if let Err(error) = ctx.boss.check(ctx.repo).await {
+            format!("{error:#}")
+        } else {
             if deploys::confirmed(ctx.profile, wanted)? {
                 ctx.audit(self, &format!("v{wanted} passed its check after all"));
             }
             self.enter(Stage::Deployed);
             return Ok(());
         };
-        let why = format!("{error:#}");
-        let trying = deploys::trying(ctx.profile)?.filter(|trying| trying.version == wanted);
         let Some(before) = trying.map(|trying| trying.before) else {
             bail!("v{wanted} runs, but failed its check: {why}");
         };
@@ -155,16 +161,18 @@ impl State {
         let before = deploys::issues_like(ctx.profile, failed)?;
         let taken = fix_main::State::load(ctx.profile)?;
         let files = self.back()?.files;
-        let open = fixes::open_with(ctx.api, slug, P0).await?;
-        let same = open.into_iter().find(|issue| {
+        for issue in fixes::open_with(ctx.api, slug, P0).await? {
             // Anyone can copy the marker.
-            let trusted = issue.bot || files || taken.took(slug, issue.number);
-            before.contains(&issue.number) || (trusted && issue.body.contains(&marker))
-        });
-        if let Some(issue) = same {
-            let words = format!("uses open issue #{} for the same failure", issue.number);
-            ctx.audit(self, &words);
-            return Ok(issue);
+            let same = before.contains(&issue.number)
+                || (issue.body.contains(&marker)
+                    && (issue.bot
+                        || taken.took(slug, issue.number)
+                        || (files && fixes::is_mine(ctx.api, &issue).await?)));
+            if same {
+                let words = format!("uses open issue #{} for the same failure", issue.number);
+                ctx.audit(self, &words);
+                return Ok(issue);
+            }
         }
         let version = failed.version;
         let how = failed.kind.how();
@@ -179,6 +187,7 @@ impl State {
              Fix it on the default branch. The fix ships as the next version, so leave the tag and \
              the release v{version} as they are.\n\n{marker}\n"
         );
+        ctx.gate.confirm(ctx.api, slug).await?;
         self.back()?.files = true;
         self.about_to_write(reserve)?;
         let issue = fixes::open_p0(ctx.api, slug, &title, &body).await?;
@@ -290,6 +299,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_version_that_failed_its_check_goes_back_even_if_a_later_check_passes() {
+        let (_root, p, repo, mut fake) = installed().await;
+        fake.running = Some("1.2.4");
+        fake.fails_check = Some("the web UI doesn't answer");
+        looks(&p, &repo, &fake, 1).await;
+        fake.fails_check = None;
+        looks(&p, &repo, &fake, 2).await;
+        assert_eq!(card(&p)["stage"], "restart");
+        assert!(hold(&p, &repo).contains("v1.2.4 failed its check: the web UI doesn't answer"));
+        fake.running = None;
+        looks(&p, &repo, &fake, 3).await;
+        assert_eq!(fake.called(OPENS), 1);
+        assert_eq!(audited(&p, "The boss goes on with v1.2.3"), 1);
+    }
+
+    #[tokio::test]
     async fn a_failed_version_isnt_installed_again_after_a_restart_or_with_releases_turned_on_again()
      {
         let (root, p, repo, fake) = didnt_start("exit code: 101").await;
@@ -338,6 +363,16 @@ mod tests {
             assert_eq!(audited(&p, "uses open issue #55"), usize::from(uses));
             assert_eq!(hold(&p, &repo).contains("Issue #55"), uses);
         }
+        // GitHub made none when it asked, so one with the marker is still someone else's.
+        let (_root, p, repo, mut fake) = didnt_start("exit code: 101").await;
+        fake.rejected = Some(OPENS);
+        looks(&p, &repo, &fake, 1).await;
+        fake.rejected = None;
+        let failed = deploys::failed(&p, v("1.2.4")).unwrap().unwrap();
+        let body = json!(marker(&failed));
+        fake.opened(55, &json!("Release v1.2.4 didn't start"), &body, "someone");
+        looks(&p, &repo, &fake, 2).await;
+        assert!(hold(&p, &repo).contains("Issue #90"));
         // Its own of an earlier version, which failed the same way.
         let (_root, p, repo, fake) = didnt_start("v1.2.4 gave exit code: 101").await;
         deploys::fail(&p, v("1.2.2"), Kind::Start, "v1.2.2 gave exit code: 1").unwrap();

@@ -71,6 +71,7 @@ impl Verdict {
         jobs: &[Value],
         check: &RequiredCheck,
         sha: &str,
+        protection: bool,
     ) -> Result<()> {
         let name = &check.name;
         let job = jobs
@@ -105,9 +106,10 @@ impl Verdict {
         let workflow_name = run["name"].as_str().context("missing workflow name")?;
         let latest = workflow(runs, workflow_name).context("missing required workflow")?;
         // The newest run can fail before it even creates the required job.
-        let passed = self.judge(latest, latest, workflow_name, sha, true);
+        let passed = self.judge(latest, latest, workflow_name, sha, protection);
         if latest["id"] == run["id"] {
-            self.judge(run, job, &format!("{workflow_name} / {name}"), sha, true);
+            let name = format!("{workflow_name} / {name}");
+            self.judge(run, job, &name, sha, protection);
         } else if passed {
             self.missing.push(name.clone());
         }
@@ -127,13 +129,15 @@ fn workflow<'a>(runs: &'a [Value], name: &str) -> Option<&'a Value> {
         .max_by_key(|run| (run["id"].as_u64(), run["run_attempt"].as_u64()))
 }
 
-/// Reads the required checks of commit `sha` of the default branch `branch`.
+/// Reads the required checks of commit `sha` of the default branch `branch`. `protection`: a
+/// skipped or neutral one passes there as in branch protection; else it must have run.
 pub(super) async fn verdict(
     hub: &dyn Hub,
     repo: &Repo,
     settings: &Settings,
     branch: &str,
     sha: &str,
+    protection: bool,
 ) -> Result<Verdict> {
     let slug = &repo.slug;
     let mut runs = pages(
@@ -177,7 +181,7 @@ pub(super) async fn verdict(
                 "Required check {} on commit {sha} is not a GitHub Actions workflow",
                 required.name
             );
-            verdict.job(&runs, &jobs, required, sha)?;
+            verdict.job(&runs, &jobs, required, sha, protection)?;
         }
     } else {
         for name in &settings.workflows {

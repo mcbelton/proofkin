@@ -41,21 +41,27 @@ pub async fn running_link(profile: &Profile) -> Result<Option<String>> {
 /// does: `GET /api/sign-in` at `127.0.0.1`, which needs no token and changes nothing, must
 /// say the address takes the agent's link.
 pub async fn check_health(port: u16) -> Result<()> {
-    let host = format!("127.0.0.1:{port}");
+    check_health_at((std::net::Ipv4Addr::LOCALHOST, port).into()).await
+}
+
+/// [`check_health`] of a web UI that listens at `at`, an address of this computer. It knows
+/// itself as `127.0.0.1`, whichever that is.
+pub(super) async fn check_health_at(at: std::net::SocketAddr) -> Result<()> {
+    let host = format!("127.0.0.1:{}", at.port());
     let client = crate::workiq::client::http_client_builder(Duration::from_secs(5))?
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let response = client
-        .get(format!("http://{host}/api/sign-in"))
-        .header(header::HOST, host.as_str())
+        .get(format!("http://{at}/api/sign-in"))
+        .header(header::HOST, host)
         .send()
         .await
-        .map_err(|e| anyhow!("the web UI doesn't answer at {host}: {e}"))?;
+        .map_err(|e| anyhow!("the web UI doesn't answer at {at}: {e}"))?;
     let status = response.status();
     let body: Value = serde_json::from_slice(&response.bytes().await?).unwrap_or_default();
     if status != StatusCode::OK || body["github"] != json!(false) {
-        bail!("the web UI at {host} answered {status} instead of how this computer signs in");
+        bail!("the web UI at {at} answered {status} instead of how this computer signs in");
     }
     Ok(())
 }

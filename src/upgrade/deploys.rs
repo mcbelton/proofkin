@@ -23,6 +23,9 @@ pub const STARTS: u32 = 3;
 /// How long a version may take to start.
 pub const START_LIMIT: Duration = Duration::from_secs(10 * 60);
 const POLL: Duration = Duration::from_millis(500);
+/// How long [`watch`] waits after it couldn't put a version back, at first and at most.
+pub(super) const TRY_AGAIN: Duration = Duration::from_secs(5);
+const TRY_AGAIN_MOST: Duration = Duration::from_secs(300);
 
 /// A version that was installed and hasn't passed its check yet.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -294,11 +297,13 @@ fn waits_for_start(profile: &Profile) -> bool {
 
 /// Without the sign-in service, the process that installed a release watches `child`, the agent it
 /// started on it, until that has started. If it doesn't, the version before is put back and
-/// started: what to tell then.
+/// started: what to tell then. When that can't be put back, as without a network, it says so,
+/// waits `delay`, longer each time, and starts the agent again as the service does.
 pub(super) async fn watch(
     profile: &Profile,
     updater: &dyn PeerUpdater,
     mut child: Child,
+    mut delay: Duration,
     mut start: impl FnMut() -> Result<Child>,
 ) -> Result<Option<String>> {
     let mut starts = 0;
@@ -321,7 +326,15 @@ pub(super) async fn watch(
                 None => tokio::time::sleep(POLL).await,
             }
         };
-        let back = start_failed(profile, updater, &mut starts, &why).await?;
+        let back = match start_failed(profile, updater, &mut starts, &why).await {
+            Ok(back) => back,
+            Err(error) => {
+                eprintln!("{error:#}. Trying again in {} s.", delay.as_secs());
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(TRY_AGAIN_MOST);
+                None
+            }
+        };
         child = start()?;
         if back.is_some() {
             return Ok(back);
@@ -344,6 +357,8 @@ pub(crate) mod tests {
     pub(crate) struct Install {
         pub installed: Mutex<String>,
         pub went_back: Mutex<Vec<String>>,
+        /// How many times going back fails first.
+        pub offline: Mutex<u32>,
     }
 
     impl Install {
@@ -351,6 +366,7 @@ pub(crate) mod tests {
             Self {
                 installed: Mutex::new(format!("proofkin {version}")),
                 went_back: Mutex::default(),
+                offline: Mutex::default(),
             }
         }
     }
@@ -366,6 +382,11 @@ pub(crate) mod tests {
         }
 
         async fn go_back(&self, from: Version, to: Version) -> Result<Installed> {
+            let left = *self.offline.lock().unwrap();
+            if left > 0 {
+                *self.offline.lock().unwrap() = left - 1;
+                bail!("no network");
+            }
             let went = format!("{from} to {to}");
             self.went_back.lock().unwrap().push(went);
             *self.installed.lock().unwrap() = format!("proofkin {to}");
@@ -430,12 +451,15 @@ pub(crate) mod tests {
             Ok(node.args(["-e", &exits]).spawn()?)
         };
         let first = start().unwrap();
-        let watched = watch(&profile, &install, first, start);
+        // The first try to go back finds no network.
+        *install.offline.lock().unwrap() = 1;
+        let watched = watch(&profile, &install, first, Duration::ZERO, start);
         let said = tokio::time::timeout(Duration::from_secs(60), watched).await;
         let said = said.unwrap().unwrap().unwrap();
         assert!(said.contains("v1.2.4 didn't start"), "{said}");
         let (new, old) = ("proofkin 1.2.4", "proofkin 1.2.3");
-        assert_eq!(*started.lock().unwrap(), [new, new, new, old]);
+        assert_eq!(*started.lock().unwrap(), [new, new, new, new, old]);
+        assert_eq!(*install.went_back.lock().unwrap(), ["1.2.4 to 1.2.3"]);
         assert!(refuse(&profile, v("1.2.4")).is_err());
 
         // One that started is left alone.
@@ -443,7 +467,9 @@ pub(crate) mod tests {
         try_version(&profile, v("1.2.5"), v("1.2.3")).unwrap();
         super::started(&profile, v("1.2.5")).unwrap();
         let child = start().unwrap();
-        let left = watch(&profile, &install, child, || panic!("it started"));
+        let left = watch(&profile, &install, child, Duration::ZERO, || {
+            panic!("it started")
+        });
         assert_eq!(left.await.unwrap(), None);
     }
 }

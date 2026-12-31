@@ -294,9 +294,9 @@ pub(crate) fn cards(profile: &Profile) -> Result<Vec<Value>> {
         {
             let pause = s.pause_fields(&repo);
             let (hold, held_ms) = match s.setup {
-                // Paused for a fix, it needs nothing from GitHub or its owner.
-                _ if s.waits_for_fix() && !s.stopped => (None, None),
+                // Paused for a fix too: the boss can't see on GitHub that the fix is in.
                 Some(setup) if !s.stopped => (Some(setup.why), Some(setup.since_ms)),
+                _ if s.pauses.for_fix.is_some() && !s.stopped => (None, None),
                 _ => (s.hold, s.held_ms),
             };
             let mut card = json!({
@@ -395,10 +395,13 @@ impl State {
     }
 
     /// Whether turning the flow off and on again starts another release: its bump ended
-    /// unmerged, or was held before it had a plan. One that only its owner stopped goes on.
+    /// unmerged, or was held before it had a plan, or its tag's workflow failed and nothing is to
+    /// fix that. One that only its owner stopped goes on.
     pub(super) fn starts_over(&self) -> bool {
         let undrafted = self.hold.is_some() && self.plan.is_none();
-        self.abandoned || (undrafted && (self.drafting || !self.stopped))
+        self.abandoned
+            || self.failed_tag().is_some()
+            || (undrafted && (self.drafting || !self.stopped))
     }
 
     /// The same release as `other`, whatever its hold says.

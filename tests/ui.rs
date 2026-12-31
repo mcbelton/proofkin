@@ -50114,6 +50114,52 @@ fn github_role(fixture: &TrackerFixture, role: Value) {
     std::fs::write(fixture.home.path().join("repos.json"), repos.to_string()).unwrap();
 }
 
+/// #4742: a resume can start a protected repository's release, so only its owner's own session
+/// or shell gets as far as whether one is paused. A pause is its owner's too.
+#[tokio::test]
+async fn only_its_owner_pauses_and_resumes_a_protected_repositorys_release() {
+    let fixture = protected_fixture(json!({"admin": true}));
+    let (mut child, port, token, _) = fixture.start_ui_with(&[]).await;
+    let local = format!("127.0.0.1:{port}");
+    let session = new_ui_session(port, &token).await;
+    let ask = async |repo: &str, what: &str, bearer: &str| {
+        let path = format!("/api/repos/{repo}/release/{what}");
+        // An empty body that is named JSON, as some clients send.
+        let headers = [
+            ("Content-Type", "application/json"),
+            ("Content-Length", "0"),
+        ];
+        request_with(port, "POST", &path, &local, Some(bearer), None, &headers).await
+    };
+    for what in ["pause", "resume"] {
+        let other = ask("real", what, &token).await;
+        assert_eq!(other.status, 403, "{what}: {}", other.body);
+        assert!(other.json()["error"].as_str().unwrap().contains("owner"));
+        // Releases are off in both, so no one can pause or resume one.
+        for (repo, bearer) in [("real", &session), ("app", &token)] {
+            let own = ask(repo, what, bearer).await;
+            assert_eq!(own.status, 409, "{what} {repo}: {}", own.body);
+        }
+    }
+    child.kill().await.unwrap();
+
+    let said = async |mut command: tokio::process::Command| {
+        let out = command.output().await.unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for what in ["pause", "resume"] {
+        let command = ["release", what, "--repo", "real", "--profile", "boss"];
+        let mut by_model = fixture.command(&command);
+        by_model.env(proofkin::profile::MODEL_SHELL_VAR, "1");
+        let refused = format!("may {what} a release of a protected");
+        let by_model = said(by_model).await;
+        assert!(by_model.contains(&refused), "{by_model}");
+        let by_owner = said(fixture.command(&command)).await;
+        assert!(!by_owner.contains(&refused), "{by_owner}");
+    }
+}
+
 /// #4742: the command checks the link, then the role on GitHub, then asks at a terminal, which
 /// this test doesn't have: nothing lifts the refusal here. `off` takes a permission back.
 #[tokio::test]

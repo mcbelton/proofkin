@@ -342,6 +342,15 @@ pub(crate) async fn open_p0(
         .with_context(|| format!("GitHub didn't give the issue it opened in {repo}"))
 }
 
+/// Whether the account `api` signs in with opened `issue`.
+pub(crate) async fn is_mine(api: &dyn GitHub, issue: &OpenIssue) -> Result<bool> {
+    let me = api.rest("GET", "user", None).await?;
+    let login = me["login"]
+        .as_str()
+        .context("GitHub didn't say whose account this is")?;
+    Ok(login.eq_ignore_ascii_case(&issue.author))
+}
+
 /// Whether commit `head` comes after commit `base` in `repo`'s history: GitHub compares them as
 /// `ahead`. A commit GitHub doesn't have (HTTP 404) comes after none.
 pub(crate) async fn comes_after(

@@ -535,6 +535,16 @@ impl Tagged<'_> {
         Ok(Some((id, release.clone())))
     }
 
+    /// Takes back that release `id` of the tag was published. Its text stays.
+    pub(crate) async fn make_draft(&self, id: u64) -> Result<()> {
+        let (api, repo) = (self.api, self.repo);
+        self.gate.confirm(api, repo).await?;
+        let edit = json!({ "draft": true });
+        api.rest("PATCH", &format!("repos/{repo}/releases/{id}"), Some(edit))
+            .await?;
+        Ok(())
+    }
+
     /// Leaves the tag's `release` a draft whose text starts with `note`, or makes that draft when
     /// there is none. The tag stays as it is.
     pub(crate) async fn leave_unpublished(
