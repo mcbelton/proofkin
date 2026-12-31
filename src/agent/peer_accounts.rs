@@ -74,6 +74,9 @@ fn settle(trust: &mut TrustStore, peer: &EndpointId, checked: &Checked, now_ms: 
             }
         }
         Checked::Refused(reason) => settled.paused = trust.hold(peer, reason, now_ms),
+        Checked::NoProof(_) if held_for_its_key(trust, peer) => {
+            settled.resumed = trust.release(peer);
+        }
         Checked::NoProof(reason) => {
             let proven = trust
                 .proven_account(peer)
@@ -85,12 +88,9 @@ fn settle(trust: &mut TrustStore, peer: &EndpointId, checked: &Checked, now_ms: 
             }
         }
         Checked::Unregistered(reason) => {
-            let held_for_it = trust
-                .hold_of(peer)
-                .is_some_and(|hold| hold.reason.starts_with(account_proof::NOT_REGISTERED));
             if trust.proven_account(peer).is_some() {
                 settled.paused = trust.hold(peer, reason, now_ms);
-            } else if held_for_it {
+            } else if held_for_its_key(trust, peer) {
                 settled.resumed = trust.release(peer);
             }
         }
@@ -99,6 +99,15 @@ fn settle(trust: &mut TrustStore, peer: &EndpointId, checked: &Checked, now_ms: 
     settled.held = trust.hold_of(peer).map(|hold| hold.reason.clone());
     settled.account = trust.proven_account(peer).map(ProvenAccount::account);
     settled
+}
+
+/// Whether `peer`, which never proved an account, is paused only because its key isn't registered
+/// on GitHub, as an earlier release did.
+fn held_for_its_key(trust: &TrustStore, peer: &EndpointId) -> bool {
+    trust.proven_account(peer).is_none()
+        && trust
+            .hold_of(peer)
+            .is_some_and(|hold| hold.reason.starts_with(account_proof::NOT_REGISTERED))
 }
 
 /// What checking `name`'s account came to, in words.
@@ -125,7 +134,7 @@ fn describe(name: &str, checked: &Checked, settled: &Settled) -> String {
         | Checked::Unknown(reason) => reason,
     };
     match (&settled.held, checked) {
-        (None, Checked::Unregistered(_)) if settled.resumed => {
+        (None, Checked::NoProof(_) | Checked::Unregistered(_)) if settled.resumed => {
             format!("{name} got its grants back, and proves no GitHub account: {reason}")
         }
         (Some(held), _) if settled.paused => {
@@ -921,6 +930,10 @@ mod tests {
             describe("carol", &unregistered, &settled),
             format!("carol got its grants back, and proves no GitHub account: {reason}")
         );
+        // Also once its owner took the key away again.
+        assert!(trust.hold(&carol, reason, 3));
+        let none = Checked::NoProof("its owner hasn't set up a GitHub signing key".into());
+        assert!(settle(&mut trust, &carol, &none, 3).resumed && !trust.is_held(&carol));
         // Another reason's pause goes on, also when the peer's own words are in it.
         for other in [
             "GitHub reports github.com/carol-gh suspended",

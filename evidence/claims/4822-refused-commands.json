@@ -3,7 +3,7 @@
     {
       "id": "SHELL-SCAN-NO-PATHS-4822",
       "area": "security",
-      "claim": "On Windows, the scan of a worker's shell command doesn't take a script's quoted line ends that name nothing at the drive's root, a drive that isn't there or PowerShell's range operator between two groups for a path outside the workspace, and refuses the same words where they may be one (issue #4822). A task's model whose shell gets the temp folder is told what its shell can't reach.",
+      "claim": "On Windows, the scan of a worker's shell command doesn't take these for a path outside the workspace: a quoted line end that is a value in a script's code and names nothing at the drive's root, an escape in a script handed whole to Python or Node that names nothing there, the name after Python's as where no such drive is there, and PowerShell's range operator in the index of a variable or a group or first in a group or a block. The same words are refused where they may be one: an argument of a command, after a backtick, a ; or a line end, in the index of a variable in a string, or joined by cmd to what follows (issue #4822). A task's model whose shell gets the temp folder is told what its shell can't reach.",
       "tests": [
         {
           "test": "lib::llm::policy::line_ends_absent_drives_and_ranges_in_a_command_are_no_paths",
@@ -15,7 +15,7 @@
     {
       "id": "PEER-UNREGISTERED-KEY-4823",
       "area": "peers",
-      "claim": "A peer whose GitHub signing key isn't registered on GitHub is paused only if it proved an account before; one that never did stays as it was, and gets back the grants that an earlier release took for it (issue #4823).",
+      "claim": "A peer whose GitHub signing key isn't registered on GitHub is paused only if it proved an account before; one that never did stays as it was. One that an earlier release paused for such a key gets its grants back at its next check, also once its owner took the key away, while a pause for another reason goes on (issue #4823).",
       "tests": [
         "lib::agent::peer_accounts::a_key_that_isnt_registered_pauses_only_a_peer_that_proved_an_account"
       ]

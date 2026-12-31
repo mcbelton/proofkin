@@ -1415,7 +1415,9 @@ impl Workspace {
     /// ([`patterns::likely_regexes`]): the search may read any other argument as a file, and
     /// another command may run the string. Nor, on Windows, is a quoted line end
     /// ([`patterns::quoted_line_end`]) that names nothing at the drive's root, a drive that isn't
-    /// there (Python's `as f:`), or PowerShell's range operator ([`patterns::range_operator`]).
+    /// there (Python's `as f:`), PowerShell's range operator ([`patterns::range_operator`]), or an
+    /// escape in a script handed to Python or Node ([`patterns::script_escape`]) that names
+    /// nothing there.
     pub fn check_command(&self, text: &str) -> Option<String> {
         let lower = text.to_lowercase();
         if lower.contains("://") {
@@ -1526,11 +1528,11 @@ impl Workspace {
     fn only_looks_like_a_path(&self, text: &str, at: usize, word: &str) -> bool {
         let span = at..at + word.len();
         let missing = |path: &Path| matches!(path.try_exists(), Ok(false));
-        if let [drive, b':'] = word.as_bytes() {
-            return drive.is_ascii_alphabetic() && missing(Path::new(&format!("{word}\\")));
-        }
-        patterns::range_operator(text, &span)
+        patterns::range_operator(text, &span, &quoted_strings(text))
+            || (patterns::python_name(text, &span) && missing(Path::new(&format!("{word}\\"))))
             || (patterns::quoted_line_end(text, &span) && missing(&self.root.join(word)))
+            || (patterns::script_escape(text, &span)
+                && (word.chars().all(|c| c == '\\') || missing(&self.root.join(word))))
     }
 
     /// Whether `word`, a word of a shell command, is a regex ([`patterns::regex_word`]) that
@@ -2616,17 +2618,25 @@ pub(crate) mod tests {
         );
         for ok in [
             python.as_str(),
+            "@'\ns = s.replace(\"use a;\\n\", \"use a;\\nuse b;\\n\").replace('\\\\', '')\n'@ | python -",
+            "$s = 1; @'\r\nconsole.log(\"a;\\nfn\", \"\\\\\")\r\n'@ | node -",
+            r#"python -c "nl = '\r\n' if '\r\n' in s else '\n'""#,
             r"python -c 'print(1)'; $s.Replace('\r\n', '\n')",
             r#"node -e "s.split('\n').join('\r\n\r\n').replace('\t', '')""#,
             r#"python -c "crlf=b'\r\n' in raw; t=('\n'.join(l) + '\n') if '\r\n' in s else ''""#,
+            r"$text -split $nl; $nl = '\r\n'",
             r"$l = Get-Content src\main.rs; $l[($a-1)..($b-1)]",
             r"$x.Lines[($a)..($b)]; echo ($l[($a)..($b)])",
             r"foreach ($n in $s) { ($n - 12)..($n + 45) | Where-Object { $_ -le $l.Count } }",
             r"(Get-Content $f)[($a-1)..($b-1)]",
+            r#"function s($f,$a,$b){ "== $f $a"; (gc $f)[($a-1)..($b-1)] }; "$s"; $s[($a)..($b)]"#,
+            r#"echo '"'; $l[($a)..($b)]"#,
             r"(($a)..($b)) | ForEach-Object { $_ }",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
+        let drive = format!("New-PSDrive {absent} FileSystem $env:windir; Get-ChildItem {absent}:");
+        assert!(w.check_command(&drive).is_some(), "{drive}");
         for bad in [
             r"Get-Content \r\n",
             r"Get-Content \n",
@@ -2641,9 +2651,17 @@ pub(crate) mod tests {
             // `cmd` joins a quoted part to what follows it.
             r#"cmd /c 'cd "\t"emp & cd'"#,
             r#"cmd /c 'type ="\t"emp\secret.txt'"#,
+            r#"cmd /c 'type ="\t"'emp\secret.txt"#,
             r#"cmd /c 'type ="\t".emp\secret.txt'"#,
             r#"cmd /c 'cd ="\t"^emp & cd'"#,
             r#"cmd /c 'dir =\r"esources"'"#,
+            // A script whose words may be paths: it names one there, or another program runs it.
+            "@'\nopen(r'\\Windows\\win.ini')\n'@ | python -",
+            "@'\nopen(r'\\n\\..\\Windows\\win.ini')\n'@ | python -",
+            "@'\nimport os; os.listdir('..')\n'@ | python -",
+            "@'\ntype \\nuse\n'@ | cmd",
+            "@'\ntype \\nuse\n'@ | iex",
+            "@'\nx\n'@ | python -; type \\nuse",
             r"cd C:",
             r"cd ..",
             r"cd (Get-Location)..('')",
@@ -2660,6 +2678,14 @@ pub(crate) mod tests {
             r"cmd /c dir $l [($x)..($x)]",
             r"cmd /c dir foo$l[($x)..($x)]",
             r"cmd /c dir $l$l[($x)..($x)]",
+            r"cmd /c dir a=$l[($x)..($x)]",
+            r"cmd /c dir $l..x[($x)..($x)]",
+            r"cmd /c dir a$(1)[($x)..($x)]",
+            r#"iex "cmd /c dir $l[(1)..(1)]""#,
+            r#"echo "a"; iex "cmd /c dir $l[(1)..(1)]""#,
+            r#"echo '"'; iex "cmd /c dir $l[(1)..(1)]""#,
+            r#"echo "$(1)"; iex "cmd /c dir $l[(1)..(1)]""#,
+            r#"powershell -NoProfile -Command "cmd /c dir $l[(1)..(1)]""#,
             r"cmd /c cd `;($x)..($x) '&' cd",
             r"cmd /c cd `{($x)..($x) '&' cd",
             r"cmd /c cd `(($x)..($x) '&' cd",

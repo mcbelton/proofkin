@@ -749,7 +749,7 @@ mod tests {
 
     fn refused(checked: Checked) -> String {
         match checked {
-            Checked::Refused(reason) => reason,
+            Checked::Refused(reason) | Checked::Unregistered(reason) => reason,
             other => panic!("not refused: {other:?}"),
         }
     }
