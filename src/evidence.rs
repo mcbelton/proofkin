@@ -1963,20 +1963,43 @@ pub(crate) fn end_process_trees(
 #[cfg(windows)]
 const TASKKILL_WAIT: Duration = Duration::from_secs(10);
 
-/// Waits for `child` to end, and ends it if it still runs after `within`. Returns whether it
-/// ended on its own.
+/// How long a program that [`ends_within`] ended gets to be gone: Windows only starts to end it.
 #[cfg(any(windows, test))]
-fn ends_within(child: &mut std::process::Child, within: Duration) -> std::io::Result<bool> {
-    let deadline = Instant::now() + within;
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            child.kill()?;
-            child.wait()?;
-            return Ok(false);
+const KILLED_WAIT: Duration = Duration::from_secs(2);
+
+/// Waits for `child` to end, and ends it with `kill` if it still runs after `within`. Returns
+/// whether it ended on its own. Fails when it still runs [`KILLED_WAIT`] after `kill`.
+#[cfg(any(windows, test))]
+fn ends_within(
+    child: &mut std::process::Child,
+    within: Duration,
+    kill: impl FnOnce(&mut std::process::Child) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let ended_by = |child: &mut std::process::Child, within| {
+        let deadline = Instant::now() + within;
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        Ok::<_, std::io::Error>(true)
+    };
+    if ended_by(child, within)? {
+        return Ok(true);
     }
-    Ok(true)
+    kill(child)?;
+    if ended_by(child, KILLED_WAIT)? {
+        return Ok(false);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "it hadn't ended after {} s, and still ran {} s after it was ended",
+            within.as_secs(),
+            KILLED_WAIT.as_secs()
+        ),
+    ))
 }
 
 fn end_processes(pids: &[u32], owned_tree: bool) {
@@ -1995,7 +2018,7 @@ fn end_processes(pids: &[u32], owned_tree: bool) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .and_then(|mut taskkill| ends_within(&mut taskkill, TASKKILL_WAIT));
+            .and_then(|mut taskkill| ends_within(&mut taskkill, TASKKILL_WAIT, |it| it.kill()));
         match ended {
             Ok(true) => {}
             Ok(false) => eprintln!(
@@ -2441,17 +2464,42 @@ pub(crate) fn refused_prompt(task: &str, refused: &[String]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_program_that_doesnt_end_in_time_is_ended() {
+    fn runs_a_minute() -> std::process::Child {
         let mut command = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
         if cfg!(windows) {
             command.args(["-n", "60", "127.0.0.1"]);
         } else {
             command.arg("60");
         }
-        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+        command.stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    /// The system may take its time to end a program: what waits for it goes on, and says so.
+    #[test]
+    fn a_program_that_outlasts_its_end_is_waited_for_only_so_long() {
+        let mut child = runs_a_minute();
         let since = Instant::now();
-        assert!(!ends_within(&mut child, Duration::from_millis(100)).unwrap());
+        let waited = ends_within(&mut child, Duration::from_millis(100), |_| Ok(()));
+        let took = since.elapsed();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let error = waited.unwrap_err().to_string();
+        assert!(
+            error.contains("still ran 2 s after it was ended"),
+            "{error}"
+        );
+        assert!(
+            took < Duration::from_secs(30),
+            "it was waited for: {took:?}"
+        );
+    }
+
+    #[test]
+    fn a_program_that_doesnt_end_in_time_is_ended() {
+        let mut child = runs_a_minute();
+        let since = Instant::now();
+        let within = Duration::from_millis(100);
+        assert!(!ends_within(&mut child, within, |it| it.kill()).unwrap());
         assert!(
             since.elapsed() < Duration::from_secs(30),
             "it was waited for"

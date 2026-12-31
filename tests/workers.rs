@@ -109,7 +109,7 @@ fn is_online(w: &Value) -> bool {
 }
 
 /// The longest an ending of a test here gets. It outlasts the limits a stop has of its own
-/// (`src/workers.rs`: 20 s in all, or 60 s for a worker that went offline), so what the stop
+/// (`src/workers.rs`: 25 s in all, or 60 s for a worker that went offline), so what the stop
 /// says it gave up on comes first, and is well below the 300 s at which nextest ends a test
 /// without a word on what it waited for (issue #4663).
 const ENDING: Duration = Duration::from_secs(90);
@@ -128,21 +128,13 @@ async fn end(
     }
 }
 
-/// Stops the workers of `agent`'s owner, within [`ENDING`]. Its failure names those that still
-/// run, and what `said` has of what their stops gave up on.
+/// Stops the workers of `agent`'s owner, within [`ENDING`]. Its failure says what `said` has of
+/// what their stops gave up on. It doesn't look at their profiles, whose disk may be what is
+/// stuck: the failure would then never come.
 async fn stop_all(supervisor: &Supervisor, agent: &Agent, said: impl Said) {
-    let seen = async {
-        // From their profiles: the supervisor may be what is stuck.
-        let running = Profile::open(agent.name())
-            .and_then(|owner| workers::workers_of(&owner))
-            .map(|mut all| {
-                all.retain(Profile::is_running);
-                all.into_iter().map(|w| w.name).collect::<Vec<_>>()
-            });
-        format!("; still running: {running:?}{}", gave_up(said).await)
-    };
     let whose = format!("the workers of {}", agent.name());
-    end(&whose, "Supervisor::stop_all", supervisor.stop_all(), seen).await;
+    let stops = supervisor.stop_all();
+    end(&whose, "Supervisor::stop_all", stops, gave_up(said)).await;
 }
 
 /// Stops `agent`, within [`ENDING`].
@@ -492,7 +484,10 @@ async fn a_digital_worker_goes_offline_after_its_step_and_online_starts_it_again
         w["process"]["state"] == "stopped" && w["online"] == false && !worker.is_running()
     })
     .await;
-    assert!(supervisor.start_all().is_empty(), "Offline is intentional");
+    assert!(
+        supervisor.start_all().await.is_empty(),
+        "Offline is intentional"
+    );
 
     let (status, report) = ui.call("POST", &path, json!({"state": "online"})).await;
     assert_eq!(status, 200, "{report}");
@@ -906,6 +901,7 @@ async fn owners_create_start_stop_and_delete_digital_workers_from_the_web_ui() {
     assert_eq!(status, 200);
     let started: Vec<(String, bool)> = supervisor
         .start_all()
+        .await
         .into_iter()
         .map(|(name, r)| (name, r.is_ok()))
         .collect();
@@ -1037,8 +1033,8 @@ async fn a_running_worker_is_deleted_in_one_request_though_its_lock_outlasts_its
     shutdown(&agent).await;
 }
 
-/// A worker whose instance lock is still held once it is stopped (its process didn't
-/// end) isn't deleted, and the refusal says so; once it lets go, it is.
+/// A worker whose instance lock is still held once it is stopped isn't deleted, and the
+/// refusal says so; once it lets go, it is.
 #[tokio::test]
 async fn a_worker_whose_lock_stays_held_is_not_deleted_and_the_refusal_says_why() {
     let bin = tempfile::tempdir().unwrap();
@@ -1047,11 +1043,10 @@ async fn a_worker_whose_lock_stays_held_is_not_deleted_and_the_refusal_says_why(
     let lock = stuck.lock_instance().unwrap();
     let (status, kept) = ui.call("DELETE", "/api/workers/stuck", Value::Null).await;
     assert_eq!(status, 409, "{kept}");
+    let why = kept["error"].as_str().unwrap();
     assert!(
-        kept["error"]
-            .as_str()
-            .unwrap()
-            .contains("'stuck' was stopped, but its process didn't end"),
+        why.contains("'stuck' isn't deleted, as its stop didn't finish")
+            && why.contains("gave up on its profile's lock"),
         "{kept}"
     );
     assert!(stuck.dir.join("profile.json").is_file());
@@ -3079,7 +3074,7 @@ async fn a_copy_wider_than_its_owners_folder_is_lowered_as_the_worker_starts() {
     let entry = owner.trust().unwrap().get_by_name("start-run").cloned();
     let id = entry.as_ref().unwrap().id;
     agent.allow(entry.unwrap());
-    supervisor.start("start-run").unwrap();
+    supervisor.start("start-run").await.unwrap();
     until("start-run connects", || {
         agent.peers().iter().any(|peer| peer.id == id)
     })
@@ -4866,7 +4861,7 @@ async fn a_worker_found_running_outside_unconnected_is_ended_there_and_started_h
     })
     .await;
     let asked = std::time::Instant::now();
-    let started = supervisor.start_all();
+    let started = supervisor.start_all().await;
     let [(name, Err(refused))] = started.as_slice() else {
         panic!("{started:?}");
     };
@@ -4923,7 +4918,7 @@ async fn a_worker_found_running_outside_and_connected_is_left_there() {
         agent.peers().iter().any(|peer| peer.id == id)
     })
     .await;
-    let started = supervisor.start_all();
+    let started = supervisor.start_all().await;
     let [(_, Err(refused))] = started.as_slice() else {
         panic!("{started:?}");
     };
@@ -4987,7 +4982,7 @@ setInterval(() => existsSync(holding) || process.exit(), 50);
             let (agent, mut events, supervisor) =
                 supervising("leaver", exe, Waits::default()).await;
             worker_starting_with(&agent, "leaving");
-            supervisor.start("leaving").unwrap();
+            supervisor.start("leaving").await.unwrap();
             tokio::time::timeout(HUNG, async {
                 while !held.is_file() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5066,7 +5061,7 @@ setTimeout(() => process.exit(), 120000);
     };
     let (agent, mut events, supervisor) = supervising("holder", exe, waits).await;
     let (failed, _) = worker_starting_with(&agent, "failing-held");
-    supervisor.start("failing-held").unwrap();
+    supervisor.start("failing-held").await.unwrap();
     until("the failed worker's output is let go of", || {
         released.is_file()
     })
@@ -5105,7 +5100,7 @@ async fn a_stop_ends_the_process_that_replaced_a_workers_own() {
     };
     let (agent, mut events, supervisor) = supervising("upgrader", exe, waits).await;
     let (upgraded, _) = worker_starting_with(&agent, "upgraded");
-    supervisor.start("upgraded").unwrap();
+    supervisor.start("upgraded").await.unwrap();
     until("the replacement runs the worker", || {
         upgraded.is_running() && upgraded.instance_process().is_some()
     })
@@ -5153,6 +5148,37 @@ async fn a_replacement_whose_worker_is_stopped_before_it_takes_over_never_runs_i
     shutdown(&agent).await;
 }
 
+/// A process of a run that was stopped may come to the worker's profile only after that, as one
+/// still being started then, or an upgrade's replacement: it never runs the worker, though its
+/// input is still open.
+#[tokio::test]
+async fn a_process_of_a_stopped_run_that_comes_late_never_runs_the_worker() {
+    let (agent, _events, _supervisor) =
+        supervising("latecomer", EXE.into(), Waits::default()).await;
+    let (worker, _) = worker_starting_with(&agent, "late");
+    for replaces in [false, true] {
+        let mut late = tokio::process::Command::new(EXE);
+        late.args(["--name", "late", "--supervised-by", "latecomer"])
+            .args(["--network", "local", "--listen", "127.0.0.1:0"])
+            .env("PROOFKIN_SUPERVISED_RUN", "stopped")
+            .env("PROOFKIN_SUPERVISED_RUN_OF", &worker.dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if replaces {
+            late.env("PROOFKIN_RESTART_PROFILE", "late");
+        }
+        let mut late = late.spawn().unwrap();
+        let _input = late.stdin.take().unwrap();
+        let ended = tokio::time::timeout(wait(), late.wait()).await;
+        let ended = ended.expect("it runs the worker").unwrap();
+        assert!(ended.success(), "{ended}");
+        assert_eq!(worker.instance_process(), None, "it took the profile");
+    }
+    shutdown(&agent).await;
+}
+
 /// A worker that stops on its own starts again, after a wait that doubles with each stop
 /// up to the longest, so one that keeps failing doesn't restart in a tight loop; stopping
 /// it ends that.
@@ -5177,7 +5203,7 @@ async fn a_worker_that_stops_on_its_own_starts_again_after_growing_waits_until_s
     let (agent, mut events, supervisor) = supervising("foreman", failing, waits).await;
     let (flaky, _) = worker_starting_with(&agent, "flaky");
     let mut changes = supervisor.subscribe();
-    supervisor.start("flaky").unwrap();
+    supervisor.start("flaky").await.unwrap();
     // Each stop on its own: when, its exit code, and when it starts again.
     let mut stops: Vec<(u128, Option<i32>, u128)> = Vec::new();
     tokio::time::timeout(wait(), async {

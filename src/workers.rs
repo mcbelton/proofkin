@@ -52,6 +52,17 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 /// How long a stop waits, once a worker's process has ended, for its instance lock to be
 /// free (the system can release it a moment after the process ends).
 const UNLOCK_WAIT: Duration = Duration::from_secs(5);
+/// How long a stop waits, once a worker's process has ended, for the worker's leave to use its
+/// profile to be taken back (see [`Profile::revoke_run`]): its disk may be stuck.
+const REVOKE_WAIT: Duration = Duration::from_secs(5);
+/// How long who asks for a worker's start waits for it. One that takes longer goes on.
+const START_WAIT: Duration = Duration::from_secs(30);
+/// Names the run of a worker to the process that its owner's agent starts for it, and to one
+/// that replaces that one for an upgrade, which inherits it (see [`supervised_run`]).
+const SUPERVISED_RUN: &str = "PROOFKIN_SUPERVISED_RUN";
+/// The profile folder of the worker whose run [`SUPERVISED_RUN`] is: an agent of another
+/// profile that the worker starts inherits both.
+const SUPERVISED_RUN_OF: &str = "PROOFKIN_SUPERVISED_RUN_OF";
 /// Lines of a worker's log kept when it ends on its own.
 const LOG_TAIL_LINES: usize = 40;
 /// The most of a worker's log the web UI shows at once, in bytes, from its end.
@@ -954,6 +965,9 @@ pub enum Process {
 struct Running {
     /// Its profile, whose instance lock a stop waits for.
     worker: Profile,
+    /// Names this run: its processes use the profile only while it is permitted to (see
+    /// [`Profile::permits_run`]).
+    run: String,
     since_ms: u128,
     /// The worker's input: `/quit` asks it to stop, and it stops when this closes.
     input: Input,
@@ -997,7 +1011,10 @@ impl Input {
             .name("proofkin-worker-input".into())
             .spawn(move || {
                 for (line, written) in asked {
-                    let _ = written.send(write_until(&mut pipe, line.as_bytes(), &ended));
+                    // One whose asker stopped waiting must not reach the worker later.
+                    let given_up = || line != QUIT && written.is_closed();
+                    let done = write_until(&mut pipe, line.as_bytes(), &ended, given_up);
+                    let _ = written.send(done);
                     if line == QUIT || ended.load(Ordering::Acquire) {
                         break;
                     }
@@ -1011,7 +1028,8 @@ impl Input {
     }
 
     /// Hands `line` to the worker's input. The answer comes once it is written, or closes
-    /// when the input is closed.
+    /// when the input is closed. Any but [`QUIT`] is taken back when the answer is dropped
+    /// before it is written.
     fn send(&self, line: &'static str) -> oneshot::Receiver<io::Result<()>> {
         let (written, answer) = oneshot::channel();
         let _ = self.lines.send((line, written));
@@ -1019,15 +1037,34 @@ impl Input {
     }
 }
 
-/// Writes `line` to `pipe`, waiting for room while it is full, until `over`.
-fn write_until(pipe: &mut impl io::Write, mut line: &[u8], over: &AtomicBool) -> io::Result<()> {
-    while !line.is_empty() {
-        match pipe.write(line) {
+/// Ends what [`write_until`] wrote of a line it gave up on: no command of a worker ends so, and
+/// the next line starts afresh.
+const NO_COMMAND: &[u8] = b"?\n";
+
+/// Writes `line` to `pipe`, waiting for room while it is full, until `over` or `given_up`.
+fn write_until(
+    pipe: &mut impl io::Write,
+    line: &[u8],
+    over: &AtomicBool,
+    given_up: impl Fn() -> bool,
+) -> io::Result<()> {
+    let mut left = line;
+    let mut gave_up = false;
+    while !left.is_empty() {
+        // Before each write: a pipe with room again must not take the rest of it.
+        if !gave_up && given_up() {
+            if left.len() == line.len() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            gave_up = true;
+            left = NO_COMMAND;
+        }
+        match pipe.write(left) {
             // Full: Windows says that it wrote nothing.
             Ok(0) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Ok(written) => {
-                line = &line[written..];
+                left = &left[written..];
                 continue;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1172,7 +1209,10 @@ pub struct Supervisor {
     /// Workers found running outside this agent that it watches.
     outside: Mutex<HashSet<String>>,
     turns: AtomicU64,
-    /// Set when its owner's agent stops: nothing starts on its own any more.
+    /// Held while a run's leave to use its worker's profile is given or taken back, by threads
+    /// that only do that or start a worker: what they wait for may be stuck.
+    permits: Arc<Mutex<()>>,
+    /// Set when its owner's agent stops: nothing starts any more.
     closing: AtomicBool,
     changed: broadcast::Sender<String>,
 }
@@ -1196,6 +1236,7 @@ impl Supervisor {
             gave_up: Mutex::new(HashMap::new()),
             outside: Mutex::new(HashSet::new()),
             turns: AtomicU64::new(0),
+            permits: Arc::default(),
             closing: AtomicBool::new(false),
             changed: broadcast::channel(64).0,
         });
@@ -1230,12 +1271,14 @@ impl Supervisor {
             .unwrap_or(Process::Off)
     }
 
-    /// The command that runs `worker` as a background agent dialing the owner at
-    /// `ticket`.
-    fn command(&self, worker: &Profile, ticket: &str) -> tokio::process::Command {
+    /// The command that runs `worker`, in its run `run`, as a background agent dialing the
+    /// owner at `ticket`.
+    fn command(&self, worker: &Profile, run: &str, ticket: &str) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.launch.exe);
         // This worker belongs to its boss's supervisor, not to the sign-in service.
         tokio::process::Command::env_remove(&mut cmd, crate::service::SERVICE_ENV);
+        cmd.env(SUPERVISED_RUN, run)
+            .env(SUPERVISED_RUN_OF, &worker.dir);
         cmd.arg("--name").arg(&worker.name);
         cmd.arg("--supervised-by").arg(&self.owner.name);
         let providers = &worker.config.providers;
@@ -1265,32 +1308,85 @@ impl Supervisor {
 
     /// Starts `owner`'s worker `name` as a background agent that dials this one; its
     /// output goes to `agent.log` in its profile folder. Should it stop on its own, it
-    /// starts again after a wait (see [`Waits::restart`]), until it is stopped.
-    pub fn start(self: &Arc<Self>, name: &str) -> Result<()> {
-        match self.launch(name, None)? {
+    /// starts again after a wait (see [`Waits::restart`]), until it is stopped. Fails when it
+    /// was stopped before its process started, or hasn't started within [`START_WAIT`].
+    pub async fn start(self: &Arc<Self>, name: &str) -> Result<()> {
+        match self.launch_within(name, START_WAIT).await? {
             Launched::Outside => {
                 if let Some(why) = self.gave_up_on(name) {
                     bail!("'{name}' can't start again yet: {why}");
                 }
                 bail!("'{name}' is already running, started outside this agent")
             }
-            Launched::Started | Launched::Cancelled => Ok(()),
+            Launched::Cancelled => Err(not_started_error(name)),
+            Launched::Started => Ok(()),
         }
     }
 
     /// Starts worker `name` as [`Self::start`] does, or with `restart`, as that start
     /// again, unless a stop or another start cancelled it.
-    fn launch(self: &Arc<Self>, name: &str, restart: Option<u64>) -> Result<Launched> {
-        self.launch_with(name, restart, |log| std::fs::File::create(log))
+    async fn launch(self: &Arc<Self>, name: &str, restart: Option<u64>) -> Result<Launched> {
+        self.launch_apart(name, restart, Arc::default(), |log| {
+            std::fs::File::create(log)
+        })
+        .await
     }
 
-    /// [`Self::launch`], with `open_log` to open the worker's log. That and the start of the
-    /// process may block, so no lock is held meanwhile: a stop finds the worker running, and
-    /// its limits hold.
+    /// [`Self::launch`] of worker `name`, waited for at most `within`. A start that takes longer
+    /// goes on if a stop finds it by then, and starts nothing if not.
+    async fn launch_within(self: &Arc<Self>, name: &str, within: Duration) -> Result<Launched> {
+        let given_up = Arc::new(AtomicBool::new(false));
+        let start = self.launch_apart(name, None, given_up.clone(), |log| {
+            std::fs::File::create(log)
+        });
+        if let Ok(started) = tokio::time::timeout(within, start).await {
+            return started;
+        }
+        let running = self.running.lock().unwrap();
+        given_up.store(true, Ordering::Release);
+        let within = wait_in_words(within);
+        if running.contains_key(name) {
+            bail!(
+                "'{name}' hasn't started within {within}, as its log or its program doesn't open: it runs once they do, unless it is stopped before"
+            );
+        }
+        bail!("'{name}' isn't started: its profile couldn't be read within {within}")
+    }
+
+    /// [`Self::launch_with`] on a thread of its own: what it waits for may be stuck, which must
+    /// hold up neither this runtime nor its end. The start goes on if this is dropped.
+    async fn launch_apart(
+        self: &Arc<Self>,
+        name: &str,
+        restart: Option<u64>,
+        given_up: Arc<AtomicBool>,
+        open_log: impl FnOnce(&Path) -> io::Result<std::fs::File> + Send + 'static,
+    ) -> Result<Launched> {
+        let (done, started) = oneshot::channel();
+        let (this, worker) = (self.clone(), name.to_owned());
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("proofkin-worker-start".into())
+            .spawn(move || {
+                let _runtime = runtime.enter();
+                let launched = this.launch_with(&worker, restart, &given_up, open_log);
+                drop(this);
+                let _ = done.send(launched);
+            })
+            .with_context(|| format!("starting '{name}'"))?;
+        started
+            .await
+            .with_context(|| format!("the start of '{name}' failed"))?
+    }
+
+    /// [`Self::launch`], unless `given_up` by the time a stop would find it, with `open_log` to
+    /// open the worker's log. That and the start of the process may block, so no lock is held
+    /// meanwhile: a stop finds the worker running, and its limits hold.
     fn launch_with(
         self: &Arc<Self>,
         name: &str,
         restart: Option<u64>,
+        given_up: &AtomicBool,
         open_log: impl FnOnce(&Path) -> io::Result<std::fs::File>,
     ) -> Result<Launched> {
         let owner = self.owner.reload()?;
@@ -1318,6 +1414,9 @@ impl Supervisor {
         let input_run = input.run();
         let (kill, kill_rx) = oneshot::channel();
         let (ended_tx, ended) = watch::channel(false);
+        let run = new_run();
+        // Before the lock, which a stop needs: this look may block.
+        let outside = worker.is_running();
         // Held until it's recorded, so two starts can't both run it.
         let mut running = self.running.lock().unwrap();
         let mut restarts = self.restarts.lock().unwrap();
@@ -1332,13 +1431,19 @@ impl Supervisor {
             }
             bail!("'{name}' is already running");
         }
-        if worker.is_running() {
+        // Looked at under the lock, as the stop of all does after it says so: either that finds
+        // this start, or this start finds it.
+        if self.closing.load(Ordering::Acquire) || given_up.load(Ordering::Acquire) {
+            return Ok(Launched::Cancelled);
+        }
+        if outside {
             return Ok(Launched::Outside);
         }
         running.insert(
             name.to_owned(),
             Running {
                 worker: worker.clone(),
+                run: run.clone(),
                 since_ms: now_ms(),
                 input,
                 kill: Some(kill),
@@ -1352,10 +1457,15 @@ impl Supervisor {
         drop(restarts);
         drop(running);
         let log_path = log_path(&worker);
-        let spawned = self.spawn(&worker, &ticket, worker_input, &log_path, open_log);
+        let spawned = self.spawn(&worker, &run, &ticket, worker_input, &log_path, open_log);
         let (mut child, mut output) = match spawned {
             Ok(Some(spawned)) => spawned,
             failed => {
+                if let Err(error) = revoke(&self.permits, &worker, &run) {
+                    eprintln!(
+                        "could not take back digital worker {name}'s leave to run: {error:#}"
+                    );
+                }
                 let stopped = self.not_started(name, replaced);
                 let _ = ended_tx.send(true);
                 return match failed {
@@ -1375,7 +1485,7 @@ impl Supervisor {
         let profile = worker.clone();
         tokio::spawn(async move {
             let left = |status| until_not_replaced(&profile, first, status);
-            let end_left = || end_replacement(&profile, first);
+            let end_left = || end_replacement(&profile, first, &run);
             let status = wait(&mut child, kill_rx, output.closed(), left, end_left).await;
             drop(input_run);
             // Before the worker can start again, which empties the log.
@@ -1387,17 +1497,24 @@ impl Supervisor {
         Ok(Launched::Started)
     }
 
-    /// Starts `worker`'s process, with its output going to `log_path`, unless a stop asked for
-    /// its end while the log opened: then there is none.
+    /// Starts `worker`'s process for its run `run`, with its output going to `log_path`, unless
+    /// a stop asked for its end while the log opened: then there is none. One that a stop comes
+    /// too late for finds that `run` isn't permitted any more, and doesn't run the worker.
     fn spawn(
         &self,
         worker: &Profile,
+        run: &str,
         ticket: &str,
         input: io::PipeReader,
         log_path: &Path,
         open_log: impl FnOnce(&Path) -> io::Result<std::fs::File>,
     ) -> Result<Option<(Child, Output)>> {
         let log = open_log(log_path).with_context(|| format!("creating {}", log_path.display()))?;
+        {
+            let _permits = self.permits.lock().unwrap();
+            worker.permit_run(run)?;
+        }
+        // After the permit is given: a stop that took it back before asked for the end first.
         let stopping = self
             .running
             .lock()
@@ -1410,7 +1527,7 @@ impl Supervisor {
         let output_log = log.try_clone()?;
         let (output, worker_output) = io::pipe()?;
         let child = self
-            .command(worker, ticket)
+            .command(worker, run, ticket)
             .stdin(Stdio::from(input))
             .stdout(Stdio::from(worker_output))
             .stderr(Stdio::from(log))
@@ -1531,7 +1648,7 @@ impl Supervisor {
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             if let Some(this) = this.upgrade() {
-                this.restart(&name, turn);
+                this.restart(&name, turn).await;
             }
         });
         wait
@@ -1539,14 +1656,14 @@ impl Supervisor {
 
     /// Starts again worker `name`, which stopped on its own, unless its start again
     /// `turn` was cancelled (it was stopped or started meanwhile) or is no longer wanted.
-    fn restart(self: &Arc<Self>, name: &str, turn: u64) {
+    async fn restart(self: &Arc<Self>, name: &str, turn: u64) {
         let wanted = !self.closing.load(Ordering::Acquire)
             && worker_of(&self.owner, name).is_ok_and(|w| !w.config.standby);
         if !wanted {
             self.cancel_restart(name, Some(turn));
             return;
         }
-        match self.launch(name, Some(turn)) {
+        match self.launch(name, Some(turn)).await {
             Ok(Launched::Started | Launched::Cancelled) => {}
             Ok(Launched::Outside) => {
                 self.cancel_restart(name, Some(turn));
@@ -1635,7 +1752,7 @@ impl Supervisor {
         match state {
             ControlState::Online => {
                 worker.set_availability(state, self.agent.id(), true, false, false)?;
-                self.start(name)?;
+                self.start(name).await?;
             }
             ControlState::Offline => {
                 worker.set_availability(state, self.agent.id(), true, false, false)?;
@@ -1768,10 +1885,32 @@ impl Supervisor {
     /// Each wait has a limit (see [`Waits`]). When the worker's process or its profile's lock
     /// outlasts its own, this fails, naming it, and [`Self::start`] refuses to start the
     /// worker while it may still hold the profile.
+    ///
+    /// A process of the worker that this can't reach, as it is still being started or waits to
+    /// replace the worker's own for an upgrade, doesn't run the worker after this: its leave to
+    /// use the profile is taken back (see [`Profile::revoke_run`]).
     pub async fn stop(&self, name: &str) -> Result<bool> {
-        let (worker, input, mut ended) = {
+        self.stop_with(name, Profile::is_running).await
+    }
+
+    /// [`Self::stop`], with `held` to look whether an agent holds a worker's instance lock. That
+    /// may block, so it runs on a thread of its own, and no lock is held meanwhile.
+    async fn stop_with(
+        &self,
+        name: &str,
+        held: impl Fn(&Profile) -> bool + Clone + Send + 'static,
+    ) -> Result<bool> {
+        let found = {
             let mut running = self.running.lock().unwrap();
-            let Some(r) = running.get_mut(name) else {
+            if let Some(r) = running.get_mut(name) {
+                r.stopping = true;
+                Ok((
+                    r.worker.clone(),
+                    r.run.clone(),
+                    r.input.clone(),
+                    r.ended.clone(),
+                ))
+            } else {
                 let waiting = self
                     .restarts
                     .lock()
@@ -1783,28 +1922,31 @@ impl Supervisor {
                     self.ended.lock().unwrap().insert(name.to_owned(), stopped);
                     let _ = self.changed.send(name.to_owned());
                 }
-                // An earlier stop ended its process, but not what holds its profile.
-                if let Some(why) = self.gave_up_on(name)
-                    && self.worker(name).is_some_and(|w| w.is_running())
-                {
-                    bail!("{why}");
-                }
+                Err(waiting)
+            }
+        };
+        let (worker, run, input, mut ended) = match found {
+            Ok(run) => run,
+            Err(waiting) => {
+                self.still_holds(name, held).await?;
                 return Ok(waiting);
-            };
-            r.stopping = true;
-            (r.worker.clone(), r.input.clone(), r.ended.clone())
+            }
         };
         // The worker's end answers it: nothing waits for the write.
         drop(input.send(QUIT));
+        let revoked = self.revoke_apart(&worker, run);
         let waits = self.waits;
         if tokio::time::timeout(waits.quit, ended.wait_for(|e| *e))
             .await
             .is_err()
         {
-            let on = if self.agent.peers().iter().any(|peer| peer.name == name) {
-                "its tasks to stop and its connection to close"
-            } else {
-                "its process, and those it started that keep its output open, to end"
+            // Without waiting for the peers: what holds them may be stuck.
+            let on = match self.agent.connected_now(name) {
+                Some(true) => "its tasks to stop and its connection to close",
+                Some(false) => {
+                    "its process, and those it started that keep its output open, to end"
+                }
+                None => "it to end",
             };
             self.agent.report_worker_control(
                 true,
@@ -1830,6 +1972,7 @@ impl Supervisor {
                 .await
                 .is_err()
             {
+                let _ = until_revoked(revoked).await;
                 return Err(self.give_up(
                     name,
                     &ended,
@@ -1840,16 +1983,31 @@ impl Supervisor {
                 ));
             }
         }
-        // Another run of the worker started only once the lock was free, and may hold it now.
-        let taken_again = || started_again(&self.running.lock().unwrap(), name, &ended);
-        if !until_unlocked(&worker, waits.unlock, taken_again).await {
+        // Before the look at the lock: see `Profile::permits_run`.
+        if let Err(why) = until_revoked(revoked).await {
             return Err(self.give_up(
                 name,
                 &ended,
                 format!(
-                    "the stop of digital worker {name} gave up on its profile's lock, which another process still held {} after the worker's own ended",
-                    wait_in_words(waits.unlock)
+                    "the stop of digital worker {name} gave up on taking back its leave to run, so a process of it that still starts may run it: {why:#}"
                 ),
+            ));
+        }
+        // Another run of the worker started only once the lock was free, and may hold it now.
+        let taken_again = || started_again(&self.running.lock().unwrap(), name, &ended);
+        let on = match until_unlocked(&worker, waits.unlock, taken_again, held).await {
+            Ok(true) => None,
+            Ok(false) => Some(format!(
+                "which another process still held {} after the worker's own ended",
+                wait_in_words(waits.unlock)
+            )),
+            Err(why) => Some(format!("as it can't tell whether that is free: {why:#}")),
+        };
+        if let Some(on) = on {
+            return Err(self.give_up(
+                name,
+                &ended,
+                format!("the stop of digital worker {name} gave up on its profile's lock, {on}"),
             ));
         }
         let running = self.running.lock().unwrap();
@@ -1857,6 +2015,46 @@ impl Supervisor {
             self.gave_up.lock().unwrap().remove(name);
         }
         Ok(true)
+    }
+
+    /// Fails when an earlier stop of worker `name` ended its process, but not what holds its
+    /// profile, and that may still hold it.
+    async fn still_holds(
+        &self,
+        name: &str,
+        held: impl Fn(&Profile) -> bool + Send + 'static,
+    ) -> Result<()> {
+        let Some(why) = self.gave_up_on(name) else {
+            return Ok(());
+        };
+        let (owner, worker) = (self.owner.clone(), name.to_owned());
+        let look = move || worker_of(&owner, &worker).is_ok_and(|worker| held(&worker));
+        let held = look_apart(self.waits.unlock, look).await;
+        // It may have been started again meanwhile.
+        if self.gave_up_on(name).as_ref() != Some(&why) {
+            return Ok(());
+        }
+        match held {
+            Ok(false) => Ok(()),
+            Ok(true) => bail!("{why}"),
+            Err(error) => bail!("{why}; whether its profile is free by now is unknown: {error:#}"),
+        }
+    }
+
+    /// Takes back the leave of `worker`'s run `run` to use its profile, on a thread of its own:
+    /// the disk it is on may be stuck.
+    fn revoke_apart(&self, worker: &Profile, run: String) -> oneshot::Receiver<Result<()>> {
+        let (done, revoked) = oneshot::channel();
+        let (permits, worker) = (self.permits.clone(), worker.clone());
+        let started = std::thread::Builder::new()
+            .name("proofkin-worker-stop".into())
+            .spawn(move || {
+                let _ = done.send(revoke(&permits, &worker, &run));
+            });
+        if let Err(error) = started {
+            eprintln!("could not start the thread that ends a digital worker's run: {error}");
+        }
+        revoked
     }
 
     /// Keeps why the stop of worker `name`'s run whose end `ended` tells gave up, for the
@@ -1878,13 +2076,13 @@ impl Supervisor {
     /// Starts the owner's workers that start with it. Returns each one's outcome. One
     /// found running outside this agent is left there if it connects to this agent
     /// within [`Waits::to_connect`]; if not, it is ended there and started here.
-    pub fn start_all(self: &Arc<Self>) -> Vec<(String, Result<()>)> {
-        workers_of(&self.owner)
+    pub async fn start_all(self: &Arc<Self>) -> Vec<(String, Result<()>)> {
+        let starts = workers_of(&self.owner)
             .unwrap_or_default()
             .into_iter()
             .filter(|w| w.config.start_with_owner && !w.config.standby)
-            .map(|w| {
-                let started = match self.launch(&w.name, None) {
+            .map(|w| async move {
+                let started = match self.launch_within(&w.name, START_WAIT).await {
                     Ok(Launched::Outside) => {
                         self.watch_outside(&w.name);
                         Err(anyhow!(
@@ -1893,12 +2091,13 @@ impl Supervisor {
                             wait_in_words(self.waits.to_connect)
                         ))
                     }
-                    Ok(Launched::Started | Launched::Cancelled) => Ok(()),
+                    Ok(Launched::Cancelled) => Err(not_started_error(&w.name)),
+                    Ok(Launched::Started) => Ok(()),
                     Err(error) => Err(error),
                 };
                 (w.name, started)
-            })
-            .collect()
+            });
+        futures_util::future::join_all(starts).await
     }
 
     /// Watches worker `name`, which starts with this agent but runs outside it. Once it
@@ -1964,7 +2163,7 @@ impl Supervisor {
             return false;
         }
         if !worker.is_running() {
-            let (warn, text) = match self.launch(name, None) {
+            let (warn, text) = match self.launch(name, None).await {
                 Ok(Launched::Outside) => return true,
                 Ok(Launched::Cancelled) => return false,
                 Ok(Launched::Started) => (
@@ -1985,7 +2184,11 @@ impl Supervisor {
             return true;
         }
         let waited = wait_in_words(self.waits.to_connect);
-        let text = match end_outside(&worker).await.and_then(|()| self.start(name)) {
+        let taken_over = match end_outside(&worker).await {
+            Ok(()) => self.start(name).await,
+            Err(error) => Err(error),
+        };
+        let text = match taken_over {
             Ok(()) => format!(
                 "Digital worker {name} ran outside this agent and didn't connect to it within {waited}: it was ended there and runs here now"
             ),
@@ -1998,8 +2201,8 @@ impl Supervisor {
     }
 
     /// Stops every worker this agent started, and those waiting to start again, when its
-    /// owner's agent stops: from then on, none starts on its own. Says on stderr which stops
-    /// gave up, and on what.
+    /// owner's agent stops: from then on, none starts. Says on stderr which stops gave up, and
+    /// on what.
     pub async fn stop_all(&self) {
         self.closing.store(true, Ordering::Release);
         let mut names: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
@@ -2018,6 +2221,46 @@ impl Supervisor {
             eprintln!("{error:#}");
         }
     }
+}
+
+/// Why worker `name`, whose start came to [`Launched::Cancelled`], doesn't run.
+fn not_started_error(name: &str) -> anyhow::Error {
+    anyhow!("'{name}' isn't started: it was stopped, or this agent is stopping")
+}
+
+/// A name for a run of a worker, which no other run has.
+fn new_run() -> String {
+    data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16])
+}
+
+/// Which run of digital worker `profile` this process is part of, if the worker's owner's agent
+/// started it, or the process that it replaces. That run may use the profile only while
+/// [`Profile::permits_run`] says so.
+pub fn supervised_run(profile: &Profile) -> Option<String> {
+    let of = std::env::var_os(SUPERVISED_RUN_OF)?;
+    same_folder(Path::new(&of), &profile.dir)
+        .then(|| std::env::var(SUPERVISED_RUN).ok())
+        .flatten()
+}
+
+/// Takes back the leave of `worker`'s run `run` to use its profile, if a later one doesn't have
+/// it by now: `permits` keeps one from getting it meanwhile.
+fn revoke(permits: &Mutex<()>, worker: &Profile, run: &str) -> Result<()> {
+    let _permits = permits.lock().unwrap();
+    worker.revoke_run(run)
+}
+
+/// Waits for what [`Supervisor::revoke_apart`] gave, for at most [`REVOKE_WAIT`].
+async fn until_revoked(revoked: oneshot::Receiver<Result<()>>) -> Result<()> {
+    tokio::time::timeout(REVOKE_WAIT, revoked)
+        .await
+        .with_context(|| {
+            format!(
+                "its profile's folder didn't answer within {}",
+                wait_in_words(REVOKE_WAIT)
+            )
+        })?
+        .context("the thread that does it didn't run")?
 }
 
 /// Whether another run of worker `name` is in place of the one whose end `ended` tells.
@@ -2210,20 +2453,57 @@ fn limit_offline_stop(
 }
 
 /// Waits until no agent holds `worker`'s instance lock, or `taken_again` says that one took it
-/// since it was free, for at most `within`. Returns whether it was free.
+/// since it was free, for at most `within`. Returns whether it was free, as `held` tells, and
+/// fails when that never did.
 async fn until_unlocked(
     worker: &Profile,
     within: Duration,
     taken_again: impl Fn() -> bool,
-) -> bool {
+    held: impl Fn(&Profile) -> bool + Clone + Send + 'static,
+) -> Result<bool> {
     let deadline = tokio::time::Instant::now() + within;
-    while worker.is_running() && !taken_again() {
+    let mut was_held = false;
+    loop {
+        let (worker, held) = (worker.clone(), held.clone());
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match look_apart(left, move || held(&worker)).await {
+            Ok(false) => return Ok(true),
+            Ok(true) => was_held = true,
+            Err(_) if was_held => {}
+            Err(error) => return Err(error),
+        }
+        if taken_again() {
+            return Ok(true);
+        }
         if tokio::time::Instant::now() >= deadline {
-            return false;
+            return Ok(false);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    true
+}
+
+/// What `look` finds in a worker's profile, waited for at most `within`. It looks on a thread of
+/// its own: what it waits for may be stuck, which must hold up neither this runtime nor its end.
+async fn look_apart(
+    within: Duration,
+    look: impl FnOnce() -> bool + Send + 'static,
+) -> Result<bool> {
+    let (done, looked) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("proofkin-worker-look".into())
+        .spawn(move || {
+            let _ = done.send(look());
+        })
+        .context("starting the thread that looks at it")?;
+    tokio::time::timeout(within, looked)
+        .await
+        .with_context(|| {
+            format!(
+                "its profile's folder didn't answer within {}",
+                wait_in_words(within)
+            )
+        })?
+        .context("the thread that looks at it failed")
 }
 
 /// A worker's output, copied to its log until every process that has the output closed it, or
@@ -2433,20 +2713,26 @@ async fn wait<L: Future<Output = ()>, E: Future<Output = ()>>(
 fn replacement(worker: &Profile, first: Option<u32>) -> Option<InstanceProcess> {
     worker
         .instance_process()
-        .filter(|recorded| Some(recorded.pid) != first)
-        .filter(|recorded| {
-            // Start times are in whole seconds, which the system may round either way.
-            InstanceProcess::of(recorded.pid)
-                .is_some_and(|now| now.started.abs_diff(recorded.started) <= 1)
-        })
+        .filter(|recorded| runs_instead(recorded, first))
+}
+
+/// Whether `recorded` still runs, and isn't process `first`.
+fn runs_instead(recorded: &InstanceProcess, first: Option<u32>) -> bool {
+    // Start times are in whole seconds, which the system may round either way.
+    Some(recorded.pid) != first
+        && InstanceProcess::of(recorded.pid)
+            .is_some_and(|now| now.started.abs_diff(recorded.started) <= 1)
 }
 
 /// Ends the replacement that runs `worker` in place of its process `first`, as after an upgrade,
 /// and the processes it started: `first` is the only one its supervisor has a handle to. It may
-/// run the worker before `first` has ended. One that still waits for the worker's lock hasn't
-/// recorded itself, and ends without taking it once it sees that the worker's input closed.
-async fn end_replacement(worker: &Profile, first: Option<u32>) {
-    let Some(recorded) = replacement(worker, first) else {
+/// run the worker before `first` has ended. Only one that recorded itself as part of the run
+/// `run`: an agent that someone else started with the profile since isn't this run's to end. One
+/// that still waits for the worker's lock hasn't recorded itself, and ends without running the
+/// worker once it sees that its run isn't permitted any more.
+async fn end_replacement(worker: &Profile, first: Option<u32>, run: &str) {
+    let recorded = worker.instance_process_of(run);
+    let Some(recorded) = recorded.filter(|recorded| runs_instead(recorded, first)) else {
         return;
     };
     let ended = tokio::task::spawn_blocking(move || end_recorded(recorded)).await;
@@ -2865,7 +3151,8 @@ mod tests {
         let waits = Waits {
             quit: short,
             end: short,
-            unlock: short,
+            // A look at the lock takes a moment on a busy machine.
+            unlock: Duration::from_secs(2),
             ..Waits::default()
         };
         let supervisor = Supervisor::with_waits(owner, agent.clone(), launch, waits);
@@ -2873,6 +3160,7 @@ mod tests {
         let (kill, killed) = oneshot::channel();
         let running = Running {
             worker: worker.clone(),
+            run: new_run(),
             since_ms: 1,
             input: Input::new(io::sink()).unwrap(),
             kill: Some(kill),
@@ -2918,7 +3206,8 @@ mod tests {
             });
             assert!(warned, "the feed says it gave up on {first}");
 
-            let refused = stuck.supervisor.start("helper").unwrap_err().to_string();
+            let refused = stuck.supervisor.start("helper").await;
+            let refused = refused.unwrap_err().to_string();
             assert_eq!(refused, format!("'helper' can't start again yet: {error}"));
             assert_eq!(
                 stuck.supervisor.process(&stuck.worker),
@@ -2957,6 +3246,7 @@ mod tests {
             assert!(futures_util::poll!(&mut earlier).is_pending());
             let next = Running {
                 worker: stuck.worker.clone(),
+                run: new_run(),
                 since_ms: 2,
                 input: Input::new(io::sink()).unwrap(),
                 kill: Some(kill),
@@ -3110,18 +3400,23 @@ mod tests {
         let (opening, opens) = oneshot::channel();
         let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
         let supervisor = stuck.supervisor.clone();
-        let start = tokio::task::spawn_blocking(move || {
-            supervisor.launch_with("helper", None, |log| {
+        // On this test's one thread: a start that blocks it holds up the stop too.
+        let start = tokio::spawn(async move {
+            let open_log = move |log: &Path| {
                 opening.send(()).unwrap();
                 // At most this long, so that a stop that waits for it fails the test.
                 let _ = goes_on.recv_timeout(Duration::from_secs(20));
                 std::fs::File::create(log)
-            })
+            };
+            supervisor
+                .launch_apart("helper", None, Arc::default(), open_log)
+                .await
         });
         opens.await.unwrap();
         stuck.supervisor.stop_all().await;
         let stopped = stuck.supervisor.stop("helper").await;
-        let refused = stuck.supervisor.start("helper").unwrap_err().to_string();
+        let refused = stuck.supervisor.start("helper").await;
+        let refused = refused.unwrap_err().to_string();
         assert!(go_on.send(()).is_ok(), "the stop waited for the start");
         let error = stopped.unwrap_err().to_string();
         assert!(error.contains("gave up on its process"), "{error}");
@@ -3146,7 +3441,7 @@ mod tests {
             "helper",
             Duration::ZERO,
         );
-        let error = supervisor.start("helper").unwrap_err().to_string();
+        let error = supervisor.start("helper").await.unwrap_err().to_string();
         assert!(error.contains("no-such-program"), "{error}");
         assert_eq!(supervisor.process(&stuck.worker), Process::Off);
         assert!(
@@ -3167,6 +3462,7 @@ mod tests {
         let _lock = stuck.worker.lock_instance().unwrap();
         let next = Running {
             worker: stuck.worker.clone(),
+            run: new_run(),
             since_ms: 2,
             input: Input::new(io::sink()).unwrap(),
             kill: None,
@@ -3191,10 +3487,8 @@ mod tests {
         never_blocks(&pipe).unwrap();
         let input = Input::new(pipe).unwrap();
         let run = input.run();
-        // More than a pipe holds.
-        for _ in 0..200_000 {
-            drop(input.send("/pause\n"));
-        }
+        // More than a pipe holds, and all still waited for.
+        let _asked: Vec<_> = (0..200_000).map(|_| input.send("/pause\n")).collect();
         let mut last = input.send("/pause\n");
         let waits = tokio::time::timeout(Duration::from_millis(500), &mut last).await;
         assert!(waits.is_err(), "it has room for all: {waits:?}");
@@ -3202,6 +3496,199 @@ mod tests {
         let answer = tokio::time::timeout(Duration::from_secs(30), last).await;
         let answer = answer.expect("its thread still waits for room");
         assert!(answer.is_err(), "it was written: {answer:?}");
+    }
+
+    /// A pause that timed out must not reach the worker once its input has room again, and what
+    /// was written of it must not spoil the `/quit` that follows.
+    #[tokio::test]
+    async fn a_line_its_asker_gave_up_on_never_reaches_the_worker_and_quit_still_does() {
+        /// Takes as many bytes as it has room for.
+        struct Narrow {
+            room: Arc<Mutex<usize>>,
+            got: Arc<Mutex<Vec<u8>>>,
+        }
+        impl io::Write for Narrow {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let mut room = self.room.lock().unwrap();
+                let taken = bytes.len().min(*room);
+                if taken == 0 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                *room -= taken;
+                self.got.lock().unwrap().extend(&bytes[..taken]);
+                Ok(taken)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (room, got) = (Arc::new(Mutex::new(3)), Arc::default());
+        let input = Input::new(Narrow {
+            room: room.clone(),
+            got: Arc::clone(&got),
+        })
+        .unwrap();
+        let in_part = input.send("/pause\n");
+        let queued = input.send("/resume\n");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while got.lock().unwrap().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("nothing was written");
+        drop((in_part, queued));
+        let quit = input.send(QUIT);
+        *room.lock().unwrap() = 1000;
+        let quit = tokio::time::timeout(Duration::from_secs(30), quit).await;
+        quit.expect("it wasn't written").unwrap().unwrap();
+        let got = String::from_utf8(got.lock().unwrap().clone()).unwrap();
+        assert_eq!(got, "/pa?\n/quit\n");
+    }
+
+    /// What holds the peers may be stuck, such as on the OS credential store. The stop has a
+    /// runtime of its own here: the agent's tasks wait for the peers too, and would block this one.
+    #[tokio::test]
+    async fn a_stop_ends_the_workers_process_though_the_peers_are_locked() {
+        let root = tempfile::tempdir().unwrap();
+        let mut stuck = stuck_worker(root.path()).await;
+        let agent = stuck.agent.clone();
+        let (locking, locked) = std::sync::mpsc::channel();
+        let (let_go, lets_go) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            agent.with_peers_locked(|| {
+                locking.send(()).unwrap();
+                // At most this long, so that a stop that waits for it fails the test.
+                let _ = lets_go.recv_timeout(Duration::from_secs(20));
+            });
+        });
+        locked.recv().unwrap();
+        let supervisor = stuck.supervisor.clone();
+        let stop = std::thread::spawn(move || {
+            let mut runtime = tokio::runtime::Builder::new_current_thread();
+            let runtime = runtime.enable_all().build().unwrap();
+            runtime.block_on(supervisor.stop("helper"))
+        });
+        stop.join().unwrap().unwrap_err();
+        assert!(let_go.send(()).is_ok(), "the stop waited for the peers");
+        holder.join().unwrap();
+        assert_eq!(stuck.killed.try_recv(), Ok(()), "its process was ended");
+        stuck.agent.shutdown().await;
+    }
+
+    /// To look at a profile's lock may block, as on a stuck disk: no other stop, nor this
+    /// test's one thread, waits for that.
+    #[tokio::test]
+    async fn a_look_at_the_lock_that_is_stuck_holds_up_neither_its_stop_nor_others() {
+        for earlier in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let stuck = stuck_worker(root.path()).await;
+            let supervisor = &stuck.supervisor;
+            stuck._ended.send(true).unwrap();
+            let on = if earlier {
+                supervisor.running.lock().unwrap().remove("helper");
+                let why = "an earlier stop gave up";
+                let mut gave_up = supervisor.gave_up.lock().unwrap();
+                gave_up.insert("helper".into(), why.into());
+                why
+            } else {
+                "gave up on its profile's lock"
+            };
+            let (looking, looks) = std::sync::mpsc::channel();
+            let stop = supervisor.stop_with("helper", move |_: &Profile| {
+                let _ = looking.send(());
+                std::thread::sleep(Duration::from_secs(20));
+                false
+            });
+            let since = std::time::Instant::now();
+            let (stopped, ()) = tokio::join!(stop, async {
+                while looks.try_recv().is_err() {
+                    assert!(since.elapsed() < Duration::from_secs(10), "it never looked");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(
+                    supervisor.running.try_lock().is_ok(),
+                    "other stops wait for it"
+                );
+                assert!(!supervisor.stop("other").await.unwrap());
+            });
+            let took = since.elapsed();
+            let error = stopped.unwrap_err().to_string();
+            assert!(
+                error.contains(on) && error.contains("didn't answer within 2 s"),
+                "{error}"
+            );
+            assert!(took < Duration::from_secs(15), "it waited: {took:?}");
+            stuck.agent.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_once_the_owners_agent_stops_fails_and_starts_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let stuck = stuck_worker(root.path()).await;
+        stuck.supervisor.running.lock().unwrap().remove("helper");
+        stuck.supervisor.stop_all().await;
+        let error = stuck.supervisor.start("helper").await.unwrap_err();
+        assert_eq!(error.to_string(), not_started_error("helper").to_string());
+        assert_eq!(stuck.supervisor.process(&stuck.worker), Process::Off);
+        assert!(!log_path(&stuck.worker).exists(), "nothing was started");
+        stuck.agent.shutdown().await;
+    }
+
+    /// Who asked for a start that is stuck is told in time, and a stop still finds the start.
+    #[tokio::test]
+    async fn a_start_that_is_stuck_is_waited_for_only_so_long_and_can_be_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let stuck = stuck_worker(root.path()).await;
+        let supervisor = &stuck.supervisor;
+        supervisor.running.lock().unwrap().remove("helper");
+        let permits = supervisor.permits.clone();
+        let (holding, held) = oneshot::channel();
+        let (let_go, lets_go) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _permits = permits.lock().unwrap();
+            holding.send(()).unwrap();
+            let _ = lets_go.recv_timeout(Duration::from_secs(60));
+        });
+        held.await.unwrap();
+        let late = supervisor.launch_within("helper", Duration::from_secs(2));
+        let late = late.await.unwrap_err().to_string();
+        assert!(late.contains("hasn't started within 2 s"), "{late}");
+        let stopped = supervisor.stop("helper").await.unwrap_err().to_string();
+        assert!(stopped.contains("gave up on its process"), "{stopped}");
+        let_go.send(()).unwrap();
+        holder.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !matches!(supervisor.process(&stuck.worker), Process::Stopped { .. }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the start never went on");
+        stuck.agent.shutdown().await;
+    }
+
+    /// A process of the stopped run that comes later finds that it may not run the worker, even
+    /// when the stop gave up; a later run isn't touched.
+    #[tokio::test]
+    async fn a_stop_takes_back_its_own_runs_leave_to_use_the_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let stuck = stuck_worker(root.path()).await;
+        let worker = &stuck.worker;
+        let run = stuck.supervisor.running.lock().unwrap()["helper"]
+            .run
+            .clone();
+        worker.permit_run(&run).unwrap();
+        assert!(worker.permits_run(&run).unwrap());
+        stuck.supervisor.stop("helper").await.unwrap_err();
+        assert!(!worker.permits_run(&run).unwrap());
+
+        worker.permit_run("next").unwrap();
+        worker.revoke_run(&run).unwrap();
+        assert!(worker.permits_run("next").unwrap());
+        assert!(!worker.permits_run(&run).unwrap());
+        stuck.agent.shutdown().await;
     }
 
     #[test]
@@ -3223,6 +3710,48 @@ mod tests {
         );
     }
 
+    fn runs_a_minute() -> std::process::Child {
+        let mut command = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+        if cfg!(windows) {
+            command.args(["-n", "60", "127.0.0.1"]);
+        } else {
+            command.arg("60");
+        }
+        command.stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    /// Someone may start the worker by hand while what an ended run started keeps its output
+    /// open: a stop of that run isn't for that agent.
+    #[tokio::test]
+    async fn a_stop_ends_only_a_replacement_that_is_part_of_its_own_run() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = owner_in(root.path(), ProfileConfig::default());
+        let worker = owner.create_digital_worker("helper", None).unwrap();
+        let mut child = runs_a_minute();
+        let process = InstanceProcess::of(child.id()).expect("the system says when it started");
+        let record = |run: Option<&str>| {
+            let mut record = serde_json::to_value(process).unwrap();
+            if let Some(run) = run {
+                record["run"] = run.into();
+            }
+            std::fs::write(worker.dir.join("agent.pid"), record.to_string()).unwrap();
+        };
+        for other in [None, Some("another")] {
+            record(other);
+            end_replacement(&worker, None, "this").await;
+            std::thread::sleep(Duration::from_millis(500));
+            let ended = child.try_wait().unwrap();
+            assert!(ended.is_none(), "{other:?}: {ended:?}");
+        }
+        record(Some("this"));
+        end_replacement(&worker, None, "this").await;
+        let ended = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            child.try_wait().unwrap()
+        });
+        assert!(ended.is_some(), "the run's own replacement still runs");
+    }
+
     #[test]
     fn a_process_is_ended_only_while_it_is_the_one_that_recorded_itself() {
         let root = tempfile::tempdir().unwrap();
@@ -3239,13 +3768,7 @@ mod tests {
                 .contains("this process")
         );
 
-        let mut command = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
-        if cfg!(windows) {
-            command.args(["-n", "60", "127.0.0.1"]);
-        } else {
-            command.arg("60");
-        }
-        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+        let mut child = runs_a_minute();
         let recorded = InstanceProcess::of(child.id()).expect("the system says when it started");
         // Another process given its ID later.
         let reused = InstanceProcess {

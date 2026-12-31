@@ -850,7 +850,12 @@ What a digital worker is, and what it does:
     ended, which gets 5 s, and its profile's lock another 5 s to be free. What a stop gave up
     on is in the feed or in its error, and a command says it on standard error. If the
     process or the lock outlasts its limit, the worker can't start again until they are gone,
-    so two copies never run on one profile, and the error says why. **Offline** still waits
+    so two copies never run on one profile, and the error says why. A process of the worker
+    that was still starting, or waiting to take over after an upgrade, doesn't run it once it
+    is stopped: the owner's agent names each run it starts in `agent.run`, in the worker's
+    profile folder, and a stop deletes that file, for which it waits 5 s at most. A start that
+    takes longer than 30 s, as when the disk hangs, says so; it goes on unless you stop the
+    worker. **Offline** still waits
     for the worker's running steps, however long they take. After them it has 60 s to stop,
     then ends itself and says in its `agent.log` what its stop gave up on. A plan step that
     takes it back online waits 15 s for that stop, then fails and says so.

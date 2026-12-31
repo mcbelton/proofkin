@@ -268,7 +268,11 @@ pub(super) async fn create(
         .map_err(refused)?;
     let name = created.worker.name.clone();
     s.allow_saved_peer(created.entry)?;
-    let started = spec.start_with_owner.then(|| sup.start(&name));
+    let started = if spec.start_with_owner {
+        Some(sup.start(&name).await)
+    } else {
+        None
+    };
     s.system(
         "info",
         format!(
@@ -294,7 +298,7 @@ pub(super) async fn start(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    supervisor(&s)?.start(&name).map_err(refused)?;
+    supervisor(&s)?.start(&name).await.map_err(refused)?;
     s.system("info", format!("Starting digital worker {name}"));
     Ok(Json(json!({ "started": name })))
 }
@@ -463,7 +467,7 @@ pub(super) async fn audit(
 
 /// Stops a worker this agent runs, deletes it (ending a factory agent's deployment on it),
 /// and takes it off the allowlist and out of the squads. Refused while it runs outside
-/// this agent, or when its process didn't end once stopped.
+/// this agent, or when its stop didn't finish.
 pub(super) async fn delete(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -478,7 +482,7 @@ pub(super) async fn delete(
     }
     if let Err(why) = sup.stop(&name).await {
         return Err(conflict(format!(
-            "'{name}' was stopped, but its process didn't end, so it isn't deleted: try again in a moment ({why:#})"
+            "'{name}' isn't deleted, as its stop didn't finish: try again in a moment ({why:#})"
         )));
     }
     let ended = workers::delete(&me, &name).map_err(|e| conflict(format!("{e:#}")))?;

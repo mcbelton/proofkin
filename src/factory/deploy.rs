@@ -1150,7 +1150,7 @@ pub async fn run_canary(
     let profile = crate::workers::worker_of(&host.owner, worker)?;
     let id = profile.identity()?.public();
     if !matches!(host.supervisor.process(&profile), Process::Running { .. }) {
-        host.supervisor.start(worker)?;
+        host.supervisor.start(worker).await?;
     }
     let smoke = bp.evals.cases.iter().filter(|c| c.smoke).count();
     let canary = if smoke == 0 {

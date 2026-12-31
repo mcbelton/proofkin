@@ -1028,6 +1028,23 @@ impl Drop for InstanceLock {
     }
 }
 
+/// What `act` on a file gives, or None when there is no such file. Tries again for a moment
+/// when it fails otherwise: on Windows, another process may be replacing or deleting it.
+fn retry_file<T>(mut act: impl FnMut() -> std::io::Result<T>) -> std::io::Result<Option<T>> {
+    let mut tries = 0;
+    loop {
+        match act() {
+            Ok(done) => return Ok(Some(done)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// The process that took a profile's [`InstanceLock`], as it recorded itself: its ID, and
 /// when it started (seconds since the Unix epoch, as the system reports it), which tells
 /// it from a later process given the same ID.
@@ -1063,6 +1080,16 @@ impl InstanceProcess {
             started,
         })
     }
+}
+
+/// What [`InstanceProcess`] is saved as, with the run it is part of when an owner's agent
+/// started it.
+#[derive(Serialize, Deserialize)]
+struct InstanceRecord {
+    #[serde(flatten)]
+    process: InstanceProcess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2221,6 +2248,15 @@ impl Profile {
         self.secret_lookup(home_setting().as_deref(), key, true)
     }
 
+    /// The secret `key`, unless it is kept only under an older keyring service.
+    fn secret_get_current(&self, key: &str) -> Result<Option<String>> {
+        if SecretStore::for_profile(self) != SecretStore::Keyring {
+            return self.secret_get(key);
+        }
+        let services = self.keyring_services_in(home_setting().as_deref())?;
+        self.keyring_get(&services.current, key)
+    }
+
     /// The secret `key` as a process whose `PROOFKIN_HOME` is `home` reads it. With
     /// `copy_forward`, one found under an older keyring service is copied to the current one.
     fn secret_lookup(
@@ -2440,14 +2476,16 @@ impl Profile {
         if let Some(path) = self.identity_file() {
             return read_identity_file(&path);
         }
-        if let Some(hex) = self.secret_get("identity")? {
+        // One under an older keyring service is read under the lock, as that copies it: a copy
+        // made once the profile is deleted would give its key to the next one of its name.
+        if let Some(hex) = self.secret_get_current("identity")? {
             return self.parse_identity(&hex);
         }
         self.create_identity(iroh::SecretKey::generate)
     }
 
     /// Creates the identity with `generate`, for a caller that found none, unless another did
-    /// since: then it is that one's. Without the lock, two that found none would each make a
+    /// since, or an older keyring service has one: then it is that one. Without the lock, two that found none would each make a
     /// key, and one of them hand out a key that isn't kept: a new digital worker, whose owner's
     /// agent lists its workers while it creates one, would never get online (#4663).
     fn create_identity(
@@ -2470,8 +2508,8 @@ impl Profile {
         Ok(key)
     }
 
-    /// Held while this profile's identity is created, and while the profile is deleted. It lies
-    /// next to the profile's folder, which it would bring back in it; no profile's name starts
+    /// Held while this profile's identity is created, or copied from an older keyring service,
+    /// and while the profile is deleted. It lies next to the profile's folder, which it would bring back in it; no profile's name starts
     /// with a dot. It is kept however long that takes: the OS credential store may wait for its
     /// user, and a large profile folder takes a while to go.
     fn lock_identity(&self) -> Result<crate::store::KeptLock> {
@@ -2590,7 +2628,9 @@ impl Profile {
     pub fn exists(&self) -> Result<bool> {
         Ok(self.dir.join("profile.json").is_file()
             || self.dir.join("peers.json").is_file()
-            || self.secret_get("identity")?.is_some())
+            || self
+                .secret_lookup(home_setting().as_deref(), "identity", false)?
+                .is_some())
     }
 
     /// The token other agents use to connect to this profile's agent over MCP and A2A
@@ -3148,6 +3188,8 @@ impl Profile {
                 "uninstall this profile's sign-in service first: proofkin service uninstall {args}"
             );
         }
+        // First: while another command holds it, nothing is deleted.
+        let _lock = self.lock_identity()?;
         for provider in [Provider::Copilot, Provider::Claude, Provider::Codex] {
             self.delete_secret(provider)?;
         }
@@ -3156,7 +3198,6 @@ impl Profile {
         self.delete_audit_sink_header()?;
         self.delete_workiq_token()?;
         self.secret_delete(ACCOUNT_SIGNING_KEY)?;
-        let _lock = self.lock_identity()?;
         self.delete_identity()?;
         if self.dir.exists() {
             std::fs::remove_dir_all(&self.dir)
@@ -3198,6 +3239,12 @@ impl Profile {
     /// Takes this profile's [`InstanceLock`]; fails while an agent runs with it. The
     /// process that takes it records itself (see [`Self::instance_process`]).
     pub fn lock_instance(&self) -> Result<InstanceLock> {
+        self.lock_instance_for(None)
+    }
+
+    /// [`Self::lock_instance`], for the run `run` of a digital worker that its owner's agent
+    /// started, which the record then names.
+    pub fn lock_instance_for(&self, run: Option<&str>) -> Result<InstanceLock> {
         let Some(lock) = self.hold_instance()? else {
             bail!(
                 "profile '{}' is already running in another proofkin agent",
@@ -3206,7 +3253,11 @@ impl Profile {
         };
         // Without the record, the owner's agent can't take this one over (see
         // `instance_process`), but it runs all the same.
-        if let Some(json) = InstanceProcess::current().and_then(|me| serde_json::to_vec(&me).ok())
+        let record = InstanceProcess::current().map(|process| InstanceRecord {
+            process,
+            run: run.map(str::to_owned),
+        });
+        if let Some(json) = record.and_then(|record| serde_json::to_vec(&record).ok())
             && let Err(error) = crate::store::write_atomic(&self.instance_process_path(), &json)
         {
             eprintln!("could not record this agent's process: {error:#}");
@@ -3263,8 +3314,52 @@ impl Profile {
     /// It may have ended since, and its ID gone to another process: check that one
     /// with that ID started when it says before acting on it.
     pub fn instance_process(&self) -> Option<InstanceProcess> {
+        self.instance_record().map(|record| record.process)
+    }
+
+    /// [`Self::instance_process`], if it recorded that it is part of the run `run`: any other
+    /// process that took the lock since isn't that run's.
+    pub(crate) fn instance_process_of(&self, run: &str) -> Option<InstanceProcess> {
+        self.instance_record()
+            .filter(|record| record.run.as_deref() == Some(run))
+            .map(|record| record.process)
+    }
+
+    fn instance_record(&self) -> Option<InstanceRecord> {
         let json = std::fs::read(self.instance_process_path()).ok()?;
         serde_json::from_slice(&json).ok()
+    }
+
+    fn run_permit_path(&self) -> PathBuf {
+        self.dir.join("agent.run")
+    }
+
+    /// Lets the run `run` of this digital worker, and no earlier one, use its profile, until
+    /// [`Self::revoke_run`].
+    pub(crate) fn permit_run(&self, run: &str) -> Result<()> {
+        crate::store::write_atomic(&self.run_permit_path(), run.as_bytes())
+    }
+
+    /// Takes back what [`Self::permit_run`] gave the run `run`, if it still has it: none of its
+    /// processes that takes the instance lock after this runs the worker.
+    pub(crate) fn revoke_run(&self, run: &str) -> Result<()> {
+        if !self.permits_run(run)? {
+            return Ok(());
+        }
+        let path = self.run_permit_path();
+        retry_file(|| std::fs::remove_file(&path))
+            .with_context(|| format!("deleting {}", path.display()))
+            .map(drop)
+    }
+
+    /// Whether the run `run` of this digital worker may use its profile. Its processes ask once
+    /// they hold the instance lock, and its owner's agent takes the permit back before it looks
+    /// whether the lock is free: so one of the two sees the other.
+    pub fn permits_run(&self, run: &str) -> Result<bool> {
+        let path = self.run_permit_path();
+        let permitted = retry_file(|| std::fs::read(&path))
+            .with_context(|| format!("reading {}", path.display()))?;
+        Ok(permitted.is_some_and(|permitted| permitted == run.as_bytes()))
     }
 
     /// Whether an agent runs with this profile now, in any process.
@@ -4033,6 +4128,26 @@ mod tests {
             })
             .unwrap();
         assert!(!lock.exists(), "released");
+    }
+
+    /// Another command may hold the identity's lock for longer than a deletion waits: the
+    /// profile then stays signed in.
+    #[test]
+    fn a_profile_whose_identity_is_locked_keeps_its_secrets_when_its_deletion_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(root.path(), "kept").unwrap();
+        profile.config.codex = Some(CodexAuth::Login);
+        profile.save().unwrap();
+        let id = profile.identity().unwrap().public();
+        profile.secret_set(ACCOUNT_SIGNING_KEY, "signs").unwrap();
+        let lock = profile.lock_identity().unwrap();
+        assert!(profile.clone().delete().is_err(), "it didn't wait");
+        let kept = profile.secret_get(ACCOUNT_SIGNING_KEY).unwrap();
+        assert_eq!(kept.as_deref(), Some("signs"));
+        assert_eq!(profile.identity().unwrap().public(), id);
+        drop(lock);
+        profile.clone().delete().unwrap();
+        assert!(!profile.dir.exists());
     }
 
     /// On Unix a process that ended is listed until its parent reaps it.

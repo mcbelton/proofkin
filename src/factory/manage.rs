@@ -422,7 +422,7 @@ pub async fn deploy(
             placed.record.folders.join(", ")
         );
         if no_canary {
-            host.supervisor.start(&worker)?;
+            host.supervisor.start(&worker).await?;
             println!("{worker} takes work; it starts with your agent from now on");
             return Ok(());
         }

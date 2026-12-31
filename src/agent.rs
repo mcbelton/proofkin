@@ -2174,6 +2174,13 @@ impl Agent {
             .any(|peer| peer.name == name && peer.confirms_stops)
     }
 
+    /// Whether a peer named `name` is connected, without waiting: None while the peers are
+    /// locked, as what holds them may be stuck.
+    pub(crate) fn connected_now(&self, name: &str) -> Option<bool> {
+        let peers = self.inner.peers.try_lock().ok()?;
+        Some(peers.values().any(|peer| peer.name == name))
+    }
+
     #[cfg(test)]
     pub(crate) fn with_peers_locked(&self, work: impl FnOnce()) {
         let _peers = self.inner.peers.lock().unwrap();

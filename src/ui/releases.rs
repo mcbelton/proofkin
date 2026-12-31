@@ -268,11 +268,11 @@ pub(super) async fn deploy_agent(
     let worker = placed.record.worker.clone();
     if start {
         // Started again, so it runs with what it was just given (its memory and role).
-        supervisor
-            .stop(&worker)
-            .await
-            .and_then(|_| supervisor.start(&worker))
-            .map_err(|e| refused(crate::factory::conflict(format!("{e:#}"))))?;
+        let started = match supervisor.stop(&worker).await {
+            Ok(_) => supervisor.start(&worker).await,
+            Err(why) => Err(why),
+        };
+        started.map_err(|e| refused(crate::factory::conflict(format!("{e:#}"))))?;
     }
     s.system(
         "info",
@@ -332,7 +332,7 @@ pub(super) async fn rollback_agent(
             {
                 match supervisor.stop(worker).await {
                     Ok(_) => {
-                        let _ = supervisor.start(worker);
+                        let _ = supervisor.start(worker).await;
                     }
                     Err(why) => s.system("warn", format!("{worker} isn't started again: {why:#}")),
                 }

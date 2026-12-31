@@ -125,31 +125,50 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         && !args.ui
         && args.supervised_by == profile.config.owner;
     let owner_input = watch_owner_input.then(proofkin::workers::owner_input);
+    // The run of a digital worker that its owner's agent started: once that agent stopped it,
+    // none of its processes takes the profile again, whenever it comes to it.
+    let run = proofkin::workers::supervised_run(&profile);
+    let stopped = || -> Result<bool> {
+        let permitted = run.as_deref().map(|run| profile.permits_run(run));
+        Ok(!permitted.transpose()?.unwrap_or(true))
+    };
     // One agent per profile: two would share one identity.
     if proofkin::upgrade::restarting_profile(&profile.name) {
         // The replacement is spawned before the old process releases its ports and lock.
-        let stopped = tokio::time::timeout(Duration::from_secs(60), async {
+        let closed = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
+                // An owner's agent of an older version names no run: its input closing tells.
                 // Before the first look too: time for the input's thread to see that it closed.
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                if owner_input.as_ref().is_some_and(|input| input.is_closed()) {
-                    return true;
+                if owner_input.as_ref().is_some_and(|input| input.is_closed()) || stopped()? {
+                    return anyhow::Ok(true);
                 }
                 if !profile.is_running() {
-                    return false;
+                    return Ok(false);
                 }
             }
         })
         .await
-        .context("the old agent did not finish shutting down after the upgrade")?;
+        .context("the old agent did not finish shutting down after the upgrade")??;
         // Its owner's agent stopped this worker during the upgrade, and may have said so by now:
         // it doesn't take the profile again.
-        if stopped {
+        if closed {
             println!("Stopped by its owner's agent before it started again after the upgrade.");
             return Ok(ExitCode::SUCCESS);
         }
     }
-    let _instance = profile.lock_instance()?;
+    let already_stopped = "Stopped by its owner's agent before it started.";
+    if stopped()? {
+        println!("{already_stopped}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let _instance = profile.lock_instance_for(run.as_deref())?;
+    // Again, now that it has the lock: the owner's agent looks at the lock only after it took
+    // the permit back, so a stop that missed this process is seen here.
+    if stopped()? {
+        println!("{already_stopped}");
+        return Ok(ExitCode::SUCCESS);
+    }
     // Its tasks never start in a work folder that is gone (#2268): it makes it, or says why it
     // can't and how to fix it.
     proofkin::work_dir::ready(&profile)?;
@@ -594,7 +613,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         agent.watch_worker_folders(profile.clone(), Duration::from_secs(2));
     }
     if let Some(workers) = &workers {
-        for (name, started) in workers.start_all() {
+        for (name, started) in workers.start_all().await {
             match started {
                 Ok(()) => println!("started digital worker {name}"),
                 Err(e) => eprintln!("could not start digital worker {name}: {e:#}"),
