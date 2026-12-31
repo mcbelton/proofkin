@@ -224,6 +224,12 @@ async function linesPage(tasks, { width = 700, runLinks = [] } = {}) {
       },
     });
   }
+  const { getComputedStyle } = context;
+  context.getComputedStyle = (node) => {
+    if (!onGraph(node)) return getComputedStyle(node);
+    log.push("read");
+    return { flexDirection: isList() ? "column" : "row" };
+  };
   const make = document.createElementNS;
   document.createElementNS = (space, tag) => {
     const node = make(space, tag);
@@ -545,6 +551,23 @@ const cases = {
     graph().scrollLeft = 0;
     on.frame();
     assert.equal(graph().scrollLeft, 60);
+
+    // One column is a row too: a name wider than the card shows from its start, and scrolls.
+    const solo = planTasks(9, { solo: ["waiting"] })[0];
+    const one = () => on.graph(9);
+    const past = () => ["more-left", "more-right"].filter((name) => one().classList.contains(name));
+    on.wide.set("9:solo", 900);
+    await on.update(solo);
+    await on.update({ ...solo, status: "running" });
+    assert.equal(one().scrollLeft, 0);
+    assert.deepEqual(past(), ["more-right"]);
+    one().scrollLeft = 120;
+    one().dispatchEvent(new on.Event("scroll"));
+    const made = one();
+    await on.update({ ...solo, status: "running", progress: { text: "Reading the code", since_ms: 5 } });
+    assert.ok(one() !== made, "the card was made again");
+    assert.equal(one().scrollLeft, 120);
+    assert.deepEqual(past(), ["more-left", "more-right"]);
     on.settled();
     return "nine columns stay in one row, scrolled to the running step, and where the person scrolls them";
   },
@@ -633,6 +656,18 @@ const cases = {
     apart(own, "test focused, its card made again");
     send("focusout", again);
     assert.deepEqual(now(), whole);
+    // The pointer left on lint: Tab to test brings out test's, a press on test leaves lint's, and
+    // so does the focus once it is gone.
+    const lint = { done: ["build>lint", "lint>ship"] };
+    send("pointerover", name("lint"));
+    on.focus(button());
+    apart(own, "test focused by Tab, lint pointed at");
+    on.focus(button(), { keys: false });
+    apart(lint, "test pressed, lint pointed at");
+    on.focus(button());
+    send("focusout", button());
+    apart(lint, "only lint pointed at");
+    send("pointerout", name("lint"), on.graph(7));
     // A step with no line of its own dims them all.
     send("pointerover", name("notes"));
     assert.deepEqual(now(), { others: every });

@@ -3740,7 +3740,8 @@ function taskCardsPrune(tasks, plans) {
  * now; whether that is in view (`seen`); its drawing (`svg`) with the sizes and the `lines` it is
  * of; its steps' `boxes`; how wide the card is (`room`), whether it is so narrow that ui/app.css
  * makes its steps a `list`, without lines, and how far its row is scrolled (`left`). `pointed` and
- * `focused` are the chip under the pointer and the one with the focus, { of, step } each. */
+ * `focused` are the chip under the pointer and the one with the focus, { of, step, keys } each,
+ * `keys` whether the focus shows, as it does when the keyboard moved it. */
 function planLines() {
   planLines.state ??= { byPlan: new Map(), pointed: null, focused: null, view: null, sizes: null, asked: false };
   return planLines.state;
@@ -3898,9 +3899,11 @@ function planLinesDraw(cards) {
     }
     const left = of.watched.scrollLeft;
     const start = from.left - of.watched.getBoundingClientRect().left + left;
-    read.push({ of, corner, boxes, left, start, room: of.watched.clientWidth });
+    // Not by where the chips are: a row of one column has them all at its left too.
+    const list = getComputedStyle(of.watched).flexDirection === "column";
+    read.push({ of, corner, boxes, left, start, list, room: of.watched.clientWidth });
   }
-  for (const { of, corner, boxes, left, start, room } of read) {
+  for (const { of, corner, boxes, left, start, list, room } of read) {
     const sizes = JSON.stringify([...boxes]);
     const fresh = of.drawn !== of.says || of.sizes !== sizes;
     const before = of.boxes;
@@ -3916,7 +3919,7 @@ function planLinesDraw(cards) {
     planLinesPaint(of, fresh);
     if (!of.lines.connections.some((c) => c.points)) of.svg.remove();
     else if (of.svg.parentNode !== corner) corner.append(of.svg);
-    of.list = [...boxes.values()].every((b) => b.left < 1);
+    of.list = list;
     const resized = of.room !== room;
     of.room = room;
     if (of.list) {
@@ -3938,7 +3941,8 @@ function planLinesDraw(cards) {
       // What fades at an edge, and the focus ring.
       const edge = 24 + 4;
       if (at < to + edge || at + box.width > to + room - edge) {
-        to = Math.min(Math.max(0, at + (box.width - room) / 2), of.most);
+        // In the middle, or from its start if it is wider than the card.
+        to = Math.min(Math.max(0, Math.min(at + (box.width - room) / 2, at - edge)), of.most);
       }
       of.reveal = null;
     }
@@ -3955,10 +3959,11 @@ function planLinesRoom({ lines, height }, graph) {
 }
 
 /** Puts the lines in the card's drawing, one path a state, if they are `fresh` or another chip is
- * pointed at or focused than when they were drawn: that one's own lines then, over the others. */
+ * pointed at or focused than when they were drawn: that one's own lines then, over the others.
+ * The keyboard's focus goes before the pointer, which may just have been left on the card. */
 function planLinesPaint(of, fresh) {
   const { pointed, focused } = planLines();
-  const on = [pointed, focused].find((by) => by?.of === of)?.step ?? null;
+  const on = (focused?.keys ? [focused, pointed] : [pointed, focused]).find((by) => by?.of === of)?.step ?? null;
   if (!fresh && of.on === on) return;
   of.on = on;
   const { top, bottom } = of.lines;
@@ -3980,13 +3985,14 @@ function planLinesPoint(e) {
   const by = e.type.startsWith("pointer") ? "pointed" : "focused";
   const part = (e.type.endsWith("out") ? e.relatedTarget : e.target)?.closest?.("[data-step]");
   const of = part?.closest(".plan-graph")?.planLines ?? null;
-  if (of && e.type === "focusin" && e.relatedTarget && e.target.matches(":focus-visible")) {
+  const keys = of !== null && e.type === "focusin" && e.target.matches(":focus-visible");
+  if (keys && e.relatedTarget) {
     part.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
   const step = of && part.getAttribute("data-step");
   const was = own[by];
-  if ((was?.of ?? null) === of && (was?.step ?? null) === step) return;
-  own[by] = of && { of, step };
+  if ((was?.of ?? null) === of && (was?.step ?? null) === step && (was?.keys ?? false) === keys) return;
+  own[by] = of && { of, step, keys };
   for (const card of new Set([was?.of, of])) if (card?.lines) planLinesPaint(card, false);
 }
 
