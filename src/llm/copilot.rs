@@ -145,7 +145,9 @@ const WORKIQ_RECALL_QUESTION_SYSTEM: &str = concat!(
 /// that setup itself, and so deleted the folder, sometimes while a build still used it (#1533).
 const TEMP_FOLDER_NOTE: &str = "Proofkin points `TMP` and `TEMP` at `.proofkin-tmp` in the \
 workspace before each shell command and removes the folder when the run ends; don't delete it, \
-and don't report it as your change.";
+and don't report it as your change. Shell commands run without network access or your owner's \
+sign-ins, so don't try `gh`, downloads or `Get-CimInstance` in them. `read_powershell` waits \
+600 seconds at most.";
 
 /// The instructions a task's model gets: its prompt, with [`TEMP_FOLDER_NOTE`] first when its
 /// shell commands get the temp folder (`shell_gets_temp`), after the rule for external content,
@@ -2074,7 +2076,10 @@ mod tests {
         let (dir, ws) = workspace();
         let note = "Proofkin points `TMP` and `TEMP` at `.proofkin-tmp` in the workspace before \
                     each shell command and removes the folder when the run ends; don't delete \
-                    it, and don't report it as your change.";
+                    it, and don't report it as your change. Shell commands run without network \
+                    access or your owner's sign-ins, so don't try `gh`, downloads or \
+                    `Get-CimInstance` in them. `read_powershell` waits 600 \
+                    seconds at most.";
         let rule = crate::boundary::DIRECTIVE;
         let ruled = format!("{rule}Fix the build.");
         let command = json!({ "command": "cargo build", "description": "Build" });
