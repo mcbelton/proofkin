@@ -9,8 +9,6 @@ use super::SquadStore;
 /// The squads a run places its steps with: read again from its owner's squads file, so a
 /// member added since the run started takes its next steps and one removed takes none.
 pub(super) struct LiveSquads {
-    /// The squads the run started with: all there is without a squads file.
-    started: Arc<SquadStore>,
     /// Its owner's squads file (`squads.json`); none for a run without an owner profile.
     path: Option<PathBuf>,
     read: Mutex<Read>,
@@ -24,48 +22,40 @@ struct Read {
 
 impl LiveSquads {
     pub(super) fn new(started: &SquadStore, path: Option<PathBuf>) -> Self {
-        let started = Arc::new(started.clone());
         Self {
             read: Mutex::new(Read {
                 bytes: None,
-                squads: started.clone(),
+                squads: Arc::new(started.clone()),
             }),
-            started,
             path,
         }
     }
 
-    /// The squads as saved now. Without a squads file they are those the run started with; a
-    /// file that can't be read or parsed (one being written, say) leaves them as last read.
+    /// The squads as saved now. A file that is missing or can't be read or parsed leaves them
+    /// as last read, at first those the run started with.
     pub(super) fn now(&self) -> Arc<SquadStore> {
         let mut read = self.read.lock().unwrap();
         let Some(path) = &self.path else {
             return read.squads.clone();
         };
         let bytes = match std::fs::read(path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return read.squads.clone();
+            }
             Err(error) => {
                 eprintln!("could not read {}: {error}", path.display());
                 return read.squads.clone();
             }
         };
-        if bytes == read.bytes {
-            return read.squads.clone();
+        if read.bytes.as_ref() != Some(&bytes) {
+            match serde_json::from_slice::<SquadStore>(&bytes) {
+                Ok(squads) => read.squads = Arc::new(squads),
+                // Reported once, until the file changes again.
+                Err(error) => eprintln!("could not parse {}: {error}", path.display()),
+            }
+            read.bytes = Some(bytes);
         }
-        let squads = match &bytes {
-            None => self.started.clone(),
-            Some(text) => match serde_json::from_slice::<SquadStore>(text) {
-                Ok(squads) => Arc::new(squads),
-                Err(error) => {
-                    eprintln!("could not parse {}: {error}", path.display());
-                    // Reported once, until the file changes again.
-                    read.bytes = bytes;
-                    return read.squads.clone();
-                }
-            },
-        };
-        *read = Read { bytes, squads };
         read.squads.clone()
     }
 }
@@ -85,8 +75,8 @@ mod tests {
         squads
     }
 
-    /// Issue #1943: the squads change as their file does; without the file they are those the
-    /// run started with, and a file that doesn't parse leaves them as last read.
+    /// Issue #1943: the squads change as their file does. Before there is a file they are those
+    /// the run started with, and a file that doesn't parse or is gone leaves them as last read.
     #[test]
     fn a_runs_squads_follow_their_file_as_it_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -101,7 +91,7 @@ mod tests {
         squad(&["w2"]).save(&path).unwrap();
         assert_eq!(*live.now(), squad(&["w2"]));
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(*live.now(), started);
+        assert_eq!(*live.now(), squad(&["w2"]), "kept as last read");
         let fixed = LiveSquads::new(&started, None);
         assert_eq!(*fixed.now(), started, "a run without an owner profile");
     }

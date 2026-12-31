@@ -12,7 +12,8 @@ examples:
 The worker gets its own key, allowlist, shared folders and audit log, but no accounts:
 it always uses its owner's. Its owner is allowlisted on it (may give it tasks in its data
 folder and the --folder ones, which it shares as its owner does) and it is allowlisted
-on its owner (chat only). With --start-with-owner, its owner's agent starts it (with
+on its owner (chat only); its owner's running agent lets it in within seconds, and the command
+says whether it does. With --start-with-owner, its owner's agent starts it (with
 --providers) whenever it starts, and stops it when it stops; the owner's web UI starts,
 stops and deletes it too.")]
     Create {
@@ -45,7 +46,8 @@ stops and deletes it too.")]
         owner: Option<String>,
     },
     /// Delete a digital worker: its key, allowlist, folder settings and audit log. It
-    /// leaves its owner's allowlist and squads; its data folder stays.
+    /// leaves its owner's allowlist and squads, also those its owner's running agent uses (the
+    /// command says whether it does); its data folder stays.
     Remove {
         /// Name of the worker.
         name: String,
@@ -84,7 +86,7 @@ take effect when the worker next starts.")]
     },
 }
 
-pub(super) fn run_worker(command: WorkerCommand) -> Result<()> {
+pub(super) async fn run_worker(command: WorkerCommand) -> Result<()> {
     use proofkin::workers;
     match command {
         WorkerCommand::Create {
@@ -152,12 +154,12 @@ pub(super) fn run_worker(command: WorkerCommand) -> Result<()> {
                 "share its ticket with peers:  proofkin peers id --profile {}",
                 worker.name
             );
-            if owner.is_running() {
-                println!(
-                    "note: '{}' is running and lets the worker in once restarted; its web UI creates workers without a restart",
-                    owner.name
-                );
-            }
+            let used = format!(
+                "The running agent uses it now: '{}' lets the worker in.",
+                owner.name
+            );
+            let asked = Agent::request_running_allowlist(&owner, created.id);
+            super::squads::say_when_used(&owner, asked, &used).await;
         }
         WorkerCommand::List { owner } => {
             for name in Profile::list()? {
@@ -179,7 +181,7 @@ pub(super) fn run_worker(command: WorkerCommand) -> Result<()> {
                 );
             }
         }
-        WorkerCommand::Remove { name } => remove_worker(&name)?,
+        WorkerCommand::Remove { name } => remove_worker(&name).await?,
         WorkerCommand::Memory {
             name,
             context,
@@ -245,8 +247,8 @@ pub(super) fn run_worker(command: WorkerCommand) -> Result<()> {
 }
 
 /// Deletes digital worker `name` (ending a factory agent's deployment on it) and takes it
-/// off its owner's allowlist and squads.
-pub(super) fn remove_worker(name: &str) -> Result<()> {
+/// off its owner's allowlist and squads, also those its owner's running agent uses.
+pub(super) async fn remove_worker(name: &str) -> Result<()> {
     use proofkin::workers;
     let worker = Profile::open(name)?;
     let Some(owner) = worker.config.owner.clone() else {
@@ -255,6 +257,15 @@ pub(super) fn remove_worker(name: &str) -> Result<()> {
         );
     };
     let owner = Profile::open(&owner)?;
+    // Read before they go: its owner's running agent knows it by its key.
+    let mut ids: Vec<_> = worker
+        .identity()
+        .map(|key| key.public())
+        .into_iter()
+        .collect();
+    ids.extend(owner.trust()?.get_by_name(name).map(|entry| entry.id));
+    ids.sort();
+    ids.dedup();
     let ended = workers::delete(&owner, name)?;
     let squads = workers::forget(&owner, name)?;
     println!(
@@ -270,11 +281,17 @@ pub(super) fn remove_worker(name: &str) -> Result<()> {
         println!("its deployment of factory agent {} ended", ended.join(", "));
     }
     println!("its data folder stays: {}", worker.data_folder().display());
-    if owner.is_running() {
-        println!(
-            "note: '{}' is running; its web UI deletes workers without a restart, otherwise restart it",
-            owner.name
-        );
-    }
+    let asked = async {
+        for id in ids {
+            Agent::request_running_allowlist(&owner, id).await?;
+        }
+        // Also without a saved squads file: the agent may still use squads with the worker.
+        Agent::request_running_squads(&owner, Some(name)).await
+    };
+    let used = format!(
+        "The running agent uses it now: the worker left '{}''s allowlist and squads.",
+        owner.name
+    );
+    super::squads::say_when_used(&owner, asked, &used).await;
     Ok(())
 }

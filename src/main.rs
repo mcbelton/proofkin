@@ -105,7 +105,7 @@ use release::{ReleaseCommand, run_release};
 use repo::{RepoCommand, add_detected_checks, hint_detected_checks, run_repo, try_folder_checks};
 use runs::{PrCommand, RunsCommand, run_pr, run_runs, terminal_lines};
 use service::{ServiceCommand, run_service};
-use share::{ShareCommand, print_followed, run_share, share_extras};
+use share::{ShareCommand, print_followed, print_restarts, run_share, share_extras};
 use skills::{
     AgentCommand, PlaybookCommand, SkillCommand, run_agent_command, run_playbook, run_skill,
 };
@@ -932,11 +932,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Some(Command::Share(command)) => run_share(command).await,
         Some(Command::Mcp(command)) => run_mcp(command).await,
         Some(Command::Plugin(command)) => run_plugin(command).await,
-        Some(Command::Worker(command)) => run_worker(command),
+        Some(Command::Worker(command)) => run_worker(command).await,
         Some(Command::Workiq(command)) => run_workiq(command).await,
         Some(Command::Standin(command)) => run_standin(command).await,
         Some(Command::Inbox(command)) => run_inbox(command),
-        Some(Command::Squad(command)) => run_squad(command),
+        Some(Command::Squad(command)) => run_squad(command).await,
         Some(Command::Project(command)) => run_project(command),
         Some(Command::Runs(command)) => run_runs(command).await,
         Some(Command::Pr(command)) => run_pr(command).await,
@@ -994,7 +994,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
                 bail!("profile '{name}' is running; stop its agent first");
             }
             if profile.config.owner.is_some() {
-                remove_worker(&name)?;
+                remove_worker(&name).await?;
                 return Ok(ExitCode::SUCCESS);
             }
             profile.delete()?;

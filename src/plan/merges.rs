@@ -2733,7 +2733,7 @@ fn landing_repos(
     plan: &Plan,
     pulls: &HashMap<String, Pull>,
 ) -> BTreeMap<String, crate::project::StepRepo> {
-    let squads = super::SquadStore::load(&profile.squads_path()).unwrap_or_default();
+    let squads = agent.squads(profile);
     let mut repos = crate::project::plan_repos(plan, &agent.peers(), &squads);
     for (id, pull) in pulls {
         if let SentWork::Task { task, .. } = &pull.sent.work

@@ -277,7 +277,7 @@ impl PeerReviews {
             if let Some(StepState::Running { peer, .. }) = states.get(&step.id) {
                 workers.push(peer.clone());
             }
-            let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+            let squads = agent.squads(&profile);
             let job = PrepareJob {
                 agent: agent.clone(),
                 profile,
