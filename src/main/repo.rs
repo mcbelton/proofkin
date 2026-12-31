@@ -275,11 +275,12 @@ examples:
     },
     /// Messages in Teams that ask a pull request's code owners for their approval: turn them on
     /// or off for a repository or each of a project's, change or reset one value, or mail
-    /// yourself a test. With none of these, show what is set, where each value comes from and
-    /// what limits it.
+    /// yourself a test. With none of these, show what is set, where each value comes from, what
+    /// limits it and the last messages.
     #[command(after_help = "\
-They are off by default and need a Teams channel. No plan sends them yet: this release only
-keeps the settings, and test shows you what one looks like.
+They are off by default and need a Teams channel. While they are on, a plan's pull request
+steps ask there once only someone else's approval is missing (tell=off on a step: not for
+that one). test shows you what one looks like.
 
 on first checks through your Work IQ account that you may post in the channel, then says what
 is sent, where and as whom, and turns them on only once you type yes. set changes only the

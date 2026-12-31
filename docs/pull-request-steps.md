@@ -1897,7 +1897,8 @@ ship after ok pr @alice:shop
   merge.
 - It takes no options for a model, only `timeout=`, `issue=`, `reviewers=`, `approvers=`,
   `labels=`, `update=off`, `comments=off`, `ci=off`, `draft=on`, `merge=owner` or
-  `merge=hold` and `delegate=off`. It needs edit access (`workspace-write` or `full`) in the
+  `merge=hold`, `tell=off` (no [message to code owners](#tell-off-and-not-this-one) for this
+  pull request) and `delegate=off`. It needs edit access (`workspace-write` or `full`) in the
   folder, and the folder must take pull request steps.
   An older agent never says that its folder does, so it is never sent one.
 
@@ -2071,11 +2072,12 @@ merged (API: `POST /api/runs/<id>/pull-request` with
 
 ## Asking code owners for approval (#4783)
 
-When a repository's own rules need an approval from someone else, Proofkin is to tell the
+When a repository's own rules need an approval from someone else, Proofkin can tell the
 people who can give it, in a Teams channel, on top of GitHub's review request
-([#4783](https://github.com/mcbelton/proofkin/issues/4783)). This is built in parts, one
-pull request each. **This version has the first part: the settings and a test message. Pull
-request steps don't post anything yet**, so nothing is sent to a channel whatever is set.
+([#4783](https://github.com/mcbelton/proofkin/issues/4783)). It is off for every repository until
+you turn it on, and with nothing set nothing is sent. It tells people that an approval is
+waiting; it never approves, and it changes nothing on the pull request. It doesn't change who is
+asked to review or approve on GitHub: that goes on as it does without it.
 
 - **What it keeps.** Per repository, in the owner's profile on the boss and keyed by host,
   owner and name (two repositories with the same name on two hosts have separate settings):
@@ -2109,6 +2111,151 @@ request steps don't post anything yet**, so nothing is sent to a channel whateve
   channel through with
   `proofkin workiq check-writes --account <you> --channel "<team>/<channel>" --profile P`
   ([Work IQ](work-iq.md#checking-a-teams-channel)).
-- **What limits it.** The most restrictive wins: the tenant's Work IQ policy and Work IQ's
-  budgets, and the setting says what limits it. A plan can't turn it on or name a channel.
+- **What limits it.** The most restrictive wins: the repository's setting, then the tenant's
+  Work IQ policy, Work IQ's budgets and `tell=off` on a pull request step
+  ([below](#tell-off-and-not-this-one)). The setting says what limits it. A plan can only turn it
+  off: it can't turn it on or name a channel.
 - **Only the owner.** See [Trust](trust.md#asking-code-owners-in-a-teams-channel).
+
+### When a message is sent
+
+The message comes from the pull request step, not from a step of its own: a plan needs no line
+for it. The step opens the pull request and fixes failed checks and review comments, as it
+always did. When only someone else's approval is missing, it reports that to the boss, which
+sends the message. The step waits as before, and once the pull request is approved, the boss
+merges it or leaves it to you, as the merge setting says. A message that fails never fails or
+delays the step.
+
+- **The policy needs an approval the author can't give.** The base branch's rules ask for a
+  number of approvals, a code owner's, or one by someone other than the last pusher: rulesets
+  and classic branch protection, on github.com and GitHub Enterprise, and required reviewers on
+  Azure Repos. When the policy can't be read, GitHub's `reviewDecision: REVIEW_REQUIRED`
+  decides. When the policy asks for nobody else, nothing is sent.
+- **Only that approval is missing.** The pull request isn't a draft, no required check failed or
+  is still running, no review comment is unresolved, no fix round is running, and the peers that
+  approve have had their turn (`approvers=`, see *Peers that approve* above).
+  With `approvers=none` nothing is sent.
+- **Only where you turned it on, and only for a pull request a `pr` step follows.** One that
+  Proofkin didn't open isn't told about.
+- **The boss looks again itself.** Just before a message goes, the boss reads each pull request
+  in it with its own account for that host: that it is the one from the step's branch, and that
+  still only the approval is missing. The message says what the boss read, not what the step
+  said. When it finds something else, or can't read the pull request now, it doesn't ask: the
+  card says why, and it looks again 5 minutes later. Only when the boss has no account for that
+    host, or one that can't see the repository, does the message use the step's facts.
+- **Not for a worker of an older version.** One that doesn't report that only an approval is
+  missing is left as it is: the step's card says so, and nothing is sent for it.
+- **Not for one the boss watches alone.** When a run is resumed while the step's worker is gone,
+  and no other peer can take its pull request over, the boss only watches it for merging and
+  doesn't look what it waits for: the card says so, and nothing is sent for it.
+
+### Who is named
+
+The people whose approval still counts for the files the pull request changes: on GitHub, as the
+base branch's `CODEOWNERS` says (the only owners file read in this version); on Azure Repos, the
+reviewers its branch policies still wait for. Never the author, the last pusher, a bot or someone
+who already approved this head. When no one is left to name, nothing is sent, and the card says
+what to add.
+
+- **People are plain names in this version.** Each is shown by the name `CODEOWNERS` gives (a
+  login, or a team's name) or Azure Repos shows, as text. Nobody is mentioned, and a team isn't
+  expanded into its members. To make Teams notify the channel, turn on **Mention the whole
+  channel** (off by default).
+- A message names at most 5 people for a pull request.
+- Approving happens on the pull request's host. A reply or a reaction in Teams approves nothing,
+  and nothing here changes who may approve.
+
+### How often
+
+- **Once each time an approval is needed.** The boss collects what its steps report for 5
+  minutes, across plans, and puts one repository's pull requests in one message. Pull requests
+  of two plans in one repository make one message; another repository makes its own; a stack is
+  listed in its order.
+- **A new head** that needs approval again sends one only once its checks pass, and at most every
+  4 hours for a pull request.
+- **At most 20 messages a day for a repository.**
+- **An approval, a merge or a close** before the message is sent cancels it.
+- **Never twice.** Two polls, a restart between saving and sending, a timeout, or a new commit
+  within 4 hours don't send a second one ([Trust](trust.md#asking-code-owners-in-a-teams-channel)).
+  Only one that certainly wasn't posted is tried again, an hour later: Work IQ couldn't be
+  reached, had too many requests, or needs a new sign-in, consent or billing, or your budget is
+  used up.
+- **One that lacks a detail**, such as someone who may approve it, is looked at again after an
+  hour, or once its step reports something else.
+
+The 5 minutes, the 4 hours and the limits are fixed.
+
+### What the message holds
+
+One structured message, short enough to decide from without opening three pages:
+
+```text
+Approval needed: 2 pull requests in acme/shop
+
+1. PR 101: Keep the cart when a session expires                  (link)
+   What changes: A signed-out shopper finds the same cart after signing in.
+   Why: fixes issue 98
+   Size: 6 files, 140 lines added, 22 removed, mostly src/cart/
+   Checks: all passed; review comments all resolved
+   Needs: 1 approval from a code owner of src/cart/, not the author or the last pusher
+
+2. PR 102: Say how long a cart is kept                           (link)
+   Approve after: PR 101, which it builds on
+   ...
+
+Who can approve: ana-silva, ben-okafor, chris-lee
+After approval: Proofkin merges each of them
+Holding up: 3 more changes
+
+Sent by Proofkin for Dana Reyes. Approve on GitHub: a reply here isn't an approval.
+```
+
+- **Always there, or it isn't sent:** the repository, each pull request's number, title and
+  link, what changes, the state of its checks and comments, which approval the policy still needs
+  and for which folders, who can give it, and who asks. When one is missing, the card says which.
+- **There when known:** the issue it fixes, its size, the order to approve in when one builds on
+  another, what happens after approval (Proofkin merges, or you do) and how many more pull
+  requests of its plan wait for it.
+- **What changes** is one to three short points from the pull request's own summary, or its
+  title when it has none.
+- It is posted as your account, with headings, bold, lists and links that Teams shows
+  correctly, readable on a phone and by a screen reader.
+- Pull request text is untrusted: see [Trust](trust.md#asking-code-owners-in-a-teams-channel).
+
+### `tell=off` and Not this one
+
+<a id="tell-off-and-not-this-one"></a>
+
+- **`tell=off`** on a `pr` step stops the message for that pull request only. It is the only
+  value the option takes: a plan can only turn the message off, and the plan check refuses a
+  step that tries to turn it on, or that names a channel, a person or text, because a model
+  drafts plans ([Plans](plans.md#asking-code-owners-for-approval-from-a-pr-step)). It warns when
+  `tell=off` is in the title, where it does nothing. It applies whatever the repository's
+  settings say.
+- **Not this one** is on the card while a message waits to be sent. It stops it for that pull
+  request only, and the other pull requests in the message go as before. It asks first, as it
+  can't be undone, and only the owner at this machine may do it (API:
+  `POST /api/approval-messages/leave-out`).
+
+### The step's card
+
+The `pr` step's card has one line about it:
+
+| State | What it says |
+|---|---|
+| Not on | Nothing |
+| Waiting to send | "Waiting to send: it asks for approval in Shop/Reviews. It goes out at 10:42 or later.", with **Not this one** |
+| Being sent | "The message is being sent." |
+| Sent | "Sent: asked ana-silva and ben-okafor for approval in Shop/Reviews. (10:42)", with **Open in Teams** |
+| Can't send | Why, and what fixes it: for example that the tenant's Work IQ policy doesn't allow it, and who can change that, or that `CODEOWNERS` names no one else who may approve its files |
+| May have been sent | "May have been sent: Teams didn't answer, or Proofkin stopped before it did. Look in Shop/Reviews before asking again: Proofkin doesn't send it again." |
+| Left out | "Left out: no message asks for this approval." |
+
+A worker of an older version, which doesn't report that only an approval is missing, leaves the
+card saying so. **Can't send** also covers a missing "always there" detail, which it names, what
+the boss found otherwise than the step said, a pull request the boss watches alone, and a refusal
+by the tenant's policy: that is a decision, not a failure to try again, so it isn't retried. The
+line is only about the message: the step goes on and finishes as it would without it.
+The card says nothing while messages are off. A repository's last 5 messages, and when one was
+last sent, are in its row in Settings; `proofkin repo notify --repo R` lists them too
+([Work IQ](work-iq.md#messages-to-code-owners)).

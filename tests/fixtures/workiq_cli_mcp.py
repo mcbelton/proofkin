@@ -55,8 +55,10 @@ Modes:
                 <state dir>/no-me exists) and what OWNER_ENTITIES
                 says of their channels, and a message created in one of their
                 channels is answered with its id and link; while <state dir>/refuse exists,
-                that and sendMail are refused as the tenant's policy refuses them (403), and
-                while <state dir>/no-answer exists, the CLI exits once it recorded one
+                that and sendMail are refused as the tenant's policy refuses them (403), while
+                <state dir>/throttle exists, as Microsoft Graph refuses too many requests (429),
+                and while <state dir>/no-answer exists, the CLI exits once it recorded one. While
+                <state dir>/hang exists, it records a channel's message and doesn't answer
   owner-sticky  like owner, but the owner has their own status message ("In a workshop")
                 and Microsoft Graph refuses (403) deleting a mail or a Teams message
   teams         offers only `fetch`, answering the owner's teams (/me/joinedTeams: Payments
@@ -463,6 +465,8 @@ def owner_change(state, name, arguments):
     body = arguments.get("jsonBody") or {}
     who = ARGV[ARGV.index("--account") + 1] if "--account" in ARGV else None
     refused = MODE == "owner-sticky"
+    while in_a_channel(path) and os.path.exists(os.path.join(STATE_DIR, "hang")):
+        time.sleep(0.05)
     if path == "/me/sendMail" or in_a_channel(path):
         if os.path.exists(os.path.join(STATE_DIR, "no-answer")):
             os._exit(1)
@@ -471,6 +475,9 @@ def owner_change(state, name, arguments):
         if os.path.exists(os.path.join(STATE_DIR, "refuse")):
             return entity(403, {"error": {
                 "code": "Forbidden", "message": "Blocked by the tenant's Work IQ MCP policy."}})
+        if os.path.exists(os.path.join(STATE_DIR, "throttle")):
+            return entity(429, {"error": {
+                "code": "TooManyRequests", "message": "Too many requests."}})
     if name == "do_action" and path == "/me/sendMail":
         message = body["message"]
         to = [r["emailAddress"]["address"] for r in message.get("toRecipients", [])]

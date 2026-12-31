@@ -25,9 +25,10 @@ use super::audit::{Audit, CallContext, Purpose};
 use super::changes::{self, Change};
 use super::client::{Client, ToolResult, WorkIqError};
 use super::document::number;
-use super::write_check::Answer;
-use super::{Endpoints, connect_at};
-use crate::profile::{Profile, WorkIqNotices};
+use super::write_check::{self, Answer};
+use super::{Endpoints, channel_refusals, connect_at};
+use crate::inbox::repos::ChannelRef;
+use crate::profile::{Profile, WorkIqAccount, WorkIqNotices};
 use crate::redact::redact;
 use crate::runs::one_line;
 
@@ -205,6 +206,53 @@ pub(crate) async fn send_approval_test(
     {
         Ok(sent) => Answer::mailed(&change.tool, &sent, own),
         Err(error) => Err(Answer::of_error(&error, own)),
+    }
+}
+
+/// Posts `body`, a message to code owners (see [`crate::approval_messages`]), in the Teams
+/// channel `to` with the Work IQ account `account` of `holder` through its `client`. It is one
+/// call, audited with purpose `approval-message` and counted against the profile's budgets, and
+/// is never made again here. [`Answer::NotSent`] says that nothing was posted and that a later
+/// try may go through: Work IQ couldn't be reached, or stopped it for something that passes.
+/// When the tenant's policy refuses it, that is kept for the channel (see
+/// [`channel_refusals`]), so that no other message is tried there.
+pub(crate) async fn send_approval(
+    client: &Client,
+    holder: &Profile,
+    account: &WorkIqAccount,
+    to: &ChannelRef,
+    body: Value,
+) -> Answer {
+    let not_sent = |why: String| Answer::NotSent {
+        why,
+        fix: "choose the channel again for this repository".to_owned(),
+    };
+    let (Some(team_id), Some(channel_id)) = (&to.team_id, &to.channel_id) else {
+        return not_sent(format!("{} is saved without its Teams IDs", to.describe()));
+    };
+    let change = match write_check::channel_message(team_id, channel_id, body) {
+        Ok(change) => change,
+        Err(why) => return not_sent(format!("{why:#}")),
+    };
+    // Reached first: one that can't be, such as a CLI that doesn't start, got no message.
+    if let Err(error) = client.list_tools().await {
+        return Answer::NotSent {
+            why: format!("Work IQ can't be reached: {error:#}"),
+            fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
+        };
+    }
+    let context = CallContext::local(Purpose::ApprovalMessage);
+    let (answer, failure) = write_check::post_in_channel(client, &context, &change).await;
+    if write_check::denied(&answer, failure.as_ref())
+        && let Err(error) = channel_refusals::note(holder, account, channel_id, true)
+    {
+        eprintln!("couldn't keep that Work IQ's policy refused a message: {error:#}");
+    }
+    match answer {
+        Answer::Refused { why, fix, .. } if failure.as_ref().is_some_and(write_check::passes) => {
+            Answer::NotSent { why, fix }
+        }
+        answer => answer,
     }
 }
 

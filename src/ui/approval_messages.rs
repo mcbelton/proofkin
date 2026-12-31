@@ -1,7 +1,8 @@
 //! The web UI's API for the messages that ask code owners for their approval (#4783): each
 //! repository's settings with what limits them, their changes, a preview, a test message to the
-//! owner alone, and the account's teams and channels to choose from. The rules and their words
-//! are [`crate::approval_messages`]'s.
+//! owner alone, and the account's teams and channels to choose from; and what a pull request's
+//! card says of its message, with the owner's Not this one. The rules and their words are
+//! [`crate::approval_messages`]'s.
 //!
 //! What changes or sends something, or reads the owner's Teams, is only for the owner in a page
 //! open at this machine: a page opened through another address and a digital worker are
@@ -9,7 +10,7 @@
 //! have the page's access token.
 
 use axum::Json;
-use axum::extract::{FromRequest, Path, Request, State};
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -18,20 +19,23 @@ use serde_json::{Value, json};
 use super::{ApiError, AppState, Shared, bad_request, internal, is_local_request};
 use crate::approval_messages as messages;
 use crate::approval_messages::NotAgreed;
+use crate::approval_messages::desk::{Desk, Last};
 use crate::approval_messages::settings::{
     ApprovalMessages, Change, Connections, Listed, WorkIq, owners_only,
 };
 use crate::inbox::repos::{ChannelRef, Invalid};
 use crate::profile::Profile;
-use crate::repo_account::RepoRef;
+use crate::repo_account::{AzureRepo, RepoHost, RepoRef};
 use crate::runs::one_line;
 use crate::settings_history::Origin;
 use crate::standin::channels::{self, Named};
+use crate::tracker::parse_named_repository;
 use crate::workiq::client::Client;
 use crate::workiq::context::client_for_profile;
 
-const NOT_HERE: &str = "Only the owner at this machine may change messages to code owners or \
-                        send a test: open Proofkin on the machine it runs on.";
+const NOT_HERE: &str = "Only the owner at this machine may change messages to code owners, leave a \
+                        pull request out of them or send a test: open Proofkin on the machine it \
+                        runs on.";
 
 /// A repository and the values the page has for it: one left out stays as it is saved, and
 /// null is its default.
@@ -140,18 +144,24 @@ impl Body {
 }
 
 /// `GET /api/approval-messages`: every repository that can have messages, each with its values,
-/// their origins, what limits them and whether they are sent, and whether they can be changed
-/// from this page.
+/// their origins, what limits them and whether they are sent, and its last `messages`, and
+/// whether they can be changed from this page.
 pub(super) async fn list(State(s): State<AppState>, req: Request) -> Result<Json<Value>, ApiError> {
     let why_not = owner_here(&s, is_local_request(&s, &req)).err();
     let profile = s.profile_now();
     let connections = connections(&s, &profile)?;
     let workiq = WorkIq::of(&profile, None);
+    let last = Last::load(&profile).map_err(failed)?;
+    let with_messages = |listed: &Listed| {
+        let mut shown = listed.to_json();
+        shown["messages"] = last.to_json(&listed.settings.repo).into();
+        shown
+    };
     let repos: Vec<Value> = ApprovalMessages::load(&profile)
         .map_err(failed)?
         .listed(&connections, &workiq)
         .iter()
-        .map(Listed::to_json)
+        .map(with_messages)
         .collect();
     Ok(Json(json!({
         "repos": repos,
@@ -214,6 +224,51 @@ pub(super) async fn test(State(s): State<AppState>, req: Request) -> Result<Json
     });
     let report = sending.await.map_err(internal)?.map_err(refused)?;
     Ok(Json(json!(report)))
+}
+
+/// A pull request: its repository as `HOST/SLUG`, and its number.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pull {
+    repo: String,
+    number: u64,
+}
+
+impl Pull {
+    /// Its repository, also while no folder of it is connected.
+    fn repo(&self) -> Result<RepoRef, ApiError> {
+        match self.repo.split_once('/') {
+            Some((host, slug)) if RepoHost::of_host(host) == RepoHost::AzureRepos => {
+                AzureRepo::of_linked(host, slug).map(|azure| azure.repo_ref())
+            }
+            _ => parse_named_repository(&self.repo, "github.com"),
+        }
+        .map_err(refused)
+    }
+}
+
+/// `GET /api/approval-messages/pull?repo=HOST/SLUG&number=N`: what the card of that pull
+/// request says of the message that asks for its approval (see [`Desk::card`]).
+pub(super) async fn card(
+    State(s): State<AppState>,
+    Query(pull): Query<Pull>,
+) -> Result<Json<Value>, ApiError> {
+    let repo = pull.repo()?;
+    let desk = Desk::of(&s.info.profile);
+    desk.card(&repo, pull.number).map(Json).map_err(failed)
+}
+
+/// `POST /api/approval-messages/leave-out {repo, number}`: the owner's Not this one, with which
+/// no message asks for that pull request's approval any more. Answers as [`card`] does.
+pub(super) async fn leave_out(
+    State(s): State<AppState>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let (_, pull) = from_the_owner_here::<Pull>(&s, req).await?;
+    let repo = pull.repo()?;
+    let desk = Desk::of(&s.info.profile);
+    desk.leave_out(&repo, pull.number).map_err(refused)?;
+    desk.card(&repo, pull.number).map(Json).map_err(failed)
 }
 
 /// A client for the owner's own Work IQ account, only for the owner at this machine.

@@ -313,13 +313,7 @@ impl ChannelCheck {
         let body = json!({
             "body": { "contentType": "html", "content": format!("<p>{text}</p>") },
         });
-        let change = Change {
-            tool: CREATE_TOOL.to_owned(),
-            path: format!("{}/{channel_id}/messages", channels::channels_of(&team_id)),
-            body: Some(body.clone()),
-            if_match: None,
-        };
-        changes::check(&change).map_err(|rule| anyhow!("the change breaks a rule: {rule}"))?;
+        let change = channel_message(&team_id, &channel_id, body.clone())?;
         Ok(ChannelCheck {
             preview: ChannelPreview {
                 marker,
@@ -343,19 +337,11 @@ impl ChannelCheck {
     /// Posts the message with `client`, once, whatever Work IQ answers. Only after the owner
     /// saw the [preview](Self::preview) and said yes.
     pub async fn post(self, client: &Client) -> ChannelReport {
-        let context = CallContext::command();
-        let arguments = self.change.arguments();
-        let (answer, failure) = match client.call_tool_in(&context, CREATE_TOOL, arguments).await {
-            Ok(result) => (Answer::of(&result), failure_in(CREATE_TOOL, &result)),
-            Err(error) => (
-                Answer::of_error(&error, CHANNELS_OWN),
-                error.downcast::<WorkIqError>().ok(),
-            ),
-        };
-        let by_policy = failure.is_some_and(|failure| failure.class == Class::DeniedByPolicy);
+        let (answer, failure) =
+            post_in_channel(client, &CallContext::command(), &self.change).await;
         ChannelReport {
             channel_id: self.preview.channel_id,
-            denied: by_policy && matches!(answer, Answer::Refused { .. }),
+            denied: denied(&answer, failure.as_ref()),
             marker: self.preview.marker,
             account: self.preview.account,
             team: self.preview.team,
@@ -366,7 +352,53 @@ impl ChannelCheck {
     }
 }
 
-/// What Work IQ answered to the check's one post.
+/// The change that posts `body`, a Microsoft Graph message, in channel `channel_id` of team
+/// `team_id`.
+pub(super) fn channel_message(team_id: &str, channel_id: &str, body: Value) -> Result<Change> {
+    let change = Change {
+        tool: CREATE_TOOL.to_owned(),
+        path: format!("{}/{channel_id}/messages", channels::channels_of(team_id)),
+        body: Some(body),
+        if_match: None,
+    };
+    changes::check(&change).map_err(|rule| anyhow!("the change breaks a rule: {rule}"))?;
+    Ok(change)
+}
+
+/// Posts `change`, a [`channel_message`], with `client` for `context`, once, whatever Work IQ
+/// answers: that answer, and the failure it comes from when the call failed.
+pub(super) async fn post_in_channel(
+    client: &Client,
+    context: &CallContext,
+    change: &Change,
+) -> (Answer, Option<WorkIqError>) {
+    let arguments = change.arguments();
+    match client.call_tool_in(context, CREATE_TOOL, arguments).await {
+        Ok(result) => (Answer::of(&result), failure_in(CREATE_TOOL, &result)),
+        Err(error) => (
+            Answer::of_error(&error, CHANNELS_OWN),
+            error.downcast::<WorkIqError>().ok(),
+        ),
+    }
+}
+
+/// Whether the tenant's policy refused the post that got `answer`, with the `failure` it comes
+/// from.
+pub(super) fn denied(answer: &Answer, failure: Option<&WorkIqError>) -> bool {
+    failure.is_some_and(|failure| failure.class == Class::DeniedByPolicy)
+        && matches!(answer, Answer::Refused { .. })
+}
+
+/// Whether what Work IQ said no for isn't about the post and ends: an expired sign-in, a missing
+/// consent, billing or EULA, and too many requests. The same post may go through later.
+pub(super) fn passes(failure: &WorkIqError) -> bool {
+    matches!(
+        failure.class,
+        Class::SignInAgain | Class::Consent | Class::Billing | Class::Throttled(_)
+    ) || failure.eula_not_accepted()
+}
+
+/// What Work IQ answered to one post in a channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
 pub enum Answer {
@@ -383,7 +415,8 @@ pub enum Answer {
     },
     /// No answer that says whether the message was posted.
     NoAnswer { why: String },
-    /// Proofkin didn't send it: the profile's budget is used up.
+    /// Proofkin didn't send it, as the profile's budget is used up, or Work IQ stopped it for
+    /// something that passes (see [`super::notice::send_approval`]).
     NotSent { why: String, fix: String },
 }
 

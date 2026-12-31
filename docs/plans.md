@@ -1996,6 +1996,29 @@ A peer holding a branch that a pull
 request step of a running plan is about to take is asked only once the step has taken it
 ([more](pull-request-branch-holder.md#the-boss-holds-back-the-upgrade)).
 
+#### Asking code owners for approval from a `pr` step
+
+When a repository's rules need an approval from someone else, the boss can tell the people who
+can give it in a Teams channel
+([#4783](https://github.com/mcbelton/proofkin/issues/4783)). It is part of the `pr` step, so a
+plan needs no line for it: the step opens the pull request and fixes failed checks and review
+comments, and when only someone else's approval is missing it reports that to the boss, which
+sends the message if you turned that on for the repository
+([when it is sent, who is named and what it holds](pull-request-steps.md#asking-code-owners-for-approval-4783)).
+The step keeps waiting as before, and after the approval the boss merges or leaves the merge to
+you, as the merge setting says.
+
+- **A plan can only turn it off.** `tell=off` on a `pr` step sends no message for that pull
+  request, and is the only value the option takes; `approvers=none` asks no one either. The plan
+  check refuses a step that tries to turn it on, or that names a channel, a person or text,
+  because a model drafts plans. Which channel gets the messages, and for which repository, is
+  your setting in **Settings › Merging**, never the plan's or the repository's.
+- **The step's card** says where its message stands: waiting to send (with **Not this one**,
+  which stops it for that pull request only), sent, can't send, or may have been sent. A worker of
+  an older version leaves the card saying that it doesn't report that an approval is all that is
+  missing, and nothing is sent for it.
+- **A message never delays the step.** One that fails or is refused never fails or delays it.
+
 ### Fix main first
 
 When main breaks, a repository's workflows can open an issue labeled `P0`, as Proofkin's own

@@ -284,6 +284,29 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+impl Refused {
+    /// Why there is no message, with what fixes it when a person can: `host` is the
+    /// repository's.
+    pub fn why_and_fix(&self, host: &str) -> String {
+        let Self::Missing {
+            detail: Detail::People,
+            ..
+        } = self
+        else {
+            return self.to_string();
+        };
+        let fix = match RepoHost::of_host(host) {
+            RepoHost::Github => {
+                "name someone else who may approve its files in the repository's CODEOWNERS"
+            }
+            RepoHost::AzureRepos => {
+                "add a reviewer whose approval its branch policies count, other than its author"
+            }
+        };
+        format!("{self}: {fix}")
+    }
+}
+
 /// A message, ready to show or to send.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rendered {
@@ -293,6 +316,17 @@ pub struct Rendered {
     pub mentions: Vec<Value>,
     /// The same message as plain text, `@` before each person it mentions.
     pub text: String,
+    /// The pull requests it asks for, in its order.
+    pub pulls: Vec<AskedFor>,
+}
+
+/// A pull request a message asks for, as the message says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedFor {
+    pub number: u64,
+    pub url: String,
+    /// The people it names who can approve it.
+    pub people: Vec<String>,
 }
 
 impl Rendered {
@@ -416,6 +450,17 @@ fn render_in(message: &Message, room: &Room) -> Result<Rendered, Refused> {
         html: html(&blocks),
         mentions: mentions.entries,
         text: text(&blocks),
+        pulls: pulls
+            .iter()
+            .map(|pull| AskedFor {
+                number: pull.facts.number,
+                url: pull.href.clone(),
+                people: named(&pull.people, room)
+                    .iter()
+                    .map(|person| person.name.clone())
+                    .collect(),
+            })
+            .collect(),
     })
 }
 
@@ -501,6 +546,11 @@ fn in_order(pulls: &[PullRequest]) -> Vec<&PullRequest> {
         }
     }
     order
+}
+
+/// Those of `people` that a message names, as `room` holds.
+fn named<'a>(people: &'a [Person], room: &Room) -> &'a [Person] {
+    &people[..people.len().min(room.people)]
 }
 
 /// A pull request with every detail a message always has, cleaned.
@@ -697,7 +747,7 @@ fn counted(count: usize, what: &str) -> String {
 }
 
 /// "a, b and c", at most `most` of them: "a, b and 3 more".
-fn listing(items: &[String], most: usize) -> String {
+pub(super) fn listing(items: &[String], most: usize) -> String {
     let mut shown: Vec<String> = items.iter().take(most).cloned().collect();
     if items.len() > most {
         shown.push(format!("{} more", items.len() - most));
@@ -978,7 +1028,7 @@ impl Mentions {
     }
 
     fn who_can_approve(&mut self, people: &[Person], room: &Room) -> Fact {
-        let named = &people[..people.len().min(room.people)];
+        let named = named(people, room);
         let mut value = Vec::new();
         for (at, person) in named.iter().enumerate() {
             if at > 0 {

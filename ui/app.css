@@ -2938,9 +2938,15 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
 .approval-row { flex-direction: column; align-items: stretch; gap: 6px; }
 .approval-row p { margin: 0; overflow-wrap: anywhere; }
 .approval-row .setting-origins > li > span { min-width: 0; overflow-wrap: anywhere; }
+.approval-last { display: flex; flex-direction: column; gap: 4px; }
 .approval-said { display: flex; flex-direction: column; gap: 4px; padding-inline-start: 8px; border-inline-start: 3px solid var(--warn); }
 .approval-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .approval-actions .btn { margin-left: 0; }
+.approval-line .btn, .approval-line a { margin-left: 8px; }
+.task-progress.approval-line.sent { color: var(--success); }
+.task-progress.approval-line.warns { color: var(--warn); }
+.task-progress.approval-line.quiet { color: var(--muted); }
+.approval-card .form-error { margin: 4px 0 0; overflow-wrap: anywhere; }
 .approval-list-said { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .approval-list-said:empty, .workiq-channel-said:empty, #approval-messages-test-said:empty { display: none; }
 .approval-preview, .approval-test, .workiq-channel-shown { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }

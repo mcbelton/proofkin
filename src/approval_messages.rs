@@ -3,6 +3,8 @@
 //! - [`settings`]: for each repository, whether they are sent and to which Teams channel, and
 //!   what limits that.
 //! - [`message`]: what one says, as a Teams channel message and as plain text.
+//! - [`outbox`]: when one goes out, through a sender it is given, and what is kept of it.
+//! - [`desk`]: what a boss's pull request steps report, queued and sent beside them.
 //!
 //! Here are the owner's actions on them, so that every place that offers one has the same rules
 //! and words: a change of the settings ([`change`]), which checks the channel before messages
@@ -10,9 +12,11 @@
 //! ([`NotAgreed`]); its two halves ([`prepare`], then [`Prepared::save`]) for a place that asks
 //! the owner in between or changes several repositories at once, its restore from the settings
 //! history ([`restore`]), a [`preview`], and a test message to the owner alone ([`send_test`]).
-//! Nothing here posts in a channel.
+//! Nothing but [`desk`] posts in a channel.
 
+pub mod desk;
 pub mod message;
+pub mod outbox;
 pub mod settings;
 
 use std::fmt;
@@ -47,8 +51,6 @@ const UNKNOWN: &str = "Whether your tenant's Work IQ policy and the channel's ow
 const WHAT: &str = "Each message asks a pull request's code owners for their approval. It names \
                     the pull request, what it changes and who can approve it, everyone who can \
                     read the channel sees it, and it stays there until it is deleted in Teams.";
-/// What the settings don't do yet.
-const NOT_YET: &str = "No plan sends these messages yet: this release only keeps the settings.";
 /// What the preview and the test message say of their pull requests.
 const MADE_UP: &str = "Its pull requests and people are made up.";
 
@@ -260,7 +262,6 @@ impl Prepared {
         if on().any(|plan| plan.checked) {
             effects.push(UNKNOWN.to_owned());
         }
-        effects.push(NOT_YET.to_owned());
         Ok(effects)
     }
 
@@ -467,7 +468,13 @@ pub fn preview(
 /// The made-up message, mentioning the channel when `settings` say so.
 fn sample_with(settings: &RepoMessages) -> Result<message::Rendered> {
     let mut sample = message::sample();
-    sample.mention_channel = settings
+    sample.mention_channel = mentioned(settings);
+    Ok(message::render(&sample)?)
+}
+
+/// The channel a message mentions as a whole: only when `settings` say so.
+fn mentioned(settings: &RepoMessages) -> Option<message::Channel> {
+    settings
         .channel()
         .filter(|_| settings.mention_channel())
         .map(|channel| message::Channel {
@@ -477,8 +484,7 @@ fn sample_with(settings: &RepoMessages) -> Result<message::Rendered> {
             } else {
                 channel.channel.clone()
             },
-        });
-    Ok(message::render(&sample)?)
+        })
 }
 
 /// How a test message ended.

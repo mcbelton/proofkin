@@ -322,6 +322,8 @@ pub struct UnmetPolicy {
     /// It is the comment requirements policy: the step names the unresolved conversations
     /// instead when it can.
     pub comments: bool,
+    /// Someone's approval meets it (see [`super::Status::approval`]).
+    pub approval: bool,
 }
 
 /// Where a required check comes from: the workflow with its job, and the labels that start it

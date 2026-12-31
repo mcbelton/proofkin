@@ -1,7 +1,8 @@
-//! The Teams channels where a policy refused the last message an account's owner posted to check
-//! them (see [`super::write_check::ChannelCheck`]): `workiq-channel-refusals.json` in the folder
-//! of the profile that holds the account, owner-only. A refusal is a decision, so it holds until
-//! a later check posts in that channel; any other answer changes nothing.
+//! The Teams channels where a policy refused the last message posted in them with an account:
+//! its owner's check (see [`super::write_check::ChannelCheck`]) or a message to code owners
+//! ([`crate::approval_messages`]). They are in `workiq-channel-refusals.json` in the folder of
+//! the profile that holds the account, owner-only. A refusal is a decision, so it holds until a
+//! later check posts in that channel; any other answer changes nothing.
 
 use std::path::PathBuf;
 
@@ -54,20 +55,30 @@ pub fn keep(holder: &Profile, account: &WorkIqAccount, report: &ChannelReport) -
     if !report.denied && !report.posted() {
         return Ok(());
     }
+    note(holder, account, &report.channel_id, report.denied)
+}
+
+/// Keeps that `holder`'s `account` was `denied` a message in channel `channel_id`, or posted
+/// one there.
+pub(super) fn note(
+    holder: &Profile,
+    account: &WorkIqAccount,
+    channel_id: &str,
+    denied: bool,
+) -> Result<()> {
     let path = path(holder);
     let _lock = FileLock::acquire(&path)?;
     let mut kept: Refusals = crate::inbox::read(&path)?;
-    let same =
-        |refusal: &Refusal| refusal.is_of(account) && refusal.channel_id == report.channel_id;
+    let same = |refusal: &Refusal| refusal.is_of(account) && refusal.channel_id == channel_id;
     let known = kept.refused.iter().any(same);
-    if known == report.denied {
+    if known == denied {
         return Ok(());
     }
-    if report.denied {
+    if denied {
         kept.refused.push(Refusal {
             upn: account.upn.clone(),
             tenant_id: account.tenant_id.clone(),
-            channel_id: report.channel_id.clone(),
+            channel_id: channel_id.to_owned(),
         });
     } else {
         kept.refused.retain(|refusal| !same(refusal));

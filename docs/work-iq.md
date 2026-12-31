@@ -75,7 +75,7 @@ account, `proofkin auth logout workiq --profile me` removes it. What each connec
 | What it cost and the limits | `proofkin workiq usage`, `proofkin workiq budget --per-day N --per-run N` | [Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets) |
 | A live check that Proofkin's writes work, on your own mail, Teams chat and status message only | `proofkin workiq check-writes --account <you> --mail --chat <id> --status` | [Testing](#testing) |
 | A check that Proofkin can post in a Teams channel you choose | **Check a channel…** on the Work IQ card, or `proofkin workiq check-writes --account <you> --channel "<team>/<channel>"` | [Checking a Teams channel](#checking-a-teams-channel) |
-| The Teams channel for messages that ask a repository's code owners for approval (settings and a test only: no plan sends them yet) | `proofkin repo notify on --repo R --channel "<team>/<channel>"` | [Messages to code owners](#messages-to-code-owners) |
+| The Teams channel for messages that ask a repository's code owners for approval, sent by a pull request step | `proofkin repo notify on --repo R --channel "<team>/<channel>"` | [Messages to code owners](#messages-to-code-owners) |
 
 What keeps your work data yours (who gets what, and the checks on every send) is in
 [4. Data boundary](#4-data-boundary).
@@ -837,11 +837,11 @@ in Proofkin: in the web UI, or with `/approve` in the agent's terminal.
   stripped of control characters (and of characters that change how text around them shows).
 
 **Messages to code owners in a Teams channel**
-([#4783](https://github.com/mcbelton/proofkin/issues/4783), part 1) are another kind, off by
+([#4783](https://github.com/mcbelton/proofkin/issues/4783)) are another kind, off by
 default and set for each repository: see [Messages to code owners](#messages-to-code-owners).
-This version keeps their settings and mails a test to you; pull request steps don't post yet.
-Whether a message may go to a channel at all, [a check you run](#checking-a-teams-channel)
-shows.
+A pull request step posts one when only someone else's approval is missing, and the owner's
+settings let it. Whether a message may go to a channel at all, [a check you
+run](#checking-a-teams-channel) shows.
 
 #### Actions from chat
 
@@ -1112,8 +1112,8 @@ withheld counts, labels, request and correlation ids, and duration. The purposes
 step (`step`), `knowledge-import`, `spec-import`, `attachment`, a gateway task (`gateway`),
 `doctor`, a chat question (`chat-ask`), a chat answer's card, the read of its item or its change
 (`chat-action`, see [Actions from chat](#actions-from-chat)), a search for people
-(`people-search`), a command (`command`), a sign-off's notice (`notice`), a test of the
-[messages to code owners](#messages-to-code-owners) (`approval-message`), and the stand-in's
+(`people-search`), a command (`command`), a sign-off's notice (`notice`), a
+[message to code owners](#messages-to-code-owners), sent or tested (`approval-message`), and the stand-in's
 (`stand-in`) and the inbox's (`inbox`) calls.
 The outcome is `ok`, a classified error, `refused` (over a budget), `cancelled`, `over-budget`
 or `uncertain-change`. If a tool's answer has a status
@@ -1402,8 +1402,11 @@ than 10 minutes ago answers 409. A page opened through another address and a dig
 For each repository, you can set whether a Teams channel gets messages that ask a pull request's
 code owners for their approval, and which channel
 ([#4783](https://github.com/mcbelton/proofkin/issues/4783)). They are off until you turn them on.
-So far there are only the settings, a preview and a test message to yourself: no plan sends
-these messages yet. Set them with `proofkin repo notify`, or in **Settings** as described below:
+A plan's pull request step then has its boss send one when only such an approval is missing
+([when, and what it checks first](pull-request-steps.md#when-a-message-is-sent)). Their calls
+have a purpose of their own, `approval-message`, in the [audit](#9-audit-usage-and-budgets) and
+count toward the profile's budget. The settings also have a preview and a test message to
+yourself. Set them with `proofkin repo notify`, or in **Settings** as described below:
 
 ```powershell
 proofkin repo notify --repo shop --profile me            # what is set, from where, and its limits
@@ -1423,6 +1426,8 @@ proofkin repo notify off --project store --profile me    # each of the project's
   agent runs with `--ui`. `--project` changes all of a project's repositories or none: `on` and
   `set` are refused while one isn't connected and has no settings, and the others leave it out
   and say so.
+- **The last messages.** Without `on`, `set` or the like, it also lists the repository's last 5
+  messages: when, for which pull requests, and what became of each.
 - **JSON and exit code.** `--json` prints what the API answers; for a project,
   `{"project", "repos", "missing"}`. The exit code is 1 while messages are on but can't be sent,
   when a test wasn't sent, and when the command is refused.
@@ -1437,7 +1442,8 @@ proofkin repo notify off --project store --profile me    # each of the project's
 has a row for each repository. It says whether messages are on, what stops them now (no
 channel, no connected peer with the repository, a policy that refused the last
 [check of the channel](#checking-a-teams-channel), or the day's Work IQ budget used up), where each
-value comes from, and its last change, with **History…**.
+value comes from, its last change, with **History…**, when a message was last sent, and its last 5
+messages, each with its pull requests, how it ended and, once sent, **Open in Teams**.
 
 - **Set up…** or **Edit…** opens a dialog where you choose the channel from your teams or type
   it, and can have each message mention the whole channel. A preview follows what you enter.
@@ -1459,15 +1465,17 @@ The page uses these requests:
 
 | Request | What it does |
 | --- | --- |
-| `GET /api/approval-messages` | Lists each repository with its values, where each comes from (`origins`), the `limits`, whether its messages could be sent now (`sends`) and that in words (`shown`). `can_change` and `why_not` say whether this page may change them. |
+| `GET /api/approval-messages` | Lists each repository with its values, where each comes from (`origins`), the `limits`, whether its messages could be sent now (`sends`) and that in words (`shown`), and its last `messages`. `can_change` and `why_not` say whether this page may change them. |
 | `PUT /api/approval-messages` | Changes one repository's values, and answers it as the list does, with `warnings` and what stays `unknown`. A change with which messages reach more than now is answered 409, changing nothing, until it comes with exactly what you agreed to (below). |
 | `POST /api/approval-messages/preview` | Shows a made-up message (`html` and `text`) with these values, without saving or sending anything. |
 | `POST /api/approval-messages/test` | Mails the made-up message to you only, with these values, without saving them. |
+| `GET /api/approval-messages/pull?repo=HOST/SLUG&number=N` | Says what became of the message for one pull request: its `state` (`none`, `waiting`, `sending`, `sent`, `cant-send`, `may-have-been-sent`, `left-out` or `unreported`, when its worker's release doesn't report it) and that in words (`text`), and what is known of `at_ms`, `to`, `people`, `link`, `why` and `fix`. |
+| `POST /api/approval-messages/leave-out` | Leaves the pull request `{"repo", "number"}` out of every later message, and answers its new state. Only the owner at this machine may. |
 | `GET /api/approval-messages/teams` | Lists the teams your account is a member of. |
 | `GET /api/approval-messages/teams/{id}/channels` | Lists that team's channels. |
 | `GET /api/approval-messages/connections` | Lists the repositories your folders, digital workers and connected peers have, for `proofkin repo notify`. |
 
-The `PUT` and both `POST` requests take the same body: `repo` (`HOST/SLUG`), and any of `on`,
+The `PUT`, the preview and the test take the same body: `repo` (`HOST/SLUG`), and any of `on`,
 `channel` (`team`, `team_id`, `channel` and `channel_id`) and `mention_channel`. A value left
 out stays as it is saved, and `null` resets it to its default. An invalid value answers 400
 with the `error` and, when it is about one value, its `field`, and changes nothing.
@@ -1495,9 +1503,33 @@ doesn't say it was sent, so it may have been: look in your inbox), with a `line`
 words. It is never tried again by itself. It is audited
 with the purpose `approval-message` and counts toward the profile's budget.
 
-Only you can change these settings or send a test, with the command or in a page open at this
-machine, where you can also list your teams: a page opened through another address and a digital
-worker get 403. No peer request, plan option or MCP tool of Proofkin's leads to them, a file in a
+**What a `pr` step posts.** When a repository's messages are on, the boss posts the message that
+[the pull request step](pull-request-steps.md#asking-code-owners-for-approval-4783) asks for, as
+your account, in the channel you set: a `create_entity` on
+`/teams/{team}/channels/{channel}/messages`, as an HTML body with headings, bold, lists and links.
+It goes through the same audited client, with the purpose `approval-message`, and counts toward the
+profile's budget and Work IQ's own limits, so a used-up budget stops it as it stops other calls.
+It is posted at most once for each approval a pull request needs
+([never twice](trust.md#asking-code-owners-in-a-teams-channel)), and the step's card says how it
+went.
+
+- **A refusal by the tenant's policy is a decision.** Work IQ's policy
+  [allows no changes by default](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/mcp/policy-governance-mcp),
+  and only a real post shows whether a tenant lets this one through: run [the channel
+  check](#checking-a-teams-channel) once. A refused message isn't tried again by itself, and none
+  goes to that channel until a check posts there. The step's card says *Can't send*: that the
+  tenant's Work IQ policy doesn't allow it, and that its admin can change that.
+- **What passes is tried again.** When Work IQ can't be reached, has too many requests, or needs a
+  new sign-in, consent or billing, nothing was posted: the card says why and what to do, and the
+  boss tries again an hour later.
+- **No answer isn't a failure to send.** When Work IQ gives no answer, or one that doesn't say the
+  message was posted, it may have been: the card says so, and to look in the channel before asking
+  again, and the boss doesn't post it again by itself.
+
+Only you can change these settings, leave a pull request out or send a test, with the command or
+in a page open at this machine, where you can also list your teams: a page opened through another
+address and a digital worker get 403. No peer request or MCP tool of Proofkin's leads to them, the
+only plan option is `tell=off`, which can only stop a message, a file in a
 repository is never read for them, and a model's step doesn't have the page's access token.
 Changes are kept in the [settings history](web-ui.md#settings-history).
 

@@ -4,12 +4,14 @@
 // tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs), the settings history's
 // (ui/settings-history.js) and an API that records each request and answers as the agent would.
 //
-//   node tests/approval_messages.test.cjs <rows|dialog|confirms|history|live|test-message|channel-check>
+//   node tests/approval_messages.test.cjs <rows|dialog|confirms|history|live|test-message|channel-check|card>
 //
 // rows:          each repository shows its state, where each value comes from and what limits it;
 //   the card says it loads, that a read failed (keeping its rows, with Try again), that there is no
 //   repository, and why nothing can be changed here; Turn off and each value's own Reset apply at
-//   once, and a refusal shows in the row, as a lost answer does until the list is read again.
+//   once, and a refusal shows in the row, as a lost answer does until the list is read again. Its
+//   last messages say when, for which pull requests and how each ended, with a link to Teams, and
+//   when one was last sent.
 // dialog:        the channel is chosen from the owner's teams or typed, a list that fails is said
 //   with Try again, a late list or preview is dropped, the preview is plain text and follows what
 //   is typed, and Save sends only what changed, keeping what was typed when it is refused.
@@ -23,15 +25,18 @@
 //   them, and keeps the focus.
 // test-message:  Send a test to me sends what is typed, saves nothing, and says what came of it.
 // channel-check: Check a channel… shows what it will post and posts it only once Post is pressed.
+// card:          a pull request step's card says in one line what became of its message, as text,
+//   and nothing while messages are off; it is read again as the step reports something else or a
+//   message is sent; and Not this one asks first, says that it runs, and shows a refusal.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount, mountSettings, newEvent } = require("./fake-page.cjs");
-const { loadApp, slice } = require("./app-loader.cjs");
+const { loadApp, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["rows", "dialog", "confirms", "history", "live", "test-message", "channel-check"];
+const PARTS = ["rows", "dialog", "confirms", "history", "live", "test-message", "channel-check", "card"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: approval_messages.test.cjs <${PARTS.join("|")}>`);
 
@@ -251,6 +256,25 @@ async function rowsCases() {
   assert.equal(words(limited).split("the tenant's policy refuses it").length, 2);
   assert.match(words(row("github.com/acme/away")), /Limited by: no connected peer .* devbox/);
 
+  // The last messages, as the agent words them. Only https addresses are links.
+  assert.equal(row(API).querySelector(".approval-last"), null);
+  const teams = "https://teams.microsoft.com/l/message/1";
+  await show(repository(API, { on: true, channel: RELEASES, messages: [
+    { state: "cant-send", at_ms: 1750020000000, text: `Can't send: ${markup}.`, pulls: [{ number: 8, url: "javascript:alert(1)" }] },
+    { state: "sent", at_ms: 1750000000000, text: "Sent: asked Ana Silva for approval in Payments/Releases.", link: teams,
+      pulls: [{ number: 6, url: "https://github.com/acme/api/pull/6" }, { number: 7, url: "https://github.com/acme/api/pull/7" }] },
+  ] }));
+  const last = row(API).querySelectorAll(".approval-last li");
+  assert.equal(last.length, 2);
+  assert.equal(words(row(API).querySelector(".approval-last p")), `Last messages · last sent ${sandbox.stamp(1750000000000)}`);
+  assert.match(words(last[0]), /#8 Can't send: <img src=x onerror=alert\(1\)>\./);
+  assert.deepEqual([last[0].querySelectorAll("a").length, last[0].querySelectorAll("img").length], [0, 0]);
+  assert.match(words(last[1]), /#6.*#7.*Sent: asked Ana Silva for approval in Payments\/Releases\. Open in Teams/);
+  assert.deepEqual(last[1].querySelectorAll("a").map((a) => a.getAttribute("href")), [
+    "https://github.com/acme/api/pull/6", "https://github.com/acme/api/pull/7", teams,
+  ]);
+
+  await show(repository(API, { on: true, channel: RELEASES }));
   // A later read that fails keeps the rows.
   answers.set("GET /api/approval-messages", refuse("the agent is busy"));
   await sandbox.loadApprovalMessages();
@@ -844,9 +868,188 @@ async function channelCheckCases() {
   assert.equal(toasts.at(-1).text, "Posted late.");
 }
 
+// ---------- card ----------
+async function cardCases() {
+  const LEAVE = "POST /api/approval-messages/leave-out";
+  const markup = "<img src=x onerror=alert(1)>";
+  run([statement("const STATUS_TEXT ="), statement("const WAITING_ON ="), statement("const openRounds =")].join("\n"), "app.js");
+  Object.assign(sandbox, {
+    state: { tasks: [], runs: [] }, openPlans: new Map(), ICONS: {}, icon: () => null, promptNode: () => null,
+    resumeOffer: () => ({}), resumeCardLine: () => null, planResumeParts: () => ({ actions: [], line: null }),
+  });
+  const page = document.createElement("ol");
+  document.body.append(page);
+  const pull = { number: 7, url: "https://GitHub.com/acme/web/pull/7" };
+  const needed = { needed: { number: 7, url: pull.url, head: "a1", title: markup } };
+  const step = (more = {}, progress = {}) => ({
+    id: 70, step: "ship", plan: 3, provider: "copilot", target: "devbox:web", pull_request: true, started_ms: 1,
+    status: "running", progress: { phase: "pull_request", text: "waiting", pull, approval: needed, ...progress }, ...more,
+  });
+  const READ = `GET /api/approval-messages/pull?repo=${encodeURIComponent(WEB)}&number=7`;
+  // Draws the step's card as Tasks does, and waits for what it reads.
+  const draw = async (t) => {
+    sandbox.state.tasks = [t];
+    page.replaceChildren(sandbox.taskNode(t));
+    await tick();
+  };
+  const line = () => page.querySelector(".approval-line");
+  const notThis = () => page.querySelector('[data-focus="approval-not-this:70"]');
+  const alert = () => page.querySelector('.approval-card [role="alert"]');
+  const told = async (card) => {
+    answers.set(READ, card);
+    sandbox.applyEvent({ type: "approval-messages" });
+    await tick();
+  };
+  const waiting = { state: "waiting", text: "Waiting to send: it asks for approval in Shop/Reviews.", to: "Shop/Reviews", at_ms: Date.now() + 300_000 };
+
+  // Not on: no line. As the boss queues a moment after the page has the step's report, it is
+  // read twice more, and then no more, however often the card is drawn again.
+  answers.set(READ, { state: "none" });
+  await draw(step());
+  assert.equal(line(), null);
+  assert.equal(page.querySelector(".approval-card").hidden, true);
+  await pause();
+  await pause();
+  assert.equal(timers.size, 0);
+  await draw(step());
+  await draw(step({}, { text: "waiting still" }));
+  assert.equal(sent(READ).length, 3);
+  // Only a running pull request step of the boss's own plan has one, on GitHub or Azure Repos.
+  requests.length = 0;
+  for (const other of [step({ status: "done" }), step({ for_peer: "ann" }), step({ pull_request: false }), step({ plan: null }),
+    step({}, { pull: { number: 7, url: "http://github.com/acme/web/pull/7" } }), step({}, { pull: null })]) await draw(other);
+  assert.equal(page.querySelector(".approval-card"), null);
+  assert.deepEqual(requests, []);
+  const AZURE = `GET /api/approval-messages/pull?repo=${encodeURIComponent("dev.azure.com/acme/My Shop/web")}&number=7`;
+  answers.set(AZURE, { state: "none" });
+  await draw(step({}, { pull: { number: 7, url: "https://dev.azure.com/acme/My%20Shop/_git/web/pullrequest/7" } }));
+  assert.equal(sent(AZURE).length, 1);
+
+  // Waiting: until when, and Not this one. A read that says the same keeps the elements.
+  answers.set(READ, waiting);
+  await draw(step());
+  assert.match(words(line()), /^Waiting to send: it asks for approval in Shop\/Reviews\. It goes out at .+ or later\. Not this one$/);
+  assert.equal(notThis().getAttribute("aria-label"), "Not this one pull request #7");
+  const kept = notThis();
+  kept.focus();
+  await told(waiting);
+  assert.equal(notThis(), kept);
+
+  // Each other state, in the agent's words: names and reasons are text, only https is a link.
+  const teams = "https://teams.microsoft.com/l/message/1";
+  await told({ state: "sending", text: "The message is being sent." });
+  assert.equal(words(line()), "The message is being sent.");
+  assert.equal(document.activeElement, line(), "the focus of a button that is gone goes to the line");
+  document.activeElement = document.body;
+  await told({ state: "sent", text: `Sent: asked Ana Silva and Ben Okafor for approval in ${markup}.`, at_ms: Date.now(), to: markup, link: teams });
+  assert.match(words(line()), /^Sent: asked Ana Silva and Ben Okafor for approval in <img src=x onerror=alert\(1\)>\. \(.+\) Open in Teams$/);
+  assert.deepEqual(line().querySelectorAll("a").map((a) => a.getAttribute("href")), [teams]);
+  assert.match(document.getElementById("undo-status").textContent, /^Pull request #7: Sent: /, "a change is said once");
+  await told({ state: "sent", text: "Sent: asked Ana Silva for approval in Shop/Reviews.", at_ms: 1, link: "javascript:alert(1)" });
+  assert.equal(line().querySelector("a"), null);
+  const why = "Can't send: the pull request has no known link. To change that: open its step's folder again.";
+  await told({ state: "cant-send", text: why, why: "the pull request has no known link", fix: "open its step's folder again" });
+  assert.equal(words(line()), why);
+  assert.match(line().className, /warns/);
+  await told({ state: "may-have-been-sent", text: "May have been sent: no answer came. Look in Shop/Reviews before asking again.", at_ms: Date.now() });
+  assert.match(words(line()), /^May have been sent: no answer came\. Look in Shop\/Reviews before asking again\. \(.+\)$/);
+  await told({ state: "unreported", text: "Its worker runs an older release of Proofkin: upgrade it." });
+  assert.equal(words(line()), "Its worker runs an older release of Proofkin: upgrade it.");
+  assert.equal(page.querySelector(".approval-card").querySelectorAll("img, button").length, 0);
+
+  // Another report of the step is read at once; meanwhile the card keeps what it said.
+  requests.length = 0;
+  const slow = later();
+  answers.set(READ, slow.answer);
+  await draw(step({}, { approval: { needed: { ...needed.needed, head: "b2" } } }));
+  assert.match(words(line()), /older release/);
+  // An event during the read has it read once more after it, not beside it.
+  sandbox.applyEvent({ type: "approval-messages" });
+  sandbox.applyEvent({ type: "approval-messages" });
+  assert.equal(sent(READ).length, 1);
+  answers.set(READ, waiting);
+  slow.give({ state: "none" });
+  await tick();
+  assert.equal(sent(READ).length, 2);
+  assert.ok(notThis());
+
+  // A read that fails keeps the line, says so, and Try again reads again.
+  await told(refuse("the log can't be read"));
+  assert.ok(notThis());
+  assert.match(words(alert()), /^Couldn't read what became of the message for its approval: the log can't be read Try again$/);
+  answers.set(READ, waiting);
+  await fire(alert().querySelector("button"), "click");
+  await tick();
+  assert.equal(alert(), null);
+
+  // Not this one asks first, on Cancel, as it can't be undone.
+  requests.length = 0;
+  notThis().focus();
+  fire(notThis(), "click");
+  const said = await confirmed(false);
+  assert.equal(said.title, "Send no message for pull request #7?");
+  assert.match(said.body, new RegExp(`code owners of ${WEB}, and this can't be undone\\.`));
+  assert.deepEqual([said.ok, said.focus], ["Leave out #7", "confirm-cancel"]);
+  assert.deepEqual(sent(), []);
+  assert.equal(document.activeElement, notThis());
+  // A refusal shows in the agent's words, and the button stays.
+  answers.set(LEAVE, refuse("Only the owner at this machine may do this."));
+  fire(notThis(), "click");
+  await confirmed(true);
+  assert.equal(words(alert()), "Only the owner at this machine may do this.");
+  assert.equal(document.activeElement, notThis());
+  // Without an answer, what became of it is read.
+  answers.set(LEAVE, refuse("No answer came", { status: 0, unanswered: true }));
+  requests.length = 0;
+  fire(notThis(), "click");
+  await confirmed(true);
+  assert.equal(sent(READ).length, 1);
+  assert.equal(alert(), null);
+  // While it runs the button says so, also once drawn again, and an older read doesn't win.
+  const leaving = later();
+  const old = later();
+  answers.set(LEAVE, leaving.answer);
+  answers.set(READ, old.answer);
+  requests.length = 0;
+  sandbox.applyEvent({ type: "approval-messages" });
+  fire(notThis(), "click");
+  await confirmed(true);
+  await draw(step({}, { approval: { needed: { ...needed.needed, head: "b2" } }, text: "still waiting" }));
+  notThis().focus();
+  assert.equal(words(notThis()), "Leaving it out…");
+  assert.equal(notThis().getAttribute("aria-disabled"), "true");
+  await fire(notThis(), "click");
+  assert.ok(!$("#confirm-dialog").open);
+  leaving.give({ state: "left-out", text: "Left out: no message asks for this approval." });
+  await tick();
+  old.give(waiting);
+  await tick();
+  assert.equal(words(line()), "Left out: no message asks for this approval.");
+  assert.equal(document.activeElement, line());
+  assert.deepEqual(sent().map((r) => r.body), [{ repo: WEB, number: 7 }]);
+
+  // Sent while it asked: nothing is left out, and the page says so.
+  await told(waiting);
+  requests.length = 0;
+  fire(notThis(), "click");
+  await told({ state: "sent", text: "Sent: asked Ana Silva for approval in Shop/Reviews.", at_ms: Date.now(), link: null });
+  await confirmed(true);
+  assert.deepEqual(sent(), []);
+  assert.match(toasts.at(-1).text, /^Pull request #7 wasn't left out\. Sent: /);
+  assert.equal(document.activeElement, line());
+
+  // A step that ended is read no more.
+  sandbox.state.tasks = [step({ status: "done" })];
+  requests.length = 0;
+  sandbox.applyEvent({ type: "approval-messages" });
+  await pause();
+  assert.deepEqual(requests, []);
+  assert.equal(timers.size, 0);
+}
+
 const CASES = {
   rows: rowsCases, dialog: dialogCases, confirms: confirmsCases, history: historyCases, live: liveCases,
-  "test-message": testMessageCases, "channel-check": channelCheckCases,
+  "test-message": testMessageCases, "channel-check": channelCheckCases, card: cardCases,
 };
 CASES[part]().then(() => console.log(`ok: ${part}`), (err) => {
   console.error(err);

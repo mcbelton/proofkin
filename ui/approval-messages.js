@@ -1,10 +1,11 @@
 // ---------- Settings › Merging › Ask code owners for approval (#4783) ----------
 // One row for each repository: whether a Teams channel gets messages that ask a pull request's
-// code owners for their approval, where each value comes from with its own Reset, and its last
-// change with History…. Edit… and Set up… open a dialog with one Save: the channel (chosen or
-// typed), mention the whole channel, a preview, and a test to the owner alone. The API is
-// src/ui/approval_messages.rs. Names from Teams, the preview and the agent's words are shown as
-// text, never as markup.
+// code owners for their approval, where each value comes from with its own Reset, its last
+// change with History…, and the last messages. Edit… and Set up… open a dialog with one Save:
+// the channel (chosen or typed), mention the whole channel, a preview, and a test to the owner
+// alone. The API is src/ui/approval_messages.rs. Names from Teams, the preview and the agent's
+// words are shown as text, never as markup. A pull request step's card says what became of its
+// own message in one line (approvalCardNode), with Not this one while it waits.
 "use strict";
 
 /// `info` is the last list read, kept while a later read fails with `error`. By repository:
@@ -86,11 +87,31 @@ function approvalFocus(repo, action) {
   const scope = row ?? $("#approval-messages");
   const heading = $("#setting-approval-messages-h");
   const value = String(action).replace(/^reset-/, "");
-  const target = scope.querySelector(action === "history" ? "[data-history-open]" : `button[data-action="${action}"]`)
+  const target = scope.querySelector(action === "history" ? "[data-history-open]" : `[data-action="${action}"]`)
     ?? scope.querySelector(`[data-origin-key="${value}"]`) ?? scope.querySelector('button[data-action="edit"]')
     ?? scope.querySelector("button") ?? heading;
   if (target === heading) heading.setAttribute("tabindex", "-1");
   target.focus({ preventScroll: true });
+}
+
+/// The repository's last messages, newest first: when one was last sent, and for each when, for
+/// which pull requests, how it ended (why it can't be sent, say), and a link to it in Teams once
+/// it was sent.
+function approvalLast(row) {
+  if (!row.messages?.length) return null;
+  const last = row.messages.find((message) => message.state === "sent");
+  const link = (url, text, label, action) => (/^https:\/\//.test(url ?? "")
+    ? externalLink(url, text, label, { "data-action": action }) : text && el("span", { text }));
+  return el("div", { class: "approval-last small" },
+    el("p", { class: "muted", text: last ? `Last messages · last sent ${stamp(last.at_ms)}` : "Last messages" }),
+    el("ul", { class: "setting-origins", role: "list", "aria-label": `Last messages of ${row.repo}` },
+      row.messages.map((message) => el("li", {},
+        el("span", { class: "muted", text: stamp(message.at_ms) }),
+        message.pulls.map((pull) => link(pull.url, `#${pull.number}`, `#${pull.number} of ${row.repo}`,
+          `pull-${message.at_ms}-${pull.number}`)),
+        el("span", { class: message.state === "sent" || message.state === "sending" ? null : "warn-text", text: message.text }),
+        message.link ? link(message.link, "Open in Teams", `Open in Teams: message of ${stamp(message.at_ms)}`,
+          `teams-${message.at_ms}`) : null))));
 }
 
 function approvalRow(row, canChange) {
@@ -136,6 +157,7 @@ function approvalRow(row, canChange) {
       said.warnings.map((text) => el("p", { class: "warn-text", text: `Warning: ${text}` })),
       said.unknown ? el("p", { class: "muted", text: `Not known yet: ${said.unknown}` }) : null) : null,
     problem ? el("p", { class: "form-error", role: "alert", text: problem.text }) : null,
+    approvalLast(row),
     canChange ? el("div", { class: "approval-actions" },
       button("edit", row.channel ? "Edit…" : "Set up…", "", () => approvalStart(row), {
         "data-icon": "edit",
@@ -150,7 +172,8 @@ function approvalChanged(reply) {
   const { warnings = [], unknown = null, ...row } = reply;
   loadApprovalMessages.asks = (loadApprovalMessages.asks || 0) + 1;
   const { info, said, problems } = approvalMessages;
-  if (info) info.repos = info.repos.map((r) => (r.repo === row.repo ? row : r));
+  // A change's answer doesn't list the last messages.
+  if (info) info.repos = info.repos.map((r) => (r.repo === row.repo ? { ...row, messages: r.messages } : r));
   problems.delete(row.repo);
   if (warnings.length || unknown) said.set(row.repo, { warnings, unknown, channel: row.channel_shown });
   else said.delete(row.repo);
@@ -204,6 +227,230 @@ async function approvalAgreed(ask, send, shows) {
       agreed = agree;
     }
   }
+}
+
+// ---------- the line on a pull request step's card ----------
+
+/// The running pull request steps whose cards were drawn, by task. Each has its pull request
+/// (`repo` as HOST/SLUG, `number`), what the agent said last of its message (`card`), why it
+/// couldn't be read (`error`), why Not this one failed (`problem`, { text, unsure }) and whether
+/// it runs (`going`), and `node`, the element of its card that says so: it changes in place, as
+/// Tasks keeps the card of a step that didn't change.
+function approvalCards() {
+  approvalCards.state ??= new Map();
+  return approvalCards.state;
+}
+
+/// The open pull request of running step `t` as the API names it, or null.
+function approvalPullOf(t) {
+  if (t.status !== "running" || !t.pull_request || t.plan == null || t.for_peer) return null;
+  const pull = t.progress?.pull ?? t.pull ?? t.card?.continuing_pull;
+  const url = pull?.url ?? "";
+  const github = /^https:\/\/([^/?#]+)\/([^/?#]+\/[^/?#]+)\/pull\/\d+/.exec(url);
+  const azure = /^https:\/\/([^/?#]+)\/([^/?#]+\/[^/?#]+)\/_git\/([^/?#]+)\/pullrequest\/\d+/.exec(url);
+  const [, host, slug, name] = github ?? azure ?? [];
+  if (!host || !pull.number) return null;
+  try {
+    return { repo: `${host.toLowerCase()}/${decodeURIComponent(name ? `${slug}/${name}` : slug)}`, number: pull.number };
+  } catch {
+    return null;
+  }
+}
+
+/// What step `t`'s card says of the message that asks for its pull request's approval, or null
+/// for a step without one. It is read when the card is first drawn and once the step reports
+/// something else of its approval.
+function approvalCardNode(t) {
+  const cards = approvalCards();
+  const pull = approvalPullOf(t);
+  let entry = cards.get(t.id);
+  if (entry && (entry.repo !== pull?.repo || entry.number !== pull.number)) {
+    approvalCardForget(entry);
+    entry = null;
+  }
+  if (!pull) return null;
+  if (!entry) {
+    entry = {
+      ...pull, id: t.id, card: null, error: null, problem: null, going: false, node: null,
+      reports: null, expects: false, tries: 0, asks: 0, reading: false, again: false, timer: null,
+    };
+    cards.set(t.id, entry);
+  }
+  entry.node = el("div", { class: "approval-card" });
+  drawApprovalCard(entry);
+  const approval = t.progress?.approval;
+  const reports = JSON.stringify([approval ?? null, t.progress?.approvals?.ready ?? null]);
+  if (entry.reports !== reports) {
+    // The boss acts on a report a moment after the page has it: with one, `none` is read again.
+    Object.assign(entry, { reports, expects: !approval || Boolean(approval.needed || approval.unread), tries: 0 });
+    approvalCardRead(entry);
+  }
+  return entry.node;
+}
+
+function approvalCardForget(entry) {
+  clearTimeout(entry.timer);
+  if (approvalCards().get(entry.id) === entry) approvalCards().delete(entry.id);
+}
+
+/// Reads again what became of the messages the cards show, as one was sent, a setting changed or
+/// the page connected again. A step that ended is forgotten.
+function approvalCardsRead() {
+  for (const entry of [...approvalCards().values()]) {
+    entry.tries = 0;
+    approvalCardAgain(entry);
+  }
+}
+
+function approvalCardAgain(entry) {
+  const t = state.tasks.find((task) => task.id === entry.id);
+  if (t && approvalPullOf(t)) return approvalCardRead(entry);
+  approvalCardForget(entry);
+  return null;
+}
+
+/// Reads `entry`'s message, one read at a time: one asked for meanwhile follows it. An answer
+/// from before Not this one's is dropped.
+async function approvalCardRead(entry) {
+  if (entry.reading || entry.going) {
+    entry.again = true;
+    return;
+  }
+  clearTimeout(entry.timer);
+  entry.reading = true;
+  do {
+    entry.again = false;
+    const { asks } = entry;
+    let card = null;
+    let error = null;
+    try {
+      card = await api(`/api/approval-messages/pull?repo=${encodeURIComponent(entry.repo)}&number=${entry.number}`);
+    } catch (err) {
+      error = err.message;
+    }
+    if (approvalCards().get(entry.id) !== entry) return;
+    if (asks === entry.asks) approvalCardTake(entry, card, error);
+  } while (entry.again && !entry.going);
+  entry.reading = false;
+  approvalCardNext(entry);
+}
+
+/// Shows `card`, or that it couldn't be read. A later change is said once to screen readers.
+function approvalCardTake(entry, card, error = null) {
+  const before = entry.card;
+  entry.error = error;
+  if (card) {
+    entry.card = card;
+    if (entry.problem?.unsure || card.state !== "waiting") entry.problem = null;
+  }
+  const focused = entry.node.contains(document.activeElement);
+  drawApprovalCard(entry);
+  if (before && card && card.state !== before.state && card.text && entry.node.isConnected && !focused) {
+    announcePolitely(`Pull request #${entry.number}: ${card.text}`);
+  }
+}
+
+/// Reads `entry` again later, where no event says that its state changed.
+function approvalCardNext(entry) {
+  clearTimeout(entry.timer);
+  entry.timer = null;
+  if (approvalCards().get(entry.id) !== entry || entry.going) return;
+  const { card, tries } = entry;
+  let wait = null;
+  if (entry.error) wait = 60_000;
+  else if (card.state === "waiting") {
+    const due = card.at_ms - Date.now();
+    wait = tries === 0 ? 3000 : due > 0 ? Math.min(due + 3000, 3_600_000) : 60_000;
+  } else if (card.state === "sending") wait = 15_000;
+  else if (card.state === "cant-send") wait = 600_000;
+  // The boss looks every 30 seconds at what waits.
+  else if (card.state === "none" && entry.expects) wait = [3000, 35_000][tries] ?? null;
+  if (wait === null) return;
+  entry.timer = setTimeout(() => {
+    entry.tries += 1;
+    approvalCardAgain(entry);
+  }, wait);
+}
+
+/// Draws `entry`'s line into its node, unless it says the same already. A control that had the
+/// focus keeps it; once it is gone, the line has it, else the step's card.
+function drawApprovalCard(entry) {
+  const { id, node, card, error, problem, going, number } = entry;
+  const waits = card?.state === "waiting" && card.at_ms > Date.now();
+  const says = JSON.stringify([card, error, problem, going, waits]);
+  if (node.approvalSays === says) return;
+  node.approvalSays = says;
+  const active = node.contains(document.activeElement) ? document.activeElement : null;
+  const nodes = [];
+  if (card && card.state !== "none") {
+    const tone = { sent: " sent", "cant-send": " warns", "may-have-been-sent": " warns", unreported: " warns", "left-out": " quiet" }[card.state] ?? "";
+    let text = card.text;
+    if (waits) text += ` It goes out at ${stamp(card.at_ms)} or later.`;
+    else if (card.at_ms && card.state !== "waiting") text += ` (${stamp(card.at_ms)})`;
+    nodes.push(el("p", { class: `task-progress approval-line${tone}`, tabindex: "-1", "data-focus": `approval:${id}` },
+      el("span", { text }),
+      /^https:\/\//.test(card.link ?? "") ? externalLink(card.link, "Open in Teams",
+        `Open in Teams: the message for pull request #${number}`, { "data-focus": `approval-link:${id}` }) : null,
+      card.state === "waiting" ? el("button", {
+        type: "button", class: "btn small", "data-focus": `approval-not-this:${id}`,
+        title: "Asks first: no message asks for this pull request's approval",
+        "aria-label": `${going ? "Leaving it out…" : "Not this one"} pull request #${number}`,
+        ...drawnBusy(going), onclick: () => approvalNotThis(entry),
+      }, going ? "Leaving it out…" : "Not this one") : null));
+  }
+  if (problem) nodes.push(el("p", { class: "form-error", role: "alert", text: problem.text }));
+  // Until something was read, only a step that waits for an approval says that it couldn't be.
+  if (error && (nodes.length || (!card && entry.expects))) {
+    nodes.push(el("p", { class: "form-error approval-line", role: "alert" },
+      el("span", { text: `Couldn't read what became of the message for its approval: ${error}` }),
+      el("button", {
+        type: "button", class: "btn small", "data-focus": `approval-again:${id}`,
+        "aria-label": `Try again to read the message for pull request #${number}`,
+        onclick: (e) => busyButton(e.currentTarget, "Trying again…", () => approvalCardRead(entry)),
+      }, "Try again")));
+  }
+  const step = node.closest("[data-task]");
+  node.replaceChildren(...nodes);
+  node.hidden = nodes.length === 0;
+  if (!active) return;
+  const key = active.getAttribute("data-focus");
+  const same = [...node.querySelectorAll("[data-focus]")].find((n) => n.getAttribute("data-focus") === key);
+  (same ?? node.querySelector("p[tabindex]") ?? step)?.focus({ preventScroll: true });
+}
+
+/// Not this one: once confirmed, as nothing takes it back, no message asks for the approval of
+/// `entry`'s pull request any more. What was sent while it asked is said, and nothing changes.
+async function approvalNotThis(entry) {
+  if (entry.going) return;
+  const { repo, number } = entry;
+  const current = () => approvalCards().get(entry.id) === entry;
+  const yes = await confirmDialog({
+    title: `Send no message for pull request #${number}?`,
+    body: `Proofkin leaves it out of every later message to the code owners of ${repo}, and this can't be undone. `
+      + "The pull request and its review requests stay as they are. Until you confirm, the message can still go out.",
+    confirm: `Leave out #${number}`, irreversible: true,
+    focusFallback: () => entry.node.querySelector("button") ?? entry.node.querySelector("p[tabindex]"),
+  });
+  if (!yes || !current() || entry.going) return;
+  if (entry.card.state !== "waiting") {
+    toast(`Pull request #${number} wasn't left out. ${entry.card.text ?? "No message waits for it any more."}`, "error");
+    return;
+  }
+  Object.assign(entry, { going: true, problem: null });
+  drawApprovalCard(entry);
+  try {
+    const card = await api("/api/approval-messages/leave-out", { method: "POST", body: JSON.stringify({ repo, number }) });
+    Object.assign(entry, { going: false, asks: entry.asks + 1 });
+    approvalCardTake(entry, card);
+  } catch (err) {
+    const unsure = Boolean(err.unanswered || err.late);
+    Object.assign(entry, { going: false, problem: { text: err.message, unsure } });
+    if (unsure) entry.again = true;
+    drawApprovalCard(entry);
+  }
+  if (!current() || entry.reading) return;
+  if (entry.again) await approvalCardRead(entry);
+  else approvalCardNext(entry);
 }
 
 // ---------- the dialog ----------

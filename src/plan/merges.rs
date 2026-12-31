@@ -35,6 +35,7 @@ use crate::project::StepRepo;
 use crate::protocol::{
     Ci, DeclinedReview, OwnerMerge, Phase, Progress, PullNeeds, ReadyPullRequest, Waiting,
 };
+use crate::pulls::approval_need::ApprovalReport;
 use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
@@ -5261,12 +5262,21 @@ fn member_ready(member: &Member, base: PullBase) -> ReadyPullRequest {
     }
 }
 
+/// Why no message asks code owners to approve a pull request the boss watches alone (#4783): the
+/// boss only looks whether it can merge it, not what it waits for.
+const WATCHED_ALONE: &str = "its worker is gone, and the boss only watches it for merging: stop \
+                             the run and resume it on a peer that can take it over";
+
 pub(super) fn watch_progress(pull: &ContinuedPull, text: &str, waiting: Waiting) -> Progress {
     let pr = &pull.request.pull;
     Progress {
         pull: Some(pr.clone()),
         waiting: Some(waiting),
         needs: (waiting == Waiting::Person).then(|| PullNeeds::person(text)),
+        approval: Some(Box::new(ApprovalReport {
+            needed: None,
+            unread: Some(WATCHED_ALONE.to_owned()),
+        })),
         ..Progress::new(
             Phase::PullRequest,
             format!("pull request #{}: {text} ({})", pr.number, pr.url),

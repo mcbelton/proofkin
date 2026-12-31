@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::approval_need::{self, ApprovalNeed};
 use crate::tracker::{Api, GhApi, Reply};
 
 /// The GitHub calls the approvals need (the GitHub CLI; a fake in tests).
@@ -210,6 +211,14 @@ fn ago(elapsed_ms: u64) -> String {
 }
 
 impl Approvals {
+    /// Whether it has the approvals it needs because someone gave them: not while no review is
+    /// required, nor when what is couldn't be read and GitHub doesn't say.
+    pub(crate) fn given(&self) -> bool {
+        self.ready
+            && (self.decision.as_deref() == Some("APPROVED")
+                || self.unreadable.is_empty() && !self.approved.is_empty())
+    }
+
     /// What it still needs, for the step's wait ("1 of 2 approving reviews still needed",
     /// "code owners (@alice or @bob) must approve src/"); empty once it has what the policy
     /// requires.
@@ -543,6 +552,8 @@ pub(crate) struct Watch {
     notice: Option<String>,
     /// The heads it said why it asked again on.
     noticed: std::collections::HashSet<String>,
+    /// The approval still needed, and the head it was last worked out for (#4783).
+    need: Option<(String, ApprovalNeed)>,
 }
 
 impl Watch {
@@ -701,7 +712,16 @@ impl Watch {
             push.asked_again = again;
         }
         approvals.not_asked = self.not_asked.values().cloned().collect();
+        self.need = approval_need::need(&policy, &reviews, &approvals, head, pusher)
+            .map(|need| (head.to_owned(), need));
         Some(approvals)
+    }
+
+    /// The approval the pull request still needs at `head`, as the last poll that read its
+    /// reviews found it (#4783).
+    pub(crate) fn need(&self, head: &str) -> Option<&ApprovalNeed> {
+        let (at, need) = self.need.as_ref()?;
+        (at == head).then_some(need)
     }
 
     /// What to say on the pull request after the last poll, once: why it asked people who
@@ -865,6 +885,40 @@ async fn code_owned(
     base: &str,
     unreadable: &mut Vec<String>,
 ) -> Result<Vec<OwnedPaths>> {
+    let mut owned = owned_paths(hub, owner, name, number, base).await?;
+    let mut teams: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+    for owner in owned.iter_mut().flat_map(|o| o.owners.iter_mut()) {
+        let Reviewer::Team { org, slug } = &owner.reviewer else {
+            continue;
+        };
+        let key = owner.reviewer.name().to_ascii_lowercase();
+        let members = match teams.get(&key) {
+            Some(members) => members.clone(),
+            None => {
+                let members = match team_members(hub, org, slug).await {
+                    Ok(members) => Some(members),
+                    Err(error) => {
+                        unreadable.push(format!("@{org}/{slug}'s members: {}", said(&error)));
+                        None
+                    }
+                };
+                teams.insert(key, members.clone());
+                members
+            }
+        };
+        owner.members = members;
+    }
+    Ok(owned)
+}
+
+/// [`code_owned`], without the teams' members.
+pub(super) async fn owned_paths(
+    hub: &dyn Hub,
+    owner: &str,
+    name: &str,
+    number: u64,
+    base: &str,
+) -> Result<Vec<OwnedPaths>> {
     let reply = hub
         .graphql(
             CODEOWNERS_QUERY,
@@ -909,32 +963,10 @@ async fn code_owned(
                 .collect(),
         });
     }
-    let mut teams: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
-    for owner in owned.iter_mut().flat_map(|o| o.owners.iter_mut()) {
-        let Reviewer::Team { org, slug } = &owner.reviewer else {
-            continue;
-        };
-        let key = owner.reviewer.name().to_ascii_lowercase();
-        let members = match teams.get(&key) {
-            Some(members) => members.clone(),
-            None => {
-                let members = match team_members(hub, org, slug).await {
-                    Ok(members) => Some(members),
-                    Err(error) => {
-                        unreadable.push(format!("@{org}/{slug}'s members: {}", said(&error)));
-                        None
-                    }
-                };
-                teams.insert(key, members.clone());
-                members
-            }
-        };
-        owner.members = members;
-    }
     Ok(owned)
 }
 
-fn first_error(reply: &Reply, otherwise: &str) -> String {
+pub(super) fn first_error(reply: &Reply, otherwise: &str) -> String {
     reply
         .errors
         .first()
@@ -1761,6 +1793,187 @@ mod tests {
         let policy = Policy::unreadable("the approval policy: gh failed");
         let pull = reviews(Some("REVIEW_REQUIRED"), Vec::new());
         assert!(!work_out(&policy, &pull, HEAD, None, &BTreeMap::new()).ready);
+    }
+
+    /// The need of `policy` and `pull` at [`HEAD`], which dave pushed.
+    fn need(policy: &Policy, pull: &PullReviews) -> Option<ApprovalNeed> {
+        let approvals = work_out(policy, pull, HEAD, Some("dave"), &BTreeMap::new());
+        approval_need::need(policy, pull, &approvals, HEAD, Some("dave"))
+    }
+
+    /// The names of those whose approval `need` says counts, with the pull request's `facts`.
+    fn who(need: &ApprovalNeed, facts: &approval_need::ApprovalFacts) -> Vec<String> {
+        let needed = need.needed(facts, approval_need::ApprovalNeeded::default());
+        needed.people.into_iter().map(|p| p.name).collect()
+    }
+
+    /// #4783: while the base branch only wants a number of approvals, how many are missing,
+    /// the code owners of the changed files who can still give one, and the facts GitHub has,
+    /// make the message that asks for it.
+    #[tokio::test]
+    async fn a_missing_number_of_approvals_names_the_changed_files_code_owners() {
+        let policy = Policy {
+            required: 2,
+            ..Policy::default()
+        };
+        let pull = reviews(
+            Some("REVIEW_REQUIRED"),
+            vec![review("alice", "APPROVED", HEAD)],
+        );
+        let need = need(&policy, &pull).expect("an approval is missing");
+        assert_eq!(need.approvals, Some(1));
+        assert!(need.wants_owners() && !need.not_last_pusher);
+
+        let mut hub = protected_repo();
+        hub.graphql.insert(
+            "PullRequestFacts".into(),
+            json!({"repository": {"pullRequest": {
+                "title": "Keep the cart", "additions": 60, "deletions": 15, "changedFiles": 3,
+                "closingIssuesReferences": {"nodes": [
+                    {"number": 12, "repository": {"nameWithOwner": "acme/app"}},
+                    {"number": 3, "repository": {"nameWithOwner": "acme/web"}},
+                ]},
+                "files": {"pageInfo": {"hasNextPage": false}, "nodes": [
+                    {"path": "src/cart/a.rs", "additions": 30, "deletions": 5},
+                    {"path": "src/cart/b.rs", "additions": 10, "deletions": 0},
+                    {"path": "docs/cart.md", "additions": 20, "deletions": 10},
+                ]},
+            }}}),
+        );
+        let facts = approval_need::read_facts(&hub, "acme/app", 7, Some("main"))
+            .await
+            .unwrap();
+        let needed = need.needed(
+            &facts,
+            approval_need::ApprovalNeeded {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+                checks_required: true,
+                ..Default::default()
+            },
+        );
+        // alice approved this head already; the team is named, not its members.
+        let people: Vec<(&str, bool)> = (needed.people.iter())
+            .map(|p| (p.name.as_str(), p.team))
+            .collect();
+        assert_eq!(people, [("bob", false), ("acme/writers", true)]);
+        assert_eq!(needed.title, "Keep the cart");
+        let fixes: Vec<_> = (needed.fixes.iter())
+            .map(|issue| (issue.repository.as_deref(), issue.number))
+            .collect();
+        assert_eq!(fixes, [(None, 12), (Some("acme/web"), 3)]);
+        let size = needed.size.as_ref().unwrap();
+        assert_eq!((size.files, size.added, size.removed), (3, 60, 15));
+        assert_eq!(size.mostly.as_deref(), Some("src/cart/"));
+
+        use crate::approval_messages::message;
+        let message = message::Message {
+            host: "github.com".into(),
+            repository: "acme/app".into(),
+            pulls: vec![needed.message()],
+            ..message::sample()
+        };
+        let text = message::render(&message).unwrap().text;
+        for said in ["Keep the cart", "bob", "acme/writers", "1 approval"] {
+            assert!(text.contains(said), "{said}: {text}");
+        }
+    }
+
+    /// #4783: a code owner's approval is still needed only for the folders no owner approved,
+    /// from the owners whose approval counts: never the author, the last pusher or a bot.
+    #[test]
+    fn a_missing_code_owners_approval_names_the_folder_and_the_owners_who_count() {
+        let team = Owner {
+            reviewer: Reviewer::Team {
+                org: "acme".into(),
+                slug: "web".into(),
+            },
+            members: None,
+        };
+        let policy = Policy {
+            required: 1,
+            code_owners: true,
+            owned: vec![
+                owned(
+                    "src/",
+                    vec![
+                        user("Worker"),
+                        user("dave"),
+                        user("alice"),
+                        user("renovate[bot]"),
+                        user("dependabot"),
+                        team,
+                    ],
+                ),
+                owned("docs/", vec![user("carol"), user("erin")]),
+            ],
+            ..Policy::default()
+        };
+        let pull = reviews(
+            Some("REVIEW_REQUIRED"),
+            vec![review("carol", "APPROVED", HEAD)],
+        );
+        let need = need(&policy, &pull).expect("an approval is missing");
+        assert_eq!(need.approvals, None, "carol's approval is the one required");
+        assert_eq!(need.folders, ["src/"]);
+        assert_eq!(who(&need, &Default::default()), ["alice", "acme/web"]);
+    }
+
+    /// #4783: when the last push needs someone else's approval, those who approved an earlier
+    /// head can give it, and the last pusher can't; an approval of the head settles it.
+    #[test]
+    fn a_missing_approval_of_the_last_push_can_come_from_who_approved_an_earlier_head() {
+        let policy = Policy {
+            required: 1,
+            last_push: true,
+            ..Policy::default()
+        };
+        let facts = approval_need::ApprovalFacts {
+            owners: ["alice", "bob", "dave"]
+                .map(|name| approval_need::ApprovalPerson {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        };
+        let mut pull = reviews(
+            Some("REVIEW_REQUIRED"),
+            vec![review("alice", "APPROVED", OLD)],
+        );
+        let last = need(&policy, &pull).expect("an approval is missing");
+        assert_eq!(last.approvals, None);
+        assert!(last.not_last_pusher);
+        assert_eq!(who(&last, &facts), ["alice", "bob"]);
+
+        pull.reviews = vec![review("alice", "APPROVED", HEAD)];
+        pull.decision = Some("APPROVED".into());
+        assert_eq!(need(&policy, &pull), None);
+    }
+
+    /// #4783: a policy that can't be read leaves it to GitHub's decision, and one that asks
+    /// for nobody else, or a reviewer who asks for changes, needs no approval asked for.
+    #[test]
+    fn without_a_readable_policy_only_githubs_review_required_needs_an_approval() {
+        let policy = Policy::unreadable("the approval policy: gh failed");
+        let decided = |decision| need(&policy, &reviews(decision, Vec::new()));
+        let unknown = decided(Some("REVIEW_REQUIRED")).expect("GitHub wants an approval");
+        assert_eq!(unknown.approvals, None);
+        assert!(unknown.wants_owners() && !unknown.not_last_pusher);
+        for decision in [None, Some("APPROVED"), Some("CHANGES_REQUESTED")] {
+            assert_eq!(decided(decision), None, "{decision:?}");
+        }
+        let nobody = need(&Policy::default(), &reviews(None, Vec::new()));
+        assert_eq!(nobody, None);
+        let policy = Policy {
+            required: 2,
+            ..Policy::default()
+        };
+        let changes = reviews(
+            Some("REVIEW_REQUIRED"),
+            vec![review("bob", "CHANGES_REQUESTED", HEAD)],
+        );
+        assert_eq!(need(&policy, &changes), None);
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 //! question before messages are on.
 
 use anyhow::ensure;
+use proofkin::approval_messages::desk::Last;
 use proofkin::approval_messages::settings::{
     ApprovalMessages, Change, Connections, Listed, Place, Setting, WorkIq, owners_only,
 };
@@ -19,7 +20,7 @@ use super::*;
 /// The arguments of `proofkin repo notify`.
 #[derive(ClapArgs)]
 pub(super) struct NotifyArgs {
-    /// on, set, off, reset or test; without it, shows what is set.
+    /// on, set, off, reset or test; without it, shows what is set and the last messages.
     #[arg(value_enum)]
     setting: Option<NotifySetting>,
     /// With reset: the value to give its default again.
@@ -255,10 +256,16 @@ async fn notify(
                 .iter()
                 .map(|repo| Listed::of(saved.of(repo), connections, &workiq))
                 .collect();
-            let shown = listed.iter().map(Listed::to_json).collect();
+            let last = Last::load(profile)?;
+            let shown = |listed: &Listed| {
+                let mut shown = listed.to_json();
+                shown["messages"] = last.to_json(&listed.settings.repo).into();
+                shown
+            };
+            let said = |listed: &Listed| listed.describe() + &last.describe(&listed.settings.repo);
             let text = match args.json {
-                true => args.as_json(shown, &missing)?,
-                false => listed.iter().map(Listed::describe).collect(),
+                true => args.as_json(listed.iter().map(shown).collect(), &missing)?,
+                false => listed.iter().map(said).collect(),
             };
             let ok = !listed.iter().any(Listed::stopped);
             return Ok(Answer { text, notes, ok });
@@ -563,7 +570,6 @@ mod tests {
              (ada@contoso.example), without asking you about each.\n",
             "Each message asks a pull request's code owners for their approval",
             "isn't known until a message is posted",
-            "No plan sends these messages yet",
         ] {
             assert!(asked.contains(part), "{part}: {asked}");
         }
@@ -608,6 +614,55 @@ mod tests {
             assert_eq!(asked, None, "{given:?}");
         }
         assert!(!dir.path().join("writes.jsonl").exists());
+    }
+
+    /// #4783: without an action, the command shows the repository's last messages, newest first,
+    /// with their pull requests and how each ended, and none of another repository's.
+    #[tokio::test]
+    async fn repo_notify_shows_the_last_messages_of_the_repository_and_how_each_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = signed_in(dir.path());
+        let web = folders(&[("github.com", "acme/web")]);
+        let sending = |id: &str, slug: &str, at_ms: i64, number: u64| {
+            json!({
+                "event": "sending", "id": id, "at_ms": at_ms, "to": "Payments/General",
+                "repo": { "host": "github.com", "slug": slug },
+                "pulls": [{ "number": number, "head": "a", "people": ["alice"],
+                    "url": format!("https://github.com/{slug}/pull/{number}") }],
+            })
+        };
+        let ended = json!({ "event": "ended", "id": "one", "outcome": {
+            "result": "sent", "link": "https://teams.microsoft.com/l/message/1" } });
+        let log = [
+            sending("one", "acme/web", 1_750_000_000_000, 7),
+            ended,
+            sending("two", "acme/web", 1_750_020_000_000, 8),
+            sending("three", "acme/api", 1_750_030_000_000, 9),
+        ]
+        .map(|line| format!("{line}\n"))
+        .concat();
+        let path = profile.dir.join(proofkin::approval_messages::outbox::FILE);
+        std::fs::write(path, log).unwrap();
+
+        let (shown, _) = run(&profile, &web, &["--repo", "acme/web"], true).await;
+        let text = shown.unwrap().text;
+        let last = text.split("last messages:").nth(1).expect(&text);
+        let lines: Vec<&str> = last.trim().lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].contains("#8: May have been sent"), "{text}");
+        assert!(
+            lines[1].ends_with("#7: Sent: asked alice for approval in Payments/General."),
+            "{text}"
+        );
+
+        let (shown, _) = run(&profile, &web, &["--repo", "acme/web", "--json"], true).await;
+        let json: Value = serde_json::from_str(&shown.unwrap().text).unwrap();
+        let messages = &json["messages"];
+        assert_eq!(messages[1]["state"], "sent", "{json}");
+        assert_eq!(messages[1]["pulls"][0]["number"], 7, "{json}");
+        assert_eq!(messages[0]["state"], "may-have-been-sent", "{json}");
+        assert!(messages[2].is_null(), "{json}");
+        assert!(!dir.path().join("log.txt").exists(), "Work IQ was started");
     }
 
     /// #4783: set changes only the values it is given and reset one, keeping the others, and

@@ -1003,10 +1003,12 @@ follow-up's turns, but only if the label policy allows it
 
 ## Asking code owners in a Teams channel
 
-([#4783](https://github.com/mcbelton/proofkin/issues/4783), part 1.) A repository can be set
-to tell the people who can approve its pull requests in a Teams channel
-([settings](pull-request-steps.md#asking-code-owners-for-approval-4783)). This version keeps
-the settings and sends a test message to the owner only; pull request steps don't post yet.
+([#4783](https://github.com/mcbelton/proofkin/issues/4783).) A repository can be set to tell the
+people who can approve its pull requests in a Teams channel
+([settings, and when it is sent](pull-request-steps.md#asking-code-owners-for-approval-4783)).
+The boss then posts one message there, in the owner's name, when a pull request step waits only
+for someone else's approval. A reply or a reaction in the channel approves nothing: approving
+happens on the pull request's host, and nothing here changes who may approve.
 
 - **Off by default.** With nothing set, nothing is sent. *On* needs a channel.
 - **Only the owner, at this machine, changes it.** `proofkin repo notify on`, `set`, `off`,
@@ -1018,7 +1020,8 @@ the settings and sends a test message to the owner only; pull request steps don'
     refused there, and a model's shell command that names one is refused before it runs. `on`,
     `set` and `reset` also need a terminal to ask on, which a check, a repository's hook and an
     MCP server don't have.
-  - No peer request, plan option or MCP tool of Proofkin's leads to it. The web UI takes a
+  - No peer request or MCP tool of Proofkin's leads to it, and the one plan option,
+    `tell=off`, can only stop a message. The web UI takes a
     change only with its access token, from a page open at this machine.
   - A file in the repository is never read for it, since it would let anyone who can push choose
     where messages go in the owner's name.
@@ -1034,13 +1037,52 @@ the settings and sends a test message to the owner only; pull request steps don'
   outside the organization can read, or may, is warned of there, before anything is saved. The
   server saves only exactly what the owner agreed to: what changed since is asked anew. Each
   change is in the [change history](settings.md#the-change-history), and a restore asks the same.
+- **What is posted, and what never is.** Posted, as the owner's account in the channel they set:
+  the repository, each pull request's number, title and link, one to three short points of what
+  it changes, its size, the state of its checks and comments, which approval the policy still
+  needs and for which folders, the names of the people who can give it, what happens after
+  approval, how many more pull requests wait for it, and who asks. Never a diff, file contents,
+  logs or a link other than the pull requests' own. Nobody is mentioned by name in this version:
+  people are plain names, taken only from the base branch's `CODEOWNERS`, or on Azure Repos from
+  the reviewers its branch policies wait for, and a team isn't expanded into its members. The
+  whole channel is mentioned only if the owner turned that on. At most 5 people are named for a
+  pull request, and at most 20 messages are posted a day for a repository.
+- **Pull request text is untrusted.** A title or summary is plain text, cut and redacted: a link,
+  a mention or markup in it arrives as text, and the only links are the pull requests' own. Only
+  the boss posts, never a worker or a model. Whether the whole channel is mentioned comes from the
+  owner's setting alone.
+- **What a worker reports is untrusted too.** While the boss has an account that can see the pull
+  request's repository, a report only has the boss look: it reads the pull request itself just
+  before the message, and writes the message from what it read alone. It asks for nothing that it
+  finds otherwise: a pull request from another branch than the step's, one that something else
+  than an approval holds up, and one it can't read at that moment, as when its account is signed
+  out. Only without an account for that host, or when the host says that the account can't see the
+  repository, does it go by the step's report, cut to the length of an honest one: the link must
+  be to that pull request in the repository the step's folder is linked to, else nothing is asked
+  for it. The plan's `tell=off` and `approvers=none` hold whatever a worker reports.
+- **Never twice.** The boss saves that it is about to send before it calls Work IQ. After a
+  crash, a restart or a timeout it doesn't send again: the step's card says that the message *may
+  have been sent*, and to look in the channel before asking again. A refusal by the tenant's
+  policy isn't tried again either. Only a message that certainly wasn't posted is, an hour later:
+  Work IQ couldn't be reached, had too many requests, or needs a new sign-in, consent or billing,
+  or the profile's budget is used up.
+  A new head sends a new message only once its checks pass, and at most every 4 hours for a pull
+  request. A message that fails never fails or delays the step.
+- **What is kept of each message.** The pull requests, the people it named, the time and the
+  outcome, not the message's text: in `approval-messages-sent.jsonl` in the owner's profile on
+  the boss (owner-only), from which nothing is removed, as from the audit log. The Work IQ audit
+  line of the call keeps only the SHA-256 and length of the query, as for any Work IQ call, with
+  the purpose `approval-message`.
+- **Leaving a pull request out** (*Not this one*) is for the owner at this machine too. A plan's
+  author can only turn the message off for a step, with `tell=off`.
 - **The test message goes to the owner only**, never to the channel. The channel check
-  (`proofkin workiq check-writes --channel`) is the one real post, made by the owner's own
-  command; no plan step, test or worker posts in a real channel. Both go through the audited
-  Work IQ client and count against its budgets.
+  (`proofkin workiq check-writes --channel`) is the one post the owner's own command makes in a
+  real channel; besides the boss's message from a pull request step, no plan step, test or
+  worker posts in one. All of them go through the audited Work IQ client and count against its
+  budgets.
 - **The tenant's policy still applies.** Work IQ's policy allows no changes by default; a
-  refusal is a decision, and is told as such. One of a channel check stops the messages in that
-  channel until a check posts there.
+  refusal is a decision, and is told as such. One of a channel check or of a message stops the
+  messages in that channel until a check posts there.
 
 ## Known limits
 
