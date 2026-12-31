@@ -1,0 +1,33 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-PERMISSION-RECORD-4742",
+      "area": "evidence",
+      "claim": "The owner's permission to release a protected repository is kept in the profile's own state with GitHub's id of the repository, its host, and who allowed it and when. It covers no repository with another id or host, whatever its name. An old name or alias, which GitHub answers with the protected repository's name, can't be allowed: the refusal says to link the repository by GitHub's name. Turning automatic releases off removes it, so turning them on again needs a new one. Allowing it and taking it back are audited.",
+      "tests": [
+        "lib::repo_lessons::release_auto::a_protected_repository_is_allowed_once_and_turning_it_off_takes_that_back",
+        "lib::repo_lessons::release_auto::a_protected_permission_is_only_for_the_id_and_host_github_returned",
+        "lib::repo_lessons::release_auto::a_repository_that_is_not_protected_needs_no_permission_and_gets_none"
+      ]
+    },
+    {
+      "id": "RELEASE-PERMISSION-ROLE-4742",
+      "area": "evidence",
+      "claim": "Allowing releases of a protected repository needs the admin or maintain role there for the GitHub account the profile uses. The check returns GitHub's id and name of the repository, and a failed or unclear answer refuses with the reason.",
+      "tests": [
+        "lib::release_publish::the_release_role_is_admin_or_maintain_under_the_name_and_id_github_returns",
+        "ui::release_auto_allows_a_protected_repository_only_after_its_role_and_a_typed_confirmation"
+      ]
+    },
+    {
+      "id": "RELEASE-PERMISSION-OWNER-4742",
+      "area": "evidence",
+      "claim": "Only the owner allows releases of a protected repository: with release auto on --allow-protected, by typing the repository's name at a terminal after the link and the role are checked, or in the web UI from their own session. Without a terminal the command refuses. The agent's bare link and another person's session are refused.",
+      "tests": [
+        "bin::release::a_protected_release_is_confirmed_only_by_its_name_typed_at_a_terminal",
+        "ui::release_auto_allows_a_protected_repository_only_after_its_role_and_a_typed_confirmation",
+        "ui::release_auto_route_allows_a_protected_repository_only_from_the_owners_own_session"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-OWNER-SETTINGS-4742",
+      "area": "evidence",
+      "claim": "Only the owner changes a protected repository's release trigger or workflows, or turns its releases on. In a shell that Proofkin marks as a model's or a check's, release auto refuses each of these, and the web UI refuses them from the agent's bare link and another person's session. Both still let anyone who may change the settings turn the releases off.",
+      "tests": [
+        "ui::release_auto_allows_a_protected_repository_only_after_its_role_and_a_typed_confirmation",
+        "ui::release_auto_route_allows_a_protected_repository_only_from_the_owners_own_session"
+      ]
+    },
+    {
+      "id": "RELEASE-FLOW-AUDITED-USE-4742",
+      "area": "evidence",
+      "claim": "A release under way with a permission that the audit log doesn't say anyone gave writes one entry that says so, however often the boss looks at it.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_release_with_a_permission_nobody_gave_is_audited_once_however_often_it_looks"
+      ]
+    },
+    {
+      "id": "RELEASE-RETRY-SHELL-4742",
+      "area": "evidence",
+      "claim": "In a shell that Proofkin marks as a model's or a check's, proofkin pr retry refuses to resume a protected release's stopped bump before it asks the running web UI.",
+      "tests": [
+        "ui::pr_retry_of_a_protected_releases_bump_asks_the_web_ui_only_outside_a_models_shell"
+      ]
+    },
+    {
+      "id": "RELEASE-WORKIQ-MARKED-4742",
+      "area": "evidence",
+      "claim": "Proofkin marks the Work IQ server it starts as a model's process, as it does a configured MCP server.",
+      "tests": [
+        "lib::workiq::stdio::the_cli_is_marked_as_a_models_process"
+      ]
+    }
+  ]
+}

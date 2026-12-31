@@ -71,6 +71,11 @@
 //   yours… opens its allowlist entry on the "my own" box instead; a refusal shows in the picker
 //   in the agent's words, and one that asks to confirm the peer opens the confirmation.
 // releases: per-repository triggers, enabling, disabling, refusing a change and retrying (#3615).
+//   A protected repository's form alone has the choice to let the boss release it (#4742), off by
+//   default: ticking it ticks automatic releases too and asks first, on Cancel, naming the
+//   repository; Cancel sends nothing; on, it says who allowed it and when; unticking either one
+//   unticks both, asks nothing and turns releases off; a refusal shows right under it in the
+//   server's words. A release its owner stopped isn't listed as on.
 // deps:     the Merging card's Dependabot and Renovate pull requests (#2529): a switch for each
 //   linked GitHub repository (none for Azure Repos), off unless the agent says it is on, that
 //   turns it on or off through PUT /api/repos/{name}/deps, busy while it saves and keeping the
@@ -2982,7 +2987,11 @@ async function releasesCases() {
   sandbox.renderGithubCard();
   assert.match(words(list), /ada\/other/);
   assert.doesNotMatch(words(list), /infra/);
-  sandbox.state.releases = [{ folder: "app", repo: "ada/app" }];
+  const stopped = { folder: "other", repo: "ada/other", enabled: false, hold: "Its owner stopped it" };
+  sandbox.state.releases = [stopped];
+  S.settingsRefresh();
+  assert.equal(nowValue("release-auto"), "No active releases");
+  sandbox.state.releases = [{ folder: "app", repo: "ada/app", enabled: true }, stopped];
   S.settingsRefresh();
   assert.equal(nowValue("release-auto"), "On for ada/app");
   assert.ok(!requests.some((r) => r.path.endsWith("/release-auto")), "no per-repository reads until Edit");
@@ -3072,6 +3081,145 @@ async function releasesCases() {
   await fire(edit, "click");
   assert.equal(words(row.querySelector('[role="alert"]')), "Store unavailable");
   assert.equal(row.querySelector("form"), null, "no defaults to overwrite unread settings");
+  await protectedReleasesCases(list);
+}
+
+/// The permission to release a protected repository (#4742), with a server that keeps it as the
+/// agent does (src/repo_lessons/release_auto.rs): it is given only while turning releases on, to
+/// an account with the role, releases are refused without it, and either one off turns both off.
+async function protectedReleasesCases(list) {
+  sandbox.github = { repos: [
+    { name: "proofkin", slug: "mcbelton/proofkin", host: "github.com" },
+    { name: "other", slug: "ada/other", host: "github.com" },
+  ] };
+  sandbox.renderGithubCard();
+  const path = "/api/repos/proofkin/release-auto";
+  const at = Date.UTC(2026, 10, 3, 9);
+  const needsRole = "ada needs the admin or maintain role in mcbelton/proofkin";
+  let role = "write";
+  let saved = {
+    enabled: false, trigger: "after-set", workflows: [],
+    protected: true, protected_allowed: false, protected_by: null, protected_at: null,
+  };
+  answer("GET /api/repos/other/release-auto", { enabled: false, trigger: "after-set", workflows: [], protected: false, protected_allowed: false });
+  answer(`GET ${path}`, () => saved);
+  answer(`PUT ${path}`, ({ allow_protected: allow, ...change }) => {
+    if (allow && !change.enabled) throw new Error("a protected repository is allowed only while turning its automatic releases on");
+    if (allow && role === "write") throw new Error(needsRole);
+    const off = change.enabled === false || allow === false;
+    if (change.enabled && !allow && (off || !saved.protected_allowed)) throw new Error("releases of mcbelton/proofkin are protected");
+    saved = { ...saved, ...change };
+    if (off) Object.assign(saved, { enabled: false, protected_allowed: false, protected_by: null, protected_at: null });
+    else if (allow) Object.assign(saved, { protected_allowed: true, protected_by: "ada", protected_at: at });
+    return saved;
+  });
+  const open = async (name) => {
+    const row = list.querySelector(`[data-repo="${name}"]`);
+    const edit = row.querySelector("button");
+    edit.focus();
+    await fire(edit, "click");
+    const form = row.querySelector("form");
+    const [enabled, allow] = form.querySelectorAll('input[type="checkbox"]');
+    return { edit, form, enabled, allow, submit: form.querySelector('button[type="submit"]') };
+  };
+  const said = (allow) => allow.getAttribute("aria-describedby").split(" ")
+    .map((id) => words($(`#${id}`))).join(" ").trim();
+  const dialog = $("#confirm-dialog");
+  const send = (f, confirmed) => writes(async () => {
+    f.submit.focus();
+    const sending = fire(f.form, "submit");
+    assert.equal(Boolean(dialog.open), confirmed !== undefined, "asks only to raise what the boss may do");
+    if (confirmed !== undefined) confirmWith(confirmed);
+    await sending;
+  });
+  const tick = (box, checked) => {
+    box.checked = checked;
+    return fire(box, "change");
+  };
+
+  // Hidden: a repository that isn't protected has no such choice.
+  const other = await open("other");
+  assert.equal(other.allow, undefined);
+  assert.doesNotMatch(words(other.form), /protected/i);
+
+  // Off: unticked, named by its label, and described as refused.
+  let f = await open("proofkin");
+  assert.equal(f.allow.checked, false);
+  assert.equal(words(f.allow.closest("label")), "Let the boss release this protected repository");
+  assert.match(said(f.allow), /refused until its owner allows/);
+  assert.doesNotMatch(said(f.allow), /Allowed by/);
+
+  // Refused: enabling releases without it, which doesn't tick it.
+  await tick(f.enabled, true);
+  assert.equal(f.allow.checked, false);
+  assert.deepEqual(await send(f, true), [{ method: "PUT", path, body: { enabled: true, trigger: "after-set" } }]);
+  assert.match(said(f.allow), /releases of mcbelton\/proofkin are protected$/);
+
+  // Cancelled: nothing is sent or saved, and the form stays as it was. Ticking it alone is enough.
+  await tick(f.enabled, false);
+  await tick(f.allow, true);
+  assert.equal(f.enabled.checked, true);
+  f.submit.focus();
+  const cancelled = writes(() => fire(f.form, "submit"));
+  assert.match(words($("#confirm-h")), /mcbelton\/proofkin/);
+  assert.match(words($("#confirm-body")), /tag, publish and deploy mcbelton\/proofkin by itself/);
+  assert.match(words($("#confirm-body")), /signs off only matching version changes/, "one dialog covers both choices");
+  assert.equal(document.activeElement, $("#confirm-cancel"));
+  confirmWith(false);
+  assert.deepEqual(await cancelled, []);
+  assert.equal(saved.protected_allowed, false);
+  assert.ok(f.form.isConnected);
+  assert.equal(document.activeElement, f.submit);
+
+  // Refused: the account has no such role. The server's words are in the alert right under the
+  // choice, which they describe too, and nothing shows as allowed.
+  const both = [{ method: "PUT", path, body: { enabled: true, allow_protected: true } }];
+  assert.deepEqual(await send(f, true), both);
+  const alert = f.form.querySelector('[role="alert"]');
+  assert.equal(words(alert), needsRole);
+  assert.ok(said(f.allow).endsWith(needsRole));
+  const fields = f.allow.closest("fieldset");
+  assert.equal(fields.children.at(-1), f.allow.closest(".field"), "the choice is the last field");
+  assert.equal([...f.form.children].indexOf(alert), [...f.form.children].indexOf(fields) + 1, "the alert is right under it");
+  assert.doesNotMatch(said(f.allow), /Allowed by/);
+  assert.equal(f.allow.checked, true, "what was chosen stays");
+
+  // Confirmed: both choices go in one save.
+  role = "admin";
+  assert.deepEqual(await send(f, true), both);
+  assert.equal(f.form.isConnected, false);
+  assert.equal(document.activeElement, f.edit);
+  assert.match(toasts.at(-1).text, /mcbelton\/proofkin: on; releasing this protected repository: allowed$/);
+
+  // Either one unticked takes it back with no question, and both show as off.
+  for (const box of ["allow", "enabled"]) {
+    // On: who allowed it and when, and what turning it off does.
+    f = await open("proofkin");
+    assert.ok(f.allow.checked && f.enabled.checked);
+    assert.ok(said(f.allow).startsWith(`Allowed by ada, ${sandbox.stamp(at)}.`), said(f.allow));
+    assert.match(said(f.allow), /takes it back before the boss's next write/);
+    await tick(f[box], false);
+    assert.ok(!f.allow.checked && !f.enabled.checked, box);
+    const [{ body }] = await send(f);
+    assert.equal(body.enabled, false);
+    assert.equal(body.allow_protected, undefined, "turning it off needs no session of the owner's own");
+    assert.match(toasts.at(-1).text, /mcbelton\/proofkin: off; releasing this protected repository: refused$/);
+    f = await open("proofkin");
+    assert.ok(!f.allow.checked && !f.enabled.checked);
+    assert.match(said(f.allow), /refused until its owner allows/);
+
+    // Turned on again, it still asks.
+    await tick(f.allow, true);
+    assert.deepEqual(await send(f, true), both);
+  }
+
+  // Unticked, then releases ticked again: the server refuses that, and both stay on.
+  f = await open("proofkin");
+  await tick(f.allow, false);
+  await tick(f.enabled, true);
+  assert.deepEqual(await send(f, true), [{ method: "PUT", path, body: { enabled: true, allow_protected: false } }]);
+  assert.match(said(f.allow), /releases of mcbelton\/proofkin are protected$/);
+  assert.ok(saved.enabled && saved.protected_allowed);
 }
 
 // ---------- dependency bots' pull requests ----------

@@ -42,17 +42,20 @@ impl AzureRepos {
     /// order) merged in with a merge commit Azure DevOps makes on the one before, as the
     /// account; then it makes the branch at the last. A branch of that name left from before
     /// goes first. When a pull request conflicts with the base and those merged in before it,
-    /// it makes no branch.
+    /// it makes no branch. Each write asks `may_write` first.
     pub(super) async fn build_batch(
         &self,
         branch: &str,
         base_head: &str,
         heads: &[(u64, &str)],
+        may_write: &crate::pulls::MayWrite<'_>,
     ) -> Result<BatchBuild> {
         batch_branch(branch)?;
+        may_write()?;
         self.delete_batch_branch(branch).await?;
         let mut head = base_head.to_owned();
         for (index, (number, merged)) in heads.iter().enumerate() {
+            may_write()?;
             let comment = format!("Merge pull request {number} into {branch}");
             let made = self
                 .merge_commits([&head, merged], &comment)
@@ -63,6 +66,7 @@ impl AzureRepos {
                 None => return Ok(BatchBuild::Conflict(index)),
             }
         }
+        may_write()?;
         match self.update_branch_ref(branch, NO_COMMIT, &head).await? {
             RefUpdate::Done => Ok(BatchBuild::Built(head)),
             RefUpdate::Stale => bail!("{branch} was made meanwhile"),

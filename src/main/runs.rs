@@ -299,6 +299,7 @@ pub(super) async fn run_runs(command: RunsCommand) -> Result<()> {
 
 pub(super) async fn run_pr(command: PrCommand) -> Result<()> {
     use proofkin::pulls::retry::{Requested, request};
+    use proofkin::{resume, runs::RunRecord};
     let (pr, wait, network, profile) = match command {
         PrCommand::Retry {
             pr,
@@ -320,6 +321,9 @@ pub(super) async fn run_pr(command: PrCommand) -> Result<()> {
             pull.number
         ),
         Requested::Stopped { run, pull } => {
+            // The running web UI can't see which shell asks it.
+            let stopped = RunRecord::load(&profile.runs_dir(), &run)?;
+            resume::check_shell(&profile, &stopped)?;
             if let Some(message) =
                 proofkin::ui::retry_pull_in_running_ui(&profile, &pull.url).await?
             {
@@ -328,7 +332,7 @@ pub(super) async fn run_pr(command: PrCommand) -> Result<()> {
                 resume_run(
                     &profile,
                     &run,
-                    &proofkin::resume::Ask::default(),
+                    &resume::Ask::default(),
                     Duration::from_secs(wait),
                     network,
                 )
@@ -400,7 +404,8 @@ async fn resume_run(
         bail!("{why}");
     }
     let boss = profile.identity()?.public().to_string();
-    resume::prepare_profile(profile, id, &boss, ask)?;
+    let resumed = resume::prepare_profile(profile, id, &boss, ask)?;
+    resume::check_shell(profile, &resumed.earlier)?;
     let (agent, _instance) = resume::connect(profile, wait, network).await?;
     let ready = match resume::start(&agent, profile, id, ask) {
         Ok(ready) => ready,

@@ -5,13 +5,15 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use regex::Regex;
 
-use crate::agent::{Agent, ApprovalAsk, ApprovalSteps};
+use crate::agent::{Agent, ApprovalAsk, ApprovalSteps, PeerInfo};
 use crate::audit::AuditEntry;
 use crate::evidence::EvidenceKind;
 use crate::github::Repo;
 use crate::llm::{Access, LlmTask, Provider};
-use crate::plan::StepState;
+use crate::plan::{RunContext, Step, StepState};
+use crate::release_publish::{Gate, protected};
 use crate::repo_account::{Cli, RepoRef, github_for};
+use crate::repo_lessons::release_flow::may_bump;
 use crate::repo_lessons::{full_commit, git, has_commit};
 use crate::signoff_changes::signed_patch;
 use crate::upgrade::Version;
@@ -77,13 +79,68 @@ async fn base_lock(profile: &crate::Profile, repo: &Repo, base: &str) -> Result<
         .context("could not read Cargo.lock at the signed base")
 }
 
+/// Whether the run of a release's bump may still open or merge its pull request (#4742), asked
+/// right before each: about this boss's own link of the bump's `folder`, whatever its peer says
+/// the folder is, and about `target`, the host and repository the write goes to. A folder that
+/// isn't linked here is refused, whatever the target.
+pub(super) fn permitted(
+    profile: &crate::Profile,
+    folder: Option<&str>,
+    target: Option<(&str, &str)>,
+) -> Result<()> {
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?;
+    let linked = folder
+        .map(|name| repos.get(name))
+        .transpose()?
+        .map(|repo| (repo.host.as_str(), repo.slug.as_str()));
+    ensure!(
+        linked.or(target).is_some(),
+        "the repository this release's bump goes to isn't known"
+    );
+    for (host, slug) in linked.into_iter().chain(target) {
+        may_bump(profile, host, slug)?;
+    }
+    Ok(())
+}
+
+/// Refuses GitHub's merge queue the bump of a release of the protected `slug` on `host`
+/// (#4742): the queue merges it later on its own, also once its owner took the permission back
+/// or this boss stopped.
+pub(super) fn may_queue(profile: &crate::Profile, host: &str, slug: &str) -> Result<()> {
+    ensure!(
+        !Gate::find(profile, host, slug)?.protects(slug),
+        "{}: GitHub's merge queue would merge this bump later on its own, also after its owner \
+         took the permission back, so the boss doesn't add it",
+        protected(slug)
+    );
+    Ok(())
+}
+
+/// Refuses `step`, sent to `peer`, its pull request when `ctx` is the run of a release's bump
+/// (see [`RunContext::release`]) that isn't [`permitted`].
+pub(super) fn may_open(ctx: &RunContext, step: &Step, peer: &PeerInfo) -> Result<()> {
+    if !ctx.release {
+        return Ok(());
+    }
+    let profile = ctx
+        .owner_profile
+        .as_ref()
+        .context("only the boss's own run may open the pull request of a release's bump")?;
+    let shared = peer
+        .shares
+        .iter()
+        .find(|share| step.share.as_ref() == Some(&share.name));
+    let target = shared.and_then(|share| share.repo_parts());
+    permitted(profile, step.share.as_deref(), target)
+}
+
 impl ReleaseBump {
     pub(crate) fn ensure_enabled(
         &self,
         profile: &crate::Profile,
         name: Option<&str>,
     ) -> Result<Repo> {
-        crate::release_publish::check_target(&self.repository.slug)?;
+        may_bump(profile, &self.repository.host, &self.repository.slug)?;
         let linked = crate::github::RepoStore::load(&profile.repos_path())?;
         let folder = linked.get(name.context("missing bump folder")?)?;
         ensure!(
@@ -324,9 +381,10 @@ mod tests {
     use crate::audit::{AuditLog, Outcome};
     use crate::evidence::{Evidence, GitCommit, sha256_hex};
     use crate::plan::pull_requests::delegated_review;
-    use crate::plan::testing::boss_with;
+    use crate::plan::testing::{any_peer, boss_with};
     use crate::plan::{Plan, RunContext, ancestors};
     use crate::profile::Profile;
+    use crate::repo_lessons::release_flow::tests::{protected_bump, turn_off};
     use crate::test_peers::TestPeer;
 
     const PATCH: &str = r#"diff --git a/Cargo.lock b/Cargo.lock
@@ -690,5 +748,67 @@ index 3456789..4567890 100644
                 .to_string()
                 .contains("off")
         );
+    }
+
+    /// #4742: a write is asked about by the folder's own link here and by where it goes, so
+    /// neither a folder's name nor what its peer says it is gets around a refusal.
+    #[tokio::test]
+    async fn a_bump_is_permitted_only_where_both_its_folder_and_its_target_are() {
+        let (_root, profile, repo) = protected_bump().await;
+        let own = Some((repo.host.as_str(), repo.slug.as_str()));
+        let other = Some(("github.com", "example/alias"));
+        let ask = |folder, target| permitted(&profile, folder, target);
+        for (folder, target) in [(Some("app"), None), (None, own), (Some("app"), own)] {
+            ask(folder, target).unwrap();
+        }
+        let why = ask(None, None).unwrap_err().to_string();
+        assert!(why.contains("isn't known"), "{why}");
+        for target in [None, own, other] {
+            let why = ask(Some("elsewhere"), target).unwrap_err().to_string();
+            assert!(why.contains("no linked repository 'elsewhere'"), "{why}");
+        }
+        turn_off(&profile, &repo);
+        for (folder, target) in [(Some("app"), None), (Some("app"), other), (None, own)] {
+            let why = ask(folder, target).unwrap_err().to_string();
+            assert!(why.contains("mcbelton/proofkin are protected"), "{why}");
+        }
+        ask(None, other).unwrap();
+    }
+
+    /// #4742: whatever repository its peer says the folder is, a release's bump opens its pull
+    /// request only from the boss's own run, and only while the release is allowed.
+    #[tokio::test]
+    async fn a_release_run_opens_its_bump_only_with_the_owners_profile_and_permission() {
+        let (_root, profile, repo) = protected_bump().await;
+        let text = "bump @worker:app Bump\nship after bump pr @worker:app Ship";
+        let plan = Plan::parse(text).unwrap();
+        let ship = &plan.steps[1];
+        let peers = [Some(repo.slug.as_str()), Some("example/alias"), None].map(|slug| {
+            let mut peer = any_peer("worker", vec![Provider::Copilot], &["app"]);
+            peer.shares[0].repo = slug.map(Into::into);
+            peer
+        });
+        let mut ctx = RunContext {
+            release: true,
+            ..Default::default()
+        };
+        let refused = |ctx: &RunContext, expected: &str| {
+            for peer in &peers {
+                let why = may_open(ctx, ship, peer).unwrap_err().to_string();
+                assert!(why.contains(expected), "{why}");
+            }
+        };
+        let opens = |ctx: &RunContext| {
+            for peer in &peers {
+                may_open(ctx, ship, peer).unwrap();
+            }
+        };
+        refused(&ctx, "only the boss's own run");
+        ctx.owner_profile = Some(profile.clone());
+        opens(&ctx);
+        turn_off(&profile, &repo);
+        refused(&ctx, "mcbelton/proofkin are protected");
+        ctx.release = false;
+        opens(&ctx);
     }
 }
