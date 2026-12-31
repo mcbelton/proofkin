@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 use super::approvals::{ApprovalAsk, CHANGES_ASKED};
 use super::check_run::StepChecks;
-use super::pull_rounds::{CheckBaseline, checks_to_run, ci_runs_tests, suite_millis};
+use super::pull_rounds::{CheckBaseline, checks_to_run, ci_runs_tests};
 use super::quota::{QuotaReached, StepKey};
 use super::slots::WaitKind;
 use super::{Agent, Event, HOUR, Inner, Served, TaskRun, TaskStop, lead, workspace};
@@ -1631,14 +1631,11 @@ impl Inner {
                                 prefix,
                                 repo,
                                 root,
+                                passed: baseline.as_ref().and_then(|b| b.passed),
                             },
                         );
                     // Where the pull request's CI runs the tests, too many are left to it.
-                    let ci = baseline.as_ref().filter(|b| b.pull_request_ci).map(|b| {
-                        crate::changed_tests::PullRequestCi {
-                            suite_millis: suite_millis(b.share),
-                        }
-                    });
+                    let ci = baseline.as_ref().is_some_and(|b| b.pull_request_ci);
                     let mut result = verify.changed(start, ci, report).await;
                     // There, one that times out doesn't fail the step either: that CI decides.
                     if let Some(b) = baseline.as_ref() {
@@ -1913,7 +1910,7 @@ impl Inner {
             );
             // Its check changed leaves to CI what the runtime's does (#2790).
             if pull_request_ci {
-                offers.leave_to_ci(&share.checks);
+                offers.leave_to_ci();
             }
             offers
         } else {
@@ -2841,6 +2838,7 @@ Your task:
             let baseline = CheckBaseline {
                 share,
                 start,
+                passed: None,
                 defer_to_ci,
                 pull_request_ci,
                 tests_in_ci: pull_request_ci,
@@ -2884,6 +2882,7 @@ Your task:
                     let baseline = CheckBaseline {
                         share,
                         start,
+                        passed: None,
                         defer_to_ci,
                         pull_request_ci,
                         tests_in_ci: pull_request_ci,
@@ -3411,7 +3410,10 @@ fn changed_timeout(result: &mut CheckResult, pull_request_ci: bool, timeouts_to_
 /// ([`crate::changed_tests::choose`], #2790) to the checks left to that CI, `left`: it ran no
 /// test, so it is no pass, and that CI is the step's gate. Returns why it left them, for the
 /// step's result; none if no such check is there.
-fn changed_left_to_ci(results: &mut Vec<CheckResult>, left: &mut Vec<String>) -> Option<String> {
+pub(super) fn changed_left_to_ci(
+    results: &mut Vec<CheckResult>,
+    left: &mut Vec<String>,
+) -> Option<String> {
     let at = results
         .iter()
         .position(|r| changed_ran_no_test(r).is_some())?;
@@ -4478,9 +4480,9 @@ mod tests {
     /// tests stays a pass.
     #[test]
     fn a_changed_check_left_to_ci_is_recorded_as_left_to_the_pull_requests_ci() {
-        let why = "left to CI: changed selects 4 of 6 tests (more than 1 in 3 of the suite, with \
-                   no recorded time for it on this worker); the pull request's CI runs the \
-                   tests, so none ran on this worker.";
+        let why = "left to CI: changed selects 4 of 6 tests (an estimated 12 min on this worker \
+                   from its recorded times for the tests, 12 min of it in `src/lib.rs`, over 10 \
+                   min); the pull request's CI runs the tests, so none ran on this worker.";
         let mut results = vec![
             check("fmt", Some(0), ""),
             check(crate::spec::CHANGED, Some(0), why),
@@ -4578,10 +4580,17 @@ mod tests {
         let mut task = LlmTask::new(Provider::Copilot, "work");
         task.for_pull_request = true;
         let timed_out = || check(crate::spec::CHANGED, None, "timed out after 1800s");
+        let slow = || crate::changed_tests::PullRequestCi {
+            times: crate::check_history::testing::test_times(&[
+                ("src/lib.rs", "tests::t0", 40 * 60_000),
+                ("src/lib.rs", "tests::t1", 40 * 60_000),
+            ]),
+            threads: 2,
+        };
 
         let ci = pull_request_ci(&task, true, &share, dir.path());
         assert!(!ci);
-        let ci = ci.then(crate::changed_tests::PullRequestCi::default);
+        let ci = ci.then(slow);
         let runs = crate::changed_tests::choose(dir.path(), &change, ci.as_ref());
         assert_eq!((runs.selection.tests.len(), runs.left_to_ci), (2, None));
         let mut changed = timed_out();
@@ -4594,7 +4603,7 @@ mod tests {
         task.timeouts_to_ci = true;
         let ci = pull_request_ci(&task, true, &share, dir.path());
         assert!(ci);
-        let ci = ci.then(crate::changed_tests::PullRequestCi::default);
+        let ci = ci.then(slow);
         let left = crate::changed_tests::choose(dir.path(), &change, ci.as_ref());
         assert!(left.left_to_ci.is_some(), "{left:?}");
         let mut changed = timed_out();

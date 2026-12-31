@@ -1,0 +1,61 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-ROUND-LEAVES-LONG-TESTS-4668",
+      "area": "pull-requests",
+      "claim": "A pull request review round whose check changed selects tests this worker recorded as taking over 10 minutes leaves them to the pull request's CI that runs them, without running them. Its report and the replies to the threads it fixed say so, and the check doesn't count as passed. Where no CI runs the tests, the round runs them (issue #4668).",
+      "tests": [
+        "lib::agent::pull_rounds::a_review_round_leaves_tests_known_to_be_too_long_to_pull_request_ci"
+      ]
+    },
+    {
+      "id": "ESTIMATE-PROGRAMS-APART-4668",
+      "area": "checks",
+      "claim": "Check changed estimates each of a package's programs from its own tests and times and adds the programs up, as cargo runs them one after another, also when tests in two of them have the same name (issue #4668).",
+      "tests": [
+        "lib::changed_tests::the_times_of_a_packages_programs_add_up_also_for_tests_of_the_same_name"
+      ]
+    },
+    {
+      "id": "TEST-TIMES-NEWEST-COUNT-4668",
+      "area": "checks",
+      "claim": "A test's last three recorded times count whichever of cargo test and cargo nextest said them, so newer times of one runner replace older ones of the other in the estimate (issue #4668).",
+      "tests": [
+        "lib::check_history::a_tests_newer_times_replace_its_older_ones_from_the_other_runner"
+      ]
+    },
+    {
+      "id": "NEXTEST-KEEPS-UNNAMED-TIMES-4668",
+      "area": "checks",
+      "claim": "A cargo nextest run drops the recorded times of tests that are gone only when its output named every test there is. It keeps the times of a test it skipped, timed out or aborted, and records no time for a test it stopped (issue #4668).",
+      "tests": [
+        "lib::changed_tests::a_nextest_run_keeps_the_times_of_skipped_and_stopped_tests",
+        "lib::changed_tests::nextest_output_gives_each_tests_own_time"
+      ]
+    },
+    {
+      "id": "FAILED-TESTS-RECORD-NO-TIME-4668",
+      "area": "checks",
+      "claim": "How soon a test failed, under cargo test or cargo nextest, isn't recorded as the time it takes: it keeps its earlier times (issue #4668).",
+      "tests": [
+        "lib::changed_tests::a_failed_tests_time_is_not_recorded_as_what_it_takes"
+      ]
+    },
+    {
+      "id": "CHANGED-AFTER-BUILD-MERGE-4668",
+      "area": "checks",
+      "claim": "When a merge of the base changed a Cargo manifest, the lockfile, a build script, Cargo's configuration or the toolchain file, check changed selects as on a first pass (issue #4668).",
+      "tests": [
+        "lib::changed_tests::a_merge_that_changes_how_the_tests_are_built_is_selected_as_on_a_first_pass"
+      ]
+    },
+    {
+      "id": "MERGE-NOTE-SAYS-WHAT-CHANGED-RAN-4668",
+      "area": "pull-requests",
+      "claim": "What a pull request round says of the checks on its merge doesn't name a check changed that left its tests to the pull request's CI as one that ran. It says when changed ran no test, or only those of what the merge changed (issue #4668).",
+      "tests": [
+        "lib::agent::pull_rounds::a_merges_note_says_what_check_changed_really_ran"
+      ]
+    }
+  ]
+}

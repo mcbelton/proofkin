@@ -8,7 +8,8 @@ examples:
   proofkin squad create qa --member alice,tester --profile boss
 In a plan, `#qa` runs a step on the least busy online member of squad qa. `#any` is built in:
 every peer on your allowlist, so no squad is needed for a step any peer can do (`any` can't
-name a squad of yours).")]
+name a squad of yours). A running agent uses the squad within seconds, and the command says
+whether it does.")]
     Create {
         name: String,
         /// Allowlist names of the members (comma-separated).
@@ -22,7 +23,8 @@ name a squad of yours).")]
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Remove a squad.
+    /// Remove a squad. A running agent stops using it within seconds, and the command says
+    /// whether it did.
     Remove {
         name: String,
         #[command(flatten)]
@@ -78,7 +80,35 @@ then acme/api's, then acme/web's. Draft one with proofkin plan draft --project s
     },
 }
 
-pub(super) fn run_squad(command: SquadCommand) -> Result<()> {
+/// Says whether the agent running for `profile` uses a change this command saved: `asked` is
+/// what it answered when asked to take it, which isn't awaited when no agent runs.
+pub(super) async fn say_when_used<T>(
+    profile: &Profile,
+    asked: impl Future<Output = Result<T>>,
+    used: &str,
+) {
+    // Asked after the change is saved: an agent locks its profile before it reads it, so one
+    // that isn't running yet starts with the change.
+    if !profile.is_running() {
+        println!(
+            "No agent is running for profile '{}': the change applies when it next starts.",
+            profile.name
+        );
+        return;
+    }
+    match asked.await {
+        Ok(_) => println!("{used}"),
+        Err(error) => println!(
+            "The running agent didn't confirm that it uses the change ({error:#}): restart it to \
+             apply it."
+        ),
+    }
+}
+
+const SQUADS_USED: &str = "The running agent uses it now, in plan checks, placement and topic \
+                           sharing.";
+
+pub(super) async fn run_squad(command: SquadCommand) -> Result<()> {
     match command {
         SquadCommand::Create {
             name,
@@ -95,15 +125,16 @@ pub(super) fn run_squad(command: SquadCommand) -> Result<()> {
                     profile.name
                 );
             }
-            let mut squads = SquadStore::load(&profile.squads_path())?;
-            squads.set(&name, member)?;
-            squads.save(&profile.squads_path())?;
+            let (_, squads) =
+                SquadStore::update(&profile.squads_path(), |squads| squads.set(&name, member))?;
             let squad = squads.get(&name).expect("just set");
             println!(
                 "profile '{}': squad {name} = {}",
                 profile.name,
                 squad.members.join(", ")
             );
+            let asked = Agent::request_running_squads(&profile, None);
+            say_when_used(&profile, asked, SQUADS_USED).await;
         }
         SquadCommand::List { profile } => {
             use proofkin::check_history::{CheckHistory, HISTORY_DAYS, TYPICAL_OF};
@@ -144,12 +175,15 @@ pub(super) fn run_squad(command: SquadCommand) -> Result<()> {
         }
         SquadCommand::Remove { name, profile } => {
             let profile = Profile::open(&profile.name)?;
-            let mut squads = SquadStore::load(&profile.squads_path())?;
-            if !squads.remove(&name) {
-                bail!("profile '{}' has no squad {name}", profile.name);
-            }
-            squads.save(&profile.squads_path())?;
+            SquadStore::update(&profile.squads_path(), |squads| {
+                if !squads.remove(&name) {
+                    bail!("profile '{}' has no squad {name}", profile.name);
+                }
+                Ok(())
+            })?;
             println!("profile '{}': removed squad {name}", profile.name);
+            let asked = Agent::request_running_squads(&profile, None);
+            say_when_used(&profile, asked, SQUADS_USED).await;
         }
     }
     Ok(())

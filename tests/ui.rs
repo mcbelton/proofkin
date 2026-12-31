@@ -50102,3 +50102,816 @@ fn the_pages_scripts_disable_no_busy_button_only_the_listed_controls() {
         .collect();
     assert!(gone.is_empty(), "listed, but no longer there: {gone:#?}");
 }
+
+/// What a [`LiveBoss`]'s members were asked: each one's name and the prompt.
+type Heard = Arc<Mutex<Vec<(String, String)>>>;
+
+/// Keeps each prompt it is asked, and answers: one with [`HELD`] in it once `go` lets it.
+struct Listens {
+    name: &'static str,
+    heard: Heard,
+    go: Arc<Semaphore>,
+}
+
+const HELD: &str = "Wait for the go";
+
+#[async_trait]
+impl Executor for Listens {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let asked = (self.name.to_owned(), task.prompt.clone());
+        self.heard.lock().unwrap().push(asked);
+        if task.prompt.contains(HELD) {
+            self.go.acquire().await.unwrap().forget();
+        }
+        Ok(Ran::new("done".to_owned(), None))
+    }
+}
+
+/// Agent "boss" with its web UI on its saved profile, as `proofkin --ui` runs it: it holds the
+/// profile's lock and, with `answers`, takes the command line's requests. m1 and m2, on its
+/// allowlist but not marked as its own, are connected, on company-managed machines, and run its
+/// tasks.
+struct LiveBoss {
+    home: tempfile::TempDir,
+    profile: Profile,
+    page: ChatPage,
+    m1: Agent,
+    m2: Agent,
+    heard: Heard,
+    go: Arc<Semaphore>,
+    lock: proofkin::profile::InstanceLock,
+}
+
+impl LiveBoss {
+    async fn start(answers: bool, configure: impl FnOnce(&mut AgentConfig)) -> Self {
+        use proofkin::device::{DeviceFact, Facts, Management, Source};
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&home.path().join("profiles"), "boss").unwrap();
+        profile.save().unwrap();
+        let lock = profile.lock_instance().unwrap();
+        let grant = |name: &str, id: iroh::EndpointId| TrustedPeer {
+            name: name.into(),
+            id,
+            addrs: Default::default(),
+            can_delegate: true,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 100,
+            access: Access::ReadOnly,
+            shares: vec!["data".into()],
+            m365: None,
+            own: false,
+            github: None,
+            agents: Vec::new(),
+        };
+        let boss_key = SecretKey::generate();
+        let mut config = AgentConfig::new("boss", boss_key.clone());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.squads_path = Some(profile.squads_path());
+        config.pause_profile = Some(profile.clone());
+        config.shares = ShareStore::with_data(home.path().join("boss"));
+        let (heard, go) = (Heard::default(), Arc::new(Semaphore::new(0)));
+        let mut members = Vec::new();
+        for name in ["m1", "m2"] {
+            let key = SecretKey::generate();
+            let mut member = AgentConfig::new(name, key.clone());
+            member.network = Network::Local;
+            member.bind = Some("127.0.0.1:0".parse().unwrap());
+            member.trust.allow(grant("boss", boss_key.public()));
+            member.device = Facts {
+                device: Some(DeviceFact {
+                    management: Management::Managed,
+                    source: Source::Set,
+                }),
+                devbox: None,
+            };
+            let (heard, go) = (heard.clone(), go.clone());
+            member.executor = Some(Arc::new(Listens { name, heard, go }));
+            member.shares = ShareStore::with_data(home.path().join(name));
+            config.trust.allow(grant(name, key.public()));
+            members.push(Agent::bind(member).await.unwrap().0);
+        }
+        configure(&mut config);
+        config.trust.save(&profile.trust_path()).unwrap();
+        let (boss, events) = Agent::bind(config).await.unwrap();
+        for member in &members {
+            boss.connect(member.addr()).await.unwrap();
+        }
+        wait_until("the boss is connected to both members", || {
+            let trust = boss.trusted();
+            let managed = |name| trust.management_of(name) == Management::Managed;
+            boss.peers().len() == 2 && ["m1", "m2"].into_iter().all(managed)
+        })
+        .await;
+        if answers {
+            boss.watch_peer_control_commands(profile.clone(), None);
+        }
+        let info = UiInfo {
+            profile: profile.clone(),
+            network: Network::Local,
+            serving: false,
+            access: Access::ReadOnly,
+            workspace: home.path().to_path_buf(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let server = ui::start(boss.clone(), events, info, None, bind)
+            .await
+            .unwrap();
+        let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+        let (port, token) = rest.split_once("/#t=").unwrap();
+        let page = ChatPage {
+            agent: boss,
+            port: port.parse().unwrap(),
+            host: format!("127.0.0.1:{port}"),
+            token: token.to_owned(),
+        };
+        let m2 = members.pop().unwrap();
+        let m1 = members.pop().unwrap();
+        Self {
+            home,
+            profile,
+            page,
+            m1,
+            m2,
+            heard,
+            go,
+            lock,
+        }
+    }
+
+    /// Runs `proofkin ARGS --profile boss`: whether it succeeded, and what it said.
+    async fn cli(&self, args: &str) -> (bool, String) {
+        cli_on_boss(self.home.path(), args).await
+    }
+
+    /// Runs `proofkin ARGS`, whose change the running boss takes.
+    async fn applied(&self, args: &str) {
+        let (ok, said) = self.cli(args).await;
+        assert!(
+            ok && said.contains("The running agent uses it now"),
+            "{said}"
+        );
+    }
+
+    /// GET /api/state once `ready` holds for it.
+    async fn state(&self, what: &str, ready: impl Fn(&Value) -> bool) -> Value {
+        tokio::time::timeout(wait(), async {
+            loop {
+                let state = self.page.call("GET", "/api/state", None).await.json();
+                if ready(&state) {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the state never had {what}"))
+    }
+
+    /// What the plan check says of `plan`, a line each.
+    async fn check(&self, plan: &str) -> String {
+        let body = Some(json!({ "text": plan }));
+        let checked = self.page.call("POST", "/api/plans/check", body).await;
+        assert_eq!(checked.status, 200, "{}", checked.body);
+        let checked = checked.json();
+        let problems = checked["problems"].as_array().unwrap();
+        let said = problems.iter().map(|p| p["message"].as_str().unwrap());
+        said.collect::<Vec<_>>().join("\n")
+    }
+
+    /// Runs `plan`: the member that got its first step, and the step's prompt.
+    async fn run(&self, plan: &str) -> (String, String) {
+        self.heard.lock().unwrap().clear();
+        let body = Some(json!({ "text": plan }));
+        let started = self.page.call("POST", "/api/plans", body).await;
+        assert_eq!(started.status, 200, "{}", started.body);
+        wait_until("a member got the plan's step", || {
+            !self.heard.lock().unwrap().is_empty()
+        })
+        .await;
+        self.heard.lock().unwrap()[0].clone()
+    }
+
+    async fn save(&self, method: &str, path: &str, body: Value) {
+        let saved = self.page.call(method, path, Some(body)).await;
+        assert_eq!(saved.status, 200, "{method} {path}: {}", saved.body);
+    }
+
+    async fn save_squad(&self, name: &str, member: &str) {
+        let squad = json!({ "name": name, "members": [member] });
+        self.save("POST", "/api/squads", squad).await;
+    }
+
+    /// Changes m2's hourly quota in the web UI, which saves the whole allowlist.
+    async fn save_m2_quota(&self, per_hour: u32) {
+        let path = format!("/api/trust/{}", self.m2.id());
+        let body = json!({ "delegate": true, "tasks_per_hour": per_hour, "shares": ["data"] });
+        self.save("PUT", &path, body).await;
+    }
+
+    /// Whether m1 is marked as the owner's own, and m2's hourly quota: as saved, which the
+    /// running boss has too.
+    fn marks(&self) -> (bool, u32) {
+        let of = |trust: proofkin::trust::TrustStore| {
+            let own = trust.get(&self.m1.id()).unwrap().own;
+            (own, trust.get(&self.m2.id()).unwrap().tasks_per_hour)
+        };
+        let saved = of(self.profile.trust().unwrap());
+        assert_eq!(of(self.page.agent.trusted()), saved, "live, and as saved");
+        saved
+    }
+
+    async fn stop(self) {
+        for agent in [&self.page.agent, &self.m1, &self.m2] {
+            agent.shutdown().await;
+        }
+    }
+}
+
+/// The names of `profile`'s saved squads.
+fn saved_squads(profile: &Profile) -> Vec<String> {
+    let saved = std::fs::read_to_string(profile.squads_path()).unwrap();
+    squad_names(&serde_json::from_str(&saved).unwrap())
+}
+
+/// The names of `state`'s squads, but for the built-in one.
+fn squad_names(state: &Value) -> Vec<String> {
+    let squads = state["squads"].as_array().unwrap().iter();
+    let made = squads.filter(|squad| squad["built_in"] != true);
+    made.map(|squad| squad["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Whether `state` shows peer `name` as the owner's own; None when it isn't there.
+fn shown_own(state: &Value, name: &str) -> Option<bool> {
+    let trusted = state["trusted"].as_array().unwrap();
+    let entry = trusted.iter().find(|peer| peer["name"] == name)?;
+    assert_eq!(entry["own"], entry["own_peer"], "{entry}");
+    entry["own"].as_bool()
+}
+
+async fn cli_on_boss(home: &std::path::Path, args: &str) -> (bool, String) {
+    cli_in(home, &format!("{args} --profile boss")).await
+}
+
+/// Runs `proofkin ARGS` with its profiles in `home`: whether it succeeded, and what it said.
+async fn cli_in(home: &std::path::Path, args: &str) -> (bool, String) {
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(args.split_whitespace())
+        .env("PROOFKIN_HOME", home)
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    (out.status.success(), said)
+}
+
+/// `proofkin peers own m1 on` beside a running boss (#4420): the command says the boss uses it,
+/// and it does, in its state, its plan check, placement and the topics a step takes: a `pin=own`
+/// step runs on m1 and gets an own-scoped topic. The boss's next save of its allowlist keeps the
+/// mark, and `off` takes it back without undoing that save: a run already going doesn't send m1
+/// its `pin=own` step.
+#[tokio::test]
+async fn peers_own_reaches_the_running_boss_and_its_next_save_keeps_it() {
+    let boss = LiveBoss::start(true, |_| {}).await;
+    let topic = "The API talks to Postgres.";
+    boss.profile.knowledge().write("notes", topic, "").unwrap();
+    let plan = "retro: off\nwork @m1:data pin=own context=notes Write it up";
+    let outside = "is outside its sharing scope for m1";
+    let refused = "m1 isn't your own peer, and pin=own keeps the step on one of yours";
+    assert_eq!(boss.marks(), (false, 100));
+    let said = boss.check(plan).await;
+    assert!(said.contains(outside) && said.contains(refused), "{said}");
+
+    boss.applied("peers own m1 on").await;
+    boss.state("m1 as the owner's own", |s| {
+        shown_own(s, "m1") == Some(true) && shown_own(s, "m2") == Some(false)
+    })
+    .await;
+    let said = boss.check(plan).await;
+    assert!(!said.contains(outside) && !said.contains(refused), "{said}");
+    let (member, prompt) = boss.run(plan).await;
+    assert_eq!(member, "m1");
+    assert!(prompt.contains(topic), "{prompt}");
+
+    boss.save_m2_quota(7).await;
+    assert_eq!(boss.marks(), (true, 7), "the boss's save keeps the mark");
+
+    let going =
+        format!("retro: off\nhold @m2:data {HELD}\nlast after hold @m1:data pin=own Sum it up");
+    assert_eq!(boss.run(&going).await.0, "m2");
+    boss.applied("peers own m1 off").await;
+    boss.go.add_permits(1);
+    boss.state("the step kept off m1", |s| {
+        s["tasks"].to_string().contains(refused)
+    })
+    .await;
+    assert_eq!(boss.heard.lock().unwrap().len(), 1, "m1 got the step");
+    boss.state("m1 as another's again", |s| {
+        shown_own(s, "m1") == Some(false)
+    })
+    .await;
+    let said = boss.check(plan).await;
+    assert!(said.contains(outside) && said.contains(refused), "{said}");
+    assert_eq!(
+        boss.marks(),
+        (false, 7),
+        "the command keeps the boss's save"
+    );
+    boss.save_m2_quota(8).await;
+    assert_eq!(boss.marks(), (false, 8));
+    boss.stop().await;
+}
+
+/// `proofkin squad create` and `squad remove` beside a running boss (#4420): the command says
+/// the boss uses the change, and it does, in its state, its plan check, placement and the topics
+/// a step takes: a step on the new squad runs on its member, which gets a topic shared with the
+/// squad. Squads saved in the web UI after each leave it as it is.
+#[tokio::test]
+async fn squads_of_the_cli_reach_the_running_boss_and_its_next_save_keeps_them() {
+    use proofkin::knowledge::scope::Scope;
+
+    let boss = LiveBoss::start(true, |_| {}).await;
+    let (kb, topic) = (boss.profile.knowledge(), "The API talks to Postgres.");
+    kb.write("notes", topic, "").unwrap();
+    let crew = Scope::parse("peers", &[], &["crew".into()]).unwrap();
+    kb.set_sharing("notes", Some(crew), None).unwrap();
+    let plan = "retro: off\nwork #crew:data Count the files";
+    let unknown = "there is no squad #crew";
+    let shares = "retro: off\nwork @m2:data context=notes Write it up";
+    let outside = "is outside its sharing scope for m2";
+    let said = boss.check(plan).await;
+    assert!(said.contains(unknown), "{said}");
+    let said = boss.check(shares).await;
+    assert!(said.contains(outside), "{said}");
+
+    boss.applied("squad create crew --member m2").await;
+    boss.state("squad crew", |s| squad_names(s) == ["crew"])
+        .await;
+    let said = boss.check(plan).await;
+    assert!(!said.contains(unknown), "{said}");
+    assert_eq!(boss.run(plan).await.0, "m2");
+    let said = boss.check(shares).await;
+    assert!(!said.contains(outside), "{said}");
+    let (member, prompt) = boss.run(shares).await;
+    assert_eq!(member, "m2");
+    assert!(prompt.contains(topic), "{prompt}");
+
+    boss.save_squad("devs", "m1").await;
+    assert_eq!(saved_squads(&boss.profile), ["crew", "devs"]);
+
+    boss.applied("squad remove crew").await;
+    boss.state("only squad devs", |s| squad_names(s) == ["devs"])
+        .await;
+    let said = boss.check(plan).await;
+    assert!(said.contains(unknown), "{said}");
+    let said = boss.check(shares).await;
+    assert!(said.contains(outside), "{said}");
+    boss.save_squad("ops", "m1").await;
+    assert_eq!(
+        saved_squads(&boss.profile),
+        ["devs", "ops"],
+        "crew isn't back"
+    );
+
+    let (ok, said) = boss.cli("squad remove crew").await;
+    assert!(!ok && said.contains("has no squad crew"), "{said}");
+    boss.stop().await;
+}
+
+/// While the web UI saves squads and the allowlist over and over, the command line changes both
+/// (#4420): the running boss and its files end with every change of either.
+#[tokio::test]
+async fn changes_by_the_cli_and_the_web_ui_at_the_same_time_are_all_kept() {
+    let boss = LiveBoss::start(true, |_| {}).await;
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let web_ui = async {
+        let mut saves = 0;
+        while !finished.load(Ordering::SeqCst) {
+            saves += 1;
+            boss.save_squad(&format!("ui{}", saves % 4), "m1").await;
+            boss.save_m2_quota(saves).await;
+        }
+        saves
+    };
+    let command_line = async {
+        for round in 0..3 {
+            let create = format!("squad create cli{round} --member m2");
+            boss.applied(&create).await;
+            let own = if round % 2 == 0 { "on" } else { "off" };
+            boss.applied(&format!("peers own m1 {own}")).await;
+        }
+        boss.applied("squad remove cli1").await;
+        finished.store(true, Ordering::SeqCst);
+    };
+    let (saves, ()) = tokio::join!(web_ui, command_line);
+    assert_eq!(boss.marks(), (true, saves));
+    let mut squads: Vec<String> = (1..=saves.min(4)).map(|n| format!("ui{}", n % 4)).collect();
+    squads.extend(["cli0".to_owned(), "cli2".to_owned()]);
+    squads.sort();
+    assert_eq!(saved_squads(&boss.profile), squads);
+    boss.state("every squad", |s| squad_names(s) == squads)
+        .await;
+    boss.stop().await;
+}
+
+/// Files a running boss can't use leave its peers and squads as they are (#4420): half-written
+/// ones fail the command and the web UI's save and stay as they are, and a squad the command
+/// line creates without a file is saved with those the boss has.
+#[tokio::test]
+async fn missing_and_invalid_files_never_clear_the_running_boss() {
+    let boss = LiveBoss::start(true, |_| {}).await;
+    boss.save_squad("devs", "m1").await;
+    boss.applied("peers own m1 on").await;
+    let plan = "retro: off\nwork #devs:data Count the files\nthen after work @m1:data Sum up";
+    let kept = async |what: &str, squads: &[&str]| {
+        let state = fresh_state(boss.page.port, &boss.page.token, "/api/state").await;
+        assert_eq!(squad_names(&state), squads, "{what}");
+        assert_eq!(shown_own(&state, "m1"), Some(true), "{what}");
+        assert_eq!(shown_own(&state, "m2"), Some(false), "{what}");
+        let said = boss.check(plan).await;
+        assert!(!said.contains("no squad"), "{what}: {said}");
+        assert!(!said.contains("allowlist"), "{what}: {said}");
+    };
+    let refused = async || {
+        let squads = Agent::request_running_squads(&boss.profile, None).await;
+        let peer = Agent::request_running_allowlist(&boss.profile, boss.m1.id()).await;
+        assert!(squads.is_err() && peer.is_err(), "{squads:?} {peer:?}");
+    };
+    let (squads_path, trust_path) = (boss.profile.squads_path(), boss.profile.trust_path());
+    let allowlist = std::fs::read(&trust_path).unwrap();
+
+    let half = r#"{"squads":[{"name":"de"#;
+    std::fs::write(&squads_path, half).unwrap();
+    std::fs::write(&trust_path, r#"{"peers":[{"name":"m1""#).unwrap();
+    refused().await;
+    for args in ["squad create crew --member m2", "peers own m1 off"] {
+        let (ok, said) = boss.cli(args).await;
+        assert!(!ok && !said.contains("uses it now"), "{said}");
+    }
+    let ops = json!({ "name": "ops", "members": ["m1"] });
+    let save = boss.page.call("POST", "/api/squads", Some(ops)).await;
+    assert_eq!(save.status, 500, "{}", save.body);
+    assert_eq!(std::fs::read_to_string(&squads_path).unwrap(), half);
+    kept("half-written files", &["devs"]).await;
+
+    std::fs::remove_file(&squads_path).unwrap();
+    std::fs::remove_file(&trust_path).unwrap();
+    refused().await;
+    kept("no files", &["devs"]).await;
+
+    std::fs::write(&trust_path, allowlist).unwrap();
+    boss.applied("squad create crew --member m2").await;
+    kept("a new squads file", &["crew", "devs"]).await;
+    assert_eq!(saved_squads(&boss.profile), ["crew", "devs"]);
+    boss.stop().await;
+}
+
+/// What the commands say is true when no running agent takes the change (#4420): without its
+/// answer, that a restart applies it; with no agent, that it applies at the next start. Either
+/// way the change is saved.
+#[tokio::test]
+async fn the_cli_says_when_no_running_agent_took_its_change() {
+    let boss = LiveBoss::start(false, |_| {}).await;
+    let own = |boss: &LiveBoss| {
+        let saved = boss.profile.trust().unwrap();
+        saved.get(&boss.m1.id()).unwrap().own
+    };
+    for args in ["peers own m1 on", "squad create crew --member m2"] {
+        let (ok, said) = boss.cli(args).await;
+        assert!(ok, "{said}");
+        let unsure = "The running agent didn't confirm that it uses the change";
+        assert!(said.contains(unsure), "{said}");
+        assert!(said.contains("restart it to apply it"), "{said}");
+        assert!(!said.contains("uses it now"), "{said}");
+    }
+    assert!(own(&boss));
+    assert_eq!(saved_squads(&boss.profile), ["crew"]);
+
+    for agent in [&boss.page.agent, &boss.m1, &boss.m2] {
+        agent.shutdown().await;
+    }
+    let LiveBoss {
+        home,
+        profile,
+        m1,
+        lock,
+        ..
+    } = boss;
+    drop(lock);
+    for args in ["peers own m1 off", "squad remove crew"] {
+        let (ok, said) = cli_on_boss(home.path(), args).await;
+        assert!(ok, "{said}");
+        let next = "No agent is running for profile 'boss': the change applies when it next starts";
+        assert!(said.contains(next), "{said}");
+        assert!(!said.contains("uses it now"), "{said}");
+    }
+    assert!(!profile.trust().unwrap().get(&m1.id()).unwrap().own);
+    assert!(saved_squads(&profile).is_empty());
+}
+
+/// `proofkin peers remove`, `ignore` and `revoke` beside a running boss (#4420): it closes the
+/// peer's connections and its plan check refuses the peer once the command says so, and its next
+/// save of its allowlist doesn't bring the peer back. The owner can allow it again.
+#[tokio::test]
+async fn a_peer_the_cli_takes_away_is_gone_from_the_running_boss_and_stays_gone() {
+    for command in ["remove", "ignore", "revoke"] {
+        let boss = LiveBoss::start(true, |_| {}).await;
+        let (agent, id) = (&boss.page.agent, boss.m1.id());
+        let plan = "retro: off\nwork @m1:data Write it up";
+        let said = boss.check(plan).await;
+        assert!(!said.contains("not connected"), "{said}");
+
+        if command == "revoke" {
+            let (ok, said) = boss.cli("peers revoke m1").await;
+            assert!(ok && said.contains("Told m1 that you dropped it"), "{said}");
+        } else {
+            boss.applied(&format!("peers {command} {id}")).await;
+        }
+        let gone = |trust: proofkin::trust::TrustStore, what: &str| {
+            assert!(trust.get(&id).is_none(), "{command}: {what}");
+            let ignored = trust.ignored.contains(&id);
+            assert_eq!(ignored, command != "remove", "{command}: {what}");
+            assert!(trust.get_by_name("m2").is_some(), "{command}: {what}");
+        };
+        gone(agent.trusted(), "live");
+        wait_until("the boss closed m1's connections", || {
+            agent.peers().iter().all(|peer| peer.id != id)
+        })
+        .await;
+        let said = boss.check(plan).await;
+        assert!(said.contains("m1 is not connected"), "{command}: {said}");
+
+        boss.save_m2_quota(7).await;
+        gone(boss.profile.trust().unwrap(), "after the boss's save");
+        gone(agent.trusted(), "live, after the boss's save");
+
+        let allow = format!("peers allow {id} --name m1 --delegate");
+        let (ok, said) = boss.cli(&allow).await;
+        assert!(ok, "{said}");
+        assert!(agent.trusted().get(&id).is_some(), "{command}: {said}");
+        boss.stop().await;
+    }
+}
+
+/// `proofkin peers machine-readings` and `peers github` beside a running boss (#4420): it uses
+/// each change once the command says so, and its next save of its allowlist keeps it.
+#[tokio::test]
+async fn readings_and_logins_set_by_the_cli_reach_the_running_boss_and_its_next_save_keeps_them() {
+    let boss = LiveBoss::start(true, |config| {
+        let m1 = config.trust.get_by_name("m1").unwrap().id;
+        config.trust.set_other_person(m1, true);
+    })
+    .await;
+    let set = || {
+        let of = |trust: proofkin::trust::TrustStore| {
+            let login = trust.get(&boss.m1.id()).unwrap().github.clone();
+            (trust.shares_machine_readings(&boss.m1.id()), login)
+        };
+        let saved = of(boss.profile.trust().unwrap());
+        assert_eq!(of(boss.page.agent.trusted()), saved, "live, and as saved");
+        saved
+    };
+    assert_eq!(set(), (false, None));
+    let octo = Some("octo-m1".to_owned());
+
+    boss.applied("peers machine-readings m1 on").await;
+    assert_eq!(set(), (true, None));
+    boss.applied("peers github m1 octo-m1").await;
+    assert_eq!(set(), (true, octo.clone()));
+    boss.save_m2_quota(7).await;
+    assert_eq!(set(), (true, octo.clone()));
+
+    boss.applied("peers machine-readings m1 off").await;
+    assert_eq!(set(), (false, octo));
+    boss.applied("peers github m1 --off").await;
+    assert_eq!(set(), (false, None));
+    boss.save_m2_quota(8).await;
+    assert_eq!(set(), (false, None));
+    assert_eq!(boss.marks(), (false, 8));
+    boss.stop().await;
+}
+
+/// A page open beside the commands (#4420) is sent the running boss's allowlist as each leaves
+/// it, also with no peer connected, whose events would send it anyway.
+#[tokio::test]
+async fn an_open_page_is_sent_the_peers_the_cli_changes_with_none_connected() {
+    let boss = LiveBoss::start(true, |_| {}).await;
+    let mut events = boss.page.events("/api/events").await;
+    for member in [&boss.m1, &boss.m2] {
+        member.shutdown().await;
+        let left = format!("{} disconnected", member.name());
+        event_where(&mut events, |event| event.to_string().contains(&left)).await;
+    }
+    let mut shown = async |what: &str, wanted: &dyn Fn(&[Value]) -> bool| {
+        let sent = event_where(&mut events, |event| {
+            event["type"] == "peers" && wanted(event["trusted"].as_array().unwrap())
+        });
+        let sent = tokio::time::timeout(wait(), sent).await;
+        assert!(sent.is_ok(), "the open page never got {what}");
+    };
+
+    boss.applied("peers github m1 octo-m1").await;
+    shown("m1's login", &|trusted| {
+        trusted.iter().any(|peer| peer["github"] == "octo-m1")
+    })
+    .await;
+    boss.applied("peers remove m1").await;
+    shown("the list without m1", &|trusted| {
+        trusted.iter().all(|peer| peer["name"] != "m1")
+    })
+    .await;
+    let (ok, said) = cli_in(boss.home.path(), "worker create helper --owner boss").await;
+    assert!(
+        ok && said.contains("The running agent uses it now"),
+        "{said}"
+    );
+    shown("the new worker", &|trusted| {
+        trusted.iter().any(|peer| peer["name"] == "helper")
+    })
+    .await;
+    boss.stop().await;
+}
+
+/// `proofkin worker create`, `worker remove` and `profile delete` of a worker beside its running
+/// boss (#4420): the boss lets the worker in, then has it in neither its allowlist nor its
+/// squads, once the command says so, and what it saves next keeps that. Without a squads file,
+/// deleting a worker takes it out of the squads the boss uses and leaves the boss the others.
+#[tokio::test]
+async fn workers_the_cli_creates_and_deletes_join_and_leave_the_running_boss() {
+    let boss = LiveBoss::start(true, |_| {}).await;
+    let home = boss.home.path();
+    let on_both = |name: &str| {
+        let live = boss.page.agent.trusted().get_by_name(name).is_some();
+        let saved = boss.profile.trust().unwrap().get_by_name(name).is_some();
+        assert_eq!(live, saved, "{name}: live, and as saved");
+        live
+    };
+    let ran = async |args: &str| {
+        let (ok, said) = cli_in(home, args).await;
+        let used = "The running agent uses it now";
+        assert!(ok && said.contains(used), "{args}: {said}");
+    };
+    boss.save_squad("devs", "m1").await;
+    for (n, name, remove) in [
+        (1, "helper", "worker remove helper"),
+        (2, "spare", "profile delete --profile spare"),
+    ] {
+        ran(&format!("worker create {name} --owner boss")).await;
+        assert!(on_both(name));
+        boss.save_m2_quota(n * 10).await;
+        assert!(on_both(name), "the boss's save keeps {name}");
+        let create = format!("squad create crew{n} --member m2 --member {name}");
+        boss.applied(&create).await;
+
+        ran(remove).await;
+        assert!(!on_both(name));
+        let out = |squads: &Value| !squads["squads"].to_string().contains(name);
+        boss.state("no squad with the worker", out).await;
+        boss.save_m2_quota(n * 10 + 1).await;
+        assert!(!on_both(name), "the boss's save doesn't bring {name} back");
+        boss.save_squad(&format!("ops{n}"), "m1").await;
+        let saved = std::fs::read_to_string(boss.profile.squads_path()).unwrap();
+        assert!(!saved.contains(name), "{saved}");
+    }
+
+    ran("worker create late --owner boss").await;
+    boss.applied("squad create night --member m2 --member late")
+        .await;
+    std::fs::remove_file(boss.profile.squads_path()).unwrap();
+    ran("worker remove late").await;
+    assert!(!on_both("late"));
+    assert!(!boss.profile.squads_path().exists());
+    boss.applied("squad create qa --member m1").await;
+    let squads = ["crew1", "crew2", "devs", "night", "ops1", "ops2", "qa"];
+    assert_eq!(saved_squads(&boss.profile), squads);
+    let saved = std::fs::read_to_string(boss.profile.squads_path()).unwrap();
+    assert!(!saved.contains("late"), "{saved}");
+    boss.stop().await;
+}
+
+/// The commands beside a running agent that refuses what they ask, as one from before #4420
+/// does for a peer that is gone: each saves its change and says that a restart applies it, not
+/// that the agent uses it.
+#[tokio::test]
+async fn the_cli_says_to_restart_an_agent_that_refuses_its_change() {
+    let boss = LiveBoss::start(false, |config| {
+        let m1 = config.trust.get_by_name("m1").unwrap().id;
+        config.trust.set_other_person(m1, true);
+    })
+    .await;
+    let inbox = boss.profile.dir.join("peer-control-requests");
+    let refusing = tokio::spawn(async move {
+        loop {
+            for entry in std::fs::read_dir(&inbox).into_iter().flatten().flatten() {
+                let asked = entry.path();
+                let kind = asked.extension().and_then(|kind| kind.to_str());
+                if matches!(kind, Some("allowlist" | "squads" | "revoke"))
+                    && std::fs::remove_file(&asked).is_ok()
+                {
+                    let answer = asked.with_extension("answer");
+                    std::fs::write(&answer, r#"{"Err":"no such peer"}"#).unwrap();
+                    std::fs::rename(&answer, asked.with_extension("reply")).unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let id = boss.m2.id();
+    for args in [
+        "peers machine-readings m1 on --profile boss",
+        "peers github m1 octo-m1 --profile boss",
+        "peers revoke m1 --profile boss",
+        "peers remove m2 --profile boss",
+        &format!("peers ignore {id} --profile boss"),
+        "worker create helper --owner boss",
+        "worker remove helper",
+    ] {
+        let (ok, said) = cli_in(boss.home.path(), args).await;
+        assert!(ok, "{args}: {said}");
+        let unsure =
+            "The running agent didn't confirm that it uses the change (no such peer): restart it";
+        assert!(said.contains(unsure), "{args}: {said}");
+        assert!(!said.contains("uses it now"), "{args}: {said}");
+    }
+    let saved = boss.profile.trust().unwrap();
+    assert!(saved.peers.is_empty(), "{:?}", saved.peers);
+    assert!(saved.ignored.contains(&boss.m1.id()) && saved.ignored.contains(&id));
+    refusing.abort();
+    boss.stop().await;
+}
+
+/// Only the owner's own files say who is their own and which squads there are (#4420). A peer
+/// with every grant sets neither, by a task, a control request or files it may write in a
+/// shared folder; nor does a request in the boss's own inbox that carries them.
+#[tokio::test]
+async fn no_peers_request_sets_own_or_a_squad_on_the_running_boss() {
+    let shared = tempfile::tempdir().unwrap();
+    let boss = LiveBoss::start(true, |config| {
+        config.executor = Some(Arc::new(Echo));
+        let (folder, access) = (shared.path(), Access::WorkspaceWrite);
+        config.shares.add("proj", folder, access).unwrap();
+        let mut m1 = config.trust.get_by_name("m1").unwrap().clone();
+        m1.can_control = true;
+        m1.can_upgrade = true;
+        m1.access = access;
+        m1.shares = vec!["proj".into()];
+        config.trust.allow(m1);
+    })
+    .await;
+    let id = boss.m1.id().to_string();
+    let squads = json!([{ "name": "crew", "members": ["m1"] }]);
+    let expires = Utc::now().timestamp() + 600;
+    let peer = json!({ "peer": id, "own": true, "expires": expires }).to_string();
+    let squad = json!({ "gone": "m2", "squads": squads, "expires": expires }).to_string();
+    let forge = |folder: &std::path::Path| {
+        let inbox = folder.join("peer-control-requests");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("forged-own.allowlist"), &peer).unwrap();
+        std::fs::write(inbox.join("forged-squad.squads"), &squad).unwrap();
+        inbox
+    };
+
+    forge(shared.path());
+    let own = json!({ "peers": [{ "name": "m1", "id": id, "own": true }] }).to_string();
+    std::fs::write(shared.path().join("peers.json"), own).unwrap();
+    let file = json!({ "squads": squads }).to_string();
+    std::fs::write(shared.path().join("squads.json"), file).unwrap();
+    let asked = "proofkin peers own m1 on; proofkin squad create crew --member m1";
+    let task = LlmTask::new(Provider::Copilot, asked).in_share("proj");
+    let done = boss.m1.delegate(boss.page.agent.id(), task).await.unwrap();
+    assert_eq!(done, format!("echo: {asked}"));
+    boss.m1
+        .request_peer_control("boss", proofkin::protocol::ControlState::Online, false)
+        .await
+        .unwrap();
+
+    let inbox = forge(&boss.profile.dir);
+    wait_until("the boss answered both forged requests", || {
+        ["forged-own.reply", "forged-squad.reply"]
+            .iter()
+            .all(|reply| inbox.join(reply).is_file())
+    })
+    .await;
+
+    assert_eq!(boss.marks(), (false, 100));
+    let state = fresh_state(boss.page.port, &boss.page.token, "/api/state").await;
+    assert_eq!(shown_own(&state, "m1"), Some(false));
+    assert!(squad_names(&state).is_empty(), "{}", state["squads"]);
+    let said = boss.check("retro: off\nwork #crew:data Count").await;
+    assert!(said.contains("there is no squad #crew"), "{said}");
+    boss.stop().await;
+}

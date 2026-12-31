@@ -1201,6 +1201,7 @@ impl Inner {
                     &on,
                     None,
                     None,
+                    &mut retry.passed_trees,
                     pulls.maintenance_check_timeout(),
                 ))
                 .await;
@@ -5121,6 +5122,7 @@ impl Inner {
                     &commit,
                     kept.late.take(),
                     None,
+                    &mut retry.passed_trees,
                     pulls.maintenance_check_timeout(),
                 ))
                 .await;
@@ -5217,6 +5219,7 @@ impl Inner {
                     &head,
                     kept,
                     &mut retry.loaded,
+                    &mut retry.passed_trees,
                     pulls.maintenance_check_timeout(),
                 ))
                 .await?

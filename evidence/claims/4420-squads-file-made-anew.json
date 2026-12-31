@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "SQUADS-FILE-ANEW-4420",
+      "area": "squads",
+      "claim": "When the command line makes the squads file anew beside a running agent, the first change the agent makes or takes saves the squads it has too, also when the web UI saves a squad before the agent takes the command's request; a squad the command line removes afterwards isn't brought back. Removing the agent's last squad while the file is missing saves a file without squads.",
+      "tests": [
+        "lib::agent::saved_changes::a_save_before_a_new_squads_file_is_taken_keeps_the_squads_the_agent_has",
+        "lib::agent::saved_changes::removing_the_last_squad_without_a_file_saves_that_there_is_none"
+      ]
+    }
+  ]
+}

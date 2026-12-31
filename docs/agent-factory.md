@@ -550,6 +550,8 @@ proofkin factory rollback fin-analyst --reason "Summaries got longer than 200 wo
   shared as the owner shares them, at the agent's access and never above the owner's, with at
   most the access, checks and MCP tools the release asks for. Peers see
   `[agent fin-analyst 1.2.0 of alice]`.
+- When `factory deploy` or `factory rollback` changes the folders of a running worker, the worker
+  lets its owner use them within seconds, or the command says to restart it.
 - **Its folders follow the owner's**
   ([#4327](https://github.com/mcbelton/proofkin/issues/4327)), as
   [any digital worker's do](accounts-and-profiles.md#digital-workers), but never get more than

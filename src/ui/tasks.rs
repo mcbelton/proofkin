@@ -428,7 +428,7 @@ pub(super) fn start_task_with(
         }
         squad if !chat && squad.starts_with('#') => {
             let squad = &squad[1..];
-            let squads = SquadStore::load(&s.info.profile.squads_path()).map_err(internal)?;
+            let squads = s.agent.squads(&s.info.profile);
             let none = std::collections::HashSet::new();
             let choice = crate::plan::squad_choice(&s.agent, &squads, squad, &task, &none)
                 .map_err(|e| {
@@ -848,7 +848,7 @@ async fn deliver_to_squad(
     task: &LlmTask,
     attached: &[crate::attachments::AttachedText],
 ) -> (String, anyhow::Result<crate::agent::Delivered>) {
-    let squads = SquadStore::load(&shared.info.profile.squads_path()).unwrap_or_default();
+    let squads = shared.agent.squads(&shared.info.profile);
     let mut tried = std::collections::HashSet::new();
     loop {
         let delivered = deliver(shared, id, peer.id, task).await;

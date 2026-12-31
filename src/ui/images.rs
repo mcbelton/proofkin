@@ -115,7 +115,7 @@ pub(super) async fn task_takes(
             Err(why.unwrap_or_else(|| anyhow::anyhow!("no connected peer serves {provider}")))
         }
         squad if squad.starts_with('#') => {
-            let squads = crate::plan::SquadStore::load(&s.info.profile.squads_path())?;
+            let squads = s.agent.squads(&s.info.profile);
             let mut task = LlmTask::new(provider, "");
             task.model = model.map(str::to_owned);
             crate::plan::squad_choice_with(

@@ -694,8 +694,50 @@ folder no longer offers goes from their copy, tighter limits on one (`mcp peers`
 access and argument rules) apply there too, and one you pause is paused there until you resume
 it. One you add isn't added to it, and raising your access doesn't raise a worker's. The feed
 names the workers changed. A running worker applies the change within seconds, and one
-that isn't running has it when it next starts. As a worker starts, a copy that still has more
+that isn't running has it when it next starts. `share remove` and `repo unlink` say to restart a
+running worker that doesn't confirm it. As a worker starts, a copy that still has more
 access than your share drops to yours, and the feed says so.
+
+### Peer and squad changes beside a running agent
+
+A command saves its change to the profile's `peers.json` or `squads.json` in its own process, and
+a running agent of the same profile keeps its own copy in memory. So after the change is saved,
+the command leaves the running agent a request, and the agent reads what was saved and uses it
+within a few seconds
+([#4420](https://github.com/mcbelton/proofkin/issues/4420)). The agent's next save keeps the
+change, so it isn't undone. The request carries no trust: it never sets `own` or a squad, which
+the agent reads from the saved files, so nothing a peer sends or asks can set either. The
+command ends with one of three lines:
+
+- *The running agent uses it now*, with where: nothing is left to do. For `peers own` and
+  `squad create` and `squad remove` it is the agent's web UI (`/api/state`), plan checks,
+  placement and topic sharing ([sharing scopes](knowledge-sharing.md#1-the-scopes)); `peers own`
+  also the peer's next task, and a connected peer sees the folders it may use now.
+- *No agent is running for profile 'P': the change applies when it next starts.*
+- *The running agent didn't confirm that it uses the change* and why: it is saved, but the agent
+  may still use what it had. Restart the agent to apply it. An agent that doesn't know the
+  request, one from before it, gives this answer, so restart it after any of these commands
+  before you count on the change.
+
+What each command does beside a running agent:
+
+| Commands | What the running agent does |
+|---|---|
+| `peers own`, `squad create`, `squad remove` | Uses the mark or the squads within seconds, as above |
+| `peers ignore`, `peers remove` | Closes the peer's connections and refuses new ones; for `remove`, the tasks it gave the peer stop too. These take trust away: if the agent doesn't confirm, restart it, because until then it may still serve the peer |
+| `peers revoke` | Closes the peer's connections and tells it. If it doesn't answer, the command asks again as `peers ignore` does, and says to restart the agent if that isn't confirmed either |
+| `peers machine-readings`, `peers github` | Uses the setting in what it sends or shows of the peer |
+| `peers allow` | Already asks the agent: it applies it from the peer's next task |
+| `worker create` | The owner's agent lets the worker in |
+| `worker remove`, `profile delete` of a worker | The owner's agent drops the worker from its allowlist and squads, also from squads it still uses while the squads file is missing; no squads file is made if the owner had none |
+| `repo create --worker`, `repo connect`, `repo unlink`, `share remove`, `factory deploy`, `factory rollback` | A running worker uses the folders its owner may use now. Each says to restart a worker that doesn't confirm it |
+| `peers pause`, `resume`, `online`, `offline`, `mine`; `peers control`, `upgrades`, `devbox-wake` | Nothing to ask: the agent reads the pause settings again every second and the others from the file when it uses them |
+| `factory publish`, `retire` | Refuse while the agent runs |
+| `factory evaluate`, `join` | Hold the profile's instance lock while they change it |
+
+Not covered: the web UI's new-repository and idea flows still tell you to restart a running
+worker, and the web UI's worker edits don't notify one. Allowing an existing name again with a
+new key drops the old entry but leaves its connection open.
 
 The [whole-page tests](web-ui.md) use `PROOFKIN_TEST_NOW=1738324800000` (Unix milliseconds,
 noon UTC on 31 January 2025) for the fixture, page and test agent. The command ignores this

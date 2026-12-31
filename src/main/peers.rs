@@ -106,7 +106,8 @@ an agent that can't says the change waits for its restart.")]
         #[arg(long)]
         yes: bool,
     },
-    /// Refuse connections from a peer without a notice.
+    /// Refuse connections from a peer without a notice. A running agent disconnects it within
+    /// seconds, and the command says whether it did.
     Ignore {
         /// Peer's full endpoint id.
         id: String,
@@ -170,8 +171,9 @@ examples:
 examples:
   proofkin peers own boss on --profile worker
   proofkin peers own boss off --profile worker
-A running agent checks the peer's next task with it at once; the peer sees a folder it gets
-back once it reconnects or the agent restarts (the web UI's Change… does both at once).")]
+A running agent uses it within seconds, as after the web UI's Change…: in plan checks,
+placement, topic sharing and the peer's next task, and the peer sees a folder it gets back.
+The command says whether the agent does, or when the change applies instead.")]
     Own {
         /// Peer name or endpoint id.
         peer: String,
@@ -187,7 +189,8 @@ back once it reconnects or the agent restarts (the web UI's Change… does both 
     #[command(after_help = "\
 examples:
   proofkin peers machine-readings carol on --profile worker
-  proofkin peers machine-readings carol off --profile worker")]
+  proofkin peers machine-readings carol off --profile worker
+A running agent uses it within seconds, and the command says whether it does.")]
     MachineReadings {
         /// Peer name or endpoint id.
         peer: String,
@@ -237,7 +240,8 @@ examples:
     #[command(after_help = "\
 examples:
   proofkin peers github carol octocat --profile boss
-  proofkin peers github carol --off --profile boss")]
+  proofkin peers github carol --off --profile boss
+A running agent uses it within seconds, and the command says whether it does.")]
     Github {
         /// Peer name or endpoint id.
         peer: String,
@@ -298,7 +302,8 @@ to the peer's next task.")]
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Remove a peer from the allowlist.
+    /// Remove a peer from the allowlist. A running agent disconnects it within seconds, and the
+    /// command says whether it did.
     Remove {
         /// Peer name or endpoint id.
         peer: String,
@@ -695,6 +700,10 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                 Ok(())
             })?;
             println!("profile '{}': ignored {id}", profile.name);
+            let asked = Agent::request_running_allowlist(&profile, id);
+            let used = "The running agent uses it now: it closed the peer's connections and \
+                        refuses new ones.";
+            super::squads::say_when_used(&profile, asked, used).await;
         }
         PeersCommand::List { profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -883,15 +892,16 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         } => {
             let profile = Profile::open(&profile.name)?;
             let own = setting == Switch::On;
-            let (name, _) = profile.update_trust_from(&Origin::cli(), |trust| {
+            let ((id, name), _) = profile.update_trust_from(&Origin::cli(), |trust| {
                 let id = trust
                     .peers
                     .iter()
                     .find(|p| p.name == peer || p.id.to_string() == peer)
                     .map(|p| p.id);
-                id.and_then(|id| trust.set_own(&id, own)).with_context(|| {
-                    format!("no allowlisted peer {peer} in profile '{}'", profile.name)
-                })
+                id.and_then(|id| Some((id, trust.set_own(&id, own)?)))
+                    .with_context(|| {
+                        format!("no allowlisted peer {peer} in profile '{}'", profile.name)
+                    })
             })?;
             if own {
                 println!(
@@ -907,11 +917,12 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                     profile.name
                 );
             }
-            println!(
-                "A running agent checks {name}'s next task with it at once; {name} sees a folder \
-                 it gets back once it reconnects or the agent restarts (the web UI's Change… \
-                 does both at once)."
+            let used = format!(
+                "The running agent uses it now, in plan checks, placement, topic sharing and \
+                 {name}'s next task; {name}, if connected, sees the folders it may use now."
             );
+            let asked = Agent::request_running_allowlist(&profile, id);
+            super::squads::say_when_used(&profile, asked, &used).await;
         }
         PeersCommand::MachineReadings {
             peer,
@@ -920,7 +931,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         } => {
             let profile = Profile::open(&profile.name)?;
             let share = setting == Switch::On;
-            let (name, _) = profile.update_trust_from(&Origin::cli(), |trust| {
+            let ((id, name), _) = profile.update_trust_from(&Origin::cli(), |trust| {
                 let Some(entry) = trust
                     .peers
                     .iter()
@@ -933,7 +944,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                     bail!("{name} is your own peer: it gets this machine's readings already");
                 }
                 trust.set_machine_readings(id, share);
-                Ok(name)
+                Ok((id, name))
             })?;
             if share {
                 println!(
@@ -947,9 +958,9 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                     profile.name
                 );
             }
-            println!(
-                "A running agent uses it once it restarts (the web UI's Change… sets it at once)."
-            );
+            let asked = Agent::request_running_allowlist(&profile, id);
+            let used = format!("The running agent uses it now, in what it sends {name}.");
+            super::squads::say_when_used(&profile, asked, &used).await;
         }
         PeersCommand::DevboxWake {
             peer,
@@ -996,7 +1007,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                     }
                 })
                 .transpose()?;
-            let (name, _) = profile.update_trust_from(&Origin::cli(), |trust| {
+            let ((id, name), _) = profile.update_trust_from(&Origin::cli(), |trust| {
                 let missing =
                     || format!("no allowlisted peer {peer} in profile '{}'", profile.name);
                 let id = trust
@@ -1024,7 +1035,7 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                          Nothing changed: run the same command with --yes to confirm"
                     );
                 }
-                Ok(entry.name.clone())
+                Ok((id, entry.name.clone()))
             })?;
             match account {
                 Some(login) => println!(
@@ -1036,9 +1047,9 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
                     profile.name
                 ),
             }
-            println!(
-                "A running agent uses it once it restarts (the web UI's Change… sets it at once)."
-            );
+            let asked = Agent::request_running_allowlist(&profile, id);
+            let used = format!("The running agent uses it now, in what it shows of {name}.");
+            super::squads::say_when_used(&profile, asked, &used).await;
         }
         PeersCommand::Usage { profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -1135,13 +1146,28 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
         }
         PeersCommand::Remove { peer, profile } => {
             let profile = Profile::open(&profile.name)?;
-            profile.update_trust_from(&Origin::cli(), |trust| {
+            let (removed, _) = profile.update_trust_from(&Origin::cli(), |trust| {
+                let ids: Vec<iroh::EndpointId> = trust
+                    .peers
+                    .iter()
+                    .filter(|p| p.name == peer || p.id.to_string() == peer)
+                    .map(|p| p.id)
+                    .collect();
                 if !trust.remove(&peer) {
                     bail!("no allowlisted peer {peer} in profile '{}'", profile.name);
                 }
-                Ok(())
+                Ok(ids)
             })?;
             println!("profile '{}': removed {peer}", profile.name);
+            let asked = async {
+                for id in removed {
+                    Agent::request_running_allowlist(&profile, id).await?;
+                }
+                Ok(())
+            };
+            let used = "The running agent uses it now: it closed the peer's connections, and the \
+                        tasks it gave the peer stop.";
+            super::squads::say_when_used(&profile, asked, used).await;
         }
         PeersCommand::Verify { peer, profile } => {
             let profile = Profile::open(&profile.name)?;
@@ -1256,10 +1282,18 @@ pub(super) async fn run_peers(command: PeersCommand) -> Result<()> {
             };
             match told {
                 Ok(_) => println!("Told {} that you dropped it.", entry.name),
-                Err(error) => println!(
-                    "Couldn't tell {} that you dropped it ({error:#}); it's dropped anyway.",
-                    entry.name
-                ),
+                Err(error) => {
+                    println!(
+                        "Couldn't tell {} that you dropped it ({error:#}).",
+                        entry.name
+                    );
+                    // The running agent may have dropped it without reaching it, or not have
+                    // answered at all.
+                    let asked = Agent::request_running_allowlist(&profile, entry.id);
+                    let used = "The running agent uses it now: it closed the peer's connections \
+                                and refuses new ones.";
+                    super::squads::say_when_used(&profile, asked, used).await;
+                }
             }
         }
         PeersCommand::RotateKey { grace, profile } => {
