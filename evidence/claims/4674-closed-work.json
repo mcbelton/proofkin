@@ -1,0 +1,67 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-CLOSED-WORK",
+      "area": "tracker",
+      "claim": "When a tracked run was cancelled or failed and every GitHub issue it worked on (its track: #N and its steps' issue=#N) is closed (#4674), whether that happened before the run ended or after, the boss closes as not planned the issues that run made: its step issues, then its own issue if it made one. One comment on the issue it was tracked on says why and names the closed issue; an issue named with track: #N isn't changed otherwise.",
+      "tests": [
+        "lib::tracker::closed_work::what_a_run_made_closes_only_once_all_it_worked_on_is_closed",
+        "lib::tracker::closed_work::a_run_cancelled_after_its_issue_closed_closes_the_issues_it_made",
+        "lib::tracker::closed_work::an_issue_closed_after_its_run_was_cancelled_closes_the_step_issues_once",
+        "lib::tracker::closed_work::a_failed_runs_issues_close_once_its_issue_is_closed"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-LEFT-ALONE",
+      "area": "tracker",
+      "claim": "An ended run's issues stay open while an issue it worked on is open or can't be read, and while the run waits to be resumed or is resumed, also from a terminal while another process looks (#4674). Only issues the run recorded as it made them close: one a person or the owner's own account filed under the run's issue stays as it is, and so do those of a run with no such record. Resuming the run afterwards reopens its issues.",
+      "tests": [
+        "lib::tracker::closed_work::a_runs_issues_stay_while_one_it_worked_on_is_open",
+        "lib::tracker::closed_work::a_run_waiting_to_be_resumed_is_left_alone",
+        "lib::resume::a_resume_without_the_web_ui_holds_the_run_it_resumes_until_it_ends",
+        "lib::tracker::closed_work::an_issue_the_run_didnt_make_stays_as_it_is",
+        "lib::tracker::closed_work::resuming_the_run_afterwards_reopens_its_issues"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-ONCE",
+      "area": "tracker",
+      "claim": "The boss closes what an ended run made once for each time the run ends (#4674): an issue a person reopens later stays open, and a repeated look, a retry after a failed call or a boss that restarted after commenting posts no second comment and still finishes the closing. What it noted in the run's record survives the run's lessons being saved. A look reads the states of all ended runs' issues in one request, so its GitHub calls don't grow with their number.",
+      "tests": [
+        "lib::tracker::closed_work::an_issue_closed_after_its_run_was_cancelled_closes_the_step_issues_once",
+        "lib::tracker::closed_work::a_repeated_look_and_a_retry_post_no_second_comment",
+        "lib::tracker::closed_work::a_look_asks_github_no_more_for_more_ended_runs",
+        "lib::retro::saving_a_runs_lessons_keeps_what_the_tracker_noted_meanwhile"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-BOARDS",
+      "area": "tracker",
+      "claim": "When a run tracked in Azure Boards on a work item its plan names (track: ado:organization/project#N) was cancelled or failed and that work item is closed, in a state of the Completed or Removed category, whether before the run ended or after (#4674), the boss moves the open Tasks that run made to their Removed state, or, in a process without one, to the state a Task that is done closes to. The work item keeps its state and gets one comment that says why, and that the work wasn't done where the Tasks' state doesn't.",
+      "tests": [
+        "lib::tracker::boards::a_run_cancelled_after_its_work_item_closed_removes_the_tasks_it_left",
+        "lib::tracker::boards::a_task_stays_while_the_named_work_item_is_open_and_is_removed_once_that_is_closed",
+        "lib::tracker::boards::a_process_without_a_removed_state_closes_the_task_and_says_the_work_wasnt_done"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-BOARDS-LEFT-ALONE",
+      "area": "tracker",
+      "claim": "In Azure Boards an ended run's Tasks stay as they are while the work item its plan names is open or can't be read, and while the run waits to be resumed or is resumed (#4674). A work item the run didn't record as made by it never closes, nor does any of a run that made its own work item. Resuming the run afterwards takes its Tasks up again as their steps run, or says why it can't.",
+      "tests": [
+        "lib::tracker::boards::a_task_stays_while_the_named_work_item_is_open_and_is_removed_once_that_is_closed",
+        "lib::tracker::boards::a_work_item_the_run_didnt_make_and_a_run_on_its_own_work_item_stay_as_they_are",
+        "lib::tracker::boards::resuming_the_run_afterwards_takes_its_removed_task_up_again_or_says_why_not"
+      ]
+    },
+    {
+      "id": "TRACKER-CLOSED-WORK-BOARDS-ONCE",
+      "area": "tracker",
+      "claim": "In Azure Boards too the boss closes what an ended run made once for each time the run ends (#4674): a repeated look, a retry after a refused change or a boss that restarted after commenting posts no second comment and still finishes the closing, and a Task a person reopens later stays open. A look reads the states of all ended runs' work items of a project in one query, so its calls don't grow with their number.",
+      "tests": [
+        "lib::tracker::boards::a_repeated_look_and_a_retry_post_no_second_comment_on_the_work_item",
+        "lib::tracker::boards::a_look_asks_azure_boards_no_more_for_more_ended_runs"
+      ]
+    }
+  ]
+}

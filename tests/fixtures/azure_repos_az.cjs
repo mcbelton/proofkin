@@ -77,7 +77,9 @@
 // by category, and what the account may do with work items (`access`: write, the default, read
 // or none). A comment is the HTML az was given, written by the signed-in user, or one a person
 // wrote: `{ text, by, at }`. Each work item made or changed adds a line to workitems.jsonl; its
-// comments are read through `az devops invoke` (newest first, as Azure Boards lists them).
+// comments are read through `az devops invoke` (newest first, as Azure Boards lists them), at
+// most the work item's `commentsPage` at a time, if it has one. With `losesAnswer`, the next
+// change of a work item's state is made, but az fails.
 //
 // A pull request is linked to work items (`az repos pr work-item add`, its `workItemRefs`), each
 // link adding a line to workitems.jsonl, and a branch policy of type Work item linking (Check for
@@ -830,7 +832,15 @@ function invokeWit(route) {
         };
       })
       .filter(Boolean);
-    return { totalCount: comments.length, count: comments.length, comments: comments.reverse() };
+    comments.reverse();
+    if (item.commentsPage) {
+      const from = Number(queryParameters().continuationToken || 0);
+      const page = comments.slice(from, from + item.commentsPage);
+      const next = from + page.length;
+      const more = next < comments.length ? { continuationToken: String(next) } : {};
+      return { totalCount: comments.length, count: page.length, comments: page, ...more };
+    }
+    return { totalCount: comments.length, count: comments.length, comments };
   }
   if (resource === "updates") {
     // A work item's history (#2669): its `updates`, oldest first, each `{ changed, by,
@@ -1453,9 +1463,16 @@ if (command.startsWith("account show")) {
   }
   const comment = flag("discussion");
   if (comment !== undefined) item.comments.push(comment);
+  // Azure Boards makes the change, but its answer never comes.
+  const lost = next !== undefined && boards().losesAnswer;
+  if (lost) {
+    delete boards().losesAnswer;
+    item.stateChanged = "2026-12-01T10:00:00Z";
+  }
   item.rev = (item.rev || 1) + 1;
   save();
   record("workitems.jsonl", { changed: item.id, state: next ?? null, comment: comment ?? null });
+  if (lost) fail("Connection aborted: no answer came.");
   console.log(JSON.stringify(shown(item)));
 } else if (command === "boards work-item relation add") {
   inOrganization();

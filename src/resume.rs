@@ -12,7 +12,7 @@
 //! sign-off's Ask for changes does (see [`Rework`]), then it runs again with the new work.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -209,6 +209,84 @@ pub fn still_going(progress_dir: &Path, id: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Held for a run from when a resume of it is ready until that resume ended: a lock on a file in
+/// the run's folder. A resume outside the web UI keeps no checkpoint (see [`still_going`]), so
+/// this is how another process, such as `proofkin tracker sync`, knows of it. The system releases
+/// it if the process dies. The boss holds it alone while it closes what the run left (see
+/// [`Self::keep_out`]), so neither starts during the other.
+pub(crate) struct ResumeHold(std::fs::File);
+
+impl Drop for ResumeHold {
+    fn drop(&mut self) {
+        // A child being started may have inherited the file: closing ours isn't enough.
+        if let Err(error) = self.0.unlock() {
+            eprintln!("could not release the resumed run's lock: {error}");
+        }
+    }
+}
+
+impl ResumeHold {
+    const FILE: &str = "resuming.lock";
+    /// How long a resume waits for the lock: longer than [`is_held`] takes it for.
+    const WAIT: Duration = Duration::from_secs(1);
+
+    fn open(runs_dir: &Path, id: &str) -> Result<(std::fs::File, PathBuf)> {
+        let path = runs_dir.join(id).join(Self::FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        Ok((file, path))
+    }
+
+    /// For a resume of run `id`. Refused while the boss closes what the run left, which may take
+    /// it minutes.
+    pub(crate) fn of(runs_dir: &Path, id: &str) -> Result<Self> {
+        let (file, path) = Self::open(runs_dir, id)?;
+        let deadline = std::time::Instant::now() + Self::WAIT;
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(Self(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("locking {}", path.display()));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "run {id} was not resumed: the issues it left are being closed now, as what \
+                     it worked on is closed. Resume it again in a moment: that reopens them"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Keeps resumes of run `id` from starting, in any process, until it is dropped. None if one
+    /// is ready to start or going on.
+    pub(crate) fn keep_out(runs_dir: &Path, id: &str) -> Result<Option<Self>> {
+        let (file, path) = Self::open(runs_dir, id)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+    }
+}
+
+/// Whether a resume of run `id` is ready to start or going on, in any process, or is kept out
+/// (see [`ResumeHold::keep_out`]). One that can't be told counts as going on.
+pub(crate) fn is_held(runs_dir: &Path, id: &str) -> bool {
+    match std::fs::File::open(runs_dir.join(id).join(ResumeHold::FILE)) {
+        Ok(file) => file.try_lock().is_err() || file.unlock().is_err(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Why the agent `boss_id` can't resume run `id`, if `owner`, another agent, ran it.
@@ -2247,6 +2325,7 @@ pub struct ReadyResume {
     pub pauses: plan::RunPauses,
     /// The holds it carries over from the run it resumes (#2454), which its start audits.
     pub carried: CarriedHolds,
+    _hold: ResumeHold,
 }
 
 /// Run `id` of `profile`, made ready to resume as `ask` asks (see [`prepare`]) and checked as
@@ -2330,6 +2409,7 @@ pub(crate) fn ready_with(
         resumed.earlier.holds = plan::RunHolds::audited(&profile.audit_path(), id, &pulls);
     }
     let carried = resumed.carried_holds();
+    let hold = ResumeHold::of(&profile.runs_dir(), &resumed.earlier.id)?;
     Ok(ReadyResume {
         resumed,
         ready,
@@ -2343,6 +2423,7 @@ pub(crate) fn ready_with(
         retrier: None,
         pauses: plan::RunPauses::new(carried.paused.clone()),
         carried,
+        _hold: hold,
     })
 }
 
@@ -4216,6 +4297,50 @@ review after impl @w:app apply=impl check it";
         saved(&profile.runs_dir(), &boss, text, &[("night", stopped)]);
         let ready = start(&agent, &profile, "run-1", &Ask::default()).unwrap();
         (agent, ready)
+    }
+
+    /// #4674: a resume outside the web UI keeps no checkpoint, so the run it resumes is held, for
+    /// other processes to see, from when the resume is ready until it ended.
+    #[tokio::test]
+    async fn a_resume_without_the_web_ui_holds_the_run_it_resumes_until_it_ends() {
+        let home = tempfile::tempdir().unwrap();
+        let (agent, ready) = a_run_ready_to_resume(home.path()).await;
+        let runs = ready.profile.runs_dir();
+        assert!(is_held(&runs, "run-1"));
+        let cancellation = RunCancellation::default();
+        cancellation.request("boss");
+        let mut held = Vec::new();
+        let run = ready.run_cancellable(&agent, cancellation, |_, _| {
+            held.push(is_held(&runs, "run-1"));
+        });
+        let run = tokio::time::timeout(Duration::from_secs(60), run).await;
+        assert_eq!(run.unwrap().unwrap().resumes.as_deref(), Some("run-1"));
+        assert!(
+            !held.is_empty() && held.iter().all(|held| *held),
+            "{held:?}"
+        );
+        assert!(!is_held(&runs, "run-1"));
+        agent.shutdown().await;
+    }
+
+    /// #4674: while the boss closes the issues a run left, a resume of it is refused and says why;
+    /// it starts once that is done, and then keeps the boss from closing them.
+    #[tokio::test]
+    async fn a_run_whose_issues_are_being_closed_isnt_resumed_until_that_is_done() {
+        let home = tempfile::tempdir().unwrap();
+        let (agent, ready) = a_run_ready_to_resume(home.path()).await;
+        let profile = ready.profile.clone();
+        let runs = profile.runs_dir();
+        assert!(ResumeHold::keep_out(&runs, "run-1").unwrap().is_none());
+        drop(ready);
+
+        let closing = ResumeHold::keep_out(&runs, "run-1").unwrap().unwrap();
+        let refused = start(&agent, &profile, "run-1", &Ask::default());
+        let why = format!("{:#}", refused.err().unwrap());
+        assert!(why.contains("are being closed now"), "{why}");
+        drop(closing);
+        assert!(start(&agent, &profile, "run-1", &Ask::default()).is_ok());
+        agent.shutdown().await;
     }
 
     /// Issue #4474: a resumed run's future stays near the size of what it takes by value, so

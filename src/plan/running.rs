@@ -322,7 +322,9 @@ pub async fn execute(
     on_update: impl FnMut(&str, &StepState),
 ) -> Result<crate::runs::RunRecord> {
     let ready = start(agent, profile, text)?;
-    Ok(on_heap(|| ready.run(agent, on_update)).await)
+    let run = Box::new(on_heap(|| ready.run(agent, on_update)).await);
+    on_heap(|| crate::tracker::close_what_ended(profile, &run)).await;
+    Ok(*run)
 }
 
 /// Runs `plan` with `agent`, reporting every state change to `on_update`, and

@@ -886,9 +886,101 @@ A work item you named with `track:` **keeps its state** whichever way the run en
 summary says why ([A work item you name](#a-work-item-you-name)).
 
 A run without claims counts as passed here once every step ended done. Nothing closes a work
-item or a Task after the run ends: `tracker sync` and the agent's periodic check, which close a
-run's GitHub issue once its sub-issues are closed, read GitHub only. Close what still waits in
-Azure Boards once its work merges.
+item or a Task as pull requests merge after the run ends: `tracker sync` and the agent's
+periodic check, which close a run's GitHub issue once its sub-issues are closed, read GitHub
+only. Close what still waits in Azure Boards once its work merges. A run that ended without
+finishing leaves its Tasks back to do, so it can be resumed, unless the work item it worked on
+is closed ([Closing what a stopped run left](#closing-what-a-stopped-run-left)).
+
+### Closing what a stopped run left
+
+A run that was cancelled or failed leaves its Tasks open, back to do, so it can be resumed
+(#4674). That is right while the work is still to do. When the work item the run worked on is
+closed, nobody will resume it, and Proofkin closes the Tasks the run made, by the rule a run
+tracked on GitHub follows ([A stopped run whose issue is
+closed](troubleshooting.md#a-stopped-run-whose-issue-is-closed)). It does so when:
+
+- the run was tracked with `track: ado:<organization>/<project>#N`, so work item N is the one
+  its plan names;
+- the run ended without finishing (cancelled or failed), and isn't being resumed: no run
+  resumes it, none is queued for it, and no automatic resume waits (a run that is being resumed
+  is left alone, and its resume takes its Tasks up again);
+- work item N is closed: its state is in the Completed category (Closed, Done) or the Removed
+  one. Resolved isn't closed, as the work isn't confirmed; a work item that is gone, or the
+  account can't read, counts as open.
+
+It holds in either order: N closed first and the run cancelled later (the look when the run
+ends finds N closed), or the run cancelled first and N closed later (each periodic tracker
+check, **Check now** and `proofkin tracker sync` look again). If N is reopened before the Tasks
+change, nothing closes.
+
+What it changes:
+
+- **Only the Tasks the run made**, and only those still open: in no Completed or Removed state.
+  A Task a person put under N, a Task of another run, a Task the run closed when its step
+  finished (also if a person reopened it) and every Task of a run saved before this release,
+  which kept no list of what it made, stay as they are.
+- **The state a Task of work that won't be done has**: the Removed state of the Task type where
+  its process has one (Agile and Scrum have). Where it has none (Basic, CMMI), the Task goes to
+  the state a Task closes to when it is done (*Done*, *Closed*), and the comment says that the
+  work wasn't done.
+- **Work item N keeps its state**, title and description: it was closed by people, for their
+  reasons. It gets one comment, naming the run, the state N is in and the Tasks set to a state:
+
+  ```text
+  ⏹️ Plan 136 (run `…`) ended without finishing, and this work item is Closed, so what it left won't be done. The Tasks it made that were still open are set to Removed. Task #413, Task #414.
+  ```
+
+  Where its process has no Removed state, it reads *… are set to Done, though their work
+  wasn't done: a Task has no state for that here.* The comment comes before the first change
+  and is posted once each time the run ends: a later look, a retry or a restart finds it and
+  posts no second one, and a Task a person reopens afterwards stays open.
+- **Resuming the run afterwards** takes each Task up again as its step runs: the Task goes
+  back to in progress, as it does for a Task that was never closed. N gets the resume's comment
+  and keeps its state. A Task it can't change, because the account may not edit work items, is
+  one of the run's tracking problems. While the resumed run goes on, nothing closes its Tasks
+  this way; when it ends unfinished with N still closed, it closes them again, with a comment
+  of its own.
+
+The web UI's feed says what happened (*run … ended without finishing and what it worked on is
+closed, so Task #413, Task #414 closed as work that won't be done*). If Azure DevOps refuses a
+change (the account lacks Work Items (Read & write), say), the feed says why once, and the
+next checks try again for up to 7 days, without a second comment. After that, the run's problems
+name the Tasks it left open: close them by hand. A Task whose state changed since the first try,
+as when a person reopened it, is left as it is. A Task that is gone or the account can't read
+is left as it is, and the run's problems say so; if N itself is gone or unreadable, its Tasks
+stay.
+
+How this differs from a run tracked on GitHub:
+
+- **The state.** GitHub closes issues *as not planned*. Azure Boards has that state only in
+  processes with a Removed state; without one, the Task goes to its Completed state and the
+  comment says the work wasn't done.
+- **What counts as closed.** GitHub: the issue is closed, however. Azure Boards: the state's
+  category is Completed or Removed, so a work item that is Resolved isn't closed.
+- **Only one work item.** A step names no work item of its own (`issue=` is GitHub's), so
+  only the `track:` work item decides; GitHub waits until every issue the run worked on is
+  closed.
+- **A run's own work item.** A run that made its own work item (a plan with no
+  `track: ado:…#N`) closes neither it nor its Tasks this way: they stay back to do. On GitHub
+  the run's own issue closes too, with its step issues.
+- **A work item the run didn't make is never closed**, as on GitHub: N, which a plan names, only
+  gets the comment.
+- **No board status.** GitHub moves a closed issue to *Done* on its Project board; there is no
+  separate board status for a work item to update.
+- **The comment has no hidden marker.** GitHub looks for one, by the account or a person who
+  can push. Azure Boards cleans a comment's HTML, so Proofkin looks for the comment's first
+  words in N's comments, and doesn't check who wrote it. If it can't read them all, it changes
+  nothing and tries again.
+- **The reads.** One query per project reads the states of up to 200 work items of all ended
+  runs, and one read per work item type says what their states mean, so a look asks Azure
+  DevOps no more for more runs. GitHub asks for all issues in one request per account.
+- **The account.** It is the one of the project's first connected repository, as for tracking
+  ([The account and its permissions](#the-account-and-its-permissions)).
+- **Deleted and unreadable look alike.** Azure DevOps doesn't say which: N missing means its
+  Tasks stay, and a Task missing is a note in the run's problems.
+- **Resume.** On both, each Task comes back as its step runs. GitHub also reopens the issue the
+  run was tracked on at once; Azure Boards leaves N's state alone.
 
 ### Linking pull requests to their Tasks
 
@@ -951,7 +1043,7 @@ permissions on the project's area path:
 
 | What Proofkin does | Permission | Token scope |
 | --- | --- | --- |
-| Read the project's work item types and their states (linking, and as each run starts), the work items a run made (a run that goes on after a restart, or resumes), the one a plan names with `track:`, and the one a plan is drafted for, with its discussion | View work items in this node | Work Items (Read) |
+| Read the project's work item types and their states (linking, and as each run starts), the work items a run made (a run that goes on after a restart, or resumes), the one a plan names with `track:` (also when a run ended, to see whether it is closed), and the one a plan is drafted for, with its discussion | View work items in this node | Work Items (Read) |
 | Make the run's work item and its Tasks, put the Tasks under it (or under the one a plan names), change their states and comment in their discussions | Edit work items in this node | Work Items (Read & write) |
 | On Azure Repos, link a pull request step's pull request to its Task, with the account of the pull request's repository ([Linking pull requests to their Tasks](#linking-pull-requests-to-their-tasks)) | Edit work items in this node | Work Items (Read & write) |
 

@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "TRACKER-CLOSED-WORK-SHARED-RESUME-RACE",
+      "area": "tracker",
+      "claim": "While the boss closes what an ended run made (#4674), a resume of another run tracked on those issues is refused too, from before the first change to the tracker until the last is saved: a later run that took a step issue over, and an earlier run that the ended one resumed. Once that is done they can be resumed.",
+      "tests": [
+        "lib::tracker::closed_work::a_resume_of_a_run_that_took_an_issue_over_doesnt_start_while_a_look_closes_it",
+        "lib::tracker::closed_work::a_second_resume_of_an_earlier_run_doesnt_start_while_a_look_closes_its_issues"
+      ]
+    }
+  ]
+}

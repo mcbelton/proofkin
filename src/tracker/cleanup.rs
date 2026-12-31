@@ -125,7 +125,7 @@ struct GoingOn {
 }
 
 /// What the plans still running work on: their runs and the runs they resume, and their
-/// issues, by [`place`].
+/// issues, by [`closed_work::at`].
 #[derive(Debug, Default)]
 pub(super) struct Busy {
     runs: BTreeSet<String>,
@@ -153,9 +153,9 @@ impl Busy {
                 .with_context(|| format!("reading {}", path.display()))?;
             busy.runs.insert(going.run_id);
             busy.runs.extend(going.resumes.map(|r| r.run));
-            for tracked in going.tracked.iter().filter(|t| !t.in_boards()) {
+            if let Some(tracked) = &going.tracked {
                 let issues = tracked.issue.iter().chain(tracked.steps.values());
-                busy.issues.extend(issues.filter_map(place));
+                busy.issues.extend(issues.filter_map(closed_work::at));
             }
         }
         busy.runs.remove("");
@@ -163,7 +163,12 @@ impl Busy {
     }
 
     pub(super) fn has(&self, issue: &IssueRef) -> bool {
-        place(issue).is_some_and(|at| self.issues.contains(&at))
+        closed_work::at(issue).is_some_and(|at| self.issues.contains(&at))
+    }
+
+    /// Whether run `id` goes on, or a run that resumes it does.
+    pub(super) fn is_going(&self, id: &str) -> bool {
+        self.runs.contains(id)
     }
 }
 
