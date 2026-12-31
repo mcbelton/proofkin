@@ -36,7 +36,7 @@ const MAX_PAGES: usize = 20;
 /// The most issues read of what one pull request closed.
 const MAX_ISSUES: u64 = 25;
 
-const REPO_QUERY: &str = "query ReleaseRepo($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { nameWithOwner defaultBranchRef { name } latestRelease { tagName tagCommit { oid committedDate } } } }";
+const REPO_QUERY: &str = "query ReleaseRepo($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id nameWithOwner defaultBranchRef { name } latestRelease { tagName tagCommit { oid committedDate } } } }";
 
 /// A tag's commit, through up to two annotated tags.
 const TAG_QUERY: &str = "query ReleaseTag($owner: String!, $name: String!, $ref: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: $ref) { target { oid ... on Commit { committedDate } ... on Tag { target { oid ... on Commit { committedDate } ... on Tag { target { oid ... on Commit { committedDate } } } } } } } } }";
@@ -48,6 +48,8 @@ const PULLS_QUERY: &str = "query MergedPulls($owner: String!, $name: String!, $b
 pub(crate) struct Signals {
     pub urgent: bool,
     pub completed_set: bool,
+    /// GitHub's GraphQL id of the repository.
+    pub node: Option<String>,
 }
 
 impl Signals {
@@ -205,7 +207,8 @@ pub(crate) async fn batch(
             (tag.to_owned(), commit)
         }
     };
-    let (pulls, notes, signals) = merged_since(api, owner, name, &branch, &commit).await?;
+    let (pulls, notes, mut signals) = merged_since(api, owner, name, &branch, &commit).await?;
+    signals.node = repository["id"].as_str().map(str::to_owned);
     let notes = ReleaseNotes {
         repo,
         branch,

@@ -1423,6 +1423,12 @@ impl Workspace {
         if lower.contains("://") {
             return Some("shell commands may not access URLs".into());
         }
+        if allows_protected_release(&lower) {
+            return Some(
+                "only a boss's owner may allow releases of a protected repository, not a model"
+                    .into(),
+            );
+        }
         let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
         // Each word with where it starts in the text, a slice of it.
         let spans: Vec<(usize, &str)> = text
@@ -1762,6 +1768,46 @@ fn same_file(named: &str, file: &str) -> bool {
     } else {
         named == file
     }
+}
+
+/// Whether a command (in lower case) allows releases of a protected repository (#4742), which
+/// only the boss's owner may, in a terminal of their own. It must name the program too, so that
+/// a search or a commit message with the option's words still runs, and one with the whole
+/// command does too when it runs nothing else ([`only_quotes`]).
+/// [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan doesn't see. `bridge/index.mjs` has
+/// the same check.
+fn allows_protected_release(lower: &str) -> bool {
+    if only_quotes(lower) {
+        return false;
+    }
+    let said = lower.replace(['\'', '"', '`', '^', '\\'], "");
+    let words: Vec<&str> = said
+        .split(|c: char| c.is_whitespace() || ";|&()<>,={}".contains(c))
+        .collect();
+    let word = |wanted: &str| words.contains(&wanted);
+    // By its end: a path before the program's name lost its backslashes above.
+    let program = |name: &str| {
+        words
+            .iter()
+            .any(|w| w.strip_suffix(".exe").unwrap_or(w).ends_with(name))
+    };
+    said.contains("allow-protected")
+        && word("release")
+        && word("auto")
+        && (program("proofkin") || (program("cargo") && word("run")))
+}
+
+/// Whether a command (in lower case) is one search or one commit, which only names a command in
+/// its words: no character in it could start another one.
+fn only_quotes(lower: &str) -> bool {
+    let mut words = lower.split_whitespace();
+    let program = words.next().map(|w| w.strip_suffix(".exe").unwrap_or(w));
+    let quotes = match program {
+        Some("rg" | "grep") => true,
+        Some("git") => words.next() == Some("commit"),
+        _ => false,
+    };
+    quotes && !lower.contains([';', '|', '&', '`', '$', '(', ')', '<', '>', '\n', '\r'])
 }
 
 /// Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or
@@ -2328,7 +2374,25 @@ pub(crate) mod tests {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
         let secret = outside.path().join("secret.txt");
+        for ok in [
+            "git grep -n allow-protected src",
+            "rg -n \"release auto on --allow-protected\" docs",
+            "git commit -m \"docs: explain release auto on --allow-protected\"",
+            "rg -n \"proofkin release auto on --allow-protected\" docs",
+            "git commit -m \"docs: explain proofkin release auto on --allow-protected\"",
+        ] {
+            assert_eq!(w.check_command(ok), None, "{ok} should run");
+        }
         for bad in [
+            "proofkin release auto on --repo app --allow-protected".to_owned(),
+            r"target\debug\proofkin.exe release auto on --allow-protected".to_owned(),
+            "script -c \"cargo run -- release auto on --allow-protected\" /dev/null".to_owned(),
+            "PROOFKIN Release 'auto' on --allow\"-prot\"ected".to_owned(),
+            "proofkin rel^ease auto on --allow`-protected".to_owned(),
+            "rg x; proofkin release auto on --allow-protected".to_owned(),
+            "rg \"$(proofkin release auto on --allow-protected)\" docs".to_owned(),
+            "git commit -m x\nproofkin release auto on --allow-protected".to_owned(),
+            "git -c alias.x='!proofkin release auto on --allow-protected' x".to_owned(),
             "curl https://example.com".to_owned(),
             "Invoke-WebRequest -Uri http://10.0.0.1/x".to_owned(),
             format!("Get-Content {}", secret.display()),

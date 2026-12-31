@@ -954,6 +954,21 @@ each job does to stay short (issue #1120):
   `changes` job that fails gets the full CI. When
   `ci_fast_path::every_test_that_reads_the_repositorys_skills…` fails, add the test it names to
   the list in both workflows.
+- **A fast path for a version bump** (#4838). A release's version bump changes two lines, the
+  package's own `version` in `Cargo.toml` and in `Cargo.lock`, and main runs all the tests on
+  its merge commit before the tag anyway. So `scripts/ci_version_bump.py`, which the `changes`
+  jobs of `ci.yml` and `windows.yml` both run, reads the diff of the merge commit under test
+  from its base: all that the merge changes in `main`, not the last commit alone. They run the
+  base's copy of the script, so a pull request that edits it isn't judged by its own. If the
+  diff is this package's own version line in each of the two files, a pull
+  request into `main` skips the tests on both systems, the image and the latency check.
+  `fmt-clippy` still runs, so a lock file that doesn't match fails. The required checks, `test`
+  and, with the `windows` label, `test-windows`, still run: they pass when `fmt-clippy` passed
+  and the build and the test parts were skipped, and their summary says that main runs the
+  skipped jobs. One more changed line in either file, such as a dependency's version, another
+  file, a diff that can't be read, another base branch, or a `changes` job that fails gets the
+  full CI. A push to `main` always runs everything, and the tag waits for it
+  ([Releases](releases.md#the-checks-on-the-merge-commit)).
 - **A build cache.** Every job that installs Rust restores the compiled dependencies with
   [Swatinem/rust-cache](https://github.com/Swatinem/rust-cache), keyed by `Cargo.lock` and
   the toolchain. Runs on `main` save it; pull requests only restore it, so the dependencies
@@ -984,7 +999,8 @@ each job does to stay short (issue #1120):
   first as on Windows, or by count without times. The required `test` job checks the claims
   once against all three JUnit files, publishes `evidence-report` and saves the timings
   on success on `main`. A missing file, a missing or repeated test compared with the build's
-  list, or a failed, cancelled or skipped job fails the check. On pull
+  list, or a failed, cancelled or skipped job fails the check, except for the jobs that the
+  fast paths for skills and for a version bump skip. On pull
   requests and batch branches `wait-for-test` keeps a check running until `test` appears.
   The first attempt's run summary shows **Linux evidence** time from the build job's
   first step through the claims report, including transfers and waiting for runners.
@@ -1020,7 +1036,8 @@ each job does to stay short (issue #1120):
 - **The image only when it can change.** The `image` job builds and smoke-tests the container
   on `main` and on pull requests that change the `Dockerfile`, `.dockerignore`, `deploy/`,
   `scripts/image-smoke.sh`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/`, `vendor/` or
-  `ci.yml`; for other pull requests it shows as skipped. It builds with buildx and keeps its
+  `ci.yml`; for other pull requests, and for a version bump alone (#4838), it shows as
+  skipped. It builds with buildx and keeps its
   layers in GitHub Actions' cache, and the Dockerfile builds the dependencies in a layer of
   their own, so they compile again only when the manifest or lock file changes.
 - **The strict latency gate in a job of its own** (#2324). The `latency` job runs the chat
@@ -1083,7 +1100,8 @@ each job does to stay short (issue #1120):
   whatever the build, the parts and `fmt-clippy` ended with, and passes only when all of them
   passed. It fails naming any test that failed in any part, and when a part left
   no results or a job it needs failed, was cancelled or was skipped, so it is never skipped
-  for a part that didn't finish. It runs on pushes to
+  for a part that didn't finish. Only the fast paths for skills and for a version bump let it
+  pass with the build and the parts skipped. It runs on pushes to
   `main`, on the merge queue's `proofkin/queue/**` batch branches, nightly, by hand, and on
   pull requests labeled `windows`. `report-failure` and `close-failure-issue` follow it, and
   the boss waits for every part and then for `test-windows` before it merges a pull request
@@ -2398,6 +2416,9 @@ pull requests, workers that can't build, slow builds and plan check messages, st
 | `the agent's runtime stalled: its heartbeat hasn't moved for 30 s of awake time, since 2026-12-04 15:20:37` | The agent ran none of its tasks for that long (30 s, sometimes a few more) since that local time, so its peers, plans and web UI got no answer from it ([#855](https://github.com/mcbelton/proofkin/issues/855)). Time in standby doesn't count. It says so once per stall, on its standard error: in its terminal, in `service.log` in the profile folder for a [sign-in service](internet-p2p.md#running-an-agent-unattended), or in `agent.log` in a digital worker's profile folder. Give it a few minutes to say it recovered (next row). If it doesn't, [get a stack](#getting-a-stack-from-a-hung-agent) before you restart it, since a restart loses where it's stuck. Then stop it: Ctrl+C may not work while it's stalled, so close its terminal, or choose **End task** on its `proofkin.exe` in Task Manager (a sign-in service starts it again, and so does the owner's agent that runs a digital worker, after 5 s). Report the stall with the stacks and the lines around the message. |
 | `the agent's runtime recovered: the stall lasted 1 min 36 s of awake time` | The agent runs its tasks again after the stall above; nothing needs restarting. A stall is still a bug: report it with both lines, and if it happens again, [get a stack](#getting-a-stack-from-a-hung-agent) while it lasts. |
 | `the owner's agent closed this digital worker's input 30 s ago, and it hasn't stopped since: ending it` | In a digital worker's `agent.log`: its owner's agent stopped or ended, and the worker was stuck while it stopped, so it ended itself rather than run on without its owner ([Run by its owner](accounts-and-profiles.md#digital-workers)). Its owner's agent starts it again when it next starts, if it starts with it. If this keeps happening, report it with the lines before it. |
+| `the stop of digital worker <name> gave up on its process` (or `its profile's lock`), and `'<name>' can't start again yet` | The worker's process, or another that uses its profile, didn't end in time ([Run by its owner](accounts-and-profiles.md#digital-workers)). The worker doesn't start while its profile may still be in use, so two copies never share it. Try again in a moment. If it still fails, find the worker's `proofkin` process: in Task Manager, under **Details**, the one whose command line (add the **Command line** column) has `--name <name>`. End that one, then start the worker. Don't go by `agent.pid` in the worker's profile folder alone: it tells of the last process that ran the worker, and once that has ended, its `pid` may be another program's. It is still the worker's only if its command line names the worker and it started at `started` (in seconds since 1970, UTC). |
+| `digital worker <name> went offline 60 s ago, and its stop gave up on its connection: ending it` | In a digital worker's `agent.log`: its work was done, but its stop was stuck on what the message names (`its tasks`, `its connection` or `its process`), so it ended itself. Take it **Online** to start it again. If this keeps happening, report it with the lines before it. |
+| A new digital worker runs, but never gets online for its owner | Before the fix for [#4663](https://github.com/mcbelton/proofkin/issues/4663), a worker created while its owner's agent listed its workers could get two keys: its owner allowlisted one, and it ran under the other. Its endpoint ID in its `agent.log` then isn't the one on its owner's allowlist. Update Proofkin, then stop the worker, delete it and create it again. |
 | `export ordinal too large` when linking `iroh` (Windows GNU) | Keep the `[patch.crates-io]` entry for `vendor/iroh` in `Cargo.toml` (see [vendor/iroh/VENDORED.md](../vendor/iroh/VENDORED.md)). |
 
 ### Getting a stack from a hung agent

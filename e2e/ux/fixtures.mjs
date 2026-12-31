@@ -74,3 +74,96 @@ export const test = base.extend({
 });
 
 export { expect };
+
+/** A plan whose card has every kind of line (#4825), for the UX check: `draft-release-rule` fans
+ * out into three steps that `publish-release` waits for again, which names the first too (its
+ * other steps imply that, so it has no line); one step has nothing to do with the rest; and some
+ * are done, one runs and some haven't started. The seed's running plan has no step on its own.
+ * Each step: [name, status, peer:folder, the steps it waits for]. */
+export const CARD_PLAN = {
+  id: 48250,
+  steps: [
+    ["draft-release-rule", "done", "builder-one:app"],
+    ["check-release-dates", "done", "builder-two:web", "draft-release-rule"],
+    ["write-release-notes", "running", "builder-one:app", "draft-release-rule"],
+    ["update-upgrade-guide", "waiting", "review-bot-3:app", "draft-release-rule"],
+    ["publish-release", "waiting", "builder-two:web",
+      "check-release-dates", "write-release-notes", "update-upgrade-guide", "draft-release-rule"],
+    ["refresh-team-page", "waiting", "builder-two:web"],
+  ],
+  /** The steps in the order the card has them, each with what a narrow card says it waits for. */
+  listed: [
+    ["draft-release-rule", null],
+    ["refresh-team-page", null],
+    ["check-release-dates", "after draft-release-rule"],
+    ["write-release-notes", "after draft-release-rule"],
+    ["update-upgrade-guide", "after draft-release-rule"],
+    ["publish-release", "after check-release-dates, write-release-notes and update-upgrade-guide"],
+  ],
+};
+
+/** CARD_PLAN's tasks, as GET /api/state lists them. */
+function cardPlanTasks(now) {
+  const { id: plan, steps } = CARD_PLAN;
+  return steps.map(([step, status, target, ...after], i) => ({
+    id: plan * 100 + i, plan, step, status, target, after, provider: "copilot",
+    title: `${step.replaceAll("-", " ")} for release 2.4`,
+    prompt: `Do ${step.replaceAll("-", " ")} for release 2.4.`,
+    started_ms: now - (30 - i) * 60e3,
+    ...(status === "done" ? { finished_ms: now - (20 - i) * 60e3 } : {}),
+    ...(status === "running" ? { progress: { phase: "running", text: "Reading what changed since 2.3" } } : {}),
+  }));
+}
+
+/** Adds `tasks` to those `page` reads of its agent from its next load on. What the page reads later
+ * is only what changed, which leaves them as they are. */
+export async function serveTasks(page, tasks) {
+  await page.route((url) => url.pathname === "/api/state", async (route) => {
+    const response = await route.fetch();
+    if (response.status() !== 200) return route.fulfill({ response });
+    const json = await response.json();
+    if (json.full === false) return route.fulfill({ response, json });
+    for (const list of ["tasks", "items"]) if (Array.isArray(json[list])) json[list] = [...json[list], ...tasks];
+    return route.fulfill({ response, json });
+  });
+}
+
+/** Adds CARD_PLAN to the tasks `page` reads of its agent, and loads the page again, as it is open
+ * already. */
+export async function serveCardPlan(page) {
+  await serveTasks(page, cardPlanTasks(Date.now()));
+  await page.reload();
+  await expect(page.locator("#me-name")).toHaveText("boss");
+}
+
+/** The failures of the plan's card `root` in the form its width asks for (#4825), run in the page
+ * (page.evaluate) like checks.mjs: a wide card draws its lines and says no step's words; a narrow
+ * one lists its steps one under the other, each with the words, draws nothing and has nothing
+ * past its side. */
+export function planCardForm({ root }) {
+  const found = [];
+  const fail = (element, measurement) => found.push({ check: "plan-card", element, measurement });
+  const graph = document.querySelector(root)?.querySelector(".plan-graph");
+  if (!graph) return [{ check: "plan-card", element: `${root} .plan-graph`, measurement: "isn't on the page" }];
+  const list = getComputedStyle(graph).flexDirection === "column";
+  const lines = graph.querySelectorAll("svg.plan-lines path").length;
+  if (list && lines) fail("svg.plan-lines", `${lines} paths in a list`);
+  if (!list && !lines) fail("svg.plan-lines", "no line between its steps");
+  if (list && graph.scrollWidth > graph.clientWidth) {
+    fail("ol.plan-graph", `its steps are ${graph.scrollWidth} px wide in ${graph.clientWidth} px`);
+  }
+  let above = null;
+  for (const chip of graph.querySelectorAll(".step-chip")) {
+    const name = `step ${chip.querySelector(".mono").textContent}`;
+    const after = chip.getAttribute("data-after");
+    const { content } = getComputedStyle(chip, "::after");
+    const says = content !== "none" && content !== "normal";
+    if (says !== (list && after !== null)) fail(name, `${says ? "shows" : "doesn't show"} what it waits for`);
+    const box = chip.getBoundingClientRect();
+    if (list && above && (box.top < above.bottom || Math.abs(box.left - above.left) > 1)) {
+      fail(name, "isn't under the step before it");
+    }
+    above = box;
+  }
+  return found;
+}

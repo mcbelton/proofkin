@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use proofkin::profile::test_keyring;
 use proofkin::service::check_identity;
@@ -155,6 +156,43 @@ fn an_agent_started_with_its_default_home_named_keeps_the_endpoint_id_it_has_wit
     test_keyring::set(&service, "boss/identity", &hex(&key));
     set_home(Some(&other));
     assert_eq!(start_agent("boss").unwrap(), key.public());
+}
+
+/// A key under an older service is copied to the current one only under the lock that a deletion
+/// holds: a copy made after it would give the key to the next digital worker of that name.
+#[test]
+fn a_key_under_an_older_service_isnt_copied_while_its_profile_is_deleted() {
+    let (_env, _user, default_home) = test_env();
+    let mut worker = Profile::open("helper").unwrap();
+    worker.config.owner = Some("boss".into());
+    worker.save().unwrap();
+    let key = hex(&SecretKey::generate());
+    test_keyring::set("p2pagents", "helper/identity", &key);
+    let copied = || test_keyring::get("proofkin", "helper/identity");
+
+    // As a deletion in another process does.
+    let lock = default_home.join("profiles").join(".helper.identity.lock");
+    std::fs::write(&lock, "").unwrap();
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(|| worker.identity());
+        std::thread::sleep(Duration::from_millis(500));
+        let early = copied();
+        test_keyring::clear();
+        std::fs::remove_dir_all(&worker.dir).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let asked = asked.join().unwrap();
+        assert_eq!(early, None, "copied without the lock");
+        let refused = asked.unwrap_err().to_string();
+        assert_eq!(refused, "digital worker 'helper' was deleted");
+    });
+    assert_eq!(copied(), None, "the deleted key is back");
+
+    // Without its settings, only its key says that a profile exists: asking that copies nothing.
+    test_keyring::set("p2pagents", "helper/identity", &key);
+    assert!(worker.exists().unwrap());
+    assert_eq!(copied(), None, "copied without the lock");
+    assert_eq!(hex(&worker.identity().unwrap()), key);
+    assert_eq!(copied(), Some(key));
 }
 
 #[test]

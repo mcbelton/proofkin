@@ -586,6 +586,45 @@ owner turns the flow on for that repository
 - Each decision, an approval or a refusal, goes in the audit log with its reason, and an
   approval says that the policy gave it and no person did.
 
+## Releasing a protected repository
+
+([#4742](https://github.com/mcbelton/proofkin/issues/4742).) Releases of a protected
+repository such as `mcbelton/proofkin` are refused by default. The owner can lift the refusal
+for one linked repository on one boss, as
+[Releases](releases.md#releasing-a-protected-repository) describes.
+
+- **Only the owner can allow it through Proofkin:** by typing the repository's name at a
+  terminal, or from their own session in the web UI. None of these can: a peer's message, a
+  plan's text, a model's tools and its sandboxed shell, a
+  [lead session](lead-sessions.md), a pull request, and the agent's bare link or another
+  person's session. Nor can those change its trigger or workflows, only turn its releases off.
+  `release auto` (except `off`), `release publish`, and `runs resume` or `pr retry` of a stopped
+  bump refuse for a protected repository in a shell that Proofkin marks as a model's or a check's.
+- **Code that runs unsandboxed as you isn't kept out.** A step's checks (its tests and
+  `build.rs` too), local MCP servers and other agents on the machine run with your rights. Such
+  code can read the agent's web UI link and make a session from it, remove the mark from its
+  shell, write the profile's files, or use your GitHub sign-in without Proofkin at all. No check
+  in Proofkin can prevent that. If a boss may release a protected repository:
+  - run no steps, local MCP servers or other agents as its user on its machine: give the work to
+    workers elsewhere, and keep the profile and that GitHub account on the boss alone; or
+  - run your checks in a sandbox or as another user that can't read your home folder. Proofkin
+    sandboxes only the `hooks` check by itself.
+- **It needs a role.** The GitHub account the profile uses for the repository must have the
+  `admin` or `maintain` role on it. This is asked again after you confirm, at each look while
+  the bump is under way, and right before each tag and publication.
+- **It is kept by repository id, host and name, on that boss only.** A renamed repository, or
+  another one that took its name, doesn't inherit it, and no other boss gets it. Every boss
+  knows `mcbelton/proofkin` by its GitHub id, and one that allowed a repository once keeps its
+  id, so both stay protected under a new name.
+- **It is read again before each write** of a release. Turning it off takes effect at once,
+  and a running release stops before its next write. A request already on its way to GitHub
+  still arrives.
+- **The audit log records** who allowed it and who took it back, and when. The first time a
+  release uses a permission the log has no entry for, such as one written into the profile's
+  file, it adds an entry that says so. While the log can't be written, nobody can allow it, and
+  a release doesn't use a permission without an entry.
+- The flow's other gates are unchanged.
+
 ## Privacy
 
 - **What is kept, where, for how long and who can read it.** The data-handling tables:

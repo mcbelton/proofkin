@@ -2218,6 +2218,13 @@ impl Agent {
             .any(|peer| peer.name == name && peer.confirms_stops)
     }
 
+    /// Whether a peer named `name` is connected, without waiting: None while the peers are
+    /// locked, as what holds them may be stuck.
+    pub(crate) fn connected_now(&self, name: &str) -> Option<bool> {
+        let peers = self.inner.peers.try_lock().ok()?;
+        Some(peers.values().any(|peer| peer.name == name))
+    }
+
     #[cfg(test)]
     pub(crate) fn with_peers_locked(&self, work: impl FnOnce()) {
         let _peers = self.inner.peers.lock().unwrap();
@@ -2977,6 +2984,27 @@ impl Agent {
             peer.close.notify_one();
         }
         self.inner.endpoint.close().await;
+    }
+
+    /// Says, when called, what a stop of this agent that doesn't end still waits for. It takes
+    /// no lock that is held, as what is stuck may hold it, and doesn't keep the agent: its
+    /// model programs end only once nothing does, and the process waits for their output.
+    pub(crate) fn stops_on(&self) -> impl Fn() -> &'static str + Send + 'static {
+        let inner = Arc::downgrade(&self.inner);
+        move || {
+            let Some(inner) = inner.upgrade() else {
+                return "its process";
+            };
+            let tasks = inner.served.try_lock();
+            if tasks.is_ok_and(|served| !served.running.is_empty()) {
+                return "its tasks";
+            }
+            let peers = inner.peers.try_lock();
+            if peers.is_ok_and(|peers| !peers.is_empty()) {
+                return "its connection";
+            }
+            "its process"
+        }
     }
 }
 

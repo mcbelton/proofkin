@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "WORKERS-STOP-LIMITS-HOLD-4663",
+      "area": "digital workers",
+      "claim": "The limits of a digital worker's stop hold whatever is stuck. A stop during a start that is stuck, such as on opening the worker's log, gives up in time, and the worker doesn't start once that goes on. A start that fails leaves the start again that was due. A worker that goes offline has a limit even when no thread can start for it. A program that ends processes, such as taskkill, is ended itself when it takes too long (issue #4663).",
+      "tests": [
+        "lib::workers::a_stop_during_a_start_that_is_stuck_gives_up_in_time_and_the_worker_never_starts",
+        "lib::workers::a_start_that_fails_leaves_the_start_again_that_was_due",
+        "lib::workers::a_digital_worker_going_offline_has_a_limit_even_without_a_thread_for_it",
+        "lib::evidence::a_program_that_doesnt_end_in_time_is_ended"
+      ]
+    },
+    {
+      "id": "WORKERS-STOP-ITS-OWN-RUN-4663",
+      "area": "digital workers",
+      "claim": "A stop of a digital worker is about the run it was asked to stop. It doesn't take the profile lock of the next run for that of its own, and tells no failure of the next run. Once a run is over, its input is let go of, though a process holds it open, full and unread. A replacement that an upgrade started, but that hasn't taken the worker's profile yet, ends without running the worker once the worker is stopped. A process that ended but isn't reaped yet doesn't count as running the worker (issue #4663).",
+      "tests": [
+        "lib::workers::a_stop_doesnt_take_the_lock_of_the_next_run_for_that_of_the_one_it_stopped",
+        "lib::workers::a_run_that_is_over_lets_go_of_input_that_is_full_and_held_open",
+        "workers::a_replacement_whose_worker_is_stopped_before_it_takes_over_never_runs_it",
+        "lib::profile::a_process_that_ended_doesnt_count_as_running_before_it_is_reaped"
+      ]
+    },
+    {
+      "id": "PROFILE-IDENTITY-LOCK-KEPT-4663",
+      "area": "digital workers",
+      "claim": "The lock under which a profile's identity is created or deleted is kept for as long as that takes, so nobody takes it over from a holder that still works, such as one that waits for the OS credential store (issue #4663).",
+      "tests": [
+        "lib::profile::an_identity_that_takes_long_to_create_keeps_its_lock"
+      ]
+    },
+    {
+      "id": "WORKERS-TEST-ENDINGS-NAMED-4663",
+      "area": "digital workers",
+      "claim": "When an ending of a digital workers' test never comes, its failure names whose it was and the call it waited for, even when the web UI that has what the stops said is gone: then it says that those are unknown, and why (issue #4663).",
+      "tests": [
+        "workers::an_ending_held_open_is_named_though_the_web_ui_is_gone"
+      ]
+    }
+  ]
+}

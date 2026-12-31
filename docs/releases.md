@@ -8,9 +8,11 @@ the release and verifies it before upgrading. A hold appears in **Needs you**.
 The flow expects an existing `vX.Y.Z` release, a Rust package with `Cargo.toml` and
 `Cargo.lock`, and [Proofkin's release workflow and assets](#publish). Only a release
 build of the boss can [deploy](#deploy) itself. **`mcbelton/proofkin` is protected**:
-neither automatic releases nor `proofkin release publish` can publish to it.
+neither automatic releases nor `proofkin release publish` can publish to it, unless its
+owner [allows it](#releasing-a-protected-repository) on one boss.
 
 - [Turning it on](#turning-it-on)
+- [Releasing a protected repository](#releasing-a-protected-repository)
 - [When a release starts](#when-a-release-starts)
 - [The bump and its sign-off policy](#the-bump-and-its-sign-off-policy)
 - [The checks on the merge commit](#the-checks-on-the-merge-commit)
@@ -33,6 +35,7 @@ per-repository settings, so they survive a restart of the agent. There are three
 
 ```text
 proofkin release auto [on|off|show] --repo <REPO> --profile <PROFILE>
+    [--allow-protected]
     [--after <N> | --after-set | --urgent | --schedule <WHEN>]
     [--workflow <NAME> ... | --branch-protection]
     [--json]
@@ -42,6 +45,7 @@ proofkin release auto [on|off|show] --repo <REPO> --profile <PROFILE>
 | --- | --- |
 | `on`, `off`, `show` | Turn the flow on or off, or only show its settings. With none of them and no other option, it shows the settings. |
 | `--repo REPO` | The repository: its linked folder's name, or `owner/repo`. |
+| `--allow-protected` | With `on`: allow releases of a [protected repository](#releasing-a-protected-repository) such as `mcbelton/proofkin`, for this repository on this boss. Needs the `admin` or `maintain` role. `off` removes it. |
 | `--after N` | Start a release after N merged items. |
 | `--after-set` | Start a release after a completed set of items. This is the default trigger. |
 | `--urgent` | Start a release at the next look, within about five minutes, when a P0 or P1 item has merged. |
@@ -79,13 +83,94 @@ Use the command or the signed-in web API to change it:
 {
   "enabled": false,
   "trigger": "after-set",
-  "workflows": []
+  "workflows": [],
+  "protected": false,
+  "protected_allowed": false,
+  "protected_by": null,
+  "protected_at": null
 }
 ```
 
 `trigger` is `"after-set"`, `"urgent"`, `{"after": 5}` or `{"schedule": "daily 09:00"}`. An
 empty `workflows` means the branch's protection. `PUT` takes a partial update, so it can send
-only the fields to change, and it refuses an invalid one, saying why, and saves nothing.
+only the fields to change, and it refuses an invalid one, saying why, and saves nothing. The
+`protected` fields are answers only: `PUT` takes `allow_protected` instead
+([below](#releasing-a-protected-repository)).
+
+## Releasing a protected repository
+
+([#4742](https://github.com/mcbelton/proofkin/issues/4742).) The boss refuses to release a
+protected repository, such as `mcbelton/proofkin`, unless its owner allowed it. Automatic
+releases, `proofkin release publish` and a develop session's lead all go through the same
+check, and refuse with `releases of mcbelton/proofkin are protected`. You can lift the refusal
+for **one linked repository on one boss**. That boss then **tags** the merge commit of each
+version bump, **publishes** the release and **deploys** it by upgrading itself.
+
+**At a terminal:**
+
+```powershell
+proofkin release auto on --repo mcbelton/proofkin --allow-protected --profile boss
+```
+
+The command checks that the repository is linked, then asks GitHub whether the account the
+profile uses there has the **admin** or **maintain** role. A failed or unclear answer
+refuses. Then you type the repository's name to confirm. Without a terminal the command
+refuses, and no option skips the question. `on` without `--allow-protected` refuses a
+protected repository.
+
+**In the web UI:** in **Settings → GitHub and the tracker → Automatic releases**, choose
+**Edit releases** for the repository and check **Let the boss release this protected
+repository**, which checks **Enable automatic releases** too. **Save release settings** asks
+you to confirm, then the boss checks the account's role as the command does. Clearing either
+box turns both off.
+
+**In the web API:** send `{"enabled": true, "allow_protected": true}` to the `PUT` route
+[above](#turning-it-on).
+
+**Only you can allow it through Proofkin:** at a terminal, or from your own signed-in web
+session, on this computer or with your own GitHub account. The same goes for any other change to
+a protected repository's release settings, such as its trigger or workflows, except turning its
+releases off. The agent's bare link and another person's session get a 403. The command,
+`release publish` of a protected repository, and `runs resume` or `pr retry` of its stopped bump
+refuse in the shell of a model or of a check that Proofkin runs. Code that runs unsandboxed as your
+user, such as a step's checks, a local MCP server or another agent, isn't kept out:
+[Trust](trust.md#releasing-a-protected-repository) says why, and what to do about it.
+
+- **What is kept.** The permission is kept in the profile for the id GitHub gives the
+  repository, its host and its name. Another repository never gets it by taking the name. An
+  old name or alias of a protected repository can't be allowed: link the repository by the name
+  GitHub gives it. After it is renamed, link it by its new name (`proofkin repo link`) and allow
+  it there. Every boss knows `mcbelton/proofkin` by its GitHub id, so it stays protected under
+  any name. The boss also keeps the id of each repository it allowed once, which stays protected
+  in the same way, also after you turn its releases off. The settings don't show an alias or a
+  new name as `protected`, because showing them doesn't ask GitHub: its release holds before the
+  bump starts instead.
+- **Who allowed it.** The form, `proofkin release auto` and the web API's `protected_allowed`,
+  `protected_by` and `protected_at` (Unix time in milliseconds) show whether it is allowed,
+  who allowed it and when. Allowing it and removing it go in the
+  [audit log](commands.md#audit-log), with who did, and so does the first use of a permission
+  that the log has no entry for. If the log can't be written, nothing can be allowed and a
+  permission without an entry isn't used; removing one still works. It isn't in the settings
+  history, so restoring earlier
+  settings never brings it back.
+- **Checked before each write.** The boss reads the permission again before each write of a
+  release: opening the bump, bringing its branch up to date, merging it, alone or in a batch,
+  tagging, publishing and deploying. The bump never joins GitHub's own merge queue, which would
+  merge it even after you took the permission back: where the branch needs that queue, merge the
+  bump yourself. A resumed bump plan is checked too, and its sign-offs are always yours. Each time
+  the boss looks at a bump under way, and right before each tag and each publication, it also
+  asks GitHub again for the repository's id and name, and for the account's role, and checks that
+  the profile still uses the account the release began with. If the account
+  lost its role before the tag, the release waits and looks again by itself. If a check refuses
+  at a later stage, fix the cause, then turn the releases off and allow them again.
+- **Turning it off.** `proofkin release auto off`, the form, or `"allow_protected": false`
+  removes the permission and turns the flow off at once. Turning it on again needs a new
+  confirmation. A running release stops before its next write, and
+  [its card](#the-release-card) says what was already done. A pull request step that a worker
+  already runs isn't cancelled, but the boss doesn't merge its pull request. If you allow it
+  again, the release goes on from its stage.
+- **The other gates stay.** The flow's checks, holds and sign-off policy are the same as for
+  any repository.
 
 ## When a release starts
 
@@ -131,6 +216,14 @@ request, wait for the hold, then turn automatic releases off and back on. The au
 records it, and the flow waits for its trigger again.
 
 ## The checks on the merge commit
+
+In Proofkin's own repository, the bump's pull request skips CI's long jobs (#4838): the tests
+on Linux and Windows, the image and the latency check. `scripts/ci_version_bump.py` tells both
+workflows that its whole diff is the package's own version line in `Cargo.toml` and in
+`Cargo.lock`. `fmt-clippy` still runs, and the required checks pass on its result, saying that
+main runs the skipped jobs. Main runs everything on the merge commit, and the tag waits for it.
+[How long CI takes](troubleshooting.md#how-long-ci-takes) has the rule. Another repository's
+CI runs what its own workflows say.
 
 When the bump's pull request has merged, the boss waits for the default branch's required
 workflows (the ones `--workflow` names, else those the branch's protection requires) to
@@ -187,6 +280,11 @@ upgrade them follow it when idle. The release does not wait for each peer.
 stage and how long it has been there. A **Needs you** item opens the card and shows the
 hold reason, including when the boss can't sign in to GitHub. **Bump plan** opens the plan or its saved run. After deployment, the card
 returns to waiting for the next trigger once Latest catches up.
+
+A [protected release](#releasing-a-protected-repository) that you turned off midway keeps its
+card, which says that you took the permission back and what was already done, such as the tag
+it made. It waits for nothing from you, so it isn't in **Needs you**, and Settings doesn't
+list its repository as on.
 
 ## After a restart
 

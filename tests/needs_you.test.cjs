@@ -10,7 +10,8 @@
 //   isn't listed twice, and what failed, timed out,
 //   lost contact, ended, or was done elsewhere, ignored or snoozed isn't listed; sign-offs and
 //   merges first, then questions, then grading, each oldest first;
-// - `releases`: stage clocks and holds on live release cards, and their Needs you links;
+// - `releases`: stage clocks and holds on live release cards, and their Needs you links; one its
+//   owner stopped (#4742) keeps its card but needs no one;
 // - `strip`: it is headed "N need you" and each row says what, where, why and since when, with
 //   the Needs you chip only and no dismiss; past five the rest fold under "N more"; its status
 //   line says what entered and left it; a row stays until it is resolved, and the strip hides
@@ -306,6 +307,13 @@ const sections = {
     sandbox.openRun = (id) => shown.push(["run", id]);
     document.activeElement.click();
     assert.deepEqual(shown.pop(), ["run", "run-42"], "a plan no longer in Tasks opens its evidence");
+    // One its owner stopped (#4742) keeps its card, which says so, and waits on no one.
+    const stop = "releases of acme/app are protected: its owner took the permission back";
+    update([{ ...checking, enabled: false, hold: stop, held_ms: 130000 }]);
+    assert.ok(words(panel).includes("Checks · stopped at 130000"), words(panel));
+    assert.ok(words(panel).includes(stop));
+    assert.doesNotMatch(words(panel), /Needs you|On hold|so far/);
+    assert.ok(strip.hidden);
     update([]);
     assert.ok(panel.hidden);
   },

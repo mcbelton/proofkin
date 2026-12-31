@@ -22,19 +22,23 @@ impl GithubCredentials {
 
     /// Builds the batch branch `branch` (#1174): from `base` at `base_head`, with each of
     /// `heads` (pull request numbers and heads, in order) merged in with a merge commit, as
-    /// GitHub merges a pull request. A branch of that name left from before goes first.
+    /// GitHub merges a pull request. A branch of that name left from before goes first. Each
+    /// write asks `may_write` first.
     pub(crate) async fn build_batch(
         &self,
         slug: &str,
         branch: &str,
         base_head: &str,
         heads: &[(u64, &str)],
+        may_write: &crate::pulls::MayWrite<'_>,
     ) -> Result<BatchBuild> {
         if !branch.starts_with(crate::plan::merge_queue::BATCH_BRANCHES) || !safe_branch(branch) {
             bail!("unexpected batch branch name {branch:?}");
         }
         let api = GhApi::new(self.clone());
+        may_write()?;
         self.delete_batch_branch(slug, branch).await?;
+        may_write()?;
         let body = serde_json::json!({ "ref": format!("refs/heads/{branch}"), "sha": base_head });
         api.rest("POST", &format!("repos/{slug}/git/refs"), Some(&body))
             .await
@@ -45,6 +49,7 @@ impl GithubCredentials {
                 "head": head,
                 "commit_message": format!("Merge pull request #{number} into {branch}"),
             });
+            may_write()?;
             // 201 with the merge commit, or 204 when the head is in the branch already.
             if let Err(error) = api
                 .rest("POST", &format!("repos/{slug}/merges"), Some(&body))
@@ -770,7 +775,7 @@ mod tests {
     /// What a run's expressions see: an `event` on `git_ref`, after its jobs ended with
     /// `outcome` (`success`, `failure`, or `cancelled` as GitHub ends a job at its time limit,
     /// with the run not cancelled), and `changes` (which runs only on pull requests) ended with
-    /// `changes` and said `image`.
+    /// `changes` and said `image`, and that the version isn't all that changed.
     fn run_values(
         event: &str,
         git_ref: &str,
@@ -788,6 +793,7 @@ mod tests {
             ("always()", Value::Bool(true)),
             ("needs.changes.result", text(changes)),
             ("needs.changes.outputs.image", text(image)),
+            ("needs.changes.outputs.version-bump", text("")),
         ]
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))

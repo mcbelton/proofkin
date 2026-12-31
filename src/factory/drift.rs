@@ -465,7 +465,7 @@ async fn evaluate(
     let _running = store.lock_evaluation()?;
     store.save_build(&build)?;
     if !running {
-        host.supervisor.start(&worker)?;
+        host.supervisor.start(&worker).await?;
     }
     let started = now();
     let setup = runner::prepare_canary(
@@ -496,7 +496,7 @@ async fn evaluate(
     let ran = runner.run(setup.evaluation, &setup.share, on_change).await;
     let _ = runner::clean(&store, Some(&profile));
     if !running {
-        host.supervisor.stop(&worker).await;
+        host.stop_worker(&worker).await;
     }
     let evaluation = match ran {
         Ok(e) => e,

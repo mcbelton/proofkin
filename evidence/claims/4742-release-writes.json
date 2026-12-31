@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-MERGE-WRITES-4742",
+      "area": "evidence",
+      "claim": "The boss asks for the owner's permission right before it merges a protected release's bump, alone or in a batch, and before it updates the bump's branch, so taking it back while GitHub's checks are read stops the write. Such a bump never joins GitHub's own merge queue.",
+      "tests": [
+        "lib::plan::merges::a_batch_with_a_protected_releases_bump_merges_only_while_its_owner_allows_it",
+        "lib::plan::merges::a_protected_releases_bump_merges_alone_only_while_its_owner_allows_it"
+      ]
+    },
+    {
+      "id": "RELEASE-ACCOUNT-KEPT-4742",
+      "area": "evidence",
+      "claim": "A protected release goes on only with the GitHub account the profile uses for the repository now. Once that account changed, a release that began with another one makes no tag and publishes nothing.",
+      "tests": [
+        "lib::release_publish::a_protected_release_goes_on_only_with_the_account_the_profile_uses_now"
+      ]
+    },
+    {
+      "id": "RELEASE-AUDIT-REQUIRED-4742",
+      "area": "evidence",
+      "claim": "While the audit log can't be written, releases of a protected repository can't be allowed, and a permission the log has no entry for isn't used. Taking a permission back still works.",
+      "tests": [
+        "lib::repo_lessons::release_auto::a_permission_is_given_and_used_only_while_the_audit_log_can_be_written"
+      ]
+    },
+    {
+      "id": "RELEASE-BUMP-RELINKED-4742",
+      "area": "evidence",
+      "claim": "On a boss that allowed a protected repository once, a release's bump goes on only for a linked repository that has a release under way, so linking the protected one again under its new name doesn't let its stopped bump go on. Other repositories release there as before.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_releases_bump_goes_nowhere_that_no_release_of_is_under_way"
+      ]
+    }
+  ]
+}

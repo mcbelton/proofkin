@@ -1068,6 +1068,16 @@ function releaseRepoRow(repo) {
   return row;
 }
 
+/** What a protected repository's release choice says under it (#4742): who allowed it and when,
+ * or that its releases are refused. */
+function protectedReleaseSaid(settings) {
+  if (!settings.protected_allowed) {
+    return "Off by default: releases of this repository are refused until its owner allows them here, which also turns automatic releases on. The profile's GitHub account needs the admin or maintain role there.";
+  }
+  const when = settings.protected_at ? `, ${stamp(settings.protected_at)}` : "";
+  return `Allowed by ${settings.protected_by || "its owner"}${when}. Turning this or automatic releases off takes it back before the boss's next write, even in the middle of a release.`;
+}
+
 function releaseSettingsForm(repo, path, settings, error, edit) {
   const id = `release-auto-${encodeURIComponent(repo.name)}`;
   const enabled = el("input", { type: "checkbox", checked: settings.enabled });
@@ -1089,13 +1099,25 @@ function releaseSettingsForm(repo, path, settings, error, edit) {
   }
   trigger.addEventListener("change", showTrigger);
   showTrigger();
+  error.id = `${id}-error`;
+  const allow = settings.protected
+    ? el("input", { type: "checkbox", checked: Boolean(settings.protected_allowed),
+      "aria-describedby": `${id}-protected ${error.id}` })
+    : null;
+  // The agent keeps the two together: allowing it turns releases on, either one off turns both off.
+  allow?.addEventListener("change", () => { enabled.checked = allow.checked; });
+  enabled.addEventListener("change", () => { if (allow && !enabled.checked) allow.checked = false; });
+  // Last, so that a refusal shows right under it.
+  const protectedField = allow && el("div", { class: "field" },
+    el("label", { class: "check" }, allow, "Let the boss release this protected repository"),
+    el("span", { class: "muted small", id: `${id}-protected` }, protectedReleaseSaid(settings)));
   const cancel = el("button", { type: "button", class: "btn small", onclick: close }, "Cancel");
   const save = el("button", { type: "submit", class: "btn small primary" }, "Save release settings");
   const fields = el("fieldset", { class: "field" },
     el("legend", { class: "visually-hidden" }, repo.slug),
     el("label", { class: "check" }, enabled, "Enable automatic releases"),
     el("div", { class: "field" }, el("label", { for: trigger.id }, "Release trigger"), trigger),
-    numberField, scheduleField);
+    numberField, scheduleField, protectedField);
   const form = el("form", { novalidate: true, onsubmit: submit }, fields, error,
     el("div", { class: "form-actions" }, cancel, save));
   function close() {
@@ -1126,11 +1148,27 @@ function releaseSettingsForm(repo, path, settings, error, edit) {
       trigger: trigger.value === "after" ? { after: Number(count.value) }
         : trigger.value === "schedule" ? { schedule: schedule.value.trim() } : trigger.value,
     };
-    if (change.enabled && !(await confirmDialog({
-      title: `Allow automatic releases for ${repo.slug}?`,
-      body: "The boss can start a bump plan as soon as the trigger is met. It signs off only matching version changes in Cargo.toml and Cargo.lock. After merge and passing checks it can tag the commit, publish the release and upgrade the boss when idle.",
-      confirm: "Allow automatic releases", irreversible: true,
-    }))) return;
+    if (allow && allow.checked !== Boolean(settings.protected_allowed)) {
+      if (JSON.stringify(change.trigger) === JSON.stringify(settings.trigger)) delete change.trigger;
+      // Turning releases off takes the permission back by itself, from any session.
+      if (enabled.checked) change.allow_protected = allow.checked;
+    }
+    const automatic = "The boss can start a bump plan as soon as the trigger is met. It signs off only matching version changes in Cargo.toml and Cargo.lock. After merge and passing checks it can tag the commit, publish the release and upgrade the boss when idle.";
+    let ask = null;
+    if (change.allow_protected) {
+      ask = {
+        title: `Let the boss release ${repo.slug}, a protected repository?`,
+        body: `The boss will then tag, publish and deploy ${repo.slug} by itself. A published release can't be taken back. ${automatic}`,
+        confirm: `Allow releases of ${repo.slug}`,
+        irreversible: true,
+      };
+    } else if (change.enabled) {
+      ask = {
+        title: `Allow automatic releases for ${repo.slug}?`, body: automatic, confirm: "Allow automatic releases",
+        irreversible: true,
+      };
+    }
+    if (ask && !(await confirmDialog(ask))) return;
     if (!form.isConnected) return;
     const restore = holdButtons([cancel]);
     if (fields.contains(document.activeElement)) save.focus();
@@ -1138,7 +1176,9 @@ function releaseSettingsForm(repo, path, settings, error, edit) {
     try {
       const saved = await busyButton(save, "Saving…", () => api(path, { method: "PUT", body: JSON.stringify(change) }));
       close();
-      toast(`Automatic releases for ${repo.slug}: ${saved.enabled ? "on" : "off"}`);
+      const permission = Boolean(saved.protected_allowed) === Boolean(settings.protected_allowed) ? ""
+        : `; releasing this protected repository: ${saved.protected_allowed ? "allowed" : "refused"}`;
+      toast(`Automatic releases for ${repo.slug}: ${saved.enabled ? "on" : "off"}${permission}`);
     } catch (err) {
       error.textContent = err.message;
     } finally {

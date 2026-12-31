@@ -137,7 +137,9 @@ npm install
 ## Releasing
 
 The upstream repository `mcbelton/proofkin` is protected: [automatic releases](releases.md)
-and `proofkin release publish` refuse it. Reading notes is still available.
+and `proofkin release publish` refuse it unless the boss's owner
+[allowed its releases](releases.md#releasing-a-protected-repository). Reading notes needs no
+permission.
 `proofkin release notes --repo mcbelton/proofkin` lists what was merged since the last
 release; saved as knowledge, it feeds the built-in `release` playbook, where a peer drafts
 the notes and the version, you sign off on them, and the version bump (`Cargo.toml` and
@@ -192,7 +194,11 @@ nextest archive and lists the tests. Three runners share the archive, split by t
 recorded times from `main` or by count. The required `test` job checks the claims and
 checks that the three JUnit files together cover each listed test exactly once (#3503).
 A pull request that changes only files under `.proofkin/skills/` runs just the tests that read
-them (see [How long CI takes](troubleshooting.md#how-long-ci-takes)).
+them (see [How long CI takes](troubleshooting.md#how-long-ci-takes)). A version bump's pull
+request, whose whole diff is the package's own version line in `Cargo.toml` and `Cargo.lock`,
+skips the tests on both systems, the image and the latency check, and `test` and `test-windows`
+report on `fmt-clippy` alone; `main` runs everything on its merge commit before the tag (same
+page, #4838).
 
 On pull requests labeled `windows`,
 the same `ci` run also runs the checks on Windows, so a push makes one run. A pull request
@@ -217,7 +223,8 @@ the `test-windows` job checks the claims on every part's JUnit results, with the
 step summary and `evidence-report-windows` artifact as the one job that ran them all before,
 so a check named `test-windows` still stands for all of them. It runs whatever the parts
 ended with and fails unless the build, every part and `fmt-clippy` passed: a failed, cancelled or
-skipped part fails it. GitHub adds its check run only
+skipped part fails it, except on the pull requests above that skip the tests. GitHub adds its
+check run only
 once every part finished, so on a pull request and on a merge-queue batch branch
 `wait-for-test-windows` keeps a check of the
 run in progress until `test-windows` is on it: a boss on an earlier release, or a merge that
