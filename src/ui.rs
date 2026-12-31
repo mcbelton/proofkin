@@ -1036,6 +1036,8 @@ struct Shared {
     /// Listens on an address besides loopback (--ui-listen, in a container): then only a
     /// request from a loopback address can be this computer's (see [`from_this_computer`]).
     listens_wide: bool,
+    /// The address it listens on.
+    listens_on: std::net::IpAddr,
     /// Where imports search Microsoft 365, if not Work IQ's hosted service.
     work: Option<Arc<dyn crate::workiq::context::WorkContext>>,
     /// GitHub CLI sign-ins run for the user: granting a scope, signing in an account.
@@ -2427,6 +2429,7 @@ async fn start_inner(
         team_runs: Mutex::new(HashMap::new()),
         fixed_port: bind.port() != 0,
         listens_wide: !bind.ip().is_loopback(),
+        listens_on: bind.ip(),
         work,
         gh: crate::gh_auth::Flows::new(Arc::new(crate::gh_auth::GhCli::new())),
         resume_start: Mutex::new(()),
@@ -3372,6 +3375,11 @@ async fn start_inner(
             get(repo_settings::release_auto).put(repo_settings::change_release_auto),
         )
         .route("/api/repos/{name}/release", get(release_flow::get))
+        .route("/api/repos/{name}/release/pause", post(release_flow::pause))
+        .route(
+            "/api/repos/{name}/release/resume",
+            post(release_flow::resume),
+        )
         .route(
             "/api/tracker",
             get(tracker_state).put(link_tracker).delete(unlink_tracker),

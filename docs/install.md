@@ -67,7 +67,10 @@ it is idle to verify its platform download against `SHA256SUMS` and its attestat
 the binary, and
 restart with the same arguments or through its sign-in service. It never installs an
 older version. Failed lookups, downloads and verification leave it running on the
-current version and say why in the feed. A build from source cannot replace itself.
+current version and say why in the feed. A version that an
+[automatic release](releases.md#when-the-new-version-doesnt-work) deployed on this machine and
+went back from is passed over, by `proofkin --upgrade` too; the feed or the command says why,
+and a later version installs normally. A build from source cannot replace itself.
 If the boss also has automatic peer upgrades on, after it restarts, its older peers
 that allow it can follow it to the new release without checking GitHub themselves.
 

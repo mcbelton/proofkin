@@ -15,6 +15,19 @@ pub(super) struct Publication {
     #[serde(default)]
     tagged: bool,
     checked: Option<Checked>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) back: Option<Back>,
+}
+
+/// What was done once the boss went back to the version before this one.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub(super) struct Back {
+    /// The audit log says so.
+    pub told: bool,
+    /// It was about to open an issue. A look after a crash finds that issue.
+    pub files: bool,
+    pub issue: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -148,11 +161,17 @@ impl State {
         format!("Already done: {}", done.join("; "))
     }
 
-    fn wanted(&self) -> Result<Version> {
+    pub(super) fn wanted(&self) -> Result<Version> {
         self.version
             .as_deref()
             .context("missing release version")?
             .parse()
+    }
+
+    /// The SHA-256 of the SHA256SUMS that was verified.
+    pub(super) fn manifest(&self) -> Result<&str> {
+        let checked = self.publication.as_ref().and_then(|p| p.checked.as_ref());
+        Ok(&checked.context("missing checked assets")?.manifest)
     }
 
     pub(super) async fn tag(
@@ -162,13 +181,21 @@ impl State {
         repo: &Repo,
         reserve: impl FnOnce(&State) -> Result<()>,
     ) -> Result<()> {
+        // What was done about the checks before the tag says nothing about its workflow.
+        self.pauses.failed_jobs_rerun = false;
+        self.pauses.repair.over();
         // GitHub may have been slow to show a tag that an earlier try made.
-        if let Some(saved) = &mut self.publication
-            && saved.prepared.confirmed(api, gate).await.is_ok()
-        {
-            saved.tagged = true;
-            self.advance();
-            return Ok(());
+        if let Some(saved) = &mut self.publication {
+            match saved.prepared.confirmed(api, gate).await {
+                Ok(_) => {
+                    saved.tagged = true;
+                    self.advance();
+                    return Ok(());
+                }
+                // GitHub took it once, so it isn't made again.
+                Err(error) if saved.tagged => return Err(error),
+                Err(_) => {}
+            }
         }
         let branch = self.branch.as_deref().context("missing default branch")?;
         let sha = self.commit.as_deref().context("missing merge commit")?;
@@ -241,6 +268,7 @@ impl State {
             notes: request.notes,
             tagged: false,
             checked: None,
+            back: None,
         });
         self.advance();
         reserve(self)?;
@@ -251,6 +279,25 @@ impl State {
         Ok(())
     }
 
+    /// The saved tag, which GitHub shows: none when it was never made, and the release then checks
+    /// its commit again before another try.
+    pub(super) async fn saved_tag(
+        &mut self,
+        api: &dyn GitHub,
+        gate: &Gate<'_>,
+    ) -> Result<Option<Prepared>> {
+        let publication = self.publication.as_mut().context("missing saved tag")?;
+        if !publication.tagged && publication.prepared.absent(api, gate).await? {
+            self.go_back();
+            return Ok(None);
+        }
+        publication.prepared.confirmed(api, gate).await?;
+        publication.tagged = true;
+        Ok(Some(publication.prepared.clone()))
+    }
+
+    /// Checks the release that the tag's workflow made, once it passed ([`super::repairs`]), and
+    /// publishes it. A missing or wrong asset or checksum is never repaired: it needs the owner.
     pub(super) async fn publish(
         &mut self,
         api: &dyn GitHub,
@@ -258,25 +305,7 @@ impl State {
         reserve: impl FnOnce(&State) -> Result<()>,
     ) -> Result<()> {
         let publication = self.publication.as_mut().context("missing saved tag")?;
-        if !publication.tagged && publication.prepared.absent(api, gate).await? {
-            // The tag was never made. Check the commit again before another try.
-            self.go_back();
-            return Ok(());
-        }
-        let tagged = publication.prepared.confirmed(api, gate).await?;
-        publication.tagged = true;
-        let elapsed = || Duration::from_millis(now_ms().saturating_sub(self.entered_ms));
-        if !tagged
-            .workflows(
-                WAIT,
-                elapsed,
-                Some(upgrade::attestation::WORKFLOW),
-                &mut |_| {},
-            )
-            .await?
-        {
-            return Ok(());
-        }
+        let tagged = publication.prepared.tagged(api, gate);
         let (id, release) = tagged.find_release().await?;
         let assets = assets(&release)?;
         let (_, manifest) = tagged
@@ -399,41 +428,6 @@ impl State {
     /// Whether the boss runs the version, or a newer one, which has what this one released too.
     pub(super) fn runs_on(&self, repo: &Repo, boss: &dyn Boss) -> Result<bool> {
         Ok(boss.running(repo)? >= self.wanted()?)
-    }
-
-    pub(super) async fn deploy(
-        &mut self,
-        repo: &Repo,
-        boss: &dyn Boss,
-        mut reserve: impl FnMut(&State) -> Result<()> + Send,
-    ) -> Result<()> {
-        if self.runs_on(repo, boss)? {
-            self.enter(Stage::Deployed);
-            return Ok(());
-        }
-        let wanted = self.wanted()?;
-        let running = boss.running(repo)?;
-        if self.stage == Stage::Restart
-            && let Some(why) = &self.hold
-        {
-            bail!("{why}");
-        }
-        ensure!(
-            self.stage != Stage::Restart,
-            "expected the boss to be running v{wanted}, but it runs v{running}; check the upgrade and restart"
-        );
-        let manifest = self
-            .publication
-            .as_ref()
-            .and_then(|p| p.checked.as_ref())
-            .context("missing checked assets")?
-            .manifest
-            .clone();
-        boss.upgrade(wanted, &manifest, &mut || {
-            self.advance();
-            reserve(self)
-        })
-        .await
     }
 }
 

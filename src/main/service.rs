@@ -93,7 +93,9 @@ pub(super) async fn run_service(command: ServiceCommand) -> Result<()> {
             service::uninstall(&profile)?;
             println!("profile '{}': service uninstalled", profile.name);
         }
-        ServiceCommand::Run { profile } => service::run(&profile.name).await?,
+        ServiceCommand::Run { profile } => {
+            service::run(&profile.name, release_api_base()?).await?;
+        }
     }
     Ok(())
 }

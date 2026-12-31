@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::agents::Stands;
+use super::paused::{Failed, Fixer, FixerKind, fix_is_in, pause_for_fix};
 use super::*;
+use crate::fix_main;
 use crate::github::RepoStore;
 use crate::pulls::approvals::Hub;
 use crate::release_publish::{GitHub, Role};
@@ -17,7 +20,7 @@ const PLAN: &str = "bump @w:app Bump Cargo.toml and Cargo.lock to 1.2.4\n\
                     ship after ok pr @w:app Bump to 1.2.4";
 
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     calls: Mutex<Vec<String>>,
     merged: bool,
     merged_at: Option<&'static str>,
@@ -32,11 +35,16 @@ struct Fake {
     broken_upgrade: Option<&'static str>,
     foreign_tag: bool,
     building: bool,
-    running: Option<&'static str>,
+    pub(super) running: Option<&'static str>,
+    /// The release was downloaded, but its binary doesn't run here.
+    pub(super) doesnt_run: Option<&'static str>,
+    pub(super) fails_check: Option<&'static str>,
     /// This write fails before GitHub makes it.
-    rejected: Option<&'static str>,
+    pub(super) rejected: Option<&'static str>,
     closed: bool,
     stopped: bool,
+    /// The bump's plan stopped with its pull request open.
+    left_open: bool,
     no_runs: bool,
     /// The workflow runs GitHub lists for the merge commit, instead of windows's.
     runs: Option<Vec<Value>>,
@@ -50,8 +58,228 @@ struct Fake {
     role: Option<fn(&Fake) -> Value>,
     /// The owner turns the releases off during this call.
     turns_off: Option<(&'static str, Profile, Repo)>,
+    /// The owner pauses it once this call is made.
+    pause_at: Option<(Profile, Repo, &'static str)>,
+    /// GitHub makes this write, but its answer never arrives.
+    lost: Option<&'static str>,
+    /// The commit the release must tag, when it isn't the bump's merge commit.
+    releases: Option<&'static str>,
+    /// The version main has and the one the bump makes, when they aren't 1.2.3 and 1.2.4.
+    versions: Option<(&'static str, &'static str)>,
+    /// The tag's workflow made no release.
+    unreleased: bool,
+    /// The provenance doesn't check, is of another version or leaves an archive out.
+    provenance: Option<Provenance>,
     /// The other agents on the boss's machine.
     agents: Mutex<Vec<agents::Seen>>,
+    remote: Mutex<Remote>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Provenance {
+    Invalid,
+    OfAnotherVersion,
+    WithoutAnArchive,
+}
+
+/// The bump's first head, and main once a fix is in it.
+const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const FIXED_MAIN: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+/// Commits main got after [`FIXED_MAIN`].
+const LATER: &str = "ffffffffffffffffffffffffffffffffffffffff";
+const NEWEST: &str = "9999999999999999999999999999999999999999";
+const RERUN: &str = "POST actions/runs/100/rerun-failed-jobs";
+const TAG_RERUN: &str = "POST actions/runs/200/rerun-failed-jobs";
+const UPDATE: &str = "PUT pulls/17/update-branch";
+const JOBS: &str = "GET actions/runs/100/jobs?filter=latest&per_page=100";
+
+/// A workflow run on a pull request, on main or on a tag, and how each of its attempts ended.
+struct Checked {
+    id: u64,
+    workflow: &'static str,
+    job: &'static str,
+    head: String,
+    tag: Option<String>,
+    attempts: Vec<Option<&'static str>>,
+    /// What GitHub calls the run, when its workflow sets a `run-name`.
+    title: Option<&'static str>,
+    /// When its latest attempt began.
+    started: Option<&'static str>,
+}
+
+impl Checked {
+    fn attempt(&self, number: usize) -> Value {
+        let ended = self.attempts[number - 1];
+        let on_main = [SHA, FIXED_MAIN, LATER, NEWEST].contains(&self.head.as_str());
+        let (event, branch) = if let Some(tag) = &self.tag {
+            ("push", tag.as_str())
+        } else if on_main {
+            ("push", "main")
+        } else {
+            ("pull_request", "p2p/boss/1")
+        };
+        json!({"id":self.id, "workflow_id":self.workflow.len(),
+            "name":self.title.unwrap_or(self.workflow), "run_started_at":self.started,
+            "event":event, "head_sha":self.head, "head_branch":branch, "check_suite_id":self.id,
+            "path":format!(".github/workflows/{}.yml", self.workflow),
+            "status":if ended.is_some() {"completed"} else {"in_progress"},
+            "conclusion":ended, "run_attempt":number})
+    }
+}
+
+/// What a repair reads and changes: the bump's pull request, its runs, and the issues.
+struct Remote {
+    head: String,
+    has_fix: Vec<String>,
+    runs: Vec<Checked>,
+    /// The commits whose required job was skipped, in a run that ended as it says.
+    skips: Vec<&'static str>,
+    /// What main got after the bump's merge commit, newest first: each commit and its version.
+    main: Vec<(&'static str, &'static str)>,
+    issues: BTreeMap<u64, Value>,
+    /// The plan of the fix ended.
+    fix_ended: bool,
+    /// The releases of tags whose workflow failed, by id.
+    unfinished: BTreeMap<u64, Value>,
+    /// Every call that writes a tag, with the tag or ref and what it is on.
+    tag_writes: Vec<String>,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self {
+            head: HEAD.into(),
+            has_fix: Vec::new(),
+            runs: Vec::new(),
+            skips: Vec::new(),
+            main: Vec::new(),
+            issues: BTreeMap::new(),
+            fix_ended: false,
+            unfinished: BTreeMap::new(),
+            tag_writes: Vec::new(),
+        }
+    }
+}
+
+impl Remote {
+    fn issue(&mut self, number: u64, title: &Value, body: &Value, author: &str) -> Value {
+        let kind = if author.ends_with("[bot]") {
+            "Bot"
+        } else {
+            "User"
+        };
+        let issue = json!({"number":number, "title":title, "body":body, "state":"open",
+            "html_url":format!("https://github.com/example/app/issues/{number}"),
+            "labels":[{"name":"P0"}], "user":{"login":author, "type":kind}});
+        self.issues.insert(number, issue.clone());
+        issue
+    }
+
+    fn run(&mut self, id: &str) -> &mut Checked {
+        let id: u64 = id.parse().unwrap();
+        self.runs.iter_mut().find(|run| run.id == id).unwrap()
+    }
+
+    /// Main's commits as GitHub lists them. The newest merged a branch, whose own commit is
+    /// listed too but was never main.
+    fn commits(&self) -> Value {
+        let mut line: Vec<_> = self.main.iter().map(|(sha, _)| *sha).collect();
+        line.extend([SHA, "old"]);
+        let mut rows: Vec<_> = line
+            .windows(2)
+            .map(|pair| json!({"sha":pair[0], "parents":[{"sha":pair[1]}]}))
+            .collect();
+        rows[0]["parents"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"sha":"side"}));
+        rows.insert(1, json!({"sha":"side", "parents":[{"sha":SHA}]}));
+        rows.push(json!({"sha":"old", "parents":[]}));
+        json!(rows)
+    }
+
+    /// Cargo.toml of a commit of main, as GitHub gives a file: base64 in lines.
+    fn manifest(&self, commit: &str) -> Value {
+        let known = self.main.iter().find(|(sha, _)| *sha == commit);
+        let (_, version) = known.unwrap_or_else(|| panic!("read {commit}, which isn't new"));
+        let text = format!(
+            "[workspace.dependencies.other]\nversion = \"9.9.9\"\n\n[package] # the app\n\
+             name = \"app\"\nversion = \"{version}\"\n\n[dependencies.last]\nversion = \"8.8.8\"\n"
+        );
+        let encoded = data_encoding::BASE64.encode(text.as_bytes());
+        let (first, rest) = encoded.split_at(60);
+        json!({"encoding":"base64", "content":format!("{first}\n{rest}\n")})
+    }
+
+    fn answer(&mut self, method: &str, path: &str, body: Option<&Value>) -> Option<Value> {
+        let parts: Vec<_> = path.split('/').collect();
+        Some(match (method, parts.as_slice()) {
+            ("GET", ["actions", "runs", id]) if !id.contains('?') => {
+                let run = self.run(id);
+                run.attempt(run.attempts.len())
+            }
+            ("GET", ["actions", "runs", id, "attempts", number]) => {
+                self.run(id).attempt(number.parse().unwrap())
+            }
+            ("GET", ["actions", "runs", id, "jobs?filter=latest&per_page=100"]) => {
+                let run = self.run(id);
+                json!({"total_count":2, "jobs":[
+                    {"id":1, "name":run.job, "conclusion":run.attempts.last().unwrap()},
+                    {"id":2, "name":"fmt", "conclusion":"success"}]})
+            }
+            ("POST", ["actions", "runs", id, "rerun-failed-jobs"]) => {
+                self.run(id).attempts.push(None);
+                json!({})
+            }
+            ("GET", ["issues?labels=P0&state=open&per_page=100"]) => {
+                let open = self.issues.values().filter(|i| i["state"] == "open");
+                json!(open.collect::<Vec<_>>())
+            }
+            ("POST", ["issues"]) => {
+                let body = body.unwrap();
+                assert_eq!(body["labels"], json!(["P0"]));
+                let number = self
+                    .issues
+                    .keys()
+                    .last()
+                    .map_or(90, |last| last + 1)
+                    .max(90);
+                self.issue(number, &body["title"], &body["body"], "boss")
+            }
+            ("GET", ["issues", number]) => self.issues[&number.parse().unwrap()].clone(),
+            ("POST", ["releases"]) => {
+                let mut release = body.unwrap().clone();
+                release["id"] = json!(72);
+                assert!(self.unfinished.insert(72, release.clone()).is_none());
+                release
+            }
+            ("PATCH", ["releases", id]) if self.unfinished.contains_key(&id.parse().unwrap()) => {
+                let release = self.unfinished.get_mut(&id.parse().unwrap()).unwrap();
+                for (field, to) in body.unwrap().as_object().unwrap() {
+                    release[field] = to.clone();
+                }
+                release.clone()
+            }
+            ("GET", ["git", "ref", "heads", "main"]) => json!({"object":{"sha":FIXED_MAIN}}),
+            ("PUT", ["pulls", "17", "update-branch"]) => {
+                assert_eq!(body.unwrap()["expected_head_sha"], self.head.as_str());
+                self.head = format!("d{:039}", self.has_fix.len());
+                self.has_fix.push(self.head.clone());
+                json!({})
+            }
+            ("GET", ["compare", between])
+                if between.starts_with(FIXED_MAIN) && between.ends_with("?per_page=1") =>
+            {
+                let head = between
+                    .strip_prefix(&format!("{FIXED_MAIN}..."))
+                    .and_then(|rest| rest.strip_suffix("?per_page=1"))
+                    .unwrap();
+                let has = self.has_fix.iter().any(|fixed| fixed == head);
+                json!({"status":if has {"ahead"} else {"diverged"}})
+            }
+            _ => return None,
+        })
+    }
 }
 
 #[async_trait]
@@ -68,19 +296,21 @@ impl Api for Fake {
                 "latestRelease":{"tagName":"v1.2.3","tagCommit":{
                     "oid":"old","committedDate":"2026-01-01T00:00:00Z"}}})
         } else if query.contains("query ReleaseTarget") {
-            assert_eq!(vars["tag"], "refs/tags/v1.2.4");
+            assert_eq!(vars["tag"], format!("refs/tags/v{}", self.wanted()));
             let tagged = self.foreign_tag || self.called("tagged") > 0;
             let object = if self.foreign_tag {
                 "someone-elses-tag"
             } else {
                 OBJECT
             };
+            let sha = self.released();
             json!({"id":"R_other","name":name,"nameWithOwner":slug,
                 "defaultBranchRef":{"name":"main","target":{"oid":"newer"}},
-                "ref":tagged.then(|| json!({"target":{"oid":object,"target":{"oid":SHA}}}))})
+                "ref":tagged.then(|| json!({"target":{"oid":object,"target":{"oid":sha}}}))})
         } else if query.contains("query ReleaseCommit") {
-            assert_eq!(vars["rev"], SHA);
-            json!({"object":{"oid":SHA,"statusCheckRollup":{"state":"SUCCESS"}},"ux":null})
+            let sha = self.released();
+            assert_eq!(vars["rev"], sha);
+            json!({"object":{"oid":sha,"statusCheckRollup":{"state":"SUCCESS"}},"ux":null})
         } else {
             assert!(query.contains("query MergedPulls"));
             let mut nodes = vec![json!({"number":8,"title":"Fix",
@@ -92,7 +322,7 @@ impl Api for Fake {
                 // The next one merged in the same second as the bump, but after it.
                 for (number, title, day, commit) in [
                     (9, "Late", 3, "late"),
-                    (17, "Bump", 4, SHA),
+                    (17, "Bump", 4, self.bumped()),
                     (18, "Next", 4, "next"),
                 ] {
                     nodes.push(json!({"number":number,"title":title,
@@ -132,11 +362,26 @@ impl Hub for Fake {
             "pulls/17" => json!({"merged":self.merged, "merged_at":self.merged_at,
                 "state":if self.closed {"closed"} else {"open"},
                 "base":{"ref":"main","repo":{"full_name":self.slug(),"default_branch":"main"}},
-                "merge_commit_sha":SHA}),
+                "head":{"sha":self.remote.lock().unwrap().head},
+                "merge_commit_sha":self.bumped()}),
             "rules/branches/main" if self.protected => json!([]),
             "branches/main/protection" if self.protected => json!({
                 "required_status_checks":{"checks":[{"context":"tests","app_id":15368}]}
             }),
+            p if p.starts_with("commits?sha=main&") => self.remote.lock().unwrap().commits(),
+            p if p.starts_with("contents/Cargo.toml?ref=") => {
+                let (_, commit) = p.split_once("?ref=").unwrap();
+                self.remote.lock().unwrap().manifest(commit)
+            }
+            p if p.starts_with("actions/runs?head_sha=")
+                && (!p.contains(SHA) || self.main_run().is_some()) =>
+            {
+                let remote = self.remote.lock().unwrap();
+                let of = |run: &&Checked| p.contains(&run.head);
+                let latest = |run: &Checked| run.attempt(run.attempts.len());
+                let runs: Vec<_> = remote.runs.iter().filter(of).map(latest).collect();
+                json!({"total_count":runs.len(), "workflow_runs":runs})
+            }
             p if p.starts_with("actions/runs?") => {
                 assert!(p.contains(SHA));
                 if let Some(runs) = &self.runs {
@@ -157,13 +402,34 @@ impl Hub for Fake {
                 json!({"workflow_runs":runs})
             }
             p if p.starts_with(&format!("commits/{SHA}/check-runs?")) && self.protected => {
-                let (status, conclusion) = if self.failed_job {
-                    ("completed", Some("failure"))
+                let run = self.main_run();
+                let (suite, status, conclusion) = if self.failed_job {
+                    (json!(6), json!("completed"), json!("failure"))
+                } else if let Some(run) = run {
+                    (
+                        run["id"].clone(),
+                        run["status"].clone(),
+                        run["conclusion"].clone(),
+                    )
                 } else {
-                    (status, self.conclusion)
+                    (json!(6), json!(status), json!(self.conclusion))
                 };
                 json!({"check_runs":[{"name":"tests","head_sha":SHA,"id":8,"app":{"id":15368},
-                    "check_suite":{"id":6},"status":status,"conclusion":conclusion}]})
+                    "check_suite":{"id":suite},"status":status,"conclusion":conclusion}]})
+            }
+            p if p.contains("/check-runs?") && self.protected => {
+                let remote = self.remote.lock().unwrap();
+                let run = remote.runs.iter().find(|run| p.contains(&run.head));
+                let run = run.unwrap();
+                let latest = run.attempt(run.attempts.len());
+                let skipped = remote.skips.iter().any(|head| *head == run.head);
+                let conclusion = if skipped {
+                    json!("skipped")
+                } else {
+                    latest["conclusion"].clone()
+                };
+                json!({"check_runs":[{"name":"tests","head_sha":run.head,"id":8,"app":{"id":15368},
+                    "check_suite":{"id":run.id},"status":latest["status"],"conclusion":conclusion}]})
             }
             _ => panic!("unexpected read {endpoint}"),
         })
@@ -172,12 +438,20 @@ impl Hub for Fake {
 
 #[async_trait]
 impl Boss for Fake {
+    fn me(&self) -> By {
+        By {
+            name: "boss".into(),
+            id: "boss-id".into(),
+        }
+    }
+
     async fn upgrade_file(&self, name: &str, url: &str) -> Result<Vec<u8>> {
         assert_eq!(
             url,
             format!(
-                "https://github.com/{}/releases/download/v1.2.4/{name}",
-                self.slug()
+                "https://github.com/{}/releases/download/v{}/{name}",
+                self.slug(),
+                self.wanted()
             )
         );
         self.calls.lock().unwrap().push(format!("public {name}"));
@@ -191,9 +465,15 @@ impl Boss for Fake {
     fn attest(&self, repo: &str, bundles: &[u8]) -> Result<crate::upgrade::attestation::Attested> {
         assert_eq!(repo, self.slug());
         assert_eq!(bundles, b"ATTESTATIONS.jsonl");
+        let (version, archives) = match self.provenance {
+            None => (self.wanted(), 4),
+            Some(Provenance::OfAnotherVersion) => ("9.9.9", 4),
+            Some(Provenance::WithoutAnArchive) => (self.wanted(), 5),
+            Some(Provenance::Invalid) => anyhow::bail!("its signature is wrong"),
+        };
         Ok(crate::upgrade::attestation::Attested::for_test(
-            "1.2.4".parse()?,
-            FILES[4..]
+            version.parse()?,
+            FILES[archives..]
                 .iter()
                 .map(|n| crate::evidence::sha256_hex(n.as_bytes()))
                 .collect(),
@@ -218,11 +498,27 @@ impl Boss for Fake {
             .lock()
             .unwrap()
             .push(format!("upgrade {version}"));
+        match self.doesnt_run {
+            Some(why) => Err(crate::upgrade::DoesntRun(why.into()).into()),
+            None => Ok(()),
+        }
+    }
+
+    async fn check(&self, _: &Repo) -> Result<()> {
+        match self.fails_check {
+            Some(why) => bail!("{why}"),
+            None => Ok(()),
+        }
+    }
+
+    async fn go_back(&self, from: Version, to: Version) -> Result<()> {
+        let call = format!("go back {from} to {to}");
+        self.calls.lock().unwrap().push(call);
         Ok(())
     }
 
     fn machine_agents(&self, version: Version, _: u64, _: &[&str]) -> Vec<agents::Seen> {
-        assert_eq!(version.to_string(), "1.2.4");
+        assert_eq!(version.to_string(), self.wanted());
         self.agents.lock().unwrap().clone()
     }
 
@@ -235,7 +531,7 @@ impl Boss for Fake {
     }
 
     fn previous(&self, _: &Repo) -> Result<Option<String>> {
-        Ok(Some(PLAN.replace("1.2.4", "1.2.3")))
+        Ok(Some(PLAN.replace("1.2.4", self.old())))
     }
 
     fn admit_draft(&self) -> Option<Box<dyn Send>> {
@@ -244,20 +540,21 @@ impl Boss for Fake {
 
     async fn draft(&self, ask: Ask) -> Result<String> {
         ask.validate()?;
-        assert!(ask.plan().contains("1.2.3"));
-        assert!(ask.note().contains("1.2.4"));
+        assert!(ask.plan().contains(self.old()));
+        assert!(ask.note().contains(self.wanted()));
         self.calls.lock().unwrap().push("draft".into());
+        self.pause_during("draft");
         self.off_at("draft");
-        Ok(PLAN.into())
+        Ok(PLAN.replace("1.2.4", self.wanted()))
     }
 
     async fn submit(&self, run: &str, plan: &str, bump: ReleaseBump) -> Result<u64> {
         assert!(!run.is_empty());
-        assert_eq!(plan, PLAN);
+        assert_eq!(plan, PLAN.replace("1.2.4", self.wanted()));
         assert_eq!(bump.signoff, "ok");
         assert_eq!(bump.repository.slug, self.slug());
-        assert_eq!(bump.old.to_string(), "1.2.3");
-        assert_eq!(bump.new.to_string(), "1.2.4");
+        assert_eq!(bump.old.to_string(), self.old());
+        assert_eq!(bump.new.to_string(), self.wanted());
         if let Some((profile, patch)) = &self.sign {
             bump.sign_test_bump(profile, plan, run, patch).await;
             self.calls.lock().unwrap().push("approved".into());
@@ -267,6 +564,15 @@ impl Boss for Fake {
     }
 
     fn progress(&self, run: &str) -> Result<Option<Progress>> {
+        if run == FIX_RUN {
+            return Ok(Some(Progress {
+                plan: 9,
+                run: run.to_owned(),
+                pull: None,
+                ended: self.remote.lock().unwrap().fix_ended,
+            }));
+        }
+        self.pause_during("progress");
         let started = self.calls.lock().unwrap().iter().any(|c| c == "submit");
         Ok(started.then(|| Progress {
             plan: 42,
@@ -275,11 +581,13 @@ impl Boss for Fake {
                 number: 17,
                 url: format!("https://github.com/{}/pull/17", self.slug()),
             }),
-            ended: self.stopped,
+            ended: self.stopped || self.left_open,
         }))
     }
 }
 
+/// The run of the plan that fixes main.
+const FIX_RUN: &str = "fix-run";
 const OBJECT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const FILES: &[&str] = &[
     "SHA256SUMS",
@@ -296,6 +604,14 @@ const FILES: &[&str] = &[
 ];
 
 impl Fake {
+    fn pause_during(&self, call: &str) {
+        if let Some((profile, repo, at)) = &self.pause_at
+            && *at == call
+        {
+            pause(profile, repo, &owner(), "test").unwrap();
+        }
+    }
+
     fn slug(&self) -> &'static str {
         self.slug.unwrap_or("example/app")
     }
@@ -327,13 +643,167 @@ impl Fake {
         }
     }
 
-    fn called(&self, what: &str) -> usize {
+    pub(super) fn called(&self, what: &str) -> usize {
         self.calls
             .lock()
             .unwrap()
             .iter()
             .filter(|c| *c == what)
             .count()
+    }
+
+    fn released(&self) -> &'static str {
+        self.releases.unwrap_or(SHA)
+    }
+
+    fn old(&self) -> &'static str {
+        self.versions.map_or("1.2.3", |(old, _)| old)
+    }
+
+    fn wanted(&self) -> &'static str {
+        self.versions.map_or("1.2.4", |(_, wanted)| wanted)
+    }
+
+    /// The bump's merge commit.
+    fn bumped(&self) -> &'static str {
+        self.versions.map_or(SHA, |_| self.released())
+    }
+
+    /// The same GitHub for version 1.2.5, whose bump from 1.2.4 merges as [`FIXED_MAIN`].
+    fn next(self) -> Self {
+        let mut remote = self.remote.into_inner().unwrap();
+        remote.runs.retain(|run| run.id != 300);
+        let next = Self {
+            versions: Some(("1.2.4", "1.2.5")),
+            releases: Some(FIXED_MAIN),
+            remote: Mutex::new(remote),
+            ..ready()
+        };
+        next.starts_on(FIXED_MAIN, 300, "windows", Some("success"));
+        next
+    }
+
+    /// The first run a test started on the bump's merge commit, in place of `conclusion`.
+    fn main_run(&self) -> Option<Value> {
+        let remote = self.remote.lock().unwrap();
+        let on_main = |run: &&Checked| run.head == SHA && run.tag.is_none();
+        let run = remote.runs.iter().find(on_main)?;
+        Some(run.attempt(run.attempts.len()))
+    }
+
+    /// Run `id` of `workflow`, of the bump's pull request as it is now.
+    fn starts(&self, id: u64, workflow: &'static str, ended: Option<&'static str>) {
+        let head = self.remote.lock().unwrap().head.clone();
+        self.starts_on(&head, id, workflow, ended);
+    }
+
+    /// GitHub calls run `id`, of `windows.yml`, *Windows tests: main*. Its latest attempt began at
+    /// this hour.
+    fn titled(&self, id: u64, started: &'static str) {
+        let mut remote = self.remote.lock().unwrap();
+        let run = remote.run(&id.to_string());
+        run.title = Some("Windows tests: main");
+        run.started = Some(started);
+    }
+
+    /// GitHub's answer about one of [`Fake::runs`]. A re-run of it shows only once a test lists it.
+    fn listed(&self, method: &str, path: &str) -> Option<Value> {
+        let mut parts = path.strip_prefix("actions/runs/")?.split('/');
+        let id: u64 = parts.next()?.parse().ok()?;
+        let mut run = self
+            .runs
+            .as_ref()?
+            .iter()
+            .find(|run| run["id"] == id)?
+            .clone();
+        Some(match (method, parts.next()) {
+            ("POST", Some("rerun-failed-jobs")) => json!({}),
+            ("GET", None) => run,
+            ("GET", Some("attempts")) => {
+                run["run_attempt"] = json!(parts.next()?.parse::<u32>().ok()?);
+                run
+            }
+            _ => return None,
+        })
+    }
+
+    fn starts_on(&self, head: &str, id: u64, workflow: &'static str, ended: Option<&'static str>) {
+        self.remote.lock().unwrap().runs.push(Checked {
+            id,
+            workflow,
+            job: "test",
+            head: head.to_owned(),
+            tag: None,
+            attempts: vec![ended],
+            title: None,
+            started: None,
+        });
+    }
+
+    /// Run `id` of the `release` workflow, which the tag started.
+    fn starts_on_tag(&self, id: u64, ended: Option<&'static str>) {
+        self.remote.lock().unwrap().runs.push(Checked {
+            id,
+            workflow: "release",
+            job: "build",
+            head: self.released().to_owned(),
+            tag: Some(format!("v{}", self.wanted())),
+            attempts: vec![ended],
+            title: None,
+            started: None,
+        });
+    }
+
+    fn tag_writes(&self) -> Vec<String> {
+        self.remote.lock().unwrap().tag_writes.clone()
+    }
+
+    /// Someone else than the boss re-ran it.
+    fn runs_again(&self, id: u64, ended: Option<&'static str>) {
+        let mut remote = self.remote.lock().unwrap();
+        remote.run(&id.to_string()).attempts.push(ended);
+    }
+
+    /// Main gets `commit`, whose Cargo.toml has `version`.
+    fn main_gets(&self, commit: &'static str, version: &'static str) {
+        self.remote
+            .lock()
+            .unwrap()
+            .main
+            .insert(0, (commit, version));
+    }
+
+    fn ends(&self, id: u64, how: &'static str) {
+        let mut remote = self.remote.lock().unwrap();
+        *remote.run(&id.to_string()).attempts.last_mut().unwrap() = Some(how);
+    }
+
+    pub(super) fn issue(&self, number: u64) -> Value {
+        self.remote.lock().unwrap().issues[&number].clone()
+    }
+
+    /// `author` opened P0 issue `number`.
+    pub(super) fn opened(&self, number: u64, title: &Value, body: &Value, author: &str) {
+        let mut remote = self.remote.lock().unwrap();
+        remote.issue(number, title, body, author);
+    }
+
+    pub(super) fn closes(&self, issue: u64, reason: &str) {
+        let mut remote = self.remote.lock().unwrap();
+        let issue = remote.issues.get_mut(&issue).unwrap();
+        issue["state"] = json!("closed");
+        issue["state_reason"] = json!(reason);
+    }
+
+    /// What it asked GitHub to change, in order.
+    fn writes(&self) -> Vec<String> {
+        let calls = self.calls.lock().unwrap();
+        let asked = |call: &&String| {
+            ["POST ", "PUT ", "PATCH "]
+                .iter()
+                .any(|m| call.starts_with(m))
+        };
+        calls.iter().filter(asked).cloned().collect()
     }
 
     fn file(&self, name: &str) -> Vec<u8> {
@@ -355,13 +825,14 @@ impl Fake {
             .filter(|(_, n)| Some(**n) != self.missing)
             .map(|(id, name)| {
                 json!({"id":id,"name":name,"browser_download_url":
-                    format!("https://github.com/{}/releases/download/v1.2.4/{name}", self.slug())})
+                    format!("https://github.com/{}/releases/download/v{}/{name}",
+                        self.slug(), self.wanted())})
             })
             .collect();
         let mut release = self.published.lock().unwrap().clone().unwrap_or(json!({}));
         release["assets"] = json!(assets);
         release["id"] = json!(71);
-        release["tag_name"] = json!("v1.2.4");
+        release["tag_name"] = json!(format!("v{}", self.wanted()));
         release
     }
 }
@@ -375,49 +846,87 @@ impl GitHub for Fake {
             let answer = self.role.unwrap_or(|_| role(7, PROTECTED, true));
             return Ok(answer(self));
         }
+        if endpoint == "user" {
+            return Ok(json!({"login":"Boss"}));
+        }
         let path = self.path(endpoint);
         let call = format!("{method} {path}");
         self.calls.lock().unwrap().push(call.clone());
+        if method != "GET" && path.starts_with("git/") {
+            let sent = body.clone().unwrap_or_default();
+            let text = |key: &str| sent[key].as_str().unwrap_or_default().to_owned();
+            let (what, on) = (text("tag") + &text("ref"), text("object") + &text("sha"));
+            let written = format!("{call} {what} on {on}");
+            self.remote.lock().unwrap().tag_writes.push(written);
+        }
+        self.pause_during(&call);
         self.off_at(&call);
         ensure!(self.rejected != Some(call.as_str()), "connection lost");
+        if let Some(answer) = self.listed(method, path) {
+            return Ok(answer);
+        }
+        let answered = (self.remote.lock().unwrap()).answer(method, path, body.as_ref());
+        if let Some(answer) = answered {
+            ensure!(self.lost != Some(call.as_str()), "connection lost");
+            return Ok(answer);
+        }
+        let sha = self.released();
+        let tag = format!("v{}", self.wanted());
         Ok(match (method, path) {
-            ("GET", p) if p == format!("compare/{SHA}...main") => json!({"status":"ahead"}),
-            ("GET", p) if p == format!("compare/old...{SHA}?per_page=100&page=1") => {
-                json!({"total_commits":3,
-                    "commits":[{"sha":"other"},{"sha":"late"},{"sha":SHA}]})
+            ("GET", p) if p == format!("compare/{sha}...main") => json!({"status":"ahead"}),
+            ("GET", p) if p == format!("compare/old...{sha}?per_page=100&page=1") => {
+                let mut commits = vec!["other", "late", SHA];
+                commits.extend(self.releases);
+                let commits: Vec<_> = commits.iter().map(|sha| json!({"sha":sha})).collect();
+                json!({"total_commits":commits.len(), "commits":commits})
             }
             ("POST", "git/tags") => {
                 let body = body.unwrap();
-                assert_eq!(body["object"], SHA);
-                assert_eq!(body["tag"], "v1.2.4");
+                assert_eq!(body["object"], sha);
+                assert_eq!(body["tag"], tag);
                 json!({"sha":OBJECT})
             }
             ("POST", "git/refs") => {
                 assert_eq!(
                     body.unwrap(),
-                    json!({"ref":"refs/tags/v1.2.4","sha":OBJECT})
+                    json!({"ref":format!("refs/tags/{tag}"),"sha":OBJECT})
                 );
                 self.calls.lock().unwrap().push("tagged".into());
-                json!({"ref":"refs/tags/v1.2.4"})
+                json!({"ref":format!("refs/tags/{tag}")})
             }
             ("GET", p) if p.starts_with("actions/runs?event=push") => {
-                assert!(p.contains(SHA));
+                assert!(p.contains(sha));
+                let remote = self.remote.lock().unwrap();
+                let of_tag = remote
+                    .runs
+                    .iter()
+                    .filter(|run| run.tag.as_ref() == Some(&tag));
+                let runs: Vec<_> = of_tag.map(|run| run.attempt(run.attempts.len())).collect();
+                if !runs.is_empty() {
+                    return Ok(json!({"workflow_runs":runs}));
+                }
                 let status = if self.building {
                     "in_progress"
                 } else {
                     "completed"
                 };
-                json!({"workflow_runs":[{"head_branch":"v1.2.4","head_sha":SHA,"name":"release",
+                json!({"workflow_runs":[{"head_branch":tag,"head_sha":sha,"name":"release",
                         "path":".github/workflows/release.yml","status":status,"conclusion":"success"}]})
             }
-            ("GET", "releases?per_page=30") => json!([self.release()]),
+            ("GET", "releases?per_page=30") => {
+                let made = (!self.unreleased).then(|| self.release());
+                let mut releases = Vec::from_iter(made);
+                releases.extend(self.remote.lock().unwrap().unfinished.values().cloned());
+                json!(releases)
+            }
             ("PATCH", "releases/71") => {
                 let body = body.unwrap();
                 assert_eq!(body["make_latest"], "true");
                 *self.published.lock().unwrap() = Some(body);
                 self.release()
             }
-            ("GET", "releases/71" | "releases/latest" | "releases/tags/v1.2.4") => self.release(),
+            ("GET", "releases/71" | "releases/latest") => self.release(),
+            ("GET", p) if p == format!("releases/tags/{tag}") => self.release(),
             _ => panic!("unexpected {method} {endpoint}"),
         })
     }
@@ -472,11 +981,11 @@ async fn release_resumes_from_failed_checks_through_publish_and_verified_boss_re
     let mut fake = Fake {
         sign: Some((p.clone(), bump_patch(&repo).await)),
         merged: true,
-        conclusion: Some("failure"),
         ..Default::default()
     };
+    p.set_fix_main_first(false).unwrap();
     reach(&p, &repo, &fake, Stage::Checks).await;
-    tick(&p, &repo, &fake, &fake).await.unwrap();
+    fails_twice(&p, &repo, &fake).await;
     let held = cards(&p).unwrap();
     let why = held[0]["hold"].as_str().unwrap();
     assert!(why.contains("windows") && why.contains(SHA));
@@ -489,8 +998,9 @@ async fn release_resumes_from_failed_checks_through_publish_and_verified_boss_re
     tick(&p, &repo, &fake, &fake).await.unwrap();
     assert_eq!(cards(&p).unwrap(), held);
     let calls = fake.calls.lock().unwrap()[before..].to_vec();
-    assert_eq!(calls.len(), 1);
-    assert!(calls[0].starts_with(&format!("actions/runs?head_sha={SHA}")));
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].starts_with("commits?sha=main&"));
+    assert!(calls[1].starts_with(&format!("actions/runs?head_sha={SHA}")));
     let node = std::process::Command::new("node")
         .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/needs_you.test.cjs"))
         .arg("releaseHold")
@@ -503,7 +1013,7 @@ async fn release_resumes_from_failed_checks_through_publish_and_verified_boss_re
         String::from_utf8_lossy(&node.stderr)
     );
 
-    fake.conclusion = Some("success");
+    fake.runs_again(100, Some("success"));
     fake.building = true;
     reach(&p.reload().unwrap(), &repo, &fake, Stage::Publish).await;
     tick(&p.reload().unwrap(), &repo, &fake, &fake)
@@ -566,24 +1076,19 @@ async fn release_resumes_from_failed_checks_through_publish_and_verified_boss_re
 #[tokio::test]
 async fn a_saved_ready_release_rechecks_workflows_before_creating_a_tag() {
     let (_root, p, repo) = fixture(false);
-    let mut fake = Fake {
-        merged: true,
-        conclusion: Some("success"),
-        ..Default::default()
-    };
+    p.set_fix_main_first(false).unwrap();
+    let fake = ready();
     reach(&p, &repo, &fake, Stage::Ready).await;
-    fake.conclusion = Some("failure");
-    tick(&p.reload().unwrap(), &repo, &fake, &fake)
-        .await
-        .unwrap();
+    fails_twice(&p.reload().unwrap(), &repo, &fake).await;
     let held = cards(&p).unwrap();
     assert_eq!(held[0]["stage"], "checks");
     assert!(held[0]["hold"].as_str().unwrap().contains("windows"));
     assert_eq!(fake.called("POST git/tags"), 0);
-    fake.conclusion = None;
+    // Its owner re-runs it: what held it isn't settled until that passes.
+    fake.runs_again(100, None);
     tick(&p, &repo, &fake, &fake).await.unwrap();
     assert_eq!(cards(&p).unwrap(), held);
-    fake.conclusion = Some("success");
+    fake.ends(100, "success");
     reach(&p, &repo, &fake, Stage::Publish).await;
     assert_eq!(fake.called("POST git/refs"), 1);
 }
@@ -712,7 +1217,7 @@ async fn a_failed_public_upgrade_download_holds_the_published_release_across_res
     assert_eq!(fake.called("PATCH releases/71"), 1);
 }
 
-fn switch(p: &Profile, repo: &Repo, enabled: bool) {
+pub(super) fn switch(p: &Profile, repo: &Repo, enabled: bool) {
     let change = Change {
         enabled: Some(enabled),
         ..Default::default()
@@ -724,14 +1229,14 @@ fn switch(p: &Profile, repo: &Repo, enabled: bool) {
     change.save(p, repo, &by, "test").unwrap();
 }
 
-fn hold(p: &Profile, repo: &Repo) -> String {
+pub(super) fn hold(p: &Profile, repo: &Repo) -> String {
     let state = read(p, repo).unwrap().unwrap();
     state
         .hold
         .unwrap_or_else(|| panic!("not held at {:?}", state.stage))
 }
 
-fn ready() -> Fake {
+pub(super) fn ready() -> Fake {
     Fake {
         merged: true,
         conclusion: Some("success"),
@@ -953,6 +1458,148 @@ async fn each_agent_of_the_machine_is_asked_once_also_when_the_boss_restarts_in_
     assert_eq!(status(&p, &repo).unwrap(), None);
 }
 
+/// The boss asked each agent this long ago, and one that refused did so then.
+fn asked_ago(p: &Profile, repo: &Repo, ago: u64) {
+    Store::update(&p.dir, repo, |store| {
+        let agents = store.release_agents.take().unwrap();
+        let mut agents = serde_json::to_value(agents).unwrap();
+        for agent in agents["list"].as_array_mut().unwrap() {
+            agent["asked_ms"] = json!(now_ms() - ago);
+            if agent["refused"].is_object() {
+                agent["refused"]["at_ms"] = json!(now_ms() - ago);
+            }
+        }
+        store.release_agents = Some(serde_json::from_value(agents).unwrap());
+    })
+    .unwrap();
+}
+
+async fn asks(p: &Profile, repo: &Repo, fake: &Fake, due: &[String]) -> bool {
+    agents::ask(p, repo, Ok(fake), fake, due).await.unwrap()
+}
+
+/// The boss runs the version, but as long as it may go back, nobody has the release.
+#[tokio::test]
+async fn a_version_is_released_and_offered_to_agents_only_once_it_passed_its_check() {
+    for works in [false, true] {
+        let (_root, p, repo) = fixture(false);
+        scheduler::tests::finish_set(&p).await;
+        let mut fake = ready();
+        fake.agent("ada", "1.2.3", Stands::Free);
+        reach(&p, &repo, &fake, Stage::Restart).await;
+        fake.running = Some("1.2.4");
+        fake.fails_check = (!works).then_some("the web UI doesn't answer");
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(fake.called("go back 1.2.4 to 1.2.3"), usize::from(!works));
+        if !works {
+            assert!(due(&p, &repo, &fake).is_empty());
+            fake.running = None;
+            fake.fails_check = None;
+            looks(&p, &repo, &fake, 2).await;
+        }
+        let set = scheduler::pending_set(&p, &repo).unwrap();
+        assert_eq!(set.is_empty(), works);
+        assert_eq!(due(&p, &repo, &fake).len(), usize::from(works));
+        let shown = card(&p);
+        assert_eq!(shown["stage"], if works { "deployed" } else { "restart" });
+        assert_eq!(shown["agents"].is_null(), !works, "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_newer_version_installed_by_hand_must_pass_the_check_too() {
+    let (_root, p, repo) = fixture(false);
+    scheduler::tests::finish_set(&p).await;
+    let mut fake = ready();
+    reach(&p, &repo, &fake, Stage::Restart).await;
+    fake.running = Some("1.2.5");
+    fake.fails_check = Some("the web UI doesn't answer");
+    looks(&p, &repo, &fake, 1).await;
+    let why = hold(&p, &repo);
+    assert!(
+        why.contains("v1.2.5 runs, but failed its check: the web UI doesn't answer"),
+        "{why}"
+    );
+    assert_eq!(card(&p)["stage"], "restart");
+    assert!(!scheduler::pending_set(&p, &repo).unwrap().is_empty());
+    let back = "go back 1.2.5 to 1.2.4";
+    assert_eq!(fake.called(back), 0, "its owner chose that version");
+    fake.fails_check = None;
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(card(&p)["stage"], "deployed");
+    assert!(scheduler::pending_set(&p, &repo).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn no_agent_is_asked_for_the_last_release_while_the_boss_still_checks_the_next() {
+    use crate::upgrade::deploys;
+
+    let (_root, p, repo) = fixture(false);
+    let mut fake = ready();
+    released(&["ada"], &p, &repo, &mut fake).await;
+    let ada = due(&p, &repo, &fake);
+    assert_eq!(ada, ["ada"]);
+    let [old, new] = ["1.2.4", "1.2.5"].map(|version| version.parse().unwrap());
+    deploys::try_version(&p, new, old).unwrap();
+    fake.running = Some("1.2.5");
+    assert!(!asks(&p, &repo, &fake, &ada).await);
+    assert!(due(&p, &repo, &fake).is_empty());
+    assert_eq!(fake.called("ask ada"), 0);
+    let why = "the boss still has to check v1.2.5, which it runs now";
+    assert!(said(&p, &repo).contains(why), "{}", said(&p, &repo));
+    deploys::confirmed(&p, new).unwrap();
+    assert!(asks(&p, &repo, &fake, &due(&p, &repo, &fake)).await);
+    assert_eq!(fake.called("ask ada"), 1);
+}
+
+#[tokio::test]
+async fn an_agent_that_missed_three_requests_is_asked_again_only_after_an_hour() {
+    let (_root, p, repo) = fixture(false);
+    let mut fake = ready();
+    released(&["ada"], &p, &repo, &mut fake).await;
+    let minute = 61_000;
+    for _ in 0..3 {
+        let ada = due(&p, &repo, &fake);
+        assert_eq!(ada, ["ada"]);
+        assert!(asks(&p, &repo, &fake, &ada).await);
+        asked_ago(&p, &repo, minute);
+    }
+    let p = p.reload().unwrap();
+    assert!(due(&p, &repo, &fake).is_empty());
+    let why = "ada on hold (it didn't answer 3 requests";
+    assert!(said(&p, &repo).contains(why), "{}", said(&p, &repo));
+    asked_ago(&p, &repo, 60 * 60 * 1000);
+    assert_eq!(due(&p, &repo, &fake), ["ada"]);
+    // Once it answers, its misses count from zero.
+    fake.agent("ada", "1.2.3", Stands::Busy("a task runs".into()));
+    assert!(due(&p, &repo, &fake).is_empty());
+    fake.agent("ada", "1.2.3", Stands::Free);
+    asked_ago(&p, &repo, minute);
+    assert_eq!(due(&p, &repo, &fake), ["ada"]);
+}
+
+#[tokio::test]
+async fn a_refusal_holds_for_six_hours_also_once_the_boss_forgot_the_answer() {
+    let (_root, p, repo) = fixture(false);
+    let mut fake = ready();
+    released(&["ada"], &p, &repo, &mut fake).await;
+    let ada = due(&p, &repo, &fake);
+    assert!(asks(&p, &repo, &fake, &ada).await);
+    let refused = Stands::Refused {
+        why: "its owner pinned it".into(),
+        at_ms: now_ms(),
+    };
+    fake.agent("ada", "1.2.3", refused);
+    assert!(due(&p, &repo, &fake).is_empty());
+    fake.agent("ada", "1.2.3", Stands::Free);
+    let p = p.reload().unwrap();
+    asked_ago(&p, &repo, 60 * 60 * 1000);
+    assert!(due(&p, &repo, &fake).is_empty());
+    assert!(said(&p, &repo).ends_with("ada on hold (its owner pinned it)"));
+    asked_ago(&p, &repo, 6 * 60 * 60 * 1000);
+    assert_eq!(due(&p, &repo, &fake), ["ada"]);
+}
+
 #[tokio::test]
 async fn an_agent_that_refused_or_could_not_be_asked_says_why_and_is_asked_again_later() {
     let (_root, p, repo) = fixture(false);
@@ -970,23 +1617,12 @@ async fn an_agent_that_refused_or_could_not_be_asked_says_why_and_is_asked_again
         why: "ada refused the upgrade: its owner pinned it".into(),
         at_ms,
     };
-    let saved = |ago: u64| {
-        Store::update(&p.dir, &repo, |store| {
-            let agents = store.release_agents.take().unwrap();
-            let mut agents = serde_json::to_value(agents).unwrap();
-            for agent in agents["list"].as_array_mut().unwrap() {
-                agent["asked_ms"] = json!(now_ms() - ago);
-            }
-            store.release_agents = Some(serde_json::from_value(agents).unwrap());
-        })
-        .unwrap();
-    };
     fake.agent("ada", "1.2.3", refused(now_ms()));
-    saved(61_000);
+    asked_ago(&p, &repo, 61_000);
     assert_eq!(due(&p, &repo, &fake), ["bob"]);
     assert!(said(&p, &repo).contains("ada on hold (ada refused the upgrade: its owner pinned it)"));
     let six_hours = 6 * 60 * 60 * 1000;
-    saved(six_hours);
+    asked_ago(&p, &repo, six_hours);
     fake.agent("ada", "1.2.3", refused(now_ms() - six_hours));
     assert_eq!(due(&p, &repo, &fake), ["bob", "ada"]);
 }
@@ -1230,13 +1866,13 @@ async fn a_draft_waits_while_the_boss_is_due_to_restart() {
 async fn a_setup_failure_is_the_cards_hold_until_it_ends() {
     let (_root, p, repo) = fixture(false);
     let error = anyhow::anyhow!("no GitHub account can read example/app");
-    note_setup(&p, &repo, Some(&error)).unwrap();
+    note_setup(&p, &repo, &owner(), Some(&error)).unwrap();
     let held = cards(&p).unwrap();
     let why = held[0]["hold"].as_str().unwrap();
     assert!(why.contains("no GitHub account"));
-    note_setup(&p, &repo, Some(&error)).unwrap();
+    note_setup(&p, &repo, &owner(), Some(&error)).unwrap();
     assert_eq!(cards(&p).unwrap(), held);
-    note_setup(&p, &repo, None).unwrap();
+    note_setup(&p, &repo, &owner(), None).unwrap();
     assert!(cards(&p).unwrap()[0]["hold"].is_null());
     reach(&p, &repo, &Fake::default(), Stage::Bump).await;
 }
@@ -1284,7 +1920,7 @@ fn owner() -> By {
     }
 }
 
-fn fixture(protected: bool) -> (tempfile::TempDir, Profile, Repo) {
+pub(super) fn fixture(protected: bool) -> (tempfile::TempDir, Profile, Repo) {
     let (root, p, repo) = linked("example/app");
     Change {
         enabled: Some(true),
@@ -1297,7 +1933,7 @@ fn fixture(protected: bool) -> (tempfile::TempDir, Profile, Repo) {
     (root, p, repo)
 }
 
-async fn reach(p: &Profile, repo: &Repo, fake: &Fake, target: Stage) -> State {
+pub(super) async fn reach(p: &Profile, repo: &Repo, fake: &Fake, target: Stage) -> State {
     for _ in 0..10 {
         tick(p, repo, fake, fake).await.unwrap();
         let state = read(p, repo).unwrap().unwrap();
@@ -1309,19 +1945,33 @@ async fn reach(p: &Profile, repo: &Repo, fake: &Fake, target: Stage) -> State {
     panic!("didn't reach {target:?}")
 }
 
+/// `windows` run 100 fails on the bump's merge commit, and again on the boss's one re-run.
+async fn fails_twice(p: &Profile, repo: &Repo, fake: &Fake) {
+    fake.starts_on(SHA, 100, "windows", Some("failure"));
+    tick(p, repo, fake, fake).await.unwrap();
+    let shown = card(p);
+    assert_eq!(shown["stage"], "checks");
+    assert!(shown["hold"].is_null(), "{shown}");
+    assert_eq!(fake.writes(), [RERUN]);
+    fake.ends(100, "failure");
+    tick(p, repo, fake, fake).await.unwrap();
+}
+
 #[tokio::test]
-async fn failed_workflow_holds_the_merge_commit_in_needs_you_without_rerunning() {
+async fn a_workflow_that_failed_again_holds_the_merge_commit_when_nothing_plans_its_fix() {
     let (_root, p, repo) = fixture(false);
-    let mut fake = Fake {
+    p.set_fix_main_first(false).unwrap();
+    let fake = Fake {
         merged: true,
-        conclusion: Some("failure"),
         ..Default::default()
     };
     let checks = reach(&p, &repo, &fake, Stage::Checks).await;
-    tick(&p, &repo, &fake, &fake).await.unwrap();
+    fails_twice(&p, &repo, &fake).await;
     let held = cards(&p).unwrap();
     let why = held[0]["hold"].as_str().unwrap();
-    assert!(why.contains("windows") && why.contains(SHA) && why.contains("failure"));
+    for part in ["windows (run 100) failed", SHA, "Fix main first is off"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
     assert_eq!(held[0]["plan_id"], 42);
     assert_eq!(held[0]["entered_ms"], checks.entered_ms);
     assert!(held[0]["held_ms"].is_number());
@@ -1329,7 +1979,8 @@ async fn failed_workflow_holds_the_merge_commit_in_needs_you_without_rerunning()
         .await
         .unwrap();
     assert_eq!(cards(&p).unwrap(), held);
-    fake.conclusion = Some("success");
+    assert_eq!(fake.writes(), [RERUN]);
+    fake.runs_again(100, Some("success"));
     reach(&p, &repo, &fake, Stage::Ready).await;
     assert!(cards(&p).unwrap()[0]["hold"].is_null());
 }
@@ -1356,20 +2007,25 @@ async fn restart_follows_the_saved_pull_then_only_the_protected_checks_on_its_me
     restarted.calls.lock().unwrap().clear();
     tick(&p, &repo, &restarted, &restarted).await.unwrap();
     assert_eq!(read(&p, &repo).unwrap().unwrap(), checks);
-    // A required job can fail while other jobs in its workflow still run.
+    // A required job can fail while other jobs in its workflow still run. GitHub re-runs it
+    // only once they ended.
     restarted.failed_job = true;
     tick(&p, &repo, &restarted, &restarted).await.unwrap();
-    let held = cards(&p).unwrap();
-    let why = held[0]["hold"].as_str().unwrap();
-    assert!(why.contains("windows / tests") && why.contains("failure"));
+    assert_eq!(read(&p, &repo).unwrap().unwrap(), checks);
+    assert!(restarted.writes().is_empty());
     restarted.failed_job = false;
-    restarted.conclusion = Some("success");
+    restarted.starts_on(SHA, 100, "windows", Some("failure"));
+    tick(&p, &repo, &restarted, &restarted).await.unwrap();
+    assert_eq!(restarted.writes(), [RERUN]);
+    restarted.ends(100, "success");
     reach(&p.reload().unwrap(), &repo, &restarted, Stage::Ready).await;
     let calls = restarted.calls.lock().unwrap();
     assert!(
-        calls
-            .iter()
-            .all(|c| c.contains(SHA) || c.ends_with("/main") || c.ends_with("/protection"))
+        calls.iter().all(|c| c.contains(SHA)
+            || c.ends_with("/main")
+            || c.ends_with("/protection")
+            || c.contains("actions/runs/100")),
+        "{calls:?}"
     );
     assert!(calls.iter().any(|c| c.contains("check-runs")));
 }
@@ -1458,6 +2114,2005 @@ async fn restart_keeps_the_draft_and_never_submits_an_acknowledged_plan_again() 
     );
     reach(&p, &repo, &second, Stage::Merge).await;
     assert_eq!(second.calls.lock().unwrap().as_slice(), ["submit"]);
+}
+
+/// The checks failed, and pull request 88 is to fix them.
+fn being_fixed(p: &Profile, repo: &Repo) {
+    let failed = Failed {
+        what: "windows failed on the merge commit".into(),
+        fixed_by: Some(Fixer {
+            kind: FixerKind::PullRequest,
+            number: 88,
+            url: Some("https://github.com/example/app/pull/88".into()),
+        }),
+        waits_for: "pull request #88 to merge".into(),
+        failed_jobs_rerun: true,
+        repairs: 1,
+        tried: vec!["re-ran the failed jobs".into()],
+    };
+    pause_for_fix(p, repo, &owner(), failed).unwrap();
+}
+
+fn pause_now(p: &Profile, repo: &Repo) -> Answer {
+    pause(p, repo, &owner(), "test").unwrap()
+}
+
+fn resume_now(p: &Profile, repo: &Repo, confirmed: Option<&str>) -> Answer {
+    resume(p, repo, &owner(), "test", confirmed).unwrap()
+}
+
+fn confirm(answer: Answer) -> Confirm {
+    match answer {
+        Answer::Confirm(confirm) => confirm,
+        other => panic!("{other:?}"),
+    }
+}
+
+pub(super) fn card(p: &Profile) -> Value {
+    cards(p).unwrap().remove(0)
+}
+
+fn origins(p: &Profile) -> Vec<String> {
+    crate::audit::AuditLog::read(&p.audit_path(), 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| entry.origin)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_release_pauses_and_resumes_by_hand_at_each_stage_before_its_tag() {
+    for stage in [
+        Stage::Trigger,
+        Stage::Bump,
+        Stage::Merge,
+        Stage::Checks,
+        Stage::Ready,
+    ] {
+        let (_root, p, repo) = fixture(false);
+        let fake = ready();
+        if stage != Stage::Trigger {
+            reach(&p, &repo, &fake, stage).await;
+        }
+        let label = json!(stage).as_str().unwrap().to_owned();
+        assert!(matches!(pause_now(&p, &repo), Answer::Done(_)), "{label}");
+        let shown = card(&p);
+        assert_eq!(shown["stage"], label.as_str());
+        assert_eq!(shown["status"], "paused_by_hand");
+        assert_eq!(shown["paused_by_hand"]["by"], "owner");
+        assert_eq!(shown["paused_by_hand"]["from"], "test");
+        assert!(shown["paused_for_fix"].is_null() && shown["resume_confirm"].is_null());
+        assert!(shown["hold"].is_null() && shown["resume_refused"].is_null());
+        assert!(matches!(pause_now(&p, &repo), Answer::Refused(why) if why.contains("already")));
+
+        let calls = fake.calls.lock().unwrap().len();
+        let saved = read(&p, &repo).unwrap();
+        for _ in 0..2 {
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+        }
+        assert_eq!(fake.calls.lock().unwrap().len(), calls, "{label}");
+        assert_eq!(read(&p, &repo).unwrap(), saved);
+        assert_eq!(next_look(&p, &repo).unwrap(), Duration::from_secs(30));
+
+        assert!(matches!(resume_now(&p, &repo, None), Answer::Done(_)));
+        assert_eq!(card(&p)["status"], "running");
+        assert!(
+            matches!(resume_now(&p, &repo, None), Answer::Refused(why) if why.contains("isn't paused"))
+        );
+        let audited = origins(&p);
+        for said in ["paused by hand at", "resumed by hand at"] {
+            let said = format!("{said} {label} by owner from test");
+            assert_eq!(
+                audited.iter().filter(|o| o.contains(&said)).count(),
+                1,
+                "{audited:?}"
+            );
+        }
+        reach(&p, &repo, &fake, Stage::Publish).await;
+        assert_eq!(fake.called("POST git/refs"), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_release_past_its_tag_refuses_a_pause_and_a_resume_by_hand() {
+    let (_root, p, repo) = fixture(false);
+    let mut fake = ready();
+    for stage in [
+        Stage::Publish,
+        Stage::Verify,
+        Stage::Deploy,
+        Stage::Restart,
+        Stage::Deployed,
+    ] {
+        if stage == Stage::Deployed {
+            fake.running = Some("1.2.4");
+        }
+        reach(&p, &repo, &fake, stage).await;
+        let saved = read(&p, &repo).unwrap();
+        let audited = origins(&p);
+        for answer in [pause_now(&p, &repo), resume_now(&p, &repo, None)] {
+            let Answer::Refused(why) = answer else {
+                panic!("{answer:?}")
+            };
+            assert!(
+                why.contains("v1.2.4") && why.contains("past its tag"),
+                "{why}"
+            );
+            assert!(why.contains(json!(stage).as_str().unwrap()), "{why}");
+            assert_eq!(card(&p)["pause_refused"], why);
+            assert_eq!(card(&p)["resume_refused"], why);
+        }
+        assert_eq!(read(&p, &repo).unwrap(), saved);
+        assert_eq!(origins(&p), audited);
+    }
+    switch(&p, &repo, false);
+    assert!(matches!(pause_now(&p, &repo), Answer::Refused(why) if why.contains("are off")));
+}
+
+#[tokio::test]
+async fn a_release_being_fixed_leaves_needs_you_and_its_card_says_what_it_waits_for() {
+    let (_root, p, repo) = fixture(false);
+    let mut fake = ready();
+    // Someone cancelled it, which isn't a failure to repair.
+    fake.conclusion = Some("cancelled");
+    reach(&p, &repo, &fake, Stage::Checks).await;
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(card(&p)["status"], "needs_you");
+    assert!(fake.writes().is_empty());
+    being_fixed(&p, &repo);
+    // Without GitHub it can't see that the fix is in, which its owner can end.
+    let error = anyhow::anyhow!("no GitHub account can read example/app");
+    note_setup(&p, &repo, &owner(), Some(&error)).unwrap();
+    let shown = card(&p);
+    assert_eq!(shown["status"], "needs_you");
+    assert!(
+        shown["hold"]
+            .as_str()
+            .unwrap()
+            .contains("no GitHub account")
+    );
+    assert!(shown["held_ms"].is_u64() && shown["paused_for_fix"].is_object());
+    note_setup(&p, &repo, &owner(), None).unwrap();
+    let shown = card(&p);
+    assert_eq!(shown["status"], "paused_for_fix");
+    assert!(shown["hold"].is_null() && shown["held_ms"].is_null());
+    let fix = &shown["paused_for_fix"];
+    assert_eq!(fix["stage"], "checks");
+    assert_eq!(fix["what"], "windows failed on the merge commit");
+    assert_eq!(fix["fixed_by"]["kind"], "pull_request");
+    assert_eq!(fix["fixed_by"]["number"], 88);
+    assert_eq!(fix["waits_for"], "pull request #88 to merge");
+    assert_eq!(shown["failed_jobs_rerun"], true);
+    assert_eq!(shown["repairs"], 1);
+    assert_eq!(shown["tried"], json!(["re-ran the failed jobs"]));
+    assert!(shown["paused_by_hand"].is_null());
+    let said = shown["resume_confirm"]["text"].as_str().unwrap();
+    for part in [
+        "v1.2.4",
+        "windows failed",
+        "isn't fixed yet",
+        "#88",
+        "run again",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    let audited = origins(&p).join("\n");
+    for part in [
+        "went from trigger (running) to bump (running)",
+        "went from checks (running) to checks (needs you): ",
+        "paused at checks while this is being fixed: windows failed",
+    ] {
+        assert!(audited.contains(part), "{part}: {audited}");
+    }
+}
+
+#[tokio::test]
+async fn a_fix_that_is_in_ends_only_its_own_pause() {
+    for by_hand in [false, true] {
+        let (_root, p, repo) = fixture(false);
+        let fake = ready();
+        reach(&p, &repo, &fake, Stage::Checks).await;
+        being_fixed(&p, &repo);
+        if by_hand {
+            pause_now(&p, &repo);
+            assert_eq!(card(&p)["status"], "paused_by_hand");
+            assert!(card(&p)["paused_for_fix"].is_object(), "two facts");
+        }
+        fix_is_in(&p, &repo, &owner()).unwrap();
+        let shown = card(&p);
+        assert!(shown["paused_for_fix"].is_null() && shown["check_again"].is_null());
+        assert_eq!(shown["repairs"], 1, "what was tried is kept");
+        assert_eq!(shown["paused_by_hand"].is_object(), by_hand);
+        assert!(origins(&p).last().unwrap().contains("the fix is in"));
+        tick(&p, &repo, &fake, &fake).await.unwrap();
+        let stage = read(&p, &repo).unwrap().unwrap().stage;
+        assert_eq!(stage, if by_hand { Stage::Checks } else { Stage::Ready });
+        if by_hand {
+            assert!(matches!(resume_now(&p, &repo, None), Answer::Done(_)));
+            reach(&p, &repo, &fake, Stage::Ready).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_resume_changes_nothing_and_a_confirmed_one_ends_both_pauses() {
+    let (_root, p, repo) = fixture(false);
+    let fake = ready();
+    reach(&p, &repo, &fake, Stage::Checks).await;
+    being_fixed(&p, &repo);
+    pause_now(&p, &repo);
+    let saved = read(&p, &repo).unwrap();
+    let audited = origins(&p);
+    let old = confirm(resume_now(&p, &repo, None));
+    assert_eq!(card(&p)["resume_confirm"], json!(old));
+    assert_eq!(confirm(resume_now(&p, &repo, Some("yes"))), old);
+    assert_eq!(read(&p, &repo).unwrap(), saved);
+    assert_eq!(origins(&p), audited);
+
+    // Confirming an older failure doesn't confirm this one.
+    let failed = Failed {
+        what: "tests failed too".into(),
+        fixed_by: None,
+        waits_for: "someone to fix it".into(),
+        failed_jobs_rerun: true,
+        repairs: 2,
+        tried: vec![],
+    };
+    pause_for_fix(&p, &repo, &owner(), failed).unwrap();
+    let new = confirm(resume_now(&p, &repo, Some(&old.token)));
+    assert!(new.text.contains("tests failed too") && new.text.contains("nothing is fixing it"));
+    assert!(card(&p)["paused_by_hand"].is_object());
+
+    assert!(matches!(
+        resume_now(&p, &repo, Some(&new.token)),
+        Answer::Done(_)
+    ));
+    let shown = card(&p);
+    assert!(shown["paused_by_hand"].is_null() && shown["paused_for_fix"].is_null());
+    assert_eq!(shown["status"], "check_again");
+    assert_eq!(shown["check_again"]["stage"], "checks");
+    assert_eq!(shown["check_again"]["what"], "tests failed too");
+    let last = origins(&p).pop().unwrap();
+    assert!(
+        last.contains("without its fix") && last.contains("must run again"),
+        "{last}"
+    );
+
+    // GitHub's answer about the earlier run neither passes nor skips the check: it runs again.
+    fake.starts_on(SHA, 100, "windows", Some("failure"));
+    let p = p.reload().unwrap();
+    for _ in 0..3 {
+        tick(&p, &repo, &fake, &fake).await.unwrap();
+    }
+    assert_eq!(card(&p)["status"], "check_again");
+    assert_eq!(card(&p)["check_again"], shown["check_again"]);
+    assert_eq!(fake.writes(), [RERUN]);
+    fake.ends(100, "success");
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    assert!(card(&p)["check_again"].is_null());
+}
+
+#[tokio::test]
+async fn a_paused_release_stays_paused_across_a_restart_and_a_change_of_settings() {
+    let (root, p, repo) = fixture(false);
+    let fake = ready();
+    reach(&p, &repo, &fake, Stage::Checks).await;
+    being_fixed(&p, &repo);
+    pause_now(&p, &repo);
+    let shown = card(&p);
+    let calls = fake.calls.lock().unwrap().len();
+    drop(p);
+    let p = Profile::open_in(root.path(), "boss").unwrap();
+    let repo = RepoStore::load(&p.repos_path()).unwrap().repos.remove(0);
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(card(&p), shown);
+    switch(&p, &repo, false);
+    switch(&p, &repo, true);
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(card(&p), shown);
+    assert_eq!(fake.calls.lock().unwrap().len(), calls);
+}
+
+#[tokio::test]
+async fn giving_up_a_release_keeps_its_owners_pause_but_never_one_being_fixed() {
+    let (_root, p, repo) = fixture(false);
+    let fake = Fake {
+        stopped: true,
+        ..Default::default()
+    };
+    reach(&p, &repo, &fake, Stage::Bump).await;
+    for _ in 0..4 {
+        tick(&p, &repo, &fake, &fake).await.unwrap();
+    }
+    assert!(read(&p, &repo).unwrap().unwrap().abandoned);
+    being_fixed(&p, &repo);
+    switch(&p, &repo, false);
+    switch(&p, &repo, true);
+    assert_eq!(card(&p)["status"], "paused_for_fix");
+    assert_eq!(card(&p)["version"], "1.2.4");
+    fix_is_in(&p, &repo, &owner()).unwrap();
+    pause_now(&p, &repo);
+    switch(&p, &repo, false);
+    switch(&p, &repo, true);
+    let shown = card(&p);
+    assert_eq!(shown["stage"], "trigger");
+    assert_eq!(shown["status"], "paused_by_hand");
+}
+
+#[tokio::test]
+async fn a_pause_during_a_look_keeps_its_work_and_starts_nothing_more() {
+    let compare: &'static str = format!("GET compare/{SHA}...main").leak();
+    for (stage, at, never) in [
+        (Stage::Bump, "draft", "submit"),
+        (Stage::Bump, "progress", "submit"),
+        // The tag is its ref: the object made first for it is nothing anyone sees.
+        (Stage::Ready, compare, "POST git/refs"),
+    ] {
+        let (_root, p, repo) = fixture(false);
+        let mut fake = ready();
+        reach(&p, &repo, &fake, stage).await;
+        if at == "progress" {
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+        }
+        fake.pause_at = Some((p.clone(), repo.clone(), at));
+        for _ in 0..3 {
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+        }
+        let state = read(&p, &repo).unwrap().unwrap();
+        assert_eq!(state.stage, stage, "{at}");
+        assert!(state.hold.is_none(), "{state:?}");
+        assert_eq!(state.plan.as_deref(), Some(PLAN), "the draft is kept");
+        assert_eq!(card(&p)["status"], "paused_by_hand");
+        assert_eq!(fake.called(never), 0, "{at}");
+        fake.pause_at = None;
+        resume_now(&p, &repo, None);
+        reach(&p, &repo, &fake, Stage::Publish).await;
+        assert_eq!((fake.called("draft"), fake.called(never)), (1, 1), "{at}");
+    }
+}
+
+#[tokio::test]
+async fn a_record_from_before_pauses_loads_and_goes_on() {
+    let (_root, p, repo) = fixture(false);
+    let fake = ready();
+    let state = reach(&p, &repo, &fake, Stage::Checks).await;
+    let old = serde_json::to_value(&state).unwrap();
+    assert!(old.get("paused").is_none(), "{old}");
+    assert_eq!(serde_json::from_value::<State>(old).unwrap(), state);
+    let shown = card(&p);
+    assert_eq!(shown["status"], "running");
+    assert_eq!(shown["failed_jobs_rerun"], false);
+    assert_eq!(shown["repairs"], 0);
+    assert_eq!(shown["tried"], json!([]));
+    for field in [
+        "paused_by_hand",
+        "paused_for_fix",
+        "check_again",
+        "succeeded_by",
+        "replaces",
+        "pause_refused",
+        "resume_confirm",
+    ] {
+        assert_eq!(shown.get(field), Some(&Value::Null), "{field}");
+    }
+    // A record that kept only some of the fields loads too.
+    let mut partly = serde_json::to_value(&state).unwrap();
+    partly["paused"] = json!({"succeeded_by":"1.2.5","replaces":"1.2.3"});
+    let partly: State = serde_json::from_value(partly).unwrap();
+    let fields = partly.pause_fields(&repo);
+    assert_eq!(fields["succeeded_by"], "1.2.5");
+    assert_eq!(fields["replaces"], "1.2.3");
+    assert_eq!(fields["status"], "running");
+    reach(&p, &repo, &fake, Stage::Ready).await;
+}
+
+/// A release whose bump's pull request is open, and whose `ci` run 100 failed on it.
+async fn failed_bump() -> (tempfile::TempDir, Profile, Repo, Fake) {
+    let (root, p, repo) = fixture(false);
+    p.set_fix_main_first(true).unwrap();
+    let fake = Fake::default();
+    reach(&p, &repo, &fake, Stage::Merge).await;
+    fake.starts(100, "ci", Some("failure"));
+    (root, p, repo, fake)
+}
+
+/// [`failed_bump`], which failed again when re-run: issue 90 is to fix it.
+async fn bump_being_fixed() -> (tempfile::TempDir, Profile, Repo, Fake) {
+    let (root, p, repo, fake) = failed_bump().await;
+    looks(&p, &repo, &fake, 1).await;
+    fake.ends(100, "failure");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(waits_for_issue(&p), 90);
+    (root, p, repo, fake)
+}
+
+pub(super) async fn looks(p: &Profile, repo: &Repo, fake: &Fake, times: usize) {
+    for _ in 0..times {
+        tick(p, repo, fake, fake).await.unwrap();
+    }
+}
+
+/// The issue whose fix the release is paused for.
+fn waits_for_issue(p: &Profile) -> u64 {
+    let shown = card(p);
+    assert_eq!(shown["status"], "paused_for_fix", "{shown}");
+    assert!(shown["hold"].is_null());
+    let by = &shown["paused_for_fix"]["fixed_by"];
+    assert_eq!(by["kind"], "issue");
+    by["number"].as_u64().unwrap()
+}
+
+/// The bump, brought up to date with the fix, passes its checks and merges.
+async fn goes_on_with_the_fix(p: &Profile, repo: &Repo, fake: &mut Fake) {
+    let updates = fake.called(UPDATE);
+    looks(p, repo, fake, 3).await;
+    assert_eq!(fake.called(UPDATE), updates + 1);
+    fake.starts(199, "ci", Some("success"));
+    looks(p, repo, fake, 1).await;
+    assert_eq!(card(p)["status"], "running");
+    fake.merged = true;
+    reach(p, repo, fake, Stage::Checks).await;
+}
+
+pub(super) fn audited(p: &Profile, said: &str) -> usize {
+    origins(p).iter().filter(|o| o.contains(said)).count()
+}
+
+/// Issue `number` as Fix main first keeps it, its plan's run being [`FIX_RUN`].
+fn fix_main_took(p: &Profile, number: u64, verdict: &str, open: bool) {
+    let taken = json!({"title":"CI fails", "taken_ms":1, "open":open, "verdict":verdict,
+        "url":format!("https://github.com/example/app/issues/{number}"),
+        "source":{"by":"workflow","run":100},
+        "plan":{"plan":9,"run":FIX_RUN,"priority":"urgent"}});
+    let state = json!({"repos":{"example/app":{"issues":{number.to_string():taken}}}});
+    std::fs::write(fix_main::State::path(p), state.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_flake_of_the_bump_passes_on_its_one_re_run_and_the_release_goes_on() {
+    let (_root, p, repo, mut fake) = failed_bump().await;
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(fake.writes(), [RERUN], "once, and nothing else");
+    let shown = card(&p);
+    assert_eq!(shown["status"], "running");
+    assert_eq!(shown["failed_jobs_rerun"], true);
+    assert_eq!(shown["repairs"], 0, "a re-run isn't a repair");
+    fake.ends(100, "success");
+    looks(&p, &repo, &fake, 2).await;
+    assert_eq!(fake.writes(), [RERUN]);
+    assert_eq!(audited(&p, "re-ran the failed jobs of ci (run 100)"), 1);
+    assert_eq!(audited(&p, "what failed passed on its re-run"), 1);
+    fake.merged = true;
+    reach(&p, &repo, &fake, Stage::Checks).await;
+    assert_eq!(card(&p)["failed_jobs_rerun"], false);
+}
+
+#[tokio::test]
+async fn a_second_failure_of_the_bump_pauses_the_release_for_the_p0_issue_it_opens() {
+    let (_root, p, repo, fake) = bump_being_fixed().await;
+    let shown = card(&p);
+    assert_eq!(shown["repairs"], 1);
+    assert_eq!(shown["failed_jobs_rerun"], true);
+    let fix = &shown["paused_for_fix"];
+    assert_eq!(fix["stage"], "merge");
+    let what = fix["what"].as_str().unwrap();
+    assert!(
+        what.contains("ci (run 100)") && what.contains("#17"),
+        "{what}"
+    );
+    assert_eq!(fix["waits_for"], "the fix of issue #90 on main");
+    let tried = shown["tried"].to_string();
+    assert!(tried.contains("re-ran the failed jobs") && tried.contains("repair 1: issue #90"));
+
+    let issue = fake.remote.lock().unwrap().issues[&90].clone();
+    assert!(issue["title"].as_str().unwrap().contains("v1.2.4"));
+    let body = issue["body"].as_str().unwrap();
+    for part in [
+        "https://github.com/example/app/actions/runs/100",
+        "`test`",
+        "pull request #17",
+        "Fix it on the default branch",
+    ] {
+        assert!(body.contains(part), "{part}: {body}");
+    }
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(fake.writes(), [RERUN, "POST issues"]);
+    assert_eq!(card(&p), shown);
+    assert_eq!(audited(&p, "opened issue #90 to fix it"), 1);
+    assert_eq!(audited(&p, "paused at merge while this is being fixed"), 1);
+}
+
+#[tokio::test]
+async fn the_bump_goes_on_once_its_branch_has_mains_fix() {
+    let (_root, p, repo, mut fake) = bump_being_fixed().await;
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(audited(&p, "the fix is in for ci (run 100)"), 1);
+    goes_on_with_the_fix(&p, &repo, &mut fake).await;
+    assert_eq!(fake.writes(), [RERUN, "POST issues", UPDATE]);
+    assert_eq!(audited(&p, "takes main with the fix"), 1);
+    assert_eq!(audited(&p, "has main with the fix"), 1);
+}
+
+#[tokio::test]
+async fn a_bump_that_already_has_the_fix_goes_on_only_once_its_failed_check_ran_again() {
+    let (_root, p, repo, mut fake) = bump_being_fixed().await;
+    fake.remote.lock().unwrap().has_fix.push(HEAD.into());
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(fake.writes(), [RERUN, "POST issues", RERUN]);
+    assert_eq!(card(&p)["status"], "check_again");
+    fake.ends(100, "success");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(card(&p)["status"], "running");
+    assert_eq!(card(&p)["repairs"], 1);
+    fake.merged = true;
+    reach(&p, &repo, &fake, Stage::Checks).await;
+}
+
+#[tokio::test]
+async fn only_an_open_issue_of_the_same_failure_that_fix_main_first_plans_is_used_again() {
+    for (same, taken, used) in [(true, false, 43), (false, false, 90), (false, true, 40)] {
+        let (_root, p, repo, fake) = failed_bump().await;
+        looks(&p, &repo, &fake, 1).await;
+        fake.ends(100, "failure");
+        {
+            let mut remote = fake.remote.lock().unwrap();
+            let mut open = |issue, run, workflow, job, author: &str| {
+                let body = format!("https://github.com/example/app/actions/runs/{run} failed");
+                remote.issue(issue, &json!("CI fails"), &json!(body), author);
+                if run != 100 {
+                    remote.runs.push(Checked {
+                        tag: None,
+                        id: run,
+                        workflow,
+                        job,
+                        head: "main-failed".into(),
+                        attempts: vec![Some("failure")],
+                        title: None,
+                        started: None,
+                    });
+                }
+            };
+            // Anyone can write an issue that names the run.
+            open(40, 100, "ci", "test", "stranger");
+            open(41, 51, "docs", "test", "github-actions[bot]");
+            open(42, 52, "ci", "lint", "github-actions[bot]");
+            if same {
+                open(43, 53, "ci", "test", "github-actions[bot]");
+            }
+        }
+        if taken {
+            fix_main_took(&p, 40, "real", true);
+        }
+        looks(&p, &repo, &fake, 2).await;
+        assert_eq!(waits_for_issue(&p), used);
+        assert_eq!(fake.called("POST issues"), usize::from(used == 90));
+        let words = format!("uses open issue #{used} for the same failure");
+        assert_eq!(audited(&p, &words), usize::from(used != 90));
+    }
+}
+
+#[tokio::test]
+async fn an_issue_of_someone_else_isnt_the_one_whose_answer_got_lost() {
+    let (_root, p, repo, mut fake) = failed_bump().await;
+    looks(&p, &repo, &fake, 1).await;
+    fake.ends(100, "failure");
+    fake.rejected = Some("POST issues");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(fake.called("POST issues"), 1);
+    fake.rejected = None;
+    let body = "https://github.com/example/app/actions/runs/100 failed";
+    fake.opened(40, &json!("CI fails"), &json!(body), "stranger");
+    looks(&p, &repo, &fake, 2).await;
+    assert_eq!(waits_for_issue(&p), 90);
+    assert_eq!(fake.called("POST issues"), 2);
+}
+
+#[tokio::test]
+async fn a_bump_that_a_person_merged_or_closed_while_it_was_fixed_waits_for_no_fix() {
+    for merged in [true, false] {
+        let (_root, p, repo, mut fake) = bump_being_fixed().await;
+        fake.merged = merged;
+        fake.closed = true;
+        looks(&p, &repo, &fake, 1).await;
+        assert!(card(&p)["paused_for_fix"].is_null());
+        let how = if merged {
+            "merged"
+        } else {
+            "closed without merging"
+        };
+        let said = format!("its version bump's pull request #17 was {how}");
+        assert_eq!(audited(&p, &said), 1);
+        if merged {
+            reach(&p, &repo, &fake, Stage::Checks).await;
+            assert_eq!(commit(&p, &repo), SHA);
+        } else {
+            looks(&p, &repo, &fake, 1).await;
+            assert_eq!(card(&p)["status"], "needs_you");
+        }
+        assert_eq!(fake.writes(), [RERUN, "POST issues"]);
+    }
+}
+
+/// Why the release holds a pull request of plan run `run` that closes `closes`.
+fn release_holds(p: &Profile, number: u64, closes: Option<u64>, run: &str) -> Option<String> {
+    let closes: Vec<_> = closes
+        .map(|n| format!("example/app#{n}"))
+        .into_iter()
+        .collect();
+    fix_main::hold::release_holding(p, "example/app", Some(number), &closes, Some(run))
+}
+
+#[tokio::test]
+async fn other_merges_wait_for_the_bump_but_go_on_while_the_release_is_paused() {
+    let (_root, p, repo, fake) = failed_bump().await;
+    let other = || release_holds(&p, 8, None, "other-run");
+    let held = Some("held: release v1.2.4 is merging its version bump (#17)".to_owned());
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(other(), held, "its checks run again");
+    assert_eq!(
+        crate::repo_lessons::merge::merge_hold(&p, &repo).unwrap(),
+        held
+    );
+    let run = read(&p, &repo).unwrap().unwrap().run.unwrap();
+    assert_eq!(release_holds(&p, 17, None, "other-run"), None, "the bump");
+    assert_eq!(release_holds(&p, 99, None, &run), None, "the bump's plan");
+
+    fake.ends(100, "failure");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(waits_for_issue(&p), 90);
+    assert_eq!(other(), None, "being fixed");
+    assert_eq!(
+        crate::repo_lessons::merge::merge_hold(&p, &repo).unwrap(),
+        None
+    );
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(other(), held, "the bump is about to take main");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(fake.called(UPDATE), 1);
+    assert_eq!(other(), held, "the bump takes main");
+    pause_now(&p, &repo);
+    assert_eq!(other(), None, "paused by hand");
+    resume_now(&p, &repo, None);
+    assert_eq!(other(), held);
+    Store::update(&p.dir, &repo, |s| {
+        s.release_flow.as_mut().unwrap().hold = Some("needs you".into());
+    })
+    .unwrap();
+    assert_eq!(other(), None, "it needs its owner");
+}
+
+#[tokio::test]
+async fn a_bump_whose_plan_ended_with_its_pull_request_open_needs_its_owner_and_holds_no_merge() {
+    for resumed in [true, false] {
+        let (_root, p, repo) = fixture(false);
+        let mut fake = Fake::default();
+        reach(&p, &repo, &fake, Stage::Merge).await;
+        let other = || release_holds(&p, 8, None, "other-run");
+        looks(&p, &repo, &fake, 1).await;
+        assert!(other().is_some());
+        fake.left_open = true;
+        looks(&p, &repo, &fake, 2).await;
+        let why = hold(&p, &repo);
+        assert!(
+            why.contains("Plan 42 ended") && why.contains("#17 is still open"),
+            "{why}"
+        );
+        assert_eq!(card(&p)["status"], "needs_you");
+        assert_eq!(other(), None, "nothing merges the bump");
+        if resumed {
+            fake.left_open = false;
+            looks(&p, &repo, &fake, 1).await;
+            assert_eq!(card(&p)["status"], "running");
+            assert!(other().is_some());
+        }
+        // Its owner can also merge it.
+        fake.merged = true;
+        reach(&p, &repo, &fake, Stage::Checks).await;
+        assert_eq!(card(&p)["status"], "running");
+    }
+}
+
+#[tokio::test]
+async fn neither_the_release_nor_fix_main_first_holds_what_the_other_waits_for() {
+    for verdict in ["urgent", "real"] {
+        let (_root, p, repo, mut fake) = bump_being_fixed().await;
+        let run = read(&p, &repo).unwrap().unwrap().run.unwrap();
+        let main_holds = |closes: &[String], run: &str| {
+            fix_main::hold::holding_run(&p, "example/app", closes, Some(run))
+        };
+        let fix = ["example/app#90".to_owned()];
+        fix_main_took(&p, 90, verdict, true);
+        assert_eq!(release_holds(&p, 88, Some(90), FIX_RUN), None);
+        assert_eq!(main_holds(&fix, FIX_RUN), None);
+        // Only a real break of main holds the bump, whose release then waits for the same fix.
+        let held = (verdict == "real").then_some(90);
+        assert_eq!(main_holds(&[], &run), held, "{verdict}");
+        assert_eq!(waits_for_issue(&p), 90);
+
+        // Going on without the fix, the release holds other merges, but never the fix.
+        let token = confirm(resume_now(&p, &repo, None)).token;
+        resume_now(&p, &repo, Some(&token));
+        assert!(release_holds(&p, 8, Some(7), "other-run").is_some());
+        assert_eq!(release_holds(&p, 88, Some(90), "other-run"), None);
+        assert_eq!(release_holds(&p, 88, None, FIX_RUN), None);
+        looks(&p, &repo, &fake, 1).await;
+        fake.ends(100, "failure");
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(waits_for_issue(&p), 90);
+
+        fake.closes(90, "completed");
+        fix_main_took(&p, 90, verdict, false);
+        assert_eq!(main_holds(&[], &run), None, "main has the fix");
+        looks(&p, &repo, &fake, 1).await;
+        goes_on_with_the_fix(&p, &repo, &mut fake).await;
+    }
+}
+
+#[tokio::test]
+async fn a_third_failure_of_one_release_asks_its_owner_with_what_was_tried() {
+    let (_root, p, repo, mut fake) = bump_being_fixed().await;
+    for (fixed, run, repairs) in [(90, 101, 2), (91, 102, 2)] {
+        fake.closes(fixed, "completed");
+        looks(&p, &repo, &fake, 3).await;
+        fake.starts(run, "ci", Some("failure"));
+        looks(&p, &repo, &fake, 1).await;
+        fake.ends(run, "failure");
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(card(&p)["repairs"], repairs);
+    }
+    let shown = card(&p);
+    assert_eq!(shown["status"], "needs_you");
+    assert!(shown["paused_for_fix"].is_null());
+    let why = shown["hold"].as_str().unwrap();
+    for part in ["ci (run 102) failed", "2 repairs", "issue #90", "issue #91"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    let writes = fake.writes();
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(fake.writes(), writes);
+    assert_eq!(fake.called("POST issues"), 2);
+    assert_eq!(card(&p), shown);
+    assert_eq!(audited(&p, "to merge (needs you): ci (run 102)"), 1);
+
+    // The owner got it to pass.
+    fake.remote
+        .lock()
+        .unwrap()
+        .run("102")
+        .attempts
+        .push(Some("success"));
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(card(&p)["status"], "running");
+    fake.merged = true;
+    reach(&p, &repo, &fake, Stage::Checks).await;
+}
+
+#[tokio::test]
+async fn a_failed_fix_asks_the_owner_and_a_later_fix_lets_the_release_go_on() {
+    for (closed, says) in [
+        (true, "issue #90 was closed without a fix"),
+        (
+            false,
+            "plan 9 ended, and issue #90 it was to fix is still open",
+        ),
+    ] {
+        let (_root, p, repo, mut fake) = bump_being_fixed().await;
+        fix_main_took(&p, 90, "urgent", true);
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(waits_for_issue(&p), 90, "its plan runs");
+        if closed {
+            fake.closes(90, "not_planned");
+        } else {
+            fake.remote.lock().unwrap().fix_ended = true;
+        }
+        looks(&p, &repo, &fake, 1).await;
+        let shown = card(&p);
+        assert_eq!(shown["status"], "needs_you");
+        assert!(shown["paused_for_fix"].is_null());
+        let why = shown["hold"].as_str().unwrap();
+        for part in [
+            "Its fix failed",
+            says,
+            "re-ran the failed jobs",
+            "ci (run 100)",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        looks(&p, &repo, &fake, 3).await;
+        assert_eq!(card(&p), shown);
+        assert_eq!(fake.writes(), [RERUN, "POST issues"]);
+        assert_eq!(audited(&p, "no longer paused for a fix"), 1);
+
+        fake.closes(90, "completed");
+        goes_on_with_the_fix(&p, &repo, &mut fake).await;
+        assert_eq!(audited(&p, "issue #90 is fixed after all"), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_second_failure_asks_the_owner_when_nothing_plans_the_fix() {
+    let (_root, p, repo, fake) = failed_bump().await;
+    p.set_fix_main_first(false).unwrap();
+    looks(&p, &repo, &fake, 1).await;
+    fake.ends(100, "failure");
+    looks(&p, &repo, &fake, 2).await;
+    let why = hold(&p, &repo);
+    assert!(why.contains("Fix main first is off"), "{why}");
+    assert_eq!(fake.writes(), [RERUN]);
+}
+
+#[tokio::test]
+async fn an_issue_that_joined_another_waits_for_a_plan_of_its_own_before_its_fix_counts_as_failed()
+{
+    let (_root, p, repo, mut fake) = bump_being_fixed().await;
+    fix_main_took(&p, 7, "real", true);
+    let path = fix_main::State::path(&p);
+    let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let issues = &mut kept["repos"]["example/app"]["issues"];
+    let mut joined = issues["7"].clone();
+    joined.as_object_mut().unwrap().remove("plan");
+    joined["joined"] = json!(7);
+    issues["90"] = joined;
+    std::fs::write(&path, kept.to_string()).unwrap();
+    fake.remote.lock().unwrap().fix_ended = true;
+    looks(&p, &repo, &fake, 2).await;
+    assert_eq!(waits_for_issue(&p), 90, "Fix main first plans it next");
+    // Its own plan ended without fixing it.
+    fix_main_took(&p, 90, "real", true);
+    looks(&p, &repo, &fake, 1).await;
+    assert!(hold(&p, &repo).contains("plan 9 ended"));
+    fake.closes(90, "completed");
+    goes_on_with_the_fix(&p, &repo, &mut fake).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_check_of_the_bump_needs_its_owner_and_holds_no_other_merge() {
+    let (_root, p, repo, mut fake) = failed_bump().await;
+    fake.ends(100, "cancelled");
+    fake.starts(101, "docs", None);
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(card(&p)["status"], "running", "another still runs");
+    fake.ends(101, "success");
+    looks(&p, &repo, &fake, 2).await;
+    let why = hold(&p, &repo);
+    for part in ["ci (run 100)", "#17", "ended cancelled"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert_eq!(release_holds(&p, 8, None, "other-run"), None);
+    assert!(fake.writes().is_empty());
+    fake.runs_again(100, Some("success"));
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(card(&p)["status"], "running");
+    fake.merged = true;
+    reach(&p, &repo, &fake, Stage::Checks).await;
+}
+
+#[tokio::test]
+async fn a_pause_by_hand_outlasts_the_fix() {
+    let (_root, p, repo, mut fake) = bump_being_fixed().await;
+    pause_now(&p, &repo);
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 3).await;
+    let shown = card(&p);
+    assert_eq!(shown["status"], "paused_by_hand");
+    assert!(shown["paused_for_fix"].is_null());
+    assert_eq!(fake.called(UPDATE), 0);
+    assert_eq!(audited(&p, "it stays paused by hand"), 1);
+    assert!(matches!(resume_now(&p, &repo, None), Answer::Done(_)));
+    goes_on_with_the_fix(&p, &repo, &mut fake).await;
+}
+
+#[tokio::test]
+async fn a_release_resumed_before_its_fix_goes_on_only_when_the_failed_check_passes() {
+    for passes in [true, false] {
+        let (_root, p, repo, mut fake) = bump_being_fixed().await;
+        let token = confirm(resume_now(&p, &repo, None)).token;
+        assert!(matches!(
+            resume_now(&p, &repo, Some(&token)),
+            Answer::Done(_)
+        ));
+        looks(&p, &repo, &fake, 3).await;
+        assert_eq!(card(&p)["status"], "check_again", "not until it ended");
+        assert_eq!(fake.writes(), [RERUN, "POST issues", RERUN]);
+        fake.ends(100, if passes { "success" } else { "failure" });
+        looks(&p, &repo, &fake, 2).await;
+        let shown = card(&p);
+        assert!(shown["check_again"].is_null());
+        assert_eq!(shown["repairs"], 1, "this run isn't a repair");
+        assert_eq!(fake.writes().len(), 3);
+        if passes {
+            assert_eq!(shown["status"], "running");
+            assert_eq!(audited(&p, "the failed check ran again and passed"), 1);
+            fake.merged = true;
+            reach(&p, &repo, &fake, Stage::Checks).await;
+            assert_eq!(fake.called(UPDATE), 0);
+        } else {
+            assert_eq!(waits_for_issue(&p), 90, "the same fix");
+            assert_eq!(
+                audited(&p, "ran again without the fix, and failed again"),
+                1
+            );
+            fake.closes(90, "completed");
+            looks(&p, &repo, &fake, 1).await;
+            goes_on_with_the_fix(&p, &repo, &mut fake).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restart_between_the_failure_and_the_fix_repeats_no_re_run_issue_or_update() {
+    for lost in [None, Some(RERUN), Some("POST issues"), Some(UPDATE)] {
+        let (root, p, repo, mut fake) = failed_bump().await;
+        drop(p);
+        fake.lost = lost;
+        let restarted = || Profile::open_in(root.path(), "boss").unwrap();
+        looks(&restarted(), &repo, &fake, 1).await;
+        looks(&restarted(), &repo, &fake, 1).await;
+        fake.ends(100, "failure");
+        for _ in 0..3 {
+            looks(&restarted(), &repo, &fake, 1).await;
+        }
+        assert_eq!(waits_for_issue(&restarted()), 90, "{lost:?}");
+        fake.closes(90, "completed");
+        looks(&restarted(), &repo, &fake, 1).await;
+        looks(&restarted(), &repo, &fake, 1).await;
+        fake.lost = None;
+        looks(&restarted(), &repo, &fake, 1).await;
+        fake.starts(199, "ci", Some("success"));
+        fake.merged = true;
+        let p = restarted();
+        reach(&p, &repo, &fake, Stage::Checks).await;
+        assert_eq!(fake.writes(), [RERUN, "POST issues", UPDATE], "{lost:?}");
+        assert_eq!(card(&p)["repairs"], 1);
+    }
+}
+
+/// A release whose bump merged, and whose required `windows` run 100 failed on main.
+async fn failed_main() -> (tempfile::TempDir, Profile, Repo, Fake) {
+    let (root, p, repo) = fixture(false);
+    p.set_fix_main_first(true).unwrap();
+    let fake = Fake {
+        merged: true,
+        ..Default::default()
+    };
+    reach(&p, &repo, &fake, Stage::Checks).await;
+    fake.starts_on(SHA, 100, "windows", Some("failure"));
+    (root, p, repo, fake)
+}
+
+/// [`failed_main`], which failed again when re-run: issue 90 is to fix it.
+async fn main_being_fixed() -> (tempfile::TempDir, Profile, Repo, Fake) {
+    let (root, p, repo, fake) = failed_main().await;
+    looks(&p, &repo, &fake, 1).await;
+    fake.ends(100, "failure");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(waits_for_issue(&p), 90);
+    (root, p, repo, fake)
+}
+
+fn commit(p: &Profile, repo: &Repo) -> String {
+    read(p, repo).unwrap().unwrap().commit.unwrap()
+}
+
+/// The release goes on with `fixed` of main, and tags it.
+async fn tags_instead(p: &Profile, repo: &Repo, fake: &mut Fake, fixed: &'static str) {
+    for _ in 0..3 {
+        if commit(p, repo) == SHA {
+            looks(p, repo, fake, 1).await;
+        }
+    }
+    assert_eq!(commit(p, repo), fixed);
+    fake.releases = Some(fixed);
+    reach(p, repo, fake, Stage::Publish).await;
+    assert_eq!(fake.called("POST git/refs"), 1);
+    let words = format!("goes on with commit {fixed} of main instead of {SHA}");
+    assert_eq!(audited(p, &words), 1);
+}
+
+#[tokio::test]
+async fn a_flake_on_main_passes_on_its_one_re_run_and_the_merge_commit_is_tagged() {
+    let (_root, p, repo, fake) = failed_main().await;
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(fake.writes(), [RERUN], "once, and nothing else");
+    let shown = card(&p);
+    assert_eq!(shown["status"], "running");
+    assert_eq!(shown["failed_jobs_rerun"], true);
+    assert_eq!(shown["repairs"], 0, "a re-run isn't a repair");
+    fake.ends(100, "success");
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    assert_eq!(fake.writes(), [RERUN, "POST git/tags", "POST git/refs"]);
+    assert_eq!(commit(&p, &repo), SHA);
+    assert_eq!(audited(&p, "what failed passed on its re-run"), 1);
+}
+
+#[tokio::test]
+async fn a_break_on_main_pauses_the_release_which_then_publishes_the_fixed_commit() {
+    let (_root, p, repo, mut fake) = main_being_fixed().await;
+    let shown = card(&p);
+    assert_eq!(shown["repairs"], 1);
+    let fix = &shown["paused_for_fix"];
+    assert_eq!(fix["stage"], "checks");
+    let what = fix["what"].as_str().unwrap();
+    assert!(
+        what.contains("windows (run 100)") && what.contains(SHA),
+        "{what}"
+    );
+    let issue = fake.remote.lock().unwrap().issues[&90].clone();
+    let title = issue["title"].as_str().unwrap();
+    assert!(
+        title.contains("v1.2.4") && title.contains(&SHA[..7]),
+        "{title}"
+    );
+    let body = issue["body"].as_str().unwrap();
+    for part in [
+        "https://github.com/example/app/actions/runs/100",
+        SHA,
+        "Fix it on the default branch",
+        "still has version 1.2.4",
+    ] {
+        assert!(body.contains(part), "{part}: {body}");
+    }
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(fake.writes(), [RERUN, "POST issues"]);
+    assert_eq!(card(&p), shown);
+
+    fake.main_gets(FIXED_MAIN, "1.2.4");
+    fake.starts_on(FIXED_MAIN, 101, "windows", Some("success"));
+    fake.closes(90, "completed");
+    tags_instead(&p, &repo, &mut fake, FIXED_MAIN).await;
+    reach(&p, &repo, &fake, Stage::Deploy).await;
+    let published = fake.published.lock().unwrap().clone().unwrap();
+    let notes = published["body"].as_str().unwrap();
+    assert_eq!(notes.matches("#17").count(), 1, "{notes}");
+}
+
+/// `windows.yml` names its runs itself, so GitHub doesn't call them `windows`.
+#[tokio::test]
+async fn a_named_workflow_whose_runs_have_another_name_is_repaired_and_found_on_the_fix() {
+    let (_root, p, repo, mut fake) = failed_main().await;
+    fake.titled(100, "2026-01-05T08:00:00Z");
+    let waits = |how_far: &str| {
+        let line = format!("v1.2.4, stage checks, waits for windows ({how_far})");
+        assert_eq!(said(&p, &repo), line);
+        assert_eq!(card(&p)["waiting"], json!([format!("windows ({how_far})")]));
+    };
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(fake.writes(), [RERUN]);
+    waits("runs again");
+    looks(&p, &repo, &fake, 1).await;
+    waits("in progress");
+    fake.ends(100, "failure");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(waits_for_issue(&p), 90);
+    let line = said(&p, &repo);
+    assert!(
+        line.starts_with("v1.2.4, stage checks, paused while this is being fixed: ")
+            && line.contains("Windows tests: main (run 100)")
+            && line.contains("it waits for the fix of issue #90"),
+        "{line}"
+    );
+    assert_eq!(card(&p)["waiting"], json!([]));
+
+    // On each commit someone re-ran the older run: it failed on the newest, and passed below.
+    fake.main_gets(FIXED_MAIN, "1.2.4");
+    fake.main_gets(LATER, "1.2.4");
+    for (head, older, newer) in [
+        (FIXED_MAIN, (101, "success"), (102, "failure")),
+        (LATER, (103, "failure"), (104, "success")),
+    ] {
+        fake.starts_on(head, older.0, "windows", Some(older.1));
+        fake.titled(older.0, "2026-01-05T10:00:00Z");
+        fake.starts_on(head, newer.0, "windows", Some(newer.1));
+        fake.titled(newer.0, "2026-01-05T09:00:00Z");
+    }
+    fake.closes(90, "completed");
+    tags_instead(&p, &repo, &mut fake, FIXED_MAIN).await;
+}
+
+#[tokio::test]
+async fn a_newer_commit_with_another_version_is_passed_over() {
+    let (_root, p, repo, mut fake) = main_being_fixed().await;
+    fake.main_gets(FIXED_MAIN, "1.2.4");
+    fake.starts_on(FIXED_MAIN, 101, "windows", Some("success"));
+    fake.main_gets(LATER, "1.2.5");
+    fake.starts_on(LATER, 102, "windows", Some("success"));
+    fake.closes(90, "completed");
+    tags_instead(&p, &repo, &mut fake, FIXED_MAIN).await;
+}
+
+#[tokio::test]
+async fn a_newer_commit_whose_required_check_is_missing_or_failed_is_passed_over() {
+    for ended in [None, Some("failure")] {
+        let (_root, p, repo, mut fake) = main_being_fixed().await;
+        fake.main_gets(FIXED_MAIN, "1.2.4");
+        fake.starts_on(FIXED_MAIN, 101, "windows", Some("success"));
+        fake.main_gets(LATER, "1.2.4");
+        fake.starts_on(LATER, 102, "docs", Some("success"));
+        if ended.is_some() {
+            fake.starts_on(LATER, 103, "windows", ended);
+        }
+        fake.closes(90, "completed");
+        tags_instead(&p, &repo, &mut fake, FIXED_MAIN).await;
+    }
+}
+
+#[tokio::test]
+async fn a_newer_commit_whose_required_job_was_skipped_is_passed_over() {
+    let (_root, p, repo) = fixture(true);
+    p.set_fix_main_first(true).unwrap();
+    let mut fake = Fake {
+        merged: true,
+        protected: true,
+        ..Default::default()
+    };
+    reach(&p, &repo, &fake, Stage::Checks).await;
+    fake.starts_on(SHA, 100, "windows", Some("failure"));
+    looks(&p, &repo, &fake, 1).await;
+    fake.ends(100, "failure");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(waits_for_issue(&p), 90);
+    fake.main_gets(FIXED_MAIN, "1.2.4");
+    fake.starts_on(FIXED_MAIN, 101, "windows", Some("success"));
+    // Only its documentation changed.
+    fake.main_gets(LATER, "1.2.4");
+    fake.starts_on(LATER, 102, "windows", Some("success"));
+    fake.remote.lock().unwrap().skips.push(LATER);
+    fake.closes(90, "completed");
+    tags_instead(&p, &repo, &mut fake, FIXED_MAIN).await;
+}
+
+/// Someone ran its workflow again after the release chose the commit, or once its checks passed,
+/// and that run skipped the job.
+#[tokio::test]
+async fn a_chosen_commit_whose_required_job_is_skipped_before_its_tag_isnt_tagged() {
+    for stage in [Stage::Checks, Stage::Ready] {
+        let (root, p, repo) = fixture(true);
+        p.set_fix_main_first(true).unwrap();
+        let mut fake = Fake {
+            merged: true,
+            protected: true,
+            ..Default::default()
+        };
+        reach(&p, &repo, &fake, Stage::Checks).await;
+        fake.starts_on(SHA, 100, "windows", Some("failure"));
+        looks(&p, &repo, &fake, 1).await;
+        fake.ends(100, "failure");
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(waits_for_issue(&p), 90);
+        fake.main_gets(FIXED_MAIN, "1.2.4");
+        fake.starts_on(FIXED_MAIN, 101, "windows", Some("success"));
+        fake.closes(90, "completed");
+        for _ in 0..3 {
+            if commit(&p, &repo) == SHA {
+                looks(&p, &repo, &fake, 1).await;
+            }
+        }
+        assert_eq!(commit(&p, &repo), FIXED_MAIN);
+        fake.releases = Some(FIXED_MAIN);
+        if stage == Stage::Ready {
+            reach(&p, &repo, &fake, stage).await;
+        }
+        assert_eq!(read(&p, &repo).unwrap().unwrap().stage, stage);
+        drop(p);
+
+        fake.remote.lock().unwrap().skips.push(FIXED_MAIN);
+        let p = Profile::open_in(root.path(), "boss").unwrap();
+        looks(&p, &repo, &fake, 3).await;
+        assert_eq!(fake.called("POST git/tags"), 0, "{stage:?}");
+        assert_eq!(fake.called("POST git/refs"), 0, "{stage:?}");
+        assert_eq!(card(&p)["stage"], "checks", "{stage:?}");
+        let why = hold(&p, &repo);
+        assert!(why.contains("windows"), "{stage:?}: {why}");
+    }
+}
+
+#[tokio::test]
+async fn a_newer_commit_whose_checks_still_run_is_waited_for() {
+    for passes in [true, false] {
+        let (_root, p, repo, mut fake) = main_being_fixed().await;
+        fake.main_gets(FIXED_MAIN, "1.2.4");
+        fake.starts_on(FIXED_MAIN, 101, "windows", Some("success"));
+        fake.main_gets(LATER, "1.2.4");
+        fake.starts_on(LATER, 102, "windows", None);
+        fake.closes(90, "completed");
+        let waits = || {
+            assert_eq!(commit(&p, &repo), SHA);
+            assert_eq!(card(&p)["status"], "running");
+            assert_eq!(fake.writes(), [RERUN, "POST issues"]);
+        };
+        looks(&p, &repo, &fake, 3).await;
+        waits();
+        // One that main gets meanwhile doesn't make the release wait longer.
+        fake.main_gets(NEWEST, "1.2.4");
+        fake.starts_on(NEWEST, 103, "windows", None);
+        looks(&p, &repo, &fake, 1).await;
+        waits();
+        if passes {
+            fake.ends(102, "success");
+            tags_instead(&p, &repo, &mut fake, LATER).await;
+        } else {
+            fake.ends(102, "failure");
+            looks(&p, &repo, &fake, 1).await;
+            waits();
+            fake.ends(103, "failure");
+            tags_instead(&p, &repo, &mut fake, FIXED_MAIN).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_release_resumed_before_mains_fix_runs_the_failed_check_again_and_skips_none() {
+    for passes in [true, false] {
+        let (_root, p, repo, mut fake) = main_being_fixed().await;
+        Change {
+            workflows: Some(vec!["windows".into(), "docs".into()]),
+            ..Default::default()
+        }
+        .save(&p, &repo, &owner(), "test")
+        .unwrap();
+        fake.starts_on(SHA, 104, "docs", None);
+        let token = confirm(resume_now(&p, &repo, None)).token;
+        assert!(matches!(
+            resume_now(&p, &repo, Some(&token)),
+            Answer::Done(_)
+        ));
+        looks(&p, &repo, &fake, 3).await;
+        assert_eq!(card(&p)["status"], "check_again", "not until it ended");
+        assert_eq!(fake.writes(), [RERUN, "POST issues", RERUN]);
+        fake.ends(100, if passes { "success" } else { "failure" });
+        looks(&p, &repo, &fake, 2).await;
+        assert_eq!(fake.writes().len(), 3);
+        assert_eq!(card(&p)["repairs"], 1, "this run isn't a repair");
+        if passes {
+            assert_eq!(card(&p)["stage"], "checks", "the other one still runs");
+            fake.ends(104, "success");
+            reach(&p, &repo, &fake, Stage::Publish).await;
+            assert_eq!(audited(&p, "the failed check ran again and passed"), 1);
+            assert_eq!(commit(&p, &repo), SHA);
+        } else {
+            assert_eq!(waits_for_issue(&p), 90, "the same fix");
+            let words = "ran again without the fix, and failed again";
+            assert_eq!(audited(&p, words), 1);
+            fake.main_gets(FIXED_MAIN, "1.2.4");
+            fake.starts_on(FIXED_MAIN, 105, "windows", Some("success"));
+            fake.starts_on(FIXED_MAIN, 106, "docs", Some("success"));
+            fake.closes(90, "completed");
+            tags_instead(&p, &repo, &mut fake, FIXED_MAIN).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restart_while_main_is_fixed_repeats_nothing_and_keeps_the_chosen_commit() {
+    for lost in [None, Some(RERUN), Some("POST issues")] {
+        let (root, p, repo, mut fake) = failed_main().await;
+        drop(p);
+        fake.lost = lost;
+        let restarted = || Profile::open_in(root.path(), "boss").unwrap();
+        looks(&restarted(), &repo, &fake, 1).await;
+        looks(&restarted(), &repo, &fake, 1).await;
+        fake.ends(100, "failure");
+        for _ in 0..3 {
+            looks(&restarted(), &repo, &fake, 1).await;
+        }
+        assert_eq!(waits_for_issue(&restarted()), 90, "{lost:?}");
+        let shown = card(&restarted());
+        looks(&restarted(), &repo, &fake, 1).await;
+        assert_eq!(card(&restarted()), shown);
+        assert_eq!(fake.writes(), [RERUN, "POST issues"], "{lost:?}");
+
+        fake.main_gets(FIXED_MAIN, "1.2.4");
+        fake.starts_on(FIXED_MAIN, 101, "windows", Some("success"));
+        fake.closes(90, "completed");
+        for _ in 0..3 {
+            if commit(&restarted(), &repo) == SHA {
+                looks(&restarted(), &repo, &fake, 1).await;
+            }
+        }
+        // It was saved before the release used it.
+        assert_eq!(commit(&restarted(), &repo), FIXED_MAIN);
+        assert_eq!(card(&restarted())["stage"], "checks");
+        fake.main_gets(LATER, "1.2.4");
+        fake.starts_on(LATER, 102, "windows", Some("success"));
+        tags_instead(&restarted(), &repo, &mut fake, FIXED_MAIN).await;
+        assert_eq!(card(&restarted())["repairs"], 1);
+    }
+}
+
+#[tokio::test]
+async fn a_fix_that_changed_no_commit_of_main_runs_the_failed_check_again() {
+    let (_root, p, repo, fake) = main_being_fixed().await;
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(fake.writes(), [RERUN, "POST issues", RERUN]);
+    assert_eq!(card(&p)["status"], "check_again");
+    fake.ends(100, "success");
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    assert_eq!(commit(&p, &repo), SHA);
+}
+
+/// The release has looked for the commit to go on with since long ago.
+fn looked_for_ninety_minutes(p: &Profile, repo: &Repo) {
+    Store::update(&p.dir, repo, |s| {
+        let flow = s.release_flow.as_mut().unwrap();
+        let mut old = serde_json::to_value(&*flow).unwrap();
+        let finds = &mut old["paused"]["repair"]["finds_commit"];
+        assert!(finds["since_ms"].is_u64(), "{finds}");
+        finds["since_ms"] = json!(0);
+        *flow = serde_json::from_value(old).unwrap();
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_commit_whose_checks_still_run_after_ninety_minutes_asks_its_owner_until_they_pass() {
+    let (_root, p, repo, mut fake) = main_being_fixed().await;
+    fake.main_gets(LATER, "1.2.4");
+    fake.starts_on(LATER, 102, "windows", None);
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 2).await;
+    assert_eq!(card(&p)["status"], "running");
+    looked_for_ninety_minutes(&p, &repo);
+    looks(&p, &repo, &fake, 1).await;
+    let why = hold(&p, &repo);
+    for part in ["windows (run 100)", "90 minutes", LATER, "still run"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert_eq!(card(&p)["status"], "needs_you");
+    fake.ends(102, "success");
+    tags_instead(&p, &repo, &mut fake, LATER).await;
+}
+
+#[tokio::test]
+async fn a_release_that_finds_no_commit_for_ninety_minutes_asks_its_owner_and_goes_on_with_a_later_one()
+ {
+    let (_root, p, repo, mut fake) = main_being_fixed().await;
+    fake.main_gets(FIXED_MAIN, "1.2.4");
+    fake.starts_on(FIXED_MAIN, 101, "windows", Some("failure"));
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 4).await;
+    assert_eq!(card(&p)["status"], "running");
+    let read_version = format!("contents/Cargo.toml?ref={FIXED_MAIN}");
+    assert_eq!(fake.called(&read_version), 1, "not on every look");
+    looked_for_ninety_minutes(&p, &repo);
+    looks(&p, &repo, &fake, 1).await;
+    let why = hold(&p, &repo);
+    for part in [
+        "windows (run 100)",
+        "90 minutes",
+        "version 1.2.4",
+        "issue #90",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert_eq!(card(&p)["status"], "needs_you");
+    fake.main_gets(LATER, "1.2.4");
+    fake.starts_on(LATER, 102, "windows", Some("success"));
+    tags_instead(&p, &repo, &mut fake, LATER).await;
+}
+
+#[tokio::test]
+async fn a_release_that_needs_its_owner_at_mains_checks_goes_on_with_the_fix_they_put_on_main() {
+    for fix_main_off in [true, false] {
+        let (_root, p, repo, mut fake) = failed_main().await;
+        if fix_main_off {
+            p.set_fix_main_first(false).unwrap();
+        } else {
+            Store::update(&p.dir, &repo, |s| {
+                s.release_flow.as_mut().unwrap().pauses.repairs = 2;
+            })
+            .unwrap();
+        }
+        looks(&p, &repo, &fake, 1).await;
+        fake.ends(100, "failure");
+        looks(&p, &repo, &fake, 1).await;
+        let why = hold(&p, &repo);
+        // Not one that has another version or fails.
+        fake.main_gets(FIXED_MAIN, "1.2.4");
+        fake.starts_on(FIXED_MAIN, 101, "windows", Some("failure"));
+        fake.main_gets(NEWEST, "1.2.5");
+        looks(&p, &repo, &fake, 2).await;
+        assert_eq!((hold(&p, &repo), commit(&p, &repo)), (why, SHA.to_owned()));
+        assert_eq!(fake.writes(), [RERUN], "no issue and no other re-run");
+        fake.main_gets(LATER, "1.2.4");
+        fake.starts_on(LATER, 102, "windows", Some("success"));
+        tags_instead(&p, &repo, &mut fake, LATER).await;
+    }
+}
+
+#[tokio::test]
+async fn turning_fix_main_first_on_repairs_a_release_that_needed_its_owner_at_mains_checks() {
+    let (_root, p, repo, mut fake) = failed_main().await;
+    p.set_fix_main_first(false).unwrap();
+    looks(&p, &repo, &fake, 1).await;
+    fake.ends(100, "failure");
+    fake.main_gets(FIXED_MAIN, "1.2.4");
+    fake.starts_on(FIXED_MAIN, 101, "windows", Some("failure"));
+    looks(&p, &repo, &fake, 2).await;
+    assert!(hold(&p, &repo).contains("Fix main first is off"));
+    p.set_fix_main_first(true).unwrap();
+    looks(&p, &repo, &fake, 2).await;
+    assert_eq!(waits_for_issue(&p), 90);
+    assert_eq!(fake.writes(), [RERUN, "POST issues"]);
+    fake.main_gets(LATER, "1.2.4");
+    fake.starts_on(LATER, 102, "windows", Some("success"));
+    fake.closes(90, "completed");
+    tags_instead(&p, &repo, &mut fake, LATER).await;
+}
+
+#[tokio::test]
+async fn a_pause_by_hand_during_a_look_starts_no_repair() {
+    for (at, write) in [(JOBS, "POST issues"), ("GET git/ref/heads/main", UPDATE)] {
+        let (_root, p, repo, mut fake) = failed_bump().await;
+        looks(&p, &repo, &fake, 1).await;
+        fake.ends(100, "failure");
+        if write == UPDATE {
+            looks(&p, &repo, &fake, 1).await;
+            fake.closes(90, "completed");
+            looks(&p, &repo, &fake, 1).await;
+        }
+        fake.pause_at = Some((p.clone(), repo.clone(), at));
+        looks(&p, &repo, &fake, 3).await;
+        assert_eq!(fake.called(write), 0, "{at}");
+        let shown = card(&p);
+        assert_eq!(shown["status"], "paused_by_hand");
+        assert!(shown["paused_for_fix"].is_null() && shown["hold"].is_null());
+        fake.pause_at = None;
+        resume_now(&p, &repo, None);
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(fake.called(write), 1, "{at}");
+    }
+}
+
+/// The writes of the tag of v1.2.4, once each.
+const TAG_WRITES: [&str; 2] = [
+    "POST git/tags v1.2.4 on aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "POST git/refs refs/tags/v1.2.4 on bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+];
+/// The writes of the tag of v1.2.5, which takes its place.
+const NEXT_TAG_WRITES: [&str; 2] = [
+    "POST git/tags v1.2.5 on eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "POST git/refs refs/tags/v1.2.5 on bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+];
+const TAG_RUNS: &str = "GET actions/runs?event=push&\
+                        head_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&per_page=100";
+
+/// What it asked GitHub to change since it made the tag.
+fn after_the_tag(fake: &Fake) -> Vec<String> {
+    let writes = fake.writes();
+    assert_eq!(writes[..2], ["POST git/tags", "POST git/refs"]);
+    writes[2..].to_vec()
+}
+
+/// A release whose tag's `release` run 200 failed, and made no release on GitHub.
+async fn failed_tag() -> (tempfile::TempDir, Profile, Repo, Fake) {
+    let (root, p, repo) = fixture(false);
+    p.set_fix_main_first(true).unwrap();
+    let fake = Fake {
+        unreleased: true,
+        ..ready()
+    };
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    fake.starts_on_tag(200, Some("failure"));
+    (root, p, repo, fake)
+}
+
+/// [`failed_tag`], which failed again when re-run: issue 90 is to fix it.
+async fn tag_being_fixed() -> (tempfile::TempDir, Profile, Repo, Fake) {
+    let (root, p, repo, fake) = failed_tag().await;
+    looks(&p, &repo, &fake, 1).await;
+    fake.ends(200, "failure");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(waits_for_issue(&p), 90);
+    (root, p, repo, fake)
+}
+
+/// [`tag_being_fixed`], once the fix is in and v1.2.5 takes its place.
+async fn next_version() -> (tempfile::TempDir, Profile, Repo, Fake) {
+    let (root, p, repo, fake) = tag_being_fixed().await;
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 2).await;
+    let state = read(&p, &repo).unwrap().unwrap();
+    assert_eq!(state.stage, Stage::Bump, "{state:?}");
+    assert_eq!(state.version.as_deref(), Some("1.2.5"));
+    (root, p, repo, fake.next())
+}
+
+/// [`reach`], from a hold that ends by itself.
+async fn goes_on_to(p: &Profile, repo: &Repo, fake: &Fake, target: Stage) {
+    looks(p, repo, fake, 1).await;
+    if read(p, repo).unwrap().unwrap().stage != target {
+        reach(p, repo, fake, target).await;
+    }
+}
+
+#[tokio::test]
+async fn a_tags_workflow_that_passes_on_its_one_re_run_lets_the_release_go_on() {
+    for lost in [None, Some(TAG_RERUN)] {
+        let (_root, p, repo, mut fake) = failed_tag().await;
+        fake.lost = lost;
+        looks(&p, &repo, &fake, 3).await;
+        assert_eq!(after_the_tag(&fake), [TAG_RERUN], "once, and nothing else");
+        let shown = card(&p);
+        assert_eq!(shown["status"], "running", "{lost:?}: {shown}");
+        assert_eq!(shown["stage"], "publish");
+        assert_eq!(shown["repairs"], 0, "a re-run isn't a repair");
+        fake.ends(200, "success");
+        fake.unreleased = false;
+        reach(&p, &repo, &fake, Stage::Deploy).await;
+        assert_eq!(after_the_tag(&fake), [TAG_RERUN, "PATCH releases/71"]);
+        assert_eq!(fake.tag_writes(), TAG_WRITES);
+        assert_eq!(audited(&p, "what failed passed on its re-run"), 1);
+        assert_eq!(card(&p)["version"], "1.2.4");
+    }
+}
+
+#[tokio::test]
+async fn a_tags_workflow_that_fails_twice_goes_out_fixed_as_the_next_patch_version() {
+    let (_root, p, repo, fake) = tag_being_fixed().await;
+    let shown = card(&p);
+    assert_eq!(shown["repairs"], 1);
+    assert_eq!(shown["failed_jobs_rerun"], true);
+    let fix = &shown["paused_for_fix"];
+    assert_eq!(fix["stage"], "publish");
+    let what = fix["what"].as_str().unwrap();
+    let failed = "release (run 200) failed on tag v1.2.4";
+    assert!(what.contains(failed), "{what}");
+    assert_eq!(
+        fix["waits_for"],
+        "the fix of issue #90 on main, which goes out as v1.2.5"
+    );
+    let issue = fake.remote.lock().unwrap().issues[&90].clone();
+    let body = issue["body"].as_str().unwrap();
+    for part in [
+        "https://github.com/example/app/actions/runs/200",
+        "failed jobs: `build`",
+        "goes out as v1.2.5",
+        "don't move or delete tag v1.2.4",
+    ] {
+        assert!(body.contains(part), "{part}: {body}");
+    }
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(after_the_tag(&fake), [TAG_RERUN, "POST issues"]);
+    assert_eq!(card(&p), shown);
+
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 2).await;
+    let mut fake = fake.next();
+    fake.running = Some("1.2.4");
+    reach(&p, &repo, &fake, Stage::Restart).await;
+    fake.running = Some("1.2.5");
+    reach(&p, &repo, &fake, Stage::Deployed).await;
+    assert_eq!(fake.called("upgrade 1.2.5"), 1);
+    assert_eq!(fake.tag_writes(), [TAG_WRITES, NEXT_TAG_WRITES].concat());
+    let published = fake.published.lock().unwrap().clone().unwrap();
+    assert!(published["name"].as_str().unwrap().contains("v1.2.5"));
+    let notes = published["body"].as_str().unwrap();
+    // Nobody got v1.2.4, so the notes also have what was new in it.
+    assert!(notes.contains("#8") && notes.contains("#17"), "{notes}");
+}
+
+#[tokio::test]
+async fn notes_prepared_for_a_replaced_version_go_out_with_the_next_unless_it_has_its_own() {
+    for own in [false, true] {
+        let (root, p, repo, fake) = tag_being_fixed().await;
+        let keep = |version: &str| {
+            let file = root.path().join("notes.md");
+            std::fs::write(&file, format!("Written for {version}")).unwrap();
+            crate::release_notes::keep(&p.dir, &repo, version, &file).unwrap();
+        };
+        keep("v1.2.4");
+        if own {
+            keep("v1.2.5");
+        }
+        let kept = std::fs::read_dir(p.dir.join("release-notes")).unwrap();
+        let mut kept = kept.map(|entry| entry.unwrap().path());
+        let kept = kept.find(|path| path.extension().is_some_and(|e| e == "json"));
+        let kept = kept.unwrap();
+        let saved = std::fs::read(&kept).unwrap();
+        // Notes it can't read aren't lost: the release holds until it can.
+        std::fs::write(&kept, "{").unwrap();
+        fake.closes(90, "completed");
+        looks(&p, &repo, &fake, 2).await;
+        let why = hold(&p, &repo);
+        assert!(
+            why.contains("keeping the notes prepared for v1.2.4 for v1.2.5"),
+            "{why}"
+        );
+        assert_eq!(card(&p)["version"], "1.2.4");
+        std::fs::write(&kept, saved).unwrap();
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(card(&p)["version"], "1.2.5");
+        let words = "the notes prepared for it go out with v1.2.5";
+        assert_eq!(audited(&p, words), usize::from(!own));
+
+        let mut fake = fake.next();
+        fake.running = Some("1.2.4");
+        reach(&p, &repo, &fake, Stage::Deploy).await;
+        let published = fake.published.lock().unwrap().clone().unwrap();
+        let body = published["body"].as_str().unwrap();
+        let from = if own { "v1.2.5" } else { "v1.2.4" };
+        assert!(body.starts_with(&format!("Written for {from}")), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn an_unfinished_release_stays_a_draft_whose_note_names_the_version_that_replaces_it() {
+    for (public, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (_root, p, repo, mut fake) = tag_being_fixed().await;
+        let write = if public {
+            // A later job of the workflow failed, after it had published the release.
+            let built = json!({"id":70, "tag_name":"v1.2.4", "draft":false, "body":"By CI"});
+            fake.remote.lock().unwrap().unfinished.insert(70, built);
+            "PATCH releases/70"
+        } else {
+            "POST releases"
+        };
+        fake.lost = lost.then_some(write);
+        fake.closes(90, "completed");
+        looks(&p, &repo, &fake, 2).await;
+        if lost {
+            assert!(hold(&p, &repo).contains("unfinished release v1.2.4"));
+            looks(&p, &repo, &fake, 1).await;
+        }
+        assert_eq!(read(&p, &repo).unwrap().unwrap().stage, Stage::Bump);
+        assert_eq!(after_the_tag(&fake), [TAG_RERUN, "POST issues", write]);
+        assert_eq!(fake.tag_writes(), TAG_WRITES);
+        let unfinished = fake.remote.lock().unwrap().unfinished.clone();
+        assert_eq!(unfinished.len(), 1, "{unfinished:?}");
+        let release = unfinished.values().next().unwrap();
+        assert_eq!(release["tag_name"], "v1.2.4");
+        assert_eq!(release["draft"], true);
+        let body = release["body"].as_str().unwrap();
+        assert!(body.starts_with("**v1.2.4 is unfinished"), "{body}");
+        assert_eq!(body.matches("v1.2.5 takes its place").count(), 1);
+        assert_eq!(body.ends_with("By CI"), public, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_release_whose_tags_workflow_failed_after_it_was_published_is_a_draft_while_it_is_fixed()
+{
+    let edit = "PATCH releases/70";
+    for lost in [false, true] {
+        let (_root, p, repo, mut fake) = failed_tag().await;
+        let built = json!({"id":70, "tag_name":"v1.2.4", "draft":false, "body":"By CI"});
+        fake.remote.lock().unwrap().unfinished.insert(70, built);
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(after_the_tag(&fake), [TAG_RERUN], "it can still pass");
+        fake.ends(200, "failure");
+        fake.lost = lost.then_some(edit);
+        looks(&p, &repo, &fake, 1 + usize::from(lost)).await;
+        assert_eq!(waits_for_issue(&p), 90);
+        assert_eq!(after_the_tag(&fake), [TAG_RERUN, edit, "POST issues"]);
+        let release = fake.remote.lock().unwrap().unfinished[&70].clone();
+        assert_eq!(release["draft"], true);
+        assert_eq!(release["body"], "By CI");
+    }
+}
+
+#[tokio::test]
+async fn turning_releases_off_and_on_replaces_a_tag_whose_workflow_failed_but_not_a_cancelled_one()
+{
+    for (ended, drafted) in [("failure", false), ("failure", true), ("cancelled", false)] {
+        let (_root, p, repo, fake) = failed_tag().await;
+        if drafted {
+            let built = json!({"id":70, "tag_name":"v1.2.4", "draft":true, "body":"By CI"});
+            fake.remote.lock().unwrap().unfinished.insert(70, built);
+        }
+        p.set_fix_main_first(false).unwrap();
+        looks(&p, &repo, &fake, 1).await;
+        fake.ends(200, ended);
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(card(&p)["status"], "needs_you");
+        switch(&p, &repo, false);
+        switch(&p, &repo, true);
+        assert_eq!(card(&p)["stage"], "publish");
+        assert_eq!(card(&p)["version"], "1.2.4");
+        if ended == "cancelled" {
+            continue;
+        }
+        assert_eq!(card(&p)["status"], "running");
+        looks(&p, &repo, &fake, 1).await;
+        let unfinished = fake.remote.lock().unwrap().unfinished.clone();
+        assert_eq!(unfinished.len(), 1, "{unfinished:?}");
+        let release = unfinished.values().next().unwrap();
+        assert_eq!(release["draft"], true);
+        let body = release["body"].as_str().unwrap();
+        assert!(body.contains("v1.2.5 takes its place"), "{body}");
+        assert_eq!(body.ends_with("By CI"), drafted, "{body}");
+        assert_eq!(card(&p)["stage"], "bump");
+        // The fake accepts only a bump from 1.2.4 to 1.2.5.
+        let fake = fake.next();
+        reach(&p, &repo, &fake, Stage::Publish).await;
+        assert_eq!(card(&p)["version"], "1.2.5");
+        assert_eq!(card(&p)["replaces"], "1.2.4");
+        assert_eq!(fake.tag_writes(), [TAG_WRITES, NEXT_TAG_WRITES].concat());
+    }
+}
+
+#[tokio::test]
+async fn a_note_that_github_refused_is_asked_for_again_only_after_ten_minutes() {
+    let (_root, p, repo, mut fake) = tag_being_fixed().await;
+    fake.rejected = Some("POST releases");
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 5).await;
+    assert!(hold(&p, &repo).contains("connection lost"));
+    assert_eq!(fake.called("POST releases"), 1);
+    fake.rejected = None;
+    Store::update(&p.dir, &repo, |store| {
+        let flow = store.release_flow.as_mut().unwrap();
+        let mut saved = serde_json::to_value(&*flow).unwrap();
+        let asked = &mut saved["paused"]["repair"]["gives_way"]["asked_ms"];
+        *asked = json!(asked.as_u64().unwrap() - 10 * 60 * 1000);
+        *flow = serde_json::from_value(saved).unwrap();
+    })
+    .unwrap();
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(fake.called("POST releases"), 2);
+    let state = read(&p, &repo).unwrap().unwrap();
+    assert_eq!((state.stage, state.hold), (Stage::Bump, None));
+    assert_eq!(fake.tag_writes(), TAG_WRITES);
+}
+
+#[tokio::test]
+async fn the_next_version_counts_its_repairs_from_zero_and_names_the_release_it_replaces() {
+    let (root, _, repo, mut fake) = next_version().await;
+    let p = Profile::open_in(root.path(), "boss").unwrap();
+    let shown = card(&p);
+    assert_eq!(shown["status"], "running");
+    assert_eq!(shown["version"], "1.2.5");
+    assert_eq!(shown["replaces"], "1.2.4");
+    assert_eq!(shown["repairs"], 0);
+    assert_eq!(shown["tried"], json!([]));
+    assert_eq!(shown["failed_jobs_rerun"], false);
+    let saved = read(&p, &repo).unwrap().unwrap().pauses.replaced.unwrap();
+    assert!(saved.what.contains("release (run 200) failed"));
+    assert!(saved.tried.join("; ").contains("issue #90"));
+    let started = "release v1.2.5 of example/app started at bump (running): it takes the place \
+                   of v1.2.4";
+    assert_eq!(audited(&p, started), 1, "{:?}", origins(&p));
+    // The ordinary upgrade never installs the version it replaces.
+    assert!(manages(&p, "example/app", "1.2.4".parse().unwrap()).unwrap());
+
+    // It has both repairs of its own.
+    fake.merged = false;
+    reach(&p, &repo, &fake, Stage::Merge).await;
+    for (run, issue, repairs) in [(101, 91, 1), (102, 92, 2)] {
+        fake.starts(run, "ci", Some("failure"));
+        looks(&p, &repo, &fake, 1).await;
+        fake.ends(run, "failure");
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(waits_for_issue(&p), issue);
+        assert_eq!(card(&p)["repairs"], repairs);
+        assert_eq!(card(&p)["replaces"], "1.2.4");
+        fake.closes(issue, "completed");
+        looks(&p, &repo, &fake, 3).await;
+    }
+}
+
+#[tokio::test]
+async fn giving_up_the_next_version_never_goes_back_to_the_tag_it_replaces() {
+    let (_root, p, repo, mut fake) = next_version().await;
+    fake.stopped = true;
+    looks(&p, &repo, &fake, 4).await;
+    assert!(hold(&p, &repo).contains("without a bump pull request"));
+    switch(&p, &repo, false);
+    switch(&p, &repo, true);
+    // The fake accepts only a bump from 1.2.4 to 1.2.5.
+    let fake = fake.next();
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    assert_eq!(card(&p)["version"], "1.2.5");
+    assert_eq!(card(&p)["replaces"], "1.2.4");
+    assert_eq!(fake.tag_writes(), [TAG_WRITES, NEXT_TAG_WRITES].concat());
+}
+
+#[tokio::test]
+async fn a_release_after_a_published_one_that_failed_its_deploy_replaces_no_earlier_tag() {
+    use crate::upgrade::deploys;
+
+    let (_root, p, repo, fake) = next_version().await;
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    reach(&p, &repo, &fake, Stage::Restart).await;
+    let failed = "1.2.5".parse().unwrap();
+    deploys::fail(&p, failed, deploys::Kind::Start, "exit code: 1").unwrap();
+    looks(&p, &repo, &fake, 1).await;
+    assert!(hold(&p, &repo).contains("Issue #91"));
+    fake.closes(91, "completed");
+    looks(&p, &repo, &fake, 1).await;
+    let shown = card(&p);
+    assert_eq!(shown["stage"], "trigger");
+    // v1.2.5 passed its tag's workflow, so a failure of the next one's isn't the second in a row.
+    assert!(shown["replaces"].is_null(), "{shown}");
+    assert_eq!(read(&p, &repo).unwrap().unwrap().pauses.replaced, None);
+}
+
+#[tokio::test]
+async fn a_second_version_in_a_row_that_fails_at_its_tag_asks_the_owner_also_after_a_restart() {
+    let (root, p, repo, mut fake) = next_version().await;
+    fake.unreleased = true;
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    fake.starts_on_tag(201, Some("failure"));
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(card(&p)["status"], "running", "it has a re-run of its own");
+    fake.ends(201, "failure");
+    looks(&p, &repo, &fake, 1).await;
+    let shown = card(&p);
+    assert_eq!(shown["status"], "needs_you");
+    assert!(shown["paused_for_fix"].is_null());
+    let why = shown["hold"].as_str().unwrap();
+    for part in [
+        "release (run 201) failed on tag v1.2.5",
+        "re-ran the failed jobs of release (run 201)",
+        "release (run 200) failed on tag v1.2.4",
+        "re-ran the failed jobs of release (run 200)",
+        "issue #90",
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    let rerun = "POST actions/runs/201/rerun-failed-jobs";
+    for _ in 0..3 {
+        let p = Profile::open_in(root.path(), "boss").unwrap();
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(card(&p), shown);
+        assert_eq!(after_the_tag(&fake), [rerun], "no fix and no version");
+    }
+    assert_eq!(fake.tag_writes(), [TAG_WRITES, NEXT_TAG_WRITES].concat());
+
+    // Its owner got the workflow to pass.
+    fake.runs_again(201, Some("success"));
+    fake.unreleased = false;
+    goes_on_to(&p, &repo, &fake, Stage::Deploy).await;
+    assert_eq!(fake.tag_writes(), [TAG_WRITES, NEXT_TAG_WRITES].concat());
+}
+
+#[tokio::test]
+async fn a_restart_between_a_tags_failure_and_its_fix_moves_no_tag_and_makes_none_twice() {
+    let note = "POST releases";
+    for lost in [None, Some(TAG_RERUN), Some("POST issues"), Some(note)] {
+        let (root, p, repo, mut fake) = failed_tag().await;
+        drop(p);
+        fake.lost = lost;
+        let restarted = || Profile::open_in(root.path(), "boss").unwrap();
+        for _ in 0..2 {
+            looks(&restarted(), &repo, &fake, 1).await;
+        }
+        fake.ends(200, "failure");
+        for _ in 0..3 {
+            looks(&restarted(), &repo, &fake, 1).await;
+        }
+        assert_eq!(waits_for_issue(&restarted()), 90, "{lost:?}");
+        let tried = card(&restarted())["tried"].to_string();
+        assert!(
+            tried.contains("re-ran the failed jobs"),
+            "{lost:?}: {tried}"
+        );
+        fake.closes(90, "completed");
+        for _ in 0..3 {
+            if card(&restarted())["version"] == "1.2.4" {
+                looks(&restarted(), &repo, &fake, 1).await;
+            }
+        }
+        let writes = after_the_tag(&fake);
+        assert_eq!(writes, [TAG_RERUN, "POST issues", note], "{lost:?}");
+        assert_eq!(fake.tag_writes(), TAG_WRITES, "{lost:?}");
+        let fake = fake.next();
+        for _ in 0..15 {
+            looks(&restarted(), &repo, &fake, 1).await;
+        }
+        assert_eq!(card(&restarted())["stage"], "restart");
+        assert_eq!(fake.tag_writes(), [TAG_WRITES, NEXT_TAG_WRITES].concat());
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_asset_checksum_or_provenance_asks_the_owner_and_nothing_repairs_it() {
+    let missing = |name| Fake {
+        missing: Some(name),
+        ..ready()
+    };
+    let provenance = |wrong| Fake {
+        provenance: Some(wrong),
+        ..ready()
+    };
+    let checksum = Fake {
+        broken: Some(FILES[5]),
+        ..ready()
+    };
+    for (fake, says) in [
+        (missing(FILES[4]), "release is missing proofkin-aarch64"),
+        (missing(FILES[1]), "release is missing ATTESTATIONS.jsonl"),
+        (checksum, "linux-gnu.tar.gz's checksum isn't the one"),
+        (provenance(Provenance::Invalid), "its signature is wrong"),
+        (
+            provenance(Provenance::OfAnotherVersion),
+            "attestation is not for v1.2.4",
+        ),
+        (
+            provenance(Provenance::WithoutAnArchive),
+            "attestation does not cover proofkin-aarch64-apple-darwin.tar.gz",
+        ),
+    ] {
+        let (_root, p, repo) = fixture(false);
+        p.set_fix_main_first(true).unwrap();
+        reach(&p, &repo, &fake, Stage::Publish).await;
+        looks(&p, &repo, &fake, 3).await;
+        let shown = card(&p);
+        assert_eq!(shown["status"], "needs_you", "{says}");
+        let why = shown["hold"].as_str().unwrap();
+        assert!(why.contains(says), "{says}: {why}");
+        assert_eq!(shown["repairs"], 0);
+        let calls = fake.calls.lock().unwrap().len();
+        looks(&p.reload().unwrap(), &repo, &fake, 3).await;
+        assert_eq!(card(&p), shown);
+        assert_eq!(fake.calls.lock().unwrap().len(), calls, "{says}");
+        let mut writes = after_the_tag(&fake);
+        writes.retain(|write| write != "PATCH releases/71");
+        assert!(writes.is_empty(), "{says}: {writes:?}");
+        assert_eq!(fake.tag_writes(), TAG_WRITES);
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_or_unread_workflow_of_a_tag_needs_the_owner_until_it_passes() {
+    for (unread, says) in [
+        (None, "release (cancelled"),
+        (Some(TAG_RUNS), "connection lost"),
+    ] {
+        let (_root, p, repo, mut fake) = failed_tag().await;
+        fake.ends(200, "cancelled");
+        fake.rejected = unread;
+        looks(&p, &repo, &fake, 1).await;
+        let shown = card(&p);
+        assert_eq!(shown["status"], "needs_you", "{says}");
+        let why = shown["hold"].as_str().unwrap();
+        assert!(why.contains(says), "{why}");
+        looks(&p, &repo, &fake, 2).await;
+        assert_eq!(card(&p), shown);
+        assert!(after_the_tag(&fake).is_empty());
+        fake.rejected = None;
+        fake.runs_again(200, Some("success"));
+        fake.unreleased = false;
+        goes_on_to(&p, &repo, &fake, Stage::Deploy).await;
+        assert_eq!(fake.tag_writes(), TAG_WRITES);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_fix_of_a_tags_workflow_asks_the_owner_until_its_issue_is_fixed() {
+    let (_root, p, repo, fake) = tag_being_fixed().await;
+    fake.closes(90, "not_planned");
+    looks(&p, &repo, &fake, 1).await;
+    let shown = card(&p);
+    assert_eq!(shown["status"], "needs_you");
+    let why = shown["hold"].as_str().unwrap();
+    assert!(why.contains("issue #90 was closed without a fix"), "{why}");
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(card(&p), shown);
+    assert_eq!(after_the_tag(&fake), [TAG_RERUN, "POST issues"]);
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(card(&p)["version"], "1.2.5");
+    assert_eq!(fake.tag_writes(), TAG_WRITES);
+}
+
+#[tokio::test]
+async fn a_tags_workflow_that_someone_got_to_pass_meanwhile_is_released_as_it_is() {
+    let (_root, p, repo, mut fake) = tag_being_fixed().await;
+    fake.runs_again(200, None);
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 3).await;
+    assert_eq!(card(&p)["version"], "1.2.4", "it still runs");
+    fake.ends(200, "success");
+    fake.unreleased = false;
+    reach(&p, &repo, &fake, Stage::Deploy).await;
+    assert_eq!(card(&p)["version"], "1.2.4");
+    assert_eq!(audited(&p, "its tag's workflow passed after all"), 1);
+    assert_eq!(fake.called("POST releases"), 0);
+    assert_eq!(fake.tag_writes(), TAG_WRITES);
 }
 
 const PROTECTED: &str = "mcbelton/proofkin";
@@ -1592,6 +4247,76 @@ async fn a_protected_release_goes_through_every_stage_and_is_confirmed_right_bef
     ] {
         let at = calls.iter().position(|call| call == write).unwrap();
         assert_eq!(calls[at - 1], "role", "{write}");
+    }
+}
+
+#[tokio::test]
+async fn each_repair_of_a_protected_release_is_confirmed_right_before_its_write() {
+    let confirmed = |fake: &Fake, write: &str| {
+        let calls = fake.calls.lock().unwrap();
+        let at = calls.iter().rposition(|call| call == write).unwrap();
+        assert_eq!(calls[at - 1], "role", "{write}");
+    };
+    let (_root, p, repo) = protected_fixture();
+    p.set_fix_main_first(true).unwrap();
+    let mut fake = Fake {
+        merged: false,
+        ..protected_fake()
+    };
+    reach(&p, &repo, &fake, Stage::Merge).await;
+    fake.starts(100, "ci", Some("failure"));
+    looks(&p, &repo, &fake, 1).await;
+    fake.ends(100, "failure");
+    looks(&p, &repo, &fake, 1).await;
+    fake.closes(90, "completed");
+    looks(&p, &repo, &fake, 3).await;
+    for write in [RERUN, "POST issues", UPDATE] {
+        confirmed(&fake, write);
+    }
+    fake.starts(199, "ci", Some("success"));
+    fake.merged = true;
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    reach(&p, &repo, &fake, Stage::Restart).await;
+    let failed = "1.2.4".parse().unwrap();
+    let kind = crate::upgrade::deploys::Kind::Start;
+    crate::upgrade::deploys::fail(&p, failed, kind, "exit code: 1").unwrap();
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(fake.called("POST issues"), 2);
+    confirmed(&fake, "POST issues");
+
+    // Its tag's workflow failed: a release that made is a draft at once, and gets a note once the
+    // next version takes its place. Without one, a draft with that note is made.
+    for published in [true, false] {
+        let (_root, p, repo) = protected_fixture();
+        p.set_fix_main_first(true).unwrap();
+        let fake = Fake {
+            unreleased: true,
+            ..protected_fake()
+        };
+        reach(&p, &repo, &fake, Stage::Publish).await;
+        fake.starts_on_tag(200, Some("failure"));
+        if published {
+            let built = json!({"id":70, "tag_name":"v1.2.4", "draft":false, "body":"By CI"});
+            fake.remote.lock().unwrap().unfinished.insert(70, built);
+        }
+        looks(&p, &repo, &fake, 1).await;
+        confirmed(&fake, TAG_RERUN);
+        fake.ends(200, "failure");
+        looks(&p, &repo, &fake, 1).await;
+        let edit = "PATCH releases/70";
+        assert_eq!(fake.called(edit), usize::from(published));
+        if published {
+            confirmed(&fake, edit);
+        }
+        fake.closes(90, "completed");
+        looks(&p, &repo, &fake, 2).await;
+        let (noted, times) = if published {
+            (edit, 2)
+        } else {
+            ("POST releases", 1)
+        };
+        assert_eq!(fake.called(noted), times);
+        confirmed(&fake, noted);
     }
 }
 
@@ -1782,6 +4507,59 @@ async fn a_renamed_repository_or_another_under_its_name_does_not_inherit_the_per
         }
     }
 
+    // A pause doesn't stop its plan, so a look at a paused one asks GitHub too, and keeps the pause.
+    for (stage, for_fix, by_hand) in [
+        (Stage::Bump, false, true),
+        (Stage::Merge, true, false),
+        (Stage::Merge, false, true),
+        (Stage::Merge, true, true),
+    ] {
+        for answer in [answers[0], answers[1], |_| role(7, PROTECTED, false)] {
+            let (_root, p, repo) = protected_fixture();
+            let mut fake = Fake {
+                merged: false,
+                ..protected_fake()
+            };
+            reach(&p, &repo, &fake, stage).await;
+            if for_fix {
+                being_fixed(&p, &repo);
+            }
+            if by_hand {
+                pause_now(&p, &repo);
+            }
+            let shown = card(&p);
+            // GitHub not answering is no reason to stop it.
+            fake.role = Some(|_| json!({}));
+            assert!(tick(&p, &repo, &fake, &fake).await.is_err());
+            may_bump(&p, &repo.host, PROTECTED).unwrap();
+            assert_eq!(card(&p), shown);
+            let read_pull = fake.called("pulls/17");
+            fake.role = Some(answer);
+            looks(&p, &repo, &fake, 2).await;
+            let why = may_bump(&p, &repo.host, PROTECTED).unwrap_err().to_string();
+            assert!(why.contains("are protected: "), "{why}");
+            let refused = card(&p);
+            assert_eq!(refused["hold"], why);
+            for pause in ["paused_by_hand", "paused_for_fix"] {
+                assert_eq!(refused[pause], shown[pause]);
+            }
+            let status = if by_hand {
+                "paused_by_hand"
+            } else {
+                "needs_you"
+            };
+            assert_eq!(refused["status"], status);
+            fake.role = Some(|_| json!({}));
+            assert!(tick(&p, &repo, &fake, &fake).await.is_err());
+            assert!(may_bump(&p, &repo.host, PROTECTED).is_err());
+            assert_eq!(fake.called("pulls/17"), read_pull, "it may be another's");
+            fake.role = None;
+            looks(&p, &repo, &fake, 1).await;
+            may_bump(&p, &repo.host, PROTECTED).unwrap();
+            assert_eq!(card(&p), shown);
+        }
+    }
+
     let (_root, p, repo) = protected_bump().await;
     let fake = Fake {
         role: Some(|_| json!({})),
@@ -1954,6 +4732,24 @@ fn said(p: &Profile, repo: &Repo) -> String {
 }
 
 #[tokio::test]
+async fn a_paused_release_says_who_paused_it_instead_of_the_workflow_it_waits_for() {
+    let (_root, p, repo, mut fake) = at_named_checks().await;
+    fake.runs = Some(vec![passed_run("ci", 1), passed_run("windows", 2)]);
+    looks(&p, &repo, &fake, 1).await;
+    let waits = "v1.2.4, stage checks, waits for ux (no run yet)";
+    assert_eq!(said(&p, &repo), waits);
+    pause_now(&p, &repo);
+    looks(&p, &repo, &fake, 1).await;
+    let line = said(&p, &repo);
+    assert!(line.contains("paused by hand by"), "{line}");
+    assert!(!line.contains("waits for"), "{line}");
+    assert_eq!(card(&p)["waiting"], json!([]));
+    resume_now(&p, &repo, None);
+    looks(&p, &repo, &fake, 1).await;
+    assert_eq!(said(&p, &repo), waits);
+}
+
+#[tokio::test]
 async fn a_named_workflow_passes_only_with_a_success_and_the_status_names_it_until_then() {
     let (_root, p, repo, mut fake) = at_named_checks().await;
     let with_ux = |ux: Option<Value>| {
@@ -1984,8 +4780,6 @@ async fn a_named_workflow_passes_only_with_a_success_and_the_status_names_it_unt
         "cancelled",
         "skipped",
         "neutral",
-        "failure",
-        "timed_out",
         "action_required",
         "stale",
     ] {
@@ -2003,15 +4797,23 @@ async fn a_named_workflow_passes_only_with_a_success_and_the_status_names_it_unt
         );
         assert!(said(&p, &repo).ends_with(&format!("on hold: {why}")));
     }
-    // Every workflow that failed is named, not just the first.
+    // Every workflow that didn't pass is named, not just the first.
     fake.runs = Some(vec![
         run_of("ci", 1, "completed", Some("cancelled")),
         passed_run("windows", 2),
-        run_of("ux", 3, "completed", Some("failure")),
+        run_of("ux", 3, "completed", Some("skipped")),
     ]);
     tick(&p, &repo, &fake, &fake).await.unwrap();
     let why = hold(&p, &repo);
     assert!(why.contains("ci on") && why.contains("ux on"), "{why}");
+    // A timeout also counts as a failure: GitHub re-runs its failed jobs.
+    fake.runs = with_ux(Some(run_of("ux", 3, "completed", Some("timed_out"))));
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(fake.called("POST actions/runs/3/rerun-failed-jobs"), 1);
+    assert_eq!(
+        said(&p, &repo),
+        "v1.2.4, stage checks, waits for ux (runs again)"
+    );
     assert_eq!(fake.called("POST git/tags"), 0);
 
     fake.runs = with_ux(Some(passed_run("ux", 3)));

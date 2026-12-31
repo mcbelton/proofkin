@@ -4,11 +4,16 @@
 //! whether one commit comes after another, the commit a pull request merged as, a re-run of a
 //! run's failed jobs, comments, labels, and closing an issue; and, for the plan of a real break,
 //! a run's jobs, their logs and its artifacts (see [`super::evidence`]).
+//!
+//! What an automatic release's repair needs too (#4743) is in functions over any
+//! [`GitHub`](crate::release_publish::GitHub), so both find, open and re-run the same way.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
+use super::{Cancelled, P0};
 use crate::github::GithubCredentials;
+use crate::release_publish::GitHub;
 use crate::tracker::GhApi;
 
 /// The most pages of an issue's comments read, 100 a page.
@@ -27,16 +32,18 @@ const PUSH_RUN_PAGES: u32 = 50;
 
 /// An issue as GitHub lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OpenIssue {
-    pub(super) number: u64,
-    pub(super) title: String,
-    pub(super) body: String,
-    pub(super) url: String,
-    pub(super) labels: Vec<String>,
-    pub(super) author: String,
+pub(crate) struct OpenIssue {
+    pub(crate) number: u64,
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) url: String,
+    pub(crate) labels: Vec<String>,
+    pub(crate) author: String,
     /// Its author is an app's bot, as a workflow's `GITHUB_TOKEN` is (`github-actions[bot]`).
-    pub(super) bot: bool,
-    pub(super) open: bool,
+    pub(crate) bot: bool,
+    pub(crate) open: bool,
+    /// Why it closed, such as `completed` or `not_planned`.
+    pub(crate) state_reason: Option<String>,
 }
 
 /// A comment on an issue, as GitHub lists it.
@@ -53,22 +60,22 @@ pub(super) struct Comment {
 
 /// A GitHub Actions workflow run.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Run {
-    pub(super) id: u64,
-    pub(super) workflow_id: u64,
-    pub(super) workflow: String,
+pub(crate) struct Run {
+    pub(crate) id: u64,
+    pub(crate) workflow_id: u64,
+    pub(crate) workflow: String,
     /// What started it, such as `push` or `schedule`.
-    pub(super) event: String,
-    pub(super) branch: String,
-    pub(super) head_sha: String,
-    pub(super) status: String,
-    pub(super) conclusion: Option<String>,
-    pub(super) attempt: u32,
-    pub(super) url: String,
+    pub(crate) event: String,
+    pub(crate) branch: String,
+    pub(crate) head_sha: String,
+    pub(crate) status: String,
+    pub(crate) conclusion: Option<String>,
+    pub(crate) attempt: u32,
+    pub(crate) url: String,
 }
 
 impl Run {
-    pub(super) fn completed(&self) -> bool {
+    pub(crate) fn completed(&self) -> bool {
         self.status == "completed"
     }
 
@@ -85,12 +92,12 @@ impl Run {
         self.completed() && self.conclusion.as_deref() == Some("cancelled")
     }
 
-    pub(super) fn passed(&self) -> bool {
+    pub(crate) fn passed(&self) -> bool {
         self.completed() && self.conclusion.as_deref() == Some("success")
     }
 
     /// It ended failing: its jobs failed, timed out or couldn't start (not cancelled).
-    pub(super) fn failed(&self) -> bool {
+    pub(crate) fn failed(&self) -> bool {
         self.completed()
             && matches!(
                 self.conclusion.as_deref(),
@@ -104,7 +111,7 @@ impl Run {
         self.failed() || (cancelled && self.cancelled())
     }
 
-    fn of(v: &Value) -> Option<Run> {
+    pub(crate) fn of(v: &Value) -> Option<Run> {
         let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
         Some(Run {
             id: v["id"].as_u64()?,
@@ -126,15 +133,15 @@ impl Run {
 
 /// A job of a workflow run, as GitHub lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Job {
-    pub(super) id: u64,
-    pub(super) name: String,
-    pub(super) conclusion: Option<String>,
+pub(crate) struct Job {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) conclusion: Option<String>,
 }
 
 impl Job {
     /// It failed or timed out: not one that passed, was skipped or cancelled.
-    pub(super) fn failed(&self) -> bool {
+    pub(crate) fn failed(&self) -> bool {
         matches!(
             self.conclusion.as_deref(),
             Some("failure" | "timed_out" | "startup_failure")
@@ -194,14 +201,177 @@ impl AttemptJob {
     }
 }
 
-/// What GitHub did when asked to re-run a run's failed jobs (see [`Github::rerun_failed`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Rerun {
+/// What GitHub did when asked to re-run a run's failed jobs (see [`rerun_once`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Rerun {
     /// It re-runs them, as the run's next attempt.
     Started,
     /// It refused because the run is running again: another agent or a person re-ran it first
     /// (HTTP 403 "This workflow is already running").
     AlreadyRunning,
+    /// It refused for good, and why, on one line: the failure stands (see [`refused`]).
+    Refused(String),
+}
+
+/// Asks GitHub to re-run the failed jobs of `run` of `repo` (`gh run rerun ID --failed`), which
+/// failed on its latest attempt: its next attempt says whether the failure was a flake. A failure
+/// that isn't a definitive refusal (a server error, a rate limit, a timeout, no connection)
+/// fails: the caller tries again, unless it finds the attempt GitHub started though its answer
+/// was lost.
+pub(crate) async fn rerun_once(api: &dyn GitHub, repo: &str, run: &Run) -> Result<Rerun> {
+    let endpoint = format!("repos/{repo}/actions/runs/{}/rerun-failed-jobs", run.id);
+    let Err(error) = api.rest("POST", &endpoint, None).await else {
+        return Ok(Rerun::Started);
+    };
+    let said = format!("{error:#}");
+    if already_running(&said) {
+        Ok(Rerun::AlreadyRunning)
+    } else if refused(&said) {
+        Ok(Rerun::Refused(crate::runs::one_line(&said)))
+    } else {
+        Err(error.context(format!(
+            "re-running the failed jobs of run {} (the next look tries again, unless that \
+             attempt started)",
+            run.id
+        )))
+    }
+}
+
+/// The attempt `run` of `repo`, as GitHub gives it at its latest attempt, failed on: its first
+/// attempt that ended failing, none while none did. A later attempt is its re-run, whoever asked
+/// for it. An attempt that ended cancelled ended failing too when its issue says GitHub cancelled
+/// a job of that attempt after it ran past its time limit (`cancelled`, #3120): main's runs don't
+/// cancel each other, but a person may have cancelled another attempt.
+pub(crate) async fn failed_attempt(
+    api: &dyn GitHub,
+    repo: &str,
+    run: &Run,
+    cancelled: &[Cancelled],
+) -> Result<Option<u32>> {
+    let timed_out = |attempt: u32| cancelled.iter().any(|c| c.of_attempt(attempt));
+    for attempt in 1..run.attempt {
+        if self::attempt(api, repo, run.id, attempt)
+            .await?
+            .ended_failing(timed_out(attempt))
+        {
+            return Ok(Some(attempt));
+        }
+    }
+    Ok(run
+        .ended_failing(timed_out(run.attempt))
+        .then_some(run.attempt))
+}
+
+/// Attempt `attempt` of workflow run `id` of `repo`.
+async fn attempt(api: &dyn GitHub, repo: &str, id: u64, attempt: u32) -> Result<Run> {
+    let endpoint = format!("repos/{repo}/actions/runs/{id}/attempts/{attempt}");
+    Run::of(&api.rest("GET", &endpoint, None).await?)
+        .with_context(|| format!("GitHub didn't give attempt {attempt} of run {id} of {repo}"))
+}
+
+/// Workflow run `id` of `repo`, or none when GitHub has no such run.
+pub(crate) async fn run_if_any(api: &dyn GitHub, repo: &str, id: u64) -> Result<Option<Run>> {
+    let endpoint = format!("repos/{repo}/actions/runs/{id}");
+    match api.rest("GET", &endpoint, None).await {
+        Ok(run) => Run::of(&run)
+            .with_context(|| format!("GitHub didn't give run {id} of {repo}"))
+            .map(Some),
+        Err(e) if format!("{e:#}").contains("(HTTP 404)") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The jobs of the latest attempt of run `id` of `repo`, from every page, and how many GitHub says
+/// it has.
+pub(crate) async fn jobs(api: &dyn GitHub, repo: &str, id: u64) -> Result<(Vec<Job>, u64)> {
+    let first = format!("repos/{repo}/actions/runs/{id}/jobs?filter=latest&per_page=100");
+    let mut endpoint = first.clone();
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut page = 1;
+    loop {
+        let listed = api.rest("GET", &endpoint, None).await?;
+        let rows = listed["jobs"]
+            .as_array()
+            .with_context(|| format!("GitHub didn't list the jobs of run {id} of {repo}"))?;
+        jobs.extend(rows.iter().filter_map(Job::of));
+        let total = listed["total_count"].as_u64().unwrap_or(jobs.len() as u64);
+        if rows.len() < 100 || jobs.len() as u64 >= total {
+            return Ok((jobs, total));
+        }
+        page += 1;
+        endpoint = format!("{first}&page={page}");
+    }
+}
+
+/// The open issues of `repo` labeled `P0` or `flaky`, pull requests left out.
+pub(crate) async fn open_with(api: &dyn GitHub, repo: &str, label: &str) -> Result<Vec<OpenIssue>> {
+    let path = format!("repos/{repo}/issues?labels={label}&state=open&per_page=100");
+    let mut issues = Vec::new();
+    for page in 1..=30 {
+        let endpoint = if page == 1 {
+            path.clone()
+        } else {
+            format!("{path}&page={page}")
+        };
+        let listed = api.rest("GET", &endpoint, None).await?;
+        let rows = listed.as_array().context("GitHub didn't list the issues")?;
+        issues.extend(
+            rows.iter()
+                .filter(|issue| issue.get("pull_request").is_none_or(Value::is_null))
+                .filter_map(issue_of)
+                .filter(|issue| issue.open && super::has_label(&issue.labels, label)),
+        );
+        if rows.len() < 100 {
+            return Ok(issues);
+        }
+    }
+    bail!("GitHub listed too many open {label} issues of {repo}")
+}
+
+/// Issue `number` of `repo`.
+pub(crate) async fn issue(api: &dyn GitHub, repo: &str, number: u64) -> Result<OpenIssue> {
+    let endpoint = format!("repos/{repo}/issues/{number}");
+    issue_of(&api.rest("GET", &endpoint, None).await?)
+        .with_context(|| format!("GitHub didn't give issue {repo}#{number}"))
+}
+
+/// Opens an issue labeled `P0` in `repo`, which Fix main first takes at its next look as it does
+/// one a workflow or a person opened.
+pub(crate) async fn open_p0(
+    api: &dyn GitHub,
+    repo: &str,
+    title: &str,
+    body: &str,
+) -> Result<OpenIssue> {
+    let asked = json!({ "title": title, "body": body, "labels": [P0] });
+    let endpoint = format!("repos/{repo}/issues");
+    issue_of(&api.rest("POST", &endpoint, Some(asked)).await?)
+        .with_context(|| format!("GitHub didn't give the issue it opened in {repo}"))
+}
+
+/// Whether the account `api` signs in with opened `issue`.
+pub(crate) async fn is_mine(api: &dyn GitHub, issue: &OpenIssue) -> Result<bool> {
+    let me = api.rest("GET", "user", None).await?;
+    let login = me["login"]
+        .as_str()
+        .context("GitHub didn't say whose account this is")?;
+    Ok(login.eq_ignore_ascii_case(&issue.author))
+}
+
+/// Whether commit `head` comes after commit `base` in `repo`'s history: GitHub compares them as
+/// `ahead`. A commit GitHub doesn't have (HTTP 404) comes after none.
+pub(crate) async fn comes_after(
+    api: &dyn GitHub,
+    repo: &str,
+    base: &str,
+    head: &str,
+) -> Result<bool> {
+    let endpoint = format!("repos/{repo}/compare/{base}...{head}?per_page=1");
+    match api.rest("GET", &endpoint, None).await {
+        Ok(compared) => Ok(compared["status"].as_str() == Some("ahead")),
+        Err(e) if format!("{e:#}").contains("(HTTP 404)") => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// GitHub's REST API with the profile's account.
@@ -224,33 +394,12 @@ impl Github {
 
     /// The open issues of `repo` labeled `P0` or `flaky`, pull requests left out.
     pub(super) async fn open_with(&self, repo: &str, label: &str) -> Result<Vec<OpenIssue>> {
-        let path = format!("repos/{repo}/issues?labels={label}&state=open&per_page=100");
-        let mut issues = Vec::new();
-        for page in 1..=30 {
-            let endpoint = if page == 1 {
-                path.clone()
-            } else {
-                format!("{path}&page={page}")
-            };
-            let listed = self.get(&endpoint).await?;
-            let rows = listed.as_array().context("GitHub didn't list the issues")?;
-            issues.extend(
-                rows.iter()
-                    .filter(|issue| issue.get("pull_request").is_none_or(Value::is_null))
-                    .filter_map(issue_of)
-                    .filter(|issue| issue.open && super::has_label(&issue.labels, label)),
-            );
-            if rows.len() < 100 {
-                return Ok(issues);
-            }
-        }
-        bail!("GitHub listed too many open {label} issues of {repo}")
+        open_with(&self.api, repo, label).await
     }
 
     /// Issue `number` of `repo`.
     pub(super) async fn issue(&self, repo: &str, number: u64) -> Result<OpenIssue> {
-        let issue = self.get(&format!("repos/{repo}/issues/{number}")).await?;
-        issue_of(&issue).with_context(|| format!("GitHub didn't give issue {repo}#{number}"))
+        issue(&self.api, repo, number).await
     }
 
     /// Whether GitHub account `login` can push to `repo` (write, maintain or admin), as review
@@ -265,24 +414,19 @@ impl Github {
         Run::of(&run).with_context(|| format!("GitHub didn't give run {id} of {repo}"))
     }
 
-    /// Workflow run `id` of `repo`, or none when GitHub has no such run.
-    pub(super) async fn run_if_any(&self, repo: &str, id: u64) -> Result<Option<Run>> {
-        match self.run(repo, id).await {
-            Ok(run) => Ok(Some(run)),
-            Err(e) if format!("{e:#}").contains("(HTTP 404)") => Ok(None),
-            Err(e) => Err(e),
-        }
+    /// [`failed_attempt`].
+    pub(super) async fn failed_attempt(
+        &self,
+        repo: &str,
+        run: &Run,
+        cancelled: &[Cancelled],
+    ) -> Result<Option<u32>> {
+        failed_attempt(&self.api, repo, run, cancelled).await
     }
 
-    /// Attempt `attempt` of workflow run `id` of `repo`.
-    pub(super) async fn attempt(&self, repo: &str, id: u64, attempt: u32) -> Result<Run> {
-        let run = self
-            .get(&format!(
-                "repos/{repo}/actions/runs/{id}/attempts/{attempt}"
-            ))
-            .await?;
-        Run::of(&run)
-            .with_context(|| format!("GitHub didn't give attempt {attempt} of run {id} of {repo}"))
+    /// Workflow run `id` of `repo`, or none when GitHub has no such run.
+    pub(super) async fn run_if_any(&self, repo: &str, id: u64) -> Result<Option<Run>> {
+        run_if_any(&self.api, repo, id).await
     }
 
     /// The completed runs of `run`'s workflow on its branch, newest first.
@@ -395,14 +539,7 @@ impl Github {
     /// Whether commit `head` comes after commit `base` in `repo`'s history: GitHub compares them
     /// as `ahead`. A commit GitHub doesn't have (HTTP 404) comes after none.
     pub(super) async fn comes_after(&self, repo: &str, base: &str, head: &str) -> Result<bool> {
-        match self
-            .get(&format!("repos/{repo}/compare/{base}...{head}?per_page=1"))
-            .await
-        {
-            Ok(compared) => Ok(compared["status"].as_str() == Some("ahead")),
-            Err(e) if format!("{e:#}").contains("(HTTP 404)") => Ok(false),
-            Err(e) => Err(e),
-        }
+        comes_after(&self.api, repo, base, head).await
     }
 
     /// The commit pull request `number` of `repo` merged as: none if GitHub says it didn't.
@@ -435,45 +572,15 @@ impl Github {
             .map(drop)
     }
 
-    /// Re-runs the failed jobs of run `id` of `repo` (`gh run rerun ID --failed`). GitHub
-    /// refusing because the run is running again is [`Rerun::AlreadyRunning`]; any other
-    /// refusal fails.
-    pub(super) async fn rerun_failed(&self, repo: &str, id: u64) -> Result<Rerun> {
-        let rerun = self
-            .api
-            .rest(
-                "POST",
-                &format!("repos/{repo}/actions/runs/{id}/rerun-failed-jobs"),
-                None,
-            )
-            .await;
-        match rerun {
-            Ok(_) => Ok(Rerun::Started),
-            Err(e) if already_running(&format!("{e:#}")) => Ok(Rerun::AlreadyRunning),
-            Err(e) => Err(e),
-        }
+    /// Re-runs the failed jobs of `run` of `repo` (see [`rerun_once`]).
+    pub(super) async fn rerun_once(&self, repo: &str, run: &Run) -> Result<Rerun> {
+        rerun_once(&self.api, repo, run).await
     }
 
     /// The jobs of the latest attempt of run `id` of `repo`, from every page, and how many GitHub
     /// says it has.
     pub(super) async fn jobs(&self, repo: &str, id: u64) -> Result<(Vec<Job>, u64)> {
-        let first = format!("repos/{repo}/actions/runs/{id}/jobs?filter=latest&per_page=100");
-        let mut endpoint = first.clone();
-        let mut jobs: Vec<Job> = Vec::new();
-        let mut page = 1;
-        loop {
-            let listed = self.get(&endpoint).await?;
-            let rows = listed["jobs"]
-                .as_array()
-                .with_context(|| format!("GitHub didn't list the jobs of run {id} of {repo}"))?;
-            jobs.extend(rows.iter().filter_map(Job::of));
-            let total = listed["total_count"].as_u64().unwrap_or(jobs.len() as u64);
-            if rows.len() < 100 || jobs.len() as u64 >= total {
-                return Ok((jobs, total));
-            }
-            page += 1;
-            endpoint = format!("{first}&page={page}");
-        }
+        jobs(&self.api, repo, id).await
     }
 
     /// The jobs of attempt `attempt` of run `id` of `repo`, all of them: none when GitHub has no
@@ -702,6 +809,7 @@ fn issue_of(v: &Value) -> Option<OpenIssue> {
         author,
         bot,
         open: v["state"].as_str() == Some("open"),
+        state_reason: v["state_reason"].as_str().map(str::to_owned),
     })
 }
 
@@ -729,6 +837,20 @@ fn comment_of(v: &Value) -> Option<Comment> {
 /// another status, is a refusal of its own.
 pub(crate) fn already_running(said: &str) -> bool {
     said.contains("(HTTP 403)") && said.to_ascii_lowercase().contains("already running")
+}
+
+/// Whether `said`, why GitHub didn't re-run a run's failed jobs as the GitHub CLI reports it, is
+/// a definitive refusal: GitHub answered with an HTTP 4xx status ("... (HTTP 422)") other than a
+/// rate limit's or a timeout's, as for a missing permission or a run too old to re-run. A failed
+/// connection, a timeout, a server error (5xx) or a rate limit isn't one: the re-run may pass
+/// later, and GitHub may even have started it though its answer was lost.
+pub(super) fn refused(said: &str) -> bool {
+    let status = said
+        .rsplit_once("(HTTP ")
+        .and_then(|(_, rest)| rest.get(..3)?.parse::<u16>().ok());
+    let limited = crate::github::secondary_rate_limit(said)
+        || said.to_ascii_lowercase().contains("rate limit");
+    !limited && status.is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 429))
 }
 
 /// The step that GitHub's `message` says it stopped at the step's own `timeout-minutes`, and those

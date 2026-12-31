@@ -457,15 +457,23 @@ impl Prepared {
             self.tag,
             self.commit
         );
-        Ok(Tagged {
+        Ok(self.tagged(api, gate))
+    }
+
+    /// The tag as it was saved. Only [`Prepared::confirmed`] asks GitHub for it.
+    pub(crate) fn tagged<'a>(&'a self, api: &'a dyn GitHub, gate: &'a Gate<'a>) -> Tagged<'a> {
+        Tagged {
             api,
             gate,
             repo: &self.repo,
             tag: &self.tag,
             commit: &self.commit,
-        })
+        }
     }
 }
+
+const RELEASES_A_PAGE: usize = 30;
+const MOST_RELEASE_PAGES: usize = 100;
 
 /// A tag just made.
 pub(crate) struct Tagged<'a> {
@@ -504,20 +512,86 @@ impl Tagged<'_> {
     }
 
     pub(crate) async fn find_release(&self) -> Result<(u64, Value)> {
+        let (repo, tag) = (self.repo, self.tag);
+        self.release_if_any()
+            .await?
+            .with_context(|| format!("its workflows passed, but {repo} has no release {tag}"))
+    }
+
+    /// The tag's release, published or a draft: none when GitHub has none.
+    pub(crate) async fn release_if_any(&self) -> Result<Option<(u64, Value)>> {
         let (api, repo, tag) = (self.api, self.repo, self.tag);
-        let releases = api
-            .rest("GET", &format!("repos/{repo}/releases?per_page=30"), None)
+        // GitHub finds no draft by its tag, so this reads the list until its end.
+        for page in 1..=MOST_RELEASE_PAGES {
+            let mut path = format!("repos/{repo}/releases?per_page={RELEASES_A_PAGE}");
+            if page > 1 {
+                path.push_str(&format!("&page={page}"));
+            }
+            let releases = api.rest("GET", &path, None).await?;
+            let releases = releases
+                .as_array()
+                .with_context(|| format!("GitHub didn't list the releases of {repo}"))?;
+            let release = releases
+                .iter()
+                .find(|r| r["tag_name"].as_str() == Some(tag));
+            if let Some(release) = release {
+                let id = release["id"]
+                    .as_u64()
+                    .with_context(|| format!("GitHub didn't identify release {tag}"))?;
+                return Ok(Some((id, release.clone())));
+            }
+            if releases.len() < RELEASES_A_PAGE {
+                return Ok(None);
+            }
+        }
+        bail!("{repo} has too many releases to say whether {tag} has one")
+    }
+
+    /// Takes back that release `id` of the tag was published. Its text stays.
+    pub(crate) async fn make_draft(&self, id: u64) -> Result<()> {
+        let (api, repo) = (self.api, self.repo);
+        self.gate.confirm(api, repo).await?;
+        let edit = json!({ "draft": true });
+        api.rest("PATCH", &format!("repos/{repo}/releases/{id}"), Some(edit))
             .await?;
-        let release = releases
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|r| r["tag_name"].as_str() == Some(tag))
-            .with_context(|| format!("its workflows passed, but {repo} has no release {tag}"))?;
-        let id = release["id"]
-            .as_u64()
-            .with_context(|| format!("GitHub didn't identify release {tag}"))?;
-        Ok((id, release.clone()))
+        Ok(())
+    }
+
+    /// Leaves the tag's `release` a draft whose text starts with `note`, or makes that draft when
+    /// there is none. The tag stays as it is.
+    pub(crate) async fn leave_unpublished(
+        &self,
+        release: Option<&(u64, Value)>,
+        title: &str,
+        note: &str,
+    ) -> Result<()> {
+        let (api, repo, tag) = (self.api, self.repo, self.tag);
+        self.gate.confirm(api, repo).await?;
+        match release {
+            Some((id, release)) => {
+                let said = release["body"].as_str().unwrap_or_default();
+                let body = if said.contains(note) {
+                    said.to_owned()
+                } else {
+                    format!("{note}\n\n{said}").trim_end().to_owned()
+                };
+                let edit = json!({ "body": body, "draft": true });
+                api.rest("PATCH", &format!("repos/{repo}/releases/{id}"), Some(edit))
+                    .await?;
+            }
+            None => {
+                let draft = json!({
+                    "tag_name": tag,
+                    "name": title,
+                    "body": note,
+                    "draft": true,
+                    "prerelease": false,
+                });
+                api.rest("POST", &format!("repos/{repo}/releases"), Some(draft))
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn set_notes(&self, id: u64, title: &str, notes: &str) -> Result<String> {
@@ -554,32 +628,24 @@ impl Tagged<'_> {
         let started = Instant::now();
         let mut said = String::new();
         loop {
-            if self
-                .workflows(request.wait, || started.elapsed(), None, &mut |state| {
-                    if state != said {
-                        let minutes = started.elapsed().as_secs() / 60;
-                        progress(format!("{state} ({minutes} min)"));
-                        said = state;
-                    }
-                })
-                .await?
-            {
+            let runs = self.runs().await?;
+            let state = self.runs_state(&runs);
+            if state != said {
+                let minutes = started.elapsed().as_secs() / 60;
+                progress(format!("{state} ({minutes} min)"));
+                said = state;
+            }
+            if self.passed(&runs, request.wait, started.elapsed(), None)? {
                 return Ok(());
             }
             tokio::time::sleep(request.poll).await;
         }
     }
 
-    pub(crate) async fn workflows(
-        &self,
-        wait: Duration,
-        elapsed: impl Fn() -> Duration,
-        required: Option<&str>,
-        progress: &mut (dyn FnMut(String) + Send),
-    ) -> Result<bool> {
+    /// The runs of the workflows the tag started.
+    pub(crate) async fn runs(&self) -> Result<Vec<Value>> {
         let (repo, tag) = (self.repo, self.tag);
-        let limit = wait.as_secs().div_ceil(60);
-        let answer = self
+        let mut answer = self
             .api
             .rest(
                 "GET",
@@ -591,32 +657,45 @@ impl Tagged<'_> {
             )
             .await?;
         // Runs on the same commit pushed to a branch aren't the tag's.
-        let runs: Vec<&Value> = answer["workflow_runs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|run| {
-                run["head_branch"].as_str() == Some(tag)
-                    && run["head_sha"]
-                        .as_str()
-                        .is_none_or(|sha| sha == self.commit)
-            })
-            .collect();
+        let Value::Array(mut runs) = answer["workflow_runs"].take() else {
+            return Ok(Vec::new());
+        };
+        runs.retain(|run| {
+            run["head_branch"].as_str() == Some(tag)
+                && run["head_sha"]
+                    .as_str()
+                    .is_none_or(|sha| sha == self.commit)
+        });
+        Ok(runs)
+    }
+
+    fn runs_state(&self, runs: &[Value]) -> String {
+        if runs.is_empty() {
+            return format!("waiting for the workflows tag {} starts", self.tag);
+        }
+        let states = runs
+            .iter()
+            .map(|run| format!("{}: {}", run_name(run), run_state(run)));
+        states.collect::<Vec<_>>().join(", ")
+    }
+
+    /// Whether the tag's `runs` all passed, one of `required` among them: false while they may
+    /// still, for at most `wait`. Fails when one didn't pass.
+    pub(crate) fn passed(
+        &self,
+        runs: &[Value],
+        wait: Duration,
+        elapsed: Duration,
+        required: Option<&str>,
+    ) -> Result<bool> {
+        let tag = self.tag;
+        let limit = wait.as_secs().div_ceil(60);
         let missing = required.filter(|path| {
             !runs.iter().any(|run| {
                 run["head_sha"] == self.commit
                     && run["path"].as_str().and_then(|s| s.split('@').next()) == Some(*path)
             })
         });
-        let state = if runs.is_empty() {
-            format!("waiting for the workflows tag {tag} starts")
-        } else {
-            runs.iter()
-                .map(|run| format!("{}: {}", run_name(run), run_state(run)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        progress(state);
         if !runs.is_empty() && runs.iter().all(|run| run["status"] == "completed") {
             let failed: Vec<String> = runs
                 .iter()
@@ -637,7 +716,7 @@ impl Tagged<'_> {
                 return Ok(true);
             }
         }
-        if elapsed() >= wait {
+        if elapsed >= wait {
             if let Some(path) = missing {
                 bail!(
                     "no run of {path} for tag {tag} on {} within {limit} min",
@@ -1376,6 +1455,37 @@ mod tests {
                 "published Shop v1.3.0 as the latest release: https://github.com/acme/shop/releases/tag/v1.3.0",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_tags_release_is_looked_for_on_every_page_before_it_counts_as_absent() {
+        const FIRST: &str = "GET repos/acme/shop/releases?per_page=30";
+        const SECOND: &str = "GET repos/acme/shop/releases?per_page=30&page=2";
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let gate = Gate::find(&profile, "github.com", "acme/shop").unwrap();
+        for (tag, id) in [("v1.3.0", Some(7)), ("v1.4.0", None)] {
+            let github = Fake::new(
+                |query, _| panic!("unexpected {query}"),
+                |call, _| match call {
+                    FIRST => (100..130)
+                        .map(|id| json!({ "id": id, "tag_name": format!("v2.0.{id}") }))
+                        .collect(),
+                    SECOND => release(&[]),
+                    other => panic!("unexpected {other}"),
+                },
+            );
+            let tagged = Tagged {
+                api: &github,
+                gate: &gate,
+                repo: "acme/shop",
+                tag,
+                commit: HEAD,
+            };
+            let found = tagged.release_if_any().await.unwrap();
+            assert_eq!(found.map(|(id, _)| id), id);
+            assert_eq!(github.calls(), [FIRST, SECOND]);
+        }
     }
 
     #[tokio::test]

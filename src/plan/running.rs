@@ -3563,6 +3563,9 @@ pub(crate) async fn run_plan_reporting(
                                                 == crate::profile::PlanMerge::Auto
                                         })
                                     });
+                                if let Some(bump) = &ctx.release_bump {
+                                    bump.leaves_ci_to_the_release(&mut ask);
+                                }
                                 // Cancelling CI on a conflicting head is this boss's setting.
                                 ask.ci_cancel_off =
                                     ctx.owner_profile.as_ref().is_some_and(|profile| {

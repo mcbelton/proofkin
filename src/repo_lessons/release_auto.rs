@@ -128,6 +128,15 @@ pub(crate) fn owners_own(what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuses to `what` (pause or resume) a protected repository's release in a model's shell or a
+/// check: a resume can start one, or pass one whose fix isn't in.
+pub fn check_pause(profile: &Profile, repo: &Repo, what: &str) -> Result<()> {
+    if Shown::read(profile, repo)?.protected {
+        owners_own(&format!("{what} a release of a protected repository"))?;
+    }
+    Ok(())
+}
+
 /// Where the automatic release of `repo` is and what it waits for, as the command shows it:
 /// nothing while its releases are off, unless one stopped midway.
 pub fn status(profile: &Profile, repo: &Repo) -> Result<Option<String>> {
@@ -347,17 +356,26 @@ impl Change {
                 let changed = *old != settings;
                 let mut abandoned = None;
                 if settings.enabled
+                    && !old.enabled
+                    && let Some(flow) = &mut store.release_flow
+                    && flow.gives_way()
+                {
+                    // The next look finishes its draft, then starts the version after it.
+                } else if settings.enabled
                     && (!old.enabled || old.trigger != settings.trigger)
                     && store.release_flow.as_ref().is_none_or(|s| {
-                        s.stage == super::release_flow::Stage::Trigger
-                            || (!old.enabled && s.starts_over())
+                        // Only its fix, or a confirmed resume, ends that pause.
+                        !s.waits_for_fix()
+                            && (s.stage == super::release_flow::Stage::Trigger
+                                || (!old.enabled && s.starts_over()))
                     })
                 {
-                    let next = super::release_flow::State::waiting_for_trigger();
+                    let next = super::release_flow::State::replacing(store.release_flow.as_ref());
                     abandoned = store
                         .release_flow
                         .replace(next)
-                        .filter(|s| s.abandoned)
+                        // One the boss went back from has its tag and stays published.
+                        .filter(|s| s.abandoned && !s.published())
                         .and_then(|s| s.version);
                 } else if settings.enabled
                     && !old.enabled

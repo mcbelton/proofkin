@@ -255,7 +255,7 @@ const sections = {
     run("renderNeedsYou()");
     assert.equal(words($("#needs-you-h")), "1 needs you");
     const row = $("#needs-you").querySelector('[data-needs-you="release:app"]');
-    assert.match(words(row), /Release v1\.2\.4.*example\/app.*windows.*failure/);
+    assert.match(words(row), /Release v1\.2\.4.*example\/app.*windows.*failed/);
     row.querySelector("button").click();
     assert.equal(document.activeElement, $("#release-flow-list").querySelector('[data-release="app"]'));
   },
