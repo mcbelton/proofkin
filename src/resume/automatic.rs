@@ -16,8 +16,8 @@ use super::{
 };
 use crate::Agent;
 use crate::plan::{
-    self, Plan, Recipients, SquadStore, Step, StepState, Target, admits_step, choose_peer,
-    model_wait, pause_wait,
+    self, Plan, Recipients, Step, StepState, Target, admits_step, choose_peer, model_wait,
+    pause_wait,
 };
 use crate::profile::Profile;
 use crate::runs::{RunLinks, RunRecord, unix_now};
@@ -380,7 +380,7 @@ impl Retrier {
                 continue;
             }
             let peers = self.agent.peers();
-            let squads = SquadStore::load(&profile.squads_path())?;
+            let squads = self.agent.squads(&profile);
             if let Some(escalations) = &escalations {
                 let mut plan = resumed.plan.clone();
                 let recipients = Recipients::of(&self.agent, &profile);
@@ -478,7 +478,7 @@ impl Retrier {
             resumed.run_instead(plan)?;
         }
         let profile = self.profile.reload()?;
-        let squads = SquadStore::load(&profile.squads_path())?;
+        let squads = self.agent.squads(&profile);
         let mut ready = ready_with(&self.agent, &profile, squads, resumed, Some(automatic))?;
         ready.retrier = Some(self.clone());
         (self.launch)(self.clone(), ready).context("starting the resumed run")
