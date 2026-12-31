@@ -35800,6 +35800,115 @@ async fn open_pages_hear_of_each_change_to_messages_to_code_owners_wherever_it_w
     page.agent.shutdown().await;
 }
 
+/// An open page hears that a repository's only peer connected or went offline, so that it reads
+/// again which repositories there are and what limits them, and hears nothing while that stays.
+#[tokio::test]
+async fn open_pages_hear_when_the_only_peer_with_a_repository_comes_or_goes() {
+    use proofkin::approval_messages::settings::ApprovalMessages;
+    use proofkin::github::{Repo, RepoStore};
+
+    let home = tempfile::tempdir().unwrap();
+    let profiles = home.path().join("profiles");
+    let bob_profile = Profile::open_in(&profiles, "bob").unwrap();
+    let folder = home.path().join("docs");
+    std::fs::create_dir(&folder).unwrap();
+    let ((), shares) = bob_profile
+        .update_shares(|shares| shares.add("docs", &folder, Access::Full).map(|_| ()))
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "docs".into(),
+            path: shares.get("docs").unwrap().path.clone(),
+            slug: "acme/docs".into(),
+            host: "github.com".into(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&bob_profile.repos_path())
+    .unwrap();
+    let local = |name: &str| {
+        let mut config = AgentConfig::new(name, SecretKey::generate());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config
+    };
+    let (mut owner, mut bob) = (local("owner"), local("bob"));
+    let mut grant = signoff_peer("owner", owner.secret_key.public());
+    grant.access = Access::Full;
+    grant.shares = vec!["docs".into()];
+    bob.trust.allow(grant);
+    bob.shares = shares;
+    bob.repos_path = Some(bob_profile.repos_path());
+    bob.executor = Some(Arc::new(Echo));
+    let (bob, _events) = Agent::bind(bob).await.unwrap();
+    let profile = Profile::open_in(&profiles, "owner").unwrap();
+    profile
+        .update_trust(|trust| {
+            trust.allow(signoff_peer("bob", bob.id()));
+            Ok(())
+        })
+        .unwrap();
+    let settings = json!({ "repos": [{
+        "host": "github.com", "slug": "acme/docs", "on": true,
+        "channel": teams_channel("Payments", "General"),
+    }] });
+    std::fs::write(ApprovalMessages::path(&profile), settings.to_string()).unwrap();
+    owner.trust.allow(signoff_peer("bob", bob.id()));
+    let (owner, events) = Agent::bind(owner).await.unwrap();
+    let info = UiInfo {
+        workspace: profile.dir.clone(),
+        profile,
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let server = ui::start(owner.clone(), events, info, None, bind)
+        .await
+        .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+
+    let mut page = ui_events(port, "/api/events", token).await;
+    let mut heard = async |agents: Value, offline: Value| {
+        let changed = |event: &Value| event["type"] == "approval-messages";
+        let row = tokio::time::timeout(wait(), async {
+            loop {
+                event_where(&mut page, changed).await;
+                let listed = call_ui(port, Some(token), "GET", APPROVAL_MESSAGES, Value::Null)
+                    .await
+                    .json();
+                let row = listed["repos"][0].clone();
+                if row["agents"] == agents && row["offline"] == offline {
+                    return row;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the page didn't hear of {agents} and {offline}"));
+        let again = event_where(&mut page, changed);
+        let again = tokio::time::timeout(Duration::from_millis(2500), again).await;
+        assert!(
+            again.is_err(),
+            "heard again with nothing changed: {again:?}"
+        );
+        row
+    };
+    owner.connect(bob.addr()).await.unwrap();
+    heard(json!(["bob"]), json!([])).await;
+    bob.shutdown().await;
+    let away = heard(json!([]), json!(["bob"])).await;
+    assert!(
+        away["limits"].to_string().contains("may have one: bob"),
+        "{away}"
+    );
+    owner.shutdown().await;
+}
+
 /// The preview shows the made-up message with values that aren't saved, and sends nothing. The
 /// test message goes nowhere while no channel is set; with one, also one not saved, it is a
 /// single mail whose only recipient is the owner, audited with its own purpose, and nothing is

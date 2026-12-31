@@ -417,22 +417,54 @@ function profilesWordRefusal(words) {
   return null;
 }
 
+/** Whether no character in a command could start another one (one_command in src/llm/policy.rs). */
+const oneCommand = (command) => !/[;|&`$()<>\n\r]/.test(command);
+
+/** What `proofkin repo notify` does beside showing the settings. */
+const NOTIFY_ACTIONS = ["on", "set", "off", "reset", "test"];
+
+/** `lower`, a command in lower case, without each repository, project or profile it names that is
+ * called as one of NOTIFY_ACTIONS (`--repo on`), so that the name isn't taken for the action: only
+ * in one command with no escaped space (as without_named in src/llm/policy.rs, which says why). */
+function withoutNamed(lower) {
+  if (!oneCommand(lower) || lower.includes("^") || lower.includes("\\ ")) return lower;
+  const options = ["--repo", "--project", "--profile"];
+  const named = (value) => NOTIFY_ACTIONS.includes(value.replace(/^(["'])(.*)\1$/, "$2"));
+  const kept = [];
+  // Whether the last word is an option still without its value.
+  let open = false;
+  for (const word of lower.split(/[ \t\f]+/)) {
+    const at = word.indexOf("=");
+    const given = at > 0 && options.includes(word.slice(0, at)) && named(word.slice(at + 1));
+    if ((open && named(word)) || given) {
+      open = false;
+      continue;
+    }
+    open = options.includes(word);
+    kept.push(word);
+  }
+  return kept.join(" ");
+}
+
 /** Why a command (in lower case) is refused that only the profile's owner may run, or null: one that
  * allows releases of a protected repository (#4742), changes or tests the messages to code owners,
  * or posts in a Teams channel to check it (#4783), as owners_command in src/llm/policy.rs finds it. */
 function ownersCommand(lower) {
   // One search or one commit only names a command in its words (only_quotes there).
   const quotes = /^\s*(?:(?:rg|grep)(?:\.exe)?|git(?:\.exe)?\s+commit)\s/.test(lower);
-  if (quotes && !/[;|&`$()<>\n\r]/.test(lower)) return null;
-  const said = lower.replace(/['"`^\\]/g, "");
-  const words = said.split(/[\s;|&()<>,={}]+/);
-  const word = (...wanted) => wanted.some((one) => words.includes(one));
+  if (quotes && oneCommand(lower)) return null;
+  const unquoted = (text) => text.replace(/['"`^\\]/g, "");
+  const split = (text) => text.split(/[\s;|&()<>,={}]+/);
+  const said = unquoted(lower);
+  const words = split(said);
+  const word = (wanted) => words.includes(wanted);
   const program = (name) => words.some((one) => one.replace(/\.exe$/, "").endsWith(name));
   if (!program("proofkin") && !(program("cargo") && word("run"))) return null;
   if (said.includes("allow-protected") && word("release") && word("auto")) {
     return "only a boss's owner may allow releases of a protected repository, not a model";
   }
-  if (word("repo") && word("notify") && word("on", "set", "off", "reset", "test")) {
+  if (word("repo") && word("notify")
+    && split(unquoted(withoutNamed(lower))).some((one) => NOTIFY_ACTIONS.includes(one))) {
     return "only the profile's owner may change or test messages to code owners, not a model";
   }
   if (word("check-writes") && word("--channel")) {

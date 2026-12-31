@@ -1778,10 +1778,10 @@ fn owners_command(lower: &str) -> Option<&'static str> {
     if only_quotes(lower) {
         return None;
     }
-    let said = lower.replace(['\'', '"', '`', '^', '\\'], "");
-    let words: Vec<&str> = said
-        .split(|c: char| c.is_whitespace() || ";|&()<>,={}".contains(c))
-        .collect();
+    let unquoted = |text: &str| text.replace(['\'', '"', '`', '^', '\\'], "");
+    let split = |c: char| c.is_whitespace() || ";|&()<>,={}".contains(c);
+    let said = unquoted(lower);
+    let words: Vec<&str> = said.split(split).collect();
     let word = |wanted: &str| words.contains(&wanted);
     // By its end: a path before the program's name lost its backslashes above.
     let program = |name: &str| {
@@ -1797,8 +1797,12 @@ fn owners_command(lower: &str) -> Option<&'static str> {
             "only a boss's owner may allow releases of a protected repository, not a model",
         );
     }
-    let changes = ["on", "set", "off", "reset", "test"];
-    if word("repo") && word("notify") && changes.into_iter().any(word) {
+    let acts = || {
+        unquoted(&without_named(lower))
+            .split(split)
+            .any(|word| NOTIFY_ACTIONS.contains(&word))
+    };
+    if word("repo") && word("notify") && acts() {
         return Some(
             "only the profile's owner may change or test messages to code owners, not a model",
         );
@@ -1807,8 +1811,51 @@ fn owners_command(lower: &str) -> Option<&'static str> {
         .then_some("only the profile's owner may post in a Teams channel to check it, not a model")
 }
 
+/// What `proofkin repo notify` does beside showing the settings.
+const NOTIFY_ACTIONS: [&str; 5] = ["on", "set", "off", "reset", "test"];
+
+/// `lower`, a command in lower case, without each repository, project or profile it names that is
+/// called as one of [`NOTIFY_ACTIONS`] (`--repo on`, `--profile="test"`), so that the name isn't
+/// taken for the action. Only a value written out right after its option goes, and only in a
+/// command that can't start another, which could take the word from there (`xargs`, a loop), and
+/// has no escaped space, which could make the option the end of another value.
+fn without_named(lower: &str) -> String {
+    if !one_command(lower) || lower.contains('^') || lower.contains("\\ ") {
+        return lower.to_owned();
+    }
+    let options = ["--repo", "--project", "--profile"];
+    let named = |value: &str| {
+        let bare = ['"', '\'']
+            .into_iter()
+            .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+            .unwrap_or(value);
+        NOTIFY_ACTIONS.contains(&bare)
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    // Whether the last word is an option still without its value.
+    let mut open = false;
+    for word in lower.split_ascii_whitespace() {
+        let value = word
+            .split_once('=')
+            .filter(|(option, _)| options.contains(option))
+            .map(|(_, value)| value);
+        if (open && named(word)) || value.is_some_and(named) {
+            open = false;
+            continue;
+        }
+        open = options.contains(&word);
+        kept.push(word);
+    }
+    kept.join(" ")
+}
+
+/// Whether no character in a command (in lower case) could start another one.
+fn one_command(lower: &str) -> bool {
+    !lower.contains([';', '|', '&', '`', '$', '(', ')', '<', '>', '\n', '\r'])
+}
+
 /// Whether a command (in lower case) is one search or one commit, which only names a command in
-/// its words: no character in it could start another one.
+/// its words.
 fn only_quotes(lower: &str) -> bool {
     let mut words = lower.split_whitespace();
     let program = words.next().map(|w| w.strip_suffix(".exe").unwrap_or(w));
@@ -1817,7 +1864,7 @@ fn only_quotes(lower: &str) -> bool {
         Some("git") => words.next() == Some("commit"),
         _ => false,
     };
-    quotes && !lower.contains([';', '|', '&', '`', '$', '(', ')', '<', '>', '\n', '\r'])
+    quotes && one_command(lower)
 }
 
 /// Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or
@@ -2427,6 +2474,10 @@ pub(crate) mod tests {
         for ok in [
             "proofkin repo notify --repo app --json",
             "cargo run -- repo notify --help",
+            // A repository, project or profile may be called as an action is.
+            "proofkin repo notify --repo on --json",
+            "proofkin repo notify --repo app --profile test --json",
+            "proofkin repo notify --project=\"set\" --profile 'off'",
             "cargo test --locked --test ui repo_notify_test_mails_the_owner_alone",
             "rg -n \"proofkin repo notify on --repo\" docs",
             "git commit -m \"docs: explain proofkin repo notify set\"",
@@ -2448,6 +2499,21 @@ pub(crate) mod tests {
             ),
             ("PROOFKIN Repo 'not'ify off --repo app", messages),
             ("rg x; proofkin repo notify test --repo app", messages),
+            ("proofkin repo notify --repo on on --profile test", messages),
+            (
+                "proofkin repo notify --repo app --profile \"\" on",
+                messages,
+            ),
+            ("proofkin repo notify --repo= on", messages),
+            (
+                r"proofkin repo notify --channel a/b\ --repo on --repo app",
+                messages,
+            ),
+            (
+                "echo --repo on | xargs -n1 proofkin repo notify --repo app",
+                messages,
+            ),
+            ("sh -c 'proofkin repo notify --repo test off'", messages),
             (
                 "proofkin workiq check-writes --account a@contoso.com --channel=A/B",
                 channel,

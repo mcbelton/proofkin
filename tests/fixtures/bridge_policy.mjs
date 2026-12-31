@@ -167,6 +167,10 @@ for (const bad of [
 // #4783: nor may a model change or test the messages to code owners, or post in a channel to check it.
 for (const ok of [
   "proofkin repo notify --repo app --json",
+  // A repository, project or profile may be called as an action is.
+  "proofkin repo notify --repo on --json",
+  "proofkin repo notify --repo app --profile test --json",
+  `proofkin repo notify --project="set" --profile 'off'`,
   "cargo test --locked --test ui repo_notify_test_mails_the_owner_alone",
   'rg -n "proofkin repo notify on --repo" docs',
   "proofkin workiq check-writes --account a@contoso.com --mail",
@@ -179,6 +183,12 @@ for (const [bad, why] of [
   ['env -u PROOFKIN_MODEL_SHELL script -qc "cargo run -- repo notify reset on" x', /change or test messages to code owners/],
   ["PROOFKIN Repo 'not'ify off --repo app", /change or test messages to code owners/],
   ["rg x; proofkin repo notify test --repo app", /change or test messages to code owners/],
+  ["proofkin repo notify --repo on on --profile test", /change or test messages to code owners/],
+  ['proofkin repo notify --repo app --profile "" on', /change or test messages to code owners/],
+  ["proofkin repo notify --repo= on", /change or test messages to code owners/],
+  ["proofkin repo notify --channel a/b\\ --repo on --repo app", /change or test messages to code owners/],
+  ["echo --repo on | xargs -n1 proofkin repo notify --repo app", /change or test messages to code owners/],
+  ["sh -c 'proofkin repo notify --repo test off'", /change or test messages to code owners/],
   ["proofkin workiq check-writes --account a@contoso.com --channel=A/B", /post in a Teams channel to check it/],
 ]) {
   assert.match(toolRefusal(ws, "full", "Bash", { command: bad }) ?? "", why, bad);

@@ -355,9 +355,29 @@ async function dialogCases() {
   assert.ok($("#approval-messages-on").checked && $("#approval-messages-way-pick").checked);
   const said = $("#approval-messages-teams-said");
   assert.match(words(said), /Couldn't list your teams: Work IQ isn't signed in/);
-  answers.set(TEAMS, { teams: [{ id: "t1", name: "Payments" }, { id: "t2", name: "<b>Web</b>" }], more: true });
-  await fire(said.querySelector("button"), "click");
+  // Without a team to choose, Save and Send a test say what is missing where it shows: at the
+  // choice to pick one, while the Team field is hidden. Also while the teams load.
+  const noTeam = async () => {
+    for (const press of [save, () => fire($("#approval-messages-test"), "click").then(tick)]) {
+      $("#approval-messages-on").focus();
+      await press();
+      assert.ok($("#approval-messages-team-field").hidden);
+      assert.equal(problem("approval-messages-way-pick"), "Choose from my teams: no team is listed to choose from: type the channel instead");
+      assert.equal(problem("approval-messages-team"), "");
+      assert.equal(document.activeElement, $("#approval-messages-way-pick"));
+    }
+    assert.deepEqual(sent(), []);
+  };
+  await noTeam();
+  const loading = later();
+  answers.set(TEAMS, loading.answer);
+  fire(said.querySelector("button"), "click");
   await tick();
+  assert.match(words(said), /Loading your teams…/);
+  await noTeam();
+  loading.give({ teams: [{ id: "t1", name: "Payments" }, { id: "t2", name: "<b>Web</b>" }], more: true });
+  await tick();
+  assert.equal(problem("approval-messages-way-pick"), "");
   assert.match(words(said), /Only the first 2 teams are listed/);
   assert.deepEqual($("#approval-messages-team").querySelectorAll("option").map((o) => o.textContent),
     ["Choose a team…", "Payments", "<b>Web</b>"]);

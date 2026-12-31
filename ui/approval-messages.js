@@ -292,16 +292,20 @@ function approvalChannel(open) {
   return { channel: { team, channel: name } };
 }
 
-/// The field that holds the channel now.
+/// The field that holds the channel now, one that shows: while no team is listed, the choice to
+/// pick from them.
 function approvalChannelField() {
   if (!$("#approval-messages-way-pick").checked) return "approval-messages-type-channel";
+  if ($("#approval-messages-team-field").hidden) return "approval-messages-way-pick";
   return $("#approval-messages-channel-field").hidden ? "approval-messages-team" : "approval-messages-channel";
 }
 
 function approvalChannelProblems(needed, text) {
   const chosen = approvalChannel(approvalMessages.dialog);
   if (chosen.field) return [chosen];
-  return needed && !chosen.channel ? [{ field: approvalChannelField(), text }] : [];
+  if (!needed || chosen.channel) return [];
+  const field = approvalChannelField();
+  return [{ field, text: field === "approval-messages-way-pick" ? "no team is listed to choose from: type the channel instead" : text }];
 }
 
 /// A channel in words: "Payments/Releases", or its ID.
@@ -368,6 +372,7 @@ async function approvalTeams(open) {
   open.teams = reply.teams;
   approvalChoices($("#approval-messages-team"), "Choose a team…", reply.teams);
   $("#approval-messages-team-field").hidden = reply.teams.length === 0;
+  if (reply.teams.length) fieldProblem($("#approval-messages-way-pick"), "");
   if (!reply.teams.length) approvalListNote("Your Work IQ account is a member of no team it can list. You can still type the channel.");
   else if (reply.more) approvalListNote(`Only the first ${reply.teams.length} teams are listed. If yours isn't here, type the channel.`);
 }

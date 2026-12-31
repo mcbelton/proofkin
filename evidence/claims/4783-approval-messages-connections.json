@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MESSAGES-CONNECTIONS-4783",
+      "area": "integrations",
+      "claim": "Each open page hears when the only peer with a repository's folder connects or goes offline, so that Ask code owners for approval reads again which repositories there are and what limits their messages. It hears nothing more while the connected repositories and the offline peers stay the same.",
+      "tests": [
+        "ui::open_pages_hear_when_the_only_peer_with_a_repository_comes_or_goes"
+      ]
+    }
+  ]
+}

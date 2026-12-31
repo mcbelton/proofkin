@@ -2518,6 +2518,7 @@ async fn start_inner(
     tokio::task::spawn_blocking(move || runs::prepare_previews(&previews));
 
     let pump = shared.clone();
+    let mut connected_seen = approval_messages::connections(&shared, &shared.profile_now()).ok();
     tokio::spawn(async move {
         // A CLI edit doesn't emit an agent event. Refresh the settings it changes
         // on open pages.
@@ -2554,15 +2555,23 @@ async fn start_inner(
                     let looked = tokio::task::spawn_blocking(move || {
                         s.publish_peers(true);
                         s.refresh_ui_hosts();
-                        standin_versions::stamp(&file)
+                        // Only while a page is open, as it reads each worker's profile. A change
+                        // meanwhile is found once one is.
+                        let connected = (s.tx.receiver_count() > 0)
+                            .then(|| approval_messages::connections(&s, &s.profile_now()).ok());
+                        (standin_versions::stamp(&file), connected)
                     });
                     match looked.await {
-                        // Saved in a page, by a restore or by the CLI (#4783).
-                        Ok(now) if now != approval_seen => {
-                            approval_seen = now;
-                            pump.send(json!({ "type": "approval-messages" }));
+                        // Saved in a page, by a restore or by the CLI (#4783), or a repository
+                        // was connected or disconnected, or a peer that may have one came or went.
+                        Ok((file, connected)) => {
+                            let connected = connected.unwrap_or_else(|| connected_seen.clone());
+                            if file != approval_seen || connected != connected_seen {
+                                approval_seen = file;
+                                connected_seen = connected;
+                                pump.send(json!({ "type": "approval-messages" }));
+                            }
                         }
-                        Ok(_) => {}
                         Err(error) => {
                             eprintln!("could not look for changed peer settings: {error}");
                         }
