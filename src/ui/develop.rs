@@ -2961,6 +2961,50 @@ pub(in crate::ui) mod tests {
         f.agent.shutdown().await;
     }
 
+    /// #4742: the notes prepared for a version are the owner's alone.
+    #[tokio::test]
+    async fn a_lead_cannot_set_or_clear_the_notes_its_owner_prepared() {
+        let f = fixture(false).await;
+        let dir = f.server.shared.profile_now().dir.clone();
+        let repo = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            branch: "main".into(),
+            path: dir.join("app"),
+        };
+        let file = dir.join("notes.md");
+        std::fs::write(&file, "The owner's").unwrap();
+        crate::release_notes::keep(&dir, &repo, "v1.3.0", &file).unwrap();
+        let id = f.session_in(Mode::OnItsOwn).await;
+        let edit = |change: &str| {
+            json!({ "action": change, change: true, "repo": "acme/app", "version": "v1.3.0",
+                "notes": "The lead's", "file": "notes.md" })
+        };
+        f.script(vec![
+            vec![
+                ("release_notes_set", edit("set")),
+                ("release_notes_clear", edit("clear")),
+                ("release_notes", edit("clear")),
+            ],
+            vec![],
+        ]);
+        let _ = f.ask(&id, "Write the release's notes").await.unwrap();
+        let session = f.messages(&id, 2).await;
+        for call in 0..2 {
+            let refused = &session["messages"][1]["tools"][call];
+            assert_eq!(refused["error"], true, "{refused}");
+            let why = refused["result"].as_str().unwrap();
+            assert!(why.contains("have no tool"), "{why}");
+        }
+        // Its own release_notes saves what was merged as knowledge, whatever else it is given.
+        let _ = f.answer(&request_of(&session), true, None).await.unwrap();
+        let _ = f.messages(&id, 4).await;
+        let kept = crate::release_notes::kept(&dir, &repo, "v1.3.0").unwrap();
+        assert_eq!(kept.as_deref(), Some("The owner's"));
+        f.agent.shutdown().await;
+    }
+
     /// Issue #1753: the lead's release waits for the UX check as for CI: a commit with no ux
     /// run is held, and the lead hears why.
     #[tokio::test]

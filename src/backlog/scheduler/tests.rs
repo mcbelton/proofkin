@@ -1101,10 +1101,10 @@ async fn a_release_does_not_end_the_wait_of_a_set_resumed_since_it_began() {
     assert_eq!(released, Set::from([(1, id.to_owned())]));
     fake.save("resume-1", WORK, Some(id), true);
     assert_eq!(fake.at(12).await.outcome(1), Some(&Outcome::Passed));
-    deployed(&profile, &repo, &released).unwrap();
+    deployed(&profile, &repo, &released, "1.2.4").unwrap();
     let resumed = pending_set(&profile, &repo).unwrap();
     assert_eq!(resumed, Set::from([(1, "resume-1".to_owned())]));
-    deployed(&profile, &repo, &resumed).unwrap();
+    deployed(&profile, &repo, &resumed, "1.2.4").unwrap();
     assert!(pending_set(&profile, &repo).unwrap().is_empty());
 }
 

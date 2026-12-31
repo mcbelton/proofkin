@@ -1469,9 +1469,10 @@ impl Workspace {
         if lower.contains("://") {
             return Some("shell commands may not access URLs".into());
         }
-        if allows_protected_release(&lower) {
+        if owners_release_command(&lower) {
             return Some(
-                "only a boss's owner may allow releases of a protected repository, not a model"
+                "only a boss's owner may allow releases of a protected repository, or set or \
+                 clear a release's notes, not a model"
                     .into(),
             );
         }
@@ -1817,30 +1818,35 @@ fn same_file(named: &str, file: &str) -> bool {
     }
 }
 
-/// Whether a command (in lower case) allows releases of a protected repository (#4742), which
-/// only the boss's owner may, in a terminal of their own. It must name the program too, so that
+/// Whether a command (in lower case) allows releases of a protected repository, or sets or
+/// clears the notes prepared for a release (#4742), which only the boss's owner may, in a
+/// terminal of their own. It must name the program too, so that
 /// a search or a commit message with the option's words still runs, and one with the whole
 /// command does too when it runs nothing else ([`only_quotes`]).
 /// [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan doesn't see. `bridge/index.mjs` has
 /// the same check.
-fn allows_protected_release(lower: &str) -> bool {
+fn owners_release_command(lower: &str) -> bool {
     if only_quotes(lower) {
         return false;
     }
     let said = lower.replace(['\'', '"', '`', '^', '\\'], "");
     let words: Vec<&str> = said
         .split(|c: char| c.is_whitespace() || ";|&()<>,={}".contains(c))
+        .filter(|w| !w.is_empty())
         .collect();
     let word = |wanted: &str| words.contains(&wanted);
+    let allows = said.contains("allow-protected") && word("auto");
+    let edits_notes = words
+        .windows(2)
+        .any(|pair| pair[0] == "notes" && matches!(pair[1], "set" | "clear"));
     // By its end: a path before the program's name lost its backslashes above.
     let program = |name: &str| {
         words
             .iter()
             .any(|w| w.strip_suffix(".exe").unwrap_or(w).ends_with(name))
     };
-    said.contains("allow-protected")
+    (allows || edits_notes)
         && word("release")
-        && word("auto")
         && (program("proofkin") || (program("cargo") && word("run")))
 }
 
@@ -2427,6 +2433,9 @@ pub(crate) mod tests {
             "git commit -m \"docs: explain release auto on --allow-protected\"",
             "rg -n \"proofkin release auto on --allow-protected\" docs",
             "git commit -m \"docs: explain proofkin release auto on --allow-protected\"",
+            "rg -n \"proofkin release notes set\" docs",
+            "proofkin release notes --repo app --profile boss",
+            "proofkin release notes show --repo app --version v1.2.4",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
@@ -2440,6 +2449,10 @@ pub(crate) mod tests {
             "rg \"$(proofkin release auto on --allow-protected)\" docs".to_owned(),
             "git commit -m x\nproofkin release auto on --allow-protected".to_owned(),
             "git -c alias.x='!proofkin release auto on --allow-protected' x".to_owned(),
+            "proofkin release notes set --repo app --version v1.2.4 --file n.md".to_owned(),
+            r"target\debug\proofkin.exe release notes clear --repo app".to_owned(),
+            "cargo run -- Release 'notes'  s\"et\" --repo app".to_owned(),
+            "rg x; proofkin release notes clear --repo app".to_owned(),
             "curl https://example.com".to_owned(),
             "Invoke-WebRequest -Uri http://10.0.0.1/x".to_owned(),
             format!("Get-Content {}", secret.display()),

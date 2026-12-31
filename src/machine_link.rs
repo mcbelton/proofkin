@@ -334,6 +334,25 @@ pub(crate) fn merge(peers: &mut [PeerInfo], own: Option<&MachineInfo>) {
     }
 }
 
+/// The machine ID of the Windows that hosts this agent, `endpoint`, whose own report is `own`:
+/// only while a report of that machine among `peers`, each as its agent sent it, names this
+/// agent as a guest, as [`merge`] asks of every guest.
+pub(crate) fn confirmed_host(
+    peers: &[PeerInfo],
+    own: &MachineInfo,
+    endpoint: &EndpointId,
+) -> Option<String> {
+    let host = own.host.as_ref().filter(|host| **host != own.id)?;
+    let endpoint = endpoint.to_string();
+    peers
+        .iter()
+        .filter_map(|peer| peer.machine.as_ref())
+        .any(|report| {
+            report.id == *host && report.host.is_none() && report.guests.contains(&endpoint)
+        })
+        .then(|| host.clone())
+}
+
 /// What a report says of which machine its agent is on: its home's, its host's and the guests
 /// it confirms.
 pub(crate) fn link(report: &MachineInfo) -> (&str, Option<&str>, &[String]) {
@@ -747,6 +766,33 @@ mod tests {
                 ..guest
             }
         );
+    }
+
+    /// #4742: a boss in WSL is on its Windows host's machine only while an agent of that machine
+    /// names it as a guest, also with no other agent of its own home connected.
+    #[test]
+    fn a_boss_in_wsl_is_on_its_hosts_machine_only_while_the_host_names_it() {
+        let [boss, win, other] = std::array::from_fn(|_| endpoint());
+        let mut own = report(GUEST, 0, None);
+        own.host = Some(HOST.to_owned());
+        let mut host = report(HOST, 0, None);
+        host.guests = vec![boss.to_string()];
+        let found = |own: &MachineInfo, report: &MachineInfo| {
+            confirmed_host(&[peer("win", win, report.clone())], own, &boss)
+        };
+        assert_eq!(found(&own, &host).as_deref(), Some(HOST));
+        assert_eq!(
+            found(&report(GUEST, 0, None), &host),
+            None,
+            "it has no host"
+        );
+        let elsewhere = MachineInfo {
+            id: OTHER.to_owned(),
+            ..host.clone()
+        };
+        assert_eq!(found(&own, &elsewhere), None, "another machine names it");
+        host.guests = vec![other.to_string()];
+        assert_eq!(found(&own, &host), None, "its host doesn't name it");
     }
 
     /// #4448: a boss keeps a WSL agent on its Windows host's machine, also while the host's

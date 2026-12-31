@@ -420,15 +420,18 @@ function profilesWordRefusal(words) {
 }
 
 /** Whether a command (in lower case) names the program and allows releases of a protected
- * repository (#4742), as allows_protected_release in src/llm/policy.rs finds it. */
-function allowsProtectedRelease(lower) {
+ * repository, or sets or clears a release's notes (#4742), as owners_release_command in
+ * src/llm/policy.rs finds it. */
+function ownersReleaseCommand(lower) {
   // One search or one commit only names a command in its words (only_quotes there).
   const quotes = /^\s*(?:(?:rg|grep)(?:\.exe)?|git(?:\.exe)?\s+commit)\s/.test(lower);
   if (quotes && !/[;|&`$()<>\n\r]/.test(lower)) return false;
   const said = lower.replace(/['"`^\\]/g, "");
   const words = said.split(/[\s;|&()<>,={}]+/);
+  const allows = said.includes("allow-protected") && words.includes("auto");
+  const editsNotes = words.some((word, i) => word === "notes" && /^(?:set|clear)$/.test(words[i + 1]));
   const program = (name) => words.some((word) => word.replace(/\.exe$/, "").endsWith(name));
-  return said.includes("allow-protected") && words.includes("release") && words.includes("auto")
+  return (allows || editsNotes) && words.includes("release")
     && (program("proofkin") || (program("cargo") && words.includes("run")));
 }
 
@@ -437,8 +440,9 @@ export function commandRefusal(cwd, text) {
   if (typeof text !== "string" || !text) return "missing command";
   const lower = text.toLowerCase();
   if (lower.includes("://")) return "shell commands may not access URLs";
-  if (allowsProtectedRelease(lower)) {
-    return "only a boss's owner may allow releases of a protected repository, not a model";
+  if (ownersReleaseCommand(lower)) {
+    return "only a boss's owner may allow releases of a protected repository, or set or clear a "
+      + "release's notes, not a model";
   }
   const tokens = text.split(/[\s'"`;|&()<>,={}]+/).filter(Boolean);
   // Every word as written, options and switches too: the shell may build what comes before a

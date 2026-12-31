@@ -140,6 +140,47 @@ The upstream repository `mcbelton/proofkin` is protected: [automatic releases](r
 and `proofkin release publish` refuse it unless the boss's owner
 [allowed its releases](releases.md#releasing-a-protected-repository). Reading notes needs no
 permission.
+
+**Letting the boss release Proofkin.** Proofkin's owner can turn the release flow on for
+Proofkin itself instead of running the release script. It is the owner's choice, and nothing in
+the repository turns it on. At the owner's terminal, on one boss:
+
+```powershell
+proofkin release auto on --repo mcbelton/proofkin --allow-protected --workflow ci --workflow windows --workflow ux --profile boss
+```
+
+The profile's GitHub account needs the `admin` or `maintain` role there, and the command asks
+for a typed confirmation ([the rules](releases.md#releasing-a-protected-repository)).
+Each [`--workflow`](releases.md#turning-it-on) names one that must pass on the bump's merge
+commit before the tag.
+
+To give the release the notes prepared for a version, keep them on the boss before it starts:
+
+```powershell
+proofkin release notes set --repo mcbelton/proofkin --version v1.2.4 --file notes.md --profile boss
+```
+
+`release notes show` and `release notes clear` print and remove them
+([preparing the notes](releases.md#preparing-the-notes)). The flow publishes the notes of exactly
+the version it releases, then lists the merged pull requests they don't name.
+
+The flow then goes through [its stages](releases.md#the-stages-of-a-protected-repositorys-release)
+by itself: the version bump and its pull request, the named workflows on the merge commit, the
+notes with every merged pull request they don't name added, the tag and the release with its
+assets, the upgrade of the boss and of the agents of the same machine, and then the set counts as
+released and the backlog goes on. An agent that is busy, away or on hold upgrades later.
+
+**To turn it off, also in the middle of a release:**
+
+```powershell
+proofkin release auto off --repo mcbelton/proofkin --profile boss
+```
+
+It takes effect at once. The release stops before its next write, and its card says what was
+already done, such as a tag. Allowing it again continues from that stage.
+
+The rest of this section describes the steps by hand.
+
 `proofkin release notes --repo mcbelton/proofkin` lists what was merged since the last
 release; saved as knowledge, it feeds the built-in `release` playbook, where a peer drafts
 the notes and the version, you sign off on them, and the version bump (`Cargo.toml` and

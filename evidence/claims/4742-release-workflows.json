@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-NAMED-WORKFLOWS-4742",
+      "area": "evidence",
+      "claim": "A release makes its tag only once the latest attempt of each workflow its owner named has succeeded on the bump's merge commit, on the default branch. A pass on another commit or branch, or of a pull request's run, doesn't count, and a rerun of an older run is the latest attempt. A name can be the workflow's file without its extension, also when GitHub lists the run under its run-name. A missing, queued or running workflow is waited for, and the status and the card's data name it. One that ended in any other way, also cancelled or skipped, holds the release, and the hold names it.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_named_workflow_passes_only_with_a_success_and_the_status_names_it_until_then",
+        "lib::repo_lessons::release_flow::a_named_workflow_that_passed_on_another_commit_or_branch_does_not_count",
+        "lib::repo_lessons::release_flow::the_latest_attempt_of_a_named_workflow_decides_also_when_an_older_run_is_rerun"
+      ]
+    },
+    {
+      "id": "RELEASE-NO-NAMED-WORKFLOWS-4742",
+      "area": "evidence",
+      "claim": "A release of a repository whose owner named no workflow waits for the checks its default branch's protection requires, and a failed workflow that the protection doesn't require doesn't hold it.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_repository_that_names_no_workflow_waits_only_for_its_branch_protection"
+      ]
+    },
+    {
+      "id": "RELEASE-STAGES-4742",
+      "area": "evidence",
+      "claim": "A release enters its stages in the order of the flow's one list of them. A release saved at its bump, merge, checks, ready or publish stage before the status named workflows loads unchanged and goes on until the boss runs the new version, without a second bump, tag or publication.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_release_goes_through_the_stages_in_the_order_of_their_one_list",
+        "lib::repo_lessons::release_flow::a_release_saved_before_named_workflows_had_a_status_loads_and_goes_on_to_the_end"
+      ]
+    }
+  ]
+}
