@@ -130,6 +130,22 @@ impl RunFacts {
         }
     }
 
+    /// Its tracking and the issues of its work, if it was tracked and ended without succeeding
+    /// (see [`closed_work`]).
+    pub(super) fn unfinished(&self) -> Option<(&TrackedRun, &Work)> {
+        let tracked = self.tracked.as_ref()?;
+        match &tracked.ended {
+            Ended::Failed(work) => Some((&tracked.run, work)),
+            Ended::Succeeded(_) => None,
+        }
+    }
+
+    /// Its tracking, if it was tracked and succeeded.
+    pub(super) fn succeeded(&self) -> Option<&TrackedRun> {
+        let tracked = self.tracked.as_ref()?;
+        matches!(tracked.ended, Ended::Succeeded(_)).then_some(&tracked.run)
+    }
+
     /// When the run ended, in Unix seconds.
     pub(crate) fn finished_unix(&self) -> u64 {
         self.finished_unix
@@ -205,11 +221,11 @@ pub(super) fn place(issue: &IssueRef) -> Option<(String, String, u64)> {
 }
 
 /// Where an issue is, see [`place`].
-type Place = (String, String, u64);
+pub(super) type Place = (String, String, u64);
 
 /// Where the issues `run` was tracked on are: its own issue, the one that issue continues, and
 /// its steps'.
-fn places_of(run: &TrackedRun) -> impl Iterator<Item = Place> + '_ {
+pub(super) fn places_of(run: &TrackedRun) -> impl Iterator<Item = Place> + '_ {
     run.issue
         .iter()
         .chain(run.steps.values())
@@ -262,13 +278,17 @@ pub(super) struct Work {
     /// The issues its steps without an issue of their own are for: each of those steps' issues
     /// is done with once these are.
     pub(super) unnamed: Vec<IssueRef>,
+    /// Whether its plan named issues and `all` has every one of them: not when it named none
+    /// (`all` is then the issue the run made), nor when the record doesn't say where one is.
+    pub(super) named: bool,
 }
 
 /// The issues of `run`'s work, tracked as `tracked`: those its steps name (`issue=#N`), and its
 /// own issue when its plan named it (`track: #N`, or the issue that one continues). An issue
 /// the run made isn't work of its own: it stands for the run's work, so a run with none other
 /// works on it alone. The steps without an issue of their own are for the run's issue when its
-/// plan named it, else for all of its work. A plan that doesn't parse counts as naming it.
+/// plan named it, else for all of its work. A plan that doesn't parse counts as naming it. In
+/// Azure Boards the run's work item is all of it, which only `track: ado:…#N` can name.
 pub(super) fn work_of(run: &RunRecord, tracked: &TrackedRun) -> Work {
     #[cfg(test)]
     tests::WORK_READ.with(|n| n.set(n.get() + 1));
@@ -278,7 +298,17 @@ pub(super) fn work_of(run: &RunRecord, tracked: &TrackedRun) -> Work {
         .filter(|s| s.step.issue.is_some())
         .filter_map(|s| tracked.steps.get(&s.step.id))
         .cloned();
-    let a_persons = !Plan::parse(&run.plan_text).is_ok_and(|plan| plan.run_issue().is_none());
+    let plan = Plan::parse(&run.plan_text);
+    let known = plan.is_ok()
+        && run
+            .steps
+            .iter()
+            .filter(|s| s.step.issue.is_some())
+            .all(|s| tracked.steps.get(&s.step.id).and_then(place).is_some());
+    let names_work_item = plan
+        .as_ref()
+        .is_ok_and(|plan| boards::names_work_item_of(plan, tracked));
+    let a_persons = !plan.is_ok_and(|plan| plan.run_issue().is_none());
     let own = tracked
         .issue
         .as_ref()
@@ -291,6 +321,11 @@ pub(super) fn work_of(run: &RunRecord, tracked: &TrackedRun) -> Work {
         .chain(named)
         .filter(|i| place(i).is_some_and(|p| seen.insert(p)))
         .collect();
+    let named = names_work_item
+        || (known
+            && !all.is_empty()
+            && a_persons == own.is_some()
+            && own.iter().all(|i| place(i).is_some()));
     if all.is_empty() {
         all.extend(tracked.issue.clone());
     }
@@ -298,7 +333,11 @@ pub(super) fn work_of(run: &RunRecord, tracked: &TrackedRun) -> Work {
         Some(own) => vec![own],
         None => all.clone(),
     };
-    Work { all, unnamed }
+    Work {
+        all,
+        unnamed,
+        named,
+    }
 }
 
 /// The saved runs in `runs_dir` tracked on one of the issues `on`. Each run's record is read

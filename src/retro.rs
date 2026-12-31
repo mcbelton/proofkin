@@ -1319,12 +1319,8 @@ pub async fn finish(
         finish_inner(executor, profile, plan, trace, run, &notice).await?;
         if learned && run.lessons.is_some() {
             let dir = profile.runs_dir();
-            if run
-                .tracked
-                .as_ref()
-                .is_some_and(|t| !t.pending_closes.is_empty())
-                && dir.join(&run.id).join("run.json").is_file()
-            {
+            // The tracker may have noted what it closed since the run was saved.
+            if run.tracked.is_some() && dir.join(&run.id).join("run.json").is_file() {
                 RunRecord::update_saved(&dir, &run.id, |saved| {
                     saved.lessons.clone_from(&run.lessons);
                     run.tracked.clone_from(&saved.tracked);
@@ -1694,6 +1690,39 @@ mod tests {
             lessons(&after).map(|row| row.text).collect::<Vec<_>>(),
             ["Use the fastest eligible peer."]
         );
+    }
+
+    /// #4674: what the tracker noted in a run's record while its lessons were drawn stays there
+    /// once they are saved: without it, it would comment on the run's issue again.
+    #[tokio::test]
+    async fn saving_a_runs_lessons_keeps_what_the_tracker_noted_meanwhile() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile(home.path());
+        let plan = Plan::parse(SIMPLE).unwrap();
+        let mut ended = run(SIMPLE, &plan, 1);
+        ended.tracked = Some(crate::tracker::TrackedRun::default());
+        let runs = profile.runs_dir();
+        ended.save(&runs).unwrap();
+        let noted = crate::tracker::ClosedWork {
+            said: true,
+            done: true,
+            ..Default::default()
+        };
+        RunRecord::update_saved(&runs, &ended.id, |saved| {
+            saved.tracked.as_mut().unwrap().closed_work = Some(noted.clone());
+            Ok(true)
+        })
+        .unwrap();
+
+        let model = Scripted::new(&[r#"["Split engine and UI."]"#.into()]);
+        let trace = Trace::new(&plan);
+        finish(Some(&model), &profile, &plan, &trace, &mut ended, |line| {
+            panic!("{line}")
+        })
+        .await;
+        let saved = RunRecord::load(&runs, &ended.id).unwrap();
+        assert_eq!(saved.lessons.unwrap(), ["Split engine and UI."]);
+        assert_eq!(saved.tracked.unwrap().closed_work, Some(noted));
     }
 
     #[tokio::test]

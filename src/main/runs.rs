@@ -478,6 +478,7 @@ async fn resume_run(
             claim.claim.text
         );
     }
+    proofkin::tracker::close_what_ended(profile, &run).await;
     agent.shutdown().await;
     Ok(())
 }

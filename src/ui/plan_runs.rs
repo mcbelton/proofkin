@@ -2104,6 +2104,17 @@ async fn run_plan_here(
     }
     // Before the change below, which wakes the plans that wait for its work.
     drop(settling);
+    if saved_run.is_ok() && run.tracked.is_some() {
+        let (shared, run_id) = (shared.clone(), run.id.clone());
+        tokio::spawn(async move {
+            let notify = |level: &str, message: String| shared.system(level, message);
+            match crate::tracker::close_ended_run(&shared.profile_now(), &run_id, &notify).await {
+                Ok(0) => {}
+                Ok(_) => _ = shared.tracker_state.changed(),
+                Err(e) => eprintln!("closing what run {run_id} left: {e:#}"),
+            }
+        });
+    }
     shared.runs_changed();
     shared.send(json!({ "type": "ops" }));
     let end = if run.cancelled() {
