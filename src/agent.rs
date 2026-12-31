@@ -3128,12 +3128,8 @@ impl Inner {
                 {
                     let _edit = self.trust_edits.lock().unwrap();
                     let mut trust = self.trust.lock().unwrap();
-                    // As saved now: the owner may have taken a mark back since.
-                    let saved = access.trust_now(&trust);
-                    for id in &upgraded.own {
-                        if saved.get(id).is_some_and(|peer| peer.own) {
-                            trust.set_own(id, true);
-                        }
+                    for id in access.still_own(&trust, upgraded.own) {
+                        trust.set_own(&id, true);
                     }
                 }
                 // Peers that connected meanwhile learn what the checks left them: a folder

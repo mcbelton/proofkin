@@ -125,21 +125,15 @@ pub(super) async fn run_squad(command: SquadCommand) -> Result<()> {
                     profile.name
                 );
             }
-            let mut was_missing = false;
-            let missing = || {
-                was_missing = true;
-                SquadStore::default()
-            };
-            let (_, squads) = SquadStore::update(&profile.squads_path(), missing, |squads| {
-                squads.set(&name, member)
-            })?;
+            let (_, squads) =
+                SquadStore::update(&profile.squads_path(), |squads| squads.set(&name, member))?;
             let squad = squads.get(&name).expect("just set");
             println!(
                 "profile '{}': squad {name} = {}",
                 profile.name,
                 squad.members.join(", ")
             );
-            let asked = Agent::request_running_squads(&profile, was_missing);
+            let asked = Agent::request_running_squads(&profile, None);
             say_when_used(&profile, asked, SQUADS_USED).await;
         }
         SquadCommand::List { profile } => {
@@ -181,14 +175,14 @@ pub(super) async fn run_squad(command: SquadCommand) -> Result<()> {
         }
         SquadCommand::Remove { name, profile } => {
             let profile = Profile::open(&profile.name)?;
-            SquadStore::update(&profile.squads_path(), SquadStore::default, |squads| {
+            SquadStore::update(&profile.squads_path(), |squads| {
                 if !squads.remove(&name) {
                     bail!("profile '{}' has no squad {name}", profile.name);
                 }
                 Ok(())
             })?;
             println!("profile '{}': removed squad {name}", profile.name);
-            let asked = Agent::request_running_squads(&profile, false);
+            let asked = Agent::request_running_squads(&profile, None);
             say_when_used(&profile, asked, SQUADS_USED).await;
         }
     }

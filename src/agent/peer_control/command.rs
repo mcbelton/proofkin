@@ -72,12 +72,13 @@ struct AllowlistCommand {
     expires: u64,
 }
 
-/// Squads `proofkin squad create` or `squad remove` changed, for the running agent to take from
-/// the saved ones (#4420), in a `.squads` file.
+/// Squads `proofkin squad create`, `squad remove` or `worker remove` changed, for the running
+/// agent to take from the saved ones (#4420), in a `.squads` file.
 #[derive(Deserialize, Serialize)]
 struct SquadsCommand {
-    /// There was no squads file before the change (see [`Agent::take_saved_squads`]).
-    was_missing: bool,
+    /// The worker that was deleted (see [`Agent::take_saved_squads`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone: Option<String>,
     expires: u64,
 }
 
@@ -241,11 +242,12 @@ impl Agent {
     }
 
     /// Asks the running profile to use its squads as they are saved now (`proofkin squad create`
-    /// and `squad remove`, #4420). `was_missing`: there was no squads file before the change, so
-    /// the agent keeps the squads it uses too. An agent from before #4420 doesn't answer.
-    pub async fn request_running_squads(profile: &Profile, was_missing: bool) -> Result<()> {
+    /// and `squad remove`, #4420). `gone`: the worker `proofkin worker remove` deleted, which also
+    /// leaves the squads the agent uses while there is no squads file. An agent from before #4420
+    /// doesn't answer.
+    pub async fn request_running_squads(profile: &Profile, gone: Option<&str>) -> Result<()> {
         let command = SquadsCommand {
-            was_missing,
+            gone: gone.map(str::to_owned),
             expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
         };
         ask_running(profile, "squads", &command, COMMAND_WAIT).await
@@ -314,7 +316,7 @@ impl Agent {
                             let (agent, profile) = (agent.clone(), profile.clone());
                             tokio::task::spawn_blocking(move || {
                                 let result = agent
-                                    .take_saved_squads(&profile, command.was_missing)
+                                    .take_saved_squads(&profile, command.gone.as_deref())
                                     .map_err(|error| format!("{error:#}"));
                                 answer(&file, &result);
                             });

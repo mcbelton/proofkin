@@ -21,7 +21,7 @@
     {
       "id": "CLI-WORKERS-LIVE-4420",
       "area": "workers",
-      "claim": "proofkin worker create puts the worker on its owner's running agent's allowlist, and worker remove and profile delete of a worker take it off that agent's allowlist and squads; the agent's next saves keep that. Where the owner has no squads file, deleting a worker makes none and leaves the squads the agent uses.",
+      "claim": "proofkin worker create puts the worker on its owner's running agent's allowlist, and worker remove and profile delete of a worker take it off that agent's allowlist and squads; the agent's next saves keep that. Where the owner has no squads file, deleting a worker makes none, takes the worker out of the squads the agent uses and leaves the agent the others, and a squad the command line creates next doesn't bring the worker back.",
       "tests": [
         "ui::workers_the_cli_creates_and_deletes_join_and_leave_the_running_boss"
       ]

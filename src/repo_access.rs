@@ -343,6 +343,17 @@ impl RepoAccess {
         trust
     }
 
+    /// Of `counted`, the peers [`Self::upgrade`] counted as the owner's own, those to mark on
+    /// `live`, a running agent's allowlist: with a profile, those still marked there, as the
+    /// owner may have taken a mark back since; without one, all of them.
+    pub fn still_own(&self, live: &TrustStore, mut counted: Vec<EndpointId>) -> Vec<EndpointId> {
+        if let OwnSource::Profile { .. } = &self.own {
+            let saved = self.trust_now(live);
+            counted.retain(|id| saved.get(id).is_some_and(|peer| peer.own));
+        }
+        counted
+    }
+
     /// What a refusal or a suspension tells the owner to do if peer `name` is theirs.
     pub fn mark_own_hint(&self, name: &str) -> String {
         format!(

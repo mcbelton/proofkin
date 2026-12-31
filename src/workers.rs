@@ -939,11 +939,9 @@ pub fn forget(owner: &Profile, name: &str) -> Result<Vec<String>> {
     if !owner.squads_path().is_file() {
         return Ok(Vec::new());
     }
-    let (left, _) = crate::plan::SquadStore::update(
-        &owner.squads_path(),
-        crate::plan::SquadStore::default,
-        |squads| Ok(squads.remove_member(name)),
-    )?;
+    let (left, _) = crate::plan::SquadStore::update(&owner.squads_path(), |squads| {
+        Ok(squads.remove_member(name))
+    })?;
     Ok(left)
 }
 

@@ -119,6 +119,7 @@ pub mod role_times;
 mod round_moves;
 mod routing;
 mod running;
+mod saved_squads;
 mod sharing;
 mod step_clock;
 pub(crate) mod superseded;
@@ -182,6 +183,7 @@ pub(crate) use running::pr_task_issues;
 pub(crate) use running::unstarted_text;
 pub use running::{Handoff, ReadyRun, ReviewRound, execute, run_plan, run_plan_with, start};
 pub(crate) use running::{on_heap, run_plan_reporting};
+pub(crate) use saved_squads::SavedSquads;
 pub use step_clock::{KeptClock, TimedOut};
 pub use waits::{Overlap, Wait, WaitOn};
 
@@ -213,37 +215,27 @@ impl SquadStore {
 
     /// The squads saved at `path`; None when there is no such file.
     pub fn read(path: &Path) -> Result<Option<Self>> {
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_str(&text)
-            .map(Some)
-            .with_context(|| format!("parsing {}", path.display()))
+        Ok(SavedSquads::read(path)?.map(|saved| saved.squads))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
         crate::store::write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
 
-    /// Loads, changes and saves the squads under their file's lock, so the command line and a
-    /// running agent don't undo each other's changes (#4420). Without the file, `missing` is
-    /// what is changed; one that can't be read is left as it is, with an error. A change that
-    /// changes nothing writes nothing. Returns the result and the squads as saved.
+    /// Changes the saved squads from the command line, under their file's lock (#4420). Where
+    /// there is no file, one it makes is marked as new, so that a running agent keeps the squads
+    /// it uses too (see [`SavedSquads::made`]). One that can't be read is left as it is, with an
+    /// error. Returns the result and the squads as saved.
     pub fn update<T>(
         path: &Path,
-        missing: impl FnOnce() -> Self,
         change: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<(T, Self)> {
-        let _lock = crate::store::FileLock::acquire(path)?;
-        let saved = Self::read(path)?;
-        let mut squads = saved.clone().unwrap_or_else(missing);
-        let out = change(&mut squads)?;
-        if squads != saved.unwrap_or_default() {
-            squads.save(path)?;
-        }
-        Ok((out, squads))
+        let missing = || SavedSquads {
+            squads: Self::default(),
+            made: Some(uuid::Uuid::new_v4().to_string()),
+        };
+        let (out, saved) = SavedSquads::update(path, missing, |saved| change(&mut saved.squads))?;
+        Ok((out, saved.squads))
     }
 
     /// Whether `name` may name a new squad: a valid name, and not the built-in `any`.

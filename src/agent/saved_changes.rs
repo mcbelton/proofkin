@@ -6,32 +6,65 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use iroh::EndpointId;
 
 use super::Agent;
-use crate::plan::SquadStore;
+use crate::plan::{SavedSquads, SquadStore};
 use crate::profile::Profile;
 
 /// The owner's squads as this agent uses them now.
 pub(super) struct Squads {
     live: Arc<Mutex<SquadStore>>,
-    /// Held while a change is saved and applied. Taken before the file's lock and `live`'s.
-    edits: Mutex<()>,
+    /// Which making of the squads file `live` is from (see [`SavedSquads::made`]). Held while a
+    /// change is saved and applied. Taken before the file's lock and `live`'s.
+    edits: Mutex<Option<String>>,
 }
 
 impl Squads {
     /// Those saved at `path` as the agent starts.
     pub(super) fn saved_at(path: Option<&Path>) -> Self {
-        let saved = path.map_or(Ok(None), SquadStore::read);
+        let saved = path.map_or(Ok(None), SavedSquads::read);
         let saved = saved.unwrap_or_else(|error| {
             eprintln!("could not read the saved squads: {error:#}");
             None
         });
+        let saved = saved.unwrap_or_default();
         Self {
-            live: Arc::new(Mutex::new(saved.unwrap_or_default())),
-            edits: Mutex::default(),
+            live: Arc::new(Mutex::new(saved.squads)),
+            edits: Mutex::new(saved.made),
         }
+    }
+
+    /// Makes `change` to the squads saved at `path`, then uses them. `used` are those this agent
+    /// uses, from the file's making `made`: they are what is changed while there is no file, and
+    /// a file the command line made since gets those it lacks first.
+    fn update<T>(
+        &self,
+        path: &Path,
+        made: &mut Option<String>,
+        used: &SquadStore,
+        change: impl FnOnce(&mut SquadStore) -> Result<T>,
+    ) -> Result<T> {
+        let missing = || SavedSquads {
+            squads: used.clone(),
+            made: made.clone(),
+        };
+        let (out, saved) = SavedSquads::update(path, missing, |saved| {
+            let squads = &mut saved.squads;
+            if saved.made.is_some() && saved.made != *made {
+                for squad in &used.squads {
+                    if squads.get(&squad.name).is_none() {
+                        squads.squads.push(squad.clone());
+                    }
+                }
+                squads.squads.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+            change(squads)
+        })?;
+        *self.live.lock().unwrap() = saved.squads;
+        *made = saved.made;
+        Ok(out)
     }
 }
 
@@ -55,15 +88,29 @@ impl Agent {
         if saved.get(&id).is_some() {
             return self.take_saved_peer(&saved, id);
         }
-        let known = self.inner.trust.lock().unwrap().get(&id).cloned();
-        if saved.ignored.contains(&id) {
-            self.ignore_peer(id);
-        } else if !self.remove_trusted(&id.to_string()) {
+        let (ids, name) = {
+            let mut trust = self.inner.trust.lock().unwrap();
+            let listed = trust.peers.iter().find(|peer| peer.id == id);
             // Checking its account may have taken it off the live allowlist already, which
-            // leaves its connection open.
-            self.inner.drop_peers(&[id], None);
-        }
-        Ok(known.map_or_else(|| id.fmt_short().to_string(), |peer| peer.name))
+            // leaves its connection open and the tasks this agent gave it waiting. A name that
+            // another peer has now isn't its own: that peer would count as gone.
+            let connected = || {
+                let peers = self.inner.peers.lock().unwrap();
+                let name = peers.get(&id)?.name.clone();
+                trust.get_by_name(&name).is_none().then_some(name)
+            };
+            let name = listed.map(|peer| peer.name.clone()).or_else(connected);
+            let mut ids = trust.retiring_for(&id);
+            ids.push(id);
+            if saved.ignored.contains(&id) {
+                trust.ignore(id);
+            } else {
+                trust.remove(&id.to_string());
+            }
+            (ids, name.unwrap_or_else(|| id.fmt_short().to_string()))
+        };
+        self.inner.drop_peers(&ids, Some(&name));
+        Ok(name)
     }
 
     /// The squads this agent uses now, which its web UI shows. Change them with
@@ -85,38 +132,44 @@ impl Agent {
         change: impl FnOnce(&mut SquadStore) -> Result<T>,
     ) -> Result<T> {
         let squads = &self.inner.squads;
-        let _edit = squads.edits.lock().unwrap();
-        let used = || squads.live.lock().unwrap().clone();
-        let (out, saved) = SquadStore::update(&profile.squads_path(), used, change)?;
-        *squads.live.lock().unwrap() = saved;
-        Ok(out)
+        let mut made = squads.edits.lock().unwrap();
+        let used = squads.live.lock().unwrap().clone();
+        squads.update(&profile.squads_path(), &mut made, &used, change)
     }
 
     /// Takes `profile`'s squads as saved now, which another process changed (`proofkin squad
-    /// create` and `remove`). A missing or invalid file is an error and changes nothing here.
-    /// `was_missing`: there was no file until that change made one, so the squads this agent
-    /// uses are saved beside it rather than lost.
-    pub(crate) fn take_saved_squads(&self, profile: &Profile, was_missing: bool) -> Result<()> {
-        let squads = &self.inner.squads;
-        let _edit = squads.edits.lock().unwrap();
-        let path = profile.squads_path();
-        let saved = if was_missing {
-            let used = squads.live.lock().unwrap().clone();
-            let keep = |saved: &mut SquadStore| {
-                for squad in used.squads {
-                    if saved.get(&squad.name).is_none() {
-                        saved.squads.push(squad);
-                    }
-                }
-                saved.squads.sort_by(|a, b| a.name.cmp(&b.name));
-                Ok(())
-            };
-            SquadStore::update(&path, SquadStore::default, keep)?.1
-        } else {
-            SquadStore::read(&path)?.with_context(|| format!("there is no {}", path.display()))?
+    /// create` and `remove`, or `worker remove`). A missing or invalid file is an error and
+    /// changes nothing here. `gone`: the worker that was deleted, which leaves the squads this
+    /// agent uses even without a file, unless the saved allowlist has a peer of that name.
+    pub(crate) fn take_saved_squads(&self, profile: &Profile, gone: Option<&str>) -> Result<()> {
+        let gone = match gone {
+            Some(name) => {
+                let path = profile.trust_path();
+                ensure!(path.is_file(), "there is no {}", path.display());
+                let saved = profile.trust()?;
+                saved.get_by_name(name).is_none().then_some(name)
+            }
+            None => None,
         };
-        *squads.live.lock().unwrap() = saved;
-        Ok(())
+        let leave = |squads: &mut SquadStore| {
+            if let Some(name) = gone {
+                squads.remove_member(name);
+            }
+        };
+        let squads = &self.inner.squads;
+        let mut made = squads.edits.lock().unwrap();
+        let mut used = squads.live.lock().unwrap().clone();
+        leave(&mut used);
+        let path = profile.squads_path();
+        if !path.is_file() {
+            ensure!(gone.is_some(), "there is no {}", path.display());
+            *squads.live.lock().unwrap() = used;
+            return Ok(());
+        }
+        squads.update(&path, &mut made, &used, |saved| {
+            leave(saved);
+            Ok(())
+        })
     }
 }
 
@@ -142,6 +195,131 @@ mod tests {
     use super::*;
     use crate::agent::connections::tests::connected_peer;
     use crate::agent::tests::{grant, local_peer};
+    use crate::llm::{LlmTask, Provider};
+    use crate::protocol::Message;
+
+    /// An agent for a new profile that uses squad `devs` (of `m1`), whose file is gone.
+    async fn keeps_devs_without_a_file(dir: &Path) -> (Agent, Profile) {
+        let profile = Profile::open_in(dir, "boss").unwrap();
+        let (agent, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        agent
+            .edit_squads(&profile, |squads| squads.set("devs", vec!["m1".into()]))
+            .unwrap();
+        std::fs::remove_file(profile.squads_path()).unwrap();
+        (agent, profile)
+    }
+
+    /// `profile`'s saved squads, which `agent` uses too.
+    fn names(agent: &Agent, profile: &Profile) -> Vec<String> {
+        let saved = SquadStore::read(&profile.squads_path()).unwrap().unwrap();
+        assert_eq!(*agent.live_squads().lock().unwrap(), saved);
+        saved.squads.into_iter().map(|squad| squad.name).collect()
+    }
+
+    /// The command line makes the squads file anew, and the web UI saves a squad before the
+    /// agent takes the command's request: the squads the agent had are saved too, once, so one
+    /// the command line removes afterwards isn't brought back.
+    #[tokio::test]
+    async fn a_save_before_a_new_squads_file_is_taken_keeps_the_squads_the_agent_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, profile) = keeps_devs_without_a_file(dir.path()).await;
+        let path = profile.squads_path();
+        SquadStore::update(&path, |squads| squads.set("crew", vec!["m2".into()])).unwrap();
+        agent
+            .edit_squads(&profile, |squads| squads.set("ops", vec!["m1".into()]))
+            .unwrap();
+        assert_eq!(names(&agent, &profile), ["crew", "devs", "ops"]);
+
+        SquadStore::update(&path, |squads| Ok(squads.remove("devs"))).unwrap();
+        agent.take_saved_squads(&profile, None).unwrap();
+        assert_eq!(names(&agent, &profile), ["crew", "ops"]);
+        agent.shutdown().await;
+    }
+
+    /// Removing the last squad while its file is missing saves that there is none, so a running
+    /// plan, which keeps its squads while there is no file, stops using it.
+    #[tokio::test]
+    async fn removing_the_last_squad_without_a_file_saves_that_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, profile) = keeps_devs_without_a_file(dir.path()).await;
+        let removed = agent.edit_squads(&profile, |squads| Ok(squads.remove("devs")));
+        assert!(removed.unwrap());
+        assert!(names(&agent, &profile).is_empty());
+        agent.shutdown().await;
+    }
+
+    /// A request that says a worker is gone takes nothing from the squads while the saved
+    /// allowlist still has it.
+    #[tokio::test]
+    async fn a_worker_still_on_the_saved_allowlist_stays_in_the_squads_the_agent_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, profile) = keeps_devs_without_a_file(dir.path()).await;
+        let m1 = SecretKey::generate().public();
+        profile
+            .update_trust(|trust| {
+                trust.allow(grant("m1", m1, "data"));
+                Ok(())
+            })
+            .unwrap();
+        assert!(agent.take_saved_squads(&profile, Some("m1")).is_err());
+        assert!(agent.live_squads().lock().unwrap().get("devs").is_some());
+        profile
+            .update_trust(|trust| Ok(trust.remove("m1")))
+            .unwrap();
+        agent.take_saved_squads(&profile, Some("m1")).unwrap();
+        assert!(agent.live_squads().lock().unwrap().squads.is_empty());
+        agent.shutdown().await;
+    }
+
+    /// A peer the command line removed or ignored is gone on purpose even when the agent took it
+    /// off its live allowlist first: the task it was given fails at once, and the peer is told to
+    /// stop it before its connection closes. Another peer that has its name now isn't gone.
+    #[tokio::test]
+    async fn a_task_given_to_a_removed_peer_already_off_the_live_allowlist_stops_at_once() {
+        for (ignored, renamed) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = Profile::open_in(dir.path(), "boss").unwrap();
+            let [gone, other] = [(); 2].map(|()| SecretKey::generate().public());
+            // What `connected_peer` calls each peer.
+            let name = if renamed { "peer" } else { "other" };
+            let (_, saved) = profile
+                .update_trust(|trust| {
+                    trust.allow(grant(name, other, "data"));
+                    Ok(())
+                })
+                .unwrap();
+            let mut config = local_peer("boss");
+            config.trust = saved;
+            let (agent, _events) = Agent::bind(config).await.unwrap();
+            let mut sent = connected_peer(&agent, gone, 1);
+            let mut task = agent.rejoin_task(gone, 9, LlmTask::new(Provider::Copilot, "ui"), None);
+            if ignored {
+                let ignore = profile.update_trust(|trust| {
+                    trust.ignore(gone);
+                    Ok(())
+                });
+                ignore.unwrap();
+            }
+
+            let short = gone.fmt_short().to_string();
+            let called = if renamed { short.as_str() } else { "peer" };
+            assert_eq!(agent.take_peer_from(&profile, gone).unwrap(), called);
+            let error = task.reply.try_recv().unwrap().unwrap_err();
+            assert_eq!(error, format!("{called} was removed from the allowlist"));
+            let told: Vec<Message> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+            assert!(
+                matches!(
+                    told[..],
+                    [.., Message::TaskCancel { task_id: 9 }, Message::Goodbye]
+                ),
+                "{told:?}"
+            );
+            assert!(agent.departure(called).is_some_and(|gone| gone.removed));
+            assert!(agent.departure(name).is_none());
+            assert_eq!(agent.trusted().ignored.contains(&gone), ignored);
+            agent.shutdown().await;
+        }
+    }
 
     /// A peer the command line removed is disconnected even when the agent took it off its live
     /// allowlist first, as checking its GitHub account does once the saved one lacks it (#4420).

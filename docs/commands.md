@@ -729,7 +729,7 @@ What each command does beside a running agent:
 | `peers machine-readings`, `peers github` | Uses the setting in what it sends or shows of the peer |
 | `peers allow` | Already asks the agent: it applies it from the peer's next task |
 | `worker create` | The owner's agent lets the worker in |
-| `worker remove`, `profile delete` of a worker | The owner's agent drops the worker from its allowlist and squads; no squads file is made if the owner had none |
+| `worker remove`, `profile delete` of a worker | The owner's agent drops the worker from its allowlist and squads, also from squads it still uses while the squads file is missing; no squads file is made if the owner had none |
 | `repo create --worker`, `repo connect`, `repo unlink`, `share remove`, `factory deploy`, `factory rollback` | A running worker uses the folders its owner may use now. Each says to restart a worker that doesn't confirm it |
 | `peers pause`, `resume`, `online`, `offline`, `mine`; `peers control`, `upgrades`, `devbox-wake` | Nothing to ask: the agent reads the pause settings again every second and the others from the file when it uses them |
 | `factory publish`, `retire` | Refuse while the agent runs |

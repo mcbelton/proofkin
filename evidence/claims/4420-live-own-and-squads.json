@@ -29,8 +29,11 @@
     {
       "id": "OWN-SQUADS-OWNER-ONLY-4420",
       "area": "security",
-      "claim": "A request in the running agent's inbox names whose allowlist entry changed or that squads did, never the values: the agent reads those from the owner's saved files. A peer with every grant sets neither own nor a squad by a task, a control request or files in a folder shared with it, nor does a forged inbox request that carries them.",
-      "tests": ["ui::no_peers_request_sets_own_or_a_squad_on_the_running_boss"]
+      "claim": "A request in the running agent's inbox names whose allowlist entry changed, or that squads did and which worker was deleted, never the values: the agent reads those from the owner's saved files, and takes a deleted worker out of its squads only when the saved allowlist has no peer of that name. A peer with every grant sets neither own nor a squad by a task, a control request or files in a folder shared with it, nor does a forged inbox request that carries them.",
+      "tests": [
+        "ui::no_peers_request_sets_own_or_a_squad_on_the_running_boss",
+        "lib::agent::saved_changes::a_worker_still_on_the_saved_allowlist_stays_in_the_squads_the_agent_uses"
+      ]
     }
   ]
 }

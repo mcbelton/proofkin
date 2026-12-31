@@ -281,21 +281,16 @@ pub(super) async fn remove_worker(name: &str) -> Result<()> {
         println!("its deployment of factory agent {} ended", ended.join(", "));
     }
     println!("its data folder stays: {}", worker.data_folder().display());
-    // Without a saved squads file there is nothing for it to take.
-    let has_squads = owner.squads_path().is_file();
     let asked = async {
         for id in ids {
             Agent::request_running_allowlist(&owner, id).await?;
         }
-        if has_squads {
-            Agent::request_running_squads(&owner, false).await?;
-        }
-        Ok(())
+        // Also without a saved squads file: the agent may still use squads with the worker.
+        Agent::request_running_squads(&owner, Some(name)).await
     };
     let used = format!(
-        "The running agent uses it now: the worker left '{}''s allowlist{}.",
-        owner.name,
-        if has_squads { " and squads" } else { "" }
+        "The running agent uses it now: the worker left '{}''s allowlist and squads.",
+        owner.name
     );
     super::squads::say_when_used(&owner, asked, &used).await;
     Ok(())

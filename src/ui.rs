@@ -891,9 +891,9 @@ struct PeerListing {
     control_grants: HashSet<iroh::EndpointId>,
     /// What each control grant covers, for those that don't cover everything.
     control_scopes: HashMap<iroh::EndpointId, crate::protocol::ControlScope>,
-    /// The live allowlist's marks of the owner's own peers, and the squads: the agent takes
-    /// them from the command line's changes without an event (#4420).
-    own: HashSet<iroh::EndpointId>,
+    /// The live allowlist and squads: the agent takes the command line's changes to them
+    /// without an event (#4420).
+    used: crate::trust::TrustStore,
     squads: SquadStore,
     /// When the usage file last changed, and the day it counts as today: the card shows
     /// again what peers' tasks used of this agent's accounts when either does (#1212).
@@ -1525,10 +1525,7 @@ impl Shared {
                 .map(|p| (p.id, saved.control_scope(&p.id)))
                 .filter(|(_, scope)| !scope.is_all())
                 .collect(),
-            own: (self.agent.trusted().peers.iter())
-                .filter(|p| p.own)
-                .map(|p| p.id)
-                .collect(),
+            used: self.agent.trusted(),
             squads: self.squads.lock().unwrap().clone(),
             usage_stamp: (
                 std::fs::metadata(self.info.profile.peer_usage_path())
@@ -2331,7 +2328,7 @@ async fn start_inner(
     let token = data_encoding::HEXLOWER.encode(&iroh::SecretKey::generate().to_bytes()[..16]);
     let (tx, _) = broadcast::channel(256);
     if info.profile.squads_path().is_file()
-        && let Err(error) = agent.take_saved_squads(&info.profile, false)
+        && let Err(error) = agent.take_saved_squads(&info.profile, None)
     {
         eprintln!("could not read the saved squads: {error:#}");
     }

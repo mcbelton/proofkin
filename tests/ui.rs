@@ -50381,7 +50381,7 @@ async fn missing_and_invalid_files_never_clear_the_running_boss() {
         assert!(!said.contains("allowlist"), "{what}: {said}");
     };
     let refused = async || {
-        let squads = Agent::request_running_squads(&boss.profile, false).await;
+        let squads = Agent::request_running_squads(&boss.profile, None).await;
         let peer = Agent::request_running_allowlist(&boss.profile, boss.m1.id()).await;
         assert!(squads.is_err() && peer.is_err(), "{squads:?} {peer:?}");
     };
@@ -50539,10 +50539,51 @@ async fn readings_and_logins_set_by_the_cli_reach_the_running_boss_and_its_next_
     boss.stop().await;
 }
 
+/// A page open beside the commands (#4420) is sent the running boss's allowlist as each leaves
+/// it, also with no peer connected, whose events would send it anyway.
+#[tokio::test]
+async fn an_open_page_is_sent_the_peers_the_cli_changes_with_none_connected() {
+    let boss = LiveBoss::start(true, |_| {}).await;
+    let mut events = boss.page.events("/api/events").await;
+    for member in [&boss.m1, &boss.m2] {
+        member.shutdown().await;
+        let left = format!("{} disconnected", member.name());
+        event_where(&mut events, |event| event.to_string().contains(&left)).await;
+    }
+    let mut shown = async |what: &str, wanted: &dyn Fn(&[Value]) -> bool| {
+        let sent = event_where(&mut events, |event| {
+            event["type"] == "peers" && wanted(event["trusted"].as_array().unwrap())
+        });
+        let sent = tokio::time::timeout(wait(), sent).await;
+        assert!(sent.is_ok(), "the open page never got {what}");
+    };
+
+    boss.applied("peers github m1 octo-m1").await;
+    shown("m1's login", &|trusted| {
+        trusted.iter().any(|peer| peer["github"] == "octo-m1")
+    })
+    .await;
+    boss.applied("peers remove m1").await;
+    shown("the list without m1", &|trusted| {
+        trusted.iter().all(|peer| peer["name"] != "m1")
+    })
+    .await;
+    let (ok, said) = cli_in(boss.home.path(), "worker create helper --owner boss").await;
+    assert!(
+        ok && said.contains("The running agent uses it now"),
+        "{said}"
+    );
+    shown("the new worker", &|trusted| {
+        trusted.iter().any(|peer| peer["name"] == "helper")
+    })
+    .await;
+    boss.stop().await;
+}
+
 /// `proofkin worker create`, `worker remove` and `profile delete` of a worker beside its running
 /// boss (#4420): the boss lets the worker in, then has it in neither its allowlist nor its
 /// squads, once the command says so, and what it saves next keeps that. Without a squads file,
-/// deleting a worker leaves the boss the squads it uses.
+/// deleting a worker takes it out of the squads the boss uses and leaves the boss the others.
 #[tokio::test]
 async fn workers_the_cli_creates_and_deletes_join_and_leave_the_running_boss() {
     let boss = LiveBoss::start(true, |_| {}).await;
@@ -50582,13 +50623,17 @@ async fn workers_the_cli_creates_and_deletes_join_and_leave_the_running_boss() {
     }
 
     ran("worker create late --owner boss").await;
+    boss.applied("squad create night --member m2 --member late")
+        .await;
     std::fs::remove_file(boss.profile.squads_path()).unwrap();
     ran("worker remove late").await;
     assert!(!on_both("late"));
     assert!(!boss.profile.squads_path().exists());
-    boss.save_squad("qa", "m1").await;
-    let squads = ["crew1", "crew2", "devs", "ops1", "ops2", "qa"];
+    boss.applied("squad create qa --member m1").await;
+    let squads = ["crew1", "crew2", "devs", "night", "ops1", "ops2", "qa"];
     assert_eq!(saved_squads(&boss.profile), squads);
+    let saved = std::fs::read_to_string(boss.profile.squads_path()).unwrap();
+    assert!(!saved.contains("late"), "{saved}");
     boss.stop().await;
 }
 
@@ -50665,7 +50710,7 @@ async fn no_peers_request_sets_own_or_a_squad_on_the_running_boss() {
     let squads = json!([{ "name": "crew", "members": ["m1"] }]);
     let expires = Utc::now().timestamp() + 600;
     let peer = json!({ "peer": id, "own": true, "expires": expires }).to_string();
-    let squad = json!({ "was_missing": true, "squads": squads, "expires": expires }).to_string();
+    let squad = json!({ "gone": "m2", "squads": squads, "expires": expires }).to_string();
     let forge = |folder: &std::path::Path| {
         let inbox = folder.join("peer-control-requests");
         std::fs::create_dir_all(&inbox).unwrap();
