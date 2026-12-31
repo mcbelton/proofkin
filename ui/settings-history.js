@@ -414,6 +414,8 @@ async function restoreSettingsHistory(item, button) {
       : confirmAsYou((confirm) => send({ confirm, ...(shell ? { allow_shell: true } : {}) }))));
   } catch (err) {
     showRequestError(error, err);
+    // It may have been saved though its answer was lost.
+    if (messages) loadApprovalMessages();
     await loadSettingsHistory();
     return;
   }

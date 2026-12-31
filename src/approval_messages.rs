@@ -98,12 +98,12 @@ impl Changed {
 }
 
 /// Makes `change` to the settings of `repo` in `profile`, recorded in the settings history as
-/// made by `origin`. Turning its messages on, or choosing another channel while they are on,
-/// first checks through Work IQ that `profile`'s account is signed in, is a member of the
-/// channel and may post in it, as far as can be told without posting, and saves the channel
-/// with its IDs. When messages reach more with it (see [`Prepared::reaches_more`]), it is
-/// refused with [`NotAgreed`] unless `agreed` holds exactly what that says now. On an error,
-/// nothing changed.
+/// made by `origin`. Turning its messages on, or choosing another channel or mentioning the
+/// whole one while they are on, first checks through Work IQ that `profile`'s account is signed
+/// in, is a member of the channel and may post in it, as far as can be told without posting,
+/// and saves the channel with its IDs. When messages reach more with it (see
+/// [`Prepared::reaches_more`]), it is refused with [`NotAgreed`] unless `agreed` holds exactly
+/// what that says now. On an error, nothing changed.
 pub async fn change(
     profile: &Profile,
     connections: &Connections,
@@ -181,9 +181,12 @@ async fn prepare_from(
         let after = saved
             .planned(connections, repo, change.clone())
             .map_err(|e| named(repo, e))?;
+        let before = saved.of(repo);
+        let mentions_more = after.mention_channel() && !before.mention_channel();
         planned.push(Planned {
-            checked: after.on() && (change.on.is_some() || change.channel.is_some()),
-            before: saved.of(repo),
+            checked: after.on()
+                && (change.on.is_some() || change.channel.is_some() || mentions_more),
+            before,
             after,
             change: change.clone(),
             warning: None,

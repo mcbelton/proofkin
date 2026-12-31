@@ -1364,8 +1364,8 @@ your first 25 teams). It is looked up among the teams the account is a member of
      channel: delete it in Teams when you like.
    - **refused**, and why. A policy's refusal is a decision, so it isn't tried again: an admin
      can change the tenant's Work IQ policy. A channel's own settings can refuse too.
-   - **no clear answer** (a lost connection, a timeout, a server error or an answer that doesn't
-     say): the message may be there. Look in the channel for the marker; it isn't tried again.
+   - **no clear answer** (a lost connection, a timeout, a server error, an error Work IQ gives
+     only in words or an answer that doesn't say): the message may be there. Look in the channel for the marker; it isn't tried again.
    - **not sent**, when the profile's budget is used up.
 
 The command exits with 1 unless the message was posted.
@@ -1448,6 +1448,8 @@ value comes from, and its last change, with **History…**.
   messages are on, as they need one.
 - **History…** lists the repository's changes. **Restore previous value** asks as Save does when
   messages would reach more with it.
+- A change made in another page, by a restore or with the command shows in each open page within
+  a few seconds.
 
 The page uses these requests:
 
@@ -1466,9 +1468,10 @@ The `PUT` and both `POST` requests take the same body: `repo` (`HOST/SLUG`), and
 out stays as it is saved, and `null` resets it to its default. An invalid value answers 400
 with the `error` and, when it is about one value, its `field`, and changes nothing.
 
-Turning messages on, or choosing another channel while they are on, first checks through Work IQ
-that your account is signed in, is a member of the channel and may post in it, as far as can be
-told without posting. If a check fails, nothing is saved. When messages then reach more than
+Turning messages on, or choosing another channel or mentioning the whole one while they are on,
+first checks through Work IQ that your account is signed in, is a member of the channel and may
+post in it, as far as can be told without posting. If a check fails, nothing is saved. When
+messages then reach more than
 now, the 409's `agree` lists, in sentences, what you agree to: where and as whom they are posted,
 what they say, and a warning when people outside your organization can read the channel, or may.
 The same request with that list as `agreed` saves the change; should what it does have changed
@@ -1477,13 +1480,15 @@ IQ sign-in. The Work IQ CLI doesn't say which that is, so after a sign-in throug
 takes the tenant that your own entry among the team's members gives; when it can't read that, the
 warning says that people outside *may* read the channel. Whether the tenant's policy
 and the channel's own settings let a message through is only known once one is posted:
-[check the channel](#checking-a-teams-channel) to find out. Turning messages off needs no check.
+[check the channel](#checking-a-teams-channel) to find out. Turning messages off, or no longer
+mentioning the whole channel, needs no check.
 These reads are audited with the purpose `command` and count toward the profile's budget.
 
 The test goes by mail to your own Work IQ account, its only recipient, and nothing is posted in
 the channel. Without a channel it is refused, and nothing is sent. Its `result` is `sent`,
-`refused`, `not-sent` (the budget is used up) or `no-answer` (it may have been sent: look in your
-inbox), with a `line` that says it in words. It is never tried again by itself. It is audited
+`refused`, `not-sent` (the budget is used up) or `no-answer` (Work IQ gave no answer, or one that
+doesn't say it was sent, so it may have been: look in your inbox), with a `line` that says it in
+words. It is never tried again by itself. It is audited
 with the purpose `approval-message` and counts toward the profile's budget.
 
 Only you can change these settings or send a test, with the command or in a page open at this

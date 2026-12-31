@@ -35548,7 +35548,14 @@ async fn messages_to_code_owners_reach_more_only_once_the_owner_agreed_to_what_t
     );
     let mention = json!({ "mention_channel": true });
     let whole = "Each message mentions the whole channel, so Teams can notify everyone in it.";
-    says(&asked(mention.clone()).await, whole);
+    let agree = asked(mention.clone()).await;
+    says(&agree, whole);
+    // The channel they already go to is checked anew, as everyone in it is notified now.
+    says(
+        &agree,
+        "Warning: Payments/Releases: people outside your organization can read this channel",
+    );
+    says(&agree, "isn't known until a message is posted");
     // Off, they reach no one, whatever else is set.
     for values in [
         json!({ "mention_channel": false }),
@@ -35674,6 +35681,122 @@ async fn messages_to_code_owners_are_turned_off_reset_and_restored_with_the_same
     let again = page.call("POST", RESTORE, restore).await;
     assert_eq!(again.status, 409, "{}", again.body);
     assert_eq!(again.json()["agree"], Value::Null, "{}", again.body);
+
+    // Mentioning the whole channel again while they are on checks it too.
+    let setting = format!("approval_messages.{WEB}.mention_channel");
+    let path = format!("/api/settings/history?setting={setting}");
+    let history = page.call("GET", &path, Value::Null).await.json();
+    let reset = &history["settings"][0]["changes"][0]["id"];
+    let restore = json!({ "setting": setting, "change": reset });
+    let before = page.saved();
+    page.sign_out();
+    let signed_out = page.call("POST", RESTORE, restore.clone()).await;
+    assert_eq!(signed_out.status, 400, "{}", signed_out.body);
+    page.owner.save().unwrap();
+    let asked = page.call("POST", RESTORE, restore.clone()).await;
+    assert_eq!(asked.status, 409, "{}", asked.body);
+    let agree = asked.json()["agree"].clone();
+    let said = agree.to_string();
+    for part in [
+        "mentions the whole channel",
+        "isn't known until a message is posted",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(page.saved(), before);
+    let mut agreed = restore;
+    agreed["agreed"] = agree;
+    let restored = page.call("POST", RESTORE, agreed).await;
+    assert_eq!(restored.status, 200, "{}", restored.body);
+    page.agent.shutdown().await;
+}
+
+/// While the file of messages to code owners can't be read, the settings history still lists
+/// every setting and restores the others: only their own changes can't be restored, and say why.
+#[tokio::test]
+async fn unreadable_messages_to_code_owners_leave_the_other_settings_their_history() {
+    use proofkin::approval_messages::settings::ApprovalMessages;
+
+    let page = ApprovalMessagesPage::new().await;
+    let channel = teams_channel("Payments", "General");
+    for values in [
+        json!({ "on": true, "channel": channel, "mention_channel": true }),
+        json!({ "mention_channel": null }),
+    ] {
+        let set = page.set(values).await;
+        assert_eq!(set.status, 200, "{}", set.body);
+    }
+    let chat = json!({ "memory_chars": 800 });
+    let chat = page.call("POST", "/api/chat/settings", chat).await;
+    assert_eq!(chat.status, 200, "{}", chat.body);
+    std::fs::write(ApprovalMessages::path(&page.owner), "{").unwrap();
+
+    let history = page.call("GET", "/api/settings/history", Value::Null).await;
+    assert_eq!(history.status, 200, "{}", history.body);
+    let history = history.json();
+    let last = |setting: &str| {
+        let settings = history["settings"].as_array().unwrap();
+        let found = settings.iter().find(|s| s["setting"] == setting);
+        found.unwrap_or_else(|| panic!("{setting}: {history}"))["changes"][0].clone()
+    };
+    // One was set, the other reset to its default.
+    for name in ["on", "mention_channel"] {
+        let own = last(&format!("approval_messages.{WEB}.{name}"));
+        assert_eq!(own["restorable"], false, "{own}");
+        let why = own["why_not"].as_str().unwrap();
+        assert!(
+            why.starts_with("messages to code owners can't be read: "),
+            "{why}"
+        );
+    }
+    let size = last("chat.memory_chars");
+    assert_eq!(size["restorable"], true, "{size}");
+    let restore = json!({ "setting": "chat.memory_chars", "change": size["id"] });
+    let restored = page
+        .call("POST", "/api/settings/history/restore", restore)
+        .await;
+    assert_eq!(restored.status, 200, "{}", restored.body);
+    let made = &restored.json()["settings"][0]["changes"][0];
+    assert_eq!(made["restores"], size["id"], "{}", restored.body);
+    page.agent.shutdown().await;
+}
+
+/// Every open page hears that messages to code owners changed, so that it reads them again,
+/// whether a page saved them, the CLI did or a value was restored from the settings history.
+#[tokio::test]
+async fn open_pages_hear_of_each_change_to_messages_to_code_owners_wherever_it_was_made() {
+    const RESTORE: &str = "/api/settings/history/restore";
+    let page = ApprovalMessagesPage::new().await;
+    let mut other = ui_events(page.port, "/api/events", &page.token).await;
+    let mut heard = async |on: bool, by: &str| {
+        let changed = event_where(&mut other, |event| event["type"] == "approval-messages");
+        let heard = tokio::time::timeout(wait(), changed).await;
+        assert!(heard.is_ok(), "nothing was heard of the change by {by}");
+        let listed = page.call("GET", APPROVAL_MESSAGES, Value::Null).await;
+        assert_eq!(listed.json()["repos"][0]["on"], on, "{by}: {}", listed.body);
+    };
+    let on = json!({ "on": true, "channel": teams_channel("Payments", "General") });
+    let on = page.set(on).await;
+    assert_eq!(on.status, 200, "{}", on.body);
+    heard(true, "a page").await;
+
+    let off = ["off", "--repo", WEB];
+    repo_notify(page.home.path(), "owner", false, &off)
+        .await
+        .ok();
+    heard(false, "the CLI").await;
+
+    let setting = format!("approval_messages.{WEB}.on");
+    let path = format!("/api/settings/history?setting={setting}");
+    let history = page.call("GET", &path, Value::Null).await.json();
+    let last = &history["settings"][0]["changes"][0]["id"];
+    let mut restore = json!({ "setting": setting, "change": last });
+    let asked = page.call("POST", RESTORE, restore.clone()).await;
+    assert_eq!(asked.status, 409, "{}", asked.body);
+    restore["agreed"] = asked.json()["agree"].clone();
+    let restored = page.call("POST", RESTORE, restore).await;
+    assert_eq!(restored.status, 200, "{}", restored.body);
+    heard(true, "a restore").await;
     page.agent.shutdown().await;
 }
 
@@ -35782,15 +35905,18 @@ async fn a_test_of_messages_to_code_owners_says_how_it_ended_and_is_never_sent_a
     );
     assert_eq!(page.writes().len(), 1);
 
-    page.mark("no-answer");
-    let (result, line) = test().await;
-    assert_eq!(result, "no-answer", "{line}");
-    assert!(line.contains("may or may not have been sent"), "{line}");
-    assert!(
-        line.contains("Look in the inbox of ada@contoso.example"),
-        "{line}"
-    );
-    assert_eq!(page.writes().len(), 2, "it was sent again");
+    // An answer that doesn't say it was sent, and none at all.
+    for (at, unclear) in ["unclear", "no-answer"].into_iter().enumerate() {
+        page.mark(unclear);
+        let (result, line) = test().await;
+        assert_eq!(result, "no-answer", "{unclear}: {line}");
+        assert!(line.contains("may or may not have been sent"), "{line}");
+        assert!(
+            line.contains("Look in the inbox of ada@contoso.example"),
+            "{line}"
+        );
+        assert_eq!(page.writes().len(), at + 2, "{unclear}: it was sent again");
+    }
 
     let mut owner = page.owner.clone();
     owner.config.workiq_budget = Some(WorkIqBudget {
@@ -35801,7 +35927,7 @@ async fn a_test_of_messages_to_code_owners_says_how_it_ended_and_is_never_sent_a
     let (result, line) = test().await;
     assert_eq!(result, "not-sent", "{line}");
     assert!(line.contains("budget"), "{line}");
-    assert_eq!(page.writes().len(), 2);
+    assert_eq!(page.writes().len(), 3);
     page.agent.shutdown().await;
 }
 
@@ -51439,6 +51565,13 @@ fn approval_messages_ask_in_the_agents_words_before_they_reach_more() {
 #[test]
 fn approval_messages_history_restores_only_what_the_owner_agreed_to() {
     approval_messages_case("history");
+}
+
+/// Issue #4783: a change made in another page, by a restore or by the CLI shows in an open
+/// Settings page: its rows and its history are read again, only while Settings uses them.
+#[test]
+fn approval_messages_follow_a_change_made_elsewhere_while_settings_shows() {
+    approval_messages_case("live");
 }
 
 /// Issue #4783: Send a test to me sends what is typed, saves nothing, and says what came of it:

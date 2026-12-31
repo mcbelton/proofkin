@@ -8,8 +8,9 @@
 "use strict";
 
 /// `info` is the last list read, kept while a later read fails with `error`. By repository:
-/// `said`, the warnings its last save came with; `problems`, why its last change failed; and
-/// `busy`, the action that runs. `dialog` is what the open dialog edits.
+/// `said`, the warnings its last save came with; `problems`, why its last change failed, as
+/// { text, unsure }, `unsure` when its answer was lost; and `busy`, the action that runs.
+/// `dialog` is what the open dialog edits.
 const approvalMessages = {
   info: null, error: null, said: new Map(), problems: new Map(), busy: new Map(), dialog: null,
 };
@@ -36,6 +37,10 @@ async function loadApprovalMessages() {
     for (const [repo, said] of approvalMessages.said) {
       const row = info.repos.find((r) => r.repo === repo);
       if (!row?.on || row.channel_shown !== said.channel) approvalMessages.said.delete(repo);
+    }
+    // The rows now say whether a change whose answer was lost was saved.
+    for (const [repo, problem] of approvalMessages.problems) {
+      if (problem.unsure) approvalMessages.problems.delete(repo);
     }
   }
   renderApprovalMessages();
@@ -130,7 +135,7 @@ function approvalRow(row, canChange) {
     said ? el("div", { class: "approval-said small" },
       said.warnings.map((text) => el("p", { class: "warn-text", text: `Warning: ${text}` })),
       said.unknown ? el("p", { class: "muted", text: `Not known yet: ${said.unknown}` }) : null) : null,
-    problem ? el("p", { class: "form-error", role: "alert", text: problem }) : null,
+    problem ? el("p", { class: "form-error", role: "alert", text: problem.text }) : null,
     canChange ? el("div", { class: "approval-actions" },
       button("edit", row.channel ? "Edit…" : "Set up…", "", () => approvalStart(row), {
         "data-icon": "edit",
@@ -171,8 +176,10 @@ async function approvalLower(row, action, change, done) {
     toast(done);
   } catch (err) {
     busy.delete(row.repo);
-    problems.set(row.repo, err.message);
+    const unsure = Boolean(err.unanswered || err.late);
+    problems.set(row.repo, { text: err.message, unsure });
     renderApprovalMessages();
+    if (unsure) loadApprovalMessages();
   }
 }
 

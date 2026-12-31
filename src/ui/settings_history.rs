@@ -50,11 +50,29 @@ fn listed(profile: &Profile, only: Option<&str>) -> Result<Value, ApiError> {
     );
     current.extend(trust.setting_values());
     current.extend(handlers::Handlers::load(profile).map_err(failed)?.values());
-    current.extend(ApprovalMessages::load(profile).map_err(failed)?.values());
+    // Messages to code owners that can't be read keep only their own changes from being
+    // restored. What each last change set stands in for the value, so that it is refused below
+    // with that reason, not as changed since.
+    let unread = match ApprovalMessages::load(profile) {
+        Ok(messages) => {
+            current.extend(messages.values());
+            None
+        }
+        Err(e) => {
+            let own = history.settings.iter();
+            let own = own.filter(|(setting, _)| setting.starts_with(HISTORY_KEY));
+            current.extend(own.filter_map(|(setting, changes)| {
+                Some((setting.clone(), changes.last()?.after.clone()))
+            }));
+            Some(format!("messages to code owners can't be read: {e:#}"))
+        }
+    };
     // A change that still holds is listed as not restorable all the same where its restore
     // would be refused, saying why.
     Ok(history.to_json_checked(&current, only, |setting, change| {
-        if let Some(kind) = setting
+        if setting.starts_with(HISTORY_KEY) {
+            unread.clone()
+        } else if let Some(kind) = setting
             .strip_prefix("handler.")
             .and_then(|rest| rest.strip_suffix(".policies"))
         {

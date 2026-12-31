@@ -1916,7 +1916,9 @@ hand makes. It is kept as a change of its own, which names the change it restore
 restored in turn. Restoring the
 change that added a peer removes it from the allowlist. The change that added an Inbox
 handler isn't restored (remove the handler instead), nor one that removed a peer (add it again
-with an invite or ticket), nor a place's brief once the stand-in no longer listens there.
+with an invite or ticket), nor a place's brief once the stand-in no longer listens there, nor a
+change of the messages to code owners while their file can't be read. The other settings keep
+their history and restores meanwhile.
 
 The web UI's API: `GET /api/settings/history` lists each setting's changes, newest first,
 each with whether it can be restored now and why not (`?setting=KEY` lists one setting's);

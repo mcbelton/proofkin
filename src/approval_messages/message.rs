@@ -28,8 +28,11 @@ use crate::repo_account::RepoHost;
 use crate::runs::one_line;
 use crate::standin::teams_html::escape;
 
-/// The most pull requests in one message, so that it stays under Teams' limit of about 28 KB.
+/// The most pull requests in one message.
 pub const MAX_PULLS: usize = 10;
+/// The most bytes of a message as it is sent, its HTML and mentions as JSON in UTF-8: Teams'
+/// limit is about 28 KB.
+pub const MAX_BYTES: usize = 28_000;
 /// The most people named for a pull request.
 pub const MAX_PEOPLE: usize = 5;
 /// The most characters of a pull request's title.
@@ -42,6 +45,58 @@ const MAX_FOLDER_CHARS: usize = 80;
 const MAX_ISSUES: usize = 3;
 const MAX_NAME_CHARS: usize = 60;
 const MAX_REPOSITORY_CHARS: usize = 200;
+
+/// How much of each pull request's details a message holds.
+struct Room {
+    title_chars: usize,
+    points: usize,
+    point_chars: usize,
+    folders: usize,
+    folder_chars: usize,
+    issues: usize,
+    people: usize,
+}
+
+/// From all that a message may hold to the least that still says each detail: it has the first
+/// with which it fits in [`MAX_BYTES`].
+const ROOMS: [Room; 4] = [
+    Room {
+        title_chars: MAX_TITLE_CHARS,
+        points: MAX_POINTS,
+        point_chars: MAX_POINT_CHARS,
+        folders: MAX_FOLDERS,
+        folder_chars: MAX_FOLDER_CHARS,
+        issues: MAX_ISSUES,
+        people: MAX_PEOPLE,
+    },
+    Room {
+        title_chars: 100,
+        points: 2,
+        point_chars: 100,
+        folders: 2,
+        folder_chars: 60,
+        issues: 2,
+        people: 3,
+    },
+    Room {
+        title_chars: 80,
+        points: 1,
+        point_chars: 80,
+        folders: 1,
+        folder_chars: 50,
+        issues: 1,
+        people: 2,
+    },
+    Room {
+        title_chars: 50,
+        points: 1,
+        point_chars: 50,
+        folders: 1,
+        folder_chars: 30,
+        issues: 1,
+        people: 1,
+    },
+];
 
 /// The facts of one repository's message.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -199,6 +254,9 @@ pub enum Refused {
     Missing { pull: Option<u64>, detail: Detail },
     /// More pull requests than one message holds ([`MAX_PULLS`]).
     TooManyPulls(usize),
+    /// So many bytes, more than Teams takes ([`MAX_BYTES`]), with its details as short as they
+    /// get.
+    TooLong(usize),
 }
 
 impl fmt::Display for Refused {
@@ -214,6 +272,11 @@ impl fmt::Display for Refused {
             Self::TooManyPulls(count) => write!(
                 f,
                 "one approval message holds at most {MAX_PULLS} pull requests, not {count}"
+            ),
+            Self::TooLong(bytes) => write!(
+                f,
+                "the approval message is too long for Teams: {bytes} bytes, of at most \
+                 {MAX_BYTES}, even with its details shortened; ask for fewer pull requests at once"
             ),
         }
     }
@@ -253,8 +316,22 @@ impl Rendered {
     }
 }
 
-/// `message` as a Teams channel message and as plain text, or why it can't be written.
+/// `message` as a Teams channel message and as plain text, or why it can't be written. One too
+/// long for Teams has its details shortened until it fits.
 pub fn render(message: &Message) -> Result<Rendered, Refused> {
+    let mut bytes = 0;
+    for room in &ROOMS {
+        let rendered = render_in(message, room)?;
+        bytes = rendered.teams_body().to_string().len();
+        if bytes <= MAX_BYTES {
+            return Ok(rendered);
+        }
+    }
+    Err(Refused::TooLong(bytes))
+}
+
+/// [`render`] with the details that `room` holds, however long that is.
+fn render_in(message: &Message, room: &Room) -> Result<Rendered, Refused> {
     let missing = |detail| Refused::Missing { pull: None, detail };
     let repository = path(&message.repository, MAX_REPOSITORY_CHARS);
     if repository.is_empty() || message.host.trim().is_empty() {
@@ -272,7 +349,7 @@ pub fn render(message: &Message) -> Result<Rendered, Refused> {
     }
     let pulls = in_order(&message.pulls)
         .into_iter()
-        .map(|pull| Checked::of(message, pull))
+        .map(|pull| Checked::of(message, pull, room))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut mentions = Mentions::default();
@@ -303,9 +380,9 @@ pub fn render(message: &Message) -> Result<Rendered, Refused> {
             words: format!("PR {}: {}", pull.facts.number, pull.title),
             href: pull.href.clone(),
         });
-        let mut facts = pull.about(&pulls[..at], &pulls);
+        let mut facts = pull.about(&pulls[..at], &pulls, room);
         if !same_people {
-            facts.push(mentions.who_can_approve(&pull.people));
+            facts.push(mentions.who_can_approve(&pull.people, room));
         }
         if !same_after && let Some(after) = after(pull) {
             facts.push(merges(after, "it"));
@@ -314,7 +391,7 @@ pub fn render(message: &Message) -> Result<Rendered, Refused> {
     }
     let mut shared = Vec::new();
     if same_people {
-        shared.push(mentions.who_can_approve(&pulls[0].people));
+        shared.push(mentions.who_can_approve(&pulls[0].people, room));
     }
     if same_after && let Some(after) = after(&pulls[0]) {
         shared.push(merges(
@@ -438,7 +515,7 @@ struct Checked<'a> {
 }
 
 impl<'a> Checked<'a> {
-    fn of(message: &Message, facts: &'a PullRequest) -> Result<Self, Refused> {
+    fn of(message: &Message, facts: &'a PullRequest, room: &Room) -> Result<Self, Refused> {
         let missing = |detail| Refused::Missing {
             pull: (facts.number > 0).then_some(facts.number),
             detail,
@@ -446,7 +523,7 @@ impl<'a> Checked<'a> {
         if facts.number == 0 {
             return Err(missing(Detail::Number));
         }
-        let title = plain(&facts.title, MAX_TITLE_CHARS);
+        let title = plain(&facts.title, room.title_chars);
         if title.is_empty() {
             return Err(missing(Detail::Title));
         }
@@ -469,7 +546,7 @@ impl<'a> Checked<'a> {
             .as_ref()
             .filter(|needs| needs.approvals != Some(0))
             .ok_or_else(|| missing(Detail::Needs))?
-            .words()
+            .words(room)
             .ok_or_else(|| missing(Detail::Folders))?;
         let mut people: Vec<Person> = Vec::new();
         for person in &facts.people {
@@ -497,8 +574,8 @@ impl<'a> Checked<'a> {
         })
     }
 
-    /// What the message says about it alone, listed after `before`, of `all`.
-    fn about(&self, before: &[Checked], all: &[Checked]) -> Vec<Fact> {
+    /// What the message says about it alone, listed after `before`, of `all`, as `room` holds.
+    fn about(&self, before: &[Checked], all: &[Checked], room: &Room) -> Vec<Fact> {
         let mut facts = Vec::new();
         let listed = |pulls: &[Checked], number| pulls.iter().any(|p| p.facts.number == number);
         if let Some(base) = self
@@ -509,7 +586,7 @@ impl<'a> Checked<'a> {
             let words = format!("PR {base}, which it builds on");
             facts.push(Fact::new("Approve after", words));
         }
-        let mut points = points(&self.facts.description);
+        let mut points = points(&self.facts.description, room);
         facts.push(match points.len() {
             0 => Fact::new("What changes", self.title.clone()),
             1 => Fact::new("What changes", points.remove(0)),
@@ -519,13 +596,14 @@ impl<'a> Checked<'a> {
                 points,
             },
         });
-        let issues: Vec<String> = self.facts.fixes.iter().map(Issue::words).collect();
+        let fixes = self.facts.fixes.iter();
+        let issues: Vec<String> = fixes.map(|issue| issue.words(room)).collect();
         if !issues.is_empty() {
-            let words = format!("fixes {}", listing(&issues, MAX_ISSUES));
+            let words = format!("fixes {}", listing(&issues, room.issues));
             facts.push(Fact::new("Why", words));
         }
         if let Some(size) = &self.facts.size {
-            facts.push(Fact::new("Size", size.words()));
+            facts.push(Fact::new("Size", size.words(room)));
         }
         let checks = match self.checks {
             Checks::Passed => "all passed".to_owned(),
@@ -545,7 +623,7 @@ impl<'a> Checked<'a> {
 
 impl Needs {
     /// In words, or none when it is a code owner's and no folder is named.
-    fn words(&self) -> Option<String> {
+    fn words(&self, room: &Room) -> Option<String> {
         let approvals = match self.approvals {
             None => "an approval".to_owned(),
             Some(count) => counted(count as usize, "approval"),
@@ -560,7 +638,7 @@ impl Needs {
             Approver::CodeOwners(folders) => {
                 let folders: Vec<String> = folders
                     .iter()
-                    .map(|folder| path(folder, MAX_FOLDER_CHARS))
+                    .map(|folder| path(folder, room.folder_chars))
                     .filter(|folder| !folder.is_empty())
                     .map(|folder| match folder.as_str() {
                         "*" => "all files".to_owned(),
@@ -575,7 +653,7 @@ impl Needs {
                 } else {
                     "from"
                 };
-                format!("{from} a code owner of {}", listing(&folders, MAX_FOLDERS))
+                format!("{from} a code owner of {}", listing(&folders, room.folders))
             }
         };
         Some(format!("{approvals} {from}, {not}"))
@@ -583,11 +661,11 @@ impl Needs {
 }
 
 impl Issue {
-    fn words(&self) -> String {
+    fn words(&self, room: &Room) -> String {
         let repository = self
             .repository
             .as_deref()
-            .map(|repository| path(repository, MAX_FOLDER_CHARS))
+            .map(|repository| path(repository, room.folder_chars))
             .filter(|repository| !repository.is_empty());
         match repository {
             Some(repository) => format!("issue {} in {repository}", self.number),
@@ -598,14 +676,14 @@ impl Issue {
 
 impl Size {
     /// In words: a screen reader may skip the signs of "+140 -22".
-    fn words(&self) -> String {
+    fn words(&self, room: &Room) -> String {
         let mut words = format!(
             "{}, {} added, {} removed",
             counted(self.files, "file"),
             counted(self.added, "line"),
             self.removed
         );
-        let mostly = self.mostly.as_deref().map(|p| path(p, MAX_FOLDER_CHARS));
+        let mostly = self.mostly.as_deref().map(|p| path(p, room.folder_chars));
         if let Some(folder) = mostly.filter(|folder| !folder.is_empty()) {
             words += &format!(", mostly {folder}");
         }
@@ -742,7 +820,7 @@ struct Section {
 }
 
 impl Section {
-    fn add(&mut self, block: &str) {
+    fn add(&mut self, block: &str, room: &Room) {
         if self.ended || block.trim_start().starts_with(PROOFKIN_OPENED) {
             self.ended = true;
             return;
@@ -755,10 +833,10 @@ impl Section {
             .lines()
             .filter(|line| !REFERENCE_LINE.is_match(line))
             .collect();
-        let point = plain(&lines.join(" "), MAX_POINT_CHARS);
+        let point = plain(&lines.join(" "), room.point_chars);
         // Words that only introduce the list after them say nothing alone.
         let says = point.chars().any(char::is_alphanumeric) && !point.ends_with(':');
-        if says && point != LINK_REMOVED && self.points.len() < MAX_POINTS {
+        if says && point != LINK_REMOVED && self.points.len() < room.points {
             self.points.push(point);
         }
     }
@@ -795,9 +873,9 @@ const NOT_CHANGES: [&str; 13] = [
     "diff",
 ];
 
-/// Up to [`MAX_POINTS`] short points of `description` (Markdown) that say what changes: those
-/// under its summary's heading, or else of its first part that has any.
-fn points(description: &str) -> Vec<String> {
+/// The short points of `description` (Markdown) that say what changes, as many as `room` holds:
+/// those under its summary's heading, or else of its first part that has any.
+fn points(description: &str, room: &Room) -> Vec<String> {
     // Before it is read as Markdown, which could take a secret apart.
     let description = redact(&crate::hidden::strip(description).text).0;
     let options = Options::ENABLE_TABLES
@@ -829,7 +907,7 @@ fn points(description: &str) -> Vec<String> {
             _ if skipped > 0 => {}
             Event::Start(Tag::Paragraph | Tag::Item | Tag::Heading { .. })
             | Event::End(TagEnd::Paragraph | TagEnd::Item) => {
-                current.add(&std::mem::take(&mut block));
+                current.add(&std::mem::take(&mut block), room);
             }
             Event::End(TagEnd::Heading(_)) => sections.push(Section {
                 heading: std::mem::take(&mut block),
@@ -899,8 +977,8 @@ impl Mentions {
         }
     }
 
-    fn who_can_approve(&mut self, people: &[Person]) -> Fact {
-        let named = &people[..people.len().min(MAX_PEOPLE)];
+    fn who_can_approve(&mut self, people: &[Person], room: &Room) -> Fact {
+        let named = &people[..people.len().min(room.people)];
         let mut value = Vec::new();
         for (at, person) in named.iter().enumerate() {
             if at > 0 {
@@ -1207,11 +1285,82 @@ mod tests {
             let heading = format!("\n{number}. PR {number}: long title");
             assert!(sent.text.contains(&heading), "{number}");
         }
-        let units = sent.html.encode_utf16().count();
-        assert!(units < 28 * 1024, "{units}");
+        let bytes = sent_bytes(&sent);
+        assert!(bytes <= MAX_BYTES, "{bytes}");
 
         message.pulls.push(numbered(11, None));
         assert_eq!(render(&message), Err(Refused::TooManyPulls(11)));
+    }
+
+    /// How long a message is as it is sent, its mentions with it.
+    fn sent_bytes(sent: &Rendered) -> usize {
+        serde_json::to_vec(&sent.teams_body()).unwrap().len()
+    }
+
+    #[test]
+    fn long_details_in_wide_or_escaped_characters_are_shortened_until_the_message_fits() {
+        for wide in ["承認", "🛒🚀", "<&\">"] {
+            let long = wide.repeat(200);
+            let mut message = sample();
+            message.pulls = (1..=10)
+                .map(|number| PullRequest {
+                    title: long.clone(),
+                    description: format!("- a{long}\n- b{long}\n- c{long}\n"),
+                    needs: Some(Needs {
+                        approvals: Some(2),
+                        from: Approver::CodeOwners(vec![long.clone(); 6]),
+                        not_last_pusher: true,
+                    }),
+                    people: (0..8)
+                        .map(|n| Person {
+                            name: format!("{number} {n} {long}"),
+                            user_id: Some(format!("00000000-0000-0000-0000-{number:06}{n:06}")),
+                        })
+                        .collect(),
+                    ..numbered(number, None)
+                })
+                .collect();
+            let full = render_in(&message, &ROOMS[0]).unwrap();
+            assert!(sent_bytes(&full) > MAX_BYTES, "{wide}: it fits as it is");
+
+            let sent = render(&message).unwrap();
+            let bytes = sent_bytes(&sent);
+            assert!(bytes <= MAX_BYTES, "{wide}: {bytes}");
+            for number in 1..=10 {
+                let start: String = long.chars().take(40).collect();
+                let heading = format!("\n{number}. PR {number}: {start}");
+                assert!(sent.text.contains(&heading), "{wide}: {number}");
+            }
+            for part in ["Needs: 2 approvals", "Who can approve: @", " more\n"] {
+                assert!(sent.text.matches(part).count() >= 10, "{wide}: {part}");
+            }
+            assert_eq!(sent.html.matches("<at ").count(), sent.mentions.len());
+
+            // One that fits keeps all its details.
+            message.pulls.truncate(1);
+            let one = render_in(&message, &ROOMS[0]).unwrap();
+            assert!(sent_bytes(&one) <= MAX_BYTES, "{wide}");
+            assert_eq!(render(&message), Ok(one));
+        }
+    }
+
+    #[test]
+    fn a_message_too_long_even_when_shortened_is_refused() {
+        let slug = format!("acme/{}", "shop".repeat(1000));
+        let mut message = sample();
+        message.repository = slug.clone();
+        message.pulls = (1..=10)
+            .map(|number| PullRequest {
+                url: format!("https://github.com/{slug}/pull/{number}"),
+                ..numbered(number, None)
+            })
+            .collect();
+        let refused = render(&message).unwrap_err();
+        assert!(
+            matches!(refused, Refused::TooLong(bytes) if bytes > MAX_BYTES),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("ask for fewer pull requests"));
     }
 
     #[test]
@@ -1404,7 +1553,7 @@ mod tests {
              | a | b |\n|---|---|\n| table_cell | 1 |\n\n> quoted_text\n\n\
              - Third\n- Fourth\n\n## Tests\n\nRan them.";
         assert_eq!(
-            points(description),
+            points(description, &ROOMS[0]),
             ["Keeps the cart (docs), ＠team", "Adds a timer", "Third"]
         );
         // A diff or a log pasted without a fence ends the part it is in.
@@ -1412,8 +1561,9 @@ mod tests {
             "diff --git a/x b/x\n@@ -1 +1 @@\n- old_line\n+ new_line",
             "2026-12-30T10:00:00Z started\n\nlog_line",
         ] {
-            assert_eq!(points(&format!("Keeps it.\n\n{output}")), ["Keeps it."]);
-            assert_eq!(points(output), Vec::<String>::new());
+            let kept = format!("Keeps it.\n\n{output}");
+            assert_eq!(points(&kept, &ROOMS[0]), ["Keeps it."]);
+            assert_eq!(points(output, &ROOMS[0]), Vec::<String>::new());
         }
     }
 
@@ -1447,7 +1597,7 @@ mod tests {
                 from,
                 not_last_pusher,
             };
-            needs.words().unwrap()
+            needs.words(&ROOMS[0]).unwrap()
         };
         assert_eq!(
             needs(Some(2), Approver::Anyone, false),

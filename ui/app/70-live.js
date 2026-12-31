@@ -791,6 +791,10 @@ function applyEvent(msg) {
   else if (msg.type === "ops") Promise.resolve(liveOps()).catch((err) => toast(err.message, "error"));
   else if (msg.type === "lessons") settingRead("lessons", loadLessonsPulls);
   else if (msg.type === "deps") settingRead("deps", loadDepsPulls);
+  else if (msg.type === "approval-messages" && typeof loadApprovalMessages === "function") {
+    settingRead("approval-messages", loadApprovalMessages);
+    if (typeof loadSettingsHistory === "function") settingRead("history", loadSettingsHistory);
+  }
   else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));
   else if (msg.type === "invites") settingRead("invites", loadInvites);
   else if (msg.type === "factory") onFactoryEvent(msg);

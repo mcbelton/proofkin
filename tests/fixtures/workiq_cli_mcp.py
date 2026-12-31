@@ -466,6 +466,8 @@ def owner_change(state, name, arguments):
     if path == "/me/sendMail" or in_a_channel(path):
         if os.path.exists(os.path.join(STATE_DIR, "no-answer")):
             os._exit(1)
+        if os.path.exists(os.path.join(STATE_DIR, "unclear")):
+            return {}
         if os.path.exists(os.path.join(STATE_DIR, "refuse")):
             return entity(403, {"error": {
                 "code": "Forbidden", "message": "Blocked by the tenant's Work IQ MCP policy."}})

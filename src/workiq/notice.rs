@@ -178,7 +178,8 @@ fn mail(address: &str, subject: &str, kind: &str, content: &str) -> Change {
 /// `client`: a mail of `html` to `address`, the account's own, and to no one else. It never
 /// goes where notices do, as a Teams chat can have other members. It is one call, audited with
 /// purpose `approval-message` and counted against the profile's budgets, and is never sent
-/// again. An error says why it wasn't sent, or that it may have been.
+/// again. An error says why it wasn't sent, or that it may have been, as when the answer
+/// doesn't clearly say that it was.
 pub(crate) async fn send_approval_test(
     client: &Client,
     address: &str,
@@ -202,7 +203,7 @@ pub(crate) async fn send_approval_test(
         .call_tool_in(&context, &change.tool, change.arguments())
         .await
     {
-        Ok(sent) => Answer::failed(&change.tool, &sent, own).map_or(Ok(()), Err),
+        Ok(sent) => Answer::mailed(&change.tool, &sent, own),
         Err(error) => Err(Answer::of_error(&error, own)),
     }
 }

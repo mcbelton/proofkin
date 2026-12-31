@@ -30,6 +30,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::agent::{Agent, Event, Network, PeerInfo};
+use crate::approval_messages::settings::ApprovalMessages;
 use crate::audit::{AuditLog, MergeHoldFrom, Outcome};
 use crate::keep_awake::{SleepWarnings, Snapshot};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
@@ -2522,6 +2523,8 @@ async fn start_inner(
         // on open pages.
         let mut peer_settings = tokio::time::interval(Duration::from_secs(1));
         peer_settings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let approval_file = ApprovalMessages::path(&pump.info.profile);
+        let mut approval_seen = standin_versions::stamp(&approval_file);
         loop {
             let event = tokio::select! {
                 event = events.recv() => event,
@@ -2547,12 +2550,22 @@ async fn start_inner(
                     // It may wait for the peers' lock. On a runtime thread, that would hold up
                     // the timers and requests of everyone else, such as a state read's limit.
                     let s = pump.clone();
+                    let file = approval_file.clone();
                     let looked = tokio::task::spawn_blocking(move || {
                         s.publish_peers(true);
                         s.refresh_ui_hosts();
+                        standin_versions::stamp(&file)
                     });
-                    if let Err(error) = looked.await {
-                        eprintln!("could not look for changed peer settings: {error}");
+                    match looked.await {
+                        // Saved in a page, by a restore or by the CLI (#4783).
+                        Ok(now) if now != approval_seen => {
+                            approval_seen = now;
+                            pump.send(json!({ "type": "approval-messages" }));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            eprintln!("could not look for changed peer settings: {error}");
+                        }
                     }
                     continue;
                 }

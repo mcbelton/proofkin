@@ -383,7 +383,8 @@ pub enum Answer {
 
 impl Answer {
     /// The answer in `result`, whose status is its own or, as Work IQ wraps Microsoft Graph's,
-    /// its first result's. Only a status or a message ID says that it was posted.
+    /// its first result's. Only a status of success, or a message ID when there is no status,
+    /// says that it was posted.
     fn of(result: &ToolResult) -> Self {
         if let Some(failed) = Self::failed(CREATE_TOOL, result, CHANNELS_OWN) {
             return failed;
@@ -394,6 +395,9 @@ impl Answer {
         match status_of(result) {
             Some(202) => Self::NoAnswer {
                 why: "Work IQ took it (202) without saying that it was posted".to_owned(),
+            },
+            Some(status) if !succeeded(status) => Self::NoAnswer {
+                why: format!("Work IQ answered {status}, which doesn't say that it was posted"),
             },
             None if message_id.is_none() => Self::NoAnswer {
                 why: "Work IQ's answer has neither a status nor the message's ID".to_owned(),
@@ -418,6 +422,22 @@ impl Answer {
         Some(Self::of_error(&error.into(), own))
     }
 
+    /// Whether `result` says that `tool` sent a mail: only a status of success does, such as the
+    /// 202 Microsoft Graph gives one. An error is the answer it is instead.
+    pub(super) fn mailed(tool: &str, result: &ToolResult, own: &str) -> Result<(), Self> {
+        if let Some(failed) = Self::failed(tool, result, own) {
+            return Err(failed);
+        }
+        let why = match status_of(result) {
+            Some(status) if succeeded(status) => return Ok(()),
+            Some(status) => {
+                format!("Work IQ answered {status}, which doesn't say that it was sent")
+            }
+            None => "Work IQ's answer has no status that says that it was sent".to_owned(),
+        };
+        Err(Self::NoAnswer { why })
+    }
+
     /// The answer a failed call gave. Unless Work IQ clearly said no, the message may have been
     /// posted. `own` names what else than the tenant's policy can refuse it.
     pub(super) fn of_error(error: &anyhow::Error, own: &str) -> Self {
@@ -438,7 +458,14 @@ impl Answer {
                 status == 408 || status >= 500
             }
             WorkIqErrorKind::Transport | WorkIqErrorKind::Protocol => true,
-            _ => matches!(failure.class, Class::Transient | Class::UncertainChange),
+            // No such method, or not with these arguments: nothing ran.
+            WorkIqErrorKind::Rpc(-32601 | -32602) => false,
+            _ => match failure.class {
+                Class::Transient | Class::UncertainChange => true,
+                // Only words, such as "Internal error" or "Request timed out".
+                Class::Tool => !failure.eula_not_accepted(),
+                _ => false,
+            },
         };
         if failure.class == Class::OverBudget {
             Self::NotSent { why, fix }
@@ -567,6 +594,11 @@ fn status_of(result: &ToolResult) -> Option<u16> {
         number(answer.pointer("/results/0/statusCode"))
             .map(|status| u16::try_from(status).unwrap_or(u16::MAX))
     })
+}
+
+/// Whether `status` says that the call did what it was for.
+fn succeeded(status: u16) -> bool {
+    (200..300).contains(&status)
 }
 
 fn checked(result: ToolResult) -> Result<ToolResult> {
@@ -891,7 +923,8 @@ mod tests {
     }
 
     /// Only what clearly says so counts as posted or refused: a server error, a timeout, a
-    /// broken reply and a 202 leave it open.
+    /// broken reply, a failure told only in words, a 202 and a status that is neither a success
+    /// nor an error leave it open.
     #[test]
     fn a_channel_post_is_posted_or_refused_only_when_work_iq_clearly_says_so() {
         let answered = |answer: Value| {
@@ -930,6 +963,10 @@ mod tests {
             graph(408, json!({})),
             graph(503, json!({})),
             answered(json!({ "message": "ok" })),
+            graph(302, json!({})),
+            graph(302, json!({ "id": "1", "webUrl": link })),
+            graph(100, json!({ "id": "1" })),
+            answered(json!({ "statusCode": 304, "id": "1" })),
         ] {
             assert!(matches!(unclear, Answer::NoAnswer { .. }), "{unclear:?}");
         }
@@ -942,13 +979,73 @@ mod tests {
             (WorkIqErrorKind::Protocol, Class::Tool),
             (WorkIqErrorKind::Tool, Class::Transient),
             (WorkIqErrorKind::Transport, Class::UncertainChange),
+            (WorkIqErrorKind::Rpc(-32001), Class::Tool),
+            (WorkIqErrorKind::Rpc(-32603), Class::Tool),
+            (WorkIqErrorKind::Tool, Class::Tool),
         ] {
             let answer = failed(kind.clone(), class);
             assert!(matches!(answer, Answer::NoAnswer { .. }), "{kind:?}");
         }
+        // Work IQ said no, or never ran it.
+        for (kind, class) in [
+            (WorkIqErrorKind::Rpc(-32601), Class::Tool),
+            (WorkIqErrorKind::Rpc(-32602), Class::Tool),
+            (WorkIqErrorKind::Tool, Class::DeniedByPolicy),
+            (WorkIqErrorKind::Tool, Class::Consent),
+            (WorkIqErrorKind::Tool, Class::Billing),
+            (WorkIqErrorKind::Tool, Class::SignInAgain),
+            (WorkIqErrorKind::Rpc(-32000), Class::Throttled(None)),
+        ] {
+            let answer = failed(kind.clone(), class.clone());
+            let refused = matches!(answer, Answer::Refused { .. });
+            assert!(refused, "{kind:?}, {class:?}");
+        }
+        let eula = WorkIqError::new(
+            WorkIqErrorKind::Tool,
+            Class::Tool,
+            "You must accept the EULA first",
+            Default::default(),
+        );
+        let eula = Answer::of_error(&eula.into(), CHANNELS_OWN);
+        assert!(matches!(eula, Answer::Refused { .. }), "{eula:?}");
         assert!(matches!(
             failed(WorkIqErrorKind::Budget, Class::OverBudget),
             Answer::NotSent { .. }
         ));
+    }
+
+    /// A mail counts as sent only with a status of success, as the 202 Microsoft Graph gives
+    /// one: an empty reply, one without a status and any other status leave it open.
+    #[test]
+    fn a_mail_is_sent_only_when_work_iq_clearly_says_so() {
+        let mailed = |answer: Option<Value>| {
+            let result = ToolResult {
+                content: Vec::new(),
+                structured_content: answer,
+                is_error: false,
+                ids: Default::default(),
+            };
+            Answer::mailed("do_action", &result, "your mailbox's own settings")
+        };
+        let graph = |status: u16| Some(json!({ "results": [{ "statusCode": status }] }));
+        for sent in [graph(202), graph(200), Some(json!({ "statusCode": 204 }))] {
+            assert_eq!(mailed(sent.clone()), Ok(()), "{sent:?}");
+        }
+        for unclear in [
+            None,
+            Some(json!({})),
+            Some(json!({ "message": "ok" })),
+            Some(json!({ "results": [] })),
+            graph(100),
+            graph(302),
+            graph(503),
+        ] {
+            let answer = mailed(unclear.clone());
+            assert!(
+                matches!(answer, Err(Answer::NoAnswer { .. })),
+                "{unclear:?}: {answer:?}"
+            );
+        }
+        assert!(matches!(mailed(graph(403)), Err(Answer::Refused { .. })));
     }
 }

@@ -4,12 +4,12 @@
 // tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs), the settings history's
 // (ui/settings-history.js) and an API that records each request and answers as the agent would.
 //
-//   node tests/approval_messages.test.cjs <rows|dialog|confirms|history|test-message|channel-check>
+//   node tests/approval_messages.test.cjs <rows|dialog|confirms|history|live|test-message|channel-check>
 //
 // rows:          each repository shows its state, where each value comes from and what limits it;
 //   the card says it loads, that a read failed (keeping its rows, with Try again), that there is no
 //   repository, and why nothing can be changed here; Turn off and each value's own Reset apply at
-//   once, and a refusal shows in the row.
+//   once, and a refusal shows in the row, as a lost answer does until the list is read again.
 // dialog:        the channel is chosen from the owner's teams or typed, a list that fails is said
 //   with Try again, a late list or preview is dropped, the preview is plain text and follows what
 //   is typed, and Save sends only what changed, keeping what was typed when it is refused.
@@ -18,7 +18,9 @@
 //   can read the channel, opens on Cancel, and is saved only with exactly what was agreed to;
 //   turning either off doesn't ask.
 // history:       a row shows its own repository's last change with History…, whose Restore asks as
-//   Save does and then reads the row again.
+//   Save does, may take as long as Save, and then reads the row again, also once its answer is lost.
+// live:          a change made elsewhere is read again, with its history, only while Settings uses
+//   them, and keeps the focus.
 // test-message:  Send a test to me sends what is typed, saves nothing, and says what came of it.
 // channel-check: Check a channel… shows what it will post and posts it only once Post is pressed.
 "use strict";
@@ -29,7 +31,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, mount, mountSettings, newEvent } = require("./fake-page.cjs");
 const { loadApp, slice } = require("./app-loader.cjs");
 
-const PARTS = ["rows", "dialog", "confirms", "history", "test-message", "channel-check"];
+const PARTS = ["rows", "dialog", "confirms", "history", "live", "test-message", "channel-check"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: approval_messages.test.cjs <${PARTS.join("|")}>`);
 
@@ -301,6 +303,28 @@ async function rowsCases() {
   assert.deepEqual(sent().map((r) => r.body), [
     { repo: API, channel: null }, { repo: API, mention_channel: null }, { repo: API, on: null },
   ]);
+
+  // A change whose answer was lost says so until the list, read again at once, shows whether it
+  // was saved. A refusal outlasts a read.
+  const alert = () => row(API).querySelector('[role="alert"]');
+  for (const lost of [{ unanswered: true }, { late: true }]) {
+    await show(repository(API, { on: true, channel: RELEASES }));
+    const again = later();
+    answers.set("PUT /api/approval-messages", refuse("No answer came", lost));
+    answers.set("GET /api/approval-messages", again.answer);
+    await fire(button(API, "off"), "click");
+    await tick();
+    assert.equal(words(alert()), "No answer came");
+    again.give(list([repository(API, { on: false, channel: RELEASES })]));
+    await tick();
+    assert.match(words(row(API)), /Off: nothing is sent/);
+    assert.equal(alert(), null);
+  }
+  await show(repository(API, { on: true, channel: RELEASES }));
+  answers.set("PUT /api/approval-messages", refuse(needed));
+  await fire(button(API, "reset-channel"), "click");
+  await sandbox.loadApprovalMessages();
+  assert.equal(words(alert()), needed);
 
   // Where nothing can be changed, the card says why once, and has no buttons.
   answers.set("GET /api/approval-messages", list([repository(WEB), repository(API)], { can_change: false, why_not: "Only on the owner's machine" }));
@@ -581,8 +605,54 @@ async function historyCases() {
   assert.deepEqual(sent(RESTORE).at(-1).body, { ...asked, agreed: agree });
   assert.match(words(row(WEB)), /On, in Payments\/Releases/);
   assert.equal(words(row(WEB).querySelector(".settings-history-when")), "On or off restored by you at 10:30 · CLI");
+
+  // The agent checks the channel first, which can take longer than 15 s. A restore whose answer
+  // was lost may have been saved, so the row is read again.
+  assert.equal(sandbox.requestLimit("/api/settings/history/restore"), 10 * 60 * 1000);
+  answers.set(RESTORE, refuse("No answer came", { unanswered: true }));
+  answers.set("GET /api/approval-messages", list([repository(WEB, { on: false, channel: RELEASES })]));
+  restore();
+  await tick();
+  assert.equal(words($("#settings-history-error")), "No answer came");
+  assert.match(words(row(WEB)), /Off: nothing is sent/);
   await fire($("#settings-history-close"), "click");
   assert.equal(document.activeElement, opener());
+}
+
+// ---------- live ----------
+async function liveCases() {
+  const CARD = "GET /api/approval-messages";
+  const HISTORY = "GET /api/settings/history";
+  // The part of ui/settings.js that says which reads the page made, and which it uses now.
+  const settingsPage = { reads: new Map(), used: true };
+  Object.assign(sandbox, {
+    settingsPage,
+    settingsDefer: () => !settingsPage.used,
+    settingsRead: (key) => {
+      const read = { "approval-messages": "loadApprovalMessages", history: "loadSettingsHistory" }[key];
+      settingsPage.reads.set(key, true);
+      return sandbox[read]();
+    },
+  });
+  answers.set(HISTORY, { keep: 20, settings: [] });
+  await show(repository(WEB, { on: true, channel: RELEASES }));
+  for (const key of ["approval-messages", "history"]) settingsPage.reads.set(key, true);
+  button(WEB, "edit").focus();
+  requests.length = 0;
+
+  answers.set(CARD, list([repository(WEB, { channel: RELEASES })]));
+  sandbox.applyEvent({ type: "approval-messages" });
+  await tick();
+  assert.match(words(row(WEB)), /Off: nothing is sent/);
+  assert.equal(document.activeElement, button(WEB, "edit"));
+  assert.deepEqual([sent(CARD).length, sent(HISTORY).length], [1, 1]);
+
+  // While Settings doesn't use them, nothing is read.
+  settingsPage.used = false;
+  requests.length = 0;
+  sandbox.applyEvent({ type: "approval-messages" });
+  await tick();
+  assert.deepEqual(requests, []);
 }
 
 // ---------- test-message ----------
@@ -755,7 +825,7 @@ async function channelCheckCases() {
 }
 
 const CASES = {
-  rows: rowsCases, dialog: dialogCases, confirms: confirmsCases, history: historyCases,
+  rows: rowsCases, dialog: dialogCases, confirms: confirmsCases, history: historyCases, live: liveCases,
   "test-message": testMessageCases, "channel-check": channelCheckCases,
 };
 CASES[part]().then(() => console.log(`ok: ${part}`), (err) => {
