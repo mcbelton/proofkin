@@ -14,7 +14,7 @@
     {
       "id": "RELEASE-REVIEW-TAG-4743",
       "area": "evidence",
-      "claim": "A release that its tag's workflow had published becomes a draft as soon as that workflow's failure stands. Turning releases off and on then starts the next patch version, which replaces it, but not after a cancelled workflow.",
+      "claim": "A release that its tag's workflow had published becomes a draft as soon as that workflow's failure stands. Turning releases off and on then leaves it a draft whose note names the next patch version, and starts that version, which replaces it, but not after a cancelled workflow.",
       "tests": [
         "lib::repo_lessons::release_flow::a_release_whose_tags_workflow_failed_after_it_was_published_is_a_draft_while_it_is_fixed",
         "lib::repo_lessons::release_flow::turning_releases_off_and_on_replaces_a_tag_whose_workflow_failed_but_not_a_cancelled_one"
@@ -23,9 +23,10 @@
     {
       "id": "RELEASE-REVIEW-OWNER-4743",
       "area": "evidence",
-      "claim": "The permission to release a protected repository is confirmed right before each re-run, issue and branch update of a repair. Only its owner's own shell or web UI session pauses or resumes such a release, and a resume with an empty body is no error. An issue that someone else opened isn't taken for the one whose answer got lost.",
+      "claim": "The permission to release a protected repository is confirmed right before each re-run, issue, branch update and draft of a repair, and at each look at a version bump while its release is paused, whose plan then doesn't merge it. Only its owner's own shell or web UI session pauses or resumes such a release, and a resume with an empty body is no error. An issue that someone else opened isn't taken for the one whose answer got lost.",
       "tests": [
         "lib::repo_lessons::release_flow::each_repair_of_a_protected_release_is_confirmed_right_before_its_write",
+        "lib::repo_lessons::release_flow::a_renamed_repository_or_another_under_its_name_does_not_inherit_the_permission",
         "lib::repo_lessons::release_flow::an_issue_of_someone_else_isnt_the_one_whose_answer_got_lost",
         "ui::only_its_owner_pauses_and_resumes_a_protected_repositorys_release"
       ]
@@ -33,9 +34,10 @@
     {
       "id": "RELEASE-REVIEW-DEPLOY-4743",
       "area": "evidence",
-      "claim": "A version that failed its check goes back even if a later check passes, and going back never replaces another version installed meanwhile. A release isn't looked at before the running version is noted as up, which a deployed version that can't read its release never is, and its check asks the web UI at the loopback address it listens on. No release is deployed under a sign-in service that an older Proofkin started, which can't go back from a version that doesn't start.",
+      "claim": "A version that failed its check goes back even if a later check passes, as does one whose starts failed and that starts after all before the last version is back, and going back never replaces another version installed meanwhile. A release isn't looked at before the running version is noted as up, which a deployed version that can't read its release never is, and its check asks the web UI at the loopback address it listens on. No release is deployed under a sign-in service that an older Proofkin started, which can't go back from a version that doesn't start.",
       "tests": [
         "lib::repo_lessons::release_flow::deploy::a_version_that_failed_its_check_goes_back_even_if_a_later_check_passes",
+        "lib::repo_lessons::release_flow::deploy::a_version_that_starts_after_its_failed_starts_couldnt_go_back_still_goes_back",
         "lib::ui::release_flow::no_look_starts_before_this_version_is_noted_as_up",
         "lib::ui::release_flow::a_deployed_version_that_cant_read_its_release_isnt_noted_as_up",
         "lib::ui::release_flow::the_check_reaches_a_web_ui_on_another_loopback_address",

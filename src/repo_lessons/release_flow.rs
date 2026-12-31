@@ -375,6 +375,43 @@ impl State {
         self.abandoned = false;
     }
 
+    /// Whether the bump's plan may be at work, which signs off, opens and merges its pull request
+    /// by the store alone, also while the release is paused. So each look checks for it that
+    /// GitHub still answers with the repository its owner allowed.
+    fn bumping(&self) -> bool {
+        match self.stage {
+            Stage::Bump => !self.drafting,
+            stage => stage == Stage::Merge,
+        }
+    }
+
+    /// Takes in what [`Gate::confirm`] said of a paused release's bump. A clear refusal stops it
+    /// and a right answer lets it go on: neither ends a pause. GitHub not answering is an error.
+    fn reconfirmed(&mut self, confirmed: Result<()>) -> Result<()> {
+        match confirmed {
+            Ok(()) => {
+                if self.stopped {
+                    self.hold = None;
+                    self.held_ms = None;
+                    self.stopped = false;
+                }
+                Ok(())
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<Refused>()
+                    .is_some_and(|refusal| !refusal.unanswered) =>
+            {
+                let why = crate::redact::redact(&format!("{error:#}")).0;
+                self.hold = Some(format!("{why}. {}", self.done()));
+                self.held_ms.get_or_insert_with(now_ms);
+                self.stopped = true;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Its owner took back the permission to release `slug`: says so, and what was already
     /// done, unless no release is under way.
     pub(super) fn stop(&mut self, slug: &str) {
@@ -395,13 +432,25 @@ impl State {
     }
 
     /// Whether turning the flow off and on again starts another release: its bump ended
-    /// unmerged, or was held before it had a plan, or its tag's workflow failed and nothing is to
-    /// fix that. One that only its owner stopped goes on.
+    /// unmerged, or was held before it had a plan. One that only its owner stopped goes on.
     pub(super) fn starts_over(&self) -> bool {
         let undrafted = self.hold.is_some() && self.plan.is_none();
-        self.abandoned
-            || self.failed_tag().is_some()
-            || (undrafted && (self.drafting || !self.stopped))
+        self.abandoned || (undrafted && (self.drafting || !self.stopped))
+    }
+
+    /// Turning the flow off and on again makes a release whose tag's workflow failed, with nothing
+    /// to fix that, give way to the next version: whether it does. It keeps its publication until
+    /// a look has left its release a draft that names that version.
+    pub(super) fn gives_way(&mut self) -> bool {
+        let Some(what) = self.failed_tag().map(str::to_owned) else {
+            return false;
+        };
+        self.pauses.failed_jobs_rerun = false;
+        self.pauses.repair.fix_is_in(self.stage, what);
+        self.hold = None;
+        self.held_ms = None;
+        self.stopped = false;
+        true
     }
 
     /// The same release as `other`, whatever its hold says.
@@ -761,7 +810,18 @@ async fn look(
         && stopped.pauses.stop_the_flow()
         && !stopped.pauses.runs_check_again(stopped.stage)
     {
-        return repairs.watch(stopped).await;
+        if !stopped.bumping() {
+            return repairs.watch(stopped).await;
+        }
+        let mut state = stopped.clone();
+        state.reconfirmed(gate.confirm(github, &repo.slug).await)?;
+        if state != *stopped {
+            save(&repairs, &gate, &settings, &before, &state, false)?;
+        }
+        if state.stopped {
+            return Ok(());
+        }
+        return repairs.watch(&state).await;
     }
     let mut state = before.clone().unwrap_or_else(State::waiting_for_trigger);
     // A write whose checkpoint wasn't kept was never made.
@@ -773,17 +833,16 @@ async fn look(
         before = Some(reserved.clone());
         Ok(())
     };
-    // The bump's plan signs off, opens and merges its pull request by the store alone, so each
-    // look checks for it that GitHub still answers with the repository its owner allowed.
-    let bumping = match state.stage {
-        Stage::Bump => !state.drafting,
-        stage => stage == Stage::Merge,
-    };
+    let bumping = state.bumping();
     let confirmed = if bumping {
         gate.confirm(github, &repo.slug).await
     } else {
         Ok(())
     };
+    if bumping && confirmed.is_ok() {
+        // Also when this look pauses it for a fix.
+        state.stopped = false;
+    }
     let result = match state.stage {
         _ if confirmed.is_err() => confirmed,
         Stage::Trigger | Stage::Deployed => {

@@ -349,6 +349,12 @@ impl Change {
                 let changed = *old != settings;
                 let mut abandoned = None;
                 if settings.enabled
+                    && !old.enabled
+                    && let Some(flow) = &mut store.release_flow
+                    && flow.gives_way()
+                {
+                    // The next look finishes its draft, then starts the version after it.
+                } else if settings.enabled
                     && (!old.enabled || old.trigger != settings.trigger)
                     && store.release_flow.as_ref().is_none_or(|s| {
                         // Only its fix, or a confirmed resume, ends that pause.

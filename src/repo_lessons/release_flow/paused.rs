@@ -179,7 +179,7 @@ impl State {
     pub(super) fn status(&self) -> Status {
         if self.pauses.by_hand.is_some() {
             Status::PausedByHand
-        } else if self.setup.is_some() {
+        } else if self.setup.is_some() || self.stopped {
             Status::NeedsYou
         } else if self.pauses.for_fix.is_some() {
             Status::PausedForFix
@@ -285,20 +285,13 @@ impl State {
     }
 
     /// The state that waits for the next release's trigger. Giving up the last release doesn't
-    /// end its owner's pause, and the next one takes the place of one whose tag's workflow failed.
-    /// Else it still takes the place of what that one replaced, unless that one was published: its
-    /// tag's workflow passed.
+    /// end its owner's pause. The next one still takes the place of what that one replaced, unless
+    /// that one was published: its tag's workflow passed.
     pub(in crate::repo_lessons) fn replacing(old: Option<&State>) -> Self {
         let mut next = Self::waiting_for_trigger();
         if let Some(old) = old {
             next.pauses.by_hand = old.pauses.by_hand.clone();
-            if let Some(what) = old.failed_tag() {
-                next.pauses.replaces.clone_from(&old.version);
-                next.pauses.replaced = Some(Replaced {
-                    what: what.to_owned(),
-                    tried: old.pauses.tried.clone(),
-                });
-            } else if !old.published() {
+            if !old.published() {
                 next.pauses.replaces = old.pauses.replaces.clone();
                 next.pauses.replaced = old.pauses.replaced.clone();
             }

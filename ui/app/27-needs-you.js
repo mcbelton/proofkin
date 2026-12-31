@@ -436,8 +436,10 @@ function releaseNamed(r) {
 
 /** Release `r`'s status in the closed set (ui/app/12-status.js), or null while it goes on. */
 function releaseStatus(r) {
-  if (r.paused_by_hand || r.paused_for_fix) return "paused";
+  if (r.paused_by_hand) return "paused";
+  // One being fixed is held too while the boss can't sign in to GitHub or may not release it.
   if (r.hold || r.status === "needs_you") return "needs_you";
+  if (r.paused_for_fix) return "paused";
   return r.check_again ? "waiting" : null;
 }
 

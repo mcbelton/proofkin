@@ -131,6 +131,15 @@ const sections = {
     says("Paused by hand by mona", "it still waits for you to resume it", "Paused: being fixed", "What failed: windows failed");
     assert.deepEqual(controls(), ["resume"]);
 
+    // The boss can't see on GitHub that the fix is in: that needs you, unless you paused it.
+    const signIn = { hold: "sign in to GitHub again", held_ms: 7000 };
+    show({ ...forFix, ...signIn, status: "needs_you" });
+    assert.equal(chip(), "Needs you");
+    says("Paused: being fixed", "On hold: sign in to GitHub again");
+    assert.equal(needsYou().length, 1);
+    show({ ...bothWays, ...signIn });
+    assert.equal(chip(), "Paused");
+
     const tried = ["Ran the failed jobs again", "Pull request #88", "Pull request #90"];
     show(held("checks", "windows failed after two repairs", {
       repairs: 2, tried, pause_refused: null, resume_refused: going.resume_refused,

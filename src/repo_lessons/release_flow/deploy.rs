@@ -58,15 +58,14 @@ impl State {
     }
 
     /// The boss runs the release. Unless that passes its check, it goes back. Once it failed that,
-    /// a later pass doesn't keep it: the boss was only too busy to go back yet.
+    /// or to start, a later pass doesn't keep it: the boss only couldn't go back yet.
     async fn check(&mut self, ctx: &Repairs<'_>, wanted: Version) -> Result<()> {
         let trying = deploys::trying(ctx.profile)?.filter(|trying| trying.version == wanted);
-        let known = deploys::failed(ctx.profile, wanted)?
-            .filter(|failed| trying.is_some() && failed.kind == Kind::Check);
-        let why = if let Some(failed) = known {
-            failed.why
+        let known = deploys::failed(ctx.profile, wanted)?.filter(|_| trying.is_some());
+        let (kind, why) = if let Some(failed) = known {
+            (failed.kind, failed.why)
         } else if let Err(error) = ctx.boss.check(ctx.repo).await {
-            format!("{error:#}")
+            (Kind::Check, format!("{error:#}"))
         } else {
             if deploys::confirmed(ctx.profile, wanted)? {
                 ctx.audit(self, &format!("v{wanted} passed its check after all"));
@@ -77,8 +76,8 @@ impl State {
         let Some(before) = trying.map(|trying| trying.before) else {
             bail!("v{wanted} runs, but failed its check: {why}");
         };
-        let what = format!("v{wanted} failed its check: {why}");
-        if deploys::fail(ctx.profile, wanted, Kind::Check, &why)? {
+        let what = format!("v{wanted} {}: {why}", kind.how());
+        if deploys::fail(ctx.profile, wanted, kind, &why)? {
             ctx.audit(self, &format!("{what}. The boss goes back to v{before}"));
         }
         ctx.boss
@@ -312,6 +311,23 @@ mod tests {
         looks(&p, &repo, &fake, 3).await;
         assert_eq!(fake.called(OPENS), 1);
         assert_eq!(audited(&p, "The boss goes on with v1.2.3"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_version_that_starts_after_its_failed_starts_couldnt_go_back_still_goes_back() {
+        let (_root, p, repo, mut fake) = didnt_start("exit code: 101").await;
+        // Going back failed, so it is still being tried, and its next start worked.
+        fake.running = Some("1.2.4");
+        looks(&p, &repo, &fake, 1).await;
+        assert_eq!(fake.called("go back 1.2.4 to 1.2.3"), 1);
+        assert_eq!(card(&p)["stage"], "restart");
+        assert!(hold(&p, &repo).contains("v1.2.4 didn't start: exit code: 101"));
+        assert!(deploys::refuse(&p, v("1.2.4")).is_err());
+        fake.running = None;
+        looks(&p, &repo, &fake, 2).await;
+        assert_eq!(fake.called(OPENS), 1);
+        assert!(hold(&p, &repo).contains("goes on with v1.2.3"));
+        assert_eq!(deploys::trying(&p).unwrap(), None);
     }
 
     #[tokio::test]

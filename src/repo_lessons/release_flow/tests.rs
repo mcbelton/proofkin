@@ -3185,8 +3185,12 @@ async fn a_release_whose_tags_workflow_failed_after_it_was_published_is_a_draft_
 #[tokio::test]
 async fn turning_releases_off_and_on_replaces_a_tag_whose_workflow_failed_but_not_a_cancelled_one()
 {
-    for ended in ["failure", "cancelled"] {
+    for (ended, drafted) in [("failure", false), ("failure", true), ("cancelled", false)] {
         let (_root, p, repo, fake) = failed_tag().await;
+        if drafted {
+            let built = json!({"id":70, "tag_name":"v1.2.4", "draft":true, "body":"By CI"});
+            fake.remote.lock().unwrap().unfinished.insert(70, built);
+        }
         p.set_fix_main_first(false).unwrap();
         looks(&p, &repo, &fake, 1).await;
         fake.ends(200, ended);
@@ -3194,12 +3198,21 @@ async fn turning_releases_off_and_on_replaces_a_tag_whose_workflow_failed_but_no
         assert_eq!(card(&p)["status"], "needs_you");
         switch(&p, &repo, false);
         switch(&p, &repo, true);
+        assert_eq!(card(&p)["stage"], "publish");
+        assert_eq!(card(&p)["version"], "1.2.4");
         if ended == "cancelled" {
-            assert_eq!(card(&p)["stage"], "publish");
-            assert_eq!(card(&p)["version"], "1.2.4");
             continue;
         }
-        assert_eq!(card(&p)["stage"], "trigger");
+        assert_eq!(card(&p)["status"], "running");
+        looks(&p, &repo, &fake, 1).await;
+        let unfinished = fake.remote.lock().unwrap().unfinished.clone();
+        assert_eq!(unfinished.len(), 1, "{unfinished:?}");
+        let release = unfinished.values().next().unwrap();
+        assert_eq!(release["draft"], true);
+        let body = release["body"].as_str().unwrap();
+        assert!(body.contains("v1.2.5 takes its place"), "{body}");
+        assert_eq!(body.ends_with("By CI"), drafted, "{body}");
+        assert_eq!(card(&p)["stage"], "bump");
         // The fake accepts only a bump from 1.2.4 to 1.2.5.
         let fake = fake.next();
         reach(&p, &repo, &fake, Stage::Publish).await;
@@ -3612,6 +3625,41 @@ async fn each_repair_of_a_protected_release_is_confirmed_right_before_its_write(
     looks(&p, &repo, &fake, 1).await;
     assert_eq!(fake.called("POST issues"), 2);
     confirmed(&fake, "POST issues");
+
+    // Its tag's workflow failed: a release that made is a draft at once, and gets a note once the
+    // next version takes its place. Without one, a draft with that note is made.
+    for published in [true, false] {
+        let (_root, p, repo) = protected_fixture();
+        p.set_fix_main_first(true).unwrap();
+        let fake = Fake {
+            unreleased: true,
+            ..protected_fake()
+        };
+        reach(&p, &repo, &fake, Stage::Publish).await;
+        fake.starts_on_tag(200, Some("failure"));
+        if published {
+            let built = json!({"id":70, "tag_name":"v1.2.4", "draft":false, "body":"By CI"});
+            fake.remote.lock().unwrap().unfinished.insert(70, built);
+        }
+        looks(&p, &repo, &fake, 1).await;
+        confirmed(&fake, TAG_RERUN);
+        fake.ends(200, "failure");
+        looks(&p, &repo, &fake, 1).await;
+        let edit = "PATCH releases/70";
+        assert_eq!(fake.called(edit), usize::from(published));
+        if published {
+            confirmed(&fake, edit);
+        }
+        fake.closes(90, "completed");
+        looks(&p, &repo, &fake, 2).await;
+        let (noted, times) = if published {
+            (edit, 2)
+        } else {
+            ("POST releases", 1)
+        };
+        assert_eq!(fake.called(noted), times);
+        confirmed(&fake, noted);
+    }
 }
 
 /// Its permission was written into the profile's file, not given by its owner.
@@ -3798,6 +3846,59 @@ async fn a_renamed_repository_or_another_under_its_name_does_not_inherit_the_per
             assert!(held(&p).is_empty());
             may_bump(&p, &repo.host, PROTECTED).unwrap();
             assert_eq!(fake.called(step), 1);
+        }
+    }
+
+    // A pause doesn't stop its plan, so a look at a paused one asks GitHub too, and keeps the pause.
+    for (stage, for_fix, by_hand) in [
+        (Stage::Bump, false, true),
+        (Stage::Merge, true, false),
+        (Stage::Merge, false, true),
+        (Stage::Merge, true, true),
+    ] {
+        for answer in [answers[0], answers[1], |_| role(7, PROTECTED, false)] {
+            let (_root, p, repo) = protected_fixture();
+            let mut fake = Fake {
+                merged: false,
+                ..protected_fake()
+            };
+            reach(&p, &repo, &fake, stage).await;
+            if for_fix {
+                being_fixed(&p, &repo);
+            }
+            if by_hand {
+                pause_now(&p, &repo);
+            }
+            let shown = card(&p);
+            // GitHub not answering is no reason to stop it.
+            fake.role = Some(|_| json!({}));
+            assert!(tick(&p, &repo, &fake, &fake).await.is_err());
+            may_bump(&p, &repo.host, PROTECTED).unwrap();
+            assert_eq!(card(&p), shown);
+            let read_pull = fake.called("pulls/17");
+            fake.role = Some(answer);
+            looks(&p, &repo, &fake, 2).await;
+            let why = may_bump(&p, &repo.host, PROTECTED).unwrap_err().to_string();
+            assert!(why.contains("are protected: "), "{why}");
+            let refused = card(&p);
+            assert_eq!(refused["hold"], why);
+            for pause in ["paused_by_hand", "paused_for_fix"] {
+                assert_eq!(refused[pause], shown[pause]);
+            }
+            let status = if by_hand {
+                "paused_by_hand"
+            } else {
+                "needs_you"
+            };
+            assert_eq!(refused["status"], status);
+            fake.role = Some(|_| json!({}));
+            assert!(tick(&p, &repo, &fake, &fake).await.is_err());
+            assert!(may_bump(&p, &repo.host, PROTECTED).is_err());
+            assert_eq!(fake.called("pulls/17"), read_pull, "it may be another's");
+            fake.role = None;
+            looks(&p, &repo, &fake, 1).await;
+            may_bump(&p, &repo.host, PROTECTED).unwrap();
+            assert_eq!(card(&p), shown);
         }
     }
 

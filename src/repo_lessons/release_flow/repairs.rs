@@ -51,7 +51,8 @@ pub(super) struct Repair {
     /// The fix is on main, and the release looks for the commit to go on with.
     #[serde(skip_serializing_if = "Option::is_none")]
     finds_commit: Option<FindsCommit>,
-    /// The fix of the tag's workflow is on main, and the next version is to take this one's place.
+    /// The fix of the tag's workflow is on main, or its owner turned automatic releases off and on
+    /// after it failed, and the next version is to take this one's place.
     #[serde(skip_serializing_if = "Option::is_none")]
     gives_way: Option<GivesWay>,
     /// The hold is about the tag's workflow, so looks go on: they write nothing twice.

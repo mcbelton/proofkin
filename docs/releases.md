@@ -165,7 +165,8 @@ user, such as a step's checks, a local MCP server or another agent, isn't kept o
   tagging, publishing and deploying. The bump never joins GitHub's own merge queue, which would
   merge it even after you took the permission back: where the branch needs that queue, merge the
   bump yourself. A resumed bump plan is checked too, and its sign-offs are always yours. Each time
-  the boss looks at a bump under way, and right before each tag and each publication, it also
+  the boss looks at a bump under way, also one of a paused release, and right before each tag
+  and each publication, it also
   asks GitHub again for the repository's id and name, and for the account's role, and checks that
   the profile still uses the account the release began with. If the account
   lost its role before the tag, the release waits and looks again by itself. If a check refuses
@@ -415,9 +416,10 @@ off, as for [the bump's checks](#when-the-bumps-checks-fail), and when:
 - the workflow was cancelled or didn't finish within 90 minutes, or the boss can't read it.
   Re-run it on GitHub. The release goes on by itself once it passes.
 
-If you turn automatic releases off and back on after the workflow failed, the boss starts over
-with the next patch version, which takes this one's place. After a cancelled one, it still waits
-for that workflow.
+If you turn automatic releases off and back on after the workflow failed, the next patch version
+takes this one's place in the same way: the boss first leaves the unfinished release a draft with
+its note, then starts that version without waiting for the trigger. After a cancelled one, it
+still waits for that workflow.
 
 ## Deploy
 
@@ -448,7 +450,8 @@ Going back installs the last version from the same release source, with the same
 installation. If another version was installed meanwhile, that one stays. If going back fails,
 for example because a mirror no longer has that version, the release says so in **Needs you** or
 the service's log does: install that version yourself. Without the service, the process that
-installed the release tries again until it works.
+installed the release tries again until it works. If the failed version starts after all
+meanwhile, the boss itself goes back once it is idle.
 
 The failed version isn't installed again on this machine, also after a restart: not by the
 release, **Install new releases when idle**, another agent's request or `proofkin --upgrade`.
@@ -521,7 +524,7 @@ A release that doesn't go on says why:
 
 | Card | What it says |
 | --- | --- |
-| **Paused**, with **Paused: being fixed** | What failed, the issue, plan or pull request that fixes it, with a link, what the release waits for and what was tried. It isn't in **Needs you**, unless the boss can't sign in to GitHub. |
+| **Paused**, with **Paused: being fixed** | What failed, the issue, plan or pull request that fixes it, with a link, what the release waits for and what was tried. It isn't in **Needs you**, unless the boss can't sign in to GitHub or a [protected repository](#releasing-a-protected-repository)'s check refuses: the card then says **Needs you** instead of **Paused**. |
 | **Paused**, with **Paused by hand** | Who paused it, from where and when. A release can be paused both ways: the card then says both. |
 | **Needs you** | The hold reason, including when the boss can't sign in to GitHub, and what was tried. Its **Needs you** item opens the card. |
 | **Waiting** | Its failed check must run again: you resumed it without its fix, or the fix is in but changed no commit. |
