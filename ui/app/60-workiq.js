@@ -94,7 +94,9 @@ function renderWorkiq() {
       button("sign-in", "Sign in…", openWorkiqSignIn, "primary")];
   } else {
     nodes = [el("p", { class: "small", text: `Signed in: ${w.line}` }), workiqCliPath(w), workiqUsage(w.usage), workiqChanges(w), workiqNotices(w),
-      el("div", { class: "workiq-actions" }, check(), button("budget", "Budget…", openWorkiqBudget),
+      el("div", { class: "workiq-actions" }, check(),
+        button("channel-check", "Check a channel…", openWorkiqChannel),
+        button("budget", "Budget…", openWorkiqBudget),
         button("sign-out", "Sign out", signOutWorkiq, "danger"))];
   }
   box.replaceChildren(...nodes.flat().filter(Boolean));
@@ -307,6 +309,125 @@ async function submitWorkiqBudget(e) {
   } finally {
     if (dialog.open && focusLost()) button.focus();
   }
+}
+
+/** The check of a Teams channel (#4783) the dialog shows: `shown` is the message looked up and not
+ * posted yet, `asks` counts the lookups, so that an answer for an earlier channel is dropped,
+ * and `opening` tells one opening of the dialog from the next. */
+function workiqChannel() {
+  return (workiqChannel.state ??= { shown: null, asks: 0, opening: 0 });
+}
+
+function openWorkiqChannel() {
+  prepareDialog("#workiq-channel-dialog");
+  workiqChannel().opening += 1;
+  $("#workiq-channel-name").value = "";
+  $("#workiq-channel-name").readOnly = false;
+  workiqChannelEdited();
+  $("#workiq-channel-dialog").showModal();
+  $("#workiq-channel-name").focus();
+}
+
+function workiqChannelClosed() {
+  const check = workiqChannel();
+  check.opening += 1;
+  check.asks += 1;
+  check.shown = null;
+  focusWorkiq("channel-check");
+}
+
+/** Back to the first step: another channel's message isn't the one shown. */
+function workiqChannelEdited() {
+  workiqChannel().asks += 1;
+  $("#workiq-channel-error").textContent = "";
+  $("#workiq-channel-said").textContent = "";
+  $("#workiq-channel-said").className = "small workiq-channel-said";
+  $("#workiq-channel-name").removeAttribute("aria-invalid");
+  $("#workiq-channel-cancel").textContent = "Cancel";
+  drawWorkiqChannel(null);
+}
+
+/** Shows message `shown` with its Post, or, with none, the lookup's button. */
+function drawWorkiqChannel(shown) {
+  workiqChannel().shown = shown;
+  $("#workiq-channel-shown").hidden = !shown;
+  $("#workiq-channel-post").hidden = !shown;
+  $("#workiq-channel-show").hidden = Boolean(shown);
+  if (!shown) return;
+  $("#workiq-channel-where").textContent = `In ${shown.team}/${shown.channel}, as ${shown.account}, once. Everyone who can read the channel sees it. It mentions nobody, and stays there until you delete it in Teams.`;
+  $("#workiq-channel-text").textContent = shown.text;
+  $("#workiq-channel-unknown").textContent = `Not known yet: ${shown.unknown}`;
+}
+
+/** Looks the channel up and shows exactly what would be posted there. It posts nothing. */
+async function showWorkiqChannel(e) {
+  e.preventDefault();
+  const button = $("#workiq-channel-show");
+  const check = workiqChannel();
+  // Enter in the field once the message shows never posts it.
+  if (buttonBusy(button) || check.shown) return;
+  const field = $("#workiq-channel-name");
+  const error = $("#workiq-channel-error");
+  workiqChannelEdited();
+  const channel = field.value.trim();
+  const refuse = (text) => {
+    error.textContent = text;
+    field.setAttribute("aria-invalid", "true");
+    field.focus();
+  };
+  if (!channel) {
+    refuse("Channel: give its team and its name, such as Payments/Releases, or its ID.");
+    return;
+  }
+  const ask = check.asks;
+  try {
+    const shown = await busyButton(button, "Looking it up…", () =>
+      api("/api/workiq/channel-check", { method: "POST", body: JSON.stringify({ channel }) }));
+    if (ask !== check.asks) return;
+    drawWorkiqChannel(shown);
+    $("#workiq-channel-shown-h").focus();
+  } catch (err) {
+    if (ask === check.asks) refuse(err.message);
+  }
+}
+
+/** Posts the message shown, once, and says what Work IQ answered. However it ends, it isn't
+ * posted again from here: the channel is looked up anew. */
+async function postWorkiqChannel() {
+  const button = $("#workiq-channel-post");
+  const check = workiqChannel();
+  const { shown, opening } = check;
+  if (!shown || buttonBusy(button)) return;
+  const field = $("#workiq-channel-name");
+  $("#workiq-channel-error").textContent = "";
+  // The channel stays as it is until the answer: an edit would hide what is being posted.
+  field.readOnly = true;
+  let said = "";
+  let posted = false;
+  try {
+    const report = await busyButton(button, "Posting…", () =>
+      api("/api/workiq/channel-check/post", { method: "POST", body: JSON.stringify({ marker: shown.marker }) }));
+    said = report.line;
+    posted = report.result === "posted";
+  } catch (err) {
+    said = err.message;
+    if (err.unanswered || err.late) {
+      said = `${err.message} It isn't known whether the message was posted: look for ${shown.marker} in ${shown.team}/${shown.channel} before you check the channel again.`;
+    }
+  }
+  if (opening === check.opening) {
+    field.readOnly = false;
+    drawWorkiqChannel(null);
+    // What came of it isn't an error of the form, so Close asks about no change.
+    $("#workiq-channel-said").textContent = said;
+    $("#workiq-channel-said").className = `small workiq-channel-said${posted ? "" : " warn-text"}`;
+    $("#workiq-channel-cancel").textContent = "Close";
+    $("#workiq-channel-cancel").focus();
+  } else {
+    toast(said, posted ? "" : "error");
+  }
+  // Its calls count against today's budget.
+  await loadWorkiq().catch((err) => toast(err.message, "error"));
 }
 
 /** Signs this agent out of Work IQ once confirmed, saying what that stops and what stays. */

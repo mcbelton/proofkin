@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MESSAGES-API-4783",
+      "area": "integrations",
+      "claim": "The web UI's API lists each repository's messages to code owners with their values, origins, limits and whether they are sent, and changes, resets and restores a value. Turning them on, or choosing another channel while they are on, first checks through Work IQ, as the owner's command, that the owner's account is signed in, finds the channel, is a member of it and that it isn't archived, and saves the channel with its IDs. A change or a restore with which messages reach more (they are on, go to another channel while on, or mention the whole one) changes nothing until it comes with exactly what the owner agreed to: where and as whom they are posted, with a warning when people outside the organization can read the channel, also after a sign-in through the Work IQ CLI, which doesn't say the organization, or that they may when it can't be told; what changed since is asked anew. A refusal or an invalid value says why and changes neither the settings nor their history; turning them off and a reset need no Work IQ. Only the owner in a page at this machine changes them, restores them, sends a test or lists the account's teams and channels: a request without the page's access token, a page opened through another address and a digital worker are refused, a settings file in the repository isn't read, and Proofkin's MCP server has no tool for them. Tested with the Work IQ fakes: whether a real channel lets a message through is known only once one is posted.",
+      "tests": [
+        "ui::messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_this_machine",
+        "ui::messages_to_code_owners_are_on_only_in_a_channel_the_account_may_post_in",
+        "ui::messages_to_code_owners_reach_more_only_once_the_owner_agreed_to_what_that_does",
+        "ui::an_invalid_value_for_messages_to_code_owners_changes_nothing",
+        "ui::messages_to_code_owners_are_turned_off_reset_and_restored_with_the_same_checks",
+        "ui::the_accounts_teams_and_channels_are_listed_for_messages_to_code_owners",
+        "connect::other_agents_hand_work_to_peers_over_mcp_and_a2a"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-TEST-4783",
+      "area": "integrations",
+      "claim": "The preview of a repository's messages to code owners shows a made-up message with values that aren't saved yet and sends nothing. The test message is one mail of it to the owner's own address and no one else, also with values that aren't saved, through the audited Work IQ client with the purpose approval-message and within the profile's Work IQ budget. Without a channel nothing is sent. It says when Work IQ refused it, when the budget is used up and when no answer says whether it was sent, and is never sent again. Tested with the Work IQ fakes only.",
+      "tests": [
+        "ui::a_test_of_messages_to_code_owners_goes_to_the_owner_only_and_nowhere_without_a_channel",
+        "ui::a_test_of_messages_to_code_owners_says_how_it_ended_and_is_never_sent_again",
+        "lib::approval_messages::message::a_mail_names_whom_the_message_would_mention_without_mentioning_them"
+      ]
+    }
+  ]
+}

@@ -8,6 +8,7 @@ pub mod account_proof;
 pub mod add_ci;
 pub mod agent;
 pub mod approval_bound;
+pub mod approval_messages;
 pub mod attachments;
 pub mod audit;
 pub mod audit_export;

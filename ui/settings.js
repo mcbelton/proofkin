@@ -13,7 +13,7 @@ const SETTINGS_SECTIONS = [
   { id: "peers", name: "Peers and allowlist", reads: ["invites", "history"] },
   { id: "folders", name: "Shared folders and checks", reads: ["plans"] },
   { id: "models", name: "Models and providers", reads: ["draft-defaults"] },
-  { id: "github", name: "GitHub and the tracker", reads: ["plans", "merge-freeze", "lessons", "deps", "accounts", "inbox-repos", "branches"] },
+  { id: "github", name: "GitHub and the tracker", reads: ["plans", "merge-freeze", "lessons", "deps", "accounts", "inbox-repos", "branches", "approval-messages", "history"] },
   { id: "workiq", name: "Work IQ and notices", reads: [] },
   { id: "inbox", name: "Inbox", reads: ["handlers", "inbox-assigned", "standing", "history"] },
   { id: "standin", name: "Stand-in", reads: ["standin", "standin-log", "history"] },
@@ -241,6 +241,17 @@ const SETTINGS = [
     },
   },
   {
+    id: "approval-messages", section: "github", name: "Ask code owners for approval",
+    what: "For each repository, whether a Teams channel gets messages that ask a pull request's code owners for their approval, which channel, and whether they mention the whole channel. Off by default.",
+    words: "merging codeowners approve approval review teams channel message mention notify test preview work iq 4783",
+    value: ({ approvalMessages: messages }) => {
+      if (!messages?.info) return messages?.error ? "Couldn't be read" : null;
+      const on = messages.info.repos.filter((r) => r.on).map((r) => r.repo);
+      return on.length ? `On for ${on.join(", ")}` : "Off";
+    },
+    modified: ({ approvalMessages: messages }) => originsModified(messages.info.repos.flatMap((r) => Object.values(r.origins))),
+  },
+  {
     id: "release-auto", section: "github", name: "Automatic releases",
     what: "Choose when the boss starts a version bump for each linked GitHub repository. Off by default. Turning it off stops polling and automatic sign-off, not a running plan; a protected repository's release also stops before its next write.",
     words: "trigger merged items set milestone P0 P1 urgent schedule workflow checks protected repository permission 4742",
@@ -265,7 +276,7 @@ const SETTINGS = [
   {
     id: "workiq", section: "workiq", name: "Work IQ",
     what: "The Microsoft 365 account for answers in chat and work context for plans, its daily budget, changes and where sign-off notices go.",
-    words: "microsoft 365 m365 budget notices mail teams sign-off changes",
+    words: "microsoft 365 m365 budget notices mail teams sign-off changes check channel post",
     value: ({ workiq }) => {
       if (!workiq) return null;
       if (workiq.not_used) return "Not used";
@@ -434,8 +445,10 @@ function githubEventsValue(r) {
 /// stand-in's section takes the message it shows after it (#3801, standinFollow).
 function settingsRoute(hash) {
   const card = /^#?settings\/([\w-]+)\/([\w-]+)$/.exec(hash ?? "");
-  if (card && SETTINGS.some((s) => s.section === card[1] && s.id === card[2])) {
-    return { open: true, section: card[1], setting: card[2] };
+  // #settings/merging/… names a card about merging, which is in the GitHub section.
+  const of = card?.[1] === "merging" ? "github" : card?.[1];
+  if (card && SETTINGS.some((s) => s.section === of && s.id === card[2])) {
+    return { open: true, section: of, setting: card[2] };
   }
   const peer = /^#?settings\/peers\/([a-z0-9]+)$/i.exec(hash ?? "");
   if (peer) return { open: true, section: "peers", peer: peer[1] };
@@ -493,6 +506,7 @@ function settingsSnapshot() {
     checkOrigins: read(() => checksOrigins),
     github: read(() => github),
     releases: read(() => state.releases),
+    approvalMessages: read(() => approvalMessages),
     repoSettings: read(() => repoSettings),
     tracker: read(() => tracker),
     workiq: read(() => workiq),
@@ -542,7 +556,7 @@ function settingsUses(key) {
   if (!settingsPage.route.open) return false;
   if ((key === "inbox-repos" || key === "branches") && $("#github").closest("[hidden]")) return false;
   const modified = $("#settings-modified")?.checked;
-  if (modified && (key === "plans" || key === "handlers")) return true;
+  if (modified && ["plans", "handlers", "approval-messages"].includes(key)) return true;
   const searching = Boolean($("#settings-search").value.trim() || modified);
   return SETTINGS_SECTIONS.some((s) => s.reads.includes(key) && listShows($(`#settings-${s.id}`), searching));
 }
@@ -648,6 +662,7 @@ function settingsShow() {
   if (ready && modifiedOnly) {
     settingsRead("plans");
     settingsRead("handlers");
+    settingsRead("approval-messages");
   }
   const modified = new Set(modifiedOnly ? settingsModified() : []);
   const found = new Set(settingsFind(query).filter((id) => !modifiedOnly || modified.has(id)));

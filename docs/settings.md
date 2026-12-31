@@ -42,6 +42,18 @@ Which value wins when two settings disagree is stated by each setting, as before
 specific scope for a preference, the most restrictive for a safety limit
 ([the Settings guidelines](ux-guidelines.md#settings)).
 
+**Settings › Merging › Ask code owners for approval**
+([#4783](https://github.com/mcbelton/proofkin/issues/4783), part 1) follows these rules for
+each repository, by host, owner and name: *Ask for approval* (on, off; default **Default:
+off**), its Teams channel (default none) and *Mention the whole channel* (on, off; default off).
+Each says where its value comes from, has its own **Reset** and is kept in the change history
+(`#settings/merging/approval-messages`). Turning it on, changing the channel while it is on, or
+mentioning the whole channel, asks first; turning it off, or a Reset, applies at once. The
+settings can also be read and changed with `proofkin repo notify`, and this version sends only a
+test message to you
+([details](pull-request-steps.md#asking-code-owners-for-approval-4783),
+[trust](trust.md#asking-code-owners-in-a-teams-channel)).
+
 ## Merges and sign-offs kept with the owner
 
 ([#4620](https://github.com/mcbelton/proofkin/issues/4620).) Besides the boss's own switches
@@ -72,10 +84,10 @@ More: [keep merges and sign-offs with the owner](plans.md#keep-merges-and-sign-o
 
 ## The change history
 
-Handler policies, stand-in settings and instructions (with each place's brief) and allowlists
-keep a history of their changes. Each entry reads like *Changed by you yesterday, 09:00 · web
-UI*: who changed it (you, a peer by its name, or Proofkin), when, and where from (web UI, CLI,
-peer or automatic).
+Handler policies, stand-in settings and instructions (with each place's brief), each repository's
+messages to code owners, and allowlists keep a history of their changes. Each entry reads like
+*Changed by you yesterday, 09:00 · web UI*: who changed it (you, a peer by its name, or
+Proofkin), when, and where from (web UI, CLI, peer or automatic).
 
 **History…** shows changes in words, not raw JSON
 ([#3790](https://github.com/mcbelton/proofkin/issues/3790)).
@@ -103,7 +115,8 @@ peer or automatic).
   listens there, and a peer's earlier name once another peer on the allowlist has it.
 - **A restore that gives more, or removes a peer, asks first:** earlier handler policies that
   let it do more (say `auto` where it now practices), another person's peer getting full access
-  again, and restoring a peer's addition, which removes it from the allowlist.
+  again, messages to code owners that would reach more again, and restoring a peer's addition,
+  which removes it from the allowlist.
 
 What the history records and shows is listed in
 [Trust, privacy and compliance](trust.md#settings-history-and-remote-access).

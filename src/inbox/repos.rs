@@ -146,7 +146,17 @@ pub struct ChannelRef {
 }
 
 impl ChannelRef {
-    fn validate(&self) -> Result<()> {
+    /// It without the spaces typed around its names and IDs.
+    pub(crate) fn trimmed(self) -> Self {
+        Self {
+            team: self.team.trim().to_owned(),
+            team_id: self.team_id.map(|id| id.trim().to_owned()),
+            channel: self.channel.trim().to_owned(),
+            channel_id: self.channel_id.map(|id| id.trim().to_owned()),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.channel.is_empty() && self.channel_id.is_none() {
             return Err(invalid(
                 "channels",
@@ -304,15 +314,7 @@ impl RepoSettings {
             });
         }
         if let Some(channels) = change.channels {
-            next.channels = channels
-                .into_iter()
-                .map(|channel| ChannelRef {
-                    team: channel.team.trim().to_owned(),
-                    team_id: channel.team_id.map(|id| id.trim().to_owned()),
-                    channel: channel.channel.trim().to_owned(),
-                    channel_id: channel.channel_id.map(|id| id.trim().to_owned()),
-                })
-                .collect();
+            next.channels = channels.into_iter().map(ChannelRef::trimmed).collect();
         }
         if let Some(keywords) = change.keywords {
             next.keywords = Vec::new();

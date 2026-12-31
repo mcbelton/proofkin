@@ -1677,7 +1677,7 @@ textarea { resize: vertical; }
 #worker-form > .worker-dialog-foot { flex: none; position: static; margin: 0; padding: 10px 20px 16px; border-top: 1px solid var(--border); }
 #worker-intro { margin: 0; }
 #worker-error:empty { display: none; }
-#worker-form .check { min-height: 24px; }
+:is(#worker-form, #approval-messages-form) .check { min-height: 24px; }
 #worker-providers, #worker-folders { gap: 2px; }
 .worker-dialog-cell { display: flex; flex-direction: column; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
 /* As the sign-ins' legend beside it, so the first checkboxes of both are in line. */
@@ -2032,9 +2032,9 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-channel-said:empty { display: none; }
 /* Inbox settings (#2564): its title and intro stay at the top, and its error and buttons at the
    bottom, on any window height; only the fields between them scroll, as New from an idea's. */
-#inbox-repo-dialog { overflow: hidden; }
-#inbox-repo-dialog[open] { display: flex; flex-direction: column; }
-#inbox-repo-form { flex: 1 1 auto; min-height: 0; padding: 0; gap: 0; }
+:is(#inbox-repo-dialog, #approval-messages-dialog) { overflow: hidden; }
+:is(#inbox-repo-dialog, #approval-messages-dialog)[open] { display: flex; flex-direction: column; }
+:is(#inbox-repo-form, #approval-messages-form) { flex: 1 1 auto; min-height: 0; padding: 0; gap: 0; }
 .inbox-repo-head {
   flex: none; display: flex; flex-direction: column; gap: 6px;
   padding: 20px 20px 12px; border-bottom: 1px solid var(--border);
@@ -2045,8 +2045,8 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
   display: flex; flex-direction: column; gap: 12px;
   scroll-padding-top: 16px; scroll-padding-bottom: 48px;
 }
-#inbox-repo-form > .inbox-repo-foot { flex: none; position: static; padding: 10px 20px 16px; }
-#inbox-repo-error { flex: 1 1 16rem; }
+:is(#inbox-repo-form, #approval-messages-form) > .inbox-repo-foot { flex: none; position: static; padding: 10px 20px 16px; }
+#inbox-repo-error, #approval-messages-error { flex: 1 1 16rem; }
 /* What the handlers did with a request (#2188), under its own buttons: its follows, then the
    runs, each proposal a card as Chat's actions are, its left edge in the colour of where it
    stands; a practice draft's grade, a change's edit and a follow's extension open under it. */
@@ -2930,6 +2930,27 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
 .repo-settings-name { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .repo-settings-now { flex: 1 1 16em; min-width: 0; overflow-wrap: anywhere; }
 .repo-settings-row .btn { margin-left: auto; }
+/* Ask code owners for approval (#4783): a repository's state, values and buttons on lines of
+   their own, and in its dialog the message as plain text. */
+.approval-messages { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.approval-messages > * { margin: 0; max-width: 100%; overflow-wrap: anywhere; }
+.approval-messages > ul { align-self: stretch; }
+.approval-row { flex-direction: column; align-items: stretch; gap: 6px; }
+.approval-row p { margin: 0; overflow-wrap: anywhere; }
+.approval-row .setting-origins > li > span { min-width: 0; overflow-wrap: anywhere; }
+.approval-said { display: flex; flex-direction: column; gap: 4px; padding-inline-start: 8px; border-inline-start: 3px solid var(--warn); }
+.approval-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.approval-actions .btn { margin-left: 0; }
+.approval-list-said { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.approval-list-said:empty, .workiq-channel-said:empty, #approval-messages-test-said:empty { display: none; }
+.approval-preview, .approval-test, .workiq-channel-shown { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
+.workiq-channel-shown[hidden] { display: none; }
+:is(.approval-preview, .approval-test, .workiq-channel-shown) :is(h3, p) { margin: 0; max-width: 100%; overflow-wrap: anywhere; }
+.message-preview {
+  align-self: stretch; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--surface-2); border-radius: var(--radius-sm);
+}
+.message-preview:empty { display: none; }
 #release-auto-repos form { flex: 1 1 100%; min-width: 0; }
 #release-auto-repos :is(input, select) { min-width: 0; max-width: 100%; }
 #release-auto-repos fieldset { gap: 10px; margin-bottom: 10px; }
@@ -3523,7 +3544,7 @@ a.btn { text-decoration: none; }
 .warn-text { color: var(--warn); }
 .btn.danger-fill { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
 .btn.danger-fill:hover { filter: brightness(.92); background: var(--danger); }
-.confirm-body { margin: 0; color: var(--muted); }
+.confirm-body { margin: 0; color: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
 /* The name typed to confirm a rare irreversible action with a wide reach (confirmDialog's typed). */
 .confirm-typed { display: grid; gap: 4px; margin-top: 12px; }
 .confirm-typed label { font-size: 13px; font-weight: 600; }

@@ -1423,12 +1423,8 @@ impl Workspace {
         if lower.contains("://") {
             return Some("shell commands may not access URLs".into());
         }
-        if owners_release_command(&lower) {
-            return Some(
-                "only a boss's owner may allow releases of a protected repository, or set or \
-                 clear a release's notes, not a model"
-                    .into(),
-            );
+        if let Some(why) = owners_command(&lower) {
+            return Some(why.into());
         }
         let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
         // Each word with where it starts in the text, a slice of it.
@@ -1771,40 +1767,103 @@ fn same_file(named: &str, file: &str) -> bool {
     }
 }
 
-/// Whether a command (in lower case) allows releases of a protected repository, or sets or
-/// clears the notes prepared for a release (#4742), which only the boss's owner may, in a
-/// terminal of their own. It must name the program too, so that
-/// a search or a commit message with the option's words still runs, and one with the whole
-/// command does too when it runs nothing else ([`only_quotes`]).
-/// [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan doesn't see. `bridge/index.mjs` has
-/// the same check.
-fn owners_release_command(lower: &str) -> bool {
+/// Why a command (in lower case) is refused that only the profile's owner may run, in a terminal
+/// of their own, or `None`: one that allows releases of a protected repository or sets or clears
+/// a release's notes (#4742), changes or tests the messages to code owners, or posts in a Teams
+/// channel to check it (#4783). It must name the program too, so that a search or a commit message
+/// with the command's words still runs, and one with the whole command does too when it runs
+/// nothing else ([`only_quotes`]). [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan
+/// doesn't see. `bridge/index.mjs` has the same check.
+fn owners_command(lower: &str) -> Option<&'static str> {
     if only_quotes(lower) {
-        return false;
+        return None;
     }
-    let said = lower.replace(['\'', '"', '`', '^', '\\'], "");
-    let words: Vec<&str> = said
-        .split(|c: char| c.is_whitespace() || ";|&()<>,={}".contains(c))
-        .filter(|w| !w.is_empty())
-        .collect();
+    let unquoted = |text: &str| text.replace(['\'', '"', '`', '^', '\\'], "");
+    let split = |c: char| c.is_whitespace() || ";|&()<>,={}".contains(c);
+    let said = unquoted(lower);
+    let words: Vec<&str> = said.split(split).filter(|w| !w.is_empty()).collect();
     let word = |wanted: &str| words.contains(&wanted);
-    let allows = said.contains("allow-protected") && word("auto");
-    let edits_notes = words
-        .windows(2)
-        .any(|pair| pair[0] == "notes" && matches!(pair[1], "set" | "clear"));
     // By its end: a path before the program's name lost its backslashes above.
     let program = |name: &str| {
         words
             .iter()
             .any(|w| w.strip_suffix(".exe").unwrap_or(w).ends_with(name))
     };
-    (allows || edits_notes)
-        && word("release")
-        && (program("proofkin") || (program("cargo") && word("run")))
+    if !program("proofkin") && !(program("cargo") && word("run")) {
+        return None;
+    }
+    if said.contains("allow-protected") && word("release") && word("auto") {
+        return Some(
+            "only a boss's owner may allow releases of a protected repository, not a model",
+        );
+    }
+    let edits_notes = words
+        .windows(2)
+        .any(|pair| pair[0] == "notes" && matches!(pair[1], "set" | "clear"));
+    if word("release") && edits_notes {
+        return Some("only a boss's owner may set or clear a release's notes, not a model");
+    }
+    let acts = || {
+        unquoted(&without_named(lower))
+            .split(split)
+            .any(|word| NOTIFY_ACTIONS.contains(&word))
+    };
+    if word("repo") && word("notify") && acts() {
+        return Some(
+            "only the profile's owner may change or test messages to code owners, not a model",
+        );
+    }
+    (word("check-writes") && word("--channel"))
+        .then_some("only the profile's owner may post in a Teams channel to check it, not a model")
+}
+
+/// What `proofkin repo notify` does beside showing the settings.
+const NOTIFY_ACTIONS: [&str; 5] = ["on", "set", "off", "reset", "test"];
+
+/// `lower`, a command in lower case, without each repository, project or profile it names that is
+/// called as one of [`NOTIFY_ACTIONS`] (`--repo on`, `--profile="test"`), so that the name isn't
+/// taken for the action. Only a value written out right after its option goes, and only in a
+/// command that can't start another, which could take the word from there (`xargs`, a loop, GNU
+/// parallel's `:::`), and has no escaped space or tab, which could make the option the end of
+/// another value.
+fn without_named(lower: &str) -> String {
+    let unsure = ["^", "\\ ", "\\\t", ":::"];
+    if !one_command(lower) || unsure.iter().any(|part| lower.contains(part)) {
+        return lower.to_owned();
+    }
+    let options = ["--repo", "--project", "--profile"];
+    let named = |value: &str| {
+        let bare = ['"', '\'']
+            .into_iter()
+            .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+            .unwrap_or(value);
+        NOTIFY_ACTIONS.contains(&bare)
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    // Whether the last word is an option still without its value.
+    let mut open = false;
+    for word in lower.split_ascii_whitespace() {
+        let value = word
+            .split_once('=')
+            .filter(|(option, _)| options.contains(option))
+            .map(|(_, value)| value);
+        if (open && named(word)) || value.is_some_and(named) {
+            open = false;
+            continue;
+        }
+        open = options.contains(&word);
+        kept.push(word);
+    }
+    kept.join(" ")
+}
+
+/// Whether no character in a command (in lower case) could start another one.
+fn one_command(lower: &str) -> bool {
+    !lower.contains([';', '|', '&', '`', '$', '(', ')', '<', '>', '\n', '\r'])
 }
 
 /// Whether a command (in lower case) is one search or one commit, which only names a command in
-/// its words: no character in it could start another one.
+/// its words.
 fn only_quotes(lower: &str) -> bool {
     let mut words = lower.split_whitespace();
     let program = words.next().map(|w| w.strip_suffix(".exe").unwrap_or(w));
@@ -1813,7 +1872,7 @@ fn only_quotes(lower: &str) -> bool {
         Some("git") => words.next() == Some("commit"),
         _ => false,
     };
-    quotes && !lower.contains([';', '|', '&', '`', '$', '(', ')', '<', '>', '\n', '\r'])
+    quotes && one_command(lower)
 }
 
 /// Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or
@@ -2418,6 +2477,73 @@ pub(crate) mod tests {
             "cd ~".to_owned(),
         ] {
             assert!(w.check_command(&bad).is_some(), "{bad} should be refused");
+        }
+    }
+
+    /// #4783: a model could unset the mark its shell carries and fake a terminal, so its command
+    /// that changes or tests the messages to code owners, or posts in a channel to check it, is
+    /// refused before it runs. One that shows the settings, searches or commits still runs.
+    #[test]
+    fn a_models_shell_cant_run_what_only_the_owner_may_about_messages_to_code_owners() {
+        let (_ws, _outside, w) = setup();
+        for ok in [
+            "proofkin repo notify --repo app --json",
+            "cargo run -- repo notify --help",
+            // A repository, project or profile may be called as an action is.
+            "proofkin repo notify --repo on --json",
+            "proofkin repo notify --repo app --profile test --json",
+            "proofkin repo notify --project=\"set\" --profile 'off'",
+            "cargo test --locked --test ui repo_notify_test_mails_the_owner_alone",
+            "rg -n \"proofkin repo notify on --repo\" docs",
+            "git commit -m \"docs: explain proofkin repo notify set\"",
+            "proofkin workiq check-writes --account a@contoso.com --mail",
+        ] {
+            assert_eq!(w.check_command(ok), None, "{ok} should run");
+        }
+        let messages = "change or test messages to code owners";
+        let channel = "post in a Teams channel to check it";
+        for (bad, why) in [
+            ("proofkin repo notify on --repo app --channel A/B", messages),
+            (
+                r"target\debug\proofkin.exe repo notify --repo app set --channel=A/B",
+                messages,
+            ),
+            (
+                "env -u PROOFKIN_MODEL_SHELL script -qc \"cargo run -- repo notify reset on\" x",
+                messages,
+            ),
+            ("PROOFKIN Repo 'not'ify off --repo app", messages),
+            ("rg x; proofkin repo notify test --repo app", messages),
+            ("proofkin repo notify --repo on on --profile test", messages),
+            (
+                "proofkin repo notify --repo app --profile \"\" on",
+                messages,
+            ),
+            ("proofkin repo notify --repo= on", messages),
+            (
+                r"proofkin repo notify --channel a/b\ --repo on --repo app",
+                messages,
+            ),
+            (
+                "proofkin repo notify --channel a/b\\\t--repo test --repo app",
+                messages,
+            ),
+            (
+                "echo --repo on | xargs -n1 proofkin repo notify --repo app",
+                messages,
+            ),
+            (
+                "parallel proofkin repo notify --repo app ::: --repo off",
+                messages,
+            ),
+            ("sh -c 'proofkin repo notify --repo test off'", messages),
+            (
+                "proofkin workiq check-writes --account a@contoso.com --channel=A/B",
+                channel,
+            ),
+        ] {
+            let refused = w.check_command(bad).unwrap_or_default();
+            assert!(refused.contains(why), "{bad}: {refused:?}");
         }
     }
 

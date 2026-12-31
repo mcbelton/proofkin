@@ -62,6 +62,7 @@
   <script src="/standin-setup.js?v={{version}}" defer></script>
   <script src="/inbox.js?v={{version}}" defer></script>
   <script src="/settings-history.js?v={{version}}" defer></script>
+  <script src="/approval-messages.js?v={{version}}" defer></script>
   <script src="/settings.js?v={{version}}" defer></script>
   <script src="/start.js?v={{version}}" defer></script>
   <!-- /bundled -->
@@ -1488,6 +1489,12 @@
             <p class="muted small" id="deps-repos-hint">Off by default, for each linked GitHub repository. On: every half hour the boss takes over each of its Dependabot and Renovate pull requests whose CI fails. Your model drafts a plan that redoes the update in a pull request of its own and fixes what it breaks, and that pull request supersedes the bot's. Those whose CI passes it merges as it merges its own, once their diff changes only the packages they name; one that changes more waits for you. A major version update waits for you: Take over… starts its plan now.</p>
             <ul class="merge-holds" id="deps-repos" aria-labelledby="deps-repos-h" aria-describedby="deps-repos-hint"></ul>
             <p class="form-error" id="deps-repos-error" role="alert"></p>
+          </section>
+          <section class="card setting" aria-labelledby="setting-approval-messages-h" data-setting="approval-messages">
+            <div class="card-head"><h3 id="setting-approval-messages-h">Ask code owners for approval</h3></div>
+            <div class="setting-about"></div>
+            <p class="muted small">No plan sends these messages yet: set them up here, and send a test to yourself. To see whether your organization lets Proofkin post in a channel, use Check a channel… on the Work IQ card.</p>
+            <div class="approval-messages" id="approval-messages"><p class="muted small">Loading…</p></div>
           </section>
           <section class="card setting" aria-labelledby="setting-release-auto-h" data-setting="release-auto">
             <div class="card-head"><h3 id="setting-release-auto-h">Automatic releases</h3></div>
@@ -4018,6 +4025,95 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="workiq-budget-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="workiq-budget-submit" data-icon="save">Save budget</button>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="workiq-channel-dialog" aria-labelledby="workiq-channel-h">
+  <template>
+    <form method="dialog" id="workiq-channel-form" novalidate>
+      <h2 id="workiq-channel-h">Check a Teams channel</h2>
+      <p class="muted small" id="workiq-channel-about">Finds out whether Proofkin can post in a channel you choose, by posting one message there. You see the message first, and nothing is posted until you press Post in the channel.</p>
+      <div class="field">
+        <label for="workiq-channel-name">Channel</label>
+        <input id="workiq-channel-name" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. Payments/Releases…" aria-describedby="workiq-channel-name-hint">
+        <span class="muted small" id="workiq-channel-name-hint">Its team and its name, as Teams shows them, with a / between, or the channel's ID.</span>
+      </div>
+      <section class="workiq-channel-shown" id="workiq-channel-shown" aria-labelledby="workiq-channel-shown-h" hidden>
+        <h3 id="workiq-channel-shown-h" tabindex="-1">What it will post</h3>
+        <p class="small" id="workiq-channel-where"></p>
+        <div class="message-preview small" id="workiq-channel-text"></div>
+        <p class="muted small" id="workiq-channel-unknown"></p>
+      </section>
+      <p class="small workiq-channel-said" id="workiq-channel-said" role="status"></p>
+      <p class="form-error" id="workiq-channel-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="workiq-channel-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="workiq-channel-show" data-icon="search">Show the message</button>
+        <button type="button" class="btn primary" id="workiq-channel-post" data-icon="send" hidden>Post in the channel</button>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="approval-messages-dialog" aria-labelledby="approval-messages-h">
+  <template>
+    <form id="approval-messages-form" novalidate>
+      <div class="inbox-repo-head">
+        <h2 id="approval-messages-h">Messages to the code owners</h2>
+        <p class="muted small">A message in a Teams channel that asks a pull request's code owners for their approval. Nothing changes until you press Save changes.</p>
+      </div>
+      <div class="inbox-repo-body" id="approval-messages-body">
+        <label class="check"><input type="checkbox" id="approval-messages-on" aria-describedby="approval-messages-on-hint"><span>Send messages for this repository</span></label>
+        <p class="muted small" id="approval-messages-on-hint">On: Proofkin may post them as you, in the channel below. Save first checks the channel, then shows you who can read it and asks. Off: nothing is sent.</p>
+        <fieldset class="field">
+          <legend>Teams channel</legend>
+          <label class="check"><input type="radio" name="approval-messages-way" id="approval-messages-way-pick" value="pick"><span>Choose from my teams</span></label>
+          <div class="inbox-repo-fields" id="approval-messages-pick-fields" hidden>
+            <p class="muted small" id="approval-messages-pick-hint"></p>
+            <div class="field" id="approval-messages-team-field" hidden>
+              <label for="approval-messages-team">Team</label>
+              <select id="approval-messages-team" aria-describedby="approval-messages-pick-hint"></select>
+            </div>
+            <div class="field" id="approval-messages-channel-field" hidden>
+              <label for="approval-messages-channel">Channel</label>
+              <select id="approval-messages-channel"></select>
+            </div>
+            <div class="approval-list-said" id="approval-messages-teams-said" role="status"></div>
+          </div>
+          <label class="check"><input type="radio" name="approval-messages-way" id="approval-messages-way-type" value="type"><span>Type it</span></label>
+          <div class="inbox-repo-fields" id="approval-messages-type-fields" hidden>
+            <div class="field">
+              <label for="approval-messages-type-team">Team</label>
+              <input id="approval-messages-type-team" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. Payments…">
+            </div>
+            <div class="field">
+              <label for="approval-messages-type-channel">Channel</label>
+              <input id="approval-messages-type-channel" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. Releases…" aria-describedby="approval-messages-type-hint">
+              <span class="muted small" id="approval-messages-type-hint">As Teams shows them, or the channel's ID (19:…), which needs no team. Both empty: no channel.</span>
+            </div>
+          </div>
+        </fieldset>
+        <label class="check"><input type="checkbox" id="approval-messages-mention" aria-describedby="approval-messages-mention-hint"><span>Mention the whole channel</span></label>
+        <p class="muted small" id="approval-messages-mention-hint">On: each message can notify everyone in the channel. Off: it mentions only the people who can approve.</p>
+        <section class="approval-preview" aria-labelledby="approval-messages-preview-h">
+          <h3 id="approval-messages-preview-h">Preview</h3>
+          <div class="message-preview small" id="approval-messages-preview"></div>
+          <p class="muted small" id="approval-messages-preview-note"></p>
+        </section>
+        <div class="approval-test">
+          <button type="button" class="btn small" id="approval-messages-test" data-icon="send" aria-describedby="approval-messages-test-hint">Send a test to me</button>
+          <p class="muted small" id="approval-messages-test-hint">Mails this example to your own Work IQ account, with what is chosen above. Nothing is posted in the channel, and nothing is saved.</p>
+          <p class="small" id="approval-messages-test-said" role="status"></p>
+        </div>
+      </div>
+      <div class="form-footer inbox-repo-foot">
+        <p class="form-error" id="approval-messages-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="approval-messages-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="approval-messages-save" data-icon="save">Save changes</button>
+        </div>
       </div>
     </form>
   </template>

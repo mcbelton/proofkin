@@ -13,7 +13,9 @@
 //!   upgrade and control grants, against what a new entry of its kind gets;
 //! - where a folder's checks that its pull request CI also runs go (see
 //!   [`crate::profile::ProfileConfig::plan_checks_origin`]): the folder's own, else inherited
-//!   from Where CI's checks run, whose own origin is against its default.
+//!   from Where CI's checks run, whose own origin is against its default;
+//! - each of a repository's settings for messages that ask code owners for approval (see
+//!   [`crate::approval_messages::settings::RepoMessages::origins`]), against its default.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

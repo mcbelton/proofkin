@@ -112,6 +112,9 @@ pub enum Purpose {
         run: Option<String>,
         step: Option<String>,
     },
+    /// A message that asks code owners for their approval, or its test to the owner (see
+    /// [`crate::approval_messages`]).
+    ApprovalMessage,
     /// The stand-in's calls (docs/stand-in.md): its reads, and its Teams status message. Its
     /// own daily budget counts them, not the profile's.
     StandIn,
@@ -136,6 +139,7 @@ impl Purpose {
             Purpose::PeopleSearch => PEOPLE_SEARCH,
             Purpose::Command => "command",
             Purpose::Notice { .. } => "notice",
+            Purpose::ApprovalMessage => "approval-message",
             Purpose::StandIn => STAND_IN,
             Purpose::Inbox => INBOX,
         }
@@ -209,7 +213,8 @@ pub struct Entry {
     pub ts_ms: i64,
     pub tool: String,
     /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `chat-ask`,
-    /// `chat-action`, `people-search`, `command`, `notice`, `stand-in` or `inbox`.
+    /// `chat-action`, `people-search`, `command`, `notice`, `approval-message`, `stand-in` or
+    /// `inbox`.
     pub purpose: String,
     /// The run a step (or a plan's sign-off notice) belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]

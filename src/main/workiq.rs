@@ -121,7 +121,16 @@ none of your own, expires by itself after 15 minutes, and is cleared once read b
 Every call is in workiq-audit.jsonl: the mail and the message count toward the profile's
 budgets (purpose notice), the status message toward the stand-in's own (purpose stand-in),
 the read-backs and clean-ups as your command. Exits with 1 unless every write was
-written, read back and cleaned up.")]
+written, read back and cleaned up.
+
+  proofkin workiq check-writes --account you@contoso.com --channel Payments/Releases --profile alice
+--channel checks one Teams channel of yours instead, on its own: whether your tenant's Work IQ
+policy lets a message through there, which only a real post shows. It first says exactly what
+it will post, where and as whom, and posts that one message only once you type yes. Then it
+says what Work IQ answered: posted, refused and why, or no clear answer (look in the channel;
+it doesn't try again). The message stays in the channel until you delete it. Only you can run
+it, at a terminal: never a model's step, a peer or an MCP tool. Its calls count toward the
+profile's budget (purpose command). Exits with 1 unless the message was posted.")]
     CheckWrites {
         /// The profile's Work IQ account, as a check that it is the one you mean.
         #[arg(long, value_name = "EMAIL")]
@@ -136,6 +145,14 @@ written, read back and cleaned up.")]
         /// Set and then clear your Teams status message.
         #[arg(long)]
         status: bool,
+        /// Post one message in this Teams channel, once you said yes to it: `TEAM/CHANNEL`, by
+        /// their names or IDs, or the channel's ID.
+        #[arg(
+            long,
+            value_name = "TEAM/CHANNEL",
+            conflicts_with_all = ["mail", "chat", "status"]
+        )]
+        channel: Option<String>,
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
@@ -150,6 +167,59 @@ pub(super) enum NoticeTarget {
     Off,
     Mail,
     Teams,
+}
+
+/// Refuses the check of a channel to anyone but the owner at this machine: to what a model
+/// runs, and without a terminal to show the message and ask on (a plan's step, a check, an MCP
+/// server).
+fn only_the_owner_at_a_terminal() -> Result<()> {
+    let refused = if proofkin::profile::run_by_a_model() {
+        "a model's step can't run this check"
+    } else if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        "there is no terminal to show you the message and ask on"
+    } else {
+        return Ok(());
+    };
+    bail!(
+        "nothing was posted: {refused}; only you may post in a channel to check it: run it \
+         yourself, in a terminal"
+    )
+}
+
+/// Shows the owner the one message the check posts in `channel`, posts it once they typed yes,
+/// and says what Work IQ answered. What it asks goes to stderr, so `json` stays alone on stdout.
+async fn check_channel(
+    profile: &Profile,
+    account: &proofkin::profile::WorkIqAccount,
+    channel: &str,
+    json: bool,
+) -> Result<()> {
+    use proofkin::workiq::channel_refusals;
+    use proofkin::workiq::write_check::ChannelCheck;
+    let client = proofkin::workiq::context::client_for_profile(profile)?;
+    let check = ChannelCheck::prepare(&client, channel, &account.upn).await?;
+    eprint!(
+        "{}Post it? Type yes to post it: ",
+        check.preview().describe()
+    );
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case("yes") {
+        bail!("nothing was posted");
+    }
+    let report = check.post(&client).await;
+    if let Err(e) = channel_refusals::keep(profile, account, &report) {
+        eprintln!("note: couldn't keep the answer for messages to code owners: {e:#}");
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.describe());
+    }
+    if !report.posted() {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 pub(super) async fn run_workiq(command: WorkiqCommand) -> Result<()> {
@@ -320,10 +390,14 @@ pub(super) async fn run_workiq(command: WorkiqCommand) -> Result<()> {
             mail,
             chat,
             status,
+            channel,
             json,
             profile,
         } => {
             use proofkin::workiq::write_check::WriteCheck;
+            if channel.is_some() {
+                only_the_owner_at_a_terminal()?;
+            }
             let profile = Profile::open(&profile.name)?;
             let (holder, signed_in) = profile.workiq_account()?;
             if holder.name != profile.name {
@@ -341,6 +415,9 @@ pub(super) async fn run_workiq(command: WorkiqCommand) -> Result<()> {
                     signed_in.upn,
                     account.trim()
                 );
+            }
+            if let Some(channel) = channel {
+                return check_channel(&profile, &signed_in, &channel, json).await;
             }
             let check = WriteCheck {
                 mail,

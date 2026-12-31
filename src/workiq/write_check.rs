@@ -17,20 +17,27 @@
 //! counts toward a budget as in production: the mail and the Teams message with purpose
 //! `notice` (the profile's budget), the status message's calls with purpose `stand-in` (the
 //! stand-in's own budget), and the other read-backs and clean-ups as the owner's command.
+//!
+//! [`ChannelCheck`] is the owner's own check of a Teams channel they choose (#4783): one
+//! message, posted once and only after the owner saw exactly what it is and said yes, then
+//! what Work IQ answered. Work IQ lists creating a message in a channel, but whether a
+//! tenant's policy lets it through shows only in a real post. Its calls are the owner's
+//! command, and count toward the profile's budget.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::audit::{CallContext, Purpose};
 use super::changes::{self, Change};
-use super::client::{Client, ToolResult};
+use super::client::{Class, Client, ToolResult, WorkIqError, WorkIqErrorKind};
 use super::document::number;
 use super::notice::{self, Notifier};
 use crate::profile::WorkIqNotices;
+use crate::standin::channels;
 use crate::standin::status::{self, PRESENCE, Wanted};
 
 /// What each write starts with; the run's marker follows it.
@@ -231,6 +238,344 @@ impl WriteCheck {
     }
 }
 
+/// What the check's message in a channel says, after [`TITLE`] and its marker. It has no
+/// character HTML gives a meaning.
+const CHANNEL_TEXT: &str = "this is only a check, which the person it is from runs by hand, that \
+                            Proofkin can post in this channel through Work IQ. There is nothing \
+                            to do, and it can be deleted.";
+/// What isn't known before the message is posted.
+const UNKNOWN_BEFORE: &str = "Whether your tenant's Work IQ policy lets it through. Work IQ lists \
+                              creating a message in a channel among what it can do, but by \
+                              default the policy allows no changes, and only a real post shows it.";
+const CREATE_TOOL: &str = "create_entity";
+/// What else than the tenant's policy can refuse a post in a channel.
+const CHANNELS_OWN: &str = "the channel's own settings";
+
+/// The message the owner's check posts in the channel they chose, exactly as it is posted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChannelPreview {
+    /// What the message holds, so the owner finds it.
+    pub marker: String,
+    /// The Work IQ account it is posted as.
+    pub account: String,
+    pub team: String,
+    pub team_id: String,
+    pub channel: String,
+    pub channel_id: String,
+    /// The message's words, and the Microsoft Graph body that holds them.
+    pub text: String,
+    pub body: Value,
+    /// What stays unknown until it is posted.
+    pub unknown: String,
+}
+
+impl ChannelPreview {
+    /// What will be posted, where and as whom, in words.
+    pub fn describe(&self) -> String {
+        format!(
+            "This posts one message in Microsoft Teams, once:\n\
+             \x20 where: {} / {} (team {}, channel {})\n\
+             \x20 as:    {}\n\
+             \x20 text:  {}\n\
+             Everyone who can read the channel sees it. It mentions nobody. The check leaves it \
+             there; delete it in Teams when you like.\n\
+             Not known yet: {}\n",
+            self.team,
+            self.channel,
+            self.team_id,
+            self.channel_id,
+            self.account,
+            self.text,
+            self.unknown
+        )
+    }
+}
+
+/// The owner's check of one Teams channel, looked up and ready to post. Posting uses it up, so
+/// what the owner said yes to is posted at most once.
+#[derive(Debug)]
+pub struct ChannelCheck {
+    preview: ChannelPreview,
+    change: Change,
+}
+
+impl ChannelCheck {
+    /// Looks up `channel` (`<team>/<channel>`, or a channel's ID) with `client`, the audited
+    /// client of `account`, among the teams the account is a member of. It posts nothing.
+    pub async fn prepare(client: &Client, channel: &str, account: &str) -> Result<Self> {
+        let found = channels::find(client, channel).await?;
+        let (Some(team_id), Some(channel_id)) = (found.team_id, found.channel_id) else {
+            bail!("Work IQ gave no ID for the channel");
+        };
+        let simple = uuid::Uuid::new_v4().simple().to_string();
+        let marker = format!("p2p-{}", &simple[..12]);
+        let text = format!("{TITLE} {marker}: {CHANNEL_TEXT}");
+        let body = json!({
+            "body": { "contentType": "html", "content": format!("<p>{text}</p>") },
+        });
+        let change = Change {
+            tool: CREATE_TOOL.to_owned(),
+            path: format!("{}/{channel_id}/messages", channels::channels_of(&team_id)),
+            body: Some(body.clone()),
+            if_match: None,
+        };
+        changes::check(&change).map_err(|rule| anyhow!("the change breaks a rule: {rule}"))?;
+        Ok(ChannelCheck {
+            preview: ChannelPreview {
+                marker,
+                account: account.to_owned(),
+                team: found.team,
+                team_id,
+                channel: found.channel,
+                channel_id,
+                text,
+                body,
+                unknown: UNKNOWN_BEFORE.to_owned(),
+            },
+            change,
+        })
+    }
+
+    pub fn preview(&self) -> &ChannelPreview {
+        &self.preview
+    }
+
+    /// Posts the message with `client`, once, whatever Work IQ answers. Only after the owner
+    /// saw the [preview](Self::preview) and said yes.
+    pub async fn post(self, client: &Client) -> ChannelReport {
+        let context = CallContext::command();
+        let arguments = self.change.arguments();
+        let (answer, failure) = match client.call_tool_in(&context, CREATE_TOOL, arguments).await {
+            Ok(result) => (Answer::of(&result), failure_in(CREATE_TOOL, &result)),
+            Err(error) => (
+                Answer::of_error(&error, CHANNELS_OWN),
+                error.downcast::<WorkIqError>().ok(),
+            ),
+        };
+        let by_policy = failure.is_some_and(|failure| failure.class == Class::DeniedByPolicy);
+        ChannelReport {
+            channel_id: self.preview.channel_id,
+            denied: by_policy && matches!(answer, Answer::Refused { .. }),
+            marker: self.preview.marker,
+            account: self.preview.account,
+            team: self.preview.team,
+            channel: self.preview.channel,
+            unknown: answer.unknown().to_owned(),
+            answer,
+        }
+    }
+}
+
+/// What Work IQ answered to the check's one post.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "result", rename_all = "kebab-case")]
+pub enum Answer {
+    /// Posted, with the message's ID and link when Work IQ gave them.
+    Posted {
+        message_id: Option<String>,
+        link: Option<String>,
+    },
+    /// Work IQ said no: why, what changes that, and who can (`you`, `admin` or `support`).
+    Refused {
+        why: String,
+        who: String,
+        fix: String,
+    },
+    /// No answer that says whether the message was posted.
+    NoAnswer { why: String },
+    /// Proofkin didn't send it: the profile's budget is used up.
+    NotSent { why: String, fix: String },
+}
+
+impl Answer {
+    /// The answer in `result`, whose status is its own or, as Work IQ wraps Microsoft Graph's,
+    /// its first result's. Only a status of success, or a message ID when there is no status,
+    /// says that it was posted.
+    fn of(result: &ToolResult) -> Self {
+        if let Some(failed) = Self::failed(CREATE_TOOL, result, CHANNELS_OWN) {
+            return failed;
+        }
+        let (answer, _) = result.answer_with_status();
+        let entity = answer.pointer("/results/0").unwrap_or(&answer);
+        let message_id = posted_id(result);
+        match status_of(result) {
+            Some(202) => Self::NoAnswer {
+                why: "Work IQ took it (202) without saying that it was posted".to_owned(),
+            },
+            Some(status) if !succeeded(status) => Self::NoAnswer {
+                why: format!("Work IQ answered {status}, which doesn't say that it was posted"),
+            },
+            None if message_id.is_none() => Self::NoAnswer {
+                why: "Work IQ's answer has neither a status nor the message's ID".to_owned(),
+            },
+            _ => Self::Posted {
+                message_id,
+                link: ["/data/webUrl", "/webUrl"]
+                    .iter()
+                    .find_map(|at| entity.pointer(at).and_then(Value::as_str))
+                    .and_then(teams_link),
+            },
+        }
+    }
+
+    /// The answer in `tool`'s `result` when its status says that it failed (see
+    /// [`Answer::of_error`]).
+    pub(super) fn failed(tool: &str, result: &ToolResult, own: &str) -> Option<Self> {
+        let error = failure_in(tool, result)?;
+        Some(Self::of_error(&error.into(), own))
+    }
+
+    /// Whether `result` says that `tool` sent a mail: only a status of success does, such as the
+    /// 202 Microsoft Graph gives one. An error is the answer it is instead.
+    pub(super) fn mailed(tool: &str, result: &ToolResult, own: &str) -> Result<(), Self> {
+        if let Some(failed) = Self::failed(tool, result, own) {
+            return Err(failed);
+        }
+        let why = match status_of(result) {
+            Some(status) if succeeded(status) => return Ok(()),
+            Some(status) => {
+                format!("Work IQ answered {status}, which doesn't say that it was sent")
+            }
+            None => "Work IQ's answer has no status that says that it was sent".to_owned(),
+        };
+        Err(Self::NoAnswer { why })
+    }
+
+    /// The answer a failed call gave. Unless Work IQ clearly said no, the message may have been
+    /// posted. `own` names what else than the tenant's policy can refuse it.
+    pub(super) fn of_error(error: &anyhow::Error, own: &str) -> Self {
+        let Some(failure) = error.downcast_ref::<WorkIqError>() else {
+            return Self::NoAnswer { why: words(error) };
+        };
+        let why = notice::clean_to(&failure.message, ERROR_CHARS);
+        let mut fix = failure.fix.action.clone();
+        // A 403 is most often the policy's, but the place's own settings can refuse too.
+        if failure.class == Class::DeniedByPolicy && fix.contains("Work IQ MCP policy") {
+            fix = format!(
+                "your tenant's Work IQ policy doesn't allow this change, unless the reason names \
+                 something else, such as {own}; an admin can {fix}"
+            );
+        }
+        let unclear = match failure.kind {
+            WorkIqErrorKind::Http(status) | WorkIqErrorKind::ToolStatus(status) => {
+                status == 408 || status >= 500
+            }
+            WorkIqErrorKind::Transport | WorkIqErrorKind::Protocol => true,
+            // No such method, or not with these arguments: nothing ran.
+            WorkIqErrorKind::Rpc(-32601 | -32602) => false,
+            _ => match failure.class {
+                Class::Transient | Class::UncertainChange => true,
+                // Only words, such as "Internal error" or "Request timed out".
+                Class::Tool => !failure.eula_not_accepted(),
+                _ => false,
+            },
+        };
+        if failure.class == Class::OverBudget {
+            Self::NotSent { why, fix }
+        } else if unclear {
+            Self::NoAnswer { why }
+        } else {
+            Self::Refused {
+                why,
+                who: failure.fix.who.to_string(),
+                fix,
+            }
+        }
+    }
+
+    /// What this answer leaves unknown.
+    fn unknown(&self) -> &'static str {
+        match self {
+            Self::Posted { .. } => {
+                "Whether replies in a thread, or posts in another channel, go through, and \
+                 whether these still do once the policy or the channel changes: this shows one \
+                 message in this channel, now."
+            }
+            Self::Refused { .. } => {
+                "Whether it goes through once that is changed: only another check shows it."
+            }
+            Self::NoAnswer { .. } => {
+                "Whether it was posted, and so whether your tenant's Work IQ policy lets it \
+                 through."
+            }
+            Self::NotSent { .. } => UNKNOWN_BEFORE,
+        }
+    }
+}
+
+/// `link` as Work IQ gave it, if it leads to Teams.
+fn teams_link(link: &str) -> Option<String> {
+    let teams = [
+        "https://teams.microsoft.com/",
+        "https://teams.cloud.microsoft/",
+    ];
+    (teams.iter().any(|host| link.starts_with(host))
+        && link.len() <= 2048
+        && link.chars().all(|c| c.is_ascii_graphic()))
+    .then(|| link.to_owned())
+}
+
+/// How the owner's check of a channel ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChannelReport {
+    pub marker: String,
+    pub account: String,
+    pub team: String,
+    pub channel: String,
+    #[serde(flatten)]
+    pub answer: Answer,
+    /// What stays unknown after it.
+    pub unknown: String,
+    #[serde(skip)]
+    pub(super) channel_id: String,
+    /// Whether a policy refused it, for [`super::channel_refusals`].
+    #[serde(skip)]
+    pub(super) denied: bool,
+}
+
+impl ChannelReport {
+    pub fn posted(&self) -> bool {
+        matches!(self.answer, Answer::Posted { .. })
+    }
+
+    /// What Work IQ answered, and what stays unknown, in words.
+    pub fn describe(&self) -> String {
+        let place = format!("{} / {}", self.team, self.channel);
+        let said = match &self.answer {
+            Answer::Posted { message_id, link } => {
+                let mut text = format!("Posted in {place} as {}", self.account);
+                match message_id {
+                    Some(id) => text += &format!("; message ID {id}"),
+                    None => text += "; Work IQ gave no message ID",
+                }
+                if let Some(link) = link {
+                    text += &format!("; {link}");
+                }
+                text + ". The message stays there; delete it in Teams when you like."
+            }
+            Answer::Refused { why, who, fix } => format!(
+                "Refused, so nothing was posted in {place}: {}. Proofkin doesn't try again. Who \
+                 can change it ({who}): {fix}.",
+                why.trim_end_matches('.')
+            ),
+            Answer::NoAnswer { why } => format!(
+                "No clear answer, so the message may or may not be in {place}: {}. Look in the \
+                 channel for {}. Proofkin doesn't try again.",
+                why.trim_end_matches('.'),
+                self.marker
+            ),
+            Answer::NotSent { why, fix } => format!(
+                "Not sent, so nothing was posted in {place}: {}. To change that: {fix}.",
+                why.trim_end_matches('.')
+            ),
+        };
+        format!(
+            "Work IQ channel check {}:\n{said}\nStill not known: {}\n",
+            self.marker, self.unknown
+        )
+    }
+}
+
 struct Run {
     client: Arc<Client>,
     tries: u32,
@@ -257,6 +602,24 @@ fn status_of(result: &ToolResult) -> Option<u16> {
         number(answer.pointer("/results/0/statusCode"))
             .map(|status| u16::try_from(status).unwrap_or(u16::MAX))
     })
+}
+
+/// The error in `tool`'s `result` when its status says that it failed.
+fn failure_in(tool: &str, result: &ToolResult) -> Option<WorkIqError> {
+    let status = status_of(result).filter(|status| *status >= 400)?;
+    let (answer, _) = result.answer_with_status();
+    let entity = answer.pointer("/results/0").unwrap_or(&answer);
+    Some(WorkIqError::entity(
+        tool,
+        status,
+        entity,
+        result.ids.clone(),
+    ))
+}
+
+/// Whether `status` says that the call did what it was for.
+fn succeeded(status: u16) -> bool {
+    (200..300).contains(&status)
 }
 
 fn checked(result: ToolResult) -> Result<ToolResult> {
@@ -578,5 +941,132 @@ mod tests {
         for bad in ["", ".", "..", "a?b", "a#b", "a b", "a%2e", "a&b"] {
             assert_eq!(path_id(bad), None, "{bad:?}");
         }
+    }
+
+    /// Only what clearly says so counts as posted or refused: a server error, a timeout, a
+    /// broken reply, a failure told only in words, a 202 and a status that is neither a success
+    /// nor an error leave it open.
+    #[test]
+    fn a_channel_post_is_posted_or_refused_only_when_work_iq_clearly_says_so() {
+        let answered = |answer: Value| {
+            Answer::of(&ToolResult {
+                content: Vec::new(),
+                structured_content: Some(answer),
+                is_error: false,
+                ids: Default::default(),
+            })
+        };
+        let graph = |status: u16, data: Value| {
+            answered(json!({ "results": [{ "statusCode": status, "data": data }] }))
+        };
+        let link = "https://teams.microsoft.com/l/message/x/1";
+        assert_eq!(
+            graph(201, json!({ "id": "1", "webUrl": link })),
+            Answer::Posted {
+                message_id: Some("1".to_owned()),
+                link: Some(link.to_owned()),
+            }
+        );
+        let elsewhere = graph(
+            201,
+            json!({ "id": "1", "webUrl": "https://evil.example/teams.microsoft.com/" }),
+        );
+        assert!(matches!(elsewhere, Answer::Posted { link: None, .. }));
+        let error = json!({ "error": { "code": "Forbidden", "message": "Blocked by policy" } });
+        let Answer::Refused { why, who, .. } = graph(403, error) else {
+            panic!("a 403 is a refusal");
+        };
+        assert!(why.contains("Blocked by policy"), "{why}");
+        assert_eq!(who, "admin");
+
+        for unclear in [
+            graph(202, json!({})),
+            graph(408, json!({})),
+            graph(503, json!({})),
+            answered(json!({ "message": "ok" })),
+            graph(302, json!({})),
+            graph(302, json!({ "id": "1", "webUrl": link })),
+            graph(100, json!({ "id": "1" })),
+            answered(json!({ "statusCode": 304, "id": "1" })),
+        ] {
+            assert!(matches!(unclear, Answer::NoAnswer { .. }), "{unclear:?}");
+        }
+        let failed = |kind, class| {
+            let error = WorkIqError::new(kind, class, "it failed", Default::default());
+            Answer::of_error(&error.into(), CHANNELS_OWN)
+        };
+        for (kind, class) in [
+            (WorkIqErrorKind::Http(502), Class::Transient),
+            (WorkIqErrorKind::Protocol, Class::Tool),
+            (WorkIqErrorKind::Tool, Class::Transient),
+            (WorkIqErrorKind::Transport, Class::UncertainChange),
+            (WorkIqErrorKind::Rpc(-32001), Class::Tool),
+            (WorkIqErrorKind::Rpc(-32603), Class::Tool),
+            (WorkIqErrorKind::Tool, Class::Tool),
+        ] {
+            let answer = failed(kind.clone(), class);
+            assert!(matches!(answer, Answer::NoAnswer { .. }), "{kind:?}");
+        }
+        // Work IQ said no, or never ran it.
+        for (kind, class) in [
+            (WorkIqErrorKind::Rpc(-32601), Class::Tool),
+            (WorkIqErrorKind::Rpc(-32602), Class::Tool),
+            (WorkIqErrorKind::Tool, Class::DeniedByPolicy),
+            (WorkIqErrorKind::Tool, Class::Consent),
+            (WorkIqErrorKind::Tool, Class::Billing),
+            (WorkIqErrorKind::Tool, Class::SignInAgain),
+            (WorkIqErrorKind::Rpc(-32000), Class::Throttled(None)),
+        ] {
+            let answer = failed(kind.clone(), class.clone());
+            let refused = matches!(answer, Answer::Refused { .. });
+            assert!(refused, "{kind:?}, {class:?}");
+        }
+        let eula = WorkIqError::new(
+            WorkIqErrorKind::Tool,
+            Class::Tool,
+            "You must accept the EULA first",
+            Default::default(),
+        );
+        let eula = Answer::of_error(&eula.into(), CHANNELS_OWN);
+        assert!(matches!(eula, Answer::Refused { .. }), "{eula:?}");
+        assert!(matches!(
+            failed(WorkIqErrorKind::Budget, Class::OverBudget),
+            Answer::NotSent { .. }
+        ));
+    }
+
+    /// A mail counts as sent only with a status of success, as the 202 Microsoft Graph gives
+    /// one: an empty reply, one without a status and any other status leave it open.
+    #[test]
+    fn a_mail_is_sent_only_when_work_iq_clearly_says_so() {
+        let mailed = |answer: Option<Value>| {
+            let result = ToolResult {
+                content: Vec::new(),
+                structured_content: answer,
+                is_error: false,
+                ids: Default::default(),
+            };
+            Answer::mailed("do_action", &result, "your mailbox's own settings")
+        };
+        let graph = |status: u16| Some(json!({ "results": [{ "statusCode": status }] }));
+        for sent in [graph(202), graph(200), Some(json!({ "statusCode": 204 }))] {
+            assert_eq!(mailed(sent.clone()), Ok(()), "{sent:?}");
+        }
+        for unclear in [
+            None,
+            Some(json!({})),
+            Some(json!({ "message": "ok" })),
+            Some(json!({ "results": [] })),
+            graph(100),
+            graph(302),
+            graph(503),
+        ] {
+            let answer = mailed(unclear.clone());
+            assert!(
+                matches!(answer, Err(Answer::NoAnswer { .. })),
+                "{unclear:?}: {answer:?}"
+            );
+        }
+        assert!(matches!(mailed(graph(403)), Err(Answer::Refused { .. })));
     }
 }

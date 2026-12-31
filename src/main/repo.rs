@@ -273,6 +273,37 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
+    /// Messages in Teams that ask a pull request's code owners for their approval: turn them on
+    /// or off for a repository or each of a project's, change or reset one value, or mail
+    /// yourself a test. With none of these, show what is set, where each value comes from and
+    /// what limits it.
+    #[command(after_help = "\
+They are off by default and need a Teams channel. No plan sends them yet: this release only
+keeps the settings, and test shows you what one looks like.
+
+on first checks through your Work IQ account that you may post in the channel, then says what
+is sent, where and as whom, and turns them on only once you type yes. set changes only the
+values you give, and asks the same when messages that are on would go to another channel or
+start to mention the whole one. off keeps the channel. reset gives one value its default
+again. test mails a made-up message to your Work IQ account's own address and to no one else,
+with the values you give, which it doesn't save.
+
+With --project, on, set, off and reset change each of its repositories or, on an error, none.
+One that isn't connected and has no settings stops on and set; the others leave it out and
+say so.
+
+Only you can change them or send a test: never a model's step, a peer, an MCP tool or a
+digital worker. on, set and reset need a terminal; off and test don't. Exits with 1 when
+messages are on but can't be sent, or the test wasn't sent.
+
+examples:
+  proofkin repo notify --repo shop --profile alice
+  proofkin repo notify on --repo acme/shop --channel \"Payments/Reviews\" --profile alice
+  proofkin repo notify set --repo shop --mention-channel on --profile alice
+  proofkin repo notify reset mention-channel --repo shop --profile alice
+  proofkin repo notify off --project checkout --profile alice
+  proofkin repo notify test --repo shop --json --profile alice")]
+    Notify(Box<NotifyArgs>),
 }
 
 /// What `proofkin repo deps` does.
@@ -1035,6 +1066,7 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
                 (None, None) => print_deps(&profile, &repo)?,
             }
         }
+        RepoCommand::Notify(args) => run_notify(*args).await?,
     }
     Ok(())
 }

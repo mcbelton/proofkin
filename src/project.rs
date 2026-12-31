@@ -84,7 +84,7 @@ impl Named {
     }
 
     /// The repository a saved project names as `text`.
-    fn saved(text: &str) -> Self {
+    pub(crate) fn saved(text: &str) -> Self {
         if crate::github::valid_repo_slug(text) {
             return Self::bare(text);
         }

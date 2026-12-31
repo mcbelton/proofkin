@@ -18,6 +18,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use common::wait;
+use proofkin::profile::MODEL_SHELL_VAR;
 use proofkin::shares::{DATA_SHARE, ShareStore};
 use proofkin::workiq::audit::read;
 use proofkin::workiq::doctor::PROBE_QUERY;
@@ -397,7 +398,8 @@ impl Env {
 
     fn command(&self, args: &[&str]) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(EXE);
-        for var in [TEST_WORKIQ_URL, TEST_ENTRA_URL] {
+        // The checks that run these tests set the mark of a model's process.
+        for var in [TEST_WORKIQ_URL, TEST_ENTRA_URL, MODEL_SHELL_VAR] {
             command.env_remove(var);
         }
         command
@@ -1847,4 +1849,50 @@ async fn check_writes_runs_only_with_the_account_the_profile_signed_in_to() {
         "{out}"
     );
     assert!(out.contains("It left nothing behind."), "{out}");
+}
+
+/// `check-writes --channel` is the owner's alone: what a model runs, and a run without a
+/// terminal to confirm on, are refused before anything is asked of Work IQ.
+#[tokio::test]
+async fn check_writes_refuses_a_channel_from_a_model_or_without_a_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let cli = fake_cli_in_mode(bin.path(), state.path(), "owner");
+    let env = Env::new(home.path());
+    env.ok(&[
+        "auth",
+        "login",
+        "workiq",
+        "--cli",
+        "--cli-path",
+        cli.to_str().unwrap(),
+        "--account",
+        "alice@contoso.example",
+        "--profile",
+        "alice",
+    ])
+    .await;
+    let log = || std::fs::read_to_string(state.path().join("log.txt")).unwrap_or_default();
+    let before = log();
+
+    let args = [
+        "workiq",
+        "check-writes",
+        "--account",
+        "alice@contoso.example",
+        "--channel",
+        "Payments/Releases",
+        "--profile",
+        "alice",
+    ];
+    let model = env.clone().with(MODEL_SHELL_VAR, "1");
+    for (env, why) in [(env, "no terminal"), (model, "a model's step")] {
+        let (worked, out) = env.run(&args).await;
+        assert!(!worked, "{out}");
+        assert!(out.contains("nothing was posted"), "{out}");
+        assert!(out.contains(why), "{out}");
+    }
+    assert_eq!(log(), before, "Work IQ was asked nothing");
+    assert!(!state.path().join("writes.jsonl").exists());
 }
