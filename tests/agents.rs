@@ -8099,7 +8099,7 @@ async fn a_step_that_nothing_applies_can_finish_without_changes() {
         panic!("{:?}", states["review"]);
     };
     assert_eq!(asked.len(), 1);
-    assert!(asked[0].ends_with("read the code"));
+    assert!(asked[0].ends_with(&format!("read the code{}", proofkin::plan::NOT_DONE_NOTE)));
     assert_eq!(e.attempts, 1);
     assert_eq!(e.checks.len(), 1);
     assert!(e.checks[0].passed);

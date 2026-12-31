@@ -741,9 +741,19 @@ impl RunRecord {
         !results.is_empty() && results.iter().all(|r| r.verdict == Verdict::Proven)
     }
 
-    /// Whether a step's own answer failed it, which fails the run too (#4569).
+    /// Whether a step's own answer failed it, which fails the run too (#4569): a step of this
+    /// run, or of the team run, at any depth, that a failed team step brought back.
     fn failed_on_answer(&self) -> bool {
-        self.steps.iter().any(|s| s.state.failed_on_answer())
+        self.steps.iter().any(|s| {
+            let team = match &s.state {
+                StepState::Failed {
+                    evidence: Some(evidence),
+                    ..
+                } => evidence.team.as_ref(),
+                _ => None,
+            };
+            s.state.failed_on_answer() || team.is_some_and(|run| run.failed_on_answer())
+        })
     }
 
     pub fn summary(&self) -> RunSummary {
@@ -2034,6 +2044,64 @@ mod tests {
 
         // One that failed for another reason leaves it to the claims, as before.
         assert!(run(failed()).passed());
+    }
+
+    /// Issue #4569: a step its own answer failed in a team's run, or in that of a team under it,
+    /// fails the run of the team step too, though other steps prove every claim.
+    #[test]
+    fn a_teams_step_its_answer_failed_fails_the_run_that_asked_the_team() {
+        let key = SecretKey::generate();
+        let record = |text: &str, states: BTreeMap<String, StepState>| {
+            RunRecord::new("boss", "x", text, &Plan::parse(text).unwrap(), &states, 0)
+        };
+        let team_failed = |team: RunRecord| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 3);
+            e.team = Some(Box::new(team));
+            StepState::Failed {
+                peer: Some("worker".into()),
+                error: "the team didn't finish".into(),
+                evidence: Some(e.sign("the team didn't finish", &key)),
+                verified: true,
+                model: None,
+                note: None,
+                machine_stop: None,
+                judged: None,
+            }
+        };
+        let run = |judged: Option<&str>, levels: usize| {
+            let mut sync = StepState::failed(Some("worker".into()), "Not done: no access".into())
+                .judged_on(judged.map(Into::into));
+            // As a lead sends its record.
+            sync.without_judged();
+            let mut team = record(
+                "sync @worker:repo Sync the calendars",
+                BTreeMap::from([("sync".to_owned(), sync)]),
+            );
+            for _ in 1..levels {
+                team = record(
+                    "lead team @worker:repo Sync the calendars",
+                    BTreeMap::from([("lead".to_owned(), team_failed(team))]),
+                );
+            }
+            let proven = done("fixed", Some(task_evidence(&key, "fixed", true)), true);
+            record(
+                "claim: C-1 the parser handles empty input\n\
+                 impl @worker:repo verify=test claims=C-1 Fix the parser\n\
+                 lead team @worker:repo Sync the calendars",
+                BTreeMap::from([
+                    ("impl".to_owned(), proven),
+                    ("lead".to_owned(), team_failed(team)),
+                ]),
+            )
+        };
+        for levels in [1, 2] {
+            let judged = run(Some("NOT DONE: no access"), levels);
+            assert_eq!(judged.claim_results()[0].verdict, Verdict::Proven);
+            assert!(!judged.summary().passed, "{levels}");
+
+            // One that failed for another reason leaves it to the claims, as before.
+            assert!(run(None, levels).summary().passed, "{levels}");
+        }
     }
 
     /// Issue #4569: a run without claims doesn't pass by its merged pull request's checks when

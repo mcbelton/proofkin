@@ -184,17 +184,31 @@ fn failure(expect: Option<&str>, answer: &str) -> Option<String> {
 /// Whether the whole of `answer` matches `pattern`, letter case ignored: `*` stands for any
 /// text, line breaks included, and every other character for itself.
 fn matches(pattern: &str, answer: &str) -> bool {
-    // Letter by letter, so a letter's lowercase never depends on those around it.
-    let lower = |text: &str| -> String { text.chars().flat_map(char::to_lowercase).collect() };
     let mut plain = String::new();
-    for c in lower(pattern).chars() {
+    for c in fold_case(pattern).chars() {
         match c {
             '?' => plain += "[?]",
             '[' => plain += "[[]",
             c => plain.push(c),
         }
     }
-    crate::llm::policy::wildcard_matches(&plain, &lower(answer))
+    crate::llm::policy::wildcard_matches(&plain, &fold_case(answer))
+}
+
+/// `text` with letter case folded, letter by letter, so none depends on those around it. Its
+/// lowercase isn't enough: `σ` and `ς` are both lowercase, of the same `Σ`.
+fn fold_case(text: &str) -> String {
+    let mut folded = String::new();
+    for c in text.chars() {
+        // A letter of its own, though its uppercase is that of `i`.
+        if c == 'ı' {
+            folded.push(c);
+            continue;
+        }
+        let upper = c.to_lowercase().flat_map(char::to_uppercase);
+        folded.extend(upper.flat_map(char::to_lowercase));
+    }
+    folded
 }
 
 impl StepState {
@@ -287,6 +301,23 @@ mod tests {
         assert_eq!(fails("*synced*", answer), None);
         assert_eq!(fails("i*looked*left.", answer), None);
         assert!(fails("*failed*", answer).is_some());
+    }
+
+    #[test]
+    fn letters_of_one_uppercase_match_whichever_lowercase_the_answer_has() {
+        for (pattern, answer) in [
+            ("ΟΣ", "ος"),
+            ("ος", "ΟΣ"),
+            ("*οσ*", "Ο συγχρονισμός: ΟΣ, ος."),
+            ("STRASSE", "straße"),
+            ("ẞ", "ß"),
+            ("İ", "i\u{307}"),
+        ] {
+            assert_eq!(fails(pattern, answer), None, "{pattern} is {answer}");
+        }
+        // A dotless ı isn't an i in another case.
+        assert!(fails("ı", "i").is_some());
+        assert_eq!(fails("ı", "ı"), None);
     }
 
     #[test]

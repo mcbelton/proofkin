@@ -1466,9 +1466,10 @@ also left conflict markers or files the step may not change, the step's error gi
 model's reason first, then those files. A check that stops for a reason of its machine, such
 as a full disk, doesn't save an answer that fails the step.
 The run fails with the step even when its other steps prove every claim, and one without claims
-isn't shown as *PR checks passed*, though its pull request merged. What the step's worker
-would learn from it into its [memory](accounts-and-profiles.md#digital-workers) waits until
-the boss takes the answer, and is dropped when it doesn't.
+isn't shown as *PR checks passed*, though its pull request merged. A step that fails this way in
+a team's run fails the run that asked the team too. What the step's worker would learn from it
+into its [memory](accounts-and-profiles.md#digital-workers) waits until the boss takes the
+answer, and is dropped when it doesn't.
 **Resume…** still runs it again when you ask. The reason and the answer are the model's
 words, so they stay off GitHub and Azure Boards wherever the step's answer would.
 
