@@ -225,7 +225,7 @@ pub use texts::IssueTexts;
 pub(crate) use texts::issues_given;
 pub(crate) use tracking::holds_m365;
 pub use tracking::{IssueRefs, PauseNotice, Tracking, resume, start, take_up};
-use tracking::{Kept, Msg};
+use tracking::{Kept, Msg, stays_off};
 
 // Development lessons go on GitHub too, in a lessons pull request.
 pub(crate) use comments::scrub;

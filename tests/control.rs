@@ -1282,7 +1282,7 @@ async fn a_due_schedule_runs_an_offline_plan() {
     .await;
     let saved = ScheduleStore::load(&path).unwrap();
     let night = saved.get("night").unwrap();
-    assert_eq!(night.last_status(), Some("passed"));
+    assert_eq!(night.last_status(), Some("unverified"));
     let run =
         proofkin::runs::RunRecord::load(&runs, night.last_run_id.as_deref().unwrap()).unwrap();
     assert_eq!(run.schedule.as_deref(), Some("night"));
@@ -1481,12 +1481,12 @@ fn schedule_list_reports_step_results_for_plans_without_claims() {
     assert!(out.status.success(), "{out:?}");
     let list = String::from_utf8(out.stdout).unwrap();
     assert!(list.contains("last: failed - NO CLAIMS: 0/1"), "{list}");
-    assert!(list.contains("last: passed - NO CLAIMS: 1/1"), "{list}");
+    assert!(list.contains("last: unverified - NO CLAIMS: 1/1"), "{list}");
     assert!(list.contains("last: running"), "{list}");
     assert!(list.contains("last: CANCELLED: 0/0"), "{list}");
     assert!(
         list.lines()
-            .any(|line| line.ends_with("earlier (newest first): passed, failed")),
+            .any(|line| line.ends_with("earlier (newest first): unverified, failed")),
         "{list}"
     );
 }

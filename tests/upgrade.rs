@@ -2033,6 +2033,7 @@ impl StepPeer {
             failed_sign_ins: None,
             quota: None,
             timing: None,
+            answer: None,
         };
         write_message(&mut self.writer, &result).await.unwrap();
     }
@@ -2054,6 +2055,7 @@ impl StepPeer {
             failed_sign_ins: None,
             quota: None,
             timing: None,
+            answer: None,
         };
         write_message(&mut self.writer, &result).await.unwrap();
     }

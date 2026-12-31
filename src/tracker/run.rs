@@ -246,10 +246,9 @@ impl Run {
     }
 
     /// The agent that keeps what `step` ended with, when it may hold Microsoft 365 content
-    /// (`m365`) and so stays off GitHub. A sign-off's note (its approver's own words) and a
-    /// pull request step's result (Proofkin's own) are posted as they are.
-    pub(super) fn keeper(&self, step: &Step, m365: bool) -> Option<&str> {
-        (m365 && !step.approve && !step.pr).then_some(self.agent.as_str())
+    /// (`m365`) and so stays off GitHub (see [`stays_off`]).
+    pub(super) fn keeper(&self, step: &Step, state: &StepState, m365: bool) -> Option<&str> {
+        stays_off(step, state, m365).then_some(self.agent.as_str())
     }
 
     /// Sets up the run's issues (see the module docs).
@@ -856,7 +855,7 @@ impl Run {
                     self.record.info.plan,
                     model.as_deref(),
                     note.as_deref(),
-                    self.keeper(step, m365),
+                    self.keeper(step, state, m365),
                 )));
                 if to_merge {
                     (Status::InReview, who, true)
@@ -889,6 +888,7 @@ impl Run {
                 model,
                 note,
                 machine_stop: _,
+                judged: _,
             } => {
                 let who = peer
                     .as_deref()
@@ -904,7 +904,7 @@ impl Run {
                     self.record.info.plan,
                     model.as_deref(),
                     note.as_deref(),
-                    self.keeper(step, m365),
+                    self.keeper(step, state, m365),
                 )));
                 (Status::Todo, who, issue.open)
             }
@@ -3103,6 +3103,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         };
         let mut states = BTreeMap::new();
         for (id, state) in [("fix", fix), ("ship", ship), ("docs", docs)] {

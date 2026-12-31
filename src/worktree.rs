@@ -5309,6 +5309,7 @@ pub(crate) mod tests {
             model_refused: None,
             quota_refused: false,
             timing: Vec::new(),
+            answer: None,
         };
         let mut run = crate::runs::RunRecord::for_task(
             "boss",

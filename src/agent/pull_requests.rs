@@ -1121,6 +1121,7 @@ impl Inner {
                 failed_sign_ins: None,
                 usage: None,
                 timing: Vec::new(),
+                answer: None,
             })
         };
         let agent = Arc::clone(self);

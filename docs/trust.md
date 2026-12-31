@@ -797,6 +797,14 @@ follow-up's turns, but only if the label policy allows it
   saves between Proofkin's read of it and its write is lost. On Azure Repos that gap is two runs
   of `az`
   ([the description](pull-request-steps.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
+- **Why a pull request step's model gave up stays off the tracker**
+  ([#4569](https://github.com/mcbelton/proofkin/issues/4569)). When a resumed run makes a pull
+  request step's branch again and the model that resolves its conflicts ends with `NOT DONE:`,
+  the step's comment on GitHub or Azure Boards doesn't give the model's reason or answer. It
+  says that why the step failed may hold Microsoft 365 content and is in the run's record, and
+  with which agent, as for a step that may hold such content. A pull request step's other
+  results are Proofkin's own words and are posted ([tracked work](lifecycle.md#tracked-work),
+  [a step that fails on its answer](plans.md#step-answers)).
 - **Reply and address posts only your note**
   ([#4455](https://github.com/mcbelton/proofkin/issues/4455)). On a bot's review thread, the
   card's **Reply and address…** posts the note the owner wrote in the thread and asks for a

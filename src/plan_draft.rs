@@ -2019,7 +2019,9 @@ pub(crate) async fn write(
     let scheduled = scheduled::is_for(request);
     let gaps_of = |plan: &str, asked: &[String]| {
         if scheduled {
-            tidy::schedule_gaps(plan, asked)
+            let mut gaps = tidy::schedule_gaps(plan, asked);
+            gaps.extend(scheduled::expect_gap(plan));
+            gaps
         } else {
             tidy::gaps(plan)
         }
@@ -2246,8 +2248,12 @@ pub(crate) async fn write(
     if let Some(change) = &request.change {
         problems.extend(decisions::dropped(&change.plan, &plan));
     }
-    if scheduled && !request.for_schedule {
-        problems.push(scheduled::notice());
+    if scheduled {
+        let read = Plan::parse_lines(&plan).0;
+        problems.extend(crate::plan::unjudged_schedule(&read));
+        if !request.for_schedule {
+            problems.push(scheduled::notice());
+        }
     }
     if !scheduled && !tidy::has_claims(&plan) {
         problems.push(Problem {
@@ -4737,7 +4743,8 @@ mod tests {
     #[tokio::test]
     async fn a_draft_for_a_schedule_goes_back_once_for_its_claims_and_signoff_not_without_them() {
         let f = checked();
-        let bare = "fix @alice:app verify=test Fix the parser";
+        let bare = "fix @alice:app verify=test expect=*parser-fixed* Fix the parser, then answer \
+                    parser-fixed";
         let signed = "claim: C-1 It parses\n\
                       ok approve @me claims=C-1 Go on?\n\
                       fix after ok @alice:app verify=test claims=C-1 Fix the parser";
@@ -4815,6 +4822,61 @@ mod tests {
             .map(|p| p.message)
             .collect();
         assert_eq!(left, ["The redraft dropped step docs."]);
+    }
+
+    /// Issue #4569: the drafter is told how `expect=` matches and of the NOT DONE line, and that
+    /// a plan for a schedule needs an `expect=`. A draft for one without it goes back once and
+    /// gets it; one that still has none is warned, as its schedule would be. A plan that isn't
+    /// for a schedule doesn't go back for it, nor is it warned.
+    #[tokio::test]
+    async fn a_draft_for_a_schedule_without_an_expect_goes_back_once_for_it() {
+        let f = checked();
+        let bare = "fix @alice:app verify=test Fix the parser";
+        let expects = "fix @alice:app verify=test expect=*parser-fixed* Fix the parser, then \
+                       answer parser-fixed";
+        let ask = Request {
+            for_schedule: true,
+            ..goal("Fix the parser")
+        };
+        let gap = scheduled::expect_gap(bare).unwrap();
+        assert_eq!(scheduled::expect_gap(expects), None);
+        for (second, warnings) in [(expects, 0), (bare, 1)] {
+            let model = Scripted::new(&[fenced(bare), fenced(second)]);
+            let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+                .await
+                .unwrap();
+            assert_eq!((drafted.tries, model.asked().len()), (2, 2));
+            let first = &model.asked()[0].0.prompt;
+            for told in [
+                "- `expect=pattern`: what its model's whole answer must match",
+                "A word anywhere in the answer is `expect=*word*`",
+                "its answer's last line starts with `NOT DONE:`",
+                "and with an `expect=` on the step that does its work",
+            ] {
+                assert!(first.contains(told), "{told:?} in {first}");
+            }
+            assert!(!first.contains(&gap));
+            assert!(model.asked()[1].0.prompt.contains(&gap));
+            assert!(
+                drafted.plan.ends_with(&format!("\n{second}\n")),
+                "{}",
+                drafted.plan
+            );
+            let warned = |p: &&Problem| p.message.starts_with("nothing in this plan can tell");
+            let found: Vec<_> = drafted.problems.iter().filter(warned).collect();
+            assert_eq!(found.len(), warnings, "{found:?}");
+            assert!(found.iter().all(|p| !p.error));
+        }
+
+        let claimed = "claim: C-1 It parses\nfix @alice:app verify=test claims=C-1 Fix the parser";
+        let model = Scripted::new(&[fenced(claimed)]);
+        let other = goal("Fix the parser");
+        let drafted = write(&model, default_model(), &other, &f.available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(drafted.tries, 1);
+        let judged = |p: &Problem| p.message.contains("expect=");
+        assert!(!drafted.problems.iter().any(judged));
     }
 
     /// `git -C dir args`, which must succeed, as a test's author; its output, trimmed.

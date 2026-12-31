@@ -113,7 +113,7 @@ impl Run {
                     .as_deref()
                     .map(|p| format!(" on **{}**{}", safe(p, 100), with_model(model.as_deref())))
                     .unwrap_or_default();
-                let why = match self.keeper(step, m365) {
+                let why = match self.keeper(step, state, m365) {
                     Some(keeper) => format!(
                         "why is kept in run `{}`'s record with **{keeper}**: it may hold Microsoft 365 content",
                         self.run_id
@@ -608,6 +608,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         };
         tracking.update("build", &state);
         let states = BTreeMap::from([("build".to_owned(), state)]);

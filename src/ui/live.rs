@@ -1294,6 +1294,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: Some("machine stopped".into()),
+            judged: None,
         };
         let states = vec![("make", done.clone()), ("ship", stopped)];
         let run = super::super::tests::record("original", text, states, FIRST.0);

@@ -3094,6 +3094,7 @@ fn a_resolved_issue_closes_with_the_step_issues_earlier_runs_left_open() {
                 model: None,
                 note: None,
                 machine_stop: None,
+                judged: None,
             };
             let done = |output: &str| StepState::Done {
                 peer: "alice".into(),

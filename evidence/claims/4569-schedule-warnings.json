@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "SCHEDULE-UNJUDGED-WARNING",
+      "area": "plans",
+      "claim": "Checking a plan for a schedule warns that nothing in it can tell a run that did its work from one that didn't when it has a step a model runs, no claims and no step with expect=. The page's schedule check, the saves of a schedule and proofkin schedule add, with and without a running web UI, all say so, and the plan is still scheduled. A plan with a claim or an expect=, one with no step a model runs, and a plan checked to run now get no such warning (#4569).",
+      "tests": [
+        "lib::plan::checking::only_a_schedule_with_no_claim_and_no_expect_is_warned_that_nothing_judges_its_runs",
+        "ui::schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer",
+        "ui::schedule_add_checks_the_saved_allowlist_and_the_running_agents_folders"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-WHOLE-PATTERN-WARNING",
+      "area": "plans",
+      "claim": "The plan check warns, on the step, of an expect= pattern without *, in any plan, scheduled or not: it must match the whole answer, and a word anywhere in the answer is expect=*word*. It doesn't stop the plan. A pattern with * gets no such warning (#4569).",
+      "tests": [
+        "lib::plan::checking::an_expect_without_a_star_is_said_to_match_the_whole_answer_only"
+      ]
+    },
+    {
+      "id": "SCHEDULE-DRAFT-EXPECT",
+      "area": "plans",
+      "claim": "The drafter is told how expect= matches, that a word anywhere in the answer is expect=*word*, of the NOT DONE line, and that a plan for a schedule needs an expect=. A draft for a schedule without one goes back to the model once for it, and one that still has none has the warning its schedule would get. A plan that isn't for a schedule neither goes back for it nor is warned (#4569).",
+      "tests": [
+        "lib::plan_draft::a_draft_for_a_schedule_without_an_expect_goes_back_once_for_it"
+      ]
+    },
+    {
+      "id": "SCHEDULED-RUN-FAILS-ON-ITS-ANSWER",
+      "area": "plans",
+      "claim": "A scheduled run whose step's answer doesn't match its expect=, or ends with NOT DONE: <why>, fails: the step's error says why, and GET /api/schedules has the schedule's last_status and the run's status in recent_runs as failed (#4569).",
+      "tests": [
+        "ui::a_scheduled_run_whose_answer_says_its_work_isnt_done_shows_as_failed"
+      ]
+    }
+  ]
+}
