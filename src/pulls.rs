@@ -3466,12 +3466,14 @@ pub(crate) trait MergeHost: Send + Sync {
 
     /// Merges `ready` (ID `id`) at its ready head, or adds it to its base branch's merge queue,
     /// as the base branch's rules allow (#2496). A refusal, or no answer, is a
-    /// [`crate::github::MergeRefusal`].
+    /// [`crate::github::MergeRefusal`]. It asks `still_may` right before it does, after all it
+    /// reads first (#4620).
     async fn merge(
         &self,
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
+        still_may: crate::github::StillMay<'_>,
     ) -> Result<crate::github::MergeStart>;
 
     /// Where `ready`, which [`Self::merge`] added to its base branch's merge queue, is now.
@@ -3480,6 +3482,12 @@ pub(crate) trait MergeHost: Send + Sync {
         _slug: &str,
         _ready: &ReadyPullRequest,
     ) -> Result<crate::github::QueueState> {
+        bail!("{} has no merge queue the boss follows", self.host_name())
+    }
+
+    /// Takes `ready` (ID `id`), which [`Self::merge`] added to its base branch's merge queue,
+    /// out of it (#4620). An error leaves it there.
+    async fn dequeue(&self, _slug: &str, _id: &str, _ready: &ReadyPullRequest) -> Result<()> {
         bail!("{} has no merge queue the boss follows", self.host_name())
     }
 
@@ -3700,8 +3708,9 @@ impl MergeHost for GithubCredentials {
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
+        still_may: crate::github::StillMay<'_>,
     ) -> Result<crate::github::MergeStart> {
-        self.merge_plan_pull(slug, id, ready).await
+        self.merge_plan_pull(slug, id, ready, still_may).await
     }
 
     async fn merge_queue_state(
@@ -3710,6 +3719,10 @@ impl MergeHost for GithubCredentials {
         ready: &ReadyPullRequest,
     ) -> Result<crate::github::QueueState> {
         GithubCredentials::merge_queue_state(self, slug, ready).await
+    }
+
+    async fn dequeue(&self, slug: &str, id: &str, ready: &ReadyPullRequest) -> Result<()> {
+        self.dequeue_plan_pull(slug, id, ready).await
     }
 
     async fn changed_paths(

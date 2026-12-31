@@ -21,7 +21,8 @@ pub struct MergeAsk {
     /// Its step says `merge=owner`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_owner: bool,
-    /// Its owner clicked Merge anyway: the merge is theirs, which the boss only makes.
+    /// Its owner clicked Merge anyway on this ready head while a setting kept its merge with
+    /// them: the merge is theirs, which the boss only makes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anyway: bool,
 }
@@ -31,8 +32,27 @@ impl MergeAsk {
         Self {
             project: plan.project.clone(),
             merge_owner: step.merge_owner,
-            anyway: pauses.merged_anyway(&step.id).is_some(),
+            anyway: pauses.merged_anyway_head(&step.id).is_some(),
         }
+    }
+
+    /// Who merges `step`'s pull request of `repo` by the settings as saved now. A Merge anyway
+    /// made before one of them kept the merge with its owner is dropped, and one made since goes
+    /// no further once none does: neither says anything about a setting made after it.
+    pub(super) fn settle(
+        plan: &Plan,
+        step: &Step,
+        pauses: &RunPauses,
+        repo: Option<StepRepo>,
+        profile: &Profile,
+    ) -> Ruling {
+        let ruling = Self::of(plan, step, pauses).in_repo(repo).read(profile);
+        if ruling.kept_by_place {
+            pauses.drop_merge_anyway(&step.id, None);
+        } else if ruling.decision.who == Who::Boss {
+            pauses.unbind_merge_anyway(&step.id);
+        }
+        ruling
     }
 
     /// The question about a pull request of `repo`; none is a repository that isn't known.

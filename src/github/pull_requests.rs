@@ -314,6 +314,7 @@ impl GithubCredentials {
             .filter(|head| full_commit_id(head))
             .context("GitHub didn't identify the pull request's head")?;
         seen.ci = Some(unattended_ci(pr));
+        seen.head = Some(head.to_owned());
         if pr["mergeable"].as_str() == Some("CONFLICTING") {
             bail!("merge conflicts need to be resolved");
         }
@@ -997,12 +998,14 @@ impl GithubCredentials {
     /// otherwise it merges with the method the repository's merge settings and the rules allow,
     /// the repository's default first, and never a merge commit when they require a linear
     /// history. A squash keeps its commits' trailers. A refusal, or no answer, is a
-    /// [`MergeRefusal`].
+    /// [`MergeRefusal`]. It asks `still_may` after all it reads first, right before it merges or
+    /// enqueues (#4620): [`MergeStart::Kept`] when not. One already in the queue stays there.
     pub(crate) async fn merge_plan_pull(
         &self,
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
+        still_may: StillMay<'_>,
     ) -> Result<MergeStart> {
         let api = GhApi::new(self.clone());
         let rules = merge_rules::read(&api, slug, &ready.base).await;
@@ -1039,6 +1042,9 @@ impl GithubCredentials {
             return Ok(MergeStart::Queued);
         }
         if needs.merge_queue {
+            if !still_may() {
+                return Ok(MergeStart::Kept);
+            }
             return self.enqueue_plan_pull(id, ready).await;
         }
         let Some(method) = rules.method() else {
@@ -1051,8 +1057,11 @@ impl GithubCredentials {
             .then(|| merge_rules::squash_message(&pull.title, ready.number, &pull.messages));
         let (number, on) = (ready.number.to_string(), format!("{}/{slug}", self.host));
         let body = squash.as_ref().map_or("", |(_, body)| body.as_str());
+        let mut kept = false;
         let out = self
             .with_gh(|mut cmd| {
+                kept = !still_may();
+                let stop = kept;
                 cmd.args(["pr", "merge", &number, "--repo", &on, method.flag()]);
                 if let Some((subject, _)) = &squash {
                     // A multiline body can't be passed as an argument to a Windows batch launcher.
@@ -1077,13 +1086,20 @@ impl GithubCredentials {
                     out.context("running the GitHub CLI (gh) to merge the pull request")
                 };
                 async move {
+                    if stop {
+                        bail!("its owner merges it");
+                    }
                     match tokio::time::timeout(Duration::from_secs(60), run).await {
                         Ok(out) => out,
                         Err(_) => Err(MergeRefusal::new(MERGE_NO_ANSWER).into()),
                     }
                 }
             })
-            .await?;
+            .await;
+        if kept {
+            return Ok(MergeStart::Kept);
+        }
+        let out = out?;
         if !out.status.success() {
             return Err(MergeRefusal::new(String::from_utf8_lossy(&out.stderr).trim()).into());
         }
@@ -1200,6 +1216,56 @@ impl GithubCredentials {
             bail!("GitHub didn't confirm that it added the pull request to its merge queue");
         }
         Ok(MergeStart::Queued)
+    }
+
+    /// Takes pull request `ready` (ID `id`) out of its base branch's merge queue, as a setting
+    /// now keeps its merge with its owner (#4620). An error leaves it in the queue: one GitHub
+    /// refused because the pull request isn't in it any more is none.
+    pub(crate) async fn dequeue_plan_pull(
+        &self,
+        slug: &str,
+        id: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<()> {
+        let reply = GhApi::new(self.clone())
+            .graphql(
+                "mutation DequeuePullRequest($id: ID!) {
+                    dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { position } }
+                }",
+                serde_json::json!({ "id": id }),
+            )
+            .await;
+        let refused = match reply {
+            Ok(reply) => match reply.errors.first() {
+                Some(error) => {
+                    anyhow::anyhow!("{}", crate::github_policy::in_words(&error.message))
+                }
+                None => return Ok(()),
+            },
+            Err(error) => error,
+        };
+        match self.merge_queue_state(slug, ready).await {
+            Ok(QueueState::Merged { .. } | QueueState::Removed(_)) => Ok(()),
+            Ok(QueueState::Queued) | Err(_) => Err(refused),
+        }
+    }
+
+    /// Takes pull request `ready`, which the boss added to its base branch's merge queue at that
+    /// head on an earlier look, out of it (#4620). One that isn't in the queue at that head any
+    /// more is left as it is: someone else may have added it again.
+    pub(crate) async fn leave_merge_queue(
+        &self,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<()> {
+        if self.merge_queue_state(slug, ready).await? != QueueState::Queued {
+            return Ok(());
+        }
+        let data = reviews::confirmed(self.pull_request_state(slug, ready.number).await?)?;
+        let id = data["repository"]["pullRequest"]["id"]
+            .as_str()
+            .context("GitHub didn't identify the pull request")?;
+        self.dequeue_plan_pull(slug, id, ready).await
     }
 
     /// Where pull request `ready`, which the boss added to its base branch's merge queue, is
@@ -1358,6 +1424,8 @@ pub(crate) struct UnattendedSeen {
     pub(crate) bare: Option<(String, std::time::Instant)>,
     /// How CI stands on its head, which its step's card shows (#1399).
     pub(crate) ci: Option<crate::protocol::Ci>,
+    /// Its head, once its host reported it open.
+    pub(crate) head: Option<String>,
     /// Set by the caller under the strict merge queue: a head GitHub reports `BEHIND` its base
     /// branch, as when branch protection requires branches to be up to date, is otherwise
     /// ready, and the queue brings it up to date in its turn (#3115).
@@ -1427,13 +1495,20 @@ pub(crate) enum PullState {
 
 /// What [`GithubCredentials::merge_plan_pull`] did (#2496).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MergeStart {
+pub enum MergeStart {
     /// GitHub merged the pull request.
     Merged,
     /// The base branch requires GitHub's merge queue: the pull request is in it, and the queue
     /// merges it once its checks pass there.
     Queued,
+    /// A setting started to keep the merge with its owner meanwhile (#4620): the boss didn't ask
+    /// for it.
+    Kept,
 }
+
+/// Whether the boss may still make a merge by itself, by the settings as saved now (#4620): what
+/// merges a pull request asks it right before it does.
+pub type StillMay<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 
 /// Where a pull request the boss added to GitHub's merge queue is (see
 /// [`GithubCredentials::merge_queue_state`]).

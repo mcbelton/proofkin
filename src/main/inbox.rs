@@ -11,7 +11,9 @@ use proofkin::inbox::{
 };
 use proofkin::owner_keeps::{KeepsChange, OwnerKeeps};
 use proofkin::repo_account::{RepoAccounts, RepoRef};
-use proofkin::repo_settings::{RepoKeeps, UNREADABLE, change_keeps, describe_keeps, same_repo};
+use proofkin::repo_settings::{
+    RepoKeeps, UNREADABLE, change_keeps, change_repo, describe_keeps, same_repo,
+};
 use proofkin::settings_history::Origin;
 
 #[derive(Subcommand)]
@@ -1231,11 +1233,7 @@ pub(super) fn run_inbox(command: InboxCommand) -> Result<()> {
                 }
                 return Ok(());
             }
-            let accounts = RepoAccounts::load(&profile.dir)?;
-            let set = repos::set(&profile, &repos::named(&accounts, &name)?, change)?;
-            if !keeps.is_empty() {
-                change_keeps(&profile, &set.repo.to_string(), keeps)?;
-            }
+            let set = change_repo(&profile, &name, change, keeps)?;
             println!(
                 "profile '{}': {}; {}",
                 profile.name,

@@ -222,19 +222,21 @@ async function changes() {
 async function keeps() {
   const [merges, signoffs] = ["merges", "signoffs"].map((id) => $(`#project-keep-${id}`));
   // Each is the browser's own checkbox, which Tab reaches and Space ticks, named by its label,
-  // in a named group after the tracker, and its hint says what holds while it isn't ticked.
+  // in a named group after the tracker, and its hint says how far it goes, what holds while it
+  // isn't ticked, and how to keep the rest of a repository.
   const group = merges.closest("fieldset");
   assert.equal(signoffs.closest("fieldset"), group);
   assert.equal(group.querySelector("legend").textContent.trim(), "What stays with you (optional)");
-  for (const [box, label, hint] of [
-    [merges, "You merge its pull requests", "Ticked, the boss leaves every merge to you."],
-    [signoffs, "You answer its sign-offs", "Ticked, the boss leaves every sign-off to you."],
+  for (const [box, label, what, option] of [
+    [merges, "You merge its pull requests", "merge", "--merge owner"],
+    [signoffs, "You answer its sign-offs", "sign-off", "--delegate off"],
   ]) {
     assert.equal(box.getAttribute("type"), "checkbox");
     assert.equal(box.hasAttribute("tabindex") || box.disabled, false);
     assert.equal(box.closest("label").textContent.trim(), label);
     assert.equal($(`#${box.getAttribute("aria-describedby")}`).textContent,
-      `${hint} Not ticked, the boss's setting applies.`);
+      `Ticked, the boss leaves every ${what} of this project's plans to you. Not ticked, the boss's setting applies. `
+        + `For everything in a repository, use proofkin inbox repo set owner/repo ${option}.`);
   }
   assert.deepEqual($("#project-form").querySelectorAll("input, textarea, button").map((n) => n.id),
     ["project-name", "project-repos", "project-tracker", "project-keep-merges", "project-keep-signoffs",

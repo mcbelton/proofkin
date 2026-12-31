@@ -12,9 +12,10 @@ use tokio::task::JoinSet;
 use super::merge_queue::{
     self, Batch, BatchEnd, Done, Ended, Entry, Member, Outcome, Stage, Turn, Waits,
 };
-use super::owner_merge::{MergeAsk, Ruling, in_proofkin, protected_change};
+use super::owner_merge::{MergeAsk, MergeRule, Ruling, in_proofkin, protected_change};
 use super::{
-    HoldTold, Journal, Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState,
+    HoldTold, Journal, Plan, RunCancellation, RunContext, RunPauses, SentStep, SentWork, Step,
+    StepState,
 };
 use crate::agent::{Agent, Delivered, PeerInfo, RunSection};
 use crate::audit::{
@@ -88,6 +89,10 @@ pub(super) struct Merges {
     /// setting, or as a setting couldn't be read (#4620): the plan then looks every
     /// [`merge_queue::POLL`], to go on once that changes.
     kept_waiting: bool,
+    /// Its owner's Merge anyway has the boss merge a pull request a setting keeps with them
+    /// (#4620): the plan looks every [`merge_queue::POLL`] until it merges, as another break of
+    /// main meanwhile ends that.
+    anyway_waiting: bool,
     /// Whether every merge was held (#1125) as the plan last looked: the clock of a step whose
     /// pull request is ready then leaves that time out of its timeout (#2607).
     frozen: bool,
@@ -260,6 +265,11 @@ type GithubQueue = std::sync::Arc<std::sync::Mutex<Option<(String, u64)>>>;
 /// What a pull request's card says while it is in GitHub's merge queue (#2496).
 const IN_GITHUB_QUEUE: &str = "in GitHub's merge queue";
 
+/// What it says once its merge is kept with its owner, but the boss couldn't take it out of
+/// the queue (#4620); why follows.
+const STAYS_IN_GITHUB_QUEUE: &str =
+    "in GitHub's merge queue already, which will merge it: the boss couldn't take it out for you";
+
 /// How often the boss looks at a pull request it added to GitHub's merge queue.
 const GITHUB_QUEUE_POLL: Duration = Duration::from_secs(30);
 
@@ -292,6 +302,11 @@ struct Updating {
     since: Instant,
     since_ms: u64,
     by: UpdateBy,
+    /// The head its base branch was merged in at, as first seen after `head`, and whether its
+    /// branch changed in any other way too: only the merge itself is still what its owner's
+    /// Merge anyway was for (#4620).
+    updated: Option<String>,
+    changed: bool,
     /// When its plan first saw CI run on its agent's merge (#3041): the round before it, which
     /// may resolve a conflict, takes no one's turn.
     ci_since: Option<Instant>,
@@ -331,8 +346,33 @@ impl Updating {
             since: Instant::now(),
             since_ms: merge_queue::now_ms(),
             by,
+            updated: None,
+            changed: false,
             ci_since: None,
         }
+    }
+
+    /// Notes that its pull request's head is `head` now.
+    fn saw(&mut self, head: &str) {
+        if head == self.head {
+            return;
+        }
+        match &self.updated {
+            None => self.updated = Some(head.to_owned()),
+            Some(updated) => self.changed |= updated != head,
+        }
+    }
+
+    /// Whether `ready`, its pull request's ready head, is head `from` with its base branch
+    /// merged in as the boss asked, and nothing else.
+    fn only_updated(&self, from: &str, ready: &str) -> bool {
+        self.head == from
+            && !self.changed
+            && !matches!(
+                self.by,
+                UpdateBy::Conflict | UpdateBy::Host { merged: None, .. }
+            )
+            && self.updated.as_deref() == Some(ready)
     }
 
     /// Whether CI on the update ran longer than [`UPDATE_CI_WAIT`]: it leaves the queue then.
@@ -953,12 +993,13 @@ impl Merges {
     /// Whether the plan looks at the merge queues and the profile's merge freeze every
     /// [`merge_queue::POLL`]: a ready pull request waits in a queue, or for every merge to
     /// be released, or for its repository's main to pass, or its merge is held, or a setting
-    /// other than the boss's own keeps it with its owner, or a step ended while a batch merged
-    /// its pull request.
+    /// other than the boss's own keeps it with its owner, whose Merge anyway may have the boss
+    /// merge it, or a step ended while a batch merged its pull request.
     pub(super) fn polls(&self) -> bool {
         self.frozen_waiting
             || self.main_waiting
             || self.kept_waiting
+            || self.anyway_waiting
             || self.queued()
             || self.recording()
             || self.in_github_queue()
@@ -1058,6 +1099,19 @@ impl Merges {
         if pull.queued.is_none() {
             return;
         }
+        if let Some(updating) = pull
+            .queued
+            .as_mut()
+            .and_then(|queued| queued.updating.as_mut())
+        {
+            if let Some(head) = &progress.head {
+                updating.saw(head);
+            }
+            updating.changed |= progress
+                .pull_round
+                .as_ref()
+                .is_some_and(|round| round.pushed && round.kind != RoundKind::Update);
+        }
         let round = progress.pull_round.as_ref().map(|round| &round.kind);
         // Its round fixes failing CI, or is about to.
         let ci_fix = matches!(round, Some(RoundKind::Ci)) || progress.ci == Some(Ci::Failing);
@@ -1078,6 +1132,40 @@ impl Merges {
             } else {
                 self.queue.leave(&[step]);
             }
+        }
+    }
+
+    /// Drops each Merge anyway that was for another head than the ready one, or for an earlier
+    /// break of its repository's main than the one that holds it now (#4620): its owner sees the
+    /// new one, and clicks again. Before [`Self::mark_waits`], which ends an update.
+    fn settle_anyway(
+        &mut self,
+        agent: &Agent,
+        ctx: &RunContext,
+        plan: &Plan,
+        states: &BTreeMap<String, StepState>,
+        profile: &Profile,
+    ) {
+        self.anyway_waiting = false;
+        for (id, pull) in &self.pulls {
+            let Some(step) = (plan.steps.iter())
+                .find(|step| step.id == *id && ctx.pauses.merged_anyway_head(id).is_some())
+            else {
+                continue;
+            };
+            let ready = states.get(id).and_then(ready_in);
+            let failing =
+                pull_repo(agent, &pull.sent, ready, self.repos.get(id)).and_then(|repo| {
+                    let current = profile.reload().ok()?;
+                    ThroughHold::of(&current, ctx, plan, step).held_by(
+                        &current,
+                        &repo.slug,
+                        closes(&pull.sent),
+                    )
+                });
+            let updating = (pull.queued.as_ref()).and_then(|queued| queued.updating.as_ref());
+            let ready = ready.map(|ready| ready.head.as_str());
+            self.anyway_waiting |= anyway_stands(&ctx.pauses, id, ready, updating, failing);
         }
     }
 
@@ -1109,6 +1197,7 @@ impl Merges {
             .map(|(step, _)| step.as_str())
             .collect();
         self.queue.refresh(&queued);
+        self.settle_anyway(agent, ctx, plan, states, profile);
         self.mark_waits(states);
         let freeze = profile
             .reload()
@@ -1137,9 +1226,7 @@ impl Merges {
                 && let Some(step) = plan.steps.iter().find(|step| step.id == *id)
             {
                 let repo = pull_repo(agent, &pull.sent, ready, self.repos.get(id));
-                let ruling = MergeAsk::of(plan, step, &ctx.pauses)
-                    .in_repo(repo)
-                    .read(profile);
+                let ruling = MergeAsk::settle(plan, step, &ctx.pauses, repo, profile);
                 if pull.ruling.as_ref() != Some(&ruling) {
                     pull.ruling = Some(ruling);
                     if ready.is_some() {
@@ -2021,11 +2108,14 @@ impl Merges {
                 let base = updating.base.clone();
                 let host = host_words(updating.host);
                 match outcome {
-                    Ok(HostUpdate::Branch(BranchUpdate::Updated | BranchUpdate::HeadMoved)) => {
+                    Ok(HostUpdate::Branch(
+                        done @ (BranchUpdate::Updated | BranchUpdate::HeadMoved),
+                    )) => {
                         // CI runs on the new head; it keeps its place meanwhile.
                         if let UpdateBy::Host { merged, .. } = &mut updating.by {
                             *merged = Some(Instant::now());
                         }
+                        updating.changed |= matches!(done, BranchUpdate::HeadMoved);
                         false
                     }
                     Ok(HostUpdate::Branch(BranchUpdate::Conflict)) => {
@@ -2576,6 +2666,32 @@ impl ThroughHold {
     }
 }
 
+/// Whether the owner's Merge anyway on step `step`, made while a setting kept its merge with them
+/// (#4620), still stands: it is for the head its card showed, and for `updating`'s merge of the
+/// base branch into it, but for no other ready head; and for the break of main it named, not for
+/// `failing`, another one that holds the pull request now. One that doesn't stand is dropped.
+fn anyway_stands(
+    pauses: &RunPauses,
+    step: &str,
+    ready: Option<&str>,
+    updating: Option<&Updating>,
+    failing: Option<u64>,
+) -> bool {
+    let Some(head) = pauses.merged_anyway_head(step) else {
+        return false;
+    };
+    let other = ready.filter(|ready| *ready != head);
+    let updated = other.filter(|ready| updating.is_some_and(|u| u.only_updated(&head, ready)));
+    if failing.is_some() || (other.is_some() && updated.is_none()) {
+        pauses.drop_merge_anyway(step, Some(&head));
+        return false;
+    }
+    if let Some(ready) = updated {
+        pauses.move_merge_anyway(step, &head, ready);
+    }
+    true
+}
+
 /// The open `P0` issue that holds the merge of step `step`'s ready pull request `ready` while
 /// its repository's main is failing (#1879, see [`ThroughHold::held_by`]).
 fn main_failing(
@@ -3043,13 +3159,6 @@ async fn try_review(
         return Ok(String::new());
     }
     let fresh = profile.reload()?;
-    ensure!(
-        fresh.config.delegate_signoffs,
-        "delegated sign-offs were turned off during the review"
-    );
-    if let Some(why) = declines_kept(&fresh, plan, step, pr) {
-        bail!(why);
-    }
     creds.confirm_account(&fresh, &slug)?;
     let upheld = answers
         .iter()
@@ -3063,6 +3172,16 @@ async fn try_review(
                 !cancelled.requested() && !stopped.requested() && !agent.standby(),
                 "the step stopped before the boss could reply"
             );
+            // Asked again before each answer: a setting made meanwhile, even since the last one,
+            // keeps the rest with the owner (#4620).
+            let fresh = profile.reload()?;
+            ensure!(
+                fresh.config.delegate_signoffs,
+                "delegated sign-offs were turned off during the review"
+            );
+            if let Some(why) = declines_kept(&fresh, plan, step, pr) {
+                bail!(why);
+            }
             creds.answer_decline(answer).await?;
         }
     }
@@ -3652,7 +3771,11 @@ impl MergeFor<'_> {
             }
             self.confirm()?;
             tries += 1;
-            let error = match self.creds.merge(self.slug, &id, self.ready).await {
+            // Its host reads more before it merges: it asks once more right before it does.
+            let still_may = || rule.boss_may(self.profile);
+            let merge = self.creds.merge(self.slug, &id, self.ready, &still_may);
+            let error = match merge.await {
+                Ok(MergeStart::Kept) => return Ok(MergeDone::Kept),
                 Ok(MergeStart::Merged) => {
                     line.merged();
                     self.record(&id, without_ci).await;
@@ -3662,7 +3785,7 @@ impl MergeFor<'_> {
                     // GitHub's queue merges in its own order: the next pull request's turn
                     // needn't wait for this one's (#2496).
                     drop(turn);
-                    return self.follow_queue(&id, without_ci, line).await;
+                    return self.follow_queue(&id, without_ci, line, &rule).await;
                 }
                 Err(error) => error,
             };
@@ -3711,11 +3834,21 @@ impl MergeFor<'_> {
     /// Follows the pull request the boss added to GitHub's merge queue, which its base
     /// branch's rules require (#2496), until the queue merges it or removes it. Its card says
     /// it is in GitHub's merge queue meanwhile. A merge the queue made is recorded once, even
-    /// if the step ends meanwhile; the boss doesn't merge it any other way.
-    async fn follow_queue(&self, id: &str, without_ci: bool, line: &RepoLine) -> Result<MergeDone> {
+    /// if the step ends meanwhile; the boss doesn't merge it any other way. Once `rule` keeps
+    /// the merge with its owner (#4620), the boss takes it out of the queue; while it can't, it
+    /// tries again at each look, and the card says that the queue will still merge it.
+    async fn follow_queue(
+        &self,
+        id: &str,
+        without_ci: bool,
+        line: &RepoLine,
+        rule: &MergeRule,
+    ) -> Result<MergeDone> {
         let shown = self.github_queue.clone().unwrap_or_default();
         *shown.lock().unwrap() = Some((IN_GITHUB_QUEUE.to_owned(), merge_queue::now_ms()));
-        let result = self.follow_queue_until_done(id, without_ci, line).await;
+        let result = self
+            .follow_queue_until_done(id, without_ci, line, rule, &shown)
+            .await;
         *shown.lock().unwrap() = None;
         result
     }
@@ -3725,11 +3858,19 @@ impl MergeFor<'_> {
         id: &str,
         without_ci: bool,
         line: &RepoLine,
+        rule: &MergeRule,
+        shown: &GithubQueue,
     ) -> Result<MergeDone> {
         let host = self.creds.host_name();
+        let say = |words: String| {
+            if let Some((said, _)) = &mut *shown.lock().unwrap() {
+                *said = words;
+            }
+        };
         let started = std::time::Instant::now();
         let mut failed = 0;
         let mut stopped = None;
+        let mut taken_out = false;
         loop {
             match self.creds.merge_queue_state(self.slug, self.ready).await {
                 Ok(QueueState::Merged { by_boss: true }) => {
@@ -3738,10 +3879,29 @@ impl MergeFor<'_> {
                     return Ok(MergeDone::ByBoss);
                 }
                 Ok(QueueState::Merged { by_boss: false }) => return Ok(MergeDone::ByOther),
+                // A queue that just let it go may still list it.
+                Ok(_) | Err(_) if taken_out => return Ok(MergeDone::Kept),
                 Ok(QueueState::Removed(why)) => {
                     bail!("{host}'s merge queue removed the pull request: {why}")
                 }
-                Ok(QueueState::Queued) => failed = 0,
+                Ok(QueueState::Queued) => {
+                    failed = 0;
+                    if rule.boss_may(self.profile) {
+                        say(IN_GITHUB_QUEUE.to_owned());
+                    } else {
+                        match self.creds.dequeue(self.slug, id, self.ready).await {
+                            // The queue may have merged it first: it looks once more.
+                            Ok(()) => {
+                                taken_out = true;
+                                continue;
+                            }
+                            Err(error) => {
+                                let why = crate::runs::one_line(&format!("{error:#}"));
+                                say(format!("{STAYS_IN_GITHUB_QUEUE} ({why})"));
+                            }
+                        }
+                    }
+                }
                 Err(error) => {
                     failed += 1;
                     if failed >= GITHUB_QUEUE_READS {
@@ -4596,7 +4756,9 @@ impl BatchLead {
                 return Ok(MemberMerge::Kept);
             }
             tries += 1;
-            let error = match creds.merge(slug, id, ready).await {
+            let still_may = || self.boss_may(host, member);
+            let error = match creds.merge(slug, id, ready, &still_may).await {
+                Ok(MergeStart::Kept) => return Ok(MemberMerge::Kept),
                 Ok(MergeStart::Merged) => return Ok(MemberMerge::Done(Done::Merged)),
                 // Its rules require GitHub's merge queue (#2496): the member goes alone,
                 // and its own merge follows it in the queue.
@@ -4904,6 +5066,21 @@ impl Drop for UnattendedQueue {
     }
 }
 
+/// Has `say` put on its card what `shown` says while a pull request the boss watches alone is in
+/// GitHub's merge queue, every [`merge_queue::POLL`]; never resolves.
+async fn show_github_queue(
+    shown: &GithubQueue,
+    mut say: impl FnMut(String),
+) -> std::convert::Infallible {
+    loop {
+        let words = (shown.lock().unwrap().as_ref()).map(|(words, _)| words.clone());
+        if let Some(words) = words {
+            say(words);
+        }
+        tokio::time::sleep(merge_queue::POLL).await;
+    }
+}
+
 /// No clone or worker credentials: only verify readiness and, if allowed, merge it. As for a
 /// pull request its folder's agent follows (#1510), the merge waits for the plan's sign-offs
 /// that `approved` doesn't have yet, which the run keeps up to date, but for those after it.
@@ -4971,7 +5148,7 @@ pub(super) async fn watch_without_peer(
         }
     });
     // What it last said, how CI stood on the head then, its place in the merge queue, the
-    // `.proofkin/` change its card showed, the head whose merge it left to its owner, and who
+    // `.proofkin/` change its card showed, the head whose merge its owner may ask for, and who
     // merges it.
     let mut last = (String::new(), None, None, None, None, None);
     let mut pause_changes = ctx.pauses.subscribe();
@@ -5025,15 +5202,12 @@ pub(super) async fn watch_without_peer(
         let line = repo_line(host, slug);
         let seen = line.merges();
         // Who merges it, by the settings as saved now (#4620).
+        let its_repo = StepRepo {
+            host: Some(host.to_owned()),
+            slug: slug.to_owned(),
+        };
+        let ruling = MergeAsk::settle(plan, step, &ctx.pauses, Some(its_repo), profile);
         queue.asks = MergeAsk::of(plan, step, &ctx.pauses);
-        let ruling = queue
-            .asks
-            .clone()
-            .in_repo(Some(StepRepo {
-                host: Some(host.to_owned()),
-                slug: slug.to_owned(),
-            }))
-            .read(profile);
         let checked = async {
             let current = profile.reload()?;
             // On the repository's host, with the account the boss merges with there (#1894).
@@ -5058,6 +5232,23 @@ pub(super) async fn watch_without_peer(
             ))
         }
         .await;
+        // A Merge anyway for another head, or another break of main, than this one doesn't
+        // count: its owner is asked again (#4620).
+        if let (Some(updating), Some(head)) = (&mut queue.updating, &head_seen.head) {
+            updating.saw(head);
+        }
+        if queue.asks.anyway
+            && let Ok((_, state, _, failing, _)) = &checked
+        {
+            let ready = match state {
+                UnattendedPull::Ready { ready, .. } => Some(ready.head.as_str()),
+                _ => None,
+            };
+            let updating = queue.updating.as_ref();
+            if !anyway_stands(&ctx.pauses, &step.id, ready, updating, *failing) {
+                continue;
+            }
+        }
         // Under the strict merge queue it merges in its turn, on the latest base (#3115).
         let strict = ruling.boss_may && matches!(checked, Ok((.., PlanMergeQueue::Strict)));
         // It keeps its place in the queue only while it waits there, and leaves it otherwise.
@@ -5070,6 +5261,9 @@ pub(super) async fn watch_without_peer(
         let ci = head_seen.ci;
         // Its merge is held while a sign-off still holds it too (#4575).
         let held_unsigned = AtomicBool::new(false);
+        // The ready head its card's Merge anyway is for, while a setting keeps the merge with
+        // its owner and main is failing (#4620).
+        let anyway_ready = std::sync::Mutex::new(None::<ReadyPullRequest>);
         // Whether its card says already who merges it (#4620).
         let decision_shown = last.5.as_ref() == Some(&ruling.decision);
         let mut waiting = |text: String,
@@ -5084,7 +5278,10 @@ pub(super) async fn watch_without_peer(
                 .unwrap()
                 .clone()
                 .filter(|change| left.is_some() || change.approved);
-            let left_head = left.map(|ready| ready.head.clone());
+            let shown_ready = left
+                .cloned()
+                .or_else(|| anyway_ready.lock().unwrap().clone());
+            let left_head = shown_ready.as_ref().map(|ready| ready.head.clone());
             if last.0 != text
                 || last.1 != ci
                 || last.2 != queue_words
@@ -5094,7 +5291,7 @@ pub(super) async fn watch_without_peer(
             {
                 let mut progress = watch_progress(pull, &text, kind);
                 progress.merge_left = left.is_some();
-                progress.ready_pull_request = left.cloned();
+                progress.ready_pull_request = shown_ready;
                 progress.merge_owner = owner;
                 progress.merge_by = Some(Box::new(ruling.decision.clone()));
                 progress.merge_signoff =
@@ -5193,6 +5390,7 @@ pub(super) async fn watch_without_peer(
                     let mut text = "ready for you to merge".to_owned();
                     if let Some(issue) = failing {
                         text += &format!("; {}", crate::fix_main::hold::held_words(issue));
+                        *anyway_ready.lock().unwrap() = Some(ready.clone());
                     }
                     waiting(text, Waiting::Merge, None, true, failing, None);
                 } else if !holding.is_empty() {
@@ -5355,6 +5553,7 @@ pub(super) async fn watch_without_peer(
                         .into(),
                     );
                     keep(ctx, &step.id, &sent);
+                    let github_shown = GithubQueue::default();
                     let merge = MergeFor {
                         agent,
                         profile,
@@ -5369,7 +5568,7 @@ pub(super) async fn watch_without_peer(
                         stopped: None,
                         started,
                         through: ThroughHold::of(profile, ctx, plan, step),
-                        github_queue: None,
+                        github_queue: Some(github_shown.clone()),
                         turn: strict.then(|| queue.turn()),
                     };
                     let recheck = Recheck::Unattended {
@@ -5385,6 +5584,10 @@ pub(super) async fn watch_without_peer(
                     let done = tokio::select! {
                         done = merge.merge(id, false, &recheck, &line, seen) => done,
                         never = queue.keep_seen() => match never {},
+                        never = show_github_queue(&github_shown, |words| {
+                            let text = format!("ready to merge; {words}");
+                            waiting(text, Waiting::Merge, None, false, None, Some(words));
+                        }) => match never {},
                     };
                     match done {
                         Ok(MergeDone::ByBoss) => {
@@ -5701,6 +5904,8 @@ fn merged_head_checks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner_keeps::{KeepsChange, MergeKept};
+    use crate::project::{Project, ProjectStore};
 
     /// Issue #2853: a pull request the boss watched without its peer, for work that only
     /// deferred its `test` check because it fails on its worker without the change too,
@@ -6342,6 +6547,9 @@ mod tests {
         assert_eq!(numbers, [9, 7]);
     }
 
+    /// What happens as the boss reads the review threads of the pull request of an ID.
+    type OnThreads = Box<dyn Fn(&str) + Send + Sync>;
+
     /// A repository's host as a batch's lead finds it (see [`MergeHost`]): main at each head
     /// of `mains` in turn, then at the last; the other branches at `branches`; the batch's
     /// pull request at `conflict` conflicting, if any. A merge of #N leaves main at its merge
@@ -6354,8 +6562,11 @@ mod tests {
         protected_on: Option<String>,
         made: std::sync::Mutex<HashMap<u64, String>>,
         asked: std::sync::Mutex<Vec<String>>,
+        /// What happens as the merge of a pull request reads its host, before it merges.
+        before_merge: Option<Box<dyn Fn(u64) + Send + Sync>>,
         /// What happens as the boss merges a pull request.
         on_merge: Option<Box<dyn Fn() + Send + Sync>>,
+        on_threads: Option<OnThreads>,
     }
 
     impl TrainHost {
@@ -6437,7 +6648,14 @@ mod tests {
             _slug: &str,
             _id: &str,
             ready: &ReadyPullRequest,
+            still_may: crate::github::StillMay<'_>,
         ) -> Result<MergeStart> {
+            if let Some(before_merge) = &self.before_merge {
+                before_merge(ready.number);
+            }
+            if !still_may() {
+                return Ok(MergeStart::Kept);
+            }
             self.ask(format!("merge #{} at {}", ready.number, ready.head));
             if let Some(on_merge) = &self.on_merge {
                 on_merge();
@@ -6446,6 +6664,13 @@ mod tests {
             *self.mains.lock().unwrap() = std::iter::once(made.clone()).collect();
             self.made.lock().unwrap().insert(ready.number, made);
             Ok(MergeStart::Merged)
+        }
+
+        async fn reopened_threads(&self, _slug: &str, id: &str) -> Result<Vec<reviews::Reopened>> {
+            if let Some(on_threads) = &self.on_threads {
+                on_threads(id);
+            }
+            Ok(Vec::new())
         }
 
         async fn changed_paths(
@@ -6860,50 +7085,113 @@ mod tests {
     }
 
     /// Issue #4620: project shop, which #9's plan is in, starts to keep merges with its owner
-    /// while the boss merges the batch another plan leads. The boss merges #5, which is in no
-    /// project, but not #9, though CI passed on both: #9 goes back to its own plan.
+    /// while the boss merges the batch another plan leads: as it merges #5, as it reads #9's
+    /// review threads, its last look before #9's merge, or as that merge reads its host first.
+    /// The boss merges #5, which is in no project, but not #9, though CI passed on both: #9
+    /// goes back to its own plan.
     #[tokio::test]
     async fn a_batch_stops_at_a_member_whose_project_starts_to_keep_merges_with_its_owner() {
-        use crate::owner_keeps::{KeepsChange, MergeKept};
-        use crate::project::{Project, ProjectStore};
+        for (slug, when) in [
+            ("acme/train-kept", "as #5 merges"),
+            ("acme/train-kept-at-last", "at the last look"),
+            ("acme/train-kept-in-merge", "in the merge of #9"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, mut train) = train_behind_update(dir.path(), slug);
+            let (agent, profile) = merging_boss(dir.path()).await;
+            let shop = shop_of(&profile, slug);
+            shop(MergeKept::Default);
+            let asks = MergeAsk {
+                project: Some("shop".into()),
+                ..MergeAsk::default()
+            };
+            train.members[1].asks = Some(asks.clone());
+            merge_queue::update_all(&path, |queues| {
+                queues.batches[0].members[1].asks = Some(asks);
+            })
+            .unwrap();
+            let mut host = TrainHost::new(&["m1"], &[("p2p/a", "a1")]);
+            match when {
+                "at the last look" => {
+                    host.on_threads = Some(Box::new(move |id| {
+                        if id == "PR_9" {
+                            shop(MergeKept::Owner);
+                        }
+                    }));
+                }
+                "in the merge of #9" => {
+                    host.before_merge = Some(Box::new(move |number| {
+                        if number == 9 {
+                            shop(MergeKept::Owner);
+                        }
+                    }));
+                }
+                _ => host.on_merge = Some(Box::new(move || shop(MergeKept::Owner))),
+            }
+            let lead = lead_of(&agent, &profile, &path, train);
+            let mut section = None;
+            let ready = queue_entry_of(slug, 5, "a", "a1");
+            let (end, _) = tokio::join!(
+                lead.lead(&host, "github.com", &mut section),
+                joins_once_passed(&path, &host, ready)
+            );
+            assert_eq!(host.merges(), ["merge #5 at a1"], "{when}");
+            let alone: Vec<_> = end.unwrap().alone.iter().map(|m| m.number).collect();
+            assert_eq!(alone, [9]);
+        }
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let slug = "acme/train-kept";
-        let (path, mut train) = train_behind_update(dir.path(), slug);
-        let (agent, profile) = merging_boss(dir.path()).await;
+    /// Saves who merges the pull requests of project shop, of repository `slug`.
+    fn shop_of(profile: &Profile, slug: &'static str) -> impl Fn(MergeKept) + Send + Sync + use<> {
         let projects = profile.projects_path();
-        let shop = move |merge| {
+        move |merge| {
             let shop = Project::new("shop", &[slug.to_owned()], &[], None).unwrap();
             let change = KeepsChange {
                 merge: Some(merge),
                 delegate: None,
             };
             ProjectStore::update(&projects, |store| Ok(store.replace(shop, change))).unwrap();
+        }
+    }
+
+    /// Issue #4620: Merge anyway on a kept merge goes on with the boss's own update of its head,
+    /// by its host or its agent, and with nothing else: not with a head no update made, one a
+    /// round that resolves a conflict made, or one pushed on top of the update.
+    #[test]
+    fn a_kept_merge_anyway_stands_only_for_its_head_and_the_bosss_update_of_it() {
+        let host = |merged| UpdateBy::Host {
+            why: "its agent can't".into(),
+            merged,
         };
-        shop(MergeKept::Default);
-        let asks = MergeAsk {
-            project: Some("shop".into()),
-            ..MergeAsk::default()
-        };
-        train.members[1].asks = Some(asks.clone());
-        merge_queue::update_all(&path, |queues| {
-            queues.batches[0].members[1].asks = Some(asks);
-        })
-        .unwrap();
-        let host = TrainHost {
-            on_merge: Some(Box::new(move || shop(MergeKept::Owner))),
-            ..TrainHost::new(&["m1"], &[("p2p/a", "a1")])
-        };
-        let lead = lead_of(&agent, &profile, &path, train);
-        let mut section = None;
-        let ready = queue_entry_of(slug, 5, "a", "a1");
-        let (end, _) = tokio::join!(
-            lead.lead(&host, "github.com", &mut section),
-            joins_once_passed(&path, &host, ready)
-        );
-        assert_eq!(host.merges(), ["merge #5 at a1"]);
-        let alone: Vec<_> = end.unwrap().alone.iter().map(|m| m.number).collect();
-        assert_eq!(alone, [9]);
+        let merged = || host(Some(Instant::now()));
+        for (what, by, saw, ready, stands) in [
+            ("its host's update", merged(), &["b"][..], "b", true),
+            ("its agent's", UpdateBy::Agent, &["b"], "b", true),
+            ("a push on top", merged(), &["b", "c"], "c", false),
+            ("a push first", host(None), &["b"], "b", false),
+            ("a conflict round", UpdateBy::Conflict, &["b"], "b", false),
+        ] {
+            let pauses = RunPauses::default();
+            assert!(pauses.merge_anyway_of("ship", 3, "a"));
+            let mut updating = Updating::new("a".into(), "main".into(), RepoHost::Github, by);
+            for head in saw {
+                updating.saw(head);
+            }
+            let updating = Some(&updating);
+            assert!(anyway_stands(&pauses, "ship", None, updating, None));
+            let now = anyway_stands(&pauses, "ship", Some(ready), updating, None);
+            assert_eq!(now, stands, "{what}");
+            let head = pauses.merged_anyway_head("ship");
+            assert_eq!(head.as_deref(), stands.then_some(ready), "{what}");
+        }
+        let pauses = RunPauses::default();
+        assert!(pauses.merge_anyway_of("ship", 3, "a"));
+        assert!(anyway_stands(&pauses, "ship", Some("a"), None, None));
+        assert!(!anyway_stands(&pauses, "ship", Some("a"), None, Some(5)));
+        assert_eq!(pauses.merged_anyway("ship"), None, "another break of main");
+        assert!(pauses.merge_anyway_of("ship", 3, "a"));
+        assert!(!anyway_stands(&pauses, "ship", Some("b"), None, None));
+        assert_eq!(pauses.merged_anyway("ship"), None, "a head nothing updated");
     }
 
     /// Issue #3041: a train merges nothing on CI from a main older than main as it is, nor at a

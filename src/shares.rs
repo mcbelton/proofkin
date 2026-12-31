@@ -148,6 +148,10 @@ pub struct ShareInfo {
     /// A linked repository: `owner/repo` or, off github.com, `host/owner/repo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Its agent can't read which repositories its folders are linked to, so `repo` doesn't say
+    /// that this one is linked to none. Older agents don't say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repo_unknown: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -965,6 +969,8 @@ impl ShareStore {
                     access,
                     pull_request_takeover: repo.is_some() && s.pull_requests && s.worktrees,
                     repo,
+                    // The agent says when it can't read them (see `Inner::shares_for`).
+                    repo_unknown: false,
                     checks: s.checks.keys().cloned().collect(),
                     worktrees: s.worktrees,
                     cargo_lock: s.has_cargo_lock(),

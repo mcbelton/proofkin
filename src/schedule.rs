@@ -630,7 +630,7 @@ pub(crate) fn person_waits(
     use crate::owner_keeps::{Settings, Who, who_merges, who_signs_off};
     use crate::plan::{Target, ancestors, delegable};
 
-    let sign_offs = Settings::of_sign_offs(profile, plan, peers, squads);
+    let sign_offs = Settings::of_sign_offs(profile, plan, &[], peers, Some(squads));
     let owner_merges = |step| {
         let settings = Settings::of_merge(profile, plan, step, peers, squads);
         who_merges(&settings, step).who == Who::Owner

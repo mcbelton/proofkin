@@ -336,7 +336,7 @@ impl Agent {
         let reply = self.await_reply(target, task_id, rx);
         if let (Some(id), Some(steps), Some(review)) = (local, steps, review) {
             if let Some(bump) = &review.release_bump {
-                if let Some(why) = self.kept_for_owner(&review) {
+                if let Some(why) = self.kept_for_owner(&review, &steps) {
                     self.set_approval_review_reason(id, Some(why));
                     return reply.await;
                 }
@@ -349,6 +349,12 @@ impl Agent {
                 let entry = bump.audit(self, task_id, ask, &review.origin, &steps, &result);
                 let decision = match result {
                     Ok(note) => {
+                        // The check may have fetched from the host: the settings as saved now
+                        // decide.
+                        if let Some(why) = self.kept_for_owner(&review, &steps) {
+                            self.set_approval_review_reason(id, Some(why));
+                            return reply.await;
+                        }
                         self.answer_as(
                             id,
                             Answer::Approve,
@@ -390,7 +396,7 @@ impl Agent {
             match self.reload_delegate_setting(&review.profile) {
                 Ok((profile, observed)) => {
                     setting = observed;
-                    if let Some(why) = self.kept_for_owner(review) {
+                    if let Some(why) = self.kept_for_owner(review, steps) {
                         self.set_approval_review_reason(id, Some(why));
                     } else if profile.config.delegate_signoffs {
                         tokio::select! {
@@ -446,7 +452,7 @@ impl Agent {
         if !fresh.config.delegate_signoffs {
             bail!("delegated sign-offs were turned off during the review");
         }
-        if let Some(why) = self.kept_for_owner(review) {
+        if let Some(why) = self.kept_for_owner(review, steps) {
             bail!(why);
         }
         self.answer_as(
@@ -460,12 +466,16 @@ impl Agent {
 
     /// Why the sign-off stays with its owner by the settings as saved now (#4620): its
     /// project's or a repository's, or one that can't be read. None when nothing keeps it, or
-    /// only the boss's own setting, which the owner can turn on while it waits.
-    fn kept_for_owner(&self, review: &crate::signoff::Review) -> Option<String> {
+    /// only the boss's own setting, which the owner can turn on while it waits. `steps` is the
+    /// finished work the sign-off covers.
+    fn kept_for_owner(
+        &self,
+        review: &crate::signoff::Review,
+        steps: &ApprovalSteps,
+    ) -> Option<String> {
         let (profile, plan) = (&review.profile, &review.plan);
         let squads = crate::plan::SquadStore::load(&profile.squads_path()).ok();
-        let repos = crate::project::work_repos(plan, &self.peers(), squads.as_ref());
-        let settings = Settings::read(profile, plan.project.as_deref(), &repos);
+        let settings = Settings::of_sign_offs(profile, plan, steps, &self.peers(), squads.as_ref());
         let decision = who_signs_off(&settings, plan, &review.step);
         let only_off = decision.from == SetBy::Boss
             && profile

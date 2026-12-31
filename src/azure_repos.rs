@@ -1472,6 +1472,7 @@ impl AzureRepos {
         let evaluations = self.evaluations(pull.number).await?;
         let builds = builds_of(&evaluations)?;
         seen.ci = Some(with_builds(status_of(&pr, pull.number), &builds).ci());
+        seen.head = Some(head.clone());
         if pr["mergeStatus"].as_str() == Some("conflicts") {
             bail!("merge conflicts need to be resolved");
         }
@@ -1970,6 +1971,7 @@ impl MergeHost for AzureRepos {
         _slug: &str,
         _id: &str,
         ready: &ReadyPullRequest,
+        still_may: crate::github::StillMay<'_>,
     ) -> Result<crate::github::MergeStart> {
         let base = &ready.base;
         let rules = self.merge_rules(base).await;
@@ -2026,6 +2028,9 @@ impl MergeHost for AzureRepos {
             },
         });
         let route = [("pullRequestId", ready.number.to_string())];
+        if !still_may() {
+            return Ok(crate::github::MergeStart::Kept);
+        }
         if let Err(error) = self
             .invoke("pullRequests", &route, "PATCH", Some(&body))
             .await
@@ -3877,7 +3882,10 @@ mod tests {
         // The step reports it ready then: its build validation, its CI, passed.
         let status = azure.status(7).await.unwrap();
         assert_eq!(status.merge_wait(), None);
-        azure.merge("acme/app/app", "7", &ready).await.unwrap();
+        azure
+            .merge("acme/app/app", "7", &ready, &|| true)
+            .await
+            .unwrap();
         let merges = fake.lines("merges.jsonl");
         assert_eq!(merges.len(), 1, "{merges:?}");
         assert_eq!(
@@ -4038,7 +4046,7 @@ mod tests {
 
         // A policy that allows no merge type is a refusal: nothing is completed.
         let error = azure
-            .merge("acme/app/app", "7", &ready)
+            .merge("acme/app/app", "7", &ready, &|| true)
             .await
             .expect_err("the boss completes a pull request its policy allows no merge type for");
         assert!(error.downcast_ref::<MergeRefusal>().is_some(), "{error:#}");
@@ -4052,14 +4060,21 @@ mod tests {
         fake.change(|state| state["branchPolicies"] = strategy(true));
         // The target moved, but lastMergeTargetCommit still names the tested base.
         fake.change(|state| state["targetTip"] = json!("e".repeat(40)));
-        let Err(error) = azure.merge("acme/app/app", "7", &ready).await else {
+        let Err(error) = azure.merge("acme/app/app", "7", &ready, &|| true).await else {
             panic!("completed on a different base commit");
         };
         let changed = error.downcast::<crate::pulls::BaseChanged>().unwrap().0;
         assert_eq!(changed.commit, "e".repeat(40));
         assert!(fake.lines("merges.jsonl").is_empty());
         fake.change(|state| state["targetTip"] = json!(ready.base_commit));
-        azure.merge("acme/app/app", "7", &ready).await.unwrap();
+        // A setting made meanwhile keeps the merge with its owner (#4620).
+        let kept = azure.merge("acme/app/app", "7", &ready, &|| false).await;
+        assert_eq!(kept.unwrap(), crate::github::MergeStart::Kept);
+        assert!(fake.lines("merges.jsonl").is_empty());
+        azure
+            .merge("acme/app/app", "7", &ready, &|| true)
+            .await
+            .unwrap();
         let merges = fake.lines("merges.jsonl");
         assert_eq!(merges.len(), 1, "{merges:?}");
         let options = &merges[0]["completionOptions"];

@@ -155,7 +155,7 @@ pub(super) fn with_owner_keeps(text: &str, available: &Available) -> String {
         .collect();
     let sign_offs = !plan.steps.is_empty()
         && !plan.delegate_off
-        && Settings::of_sign_offs(profile, &plan, peers, squads)
+        && Settings::of_sign_offs(profile, &plan, &[], peers, Some(squads))
             .sign_offs_kept()
             .is_some();
     let lines: Vec<&str> = text.lines().collect();

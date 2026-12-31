@@ -62,6 +62,8 @@ value: the **stricter** one wins, whoever starts the plan
   `proofkin repo show` say what each keeps.
 - **The project's form** in Settings › GitHub and the tracker shows and changes a project's
   setting too, under **What stays with you**. A repository's is set with the command.
+- A project's setting is for its own plans. A repository's is for everything the boss does
+  there, and goes by the repository's name: set it again after a rename or a transfer.
 - These settings have no history or Reset yet: change them with the commands above or in the
   form.
 

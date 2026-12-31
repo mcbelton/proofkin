@@ -18,7 +18,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::PeerInfo;
-use crate::plan::{Plan, SquadStore, Step};
+use crate::plan::{Plan, SquadStore, Step, StepState};
 use crate::profile::{PlanMerge, Profile};
 use crate::project::{ProjectStore, StepRepo, step_repos, work_repos};
 use crate::repo_settings::RepoKeeps;
@@ -244,14 +244,19 @@ impl Settings {
     }
 
     /// The settings that hold for `plan`'s sign-offs: those of each repository its steps work
-    /// in, by the folders that connected `peers` share.
+    /// in, by the folders that `peers`, the connected ones, share (see
+    /// [`crate::project::work_repos`]). `done` has the steps finished so far, and `squads` is
+    /// none when they can't be read.
     pub(crate) fn of_sign_offs(
         profile: &Profile,
         plan: &Plan,
+        done: &[(String, StepState)],
         peers: &[PeerInfo],
-        squads: &SquadStore,
+        squads: Option<&SquadStore>,
     ) -> Self {
-        let repos = work_repos(plan, peers, Some(squads));
+        let allowed: Option<Vec<String>> = (profile.trust().ok())
+            .map(|trust| trust.peers.iter().map(|peer| peer.name.clone()).collect());
+        let repos = work_repos(plan, done, peers, squads, allowed.as_deref());
         Self::read(profile, plan.project.as_deref(), &repos)
     }
 

@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::gh_auth::GhAccount;
+use crate::inbox::repos::{InboxRepos, RepoChange, RepoSettings as InboxSettings};
 use crate::owner_keeps::{KeepsChange, OwnerKeeps};
 use crate::profile::Profile;
 use crate::project::{StepRepo, same_host};
@@ -394,30 +395,90 @@ pub struct KeepsChanged {
 pub fn change_keeps(profile: &Profile, input: &str, change: KeepsChange) -> Result<KeepsChanged> {
     let owner = profile.account_profile()?;
     let accounts = RepoAccounts::load(&owner.dir)?;
-    let connected = crate::inbox::repos::named(&accounts, input).ok();
-    let repo = match &connected {
-        Some(repo) => repo.clone(),
-        None => {
+    let repo = match crate::inbox::repos::named(&accounts, input) {
+        Ok(repo) => repo,
+        Err(_) => {
             let default_host = owner.github_account().map_or_else(
                 || crate::github::default_host().to_owned(),
                 |(host, _)| host,
             );
-            crate::tracker::parse_repository(&owner, input, &default_host)?
+            let named = crate::tracker::parse_repository(&owner, input, &default_host)?;
+            // As a linked folder has it, or the setting would never apply there.
+            RepoRef {
+                host: crate::github::canonical_host(&named.host),
+                ..named
+            }
         }
     };
-    let known = connected.is_some()
+    let known = accounts
+        .accounts
+        .iter()
+        .any(|connected| same_repo(&connected.repo, &repo))
         || crate::github::RepoStore::load(&owner.repos_path())?
             .repos
             .iter()
             .any(|linked| {
                 same_host(&linked.host, &repo.host) && linked.slug.eq_ignore_ascii_case(&repo.slug)
             });
-    let path = RepoKeeps::path(&owner.dir);
-    let _lock = crate::store::FileLock::acquire(&path)?;
-    let mut kept = RepoKeeps::load(&owner.dir)?;
-    let keeps = kept.set(&repo, change);
-    crate::store::write_atomic(&path, &serde_json::to_vec_pretty(&kept)?)?;
+    let (keeps, ()) = save_keeps(&owner.dir, &repo, change, |save| save())?;
     Ok(KeepsChanged { repo, keeps, known })
+}
+
+/// Makes `change` to the Inbox settings of the connected repository `name` in `profile`, and
+/// `keeps` to what it keeps with its owner: both, or neither on an error.
+pub fn change_repo(
+    profile: &Profile,
+    name: &str,
+    change: RepoChange,
+    keeps: KeepsChange,
+) -> Result<InboxSettings> {
+    let accounts = RepoAccounts::load(&profile.dir)?;
+    let repo = crate::inbox::repos::named(&accounts, name)?;
+    if keeps.is_empty() {
+        return crate::inbox::repos::set(profile, &repo, change);
+    }
+    let owner = profile.account_profile()?;
+    let (_, set) = save_keeps(&owner.dir, &repo, keeps, |save| {
+        InboxRepos::update(profile, |inbox| {
+            let set = inbox.set(&accounts, &repo, change)?.clone();
+            save()?;
+            Ok(set)
+        })
+    })?;
+    Ok(set)
+}
+
+/// Makes `change` to what `repo` keeps in the settings in `dir`, and returns it with what `write`
+/// does. `write` saves the change with its argument; when it fails after that, the settings go
+/// back to what they were.
+fn save_keeps<T>(
+    dir: &Path,
+    repo: &RepoRef,
+    change: KeepsChange,
+    write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
+) -> Result<(OwnerKeeps, T)> {
+    let path = RepoKeeps::path(dir);
+    let _lock = crate::store::FileLock::acquire(&path)?;
+    let before = RepoKeeps::load(dir)?;
+    let mut after = before.clone();
+    let keeps = after.set(repo, change);
+    let save =
+        |kept: &RepoKeeps| crate::store::write_atomic(&path, &serde_json::to_vec_pretty(kept)?);
+    let mut saved = false;
+    let written = write(&mut || {
+        save(&after)?;
+        saved = true;
+        Ok(())
+    });
+    match written {
+        Ok(value) => Ok((keeps, value)),
+        Err(e) if saved => {
+            save(&before)
+                .with_context(|| format!("putting {} back after: {e:#}", path.display()))?;
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// What `repo` keeps with the owner of `profile`, in words, or that it couldn't be read.
@@ -586,6 +647,34 @@ mod tests {
     }
 
     #[test]
+    fn a_www_github_com_url_sets_what_a_folder_linked_to_that_repository_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let owner = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: None,
+        };
+        let url = "https://www.github.com/acme/web";
+        let set = change_keeps(&profile, url, owner).unwrap();
+        assert_eq!(set.repo, repo("github.com", "acme/web"));
+        let (host, slug) = crate::github::parse_link(url, "github.com").unwrap();
+        let linked = StepRepo {
+            host: Some(host),
+            slug,
+        };
+        let kept = RepoKeeps::load(&profile.dir).unwrap();
+        assert_eq!(kept.of([&linked]).len(), 1);
+
+        connect(
+            &profile,
+            repo("github.com", "acme/web"),
+            RepoAccount::GhAuth { user: "bob".into() },
+        );
+        assert!(change_keeps(&profile, url, owner).unwrap().known);
+        assert_eq!(RepoKeeps::load(&profile.dir).unwrap().all().count(), 1);
+    }
+
+    #[test]
     fn a_change_never_overwrites_repository_settings_that_cant_be_read() {
         let dir = tempfile::tempdir().unwrap();
         let profile = profile(dir.path());
@@ -599,6 +688,52 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"repos\": [");
         let shown = describe_keeps(&profile, &repo("github.com", "acme/web"));
         assert_eq!(shown, UNREADABLE);
+    }
+
+    #[test]
+    fn a_change_of_both_a_repositorys_inbox_settings_and_what_it_keeps_saves_both_or_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let web = repo("github.com", "acme/web");
+        let bob = RepoAccount::GhAuth { user: "bob".into() };
+        connect(&profile, web.clone(), bob);
+        let on = RepoChange {
+            on: Some(true),
+            ..RepoChange::default()
+        };
+        let owner = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: None,
+        };
+        let path = RepoKeeps::path(&profile.dir);
+        std::fs::write(&path, "{\"repos\": [").unwrap();
+        assert!(change_repo(&profile, "acme/web", on.clone(), owner).is_err());
+        assert_eq!(InboxRepos::load(&profile).unwrap().get(&web), None);
+
+        std::fs::remove_file(&path).unwrap();
+        let refused = RepoChange {
+            description: Some("two\nlines".into()),
+            ..on.clone()
+        };
+        assert!(change_repo(&profile, "acme/web", refused, owner).is_err());
+        assert!(RepoKeeps::load(&profile.dir).unwrap().is_empty());
+
+        assert!(change_repo(&profile, "acme/web", on, owner).unwrap().on);
+        let kept = RepoKeeps::load(&profile.dir).unwrap();
+        assert!(kept.get(&web).merge_owner);
+
+        // The Inbox's settings couldn't be written after those were.
+        let back = KeepsChange {
+            merge: Some(MergeKept::Default),
+            delegate: None,
+        };
+        let failed = save_keeps(&profile.dir, &web, back, |save| -> Result<()> {
+            save()?;
+            assert!(RepoKeeps::load(&profile.dir)?.is_empty());
+            anyhow::bail!("the disk is full")
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the disk is full");
+        assert_eq!(RepoKeeps::load(&profile.dir).unwrap(), kept);
     }
 
     #[test]

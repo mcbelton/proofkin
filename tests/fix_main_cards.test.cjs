@@ -6,7 +6,9 @@
 //   repository whose main is failing and "flaky: #8" for a flaky issue, each with its issue.
 // held:   a held pull request's card says "held: main is failing (#7)" and offers its owner Merge
 //   anyway…, which asks first, says "Releasing…" while it releases, and then that it was
-//   released; a refusal shows in the agent's words. Another's or an unheld one has none.
+//   released; a refusal shows in the agent's words. Another's or an unheld one has none. One a
+//   setting keeps with its owner is released at the head its card shows, and offered again at
+//   another (#4620).
 // plan:   a plan drafted from a P0 issue links that issue on its card, first, once, saying
 //   whether main is failing, its tests failed without a change, or a person labeled it P0.
 "use strict";
@@ -185,6 +187,19 @@ async function heldCases() {
   assert.equal(button(done), undefined);
   assert.equal(byClass(done, "merge-anyway-done").textContent, "Released: it merges once it's ready");
   assert.ok(drawn >= 2, "the cards are drawn again");
+
+  // One a setting keeps with its owner (#4620) is offered again, though it was released before
+  // that, and is merged at the head its card shows, and no other: a new push offers it again.
+  const kept = held();
+  kept.progress.merge_by = { who: "owner", from: "project", why: "Its project keeps merges." };
+  kept.progress.ready_pull_request = { number: 12, url, head: "c".repeat(40) };
+  answer = async () => ({ message: "Released pull request #12" });
+  await button(card(kept)).on.click();
+  assert.match(asked.at(-1).body, /at commit ccccccc, and asks again after a new push\.$/);
+  assert.deepEqual(requests.at(-1).body, { pr: url, head: "c".repeat(40) });
+  assert.equal(button(card(kept)), undefined);
+  kept.progress.ready_pull_request.head = "d".repeat(40);
+  assert.equal(button(card(kept)).textContent, "Merge anyway…");
 
   // A refusal shows in the agent's words, and Merge anyway… stays.
   answer = async () => {

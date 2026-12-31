@@ -109,7 +109,8 @@ are shown without `@`, so the card and progress don't mention anyone.
 Whether the boss merges a pull request by itself is a question of your settings, not of the
 branch's rules: a project or a repository can
 [keep merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner). The boss asks it
-again right before each merge, and before it adds a pull request to GitHub's merge queue.
+again right before each merge, before it adds a pull request to GitHub's merge queue, and on
+each look while the pull request is in that queue.
 
 Issue #2496, part 2. The boss merges a plan's pull request only in ways the base branch's
 rules allow:
@@ -128,7 +129,11 @@ rules allow:
   A merge by the queue is recorded once, like the boss's own merge. A removal is left to the
   owner with GitHub's reason. The boss stops following after 12 hours, and leaves the pull
   request in the queue. A pull request step whose merge is blocked only by the queue doesn't
-  wait for a person.
+  wait for a person. On each look the boss asks again who merges it: once a setting keeps the
+  merge with its owner, the boss takes the pull request out of the queue and leaves it to them.
+  When GitHub doesn't let it, the card says that the queue will still merge it, with why, and
+  the boss tries again at its next look. One the queue merged before that stays recorded as the
+  boss's merge.
 - **Never bypassing.** The boss never asks GitHub to bypass the rules (no `--admin`). GitHub
   may call a pull request clean for an account that could bypass them. So before it merges,
   the boss checks the rules itself: the approvals they require, their conversations resolved
@@ -147,7 +152,10 @@ it, and nothing here merges it for you.
 **Merge anyway…** stays your own merge, with its confirmation
 ([Fix main first](fix-main-first.md#in-the-web-ui)): where a project's or a repository's setting
 keeps merges with you, the boss still makes that one merge for you once you confirm it, and no
-other.
+other. It counts for the ready commit its card showed you, and for the boss's own update of that
+commit from the base branch. A new push, another break of main or a setting that starts to keep
+the merge with you after your click ends it: the merge is yours again, and while main fails the
+card offers **Merge anyway…** again.
 
 ## Azure Repos branch policies
 

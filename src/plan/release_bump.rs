@@ -590,15 +590,31 @@ index 3456789..4567890 100644
         agent.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn only_the_release_runs_signoff_approves_and_audits_the_signed_bump() {
-        let home = tempfile::tempdir().unwrap();
-        let profile = Profile::open_in(home.path(), "boss").unwrap();
+    /// Turns the automatic releases of `repo` on or off.
+    fn enable(profile: &Profile, repo: &crate::github::Repo, enabled: bool) {
+        crate::repo_lessons::release_auto::Change {
+            enabled: Some(enabled),
+            ..Default::default()
+        }
+        .save(
+            profile,
+            repo,
+            &crate::repo_lessons::By {
+                name: "owner".into(),
+                id: "id".into(),
+            },
+            "test",
+        )
+        .unwrap();
+    }
+
+    /// example/widgets, which releases by itself, linked to a clone in `home`; and its base.
+    async fn releasing(profile: &Profile, home: &std::path::Path) -> (crate::github::Repo, String) {
         let repo = crate::github::Repo {
             name: "app".into(),
             host: "github.com".into(),
             slug: "example/widgets".into(),
-            path: home.path().join("app"),
+            path: home.join("app"),
             branch: "main".into(),
         };
         crate::github::RepoStore {
@@ -606,24 +622,79 @@ index 3456789..4567890 100644
         }
         .save(&profile.repos_path())
         .unwrap();
-        let enable = |enabled| {
-            crate::repo_lessons::release_auto::Change {
-                enabled: Some(enabled),
-                ..Default::default()
-            }
-            .save(
-                &profile,
-                &repo,
-                &crate::repo_lessons::By {
-                    name: "owner".into(),
-                    id: "id".into(),
-                },
-                "test",
-            )
-            .unwrap();
-        };
-        enable(true);
+        enable(profile, &repo, true);
         let base = clone_with(&repo.path, &lock("]\n")).await;
+        (repo, base)
+    }
+
+    /// The check of a bump may fetch from its host: a setting made meanwhile still counts.
+    #[tokio::test]
+    async fn a_setting_made_while_a_bump_is_checked_leaves_it_to_its_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let (_, base) = releasing(&profile, home.path()).await;
+        let agent = boss_with(WORKER).await;
+        let plan = Plan::parse("bump @worker:app Bump\nok after bump approve @me Check").unwrap();
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("release".into()),
+            release_bump: Some(bump()),
+            ..Default::default()
+        };
+        let review =
+            delegated_review(&plan, &plan.steps[1], &ancestors(&plan, "ok"), &ctx, &[]).unwrap();
+        let steps = vec![("bump".into(), signed(agent.id(), &base, PATCH))].into();
+        let ask = ApprovalAsk::default();
+        let pending = agent.ask_approval(
+            None,
+            agent.new_task_id(),
+            &ask,
+            false,
+            Some(steps),
+            Some(review),
+            None,
+        );
+        tokio::pin!(pending);
+        // It waits for git in the check, so the settings were read before it.
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let request = agent.approvals().pop().unwrap();
+        assert_eq!(request.delegation_error, None);
+        let keep = KeepsChange {
+            delegate: Some(DelegateKept::Off),
+            ..Default::default()
+        };
+        crate::repo_settings::change_keeps(&profile, "github.com/example/widgets", keep).unwrap();
+        let told = async {
+            loop {
+                let request = agent.approvals().pop().unwrap();
+                if let Some(why) = request.delegation_error {
+                    break why;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let why = tokio::select! {
+            answer = &mut pending => panic!("signed without its owner: {}", answer.is_ok()),
+            why = tokio::time::timeout(Duration::from_secs(30), told) => why.unwrap(),
+        };
+        assert_eq!(
+            why,
+            "The owner signs off: repository github.com/example/widgets keeps sign-offs with \
+             the owner."
+        );
+        agent.answer_approval(request.id, true, "").await.unwrap();
+        let answer = pending.await.unwrap();
+        assert!(answer.ok && !answer.evidence.unwrap().delegated);
+        let audit = AuditLog::read(&profile.audit_path(), 10).unwrap();
+        assert_eq!(audit.len(), 1, "only the flow's own entry: {audit:?}");
+        agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_the_release_runs_signoff_approves_and_audits_the_signed_bump() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let (repo, base) = releasing(&profile, home.path()).await;
         let agent = boss_with(WORKER).await;
         let plan = Plan::parse("bump @worker:app Bump\nok after bump approve @me Check").unwrap();
         let mut ctx = RunContext {
@@ -730,7 +801,7 @@ index 3456789..4567890 100644
             assert!(refused.approval_note.as_deref().unwrap().contains(why));
         }
         assert_eq!(AuditLog::read(&profile.audit_path(), 10).unwrap().len(), 6);
-        enable(false);
+        enable(&profile, &repo, false);
         assert!(
             bump()
                 .check(&agent, &steps(signed(agent.id(), &base, PATCH)), &profile)

@@ -414,7 +414,9 @@ run on main.
   (`POST /api/pr/merge-anyway` with `{"pr": "12"}`): the feed and the audit log say so, and
   only that pull request goes on. A new break holds it again. In a project or a repository that
   [keeps merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner), it is the
-  only one of these the boss merges, as your own click.
+  only one of these the boss merges, as your own click, and
+  [only at the ready commit you saw](merge-rules.md#who-merges). There the request may name that
+  commit as `head`, and is refused (`409`) once another is ready.
 - **Released.** Once the issue closes (the fix's pull request closes it, or the workflow
   closes it when main passes), the boss's next look sees it, within 5 minutes, and the held
   pull requests go on in their order.

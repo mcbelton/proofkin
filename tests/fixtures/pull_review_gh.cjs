@@ -1174,6 +1174,13 @@ if (boss && bossFailed < (state.bossFails?.[op] ?? 0)) {
   process.exit(1);
 }
 
+// A setting saved while the boss makes the call `state.onBossCall` names (#4620).
+if (boss && state.onBossCall?.op === op) {
+  const { path: saved, text } = state.onBossCall;
+  fs.writeFileSync(`${saved}.new`, text);
+  fs.renameSync(`${saved}.new`, saved);
+}
+
 switch (op) {
   case "OpenedFrom":
     assert.equal(variables.branch, state.branch);
@@ -1510,10 +1517,23 @@ switch (op) {
     record({ op: "Enqueued", variables: { head: variables.head } });
     data({ enqueuePullRequest: { mergeQueueEntry: { position: 1 } } });
     break;
+  // The boss takes #7 out of the queue (#4620), unless GitHub refuses: `state.dequeueRefusal`.
+  case "DequeuePullRequest":
+    assert.ok(boss);
+    assert.equal(variables.id, "PR_7");
+    if (state.dequeueRefusal) {
+      record({ op: "BossDequeuePullRequest", variables });
+      console.log(JSON.stringify({ data: null, errors: [{ message: state.dequeueRefusal }] }));
+      break;
+    }
+    record({ op: "Dequeued", variables: {} });
+    data({ dequeuePullRequest: { mergeQueueEntry: { position: 1 } } });
+    break;
   case "PlanPullQueue": {
     assert.ok(boss);
     assert.equal(variables.number, 7);
-    const enqueued = prior.some((c) => c.op === "Enqueued");
+    const moves = prior.filter((c) => ["Enqueued", "Dequeued"].includes(c.op));
+    const enqueued = moves.at(-1)?.op === "Enqueued";
     const mergesNow = enqueued && state.queueMerges === true && pullState(prior) === "OPEN";
     if (mergesNow) record({ op: "Merged", variables: { head: head(), queue: true } });
     const merged = mergesNow || pullState(prior) === "MERGED";

@@ -3,6 +3,7 @@ use crate::audit::{
     AuditRecord, PausePlace, PlanActionFrom, PlanPauseEvent, PlanPauseRecord, PlanWaitAction,
     PlanWaitRecord, UiPage,
 };
+use crate::owner_keeps::Who;
 use crate::plan::Pause;
 
 /// Who pauses or resumes a plan or a step, and where they asked (#4359).
@@ -758,8 +759,8 @@ pub(super) async fn merge_pull_request(
     Ok(Json(json!({ "message": message })))
 }
 
-/// An ask to try a merge left to its owner again: pull request `pr`, of the head its card
-/// showed.
+/// An ask to try a merge left to its owner again, or to merge it anyway: pull request `pr`, of
+/// the head its card showed.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MergePullRequest {
@@ -842,19 +843,26 @@ fn retry_merge(
 /// main (#1879, Merge anyway): the boss merges it once it is ready, though main is failing.
 pub(super) async fn merge_anyway_pull_request(
     State(s): State<AppState>,
-    body: Result<Json<HoldPullRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<MergePullRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(ask) = body.map_err(|error| bad_request(error.body_text()))?;
     let (plan, step) = pull_request_step(&s, &ask.pr)?;
-    let message = merge_anyway(&s, plan, &step)?;
+    let message = merge_anyway(&s, plan, &step, ask.head.as_deref())?;
     Ok(Json(json!({ "message": message })))
 }
 
 /// Releases the pull request of step `step` of running plan `plan` from the hold of the issue
 /// that says its repository's main is failing, as its card shows it: audited and said in the
-/// activity. What to tell the owner, or a 404 for a plan that isn't running here or an unknown
-/// step, and a 409 when no failing main holds it, or it was released already.
-fn merge_anyway(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiError> {
+/// activity. Where a setting keeps the merge with its owner (#4620), the boss merges its ready
+/// head for them, and no other. What to tell the owner, or a 404 for a plan that isn't running
+/// here or an unknown step, and a 409 when no failing main holds it, it was released already, or
+/// `head`, which its card showed, isn't its ready head now.
+fn merge_anyway(
+    shared: &Shared,
+    plan: u64,
+    step: &str,
+    head: Option<&str>,
+) -> Result<String, ApiError> {
     let not_found = |what: String| (StatusCode::NOT_FOUND, Json(json!({ "error": what })));
     let conflict = |what: String| (StatusCode::CONFLICT, Json(json!({ "error": what })));
     let control = shared
@@ -875,17 +883,41 @@ fn merge_anyway(shared: &Shared, plan: u64, step: &str) -> Result<String, ApiErr
         .iter()
         .find(|t| t.id == task && t.pull_request && t.finished_ms.is_none())
         .and_then(|t| {
+            let progress = t.progress.as_ref()?;
+            let kept = (progress.merge_by.as_ref()).is_some_and(|by| by.who == Who::Owner);
             Some((
                 t.pull.clone()?,
-                **t.progress.as_ref()?.main_failing.as_ref()?,
+                **progress.main_failing.as_ref()?,
+                kept,
+                (progress.ready_pull_request.as_ref()).map(|ready| ready.head.clone()),
             ))
         });
-    let Some((pull, issue)) = held else {
+    let Some((pull, issue, kept, ready)) = held else {
         return Err(conflict(format!(
             "step {step}'s pull request isn't held while main is failing"
         )));
     };
-    if !control.pauses.merge_anyway(step, issue) {
+    let released = if kept {
+        let Some(ready) = ready else {
+            return Err(super::changed_since(format!(
+                "{}: pull request #{} has no head ready to merge now",
+                crate::approval_bound::CHANGED_SINCE,
+                pull.number
+            )));
+        };
+        if head.is_some_and(|head| !head.trim().eq_ignore_ascii_case(&ready)) {
+            return Err(super::changed_since(format!(
+                "{}: pull request #{}'s head is {ready} now, not {}",
+                crate::approval_bound::CHANGED_SINCE,
+                pull.number,
+                head.unwrap_or_default().trim()
+            )));
+        }
+        control.pauses.merge_anyway_of(step, issue, &ready)
+    } else {
+        control.pauses.merge_anyway(step, issue)
+    };
+    if !released {
         return Err(conflict(format!(
             "pull request #{} was already released to merge anyway",
             pull.number
@@ -3517,6 +3549,54 @@ mod tests {
             files: files.iter().map(|f| (*f).to_owned()).collect(),
             diff_hash: diff_hash.to_owned(),
         }
+    }
+
+    /// Merge anyway on a merge a setting keeps with its owner (#4620) is for the ready head the
+    /// step's card shows: a 409 without one or for another, and the click is kept with that
+    /// head. Where the boss merges by itself it only releases the pull request, at any head.
+    #[tokio::test]
+    async fn merge_anyway_on_a_kept_merge_is_for_the_head_the_card_shows() {
+        let (_root, _profile, agent, server, pauses) = owner_merge_setup(false).await;
+        let s = server.shared.clone();
+        let ready = "c".repeat(40);
+        let show = |who, head: Option<&str>| {
+            for t in s.tasks.lock().unwrap().iter_mut().filter(|t| t.id == 77) {
+                let progress = t.progress.as_mut().unwrap();
+                progress.main_failing = Some(Box::new(3));
+                progress.merge_by = Some(Box::new(crate::owner_keeps::Decision {
+                    who,
+                    from: crate::owner_keeps::SetBy::Project,
+                    why: "project shop".to_owned(),
+                }));
+                progress.ready_pull_request = head.map(|head| crate::protocol::ReadyPullRequest {
+                    url: "https://github.com/acme/app/pull/1115".to_owned(),
+                    number: 1115,
+                    head: head.to_owned(),
+                    base: "main".into(),
+                    base_commit: "b".repeat(40),
+                    without_ci: None,
+                });
+            }
+        };
+        let ask = |head: Option<&str>| match merge_anyway(&s, 5, "ship", head) {
+            Ok(_) => 200,
+            Err((status, _)) => status.as_u16(),
+        };
+        show(Who::Owner, None);
+        assert_eq!(ask(None), 409);
+        show(Who::Owner, Some(&ready));
+        assert_eq!(ask(Some(&"d".repeat(40))), 409);
+        assert_eq!(pauses.merged_anyway("ship"), None);
+        assert_eq!(ask(Some(&ready)), 200);
+        assert_eq!(pauses.merged_anyway("ship"), Some(3));
+        assert_eq!(pauses.merged_anyway_head("ship"), Some(ready.clone()));
+        assert_eq!(ask(Some(&ready)), 409, "released already");
+
+        show(Who::Boss, Some(&ready));
+        assert_eq!(ask(None), 200);
+        assert_eq!(pauses.merged_anyway_head("ship"), None);
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
     }
 
     /// Merge as owner (#3040) approves only the `.proofkin/` change the card showed: a 409

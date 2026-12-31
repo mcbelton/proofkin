@@ -1952,7 +1952,7 @@ fn owner_keeps_notes(
     let signs_off =
         |step: &Step| step.approve && matches!(&step.target, Target::Peer(name) if name == "me");
     let sign_offs = if plan.steps.iter().any(signs_off) {
-        Settings::of_sign_offs(owner, plan, peers, squads).sign_offs_kept()
+        Settings::of_sign_offs(owner, plan, &[], peers, Some(squads)).sign_offs_kept()
     } else {
         None
     };
@@ -2673,6 +2673,7 @@ mod tests {
             name: name.into(),
             access,
             repo: None,
+            repo_unknown: false,
             checks: checks.iter().map(|c| (*c).to_owned()).collect(),
             worktrees,
             cargo_lock: false,
@@ -4198,6 +4199,7 @@ ship after build pr #any:app",
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
                 repo: None,
+                repo_unknown: false,
                 checks: Vec::new(),
                 worktrees: false,
                 cargo_lock: false,
@@ -4300,6 +4302,7 @@ ship after build pr #any:app",
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
                 repo: None,
+                repo_unknown: false,
                 checks: Vec::new(),
                 worktrees: false,
                 cargo_lock: false,
@@ -4454,6 +4457,7 @@ ship after build pr #any:app",
                 name: crate::shares::DATA_SHARE.into(),
                 access: Access::ReadOnly,
                 repo: None,
+                repo_unknown: false,
                 checks: Vec::new(),
                 worktrees: false,
                 cargo_lock: false,

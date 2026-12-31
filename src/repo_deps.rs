@@ -383,7 +383,14 @@ pub enum State {
     Merged { head: String, at_ms: u64 },
     /// The boss added it at commit `head` to its base branch's merge queue at `at_ms`, once its
     /// diff passed the review.
-    Queued { head: String, at_ms: u64 },
+    Queued {
+        head: String,
+        at_ms: u64,
+        /// The repository keeps merges with its owner since then, and the boss couldn't take it
+        /// out of the queue, which its owner heard (#4620).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stays: bool,
+    },
     /// Its diff passed the review at commit `head`, which doesn't hold its base branch's current
     /// commit: the boss asked its bot to rebase it at `at_ms`, under the strict merge queue.
     Rebasing { head: String, at_ms: u64 },
@@ -1071,6 +1078,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::github::MergeStart;
 
     fn repo(root: &Path, name: &str, slug: &str) -> Repo {
         Repo {
@@ -1140,7 +1148,8 @@ mod tests {
     /// A host's diffs and merges: the diff of each pull request (another's can't be read), the
     /// head GitHub reports ready for one whose branch `moved` since its review (else the diff's),
     /// whether its rules need the merge queue, the heads `behind` their base branch, the merges
-    /// it was asked for and the rebases.
+    /// it was asked for and the rebases, those taken out of the merge queue, and why it refuses
+    /// to take one out.
     #[derive(Default)]
     struct Merger {
         diffs: BTreeMap<u64, review::PullDiff>,
@@ -1149,6 +1158,10 @@ mod tests {
         behind: BTreeSet<String>,
         merged: Mutex<Vec<(u64, String)>>,
         rebased: Mutex<Vec<(u64, String)>>,
+        dequeued: Mutex<Vec<(u64, String)>>,
+        stuck: Option<&'static str>,
+        /// What happens as a merge reads the host, before it merges.
+        before_merge: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     #[async_trait]
@@ -1172,13 +1185,39 @@ mod tests {
             })
         }
 
-        async fn merge(&self, _: &Repo, pull: &BotPull, id: &str, head: &str) -> Result<bool> {
+        async fn merge(
+            &self,
+            _: &Repo,
+            pull: &BotPull,
+            id: &str,
+            head: &str,
+            still_may: crate::github::StillMay<'_>,
+        ) -> Result<MergeStart> {
             assert_eq!(id, format!("PR_{}", pull.number));
+            if let Some(before_merge) = &self.before_merge {
+                before_merge();
+            }
+            if !still_may() {
+                return Ok(MergeStart::Kept);
+            }
             self.merged
                 .lock()
                 .unwrap()
                 .push((pull.number, head.to_owned()));
-            Ok(!self.queue)
+            Ok(if self.queue {
+                MergeStart::Queued
+            } else {
+                MergeStart::Merged
+            })
+        }
+
+        async fn dequeue(&self, _: &Repo, pull: &BotPull, head: &str) -> Result<()> {
+            if let Some(why) = self.stuck {
+                bail!("{why}");
+            }
+            let taken = (pull.number, head.to_owned());
+            self.dequeued.lock().unwrap().push(taken);
+            Ok(())
         }
 
         async fn behind(&self, _: &Repo, head: &str) -> Result<bool> {
@@ -1597,8 +1636,9 @@ mod tests {
 
     /// Issue #4620: the boss neither merges a green, reviewed bot pull request of a repository
     /// that keeps merges with its owner, nor asks the bot to rebase one that is behind. The feed
-    /// says why once. Back at the boss's setting, the next look merges it, though the boss leaves
-    /// its plans' pull requests to its owner.
+    /// says why once. A setting made while the merge itself reads GitHub stops it too. Back at
+    /// the boss's setting, the next look merges it, though the boss leaves its plans' pull
+    /// requests to its owner.
     #[tokio::test]
     async fn a_repository_that_keeps_merges_leaves_its_bots_pull_requests_to_its_owner() {
         use crate::owner_keeps::{KeepsChange, MergeKept};
@@ -1655,10 +1695,98 @@ mod tests {
 
         keeps(MergeKept::Default);
         merger.behind.clear();
+        // Kept again as the merge reads GitHub, right before the boss would ask for it.
+        let changes = profile.clone();
+        merger.before_merge = Some(Box::new(move || {
+            let change = KeepsChange {
+                merge: Some(MergeKept::Owner),
+                delegate: None,
+            };
+            crate::repo_settings::change_keeps(&changes, "github.com/acme/app", change).unwrap();
+        }));
+        look(&profile, &host, &merger, &boss, &owner())
+            .await
+            .unwrap();
+        assert!(merger.merged.lock().unwrap().is_empty());
+        let held = super::handled(&profile, &app).unwrap()[&40].state.clone();
+        assert!(matches!(held, State::Held { .. }));
+
+        keeps(MergeKept::Default);
+        merger.before_merge = None;
         look(&profile, &host, &merger, &boss, &owner())
             .await
             .unwrap();
         assert_eq!(*merger.merged.lock().unwrap(), vec![(40, head)]);
+    }
+
+    /// Issue #4620: a bot's pull request is in GitHub's merge queue when its repository starts to
+    /// keep merges with its owner. While the boss can't take it out, the feed says once that the
+    /// queue will still merge it; once it can, the pull request waits for its owner, and the boss
+    /// asks nothing more of the queue.
+    #[tokio::test]
+    async fn a_bot_pull_request_in_the_merge_queue_leaves_it_once_its_repository_keeps_merges() {
+        use crate::owner_keeps::{KeepsChange, MergeKept};
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(root.path(), "alice").unwrap();
+        profile.save().unwrap();
+        let app = repo(root.path(), "app", "acme/app");
+        RepoStore {
+            repos: vec![app.clone()],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        crate::repo_lessons::set_deps(&profile, &app, true, &owner(), "the web UI").unwrap();
+        let title = "Bump lopdf from 0.38.0 to 0.38.1";
+        let host = Host(
+            vec![pull(40, "dependabot", title, Ci::Passing)],
+            BTreeMap::new(),
+        );
+        let head = "a".repeat(40);
+        let bot = ["dependabot[bot]"];
+        let mut merger = Merger {
+            diffs: BTreeMap::from([(40, cargo_diff("lopdf", "0.38.0", "0.38.1", &head, &bot))]),
+            queue: true,
+            stuck: Some("the queue is locked"),
+            ..Merger::default()
+        };
+        let boss = Boss::default();
+        look(&profile, &host, &merger, &boss, &owner())
+            .await
+            .unwrap();
+        let change = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: None,
+        };
+        crate::repo_settings::change_keeps(&profile, "github.com/acme/app", change).unwrap();
+
+        let said = |text: &str| {
+            let told = boss.told.lock().unwrap();
+            told.iter().filter(|t| t.contains(text)).count()
+        };
+        let state = || {
+            let handled = super::handled(&profile, &app).unwrap();
+            handled[&40].state.clone()
+        };
+        for _ in 0..2 {
+            look(&profile, &host, &merger, &boss, &owner())
+                .await
+                .unwrap();
+        }
+        assert_eq!(said("which will merge it"), 1);
+        assert_eq!(said("the queue is locked"), 1);
+        assert!(matches!(state(), State::Queued { stays: true, .. }));
+
+        merger.stuck = None;
+        for _ in 0..2 {
+            look(&profile, &host, &merger, &boss, &owner())
+                .await
+                .unwrap();
+        }
+        assert_eq!(*merger.dequeued.lock().unwrap(), [(40, head.clone())]);
+        assert!(matches!(state(), State::Held { .. }));
+        assert_eq!(said("waits for you"), 1);
+        assert_eq!(*merger.merged.lock().unwrap(), [(40, head)]);
     }
 
     /// Issue #2529: the plan that takes over a bot's failing pull request holds, under the text

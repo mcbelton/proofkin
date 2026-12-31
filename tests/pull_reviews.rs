@@ -3432,6 +3432,41 @@ fn declined_comments_wait_for_the_owner_where_a_project_or_repository_keeps_sign
     );
 }
 
+/// Issue #4620: the repository starts to keep sign-offs with its owner while the boss answers
+/// the first of two declined comments: the boss leaves the other to them.
+#[test]
+fn a_setting_made_between_two_answers_to_declined_comments_leaves_the_rest_to_the_owner() {
+    with_fake_gh(
+        "a_setting_made_between_two_answers_to_declined_comments_leaves_the_rest_to_the_owner",
+        async |gh| {
+            let model = DeclineBoss::split_decisions();
+            let mut f = Fixture::for_declines(gh, Mode::Replies, model.clone()).await;
+            let profile = f.decline_profile(true);
+            let keep = KeepsChange {
+                delegate: Some(DelegateKept::Off),
+                ..Default::default()
+            };
+            change_keeps(&profile, "github.com/acme/app", keep).unwrap();
+            let path = profile.dir.join("repo-settings.json");
+            let kept = fs::read_to_string(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            f.state["onBossCall"] =
+                json!({"op": "ResolveReviewThread", "path": path, "text": kept});
+            f.save();
+            let run = f.decline_plan(&profile, "", "", RunContext::default());
+            let left = "the boss left the declined comments to you: The owner signs off: \
+                        repository github.com/acme/app keeps sign-offs with the owner.";
+            f.waits_for_owner(run, left).await;
+            assert_eq!(model.calls(), 1);
+            let answered = f.calls("BossReplyToReviewThread");
+            assert_eq!(answered.len(), 1, "{answered:?}");
+            assert_eq!(answered[0]["id"], "uphold");
+            assert_eq!(f.calls("BossResolveReviewThread"), [json!({"id":"uphold"})]);
+            f.shutdown().await;
+        },
+    );
+}
+
 #[test]
 fn a_thread_declined_again_after_a_redo_waits_for_a_person_even_after_restart() {
     with_fake_gh(
@@ -4791,7 +4826,7 @@ fn the_owners_merge_anyway_still_merges_in_a_project_that_keeps_merges() {
                 f.wait_calls(watch_calls(unattended), 2).await;
                 assert!(f.calls("MergeAttempt").is_empty(), "nobody clicked yet");
 
-                assert!(pauses.merge_anyway("ship", 3));
+                assert!(pauses.merge_anyway_of("ship", 3, &f.signed));
                 let updates = run.updates.clone();
                 let ship = run.finish().await;
                 assert!(matches!(ship, StepState::Done { .. }), "{ship:?}");
@@ -4807,6 +4842,257 @@ fn the_owners_merge_anyway_still_merges_in_a_project_that_keeps_merges() {
                         ),
                     })
                 );
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+impl Fixture {
+    /// Runs a plan in project `shop` whose step `ship` has a ready pull request, watched by the
+    /// boss (`unattended`) or followed by its peer, with the run's `pauses`.
+    fn shop_plan(&mut self, profile: &Profile, unattended: bool, pauses: &RunPauses) -> MergePlan {
+        if !unattended {
+            return self.kept_plan(profile, Some("shop"), pauses.clone());
+        }
+        let mut ctx = RunContext {
+            pauses: pauses.clone(),
+            merge_checks: self.merge_checks,
+            ..RunContext::default()
+        };
+        // How often the boss looks: `stays_unmerged` waits for several looks.
+        ctx.merge_checks.every = Duration::from_millis(200);
+        self.unattended_plan_in(&["project: shop", SHIP], ctx)
+    }
+
+    /// The boss looks at the pull request a few more times and merges nothing.
+    async fn stays_unmerged(&self, unattended: bool, why: &str) {
+        self.wait_calls(watch_calls(unattended), 4).await;
+        assert!(self.calls("MergeAttempt").is_empty(), "{why}");
+    }
+}
+
+/// Waits for step `ship`'s Merge anyway to be dropped.
+async fn anyway_dropped(pauses: &RunPauses) {
+    wait_for("the Merge anyway to be dropped", || {
+        pauses.merged_anyway("ship").is_none()
+    })
+    .await;
+}
+
+/// Issue #4620: the owner clicked Merge anyway while the boss merged by itself, but the pull
+/// request was held too, so it didn't merge. Then its project starts to keep merges with them:
+/// the click only released it from the failing main, and the boss doesn't merge it once main is
+/// fixed and its hold is released.
+#[test]
+fn an_earlier_merge_anyway_doesnt_merge_once_the_project_starts_to_keep_merges() {
+    with_fake_gh(
+        "an_earlier_merge_anyway_doesnt_merge_once_the_project_starts_to_keep_merges",
+        async |gh| {
+            for unattended in [false, true] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                let profile = f.queue_profile(PlanMergeQueue::Strict);
+                project_merges(&profile, "shop", MergeKept::Default);
+                main_failing(&profile, true);
+                let pauses = RunPauses::default();
+                assert!(pauses.hold_merge("ship", "you"));
+                let run = f.shop_plan(&profile, unattended, &pauses);
+                run.shows("ready to merge", Some(3)).await;
+                assert!(pauses.merge_anyway("ship", 3));
+                run.shows("ready to merge", None).await;
+                assert!(pauses.merged_anyway("ship").is_some());
+
+                project_merges(&profile, "shop", MergeKept::Owner);
+                anyway_dropped(&pauses).await;
+                main_failing(&profile, false);
+                assert!(pauses.release_merge("ship"));
+                run.shows("ready for you to merge", None).await;
+                assert_eq!(run.merge_by()["why"], SHOP_KEEPS);
+                f.stays_unmerged(unattended, "its owner merges it").await;
+                run.task.abort();
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #4620: in a project that keeps merges with its owner, Merge anyway is for the head its
+/// card showed and for the break of main it named. A push to the branch, or another issue of a
+/// failing main, drops it, and the boss merges nothing until the owner clicks again.
+#[test]
+fn a_kept_merge_anyway_ends_with_a_new_push_or_another_break_of_main() {
+    with_fake_gh(
+        "a_kept_merge_anyway_ends_with_a_new_push_or_another_break_of_main",
+        async |gh| {
+            for (pushed, unattended) in [(true, false), (false, false), (false, true)] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                let profile = f.queue_profile(PlanMergeQueue::Strict);
+                project_merges(&profile, "shop", MergeKept::Owner);
+                main_failing(&profile, true);
+                let pauses = RunPauses::default();
+                let run = f.shop_plan(&profile, unattended, &pauses);
+                run.shows("ready for you to merge", Some(3)).await;
+                // Held too, so that the click alone doesn't merge it yet.
+                assert!(pauses.hold_merge("ship", "you"));
+                assert!(pauses.merge_anyway_of("ship", 3, &f.signed));
+                run.shows("ready to merge; merge held by you", None).await;
+                assert!(pauses.merged_anyway("ship").is_some());
+
+                let (head, issue) = if pushed {
+                    (f.merge_main_as_contributor(), 3)
+                } else {
+                    main_failing_on(&profile, 5, true);
+                    (f.signed.clone(), 5)
+                };
+                anyway_dropped(&pauses).await;
+                assert!(pauses.release_merge("ship"));
+                run.shows("ready for you to merge", Some(issue)).await;
+                f.stays_unmerged(unattended, "nobody clicked for this one")
+                    .await;
+                main_failing_on(&profile, issue, false);
+                run.shows("ready for you to merge", None).await;
+                f.stays_unmerged(unattended, "its owner merges it").await;
+
+                main_failing_on(&profile, issue, true);
+                run.shows("ready for you to merge", Some(issue)).await;
+                assert!(pauses.merge_anyway_of("ship", issue, &head));
+                let ship = run.finish().await;
+                assert!(matches!(ship, StepState::Done { .. }), "{ship:?}");
+                assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #4620: in a project that keeps merges with its owner, main moved since CI ran on the
+/// head they clicked Merge anyway at. The boss merges main into it and, once CI passed on that,
+/// merges it for them with no second click: its own update of that head is what they asked for.
+#[test]
+fn a_kept_merge_anyway_goes_on_with_the_bosss_own_update_of_its_head() {
+    with_fake_gh(
+        "a_kept_merge_anyway_goes_on_with_the_bosss_own_update_of_its_head",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            f.state["checkHead"] = json!(f.signed);
+            f.state["checks"] = ci_check("COMPLETED", Some("SUCCESS"));
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.save();
+            f.advance_main("other.txt", "Merged by someone else");
+            let profile = f.queue_profile(PlanMergeQueue::Strict);
+            project_merges(&profile, "shop", MergeKept::Owner);
+            main_failing(&profile, true);
+            let pauses = RunPauses::default();
+            // Not SHIP: its update=off would leave the update to its owner.
+            let ship = "ship after impl pr @worker:app comments=off ci=off";
+            let ctx = RunContext {
+                pauses: pauses.clone(),
+                ..RunContext::default()
+            };
+            let run = f.unattended_plan_in(&["project: shop", ship], ctx);
+            run.shows("ready for you to merge", Some(3)).await;
+            assert!(pauses.merge_anyway_of("ship", 3, &f.signed));
+            wait_for("the boss's update of its head", || {
+                !f.calls("BossUpdateBranch").is_empty()
+            })
+            .await;
+            f.stays_unmerged(true, "the boss waits for CI on the merge")
+                .await;
+            let updates = f.calls("BossUpdateBranch");
+            assert_eq!(updates.len(), 1, "{updates:?}");
+            let head = updates[0]["updated"].as_str().unwrap().to_owned();
+            f.state["ci"] = json!("SUCCESS");
+            f.save();
+            let ship = run.finish().await;
+            assert!(matches!(ship, StepState::Done { .. }), "{ship:?}");
+            assert_eq!(f.calls("MergeAttempt"), [json!({"head": head})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4620: the project starts to keep merges with its owner while the boss reads the review
+/// threads, its last look at the pull request before it merges it, or while the merge itself
+/// reads GitHub once more. It asks the setting again after that, and neither merges it nor adds
+/// it to GitHub's merge queue.
+#[test]
+fn a_setting_made_during_the_last_check_before_a_merge_keeps_it_with_the_owner() {
+    with_fake_gh(
+        "a_setting_made_during_the_last_check_before_a_merge_keeps_it_with_the_owner",
+        async |gh| {
+            for (op, by_queue, unattended) in [
+                ("ReopenedReviewThreads", false, false),
+                ("ReopenedReviewThreads", false, true),
+                ("PlanPullMerge", false, false),
+                ("PlanPullMerge", true, true),
+            ] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                let profile = f.queue_profile(PlanMergeQueue::Strict);
+                project_merges(&profile, "shop", MergeKept::Owner);
+                let path = profile.projects_path();
+                let kept = fs::read_to_string(&path).unwrap();
+                project_merges(&profile, "shop", MergeKept::Default);
+                f.state["onBossCall"] = json!({"op": op, "path": path, "text": kept});
+                if by_queue {
+                    f.state["rules"] = json!([{"type": "merge_queue", "parameters": {}}]);
+                }
+                f.save();
+                let run = f.shop_plan(&profile, unattended, &RunPauses::default());
+                run.shows("ready for you to merge", None).await;
+                assert_eq!(run.merge_by()["why"], SHOP_KEEPS);
+                assert_eq!(f.calls(&format!("Boss{op}")).len(), 1, "{op}");
+                f.stays_unmerged(unattended, "its owner merges it").await;
+                assert!(f.calls("Enqueued").is_empty(), "its owner merges it");
+                run.task.abort();
+                f.shutdown().await;
+            }
+        },
+    );
+}
+
+/// Issue #4620: the pull request is in GitHub's merge queue when its project starts to keep
+/// merges with its owner. While GitHub refuses to take it out, its card says that the queue will
+/// still merge it; then the boss takes it out, and it waits for its owner.
+#[test]
+fn a_setting_made_in_githubs_merge_queue_takes_the_pull_request_out_of_it() {
+    with_fake_gh(
+        "a_setting_made_in_githubs_merge_queue_takes_the_pull_request_out_of_it",
+        async |gh| {
+            for unattended in [false, true] {
+                let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+                f.state["rules"] = json!([{"type": "merge_queue", "parameters": {}}]);
+                f.state["dequeueRefusal"] = json!("the queue is locked");
+                let profile = f.queue_profile(PlanMergeQueue::Strict);
+                project_merges(&profile, "shop", MergeKept::Default);
+                let run = f.shop_plan(&profile, unattended, &RunPauses::default());
+                if !unattended {
+                    // Blocked by the queue alone, as GitHub reports it from now on.
+                    f.state["mergeStateStatus"] = json!("BLOCKED");
+                }
+                f.save();
+                f.wait_calls("BossPlanPullQueue", 3).await;
+                assert_eq!(f.calls("Enqueued"), [json!({"head": f.signed})]);
+
+                project_merges(&profile, "shop", MergeKept::Owner);
+                f.wait_calls("BossDequeuePullRequest", 2).await;
+                run.queue_says(
+                    "in GitHub's merge queue already, which will merge it: the boss couldn't take \
+                     it out for you (the queue is locked)",
+                )
+                .await;
+                f.state["dequeueRefusal"] = Value::Null;
+                f.save();
+                run.shows("ready for you to merge", None).await;
+                wait_for("the pull request out of GitHub's queue", || {
+                    f.calls("Dequeued").len() == 1 && run.queue_shown().is_none()
+                })
+                .await;
+                assert_eq!(run.merge_by()["why"], SHOP_KEEPS);
+                f.stays_unmerged(unattended, "its owner merges it").await;
+                assert_eq!(f.calls("Enqueued").len(), 1, "it isn't queued again");
+                assert_eq!(f.calls("Dequeued").len(), 1);
+                assert!(f.calls("Merged").is_empty());
+                run.task.abort();
                 f.shutdown().await;
             }
         },
@@ -8030,9 +8316,15 @@ fn a_merge_freeze_holds_every_pull_request_and_a_thaw_keeps_single_holds() {
 /// What Fix main first keeps (#1879): issue #3 of acme/app, a real break of main, open (main is
 /// failing) or closed, as the boss's last look at GitHub found it.
 fn main_failing(profile: &Profile, open: bool) {
-    let state = json!({ "repos": { "acme/app": { "issues": { "3": {
+    main_failing_on(profile, 3, open);
+}
+
+/// [`main_failing`], with issue `issue` instead of #3.
+fn main_failing_on(profile: &Profile, issue: u64, open: bool) {
+    let issue = issue.to_string();
+    let state = json!({ "repos": { "acme/app": { "issues": { &issue: {
         "title": "CI is failing on main",
-        "url": "https://github.com/acme/app/issues/3",
+        "url": format!("https://github.com/acme/app/issues/{issue}"),
         "taken_ms": 1,
         "source": { "by": "workflow", "run": 100 },
         "open": open,

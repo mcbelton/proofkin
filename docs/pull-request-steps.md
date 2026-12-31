@@ -1879,7 +1879,9 @@ CI passes needs no plan: the boss reviews its diff and merges it.
   you, which the activity says once for each commit, with why; one a plan takes over or
   supersedes isn't merged. Each one waits for you in a repository that
   [keeps merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner), or whose
-  setting can't be read: the boss doesn't ask the bot to rebase it either.
+  setting can't be read: the boss doesn't ask the bot to rebase it either, and takes one that
+  is in GitHub's merge queue out of it at its next look. When it can't, the activity says once
+  that the queue will still merge it.
 - **Major version updates wait for you.** An update that changes a version's first number
   (tokio 1.40 to 2.0; lopdf 0.38 to 0.42 isn't one), one Renovate marks major, or one whose
   packages and versions Proofkin can't read, isn't taken over on its own: the activity says

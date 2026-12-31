@@ -3552,8 +3552,9 @@ proofkin project remove shop --profile boss
   field. A project that names no tracker stays tracked as the repository it was given first,
   also when another lands before it, while the form lists that one. Under **What stays with
   you**, tick **You merge its pull requests**, **You answer its sign-offs** or both to
-  [keep them with you](#keep-merges-and-sign-offs-with-the-owner); not ticked, the boss's
-  setting applies. Each project also has **Lead**,
+  [keep them with you](#keep-merges-and-sign-offs-with-the-owner) for this project's plans; not
+  ticked, the boss's setting applies. The form names the command that keeps everything in a
+  repository with you. Each project also has **Lead**,
   which opens a new [lead session](lead-sessions.md#the-lead-tab) on it, and **Documents**, which shows
   [its repositories' documents](specs-and-design.md#the-documents-view).
 - **The API:** `POST /api/projects` with `{"name", "repos", "order"?, "tracker"?, "first"?,
@@ -3589,10 +3590,13 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
   request, and again right before it merges, whoever or whatever started the plan: you, a
   schedule, the Inbox, a develop session or a resumed run. One they keep says **ready for you to
   merge**, and stays out of the [merge queue](#the-merge-queue). Releasing a held merge or
-  trying a merge again doesn't change that.
+  trying a merge again doesn't change that. One already in GitHub's merge queue is
+  [taken out of it](merge-rules.md#how-the-boss-merges).
 - **Merge anyway is your own merge.** On a ready pull request held because
   [main is failing](fix-main-first.md#the-merge-hold), **Merge anyway…** asks first, as
   always, then the boss merges that one, though its project or repository keeps merges with you.
+  It counts [for the ready commit you saw](merge-rules.md#who-merges): a new push, another break
+  of main or a setting made after your click ends it.
   With `merge=owner` on the step, or automatic merges off, you merge it on GitHub.
 - **Merges outside plans** follow the repository's setting too: the boss leaves
   [dependency bots' pull requests](pull-request-steps.md#dependency-bots-pull-requests) to you,
@@ -3602,10 +3606,16 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
   `delegate: off`, and so do the review comments a worker declined on its pull requests. The
   sign-off's card says which setting keeps it, or that one couldn't be read. A release bump's
   sign-off waits too. The boss reads the settings when it asks for a sign-off, when delegated
-  sign-offs are turned on, and again before it signs.
-- A step works in the repository that the connected peers have linked to its folder. While no
-  connected peer shares the folder, the boss can't tell which one that is: once any repository
-  has a setting, the sign-off then waits for you, also after the peer is back.
+  sign-offs are turned on, and again before it signs, and before each answer to a declined
+  comment.
+- A step works in the repository that the connected peers have linked to its folder, and a
+  finished one worked in the repository of the peer that signed its evidence. A pinned step that
+  isn't finished also counts the repositories of its `or #squad` fallback. The
+  boss can't tell which one that is while that peer or, for a step that isn't finished, a member
+  of its squad or fallback isn't connected (for `#any`, any peer on the allowlist), while no
+  connected peer shares the folder, or while the peer can't read its own repository links. Once
+  any repository has a setting, the sign-off then waits for you, also after the peer is back.
+  A pinned step without `or #squad` counts only its own peer until it finishes.
 - A pull request step's progress says who merges it as `merge_by`, for example
   `{"who": "owner", "from": "project", "why": "The owner merges: project shop keeps merges with
   the owner."}`. `who` is `owner` or `boss`, `from` the setting that decided, and `why` says so
@@ -3618,7 +3628,8 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
   `delegate: off` still checks out.
 - `--merge owner` keeps merges with the owner, and `--delegate off` sign-offs. `default` for
   either goes back to the boss's setting. An option you leave out stays as it is. A project
-  or a repository without either keeps today's behavior.
+  or a repository without either keeps today's behavior. Given with a repository's Inbox
+  options (`--on`, `--description`, …), both are saved or, on an error, neither.
 - The stricter setting wins, whoever starts the plan. The boss's, the project's, the
   repository's, the plan's and the step's can each keep merges or sign-offs with the owner,
   and none can give the boss what another keeps. A plan can be stricter than its project and
@@ -3629,6 +3640,10 @@ proofkin inbox repo set github.com/acme/web --merge default --profile boss
 - A repository's setting is for plans in no project too. The repository doesn't have to be
   connected. The settings are in the `repo-settings.json` of the owner's profile, and a digital
   worker uses its owner's.
+- A repository's setting goes by its name, as `host/owner/repo`. **It doesn't follow a rename or
+  a transfer**: once the folder is linked again under the new name, the boss's setting applies
+  there. Set the new name (`proofkin inbox repo set <new name> --merge owner`), and the old one
+  back to `default`.
 - A setting that can't be read, such as a damaged file or a project that is no longer there,
   keeps both with the owner. Drafts then say so too, and the plan check warns.
 - `proofkin project list`, `proofkin inbox repo list`, `proofkin repo list` and
