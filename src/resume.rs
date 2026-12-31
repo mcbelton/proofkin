@@ -2335,7 +2335,7 @@ pub struct ReadyResume {
 /// a new run is, against the peers connected to `agent`: the steps that run must be able to
 /// (a reused step needn't). Refused while it, or a run resuming it, is still going.
 pub fn start(agent: &Agent, profile: &Profile, id: &str, ask: &Ask) -> Result<ReadyResume> {
-    let squads = SquadStore::load(&profile.squads_path()).unwrap_or_default();
+    let squads = agent.squads(profile);
     start_with(agent, profile, squads, id, ask)
 }
 

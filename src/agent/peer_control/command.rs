@@ -62,11 +62,23 @@ struct RevokeCommand {
     expires: u64,
 }
 
-/// A peer whose allowlist entry `proofkin peers allow` changed, for the running agent to take
-/// from the saved allowlist (#2205), in an `.allowlist` file.
+/// A peer whose allowlist entry a command changed or removed (`proofkin peers allow`, `peers
+/// own`, `peers remove`...), for the running agent to take from the saved allowlist (#2205,
+/// #4420), in an `.allowlist` file. It says whose entry changed, never how: that is only in the
+/// owner's own file.
 #[derive(Deserialize, Serialize)]
 struct AllowlistCommand {
     peer: iroh::EndpointId,
+    expires: u64,
+}
+
+/// Squads `proofkin squad create`, `squad remove` or `worker remove` changed, for the running
+/// agent to take from the saved ones (#4420), in a `.squads` file.
+#[derive(Deserialize, Serialize)]
+struct SquadsCommand {
+    /// The worker that was deleted (see [`Agent::take_saved_squads`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gone: Option<String>,
     expires: u64,
 }
 
@@ -213,8 +225,11 @@ impl Agent {
     }
 
     /// Asks the running profile to take peer `id`'s allowlist entry as it is saved now
-    /// (`proofkin peers allow`; see [`Agent::take_saved_peer`]): its grants and hourly quota
-    /// apply from its next task. Gives its name. An agent from before #2205 doesn't answer.
+    /// (`proofkin peers allow`, `peers own` and the other commands that change one; see
+    /// [`Agent::take_saved_peer`]): whether it is one of the owner's own peers applies at once,
+    /// and its grants and hourly quota apply from its next task. A peer that is ignored or gone
+    /// there is disconnected at once. Gives its name. An agent from before #2205 doesn't answer,
+    /// and one from before #4420 refuses a peer that is gone.
     pub async fn request_running_allowlist(
         profile: &Profile,
         id: iroh::EndpointId,
@@ -224,6 +239,18 @@ impl Agent {
             expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
         };
         ask_running(profile, "allowlist", &command, COMMAND_WAIT).await
+    }
+
+    /// Asks the running profile to use its squads as they are saved now (`proofkin squad create`
+    /// and `squad remove`, #4420). `gone`: the worker `proofkin worker remove` deleted, which also
+    /// leaves the squads the agent uses while there is no squads file. An agent from before #4420
+    /// doesn't answer.
+    pub async fn request_running_squads(profile: &Profile, gone: Option<&str>) -> Result<()> {
+        let command = SquadsCommand {
+            gone: gone.map(str::to_owned),
+            expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
+        };
+        ask_running(profile, "squads", &command, COMMAND_WAIT).await
     }
 
     pub fn watch_peer_control_commands(&self, profile: Profile, workers: Option<Arc<Supervisor>>) {
@@ -253,6 +280,7 @@ impl Agent {
                                 | "verify"
                                 | "revoke"
                                 | "allowlist"
+                                | "squads"
                         )
                     ) {
                         continue;
@@ -270,11 +298,29 @@ impl Agent {
                         else {
                             continue;
                         };
-                        let result = profile
-                            .trust()
-                            .and_then(|saved| agent.take_saved_peer(&saved, command.peer))
-                            .map_err(|error| format!("{error:#}"));
-                        answer(&file, &result);
+                        let (agent, profile) = (agent.clone(), profile.clone());
+                        // It may wait for a change that is being saved.
+                        tokio::task::spawn_blocking(move || {
+                            let result = agent
+                                .take_peer_from(&profile, command.peer)
+                                .map_err(|error| format!("{error:#}"));
+                            answer(&file, &result);
+                        });
+                        continue;
+                    }
+                    if kind == Some("squads") {
+                        let command = serde_json::from_slice::<SquadsCommand>(&bytes)
+                            .ok()
+                            .filter(|c| crate::runs::unix_now() <= c.expires);
+                        if let Some(command) = command {
+                            let (agent, profile) = (agent.clone(), profile.clone());
+                            tokio::task::spawn_blocking(move || {
+                                let result = agent
+                                    .take_saved_squads(&profile, command.gone.as_deref())
+                                    .map_err(|error| format!("{error:#}"));
+                                answer(&file, &result);
+                            });
+                        }
                         continue;
                     }
                     if kind == Some("revoke") {

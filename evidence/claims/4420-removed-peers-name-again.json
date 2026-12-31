@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "CLI-TRUST-NAME-AGAIN-4420",
+      "area": "peers",
+      "claim": "A new peer allowed on another key under the name of a peer removed from the allowlist gets plan steps without a restart of the agent, once the removed peer's connection has closed.",
+      "tests": [
+        "lib::agent::saved_changes::a_new_peer_with_a_removed_peers_name_isnt_gone",
+        "lib::plan::routing::a_step_goes_to_the_new_peer_that_has_a_removed_peers_name"
+      ]
+    }
+  ]
+}

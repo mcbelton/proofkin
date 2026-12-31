@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "CLI-TRUST-OPEN-PAGES-4420",
+      "area": "web-ui",
+      "claim": "An open page of the running agent's web UI is sent the allowlist as peers github, peers remove and worker create leave it, also with no peer connected.",
+      "tests": ["ui::an_open_page_is_sent_the_peers_the_cli_changes_with_none_connected"]
+    },
+    {
+      "id": "CLI-TRUST-REMOVED-TASKS-4420",
+      "area": "peers",
+      "claim": "When the command line removes or ignores a peer that the running agent already took off its live allowlist, the task the agent gave it fails at once and the peer is told to stop it before its connection closes. Another peer on the allowlist that has its name now doesn't count as gone.",
+      "tests": [
+        "lib::agent::saved_changes::a_task_given_to_a_removed_peer_already_off_the_live_allowlist_stops_at_once"
+      ]
+    }
+  ]
+}

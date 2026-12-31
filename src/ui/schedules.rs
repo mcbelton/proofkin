@@ -598,19 +598,15 @@ pub(super) async fn save_squad(
     {
         return Err(bad_request(format!("'{unknown}' is not on the allowlist")));
     }
-    let saved = {
-        let mut squads = s.squads.lock().unwrap();
-        squads
-            .set(body.name.trim(), body.members)
-            .map_err(|e| bad_request(format!("{e:#}")))?;
-        squads.save(&s.info.profile.squads_path())
-    };
-    saved.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("{e:#}") })),
-        )
-    })?;
+    // A squad that can't be set is refused before anything is saved.
+    SquadStore::default()
+        .set(body.name.trim(), body.members.clone())
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    s.agent
+        .edit_squads(&s.info.profile, |squads| {
+            squads.set(body.name.trim(), body.members)
+        })
+        .map_err(internal)?;
     s.system("info", format!("Squad {} saved", body.name.trim()));
     s.broadcast_peers();
     Ok(Json(json!({ "name": body.name.trim() })))
@@ -620,19 +616,16 @@ pub(super) async fn remove_squad(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let saved = {
-        let mut squads = s.squads.lock().unwrap();
-        if !squads.remove(&name) {
-            return Err(bad_request(format!("there is no squad {name}")));
-        }
-        squads.save(&s.info.profile.squads_path())
-    };
-    saved.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("{e:#}") })),
-        )
-    })?;
+    let mut found = false;
+    s.agent
+        .edit_squads(&s.info.profile, |squads| {
+            found = squads.remove(&name);
+            Ok(())
+        })
+        .map_err(internal)?;
+    if !found {
+        return Err(bad_request(format!("there is no squad {name}")));
+    }
     s.broadcast_peers();
     Ok(Json(json!({ "removed": name })))
 }
