@@ -157,7 +157,7 @@ ship after ok pr @alice:shop
   the description may hold Microsoft 365 content, the description stays off the pull request,
   and the step's card says
   so. A description too long for its host is cut before Proofkin's part, which stays whole,
-  with a note where it was cut. The folder's agent needs Proofkin v0.56.45: an older one leaves
+  with a note where it was cut. The folder's agent needs Proofkin v0.56.46: an older one leaves
   the plan's description out, and the step's card says so. A pull request opened by hand, or
   from a finished run, has Proofkin's part alone.
 - **What changes in the description later** (#4643): one line in Proofkin's part, on GitHub and

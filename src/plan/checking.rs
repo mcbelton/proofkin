@@ -4035,17 +4035,18 @@ ship after build pr #any:app",
     }
 
     /// Issue #4643: a pull request step whose plan wrote the description names, on its card, a
-    /// peer from before pull requests start with it.
+    /// peer from before pull requests start with it. v0.56.45 ships without it, so its peers are
+    /// older ones.
     #[test]
     fn a_pull_request_steps_card_names_a_peer_before_written_descriptions() {
         let since = crate::pulls::DESCRIPTION_SINCE;
         let mut peers = worktree_peers(&["old", "new"]);
-        peers[0].version = Some("0.56.44".into());
+        peers[0].version = Some("0.56.45".into());
         peers[1].version = Some(since.into());
         assert_eq!(
             description_version_note(&peers[0]),
             Some(format!(
-                "its pull request won't have the description the plan wrote: old runs v0.56.44 \
+                "its pull request won't have the description the plan wrote: old runs v0.56.45 \
                  (v{since} adds it)"
             ))
         );

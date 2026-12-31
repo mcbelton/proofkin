@@ -26,6 +26,7 @@ use proofkin::plan::{
     NamedWorkItem, Plan, RunContext, SquadStore, StepState, merge_queue, run_plan_with,
 };
 use proofkin::profile::{CopilotAuth, PlanMerge};
+use proofkin::project::StepRepo;
 use proofkin::pulls::merge_rules::MergeRules;
 use proofkin::pulls::{
     Asked, ChecksWait, CiLog, CommitStatus, CopilotReview, FailedCheck, LogWait, MergedPullRequest,
@@ -903,7 +904,12 @@ impl World {
                 note: None,
                 pull: None,
                 built_on: None,
-                repo: None,
+                // As a run keeps it: only a step known to have worked in the pull request's
+                // repository writes its description (#4643).
+                repo: Some(StepRepo {
+                    host: Some(self.repo.host.clone()),
+                    slug: self.repo.slug.clone(),
+                }),
             },
         );
         let mut said = Vec::new();

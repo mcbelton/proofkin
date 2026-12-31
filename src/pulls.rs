@@ -422,7 +422,7 @@ pub const SUPERSEDES_SINCE: &str = "0.56.19";
 
 /// The first release whose pull request steps start the description with the one their plan
 /// wrote, else with the repository's template ([`PullRequestAsk::description`]).
-pub const DESCRIPTION_SINCE: &str = "0.56.45";
+pub const DESCRIPTION_SINCE: &str = "0.56.46";
 
 /// The first release that takes over an owner's round with what a try of it changed
 /// ([`MovedRound::pending`] with [`MovedRound::patch`], #4476): older ones drop the changes.
