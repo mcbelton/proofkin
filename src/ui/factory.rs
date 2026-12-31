@@ -1252,7 +1252,9 @@ pub(super) fn evaluate(
         if let Err(e) = runner::clean(&store, Some(&worker.profile)) {
             s.system("warn", format!("Could not clean up evaluation {id}: {e:#}"));
         }
-        supervisor.stop(&worker.profile.name).await;
+        if let Err(why) = supervisor.stop(&worker.profile.name).await {
+            s.system("warn", format!("{why:#}"));
+        }
         let ended = match outcome {
             Ok(evaluation) => evaluation,
             Err(e) => match runner::fail(
@@ -1470,8 +1472,10 @@ pub(super) async fn cancel(s: &AppState, id: &str, by: &str) -> Result<Value, Ap
         let _ = runner::clean(&store, worker.as_ref());
     }
     // A canary's worker is a deployment: it keeps running (its canary waits again).
-    if let (Some(supervisor), Some(worker), None) = (&s.info.workers, &worker, &e.canary) {
-        supervisor.stop(&worker.name).await;
+    if let (Some(supervisor), Some(worker), None) = (&s.info.workers, &worker, &e.canary)
+        && let Err(why) = supervisor.stop(&worker.name).await
+    {
+        s.system("warn", format!("{why:#}"));
     }
     s.system("info", format!("Cancelled evaluation {id}"));
     let shown = view(&ended, false);

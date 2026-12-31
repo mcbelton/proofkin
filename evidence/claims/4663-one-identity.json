@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "PROFILE-ONE-IDENTITY-4663",
+      "area": "digital workers",
+      "claim": "A profile without an identity gets one, whoever asks for it at once: those that found none get the same key, the one that is kept. So a new digital worker runs under the key its owner allowlisted, though its owner's agent lists its workers while it creates it, and gets online instead of being refused as unknown (issue #4663).",
+      "tests": [
+        "lib::profile::two_that_find_no_identity_get_the_one_that_is_kept",
+        "lib::profile::callers_at_once_get_one_identity"
+      ]
+    },
+    {
+      "id": "WORKER-DELETED-NO-NEW-IDENTITY-4663",
+      "area": "digital workers",
+      "claim": "A digital worker that is deleted stays deleted, though its owner's agent lists its workers just then: asking a deleted worker for its identity makes no new key, so its folder doesn't come back and its name can be used again (issue #4663).",
+      "tests": [
+        "lib::profile::a_digital_worker_asked_for_its_identity_while_it_is_deleted_stays_deleted",
+        "workers::a_running_worker_is_deleted_in_one_request_though_its_lock_outlasts_its_process"
+      ]
+    },
+    {
+      "id": "PROFILE-LOOK-NOT-AN-AGENT-4663",
+      "area": "digital workers",
+      "claim": "Looking whether an agent runs with a profile is never taken for an agent: another look at the same moment still finds none, and an agent that starts meanwhile waits for the look to end instead of failing as already running. So a step that takes a stopped digital worker back online starts it, though the web UI looks at it just then. A second agent on the profile is still refused at once (issue #4663).",
+      "tests": [
+        "lib::profile::a_look_at_whether_an_agent_runs_isnt_taken_for_an_agent",
+        "lib::profile::an_agent_starts_though_somebody_looks_whether_it_runs"
+      ]
+    }
+  ]
+}

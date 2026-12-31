@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "WORKERS-RUNS-KEPT-APART-4663",
+      "area": "digital workers",
+      "claim": "A run of a digital worker leaves the next one alone. A stop ends only the run it was asked to stop, never one that started in its place. Once a run is over, its owner's agent keeps what the run wrote, then closes its end of the output, even while a process that the worker started keeps the output open. What a worker that failed wrote last is in what its owner is told. When a worker's process was replaced, as in an upgrade, a stop that the replacement doesn't answer ends the replacement (issue #4663).",
+      "tests": [
+        "lib::workers::a_stop_whose_worker_was_started_again_leaves_the_new_run_its_own_time_to_quit",
+        "lib::workers::a_retired_run_keeps_what_it_wrote_and_lets_go_of_output_still_held_open",
+        "workers::a_worker_that_failed_lets_go_of_its_output_though_a_process_it_started_keeps_it_open",
+        "workers::a_stop_ends_the_process_that_replaced_a_workers_own"
+      ]
+    }
+  ]
+}

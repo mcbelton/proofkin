@@ -956,15 +956,15 @@ pub async fn start_worker(
     let connected = || agent.peers().iter().any(|p| p.id == worker.id);
     match supervisor.process(&worker.profile) {
         Process::Running { .. } if worker.changed => {
-            supervisor.stop(name).await;
-            supervisor.start(name)?;
+            supervisor.stop(name).await?;
+            supervisor.start(name).await?;
         }
         Process::Running { .. } => {}
         Process::Elsewhere if connected() && !worker.changed => {}
         Process::Elsewhere => bail!(
             "the evaluation worker {name} runs outside this agent: stop it there (/quit or Ctrl+C), so evaluations can start it"
         ),
-        _ => supervisor.start(name)?,
+        _ => supervisor.start(name).await?,
     }
     let deadline = Instant::now() + READY_WAIT;
     while !connected() {

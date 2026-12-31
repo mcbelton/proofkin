@@ -2176,7 +2176,9 @@ async fn run_evaluation(
             key,
         ),
     };
-    supervisor.stop(&worker.profile.name).await;
+    if let Err(why) = supervisor.stop(&worker.profile.name).await {
+        eprintln!("{why:#}");
+    }
     if let Some(executor) = executor {
         executor.stop().await;
     }
