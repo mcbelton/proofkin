@@ -16,7 +16,7 @@ use super::activity::{ActivityReporter, PROBE_LIMIT};
 use super::images::{ImageFiles, prompt_note};
 use super::{Access, LlmTask, Provider, Ran, Usage};
 use crate::mcp::{ArgRule, McpServer};
-use crate::profile::INHERITED_CREDENTIAL_VARS;
+use crate::profile::{INHERITED_CREDENTIAL_VARS, MODEL_SHELL_VAR};
 
 /// How long the bridge gets to say that a run it was told to stop has stopped, in awake time.
 const CANCEL_WAIT: Duration = Duration::from_secs(30);
@@ -148,7 +148,7 @@ impl Bridge {
         for var in INHERITED_CREDENTIAL_VARS {
             cmd.env_remove(var);
         }
-        cmd.envs(env);
+        cmd.envs(env).env(MODEL_SHELL_VAR, "1");
         Self::spawn(cmd)
     }
 
@@ -558,6 +558,27 @@ mod tests {
   throw new Error("boom");
 }
 "#;
+
+    /// #4742: what Claude and Codex run through the bridge is known as a model's.
+    #[tokio::test]
+    async fn the_bridge_marks_the_commands_of_its_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("marked.mjs");
+        std::fs::write(
+            &script,
+            r#"import { createInterface } from "node:readline";
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id } = JSON.parse(line);
+  console.log(JSON.stringify({ id, ok: true, text: process.env.PROOFKIN_MODEL_SHELL ?? "" }));
+}
+"#,
+        )
+        .unwrap();
+        let bridge = Bridge::spawn_node(&script, Vec::new()).expect("node must be installed");
+        let task = LlmTask::new(Provider::Codex, "hi");
+        let ran = bridge.run(&task, dir.path(), Access::Full).await.unwrap();
+        assert_eq!(ran.output, "1");
+    }
 
     fn claude_task(required: bool) -> (LlmTask, WriteRefusals) {
         let refusals = WriteRefusals::new(required);

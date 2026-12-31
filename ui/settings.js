@@ -242,9 +242,13 @@ const SETTINGS = [
   },
   {
     id: "release-auto", section: "github", name: "Automatic releases",
-    what: "Choose when the boss starts a version bump for each linked GitHub repository. Off by default. Turning it off stops polling and automatic sign-off, not a running plan.",
-    words: "trigger merged items set milestone P0 P1 urgent schedule workflow checks",
-    value: ({ releases }) => releases?.length ? `On for ${releases.map((r) => r.repo).join(", ")}` : "No active releases",
+    what: "Choose when the boss starts a version bump for each linked GitHub repository. Off by default. Turning it off stops polling and automatic sign-off, not a running plan; a protected repository's release also stops before its next write.",
+    words: "trigger merged items set milestone P0 P1 urgent schedule workflow checks protected repository permission 4742",
+    value: ({ releases }) => {
+      // One its owner stopped keeps its card, though it is off (#4742).
+      const on = (releases ?? []).filter((r) => r.enabled !== false);
+      return on.length ? `On for ${on.map((r) => r.repo).join(", ")}` : "No active releases";
+    },
   },
   {
     id: "cancel-ci", section: "github", name: "Cancel CI on conflicts",

@@ -19301,6 +19301,8 @@ impl TrackerFixture {
             .env("PROOFKIN_GH", &self.gh)
             .env("PROOFKIN_TEST_GH_LOCKS", self.home.path().join("gh-locks"))
             .env_remove(proofkin::service::SERVICE_ENV)
+            // The checks that run these tests set it.
+            .env_remove(proofkin::profile::MODEL_SHELL_VAR)
             .current_dir(self.home.path())
             .kill_on_drop(true);
         command
@@ -49792,10 +49794,19 @@ async fn release_auto(fixture: &TrackerFixture, args: &[&str]) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// `settings` as the command and the web UI show them for a repository that isn't protected.
+fn unprotected(mut settings: Value) -> Value {
+    settings["protected"] = json!(false);
+    settings["protected_allowed"] = json!(false);
+    settings["protected_by"] = Value::Null;
+    settings["protected_at"] = Value::Null;
+    settings
+}
+
 #[tokio::test]
 async fn release_auto_parses_one_trigger_and_keeps_other_settings_across_invocations() {
     let fixture = release_fixture();
-    let defaults = json!({"enabled": false, "trigger": "after-set", "workflows": []});
+    let defaults = unprotected(json!({"enabled": false, "trigger": "after-set", "workflows": []}));
     assert_eq!(release_auto(&fixture, &[]).await, defaults);
     let configured = release_auto(
         &fixture,
@@ -49811,7 +49822,9 @@ async fn release_auto_parses_one_trigger_and_keeps_other_settings_across_invocat
     .await;
     assert_eq!(
         configured,
-        json!({"enabled": false, "trigger": {"after": 5}, "workflows": ["ci", "Windows CI"]})
+        unprotected(
+            json!({"enabled": false, "trigger": {"after": 5}, "workflows": ["ci", "Windows CI"]})
+        )
     );
     let mut enabled = configured.clone();
     enabled["enabled"] = json!(true);
@@ -49851,7 +49864,7 @@ async fn release_auto_round_trips_between_settings_and_the_cli_only_for_the_link
     let (agent, port, token) = ui_of(&home, "boss").await;
     let path = "/api/repos/app/release-auto";
     let call = |method, path, body| call_ui(port, Some(&token), method, path, body);
-    let defaults = json!({"enabled": false, "trigger": "after-set", "workflows": []});
+    let defaults = unprotected(json!({"enabled": false, "trigger": "after-set", "workflows": []}));
     let read = call("GET", path, Value::Null).await;
     assert_eq!(read.status, 200, "{}", read.body);
     assert_eq!(read.json(), defaults);
@@ -49862,6 +49875,7 @@ async fn release_auto_round_trips_between_settings_and_the_cli_only_for_the_link
     assert_eq!(denied.status, 401);
     let saved = call("PUT", path, settings.clone()).await;
     assert_eq!(saved.status, 200, "{}", saved.body);
+    let settings = unprotected(settings);
     assert_eq!(saved.json(), settings);
     let release = "/api/repos/app/release";
     assert_eq!(
@@ -49902,7 +49916,9 @@ async fn release_auto_round_trips_between_settings_and_the_cli_only_for_the_link
     let reset = call("PUT", path, json!({"workflows": []})).await;
     assert_eq!(
         reset.json(),
-        json!({"enabled": false, "trigger": {"schedule": "daily 09:00"}, "workflows": []})
+        unprotected(
+            json!({"enabled": false, "trigger": {"schedule": "daily 09:00"}, "workflows": []})
+        )
     );
     let other = call("GET", "/api/repos/web/release-auto", Value::Null).await;
     assert_eq!(other.json(), defaults);
@@ -49913,6 +49929,352 @@ async fn release_auto_round_trips_between_settings_and_the_cli_only_for_the_link
     linked.save(&fixture.profile.repos_path()).unwrap();
     assert_eq!(call("GET", path, Value::Null).await.json(), defaults);
     agent.shutdown().await;
+}
+
+/// [`release_fixture`] with the protected repository linked by its name (folder `real`) and by
+/// an old one (`alias`), which the fake GitHub answers with id 42, and `role` there.
+fn protected_fixture(role: Value) -> TrackerFixture {
+    let fixture = release_fixture();
+    let mut linked = proofkin::github::RepoStore::load(&fixture.profile.repos_path()).unwrap();
+    for (name, slug) in [("real", "mcbelton/proofkin"), ("alias", "acme/alias")] {
+        let mut repo = linked.repos[0].clone();
+        repo.name = name.into();
+        repo.slug = slug.into();
+        linked.repos.push(repo);
+    }
+    linked.save(&fixture.profile.repos_path()).unwrap();
+    github_role(&fixture, role);
+    fixture
+}
+
+fn github_role(fixture: &TrackerFixture, role: Value) {
+    let answer = json!({"id": 42, "full_name": "mcbelton/proofkin", "permissions": role});
+    let repos = json!({"mcbelton/proofkin": answer, "acme/alias": answer});
+    std::fs::write(fixture.home.path().join("repos.json"), repos.to_string()).unwrap();
+}
+
+/// #4742: the command checks the link, then the role on GitHub, then asks at a terminal, which
+/// this test doesn't have: nothing lifts the refusal here. `off` takes a permission back.
+#[tokio::test]
+async fn release_auto_allows_a_protected_repository_only_after_its_role_and_a_typed_confirmation() {
+    use proofkin::release_publish::Role;
+    use proofkin::repo_lessons::By;
+    use proofkin::repo_lessons::release_auto::Change;
+
+    let admin = json!({"admin": true, "maintain": true});
+    let fixture = protected_fixture(admin.clone());
+    let run = async |repo: &str, args: &[&str]| {
+        let out = fixture
+            .command(&["release", "auto", "--repo", repo, "--profile", "boss"])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        let said = String::from_utf8(if out.status.success() {
+            out.stdout
+        } else {
+            out.stderr
+        });
+        (out.status.success(), said.unwrap())
+    };
+    let refused = async |repo: &str, args: &[&str], why: &str| {
+        let (ok, said) = run(repo, args).await;
+        assert!(!ok && said.contains(why), "{repo} {args:?}: {said}");
+    };
+    let allow = ["on", "--allow-protected"];
+    let command = ["release", "auto", "--repo", "real", "--profile", "boss"];
+    let by_model = fixture
+        .command(&command)
+        .args(allow)
+        .env(proofkin::profile::MODEL_SHELL_VAR, "1")
+        .output()
+        .await
+        .unwrap();
+    let said = String::from_utf8(by_model.stderr).unwrap();
+    assert!(
+        !by_model.status.success() && said.contains("not a model's shell"),
+        "{said}"
+    );
+    refused("real", &["on"], "--allow-protected").await;
+    refused("acme/unlinked", &allow, "acme/unlinked").await;
+    refused("app", &allow, "Not Found").await;
+    for (setting, why) in [
+        ("off", "only while turning its automatic releases on"),
+        ("show", "show cannot change the settings"),
+    ] {
+        refused("real", &[setting, "--allow-protected"], why).await;
+    }
+    for (repo, last) in [("real", "no terminal"), ("alias", "link mcbelton/proofkin")] {
+        github_role(&fixture, json!({"admin": false, "maintain": false}));
+        refused(repo, &allow, "neither the admin nor the maintain").await;
+        github_role(&fixture, Value::Null);
+        refused(repo, &allow, "didn't say").await;
+        github_role(&fixture, admin.clone());
+        refused(repo, &allow, last).await;
+        let (_, shown) = run(repo, &["--json"]).await;
+        let shown: Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(shown["enabled"], false);
+        assert_eq!(shown["protected_allowed"], false);
+        assert_eq!(shown["protected"], repo == "real");
+    }
+    assert!(run("real", &[]).await.1.contains("releases refused"));
+
+    let linked = proofkin::github::RepoStore::load(&fixture.profile.repos_path()).unwrap();
+    let real = linked.repos.iter().find(|r| r.name == "real").unwrap();
+    let role = Role {
+        id: 42,
+        repo: "mcbelton/proofkin".into(),
+        allowed: true,
+    };
+    let by = By {
+        name: "ada".into(),
+        id: "id".into(),
+    };
+    Change {
+        enabled: Some(true),
+        allow_protected: Some(true),
+        ..Default::default()
+    }
+    .save_with(Some(&role), &fixture.profile, real, &by, "test")
+    .unwrap();
+    let (_, shown) = run("real", &["show"]).await;
+    assert!(shown.contains("releases allowed by ada on 20"), "{shown}");
+
+    // What the owner allowed isn't a model's to use.
+    let notes = fixture.home.path().join("notes.md");
+    std::fs::write(&notes, "Notes").unwrap();
+    let published = fixture
+        .command(&["release", "publish", "v9.9.9", "--profile", "boss"])
+        .args(["--repo", "mcbelton/proofkin", "--notes"])
+        .arg(&notes)
+        .env(proofkin::profile::MODEL_SHELL_VAR, "1")
+        .output()
+        .await
+        .unwrap();
+    let said = String::from_utf8(published.stderr).unwrap();
+    assert!(
+        !published.status.success() && said.contains("may publish a release of a protected"),
+        "{said}"
+    );
+
+    // Nor may a model start one by changing its trigger or workflows. It may only turn it off.
+    let marked = async |args: &[&str]| {
+        fixture
+            .command(&command)
+            .args(args)
+            .env(proofkin::profile::MODEL_SHELL_VAR, "1")
+            .output()
+            .await
+            .unwrap()
+    };
+    let (_, before) = run("real", &["--json"]).await;
+    for args in [
+        &["--after", "1"][..],
+        &["--workflow", "ci"],
+        &["on"],
+        &["off", "--after", "1"],
+    ] {
+        let out = marked(args).await;
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !out.status.success() && said.contains("not a model's shell"),
+            "{args:?}: {said}"
+        );
+    }
+    assert_eq!(run("real", &["--json"]).await.1, before);
+    let (ok, said) = run("real", &["--after", "2"]).await;
+    assert!(ok, "{said}");
+    let off = marked(&["off"]).await;
+    let off = String::from_utf8(off.stdout).unwrap();
+    assert!(off.contains("releases refused"), "{off}");
+    refused("real", &["on"], "--allow-protected").await;
+}
+
+/// #4742: the running web UI can't see which shell asks it, so the command refuses a model's
+/// before it asks there to resume a protected release's stopped bump.
+#[tokio::test]
+async fn pr_retry_of_a_protected_releases_bump_asks_the_web_ui_only_outside_a_models_shell() {
+    use axum::routing::{get, post};
+    use proofkin::plan::Plan;
+    use proofkin::runs::RunRecord;
+
+    let fixture = protected_fixture(json!({"admin": true}));
+    let text = "track: off\nbump @w:real Bump\nship after bump pr @w:real Ship";
+    let plan = Plan::parse(text).unwrap();
+    let mut run = RunRecord::new("boss", "id", text, &plan, &Default::default(), 0);
+    run.id = "run-1".into();
+    run.via = Some("Automatic release".into());
+    run.save(&fixture.profile.runs_dir()).unwrap();
+    let receipts = fixture.profile.pull_retries_dir();
+    std::fs::create_dir_all(&receipts).unwrap();
+    std::fs::write(receipts.join("1.live"), "").unwrap();
+    let receipt = json!({"run": "run-1", "step": "ship", "task": 1, "pull": {
+        "number": 17, "url": "https://github.com/mcbelton/proofkin/pull/17"}});
+    std::fs::write(receipts.join("1.json"), receipt.to_string()).unwrap();
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let retry = move || async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        axum::Json(json!({"message": "resumed"}))
+    };
+    let app = axum::Router::new()
+        .route("/api/state", get(|| async { axum::Json(json!({})) }))
+        .route("/api/pr/retry", post(retry));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let link = format!("http://{address}/#t={}", "a".repeat(32));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    std::fs::write(fixture.profile.ui_link_path(), link).unwrap();
+
+    let command = ["pr", "retry", "17", "--profile", "boss"];
+    let by_model = fixture
+        .command(&command)
+        .env(proofkin::profile::MODEL_SHELL_VAR, "1")
+        .output()
+        .await
+        .unwrap();
+    let said = String::from_utf8(by_model.stderr).unwrap();
+    assert!(
+        !by_model.status.success() && said.contains("may resume a release of a protected"),
+        "{said}"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    let by_owner = fixture.command(&command).output().await.unwrap();
+    let said = String::from_utf8(by_owner.stderr).unwrap();
+    assert!(by_owner.status.success(), "{said}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// #4742: only a session of the owner's own allows a protected repository through the web UI,
+/// or takes that back by name, and only with the role on GitHub.
+#[tokio::test]
+async fn release_auto_route_allows_a_protected_repository_only_from_the_owners_own_session() {
+    let fixture = protected_fixture(json!({"admin": false, "maintain": false}));
+    let (github, github_url) = FakeGithub::start().await;
+    let tunnel = "abc123-7420.usw2.devtunnels.ms";
+    for args in [
+        ["ui", "hosts", "add", tunnel],
+        ["ui", "github-users", "add", "@bob"],
+    ] {
+        let mut command = fixture.command(&args);
+        let out = command.args(["--profile", "boss"]).output().await.unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
+    let mut command = fixture.command(&["ui", "github-app", "Ov23liFakeClient1234"]);
+    let out = command.args(["--profile", "boss"]).output().await.unwrap();
+    assert!(out.status.success());
+    let (mut child, port, token, _) = fixture
+        .start_ui_with(&[
+            ("PROOFKIN_TRACKER_SETTLE_SECS", "60"),
+            ("PROOFKIN_TEST_GITHUB_URL", &github_url),
+            ("PROOFKIN_TEST_GITHUB_API_URL", &github_url),
+        ])
+        .await;
+    let local = format!("127.0.0.1:{port}");
+    let session = new_ui_session(port, &token).await;
+    let path = "/api/repos/real/release-auto";
+    let put = async |host: &str, bearer: Option<&str>, path: &str, body: Value| {
+        request(port, "PUT", path, host, bearer, Some(&body.to_string())).await
+    };
+    let allow = json!({"enabled": true, "allow_protected": true});
+    let refuse = json!({"allow_protected": false});
+    let read = async |path: &str| {
+        let res = request(port, "GET", path, &local, Some(&session), None).await;
+        assert_eq!(res.status, 200, "{}", res.body);
+        res.json()
+    };
+    let before = json!({
+        "enabled": false, "trigger": "after-set", "workflows": [], "protected": true,
+        "protected_allowed": false, "protected_by": null, "protected_at": null,
+    });
+    assert_eq!(read(path).await, before);
+
+    assert_eq!(put(&local, None, path, allow.clone()).await.status, 401);
+    let (_, bob) = sign_in_with_github(port, tunnel, &github, "bob").await;
+    let bob = bob.json()["session"].as_str().unwrap().to_owned();
+    for (host, bearer) in [(local.as_str(), &token), (tunnel, &bob)] {
+        for body in [&allow, &refuse] {
+            let other = put(host, Some(bearer), path, body.clone()).await;
+            assert_eq!(other.status, 403, "{}", other.body);
+            assert!(other.json()["error"].as_str().unwrap().contains("owner"));
+        }
+    }
+    let own = async |body: Value| put(&local, Some(&session), path, body).await;
+    for (body, why) in [
+        (allow.clone(), "neither the admin nor the maintain"),
+        (json!({"enabled": true}), "--allow-protected"),
+        (json!({"allow_protected": true}), "turning"),
+        (json!({"enabled": true, "allow_protected": null}), "null"),
+    ] {
+        let bad = own(body).await;
+        assert_eq!(bad.status, 400, "{}", bad.body);
+        assert!(bad.body.contains(why), "{why}: {}", bad.body);
+    }
+    assert_eq!(read(path).await, before);
+
+    github_role(&fixture, json!({"admin": false, "maintain": true}));
+    let allowed = own(allow.clone()).await;
+    assert_eq!(allowed.status, 200, "{}", allowed.body);
+    let allowed = allowed.json();
+    assert_eq!(allowed["enabled"], true);
+    assert_eq!(allowed["protected"], true);
+    assert_eq!(allowed["protected_allowed"], true);
+    assert_eq!(allowed["protected_by"], "boss");
+    assert!(allowed["protected_at"].as_u64().unwrap() > 1_700_000_000_000);
+    assert_eq!(read(path).await, allowed);
+    let off = own(refuse.clone()).await;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.json(), before);
+
+    // The owner's own GitHub account, at the tunnel; and an old name GitHub resolves.
+    let (_, alice) = sign_in_with_github(port, tunnel, &github, "alice").await;
+    let alice = alice.json()["session"].as_str().unwrap().to_owned();
+    let alias = "/api/repos/alias/release-auto";
+    assert_eq!(read(alias).await["protected"], false);
+    let refused = put(tunnel, Some(&alice), alias, allow.clone()).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("link mcbelton/proofkin"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(read(alias).await["protected_allowed"], false);
+    let allowed = put(tunnel, Some(&alice), path, allow).await;
+    assert_eq!(allowed.status, 200, "{}", allowed.body);
+    assert_eq!(allowed.json()["protected_by"], "alice");
+
+    // While it is allowed, only the owner changes its trigger and workflows.
+    let before = read(path).await;
+    for (host, bearer) in [(local.as_str(), &token), (tunnel, &bob)] {
+        for body in [
+            json!({"trigger": {"after": 1}}),
+            json!({"workflows": ["ci"]}),
+            json!({"enabled": true}),
+            json!({"enabled": false, "trigger": {"after": 1}}),
+        ] {
+            let other = put(host, Some(bearer), path, body).await;
+            assert_eq!(other.status, 403, "{}", other.body);
+        }
+    }
+    assert_eq!(read(path).await, before);
+    let after = json!({"after": 9});
+    let changed = put(tunnel, Some(&alice), path, json!({"trigger": after})).await;
+    assert_eq!(changed.json()["trigger"], after, "{}", changed.body);
+
+    // Anyone signed in may turn it off, and the audit log says who did.
+    let off = put(tunnel, Some(&bob), path, json!({"enabled": false})).await;
+    assert_eq!(off.json()["protected_allowed"], false, "{}", off.body);
+    let audit = std::fs::read_to_string(fixture.profile.audit_path()).unwrap();
+    let last = audit
+        .lines()
+        .rfind(|line| line.contains("protected"))
+        .unwrap();
+    assert!(last.contains("bob") && !last.contains("alice"), "{last}");
+    child.kill().await.unwrap();
 }
 
 /// Runs one part of tests/repo_settings.test.cjs (#2197) in node: Settings' Repository accounts

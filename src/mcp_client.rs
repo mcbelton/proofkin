@@ -288,25 +288,30 @@ impl McpClient {
 }
 
 impl Local {
-    /// Starts `command` with `server`'s arguments and environment, in `dir`, without the
-    /// credentials this process inherited.
+    /// `program` with `server`'s arguments and environment, in `dir`, without the credentials
+    /// this process inherited and marked as run for a model.
+    fn command(program: &str, server: &McpServer, dir: Option<&Path>) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.args(&server.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        for var in crate::profile::INHERITED_CREDENTIAL_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.envs(&server.env);
+        // Last, so that the server's own settings can't clear it.
+        cmd.env(crate::profile::MODEL_SHELL_VAR, "1");
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
+        cmd
+    }
+
+    /// Starts `command` as [`Self::command`] sets it up.
     fn start(command: &str, server: &McpServer, dir: Option<&Path>) -> Result<Self> {
-        let spawn = |program: &str| {
-            let mut cmd = Command::new(program);
-            cmd.args(&server.args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            for var in crate::profile::INHERITED_CREDENTIAL_VARS {
-                cmd.env_remove(var);
-            }
-            cmd.envs(&server.env);
-            if let Some(dir) = dir {
-                cmd.current_dir(dir);
-            }
-            cmd.spawn()
-        };
+        let spawn = |program: &str| Self::command(program, server, dir).spawn();
         let mut child = match spawn(command) {
             // On Windows, npx and the like are batch files, found only by their extension.
             Err(e)
@@ -513,5 +518,20 @@ mod tests {
         };
         let err = err.to_string();
         assert!(err.contains("--version \"latest\" isn't an exact"), "{err}");
+    }
+
+    #[test]
+    fn a_local_server_is_marked_as_a_models_whatever_its_own_settings_say() {
+        let marker = crate::profile::MODEL_SHELL_VAR;
+        let mut server = McpServer::local("server", Vec::new());
+        server.env.insert(marker.into(), String::new());
+        server.env.insert("KEPT".into(), "yes".into());
+        let command = Local::command("server", &server, None);
+        let set = |name: &str| {
+            let found = command.as_std().get_envs().find(|(key, _)| *key == name);
+            found.and_then(|(_, value)| value?.to_str())
+        };
+        assert_eq!(set(marker), Some("1"));
+        assert_eq!(set("KEPT"), Some("yes"));
     }
 }

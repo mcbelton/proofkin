@@ -13,6 +13,7 @@ use super::merge_queue::{
     self, Batch, BatchEnd, Done, Ended, Entry, Member, Outcome, Stage, Turn, Waits,
 };
 use super::owner_merge::{in_proofkin, protected_change};
+use super::release_bump::{may_queue, permitted};
 use super::{
     HoldTold, Journal, Plan, RunCancellation, RunContext, SentStep, SentWork, Step, StepState,
 };
@@ -35,7 +36,7 @@ use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::reviews::{self, DeclineDecision};
 use crate::pulls::{
-    BaseChanged, BatchCi, ChangedFile, ChecksVerdict, ChecksWait, MergeHost, PullBase,
+    BaseChanged, BatchCi, ChangedFile, ChecksVerdict, ChecksWait, MergeHost, MergeWrite, PullBase,
 };
 use crate::repo_account::RepoHost;
 use crate::resume::ContinuedPull;
@@ -1448,7 +1449,8 @@ impl Merges {
                 pull.main_failing = failing;
                 changed.push(step.id.clone());
             }
-            let entry = queue_entry(agent, &pull.sent, ready, &self.queue.run, &step.id)
+            let run = self.queue.run.as_str();
+            let entry = queue_entry(agent, &pull.sent, ready, run, &step.id, ctx.release)
                 .map(|entry| entry.with_held(failing.is_some()));
             if strict && (entry.is_some() || self.queue.contains(&step.id)) {
                 // A batch merged it, or left its merge to its owner (#1174).
@@ -2385,21 +2387,14 @@ fn update_through_host(
     let profile = ctx.owner_profile.clone();
     let host = queue_host(entry).to_owned();
     let (slug, step, ready) = (entry.slug.clone(), step.to_owned(), ready.clone());
+    let release = entry.release.clone();
     let section = agent.try_run_section();
     jobs.spawn(async move {
         let outcome = async {
             let profile = profile.context("the plan has no boss profile")?.reload()?;
             let creds = crate::pulls::merge_host(&profile, &host, &slug).await?;
-            if let Some(end) = ended(creds.as_ref(), &slug, &ready).await {
-                return Ok(HostUpdate::Ended(end));
-            }
-            let updated = creds.update_branch(&host, &slug, &ready).await;
-            if matches!(updated, Err(_) | Ok(BranchUpdate::HeadGone))
-                && let Some(end) = ended(creds.as_ref(), &slug, &ready).await
-            {
-                return Ok(HostUpdate::Ended(end));
-            }
-            updated.map(HostUpdate::Branch)
+            let at = (host.as_str(), slug.as_str());
+            update_queued(&profile, creds.as_ref(), at, &ready, release.as_deref()).await
         }
         .await
         .map_err(|error| crate::redact::redact(&format!("{error:#}")).0);
@@ -2414,6 +2409,31 @@ fn update_through_host(
             section,
         }
     });
+}
+
+/// What [`update_through_host`] asks of `creds`, for repository `slug` on `host`. The bump of
+/// the release in folder `release` is updated only while its owner lets the boss release there
+/// (#4742).
+async fn update_queued(
+    profile: &Profile,
+    creds: &dyn MergeHost,
+    (host, slug): (&str, &str),
+    ready: &ReadyPullRequest,
+    release: Option<&str>,
+) -> Result<HostUpdate> {
+    if let Some(end) = ended(creds, slug, ready).await {
+        return Ok(HostUpdate::Ended(end));
+    }
+    if release.is_some() {
+        permitted(profile, release, Some((host, slug)))?;
+    }
+    let updated = creds.update_branch(host, slug, ready).await;
+    if matches!(updated, Err(_) | Ok(BranchUpdate::HeadGone))
+        && let Some(end) = ended(creds, slug, ready).await
+    {
+        return Ok(HostUpdate::Ended(end));
+    }
+    updated.map(HostUpdate::Branch)
 }
 
 /// The host of the repository of merge queue entry `entry`.
@@ -2456,6 +2476,9 @@ struct ThroughHold {
     tracked: Option<String>,
     /// Its plan's run, which Fix main first may follow as an issue's plan (#3851).
     run: Option<String>,
+    /// It bumps the version of a release, and merges only while its owner lets the boss
+    /// release its repository (#4742, see [`RunContext::release`]).
+    release: bool,
 }
 
 impl ThroughHold {
@@ -2464,6 +2487,7 @@ impl ThroughHold {
             released: ctx.pauses.merged_anyway(step),
             tracked: crate::fix_main::hold::tracked(profile, plan, &ctx.repos),
             run: ctx.run_id.clone(),
+            release: ctx.release,
         }
     }
 
@@ -2496,19 +2520,23 @@ fn main_failing(
 }
 
 /// The step's entry in its repository's merge queue, if its folder's agent names the
-/// repository.
+/// repository. `release`: it bumps the version of a release (see [`RunContext::release`]).
 fn queue_entry(
     agent: &Agent,
     sent: &SentStep,
     ready: &ReadyPullRequest,
     run: &str,
     step: &str,
+    release: bool,
 ) -> Option<Entry> {
     let SentWork::Task { task, .. } = &sent.work else {
         return None;
     };
     let (host, slug) = repository(agent, sent, task).ok()?;
-    let entry = Entry::new(&host, &slug, ready.number, &ready.url, run, step);
+    let mut entry = Entry::new(&host, &slug, ready.number, &ready.url, run, step);
+    if release {
+        entry = entry.with_release(task.share.as_deref().unwrap_or_default());
+    }
     // A pull request it took over may have another branch: it goes alone.
     Some(match task.pull_request.as_deref() {
         Some(ask) if ask.takeover.is_none() => entry.with_head(&ready.head, &ask.branch),
@@ -3066,6 +3094,7 @@ async fn merge_ready(
         step,
         task_id: sent.task_id,
         task,
+        host: &host,
         slug: &slug,
         ready,
         cancelled: &cancelled,
@@ -3360,6 +3389,7 @@ struct MergeFor<'a> {
     step: &'a str,
     task_id: u64,
     task: &'a LlmTask,
+    host: &'a str,
     slug: &'a str,
     ready: &'a ReadyPullRequest,
     cancelled: &'a RunCancellation,
@@ -3464,7 +3494,15 @@ impl MergeFor<'_> {
             }
             self.confirm()?;
             tries += 1;
-            let error = match self.creds.merge(self.slug, &id, self.ready).await {
+            // Its reads take a while: whether it still may is asked again right before the write.
+            let may = |write: MergeWrite| {
+                self.confirm()?;
+                if self.through.release && write == MergeWrite::Queue {
+                    may_queue(self.profile, self.host, self.slug)?;
+                }
+                Ok(())
+            };
+            let error = match self.creds.merge(self.slug, &id, self.ready, &may).await {
                 Ok(MergeStart::Merged) => {
                     line.merged();
                     self.record(&id, without_ci).await;
@@ -3806,6 +3844,7 @@ impl MergeFor<'_> {
             bail!("automatic merges were turned off");
         }
         self.creds.confirm_account(&current, self.slug)?;
+        self.permitted()?;
         if self.cancelled.requested()
             || self.stopped.is_some_and(RunCancellation::requested)
             || self.agent.standby()
@@ -3813,6 +3852,24 @@ impl MergeFor<'_> {
             bail!("the step stopped before the boss could merge");
         }
         Ok(())
+    }
+
+    /// Whether the run may still write to its pull request there: a release's bump only while
+    /// its owner lets the boss release that repository (#4742).
+    fn permitted(&self) -> Result<()> {
+        if !self.through.release {
+            return Ok(());
+        }
+        let folder = self.task.share.as_deref();
+        permitted(self.profile, folder, Some((self.host, self.slug)))
+    }
+
+    /// Asks the host to merge the base branch into the pull request's, while it still may.
+    async fn update_branch(&self) -> Result<BranchUpdate> {
+        self.permitted()?;
+        self.creds
+            .update_branch(self.host, self.slug, self.ready)
+            .await
     }
 
     /// Audits the boss's merge, comments on the pull request and says so in the activity.
@@ -3955,6 +4012,7 @@ async fn record_batch_merge(
         step,
         task_id: sent.task_id,
         task,
+        host,
         slug: &outcome.slug,
         ready: &ready,
         cancelled: &cancelled,
@@ -4084,6 +4142,11 @@ impl BatchLead {
         let mut base: Option<String> = None;
         let mut ids = Vec::new();
         for (index, member) in self.batch.members.iter().enumerate() {
+            // Before the others are built and tested with it.
+            if let Err(error) = self.permitted(member) {
+                eprintln!("#{} of {slug} goes alone: {error:#}", member.number);
+                return Ok(alone(member));
+            }
             let checked = if batch.train && index == 0 {
                 let of = self.unless_stopped(creds.pull_base(slug, member.number));
                 match of.await? {
@@ -4142,13 +4205,28 @@ impl BatchLead {
         // Building its branch and starting CI on it hold this agent busy (#1800); waiting for
         // its CI doesn't.
         let building = self.agent.run_section().await;
-        let build = creds.build_batch(slug, &branch, &base_head, &heads);
-        let head = match self.unless_stopped(build).await?? {
-            BatchBuild::Built(head) => head,
+        // The owner may take a release back at any of these reads and writes.
+        let may_write = || {
+            batch
+                .members
+                .iter()
+                .try_for_each(|member| self.permitted(member))
+        };
+        let build = creds.build_batch(slug, &branch, &base_head, &heads, &may_write);
+        let head = match self.unless_stopped(build).await? {
+            Ok(BatchBuild::Built(head)) => head,
             // It conflicts with the base or those before it: its own turn finds which. A
             // train's first goes alone too, so the same train isn't built again behind it while
             // its CI runs; once ready, its merge checks it against the base as it is then.
-            BatchBuild::Conflict(index) => return Ok(alone(&batch.members[index])),
+            Ok(BatchBuild::Conflict(index)) => return Ok(alone(&batch.members[index])),
+            Err(error) => {
+                let refused = batch.members.iter().find(|m| self.permitted(m).is_err());
+                let Some(member) = refused else {
+                    return Err(error);
+                };
+                eprintln!("#{} of {slug} goes alone: {error:#}", member.number);
+                return Ok(alone(member));
+            }
         };
         // On GitHub, the branch's push started CI; on Azure Repos, the boss queues it (#1894).
         let start = creds.start_batch_ci(slug, &base, &branch, &head);
@@ -4248,6 +4326,10 @@ impl BatchLead {
             if self.keep(&batch, Stage::Merging)?.is_err() || !self.may_merge(creds) {
                 return Ok(BatchEnd::default());
             }
+            if let Err(error) = self.permitted(member) {
+                eprintln!("#{} of {slug} goes alone: {error:#}", member.number);
+                return Ok(alone(member));
+            }
             // A batch may include another run's entry or an entry saved without a base.
             // Only its own run can verify an owner approval, so send protected changes
             // back through the individual check.
@@ -4264,7 +4346,10 @@ impl BatchLead {
             {
                 return Ok(alone(member));
             }
-            match self.merge(creds, &ready, id, &base, &expected).await? {
+            match self
+                .merge(creds, member, &ready, id, &base, &expected)
+                .await?
+            {
                 MemberMerge::Done(Done::Merged) => {
                     line.merged();
                     merge_queue::batch_merged(&self.path, &batch, member, id, Done::Merged)?;
@@ -4286,8 +4371,8 @@ impl BatchLead {
                     merge_queue::batch_merged(&self.path, &batch, member, id, done)?;
                     return Ok(BatchEnd::default());
                 }
-                // Its host refused it: it and those after it take their turns alone, where the
-                // boss checks each again and says why it can't merge one.
+                // Its host or its release's owner refused it: it and those after it take their
+                // turns alone, where the boss checks each again and says why it can't merge one.
                 MemberMerge::Refused => {
                     return Ok(BatchEnd {
                         alone: batch.members[index..].to_vec(),
@@ -4353,6 +4438,7 @@ impl BatchLead {
     async fn merge(
         &self,
         creds: &dyn MergeHost,
+        member: &Member,
         ready: &ReadyPullRequest,
         id: &str,
         base: &str,
@@ -4389,12 +4475,25 @@ impl BatchLead {
                     return Ok(MemberMerge::Refused);
                 }
             }
-            // The batch may have been stopped, or merges turned off, while it read them.
-            if !self.may_merge(creds) {
+            // The batch or its release may have been stopped, or merges turned off, while it read
+            // them.
+            if !self.may_merge(creds) || self.permitted(member).is_err() {
                 return Ok(MemberMerge::Refused);
             }
             tries += 1;
-            let error = match creds.merge(slug, id, ready).await {
+            // Its reads take a while: whether it still may is asked again right before the write.
+            let may = |write: MergeWrite| {
+                ensure!(
+                    self.may_merge(creds),
+                    "the boss may no longer merge this batch"
+                );
+                self.permitted(member)?;
+                if member.release.is_some() && write == MergeWrite::Queue {
+                    may_queue(&self.profile, self.host()?, slug)?;
+                }
+                Ok(())
+            };
+            let error = match creds.merge(slug, id, ready, &may).await {
                 Ok(MergeStart::Merged) => return Ok(MemberMerge::Done(Done::Merged)),
                 // Its rules require GitHub's merge queue (#2496): the member goes alone,
                 // and its own merge follows it in the queue.
@@ -4449,6 +4548,16 @@ impl BatchLead {
             && !self.agent.standby()
     }
 
+    /// Whether `member` may still merge: a release's bump only while its owner lets the boss
+    /// release its repository (#4742). Refused, it goes alone, where its own run says why.
+    fn permitted(&self, member: &Member) -> Result<()> {
+        let Some(folder) = &member.release else {
+            return Ok(());
+        };
+        let target = (self.host()?, self.batch.slug.as_str());
+        permitted(&self.profile, Some(folder), Some(target))
+    }
+
     /// Marks `batch`, as its lead found it, seen in `stage`; `Err` says why it can't go on.
     fn keep(&self, batch: &Batch, stage: Stage) -> Result<std::result::Result<Batch, String>> {
         merge_queue::keep_batch(&self.path, batch, stage)
@@ -4469,7 +4578,7 @@ impl BatchLead {
 enum MemberMerge {
     /// It merged: by the boss, or by someone else.
     Done(Done),
-    /// Its host refused it, or added it to GitHub's merge queue.
+    /// Its host refused it or added it to GitHub's merge queue, or its release was stopped.
     Refused,
     /// Someone else moved the base branch, to this commit, before a try.
     BaseMoved(String),
@@ -5125,6 +5234,7 @@ pub(super) async fn watch_without_peer(
                         step: &step.id,
                         task_id: sent.task_id,
                         task: &task,
+                        host,
                         slug,
                         ready: &ready,
                         cancelled: &ctx.cancellation,
@@ -5195,7 +5305,7 @@ pub(super) async fn watch_without_peer(
                                     true,
                                 ))
                             } else {
-                                match creds.update_branch(host, slug, &ready).await {
+                                match merge.update_branch().await {
                                     Ok(BranchUpdate::Updated) => Ok(true),
                                     Ok(BranchUpdate::HeadMoved) => Ok(false),
                                     Ok(BranchUpdate::Conflict) => Err((
@@ -6113,6 +6223,12 @@ mod tests {
         branches: HashMap<String, String>,
         conflict: Option<usize>,
         protected_on: Option<String>,
+        /// Runs once the batch's branch is made, before the pull requests are merged into it.
+        on_build: Option<Box<dyn Fn() + Send + Sync>>,
+        /// Runs while a pull request is merged, before the write.
+        on_merge: Option<Box<dyn Fn(u64) + Send + Sync>>,
+        /// The base branch's rules require GitHub's merge queue.
+        queues: bool,
         made: std::sync::Mutex<HashMap<u64, String>>,
         asked: std::sync::Mutex<Vec<String>>,
     }
@@ -6196,7 +6312,16 @@ mod tests {
             _slug: &str,
             _id: &str,
             ready: &ReadyPullRequest,
+            may: &crate::pulls::MayMerge<'_>,
         ) -> Result<MergeStart> {
+            if let Some(on_merge) = &self.on_merge {
+                on_merge(ready.number);
+            }
+            may(if self.queues {
+                MergeWrite::Queue
+            } else {
+                MergeWrite::Merge
+            })?;
             self.ask(format!("merge #{} at {}", ready.number, ready.head));
             let made = format!("m#{}", ready.number);
             *self.mains.lock().unwrap() = std::iter::once(made.clone()).collect();
@@ -6224,9 +6349,10 @@ mod tests {
             &self,
             _host: &str,
             _slug: &str,
-            _ready: &ReadyPullRequest,
+            ready: &ReadyPullRequest,
         ) -> Result<BranchUpdate> {
-            bail!("not asked of a batch")
+            self.ask(format!("update #{}", ready.number));
+            Ok(BranchUpdate::Updated)
         }
 
         async fn check_unattended(
@@ -6337,12 +6463,18 @@ mod tests {
             _branch: &str,
             base_head: &str,
             heads: &[(u64, &str)],
+            may_write: &crate::pulls::MayWrite<'_>,
         ) -> Result<BatchBuild> {
+            may_write()?;
             let heads: Vec<String> = heads
                 .iter()
                 .map(|(number, head)| format!("#{number} at {head}"))
                 .collect();
             self.ask(format!("build on {base_head}: {}", heads.join(", ")));
+            if let Some(on_build) = &self.on_build {
+                on_build();
+            }
+            may_write()?;
             Ok(match self.conflict {
                 Some(index) => BatchBuild::Conflict(index),
                 None => BatchBuild::Built("t1".into()),
@@ -6486,6 +6618,11 @@ mod tests {
     /// turn alone, then waiting for CI on its update, and #9 (step `b`, at `b0`) ready behind
     /// it: #9's turn leads their train.
     fn train_behind_update(dir: &Path, slug: &str) -> (PathBuf, Batch) {
+        train_with(dir, slug, queue_entry_of(slug, 9, "b", "b0"))
+    }
+
+    /// The same with `next` as the ready one behind #5, of step `b`.
+    fn train_with(dir: &Path, slug: &str, next: Entry) -> (PathBuf, Batch) {
         std::fs::create_dir_all(dir).unwrap();
         let path = dir.join("merge-queue.json");
         merge_queue::join(&path, queue_entry_of(slug, 5, "a", "a0")).unwrap();
@@ -6493,7 +6630,7 @@ mod tests {
             merge_queue::turn(&path, "r1", "a", 4).unwrap().1,
             Turn::Alone
         );
-        merge_queue::join(&path, queue_entry_of(slug, 9, "b", "b0")).unwrap();
+        merge_queue::join(&path, next).unwrap();
         let repo = merge_queue::read_all(&path).entries[0].repo.clone();
         merge_queue::set_trigger(&path, &repo, None).unwrap();
         merge_queue::update_all(&path, |queues| {
@@ -6526,6 +6663,14 @@ mod tests {
     /// Once CI passed on the train in the queues at `path`, its first's plan joins it again as
     /// `ready`: what the host was asked until then.
     async fn joins_once_passed(path: &Path, host: &TrainHost, ready: Entry) -> Vec<String> {
+        let asked = once_passed(path, host).await;
+        merge_queue::join(path, ready).unwrap();
+        asked
+    }
+
+    /// Waits until CI passed on the train in the queues at `path`: what the host was asked
+    /// until then.
+    async fn once_passed(path: &Path, host: &TrainHost) -> Vec<String> {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !merge_queue::read_all(path)
             .batches
@@ -6539,9 +6684,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let asked = host.asked();
-        merge_queue::join(path, ready).unwrap();
-        asked
+        host.asked()
     }
 
     /// Issue #3041: while CI runs on #5's update, #9, ready, rides a train behind it. The boss
@@ -6589,6 +6732,210 @@ mod tests {
         assert!(queues.entries.is_empty());
         assert!(queues.has_outcome("r1", "a", "a1"));
         assert!(queues.has_outcome("r1", "b", "b0"));
+    }
+
+    /// #4742: a release's bump (#9) merges in a batch only while its owner allows the release,
+    /// looked at before the batch is built, while it is, again right before the merge and once
+    /// more after the merge's own reads.
+    /// Refused, it goes alone from then on, so the same batch isn't made and tested again and
+    /// again, and the others merge. A pull request that bumps no release merges either way.
+    #[tokio::test]
+    async fn a_batch_with_a_protected_releases_bump_merges_only_while_its_owner_allows_it() {
+        use crate::repo_lessons::release_flow::tests::{protected_bump, turn_off};
+
+        let both = ["merge #5 at a1", "merge #9 at b0"];
+        for (bump, off, merged) in [
+            (true, "", &both[..]),
+            (true, "before", &both[..0]),
+            (true, "building", &both[..0]),
+            (true, "passed", &both[..1]),
+            (true, "merging", &both[..1]),
+            (false, "before", &both[..]),
+        ] {
+            let case = format!("bump: {bump}, turned off: {off:?}");
+            let (dir, _, repo) = protected_bump().await;
+            let slug = repo.slug.as_str();
+            let mut next = queue_entry_of(slug, 9, "b", "b0");
+            if bump {
+                next = next.with_release(&repo.name);
+            }
+            let (path, train) = train_with(dir.path(), slug, next);
+            let (agent, profile) = merging_boss(dir.path()).await;
+            if off == "before" {
+                turn_off(&profile, &repo);
+            }
+            let mut host = TrainHost::new(&["m1"], &[("p2p/a", "a1")]);
+            if off == "building" {
+                let (profile, repo) = (profile.clone(), repo.clone());
+                host.on_build = Some(Box::new(move || turn_off(&profile, &repo)));
+            }
+            if off == "merging" {
+                let (profile, repo) = (profile.clone(), repo.clone());
+                host.on_merge = Some(Box::new(move |number| {
+                    if number == 9 {
+                        turn_off(&profile, &repo);
+                    }
+                }));
+            }
+            let lead = lead_of(&agent, &profile, &path, train.clone());
+            let mut section = None;
+            let joins = async {
+                // Refused before the train is built, or while it is: CI never runs on it.
+                if bump && ["before", "building"].contains(&off) {
+                    return;
+                }
+                once_passed(&path, &host).await;
+                if off == "passed" {
+                    turn_off(&profile, &repo);
+                }
+                merge_queue::join(&path, queue_entry_of(slug, 5, "a", "a1")).unwrap();
+            };
+            let (end, ()) = tokio::join!(lead.lead(&host, "github.com", &mut section), joins);
+            let end = end.unwrap();
+            assert_eq!(host.merges(), merged, "{case}");
+            let refused = bump && !off.is_empty();
+            let alone: Vec<u64> = end.alone.iter().map(|member| member.number).collect();
+            assert_eq!(alone, if refused { vec![9] } else { vec![] }, "{case}");
+            if !refused {
+                continue;
+            }
+            let asked = host.asked();
+            let built = asked.iter().any(|asked| asked.starts_with("build"));
+            assert_eq!(built, off != "before", "{case}");
+            let tested = asked.iter().any(|asked| asked.starts_with("CI"));
+            let passed = ["passed", "merging"].contains(&off);
+            assert_eq!(tested, passed, "{case}");
+            merge_queue::end_batch(&path, &train, &end).unwrap();
+            let turn = merge_queue::turn(&path, "r1", "b", 4).unwrap().1;
+            let waits = if passed { Turn::Alone } else { Turn::Wait };
+            assert_eq!(turn, waits, "{case}");
+        }
+    }
+
+    /// #4742: a release's bump merges alone only while its owner allows the release, looked at
+    /// right before the merge, also when they took that back after the merge was prepared or
+    /// during its own reads, and never through GitHub's merge queue, which would merge it later.
+    /// Its branch isn't brought up to date either once they took it back. A run that bumps no
+    /// release merges its pull request there either way.
+    #[tokio::test]
+    async fn a_protected_releases_bump_merges_alone_only_while_its_owner_allows_it() {
+        use crate::repo_lessons::release_flow::tests::{protected_bump, turn_off};
+
+        let (dir, _, repo) = protected_bump().await;
+        let (agent, profile) = merging_boss(dir.path()).await;
+        let plan = Plan::parse("bump @w:app Bump").unwrap();
+        let task = LlmTask {
+            share: Some(repo.name.clone()),
+            ..LlmTask::new(crate::llm::Provider::Copilot, "Bump")
+        };
+        let ready = ready_at(&repo.slug, 5, "a0").ready_pull_request.unwrap();
+        let cancelled = RunCancellation::default();
+        let line = repo_line(&repo.host, &repo.slug);
+        let labeled = LabeledChecks::default();
+        let recheck = Recheck::Ready {
+            host: &repo.host,
+            branch: "p2p/bump",
+            wait: ChecksWait {
+                every: Duration::from_millis(10),
+                up_to: Duration::from_secs(10),
+            },
+            strict: true,
+            labeled: &labeled,
+        };
+        for (release, off) in [
+            (true, ""),
+            (true, "queued"),
+            (true, "merging"),
+            (true, "before"),
+            (false, "before"),
+        ] {
+            let case = format!("release: {release}, turned off: {off:?}");
+            let ctx = RunContext {
+                release,
+                ..Default::default()
+            };
+            let mut host = TrainHost::new(&["m1"], &[]);
+            host.queues = off == "queued";
+            if off == "merging" {
+                let (profile, repo) = (profile.clone(), repo.clone());
+                host.on_merge = Some(Box::new(move |_| turn_off(&profile, &repo)));
+            }
+            let merge = MergeFor {
+                agent: &agent,
+                profile: &profile,
+                creds: &host,
+                run: Some("r1"),
+                step: "bump",
+                task_id: 1,
+                task: &task,
+                host: &repo.host,
+                slug: &repo.slug,
+                ready: &ready,
+                cancelled: &cancelled,
+                stopped: None,
+                started: SystemTime::now(),
+                through: ThroughHold::of(&profile, &ctx, &plan, "bump"),
+                github_queue: None,
+                turn: None,
+            };
+            // The merge started while the release was allowed.
+            if release && off == "before" {
+                turn_off(&profile, &repo);
+            }
+            let done = merge.merge("PR_5".into(), false, &recheck, &line, line.merges());
+            let done = done.await;
+            let checked = host.asked().contains(&"check #5 at a0 against main".into());
+            assert!(checked, "{case}: {:?}", host.asked());
+            if release && !off.is_empty() {
+                let why = done.err().expect(&case).to_string();
+                let protected = format!("releases of {} are protected", repo.slug);
+                assert!(why.contains(&protected), "{why}");
+                assert_eq!(why.contains("merge queue"), off == "queued", "{why}");
+                assert!(host.merges().is_empty(), "{case}");
+            } else {
+                assert!(matches!(done, Ok(MergeDone::ByBoss)), "{case}");
+                assert_eq!(host.merges(), ["merge #5 at a0"], "{case}");
+            }
+            let stands = !release || ["", "queued"].contains(&off);
+            assert_eq!(merge.update_branch().await.is_ok(), stands, "{case}");
+            let at = (repo.host.as_str(), repo.slug.as_str());
+            let folder = release.then_some(repo.name.as_str());
+            let queued = update_queued(&profile, &host, at, &ready, folder).await;
+            assert_eq!(queued.is_ok(), stands, "{case}");
+            let updates = host.asked().iter().filter(|a| *a == "update #5").count();
+            assert_eq!(updates, if stands { 2 } else { 0 }, "{case}");
+        }
+    }
+
+    /// #4742: the merge queue knows which pull request bumps a release, and in which folder: its
+    /// batches ask that folder's owner before they merge it.
+    #[tokio::test]
+    async fn a_releases_bump_joins_its_merge_queue_as_one() {
+        let peer = r#"{ "name": "w", "trust": { "own": true },
+            "hello": { "capabilities": ["copilot"],
+                "shares": [{ "name": "app", "repo": "acme/web", "access": "workspace-write" }] },
+            "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 1 }] }"#;
+        let agent = crate::plan::testing::boss_with(peer).await;
+        let task = LlmTask {
+            share: Some("app".into()),
+            ..LlmTask::new(crate::llm::Provider::Copilot, "Ship")
+        };
+        let mut merges = queued_merges(Path::new("unused"), &["ship"]);
+        let sent = SentStep {
+            peer_id: Some(agent.peers()[0].id.to_string()),
+            work: SentWork::Task {
+                task: Box::new(task),
+                origin: None,
+                handoff: None,
+            },
+            ..merges.pulls.remove("ship").unwrap().sent
+        };
+        let ready = ready_at("acme/web", 5, "a0").ready_pull_request.unwrap();
+        for (release, folder) in [(true, Some("app")), (false, None)] {
+            let entry = queue_entry(&agent, &sent, &ready, "r1", "ship", release).unwrap();
+            assert_eq!(entry.release.as_deref(), folder);
+        }
+        agent.shutdown().await;
     }
 
     /// The first merge moves main. The next member now changes `.proofkin/` and only its own
@@ -6717,6 +7064,7 @@ mod tests {
                 url: e.url.clone(),
                 head: e.head.clone().unwrap(),
                 branch: e.branch.clone().unwrap(),
+                release: None,
             })
             .collect();
         queues.batches.push(Batch {

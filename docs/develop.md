@@ -137,7 +137,9 @@ npm install
 ## Releasing
 
 The upstream repository `mcbelton/proofkin` is protected: [automatic releases](releases.md)
-and `proofkin release publish` refuse it. Reading notes is still available.
+and `proofkin release publish` refuse it unless the boss's owner
+[allowed its releases](releases.md#releasing-a-protected-repository). Reading notes needs no
+permission.
 `proofkin release notes --repo mcbelton/proofkin` lists what was merged since the last
 release; saved as knowledge, it feeds the built-in `release` playbook, where a peer drafts
 the notes and the version, you sign off on them, and the version bump (`Cargo.toml` and

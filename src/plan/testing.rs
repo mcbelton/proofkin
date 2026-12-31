@@ -1,13 +1,17 @@
 //! Helpers the tests of the plan's modules share.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 use super::placement::choose_peer;
-use super::{Plan, SquadStore, Step};
+use super::{Plan, SquadStore, Step, StepState};
 use crate::agent::{Agent, PeerInfo};
 use crate::check_history::CheckHistory;
 use crate::llm::{Access, Provider};
+use crate::runs::RunRecord;
 use crate::shares::ShareInfo;
+use crate::test_peers::TestPeers;
 
 pub(super) fn any_peer(name: &str, providers: Vec<Provider>, shares: &[&str]) -> PeerInfo {
     PeerInfo {
@@ -154,10 +158,9 @@ pub(super) fn step_labels(plan: &Plan, id: &str) -> Option<Vec<String>> {
 
 /// A boss that allowlists stand-in peer `peer` (see [`crate::test_peers`]), which shares
 /// folder "app" and serves Copilot, connected to it: `peer`'s own lines go in its entry.
-pub(super) async fn boss_with(peer: &str) -> Agent {
+pub(crate) async fn boss_with(peer: &str) -> Agent {
     use crate::agent::{AgentConfig, Network};
-    use crate::test_peers::TestPeers;
-    let peers = TestPeers::parse(&format!(r#"{{ "peers": [{peer}] }}"#)).unwrap();
+    let peers = stand_in(peer);
     let mut config = AgentConfig::new("boss", iroh::SecretKey::generate());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -165,7 +168,18 @@ pub(super) async fn boss_with(peer: &str) -> Agent {
         config.trust.allow(trusted);
     }
     let (agent, _events) = Agent::bind(config).await.unwrap();
-    peers.connect(&agent).await.unwrap();
+    join(&agent, &peers).await;
+    agent
+}
+
+/// The stand-in peer `peer` describes (see [`crate::test_peers`]).
+pub(crate) fn stand_in(peer: &str) -> TestPeers {
+    TestPeers::parse(&format!(r#"{{ "peers": [{peer}] }}"#)).unwrap()
+}
+
+/// Connects the [`stand_in`] `peers`, which `agent` allowlists, to it.
+pub(crate) async fn join(agent: &Agent, peers: &TestPeers) {
+    peers.connect(agent).await.unwrap();
     let name = &peers.peers[0].name;
     tokio::time::timeout(Duration::from_secs(60), async {
         while !agent
@@ -178,7 +192,49 @@ pub(super) async fn boss_with(peer: &str) -> Agent {
     })
     .await
     .expect("the stand-in connects and says how busy it is");
-    agent
+}
+
+/// Stand-in peer `w`, which bumps a protected repository's version and commits nothing, so
+/// that no pull request of it reaches GitHub (#4742).
+pub(crate) const BUMPER: &str = r#"{
+    "name": "w", "trust": { "own": true },
+    "hello": { "capabilities": ["copilot"],
+               "shares": [{ "name": "app", "repo": "mcbelton/proofkin",
+                            "access": "workspace-write", "worktrees": true,
+                            "pull_requests": true }] },
+    "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 2 }],
+    "steps": { "bump": { "result": { "output": "bumped" } } } }"#;
+
+/// The plan of a release's bump on [`BUMPER`].
+pub(crate) const BUMP: &str = "track: off\nretro: off\nbump @w:app Bump\n\
+                               ship after bump pr @w:app Ship";
+
+/// Why [`BUMP`]'s pull request stops at the release gate, and past it.
+pub(crate) const BUMP_REFUSED: &str = "releases of mcbelton/proofkin are protected";
+pub(crate) const BUMP_EMPTY: &str = "there is nothing to open a pull request with";
+
+/// [`BUMP`] as run-1 of the boss `boss` in `runs`, which stopped with its member and which
+/// `via` had started.
+pub(crate) fn stopped_bump(runs: &Path, boss: &str, via: Option<&str>) {
+    let stopped = StepState::failed(Some("w".into()), "w stopped".into());
+    let skipped = StepState::Skipped {
+        reason: "step bump did not succeed".into(),
+    };
+    let states = BTreeMap::from([("bump".into(), stopped), ("ship".into(), skipped)]);
+    let plan = Plan::parse(BUMP).unwrap();
+    let mut run = RunRecord::new("boss", boss, BUMP, &plan, &states, 0);
+    run.id = "run-1".into();
+    run.via = via.map(Into::into);
+    run.save(runs).unwrap();
+}
+
+/// Why [`BUMP`]'s pull request step failed in `run`.
+pub(crate) fn why_not_shipped(run: &RunRecord) -> &str {
+    let ship = run.steps.iter().find(|s| s.step.id == "ship").unwrap();
+    match &ship.state {
+        StepState::Failed { error, .. } => error,
+        state => panic!("{state:?}"),
+    }
 }
 
 /// Keeps in `trust` that the allowlisted peer `id`'s hello told it is on a machine that is

@@ -28,7 +28,7 @@ use super::client::{
     Incoming, Outgoing, ProgressSink, READ_TOOLS, RequestIds, Slot, SlotSink, TokenSource,
     Transport, WorkIqError, progress_for,
 };
-use crate::profile::INHERITED_CREDENTIAL_VARS;
+use crate::profile::{INHERITED_CREDENTIAL_VARS, MODEL_SHELL_VAR};
 
 /// The longest Proofkin waits for the CLI to answer one message.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -513,6 +513,7 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .env(MODEL_SHELL_VAR, "1")
             .kill_on_drop(true);
         command
     }
@@ -900,6 +901,13 @@ mod tests {
     /// The synthetic slow fake CLI, keeping its record in `state`.
     fn slow_cli(state: &Path) -> StdioTransport {
         StdioTransport::with_command(python(), &[SLOW_CLI, state.to_str().unwrap()], None)
+    }
+
+    #[test]
+    fn the_cli_is_marked_as_a_models_process() {
+        let command = slow_cli(Path::new("state")).command();
+        let mark = (MODEL_SHELL_VAR.as_ref(), Some("1".as_ref()));
+        assert!(command.as_std().get_envs().any(|var| var == mark));
     }
 
     /// A `retrieve` of `query`, with id `id`, that waits up to `timeout`.
