@@ -160,9 +160,10 @@ pub struct Project {
 }
 
 /// The repository a step works in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRepo {
     /// None when the members of the step's squad share it from several hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// `owner/repo`, or `organization/project/repository` on Azure Repos.
     pub slug: String,
@@ -899,6 +900,7 @@ pub(crate) mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     }
 

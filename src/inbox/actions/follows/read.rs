@@ -519,9 +519,10 @@ pub(super) async fn through(
 /// The pull request of `repository` that the plan that started as run `run` opened, if it is
 /// open yet: of its newest [`MAX_PULLS_LISTED`], the oldest whose description names that run,
 /// or a saved run that resumes it (see [`plan_runs`]), as a pull request step's description
-/// does ("… their plan 12 (run `<run>`)"). Azure DevOps cuts the descriptions it lists, and what
-/// a description starts with (#4643) can take all it gives: there, one that was cut is read
-/// whole when it may be the plan's (see [`cut_in_list`]).
+/// does ("… their plan 12 (run `<run>`)"). Where Proofkin's own part is marked, only that part
+/// counts: what comes before it (#4643) can name another plan's run. Azure DevOps cuts the
+/// descriptions it lists, and what a description starts with can take all it gives: there, one
+/// that was cut is read whole when it names the run or may be the plan's (see [`cut_in_list`]).
 async fn find_pull(
     profile: &Profile,
     repository: &Repository,
@@ -529,8 +530,9 @@ async fn find_pull(
 ) -> Result<Option<u64>, String> {
     let runs = plan_runs(profile, run)?;
     let names_run = |text: &str| {
+        let own = crate::pulls::body::own_part(text).map_or(text, |own| &text[own]);
         runs.iter()
-            .any(|run| text.contains(&format!("(run `{run}`)")))
+            .any(|run| own.contains(&format!("(run `{run}`)")))
     };
     let (listed, body, number) = if repository.on_github() {
         let slug = &repository.repo().slug;
@@ -565,30 +567,35 @@ async fn find_pull(
     pulls.sort_by_key(|(number, _)| *number);
     let started = crate::factory::work::started_ms(run);
     for (number, pull) in pulls {
-        if pull[body].as_str().is_some_and(names_run) {
-            return Ok(Some(number));
-        }
-        if !repository.on_github() && cut_in_list(pull, started) {
+        let mut found = pull[body].as_str().is_some_and(names_run);
+        let azure = !repository.on_github();
+        if azure && (cut_in_list(pull, started) || (found && at_list_limit(pull))) {
             let whole = shown_azure_pull(repository, number).await?;
-            if whole[body].as_str().is_some_and(names_run) {
-                return Ok(Some(number));
-            }
+            found = whole[body].as_str().is_some_and(names_run);
+        }
+        if found {
+            return Ok(Some(number));
         }
     }
     Ok(None)
+}
+
+/// Whether the description of `pull` is as long as Azure DevOps lists one, so may be cut.
+fn at_list_limit(pull: &Value) -> bool {
+    let description = pull["description"].as_str().unwrap_or_default();
+    description.encode_utf16().count() >= AZURE_LISTED_CHARS
 }
 
 /// Whether `pull`, as Azure DevOps listed it, may be the one a run that started at `started`
 /// opened though its description there doesn't say so: it was cut, the pull request is from a
 /// task's branch, and it isn't from before the run.
 fn cut_in_list(pull: &Value, started: Option<u64>) -> bool {
-    let description = pull["description"].as_str().unwrap_or_default();
     let created = sources::millis(pull.get("creationDate")).and_then(|at| u64::try_from(at).ok());
     let before = matches!(
         (created, started),
         (Some(created), Some(started)) if created + CLOCKS_APART_MS < started
     );
-    description.encode_utf16().count() >= AZURE_LISTED_CHARS
+    at_list_limit(pull)
         && pull["sourceRefName"]
             .as_str()
             .is_some_and(|source| source.starts_with("refs/heads/p2p/"))

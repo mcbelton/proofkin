@@ -1684,6 +1684,11 @@ pub enum StepState {
         /// kept: a fan-in then merges the step's work whole.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         built_on: Option<BTreeMap<String, String>>,
+        /// The repository it worked in, as its peer's folder was linked when it was sent
+        /// (#4643): only a step in a pull request's own repository writes its description.
+        /// None where it isn't known, as in runs from before it was kept.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<crate::project::StepRepo>,
     },
     Failed {
         peer: Option<String>,
@@ -1842,6 +1847,23 @@ impl StepState {
         self
     }
 
+    /// The repository a done step worked in, if known (see [`StepState::Done::repo`]).
+    pub(crate) fn repo(&self) -> Option<&crate::project::StepRepo> {
+        match self {
+            StepState::Done { repo, .. } => repo.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The state with `worked_in` as the repository its step worked in: only a done step
+    /// keeps it.
+    fn worked_in(mut self, worked_in: Option<crate::project::StepRepo>) -> Self {
+        if let StepState::Done { repo, .. } = &mut self {
+            *repo = worked_in;
+        }
+        self
+    }
+
     /// The step's state from what `peer` sent back. Evidence that isn't signed by
     /// `peer`, or a result that says it succeeded without the evidence its requested
     /// checks or sign-off need, fails the step.
@@ -1864,6 +1886,7 @@ impl StepState {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
         }
         let machine_stop = if problem.is_none()
@@ -2111,6 +2134,10 @@ pub struct SentStep {
     /// a step that ends after a restart keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_on: Option<BTreeMap<String, String>>,
+    /// The repository it works in, if known (see [`StepState::Done::repo`]): a step that ends
+    /// after a restart keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<crate::project::StepRepo>,
     #[serde(flatten)]
     pub work: SentWork,
 }
@@ -2376,6 +2403,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let states: BTreeMap<String, StepState> = [
             ("design".to_owned(), done(true)),
@@ -2829,6 +2857,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let states: BTreeMap<String, StepState> = [
             ("a".to_owned(), done("Bands are fixed.")),
@@ -2876,6 +2905,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             },
         )]
         .into();

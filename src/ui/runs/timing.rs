@@ -162,6 +162,7 @@ fn signed_step(boss: &Agent, peer: &crate::test_peers::TestPeer, n: usize) -> St
         note: None,
         pull: None,
         built_on: None,
+        repo: None,
     }
 }
 

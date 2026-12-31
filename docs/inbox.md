@@ -1647,9 +1647,11 @@ each with its plan), nor the request leaving the Inbox, as its retention period 
 - **What it follows.** The issue or work item the plan is for, and the plan's pull request in
   the repository it works in, once it opens: of that repository's newest 100, the one whose
   description names the plan's run, as a pull request step's does, or a run that resumed it.
-  Azure DevOps lists only the start of a description, so there a look also reads each pull
-  request from a task's branch (`p2p/…`), opened since the run started, whose description was
-  cut.
+  Where a description has Proofkin's part between its two comments, only that part counts: the
+  words before it can name another plan's run. Azure DevOps lists only the start of a
+  description, so there a look also reads each pull request from a task's branch (`p2p/…`),
+  opened since the run started, whose description was cut, and any other cut one that names the
+  run.
   Each look reads, with each repository's account, the issue's state and why it closed, or the
   work item's state and its category, then that pull request's facts, as a pull request follow
   reads them. It needs no model and no Work IQ, and each look counts on the handler's daily

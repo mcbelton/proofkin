@@ -660,52 +660,84 @@ pub(crate) fn pr_ask(
         // Named in its description; the boss closes those still open once it merges (#2529).
         supersedes: plan.supersedes.iter().map(ToString::to_string).collect(),
         lessons: None,
-        // The run sets it: it knows the repository each step worked in ([`pr_description`]).
+        // The run sets it: it knows the pull request's repository ([`pr_description`]).
         description: None,
     })
+}
+
+/// A step a model ran, its state, and the description it wrote.
+type Ran<'a> = (&'a Step, &'a StepState, Option<Section>);
+
+/// Those of `steps` that none of them comes after.
+fn last<'a>(plan: &Plan, steps: &[Ran<'a>]) -> Vec<Ran<'a>> {
+    let earlier: HashSet<String> =
+        (steps.iter().flat_map(|(s, ..)| ancestors(plan, &s.id))).collect();
+    (steps
+        .iter()
+        .filter(|(s, ..)| !earlier.contains(&s.id))
+        .cloned())
+    .collect()
 }
 
 /// The description of pull request step `step`'s pull request that the last step a model ran
 /// before it in `repo`, the pull request's repository, wrote (see
 /// [`crate::pulls::body::written`]), if it wrote one; of several last ones, side by side, the
-/// last in the plan that did. `repo_of` says which repository a step worked in, on the peer
-/// named: one that worked in another, or in one that isn't known, may have written about code
-/// this pull request's readers can't see, so it doesn't count. An error says why the description
-/// stays off the pull request: it may hold Microsoft 365 content.
+/// last in the plan that did, and an empty one only when no other is there. A step that worked
+/// in another repository (see [`StepState::repo`]), or in one that isn't known, may have written
+/// about code this pull request's readers can't see, so its description doesn't count. An error
+/// says why the description stays off the pull request: it may hold Microsoft 365 content, or a
+/// step whose repository isn't known is the last one, and may have made an earlier one's untrue.
 pub(super) fn pr_description(
     plan: &Plan,
     step: &Step,
     states: &BTreeMap<String, StepState>,
     repo: Option<&StepRepo>,
-    repo_of: impl Fn(&Step, &str) -> Option<StepRepo>,
 ) -> Result<Option<Section>, String> {
     let Some(repo) = repo else {
         return Ok(None);
     };
     let before = ancestors(plan, &step.id);
-    let ran: Vec<&Step> = plan
-        .steps
-        .iter()
-        .filter(|s| before.contains(&s.id) && (s.runs_model() || s.team.is_some()))
-        .filter(|s| match states.get(&s.id) {
-            Some(StepState::Done { peer, .. }) => repo_of(s, peer).is_some_and(|r| r.same(repo)),
-            _ => false,
-        })
-        .collect();
-    let earlier: HashSet<String> = ran.iter().flat_map(|s| ancestors(plan, &s.id)).collect();
-    let wrote = ran
-        .iter()
-        .rev()
-        .filter(|s| !earlier.contains(&s.id))
-        .find_map(|s| match states.get(&s.id) {
-            Some(state @ StepState::Done { output, .. }) => {
-                Some((*s, state, crate::pulls::body::written(output)?))
-            }
-            _ => None,
-        });
-    let Some((writer, state, section)) = wrote else {
+    let (mut known, mut ran) = (Vec::new(), Vec::new());
+    for s in &plan.steps {
+        // One with no folder worked in no repository.
+        if !before.contains(&s.id) || !(s.runs_model() || s.team.is_some()) || s.share.is_none() {
+            continue;
+        }
+        let Some(state @ StepState::Done { output, .. }) = states.get(&s.id) else {
+            continue;
+        };
+        let its = state.repo();
+        if its.is_some_and(|its| !its.same(repo)) {
+            continue;
+        }
+        let step = (s, state, crate::pulls::body::written(output));
+        if its.is_some() {
+            known.push(step.clone());
+        }
+        ran.push(step);
+    }
+    let filled = |(_, _, wrote): &&Ran| wrote.as_ref().is_some_and(|w| !w.text.is_empty());
+    let (unknown, ends): (Vec<Ran>, Vec<Ran>) =
+        (last(plan, &ran).into_iter()).partition(|(_, state, _)| state.repo().is_none());
+    let wrote = (ends.iter().rev().find(filled))
+        .or_else(|| ends.iter().rev().find(|(_, _, wrote)| wrote.is_some()));
+    if !wrote.is_some_and(|wrote| filled(&wrote))
+        && let Some((by, ..)) = (unknown.iter().rev().find(filled)).or(unknown.last())
+        && (unknown.iter().chain(&last(plan, &known))).any(|ran| filled(&ran))
+    {
+        return Err(format!(
+            "its pull request won't have a description its plan wrote: it isn't known which \
+             repository step {} worked in, so its description may be about other code, and an \
+             earlier step's may no longer be true",
+            by.id
+        ));
+    }
+    let Some((writer, state, Some(section))) = wrote.cloned() else {
         return Ok(None);
     };
+    if section.text.is_empty() {
+        return Ok(Some(section));
+    }
     let held: HashSet<String> = states
         .iter()
         .filter(|(_, state)| super::m365::result_labels(state).is_some())
@@ -1060,6 +1092,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         };
         let mut states: BTreeMap<String, StepState> = [
@@ -1108,6 +1141,10 @@ mod tests {
     /// content stays off it, and the reason says so.
     #[test]
     fn a_pull_requests_description_is_the_last_model_steps_unless_it_may_hold_microsoft_365() {
+        let app = || StepRepo {
+            host: Some("github.com".into()),
+            slug: "acme/app".into(),
+        };
         let done = |output: &str| StepState::Done {
             peer: "bob".into(),
             output: output.into(),
@@ -1118,6 +1155,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: Some(app()),
         };
         let wrote = |text: &str| done(&format!("Did it.\n\n## Pull request description\n\n{text}"));
         let described = |plan: &str, states: &[(&str, StepState)]| {
@@ -1125,12 +1163,8 @@ mod tests {
             let states: BTreeMap<String, StepState> = (states.iter())
                 .map(|(id, state)| ((*id).to_owned(), state.clone()))
                 .collect();
-            let app = StepRepo {
-                host: Some("github.com".into()),
-                slug: "acme/app".into(),
-            };
             let ship = plan.steps.last().unwrap();
-            pr_description(&plan, ship, &states, Some(&app), |_, _| Some(app.clone()))
+            pr_description(&plan, ship, &states, Some(&app()))
                 .map(|section| section.map(|section| section.text))
         };
         let plan = "a @bob:app do\nb after a @bob:app apply=a check\nok after b approve @carol \
@@ -1148,6 +1182,9 @@ mod tests {
             ),
             Ok(None)
         );
+        // It has the heading with nothing under it: the record can say so.
+        let states = [("a", wrote("First")), ("b", wrote("# Log\n\nx")), ok()];
+        assert_eq!(described(plan, &states), Ok(Some(String::new())));
         let m365 = plan.replace("a @bob:app do", "a @bob:app mcp=workiq do");
         let refused = described(&m365, &[("a", done("x")), ("b", wrote("Last")), ok()]);
         assert_eq!(
@@ -1162,7 +1199,7 @@ mod tests {
 
     /// Issue #4643: a step's description goes only on a pull request in the repository the step
     /// worked in, on the same host: a public pull request never gets the text a step wrote about
-    /// a private one, nor one from a step whose repository isn't known.
+    /// a private one.
     #[test]
     fn a_pull_request_never_gets_the_description_a_step_wrote_for_another_repository() {
         let plan = Plan::parse(
@@ -1171,8 +1208,50 @@ mod tests {
              ship-api after check pr @w:api\nship-web after check pr @w:web",
         )
         .unwrap();
-        let done = |peer: &str, text: Option<&str>| StepState::Done {
-            peer: peer.into(),
+        let repo = |host: &str, slug: &str| StepRepo {
+            host: Some(host.into()),
+            slug: slug.into(),
+        };
+        let (api, web_repo) = (
+            repo("github.com", "acme/api"),
+            repo("github.com", "acme/web"),
+        );
+        // What `ship` gets when `web` and `check` wrote those, with `check` in repository `copy`.
+        let described = |ship: &str, web: Option<&str>, check: Option<&str>, copy: &StepRepo| {
+            let states = BTreeMap::from([
+                wrote_in("api", Some("The endpoint"), Some(&api)),
+                wrote_in("web", web, Some(&web_repo)),
+                wrote_in("check", check, Some(copy)),
+            ]);
+            let own = if ship == "ship-api" { &api } else { &web_repo };
+            let ship = plan.steps.iter().find(|s| s.id == ship).unwrap();
+            pr_description(&plan, ship, &states, Some(own))
+                .unwrap()
+                .map(|section| section.text)
+        };
+        let (web, check) = (Some("Private"), Some("Reviewed"));
+        // A review on another peer's copy of the same repository counts.
+        let copy = repo("GitHub.com", "Acme/API");
+        assert_eq!(described("ship-api", web, check, &copy).as_deref(), check);
+        assert_eq!(described("ship-web", web, check, &copy).as_deref(), web);
+        // The same name on another host is another repository.
+        let other = repo("ghe.example.com", "acme/api");
+        for web in [web, None] {
+            assert_eq!(
+                described("ship-api", web, check, &other).as_deref(),
+                Some("The endpoint")
+            );
+            assert_eq!(described("ship-web", web, check, &other).as_deref(), web);
+        }
+        let ship = plan.steps.iter().find(|s| s.id == "ship-api").unwrap();
+        let states = BTreeMap::from([wrote_in("api", Some("The endpoint"), Some(&api))]);
+        assert_eq!(pr_description(&plan, ship, &states, None), Ok(None));
+    }
+
+    /// Step `id`, done in `repo`, with `text` as the pull request description it wrote.
+    fn wrote_in(id: &str, text: Option<&str>, repo: Option<&StepRepo>) -> (String, StepState) {
+        let state = StepState::Done {
+            peer: "bob".into(),
             output: text.map_or("Did it.".into(), |text| {
                 format!("Did it.\n\n## Pull request description\n\n{text}")
             }),
@@ -1183,64 +1262,75 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: repo.cloned(),
         };
-        let repo = |host: &str, slug: &str| StepRepo {
-            host: Some(host.into()),
-            slug: slug.into(),
+        (id.to_owned(), state)
+    }
+
+    /// Issue #4643: when it isn't known which repository a later model step worked in, no
+    /// earlier description is used, nor that step's own, and the reason says so; one side by
+    /// side with a step in the pull request's repository doesn't stop that step's.
+    #[test]
+    fn a_later_step_in_an_unknown_repository_keeps_earlier_descriptions_off() {
+        let shop = StepRepo {
+            host: Some("github.com".into()),
+            slug: "acme/shop".into(),
         };
-        let api = repo("github.com", "acme/api");
-        // What `ship` gets when `web` and `check` wrote those, with `check` in repository `copy`.
-        let described =
-            |ship: &str, web: Option<&str>, check: Option<&str>, copy: Option<&StepRepo>| {
-                let states: BTreeMap<String, StepState> = [
-                    ("api", done("w", Some("The endpoint"))),
-                    ("web", done("w", web)),
-                    ("check", done("v", check)),
-                ]
-                .map(|(id, state)| (id.to_owned(), state))
-                .into();
-                let repo_of = |step: &Step, peer: &str| match (peer, step.share.as_deref()?) {
-                    ("w", "api") => Some(api.clone()),
-                    ("w", "web") => Some(repo("github.com", "acme/web")),
-                    ("v", "copy") => copy.cloned(),
-                    _ => None,
-                };
-                let ship = plan.steps.iter().find(|s| s.id == ship).unwrap();
-                let own = repo_of(ship, "w");
-                pr_description(&plan, ship, &states, own.as_ref(), repo_of)
-                    .unwrap()
-                    .map(|section| section.text)
-            };
-        let (web, check) = (Some("Private"), Some("Reviewed"));
-        // A review on another peer's copy of the same repository counts.
-        let copy = repo("GitHub.com", "Acme/API");
-        assert_eq!(
-            described("ship-api", web, check, Some(&copy)).as_deref(),
-            check
+        let row = "feature @alice:shop Add it\nreview after feature @bob:shop Review it\n\
+                   ship after review pr @alice:shop";
+        let beside = "feature @alice:shop Add it\nreview @bob:shop Review main\n\
+                      ship after feature,review pr @alice:shop";
+        let folderless = row.replace("@bob:shop", "@bob");
+        let described = |plan: &str, feature: Option<&str>, review: Option<&str>| {
+            let plan = Plan::parse(plan).unwrap();
+            let states = BTreeMap::from([
+                wrote_in("feature", feature, Some(&shop)),
+                wrote_in("review", review, None),
+            ]);
+            let ship = plan.steps.last().unwrap();
+            pr_description(&plan, ship, &states, Some(&shop))
+                .map(|section| section.map(|section| section.text))
+        };
+        let unknown = Err(
+            "its pull request won't have a description its plan wrote: it isn't known which \
+             repository step review worked in, so its description may be about other code, and \
+             an earlier step's may no longer be true"
+                .to_owned(),
         );
-        assert_eq!(
-            described("ship-web", web, check, Some(&copy)).as_deref(),
-            web
-        );
-        // The same name on another host is another repository, and one not known is none.
-        for other in [Some(repo("ghe.example.com", "acme/api")), None] {
-            for web in [web, None] {
-                assert_eq!(
-                    described("ship-api", web, check, other.as_ref()).as_deref(),
-                    Some("The endpoint")
-                );
-                assert_eq!(
-                    described("ship-web", web, check, other.as_ref()).as_deref(),
-                    web
-                );
-            }
-        }
-        let ship = plan.steps.iter().find(|s| s.id == "ship-api").unwrap();
-        let states = BTreeMap::from([("api".to_owned(), done("w", Some("The endpoint")))]);
-        assert_eq!(
-            pr_description(&plan, ship, &states, None, |_, _| Some(api.clone())),
-            Ok(None)
-        );
+        let (old, new) = (Some("Old"), Some("New"));
+        assert_eq!(described(row, old, new), unknown);
+        assert_eq!(described(row, old, None), unknown);
+        assert_eq!(described(row, None, new), unknown);
+        assert_eq!(described(beside, None, new), unknown);
+        // Nothing was left out.
+        assert_eq!(described(row, None, None), Ok(None));
+        let used = Ok(Some("Old".to_owned()));
+        assert_eq!(described(beside, old, new), used);
+        // A step with no folder worked in no repository.
+        assert_eq!(described(&folderless, old, new), used);
+    }
+
+    /// Issue #4643: the repository a step worked in is kept with its state and with a step sent
+    /// to a peer, so a run that goes on after a restart knows it; one kept before says none.
+    #[test]
+    fn the_repository_a_step_worked_in_is_kept_with_the_run() {
+        let shop = StepRepo {
+            host: Some("github.com".into()),
+            slug: "acme/shop".into(),
+        };
+        let (_, state) = wrote_in("feature", None, Some(&shop));
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(serde_json::from_str::<StepState>(&json).unwrap(), state);
+        let sent = r#"{"peer":"bob","task_id":1,"kind":"pull_watch"}"#;
+        let mut sent: super::super::SentStep = serde_json::from_str(sent).unwrap();
+        assert_eq!(sent.repo, None);
+        sent.repo = Some(shop);
+        let json = serde_json::to_string(&sent).unwrap();
+        let back: super::super::SentStep = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, sent);
+        let old = r#"{"status":"done","peer":"bob","output":"Did it."}"#;
+        let old: StepState = serde_json::from_str(old).unwrap();
+        assert_eq!(old.repo(), None);
     }
 
     #[test]
@@ -1649,6 +1739,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         };
         let ship = &plan.steps[3];

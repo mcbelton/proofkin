@@ -23,12 +23,13 @@ The folder's agent does what it does on GitHub:
   proof), as a draft if the step says so. An earlier try's pull request from the same commit
   (`az repos pr list`) is followed instead of opening another.
 - The description starts with the one the plan wrote, else the repository's template
-  ([What the description starts with](pull-request-steps.md), #4643). Templates are read in
-  `.azuredevops`, `.vsts`, `docs` and the root, whatever the case of their names: first the one
-  for the branch the pull request goes into (`pull_request_template/branches/<branch>.md` or
-  `.txt`, by the branch's whole name, else its first level: `dev` for `dev/next`), then the
-  default one (`pull_request_template.md` or `.txt`). With only others in
-  `pull_request_template`, none is used, and the step's record says so.
+  ([What the description starts with](pull-request-steps.md), #4643). Templates are read from the
+  repository's default branch, in `.azuredevops`, `.vsts`, `docs` and the root, whatever the case
+  of their names: first the one for the branch the pull request goes into
+  (`pull_request_template/branches/<branch>.md` or `.txt`, by the branch's whole name, else the
+  nearest level above it that has one: `release/october`, then `release`, for
+  `release/october/week1`), then the default one (`pull_request_template.md` or `.txt`). With
+  only others in `pull_request_template`, none is used, and the step's record says so.
 - In the description the plan wrote, every work item mention (`#12`, `AB#12`) is posted as code,
   so that it links and completes no work item
   ([What the description starts with](pull-request-steps.md), #4643).

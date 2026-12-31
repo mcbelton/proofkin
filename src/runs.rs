@@ -1060,6 +1060,7 @@ impl RunRecord {
                 note: _,
                 pull: _,
                 built_on: _,
+                repo: _,
             } = &s.state
             else {
                 return None;
@@ -1954,6 +1955,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     }
 
@@ -2142,6 +2144,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         }
 
@@ -2176,6 +2179,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         }
 
@@ -2829,6 +2833,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         states.insert("ask".to_owned(), answer);
         states.insert("notes".to_owned(), done("written", None, false));

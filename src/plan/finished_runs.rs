@@ -405,6 +405,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             },
         )]
         .into_iter()
@@ -467,6 +468,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         };
         let approved = |by: &iroh::SecretKey, name: &str| {
@@ -483,6 +485,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         };
         let states: BTreeMap<String, StepState> = [
@@ -596,6 +599,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             },
         );
         let run = crate::runs::RunRecord::new(
@@ -649,6 +653,7 @@ mod tests {
                         note: None,
                         pull: None,
                         built_on: None,
+                        repo: None,
                     };
                     ("s".to_owned(), state)
                 })
@@ -723,6 +728,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             (id.to_owned(), state)
         };

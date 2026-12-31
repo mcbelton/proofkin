@@ -289,6 +289,7 @@ pub(super) fn apply_state(shared: &Shared, t: &mut TaskView, state: &StepState) 
             note,
             pull: _,
             built_on: _,
+            repo: _,
         } => {
             t.status = "done";
             t.target = step_target(t, peer);

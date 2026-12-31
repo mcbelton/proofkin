@@ -592,7 +592,7 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The branch of `repo` whose conventions the drafter reads (#2277), and whose template a pull
+/// The branch of `repo` whose conventions the drafter reads (#2277), or whose template a pull
 /// request starts with (#4643), and its commit: the repository's branch as the clone last
 /// fetched it (`origin/<branch>`), else the clone's own branch; none when its clone has neither,
 /// or isn't a repository of its own (git would find one its folder is in).

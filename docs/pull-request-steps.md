@@ -122,17 +122,24 @@ ship after ok pr @alice:shop
      ```
 
      - **Only the pull request's own repository counts**, on the same host: a step that worked
-       in another one, or in a folder whose repository isn't known, is passed over, so what it
-       wrote about a private repository never reaches a public one's pull request. A review in
-       another peer's copy of the same repository counts.
+       in another one is passed over, so what it wrote about a private repository never reaches
+       a public one's pull request. A review in another peer's copy of the same repository
+       counts. The run keeps which repository each step worked in, so a resumed run knows it
+       while that step's peer is away. When the last step's isn't known, because its folder is
+       linked to none or the run is from before it was kept, no description the plan wrote is
+       used, as an earlier step's may no longer be true, and the pull request step's card and
+       report say so.
      - **Ask for a heading above the template's own.** The description ends at the next heading
        of the same level or higher. Only when a heading of the same level comes first, with
        nothing or only HTML comments before it, are the headings of that level the
        description's own. After a line of text, such a heading ends the description, and the
-       pull request step's card and report say that what follows it was left out.
-  2. Else the repository's pull request template, as the branch the pull request goes into has
-     it. On GitHub it is `pull_request_template.md` (or `.txt`) in `.github`, the root or
-     `docs`, whatever the case of its name. [Azure Repos](azure-repos.md#a-pull-request-step)
+       pull request step's card and report say that what follows it was left out. When a higher
+       heading comes first, the description is empty: the next in this list is used, and the
+       card and report say so.
+  2. Else the repository's pull request template, as its default branch has it, whatever branch
+     the pull request goes into. When that branch can't be found, no template is used, and the
+     step's record says so. On GitHub it is `pull_request_template.md` (or `.txt`) in
+     `.github`, the root or `docs`, whatever the case of its name. [Azure Repos](azure-repos.md#a-pull-request-step)
      has its own places. Of several templates (a `PULL_REQUEST_TEMPLATE` folder) with no
      default one, none is used, and the step's record says so and names them, also when the
      folder's agent restarted after it opened the pull request.
@@ -144,7 +151,9 @@ ship after ok pr @alice:shop
   in them or in the template are removed. They close no issue either: after a closing keyword
   (`Fixes`, `closes:`, `Resolved` and the like), an issue reference or an issue's address is
   posted as code, which GitHub doesn't read, and on Azure Repos so is every work item mention
-  (`#12`). Only the issues Proofkin chose, in its own part, are closed. When the step that wrote
+  (`#12`). On GitHub, the Azure Boards app links a work item by `AB#12` alone, and a state's
+  name before it can move the item, so it is posted as `AB# 12`, in code too. Only the issues
+  Proofkin chose, in its own part, are closed. When the step that wrote
   the description may hold Microsoft 365 content, the description stays off the pull request,
   and the step's card says
   so. A description too long for its host is cut before Proofkin's part, which stays whole,

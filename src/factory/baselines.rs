@@ -629,6 +629,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let states = BTreeMap::from([
             ("a".to_owned(), done.clone()),
@@ -743,6 +744,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let states = BTreeMap::from([("a".to_owned(), done)]);
         let mut record = RunRecord::new("me", "id", text, &plan, &states, T / 1000);
@@ -809,6 +811,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let failed = StepState::Failed {
             peer: Some("x".into()),

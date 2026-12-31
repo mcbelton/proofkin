@@ -3420,6 +3420,7 @@ ship after build pr #any:app",
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         BTreeMap::from([("review".to_owned(), state)])
     }

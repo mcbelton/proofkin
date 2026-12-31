@@ -1223,6 +1223,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let skipped = StepState::Skipped {
             reason: "not needed".into(),

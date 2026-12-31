@@ -675,6 +675,7 @@ mod tests {
             note: Some(note.into()),
             pull: None,
             built_on: None,
+            repo: None,
         };
         let broke = StepState::Failed {
             peer: Some("worker".into()),

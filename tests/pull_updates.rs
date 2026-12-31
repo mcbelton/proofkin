@@ -1661,6 +1661,7 @@ impl StoppedPull<'_> {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             },
         );
         let mut approval = Evidence::new(
@@ -1684,6 +1685,7 @@ impl StoppedPull<'_> {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             },
         );
         (text, plan, ctx)
@@ -2300,6 +2302,7 @@ impl StoppedPull<'_> {
                     handoff: None,
                 },
                 built_on: None,
+                repo: None,
             },
         );
         let moves = ctx.moves.clone();
@@ -3236,6 +3239,7 @@ impl StoppedPull<'_> {
                     note,
                     pull,
                     built_on: _,
+                    repo: _,
                 } = ship
                 else {
                     panic!("expected a merge; got {ship:?}");
@@ -3456,6 +3460,8 @@ const TEMPLATE: &str = "## What\n\n<!-- Say what it does. -->\n\n- [ ] Tested\n"
 /// A step's result with a pull request description in it.
 const REPORT: &str = "Added pause.\n\n## Pull request description\n\nAdds pause.\n\n### Why\n\n\
                       Asked for.\n\n## Log\n\nRan it.";
+/// One whose description's heading a higher one follows at once.
+const EMPTY: &str = "Added pause.\n\n## Pull request description\n\n# What\n\nAdds pause.";
 
 /// Issue #4643: on GitHub, a plan's pull request starts with the description its last model
 /// step wrote, found past the sign-off, else with the repository's template; Proofkin's part
@@ -3478,10 +3484,13 @@ fn a_plans_pull_request_starts_with_the_written_description_else_the_template() 
                     Some("Adds pause.\n\n### Why\n\nAsked for."),
                 ),
                 (&template[..], "Done", Some(TEMPLATE.trim_end())),
+                (&template[..], EMPTY, Some(TEMPLATE.trim_end())),
                 (&[][..], "Done", None),
             ] {
                 let (body, record) = opened_with(gh, files, report).await;
                 assert!(!record.contains("template"), "{record}");
+                let empty = "description its plan wrote is empty";
+                assert_eq!(record.contains(empty), report == EMPTY, "{record}");
                 // Its "Log" heading ends the description, and the record says so.
                 let left_out = "what follows that was left out";
                 assert_eq!(record.contains(left_out), report == REPORT, "{record}");
@@ -3604,6 +3613,151 @@ impl Executor for Reports {
     }
 }
 
+/// Peer `name` with `key`, trusted with the folder `app`.
+fn trusted(name: &str, key: &SecretKey, can_delegate: bool) -> TrustedPeer {
+    TrustedPeer {
+        name: name.into(),
+        id: key.public(),
+        addrs: Default::default(),
+        can_delegate,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 10,
+        access: Access::Full,
+        shares: vec!["app".into()],
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    }
+}
+
+/// Worker `name` for the boss with `boss` as its key: it shares `clone` as `app`, and its model
+/// reports `report`.
+fn app_worker(
+    name: &str,
+    key: &SecretKey,
+    boss: &SecretKey,
+    home: &Path,
+    clone: &Path,
+    report: &str,
+) -> AgentConfig {
+    let mut worker = AgentConfig::new(name, key.clone());
+    worker.network = Network::Local;
+    worker.worktrees_dir = home.join("worktrees");
+    worker.executor = Some(Arc::new(Reports(report.to_owned())));
+    let share = worker
+        .shares
+        .add_with("app", clone, Access::Full, Default::default(), true)
+        .unwrap();
+    let (pulls, repos_path) = test_pulls(home, share, Case::Clean);
+    worker.pulls = Some(pulls);
+    // The boss learns which repository the folder is linked to: only a step in the pull
+    // request's own writes its description.
+    worker.repos_path = Some(repos_path);
+    worker.shares.set_pull_requests("app", true, false).unwrap();
+    worker.trust.allow(trusted("boss", boss, true));
+    worker
+}
+
+/// Issue #4643: a run that goes on after its boss restarted, while the peer that ran its last
+/// model step is away, still opens the pull request with that step's description: the run keeps
+/// which repository each step worked in.
+#[test]
+fn a_resumed_run_uses_the_description_of_a_reviewer_who_is_away() {
+    with_fake_gh_run(
+        "a_resumed_run_uses_the_description_of_a_reviewer_who_is_away",
+        async |gh| {
+            let temp = tempfile::tempdir().unwrap();
+            let (origin, _seed, clone) = local_clones(temp.path());
+            let copy = temp.path().join("copy");
+            git(
+                temp.path(),
+                &[
+                    "clone",
+                    "-q",
+                    origin.to_str().unwrap(),
+                    copy.to_str().unwrap(),
+                ],
+            );
+            let base = git(&clone, &["rev-parse", "HEAD"]);
+            reply(gh, "OPEN", "UNKNOWN", &base, &base);
+            fs::write(
+                gh.join("create-url.txt"),
+                "https://github.com/acme/app/pull/7",
+            )
+            .unwrap();
+            let [boss_key, alice_key, bob_key] = [(); 3].map(|()| SecretKey::generate());
+            let mut boss = AgentConfig::new("boss", boss_key.clone());
+            boss.network = Network::Local;
+            boss.trust.allow(trusted("alice", &alice_key, false));
+            boss.trust.allow(trusted("bob", &bob_key, false));
+            let worker = |name: &str, key, clone: &Path, wrote: &str| {
+                let home = temp.path().join(format!("{name}-home"));
+                fs::create_dir_all(&home).unwrap();
+                let report = format!("Did it.\n\n## Pull request description\n\n{wrote}");
+                app_worker(name, key, &boss_key, &home, clone, &report)
+            };
+            let alice = worker("alice", &alice_key, &clone, "Adds pause.");
+            let bob = worker("bob", &bob_key, &copy, "Adds pause, reviewed.");
+            let (alice, _alice_events) = Box::pin(Agent::bind(alice)).await.unwrap();
+            let (bob, _bob_events) = Box::pin(Agent::bind(bob)).await.unwrap();
+            let (boss, _boss_events) = Box::pin(Agent::bind(boss)).await.unwrap();
+            boss.connect(alice.addr()).await.unwrap();
+            boss.connect(bob.addr()).await.unwrap();
+            wait_for(Case::Clean, "the peers' handshakes", || {
+                boss.peers().len() == 2 && !alice.peers().is_empty() && !bob.peers().is_empty()
+            })
+            .await;
+            let steps = "feature @alice:app Add pause\nreview after feature @bob:app Review it\n";
+            let squads = SquadStore::default();
+            let first = Plan::parse(steps).unwrap();
+            let run = Box::pin(run_plan(&boss, &squads, &first, |_, _| {}));
+            let states = timeout(wait(), run).await.unwrap();
+            bob.shutdown().await;
+            wait_for(Case::Clean, "bob to go offline", || boss.peers().len() == 1).await;
+
+            // The boss goes on with what it kept on disk.
+            let kept = serde_json::to_string(&states).unwrap();
+            let mut ctx = RunContext::default();
+            ctx.resume.finished = serde_json::from_str(&kept).unwrap();
+            let plan = Plan::parse(&format!(
+                "{steps}ok after review approve @me Sign off on pause\n\
+                 ship after ok pr @alice:app reviewers=none update=off comments=off ci=off"
+            ))
+            .unwrap();
+            let run = {
+                let (boss, plan) = (boss.clone(), plan.clone());
+                tokio::spawn(async move {
+                    Box::pin(run_plan_with(&boss, &squads, &plan, &ctx, |_, _| {})).await
+                })
+            };
+            wait_for(Case::Clean, "the pull request to be opened", || {
+                for approval in boss.approvals() {
+                    let boss = boss.clone();
+                    tokio::spawn(async move {
+                        let _ = boss.answer_approval(approval.id, true, "Looks good").await;
+                    });
+                }
+                // The fake gh makes the file before it writes the description there.
+                let body = fs::read_to_string(gh.join("pr-bodies.txt")).unwrap_or_default();
+                run.is_finished() || body::own_part(&body).is_some()
+            })
+            .await;
+            if run.is_finished() {
+                panic!("{:?}", run.await);
+            }
+            run.abort();
+            alice.shutdown().await;
+            boss.shutdown().await;
+            let body = fs::read_to_string(gh.join("pr-bodies.txt")).unwrap();
+            let own = body::own_part(&body).unwrap_or_else(|| panic!("{body}"));
+            assert_eq!(body[..own.start].trim_end(), "Adds pause, reviewed.");
+        },
+    );
+}
+
 /// Runs a plan whose model step reports `report`, then a sign-off and a pull request step, in a
 /// repository whose main branch has `files`: the description its pull request was opened with,
 /// and the pull request step's record: its result and the note its card and report have.
@@ -3647,41 +3801,17 @@ async fn followed_again(
     let worker_key = SecretKey::generate();
     let mut boss = AgentConfig::new("boss", SecretKey::generate());
     boss.network = Network::Local;
-    let peer = |name: &str, id, can_delegate| TrustedPeer {
-        name: name.into(),
-        id,
-        addrs: Default::default(),
-        can_delegate,
-        can_upgrade: false,
-        can_control: false,
-        paused: false,
-        tasks_per_hour: 10,
-        access: Access::Full,
-        shares: vec!["app".into()],
-        m365: None,
-        own: false,
-        github: None,
-        agents: Vec::new(),
-    };
-    let boss_id = boss.secret_key.public();
-    boss.trust.allow(peer("worker", worker_key.public(), false));
+    let boss_key = boss.secret_key.clone();
+    boss.trust.allow(trusted("worker", &worker_key, false));
     let worker_config = || {
-        let mut worker = AgentConfig::new("worker", worker_key.clone());
-        worker.network = Network::Local;
-        worker.worktrees_dir = temp.path().join("worktrees");
-        worker.executor = Some(Arc::new(Reports(report.to_owned())));
-        let share = worker
-            .shares
-            .add_with("app", &clone, Access::Full, Default::default(), true)
-            .unwrap();
-        let (pulls, repos_path) = test_pulls(temp.path(), share, Case::Clean);
-        worker.pulls = Some(pulls);
-        // The boss learns which repository the folder is linked to: only a step in the pull
-        // request's own writes its description.
-        worker.repos_path = Some(repos_path);
-        worker.shares.set_pull_requests("app", true, false).unwrap();
-        worker.trust.allow(peer("boss", boss_id, true));
-        worker
+        app_worker(
+            "worker",
+            &worker_key,
+            &boss_key,
+            temp.path(),
+            &clone,
+            report,
+        )
     };
     reply(gh, "OPEN", "UNKNOWN", &base, &base);
     fs::write(
@@ -5614,6 +5744,7 @@ async fn run_case(gh: &Path, case: Case) {
                     note: None,
                     pull: None,
                     built_on: None,
+                    repo: None,
                 },
             ),
             (
@@ -6548,6 +6679,7 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             let verdict = |opening| {
                 let states = std::collections::BTreeMap::from([

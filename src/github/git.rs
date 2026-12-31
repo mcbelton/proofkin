@@ -701,6 +701,16 @@ impl GithubCredentials {
         .await
     }
 
+    /// The default branch of `repo` on its host, as it is now; none if the host names none.
+    pub(crate) async fn default_branch(&self, repo: &Repo) -> Result<Option<String>> {
+        let args = ["ls-remote", "--symref", "origin", "HEAD"];
+        let said = self.git(Some(&repo.path), &args).await?;
+        Ok(said.lines().find_map(|line| {
+            let (branch, name) = line.strip_prefix("ref: refs/heads/")?.split_once('\t')?;
+            (name == "HEAD").then(|| branch.to_owned())
+        }))
+    }
+
     /// Publishes a commit made on `head`, but only if the remote branch is still at `head`.
     /// With `merge`, the commit is made on `merge`, a merge of the base into `head`, and both
     /// are published. With `late`, a merge of the base's latest commit into the commit made

@@ -4085,6 +4085,7 @@ async fn a_kept_step_its_peer_stopped_right_after_a_restart_is_sent_again() {
                 handoff: None,
             },
             built_on: None,
+            repo: None,
         },
     );
     ctx.restarts = Some(RestartNotes({
@@ -4169,6 +4170,7 @@ async fn a_step_taken_up_again_after_a_restart_goes_on_with_its_kept_timeout_clo
                 handoff: None,
             },
             built_on: None,
+            repo: None,
         };
         ctx.resume.sent.insert(step.into(), kept);
         // It had run 40 minutes there when the boss went away.
@@ -16209,6 +16211,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
                 sent_back: Vec::new(),
             },
             built_on: None,
+            repo: None,
         },
     );
     let review = async {
@@ -20388,6 +20391,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     } else {
         StepState::Failed {

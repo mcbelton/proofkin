@@ -659,12 +659,20 @@ impl TeamRunner {
         record.lessons = None;
         // So do the pull requests its steps ended with (#2468): a requester that doesn't know
         // them would drop them and find the signed record changed. So does what each step's
-        // work was made on (#2480): a requester on an older release would drop it, and so not
-        // check the signature of the evidence it goes in.
+        // work was made on (#2480), and the repository it worked in (#4643): a requester on an
+        // older release would drop them, and so not check the signature of the evidence they
+        // go in.
         for s in &mut record.steps {
-            if let StepState::Done { pull, built_on, .. } = &mut s.state {
+            if let StepState::Done {
+                pull,
+                built_on,
+                repo,
+                ..
+            } = &mut s.state
+            {
                 *pull = None;
                 *built_on = None;
+                *repo = None;
             }
         }
 

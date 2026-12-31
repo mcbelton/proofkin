@@ -884,6 +884,7 @@ fn signed_work(
             note: _,
             pull: _,
             built_on: _,
+            repo: _,
         } = states.get(&id)?
         else {
             return None;
@@ -2804,6 +2805,7 @@ mod tests {
                     note: None,
                     pull: None,
                     built_on: None,
+                    repo: None,
                 },
             ),
             ("ship".to_owned(), StepState::Waiting),
@@ -3080,6 +3082,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let stopped = StepState::failed(Some("w".into()), "w stopped".into());
         let skipped = StepState::Skipped {
@@ -3314,6 +3317,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let failed = StepState::failed(Some("w".into()), "broke".into());
         let skipped = StepState::Skipped {
@@ -3408,6 +3412,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             // Older runs marked the model step done even though the boss had no work to send.
             let failed = StepState::failed(None, "step impl left no work to use".into());
@@ -3492,6 +3497,7 @@ review after impl @w:app apply=impl check it";
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             (id.to_owned(), state)
         };
@@ -3515,6 +3521,7 @@ review after impl @w:app apply=impl check it";
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let missing = StepState::failed(None, "step docs left no patch to apply".into());
         let states = BTreeMap::from([
@@ -3541,6 +3548,7 @@ review after impl @w:app apply=impl check it";
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let failed = StepState::failed(Some("w3".into()), "broke".into());
         saved(
@@ -3733,6 +3741,7 @@ review after impl @w:app apply=impl check it";
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let timed_out = TimedOut {
             timeout: 900,
@@ -4096,6 +4105,7 @@ review after impl @w:app apply=impl check it";
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         };
         let failed = StepState::failed(None, "worker holds the branch from step review".into());
@@ -4155,6 +4165,7 @@ review after impl @w:app apply=impl check it";
                 note: None,
                 pull: None,
                 built_on: Some(from),
+                repo: None,
             }
         };
         let core_from = BTreeMap::from([("core".to_owned(), crate::evidence::sha256_hex(b"C"))]);

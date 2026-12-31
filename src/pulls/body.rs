@@ -559,6 +559,7 @@ fn open_elements(text: &str) -> Vec<String> {
 /// The pull request description a step wrote (see [`written`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
+    /// Empty when nothing but HTML comments is under its heading.
     pub text: String,
     /// Whether a heading of its heading's own level ended it, with more after that: this may
     /// be the rest of the description.
@@ -566,8 +567,15 @@ pub struct Section {
 }
 
 impl Section {
-    /// What the pull request step's record says of what it leaves out.
+    /// What the pull request step's record says of what it leaves out, or that it is empty.
     pub fn note(&self) -> Option<String> {
+        if self.text.is_empty() {
+            return Some(format!(
+                "the pull request's description its plan wrote is empty: under its last \
+                 *{HEADING}* heading is nothing, or only comments, up to the next heading of \
+                 that level or higher; headings of its own go below that level"
+            ));
+        }
         self.left_out.then(|| {
             format!(
                 "the pull request's description ends at the first heading of the same level as \
@@ -578,16 +586,17 @@ impl Section {
     }
 }
 
-/// The text of the pull request description in a step's `result` (see [`written`]).
+/// The text of the pull request description in a step's `result` (see [`written`]), unless it
+/// is empty.
 pub fn section(result: &str) -> Option<String> {
-    written(result).map(|section| section.text)
+    (written(result).map(|section| section.text)).filter(|text| !text.is_empty())
 }
 
 /// The pull request description in a step's `result`: what is under its last top-level
 /// [`HEADING`], up to the next heading of that level or higher. When a heading of the same
 /// level follows it at once, or after HTML comments alone, the description's own headings are
 /// at that level, and it goes on up to a higher one. What its worker put after the model's
-/// words isn't part of it.
+/// words isn't part of it. None without that heading.
 pub fn written(result: &str) -> Option<Section> {
     let text = result.replace("\r\n", "\n");
     let text = models_words(&text);
@@ -643,8 +652,11 @@ pub fn written(result: &str) -> Option<Section> {
             next == level && !blank(&rest[..report(rest)])
         });
     let section = whole[..own].trim_matches('\n').trim_end();
-    (!section.trim().is_empty()).then(|| Section {
-        text: section.to_owned(),
+    Some(Section {
+        text: match blank(section) {
+            true => String::new(),
+            false => section.to_owned(),
+        },
         left_out,
     })
 }
@@ -675,7 +687,7 @@ fn models_words(result: &str) -> &str {
 /// that is read as part of it.
 pub(crate) fn set_apart(output: String, words: usize) -> String {
     match output.split_at_checked(words) {
-        Some((said, added)) if !added.trim().is_empty() && section(said).is_some() => {
+        Some((said, added)) if !added.trim().is_empty() && written(said).is_some() => {
             format!("{said}\n\n{NOTES}\n\n{}", added.trim_start())
         }
         _ => output,
@@ -758,14 +770,15 @@ pub(crate) async fn kept_note(repo: &Path, ask: &PullRequestAsk) -> Option<Strin
 }
 
 /// What the description of the pull request `ask` opens in `repo` starts with: the one its plan
-/// wrote, else the repository's template, as its branch has it: `fetch` fetches it first, where
-/// opening the pull request hasn't. Nothing for a pull request no plan's step opens.
+/// wrote, else the repository's template, as its default branch has it now, where both hosts read
+/// templates whatever branch the pull request goes into. Nothing for a pull request no plan's
+/// step opens.
 pub(crate) async fn opening(
     host: Host,
     repo: &Repo,
     ask: &PullRequestAsk,
     asked: &Asked,
-    fetch: Option<&GithubCredentials>,
+    creds: &GithubCredentials,
 ) -> Opening {
     if asked.step.is_none() {
         return Opening::default();
@@ -779,16 +792,28 @@ pub(crate) async fn opening(
             };
         }
     }
-    if let Some(creds) = fetch {
-        // Without it, the branch is as the clone last fetched it.
-        let _ = creds.fetch_pr_branch(repo, &repo.branch).await;
-    }
-    let Some((_, commit)) = branch_head(repo).await else {
-        return Opening::default();
-    };
     let unused = |why: String| Opening {
         first: None,
         note: Some(format!("no pull request template was used: {why}")),
+    };
+    let failed = |what: &str, error: anyhow::Error| {
+        let why = crate::redact::redact(&format!("{error:#}")).0;
+        unused(format!("{what} ({})", crate::runs::one_line(&why)))
+    };
+    let default = match creds.default_branch(repo).await {
+        Ok(branch) => Repo {
+            branch: branch.unwrap_or_else(|| repo.branch.clone()),
+            ..repo.clone()
+        },
+        Err(error) => return failed("couldn't find the repository's default branch", error),
+    };
+    // If this fails, the branch is as the clone last fetched it.
+    let fetched = creds.fetch_pr_branch(&default, &default.branch).await;
+    let Some((_, commit)) = branch_head(&default).await else {
+        return match fetched {
+            Ok(_) => Opening::default(),
+            Err(error) => failed("couldn't fetch the repository's default branch", error),
+        };
     };
     match template(host, repo, &commit).await {
         Ok(Template::Used(text)) if text.trim().is_empty() => Opening::default(),
@@ -810,13 +835,7 @@ pub(crate) async fn opening(
                 named.join(", ")
             ))
         }
-        Err(error) => {
-            let why = crate::redact::redact(&format!("{error:#}")).0;
-            unused(format!(
-                "couldn't read the repository's ({})",
-                crate::runs::one_line(&why)
-            ))
-        }
+        Err(error) => failed("couldn't read the repository's", error),
     }
 }
 
@@ -872,7 +891,7 @@ fn file<'a>(entries: &'a [Entry], name: &str, extensions: &[&str]) -> Option<&'a
 
 const TEMPLATE: &str = "pull_request_template";
 
-/// The template `host` uses for a pull request into `repo`'s branch, whose tip is `commit`: on
+/// The template `host` uses for a pull request into `repo`'s branch, of those `commit` has: on
 /// Azure Repos the branch's own one, then on both the repository's single one.
 async fn template(host: Host, repo: &Repo, commit: &str) -> Result<Template> {
     let top = entries(repo, commit).await?;
@@ -902,9 +921,12 @@ async fn template(host: Host, repo: &Repo, commit: &str) -> Result<Template> {
         }
         several.push((path, inside));
     }
-    // A branch's own is named as the branch, or as its first level (`dev` for `dev/fix`).
-    let first_level = repo.branch.split('/').next().unwrap_or_default();
-    for name in [repo.branch.as_str(), first_level] {
+    // A branch's own is named as the branch, else as the nearest level above it that has one
+    // (`release/october`, then `release`, for `release/october/week1`).
+    let levels = std::iter::successors(Some(repo.branch.as_str()), |name| {
+        name.rsplit_once('/').map(|(above, _)| above)
+    });
+    for name in levels {
         for (path, inside) in &branches {
             if let Some((path, entry)) = nested(repo, path, inside, name, host).await? {
                 return Ok(Template::Used(read(repo, &path, &entry).await?));
@@ -1086,6 +1108,28 @@ mod tests {
             section(&format!("# {HEADING}\n\n{filled}")).unwrap(),
             filled
         );
+    }
+
+    /// Issue #4643: a description whose heading a higher one follows at once, or after comments
+    /// alone, is empty, and the record says so; what its worker adds isn't read as it.
+    #[test]
+    fn a_description_a_higher_heading_follows_at_once_says_it_is_empty() {
+        for between in ["", "<!-- Thanks for\n\ncontributing! -->\n\n"] {
+            let result = format!("## Pull request description\n\n{between}# What\n\nAdds export.");
+            let found = super::written(&result).unwrap();
+            assert_eq!(found.text, "");
+            assert_eq!(
+                found.note().unwrap(),
+                "the pull request's description its plan wrote is empty: under its last *Pull \
+                 request description* heading is nothing, or only comments, up to the next \
+                 heading of that level or higher; headings of its own go below that level"
+            );
+            assert_eq!(section(&result), None);
+        }
+        let words = "## Pull request description";
+        let output = set_apart(format!("{words}\n\nbrought up to date"), words.len());
+        assert_eq!(section(&output), None, "{output}");
+        assert_eq!(super::written("## What\n\nAdds export."), None);
     }
 
     /// Issue #4643: a step's words close no issue, even cut; the issues Proofkin chose, in its
@@ -1458,10 +1502,16 @@ mod tests {
             ("docs/pull_request_template/branches/release.md", "release"),
             ("docs/pull_request_template/branches/dev/next.txt", "next"),
             ("docs/pull_request_template/other.md", "other"),
+            (
+                "docs/pull_request_template/branches/release/october.md",
+                "october",
+            ),
         ];
         for (branch, text) in [
             ("release", "release"),
             ("release/1.0", "release"),
+            ("release/october/week1", "october"),
+            ("release/may/week1", "release"),
             ("dev/next", "next"),
             ("main", "default"),
         ] {
@@ -1478,5 +1528,81 @@ mod tests {
         let github = [(".github/pull_request_template.md", "github")];
         let found = used(Host::AzureRepos, "main", &github).await;
         assert_eq!(found, Template::None);
+    }
+
+    #[tokio::test]
+    async fn templates_are_the_default_branchs_whatever_branch_a_pull_request_goes_into() {
+        let (origin, ..) = repository(&[
+            (".github/pull_request_template.md", "main's"),
+            (
+                ".azuredevops/pull_request_template/branches/release.md",
+                "main's for release",
+            ),
+        ])
+        .await;
+        for args in [
+            &["checkout", "-q", "-b", "release/1.0"][..],
+            &["rm", "-q", "-r", ".azuredevops"],
+        ] {
+            git(origin.path(), args).await.unwrap();
+        }
+        let path = origin.path().join(".github/pull_request_template.md");
+        std::fs::write(path, "release's").unwrap();
+        for args in [
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t.test",
+                "commit",
+                "-q",
+                "-a",
+                "-m",
+                "Release",
+            ][..],
+            &["checkout", "-q", "main"],
+        ] {
+            git(origin.path(), args).await.unwrap();
+        }
+
+        let (_clone, mut repo, commit) = repository(&[]).await;
+        let url = origin.path().to_str().unwrap();
+        git(&repo.path, &["remote", "add", "origin", url])
+            .await
+            .unwrap();
+        repo.branch = "release/1.0".into();
+        let creds = GithubCredentials {
+            user: "octo".into(),
+            host: "github.com".into(),
+            token: "x".into(),
+        };
+        let ask: PullRequestAsk = serde_json::from_value(serde_json::json!({
+            "branch": "p2p/boss/1-1", "commit": commit, "title": "Work",
+        }))
+        .unwrap();
+        let asked = Asked {
+            step: Some("ship".into()),
+            ..Asked::default()
+        };
+        for (host, text) in [
+            (Host::Github, "main's"),
+            (Host::AzureRepos, "main's for release"),
+        ] {
+            let opening = opening(host, &repo, &ask, &asked, &creds).await;
+            assert_eq!(opening.first, Some(First::Template(text.into())));
+            assert_eq!(opening.note, None);
+        }
+
+        let gone = origin.path().join("gone");
+        let url = gone.to_str().unwrap();
+        git(&repo.path, &["remote", "set-url", "origin", url])
+            .await
+            .unwrap();
+        let opening = opening(Host::Github, &repo, &ask, &asked, &creds).await;
+        assert_eq!(opening.first, None);
+        let note = opening.note.unwrap();
+        let said =
+            "no pull request template was used: couldn't find the repository's default branch (";
+        assert!(note.starts_with(said), "{note}");
     }
 }

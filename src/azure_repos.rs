@@ -556,8 +556,7 @@ impl AzureRepos {
             _ => false,
         };
         let host = crate::pulls::body::Host::AzureRepos;
-        let mut opening =
-            crate::pulls::body::opening(host, &self.repo, ask, asked, Some(&git)).await;
+        let mut opening = crate::pulls::body::opening(host, &self.repo, ask, asked, &git).await;
         let body = opening.describe(body, host);
         opening.keep_note(&git, &self.repo, ask).await;
         let files = AzFiles::new()?;

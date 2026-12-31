@@ -903,6 +903,7 @@ impl World {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             },
         );
         let mut said = Vec::new();

@@ -2788,7 +2788,7 @@ impl PullRequests for ProfilePulls {
             _ => false,
         };
         let host = body::Host::Github;
-        let mut opening = body::opening(host, &repo, ask, &asked, None).await;
+        let mut opening = body::opening(host, &repo, ask, &asked, &creds).await;
         let body = opening.describe(body, host);
         opening.keep_note(&creds, &repo, ask).await;
         let url = creds

@@ -1270,6 +1270,7 @@ pub(super) fn done(peer: &str, evidence: Option<Evidence>) -> StepState {
         note: None,
         pull: None,
         built_on: None,
+        repo: None,
     }
 }
 

@@ -165,6 +165,7 @@ fn merged(peer: &str) -> StepState {
         note: None,
         pull: None,
         built_on: None,
+        repo: None,
     }
 }
 
@@ -432,6 +433,7 @@ async fn failed_skipped_and_cancelled_steps_go_back_to_new_and_microsoft_365_con
         note: None,
         pull: None,
         built_on: None,
+        repo: None,
     };
     let states = BTreeMap::from([
         ("find".to_owned(), result.clone()),

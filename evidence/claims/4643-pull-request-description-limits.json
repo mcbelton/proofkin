@@ -3,7 +3,7 @@
     {
       "id": "PR-DESCRIPTION-REPOSITORY-4643",
       "area": "pull-requests",
-      "claim": "A plan's pull request starts only with a description written by a step that worked in the pull request's own repository, on the same host, whichever peer's copy it was. A step that worked in another repository, or in one that isn't known, is passed over before the last one is worked out (issue #4643).",
+      "claim": "A plan's pull request starts only with a description written by a step that worked in the pull request's own repository, on the same host, whichever peer's copy it was. A step that worked in another repository is passed over before the last one is worked out (issue #4643).",
       "tests": [
         "lib::plan::pull_requests::a_pull_request_never_gets_the_description_a_step_wrote_for_another_repository"
       ]
@@ -11,7 +11,7 @@
     {
       "id": "PR-DESCRIPTION-CLOSES-NOTHING-4643",
       "area": "pull-requests",
-      "claim": "In a written description, an issue reference or an issue's address after any closing keyword GitHub takes is posted as code, so that it closes nothing, and on Azure Repos so is every work item mention. Code stays as it is, and so do the repository's template and the issues Proofkin chose, in its own part (issue #4643).",
+      "claim": "In a written description, an issue reference or an issue's address after any closing keyword GitHub takes is posted as code, so that it closes nothing, and on Azure Repos so is every work item mention. Code stays as it is but for AB#N on GitHub, and so do the repository's template and the issues Proofkin chose, in its own part (issue #4643).",
       "tests": [
         "lib::pulls::closing::a_closing_keywords_issue_reference_becomes_code",
         "lib::pulls::closing::a_closing_reference_in_markup_becomes_code",

@@ -5490,6 +5490,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let plan = Plan::parse(text).unwrap();
         let states = BTreeMap::from([("ship".to_owned(), ship)]);

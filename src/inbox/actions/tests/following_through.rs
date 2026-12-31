@@ -172,7 +172,8 @@ fn widgets_work(
 /// and the plan's run, looking every 30 minutes for 7 days and 10 reports at most. Each look
 /// reads the issue and lists the repository's pull requests with its account, counting on the
 /// handler's daily budget of looks, until it finds the plan's: the one whose description names
-/// the plan's run, not another plan's. It reports on the issue, in Proofkin's own words with
+/// the plan's run in Proofkin's own part, not another plan's, which names it before that part
+/// (#4643). It reports on the issue, in Proofkin's own words with
 /// the AI label, by the handler's comment policy there, that the pull request opened and was
 /// approved, each as a run of its own with no model; once it merged, it says so and is done,
 /// saying what showed it, and looks no more.
@@ -236,7 +237,9 @@ async fn a_plan_for_an_issue_is_followed_through_until_its_pull_request_merges()
             "body": opened_by(7, "run-7"),
         })
     };
-    let another = json!({ "head": head(11, false), "body": opened_by(6, "run-6") });
+    let own = crate::pulls::body::marked(&opened_by(6, "run-6"));
+    let names_seven = format!("Goes on from plan 7 (run `run-7`).\n\n{own}");
+    let another = json!({ "head": head(11, false), "body": names_seven });
     let pulls = |twelve: Value| json!({ "pulls": { "contoso-labs/widgets#11": another, "contoso-labs/widgets#12": twelve } });
     serve(alice, pulls(pull("open", false, json!([]))));
     alice.at(NOW + 32 * MINUTE);
@@ -503,8 +506,8 @@ fn azure_pull_request(number: u64, plan: u64, run: &str) -> Value {
 /// A plan the handler started for an Azure Boards work item assigned to Alice is followed
 /// through with az and the repository's account: the work item's state and its category, and
 /// the Azure Repos pull request whose description names the plan's run, though a template before
-/// it takes all Azure DevOps lists of a description (#4643), which it reports on the work item as
-/// a comment once open. Of the descriptions the list cut, it reads whole only those from tasks'
+/// it takes all Azure DevOps lists of a description (#4643), and not another plan's that names
+/// that run before Proofkin's own part, which it reports on the work item as a comment once open. Of the descriptions the list cut, it reads whole only those from tasks'
 /// branches. Its pull request doesn't merge within its time bound: at
 /// its first look past it, it gives up without reading anything, with a note on the work item,
 /// in Proofkin's own words with the AI label, that Alice takes it from here, by the handler's
@@ -567,7 +570,11 @@ async fn a_plan_for_a_work_item_gives_up_at_its_time_bound_with_a_note_on_it() {
         pull["sourceRefName"] = json!(format!("refs/heads/{branch}"));
         pull
     };
+    let mut names_seven = under_template(4, "run-4", "p2p/alice/4-1");
+    let text = names_seven["description"].as_str().unwrap();
+    names_seven["description"] = json!(format!("Goes on from plan 7 (run `run-7`).\n\n{text}"));
     state["prs"] = json!([
+        names_seven,
         under_template(5, "run-5", "ada/fix"),
         under_template(6, "run-6", "p2p/alice/6-1"),
         under_template(7, "run-7", "p2p/alice/7-1"),
@@ -614,7 +621,7 @@ async fn a_plan_for_a_work_item_gives_up_at_its_time_bound_with_a_note_on_it() {
         .collect();
     assert_eq!(
         shown,
-        ["--id=6", "--id=7", "--id=7"],
+        ["--id=4", "--id=6", "--id=7", "--id=7"],
         "each that was cut from a task's branch, then its own for its facts"
     );
 

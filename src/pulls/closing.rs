@@ -1,6 +1,8 @@
 //! Keeps the words a model wrote for a pull request's description from closing or linking issues
 //! and work items that Proofkin didn't choose (#4643): a host reads `Fixes #12` there, and the
-//! merge closes #12. Each such reference goes in a code span, where no host reads one.
+//! merge closes #12. Each such reference goes in a code span, where no host reads one. On GitHub,
+//! the Azure Boards app reads `AB#12` too, and it isn't certain that it leaves code out: a space
+//! after the `#` breaks that one everywhere.
 
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -35,13 +37,22 @@ static CLOSES: LazyLock<Regex> = LazyLock::new(|| {
 /// What Azure Repos links a work item by, with no keyword.
 static MENTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([\w./-]*#\d+)").unwrap());
 
+/// What the Azure Boards app links a work item by on GitHub, up to its `#`, and what follows.
+static BOARDS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?P<to>(?:^|[^\p{L}\p{N}])A\x01*B\x01*#)(?P<id>\x01*\d)").unwrap()
+});
+
 /// `text`, Markdown for `host`, with each issue reference a closing keyword is before in a code
-/// span; on Azure Repos each work item mention too, as one alone links the work item, and the
-/// merge can then complete it. Code stays as it is.
+/// span. On Azure Repos each work item mention becomes code too, as one alone links the work
+/// item, and the merge can then complete it. On GitHub `AB#12` does that through the Azure
+/// Boards app, so it becomes `AB# 12`, in code too. Other code stays as it is.
 pub(crate) fn harmless(text: &str, host: Host) -> String {
     let mut text = text.to_owned();
     // A link that becomes code can leave another reference after its keyword.
     for _ in 0..8 {
+        if host == Host::Github {
+            text = without_boards(&text);
+        }
         let page = Page::of(&text);
         let mut found = page.references(&CLOSES);
         if host == Host::AzureRepos {
@@ -66,6 +77,21 @@ pub(crate) fn harmless(text: &str, host: Host) -> String {
         }
         out.push_str(&text[at..]);
         text = out;
+    }
+    text
+}
+
+/// `text` with a space after the `#` of each `AB#12`: as its source has it, code and HTML
+/// included, and as the page shows it, whatever escape, entity or markup is in it.
+fn without_boards(text: &str) -> String {
+    let mut text = BOARDS.replace_all(text, "$to $id").into_owned();
+    let page = Page::of(&text);
+    let ends: Vec<usize> = (BOARDS.captures_iter(&page.shown))
+        .filter_map(|found| found.name("to"))
+        .map(|to| page.source_end(to.end()))
+        .collect();
+    for end in ends.into_iter().rev() {
+        text.insert(end, ' ');
     }
     text
 }
@@ -208,19 +234,28 @@ impl Page {
             .collect()
     }
 
+    fn piece(&self, at: usize) -> &Piece {
+        &self.pieces[self.pieces.partition_point(|p| p.at <= at) - 1]
+    }
+
+    /// Where the source of what is shown up to `end` ends.
+    fn source_end(&self, end: usize) -> usize {
+        let last = self.piece(end - 1);
+        match last.same {
+            true => last.source.start + (end - last.at),
+            false => last.source.end,
+        }
+    }
+
     /// The source of what is shown at `range`, and that as code: `strays` is the longest run of
     /// backticks shown.
     fn as_code(&self, text: &str, range: &Range<usize>, strays: usize) -> (Range<usize>, String) {
-        let piece = |at: usize| &self.pieces[self.pieces.partition_point(|p| p.at <= at) - 1];
-        let (first, last) = (piece(range.start), piece(range.end - 1));
+        let first = self.piece(range.start);
         let mut start = first.source.start;
         if first.same {
             start += range.start - first.at;
         }
-        let end = match last.same {
-            true => last.source.start + (range.end - last.at),
-            false => last.source.end,
-        };
+        let end = self.source_end(range.end);
         let shown = &self.shown[range.clone()];
         let shown = match shown.starts_with(ISSUE_LINK) {
             true => &text[start..end],
@@ -387,6 +422,39 @@ mod tests {
             "Fixes\n\n#12",
             "Fixes `x` #12",
         ] {
+            assert_eq!(made(text, Host::Github), text);
+        }
+    }
+
+    /// Issue #4643: on GitHub the Azure Boards app links a work item by `AB#12` alone, and a
+    /// state's name before it can move the item, so it is broken everywhere: in code, and where
+    /// only the page shows it.
+    #[test]
+    fn on_github_an_azure_boards_mention_is_broken() {
+        for (text, wanted) in [
+            ("AB#12", "AB# 12"),
+            (
+                "See AB#12, ab#13 and AB#14.",
+                "See AB# 12, ab# 13 and AB# 14.",
+            ),
+            ("Completed AB#12", "Completed AB# 12"),
+            ("Fixes AB#12, fixes #13", "Fixes AB# 12, fixes `#13`"),
+            ("[AB#12](https://e.com)", "[AB# 12](https://e.com)"),
+            ("_AB#12_", "_AB# 12_"),
+            ("`AB#12`", "`AB# 12`"),
+            ("```\nFixes AB#12\n```", "```\nFixes AB# 12\n```"),
+            ("<pre>AB#12</pre>", "<pre>AB# 12</pre>"),
+            ("<!-- AB#12 -->", "<!-- AB# 12 -->"),
+            (r"AB\#12 é AB\#13", r"AB\# 12 é AB\# 13"),
+            ("AB&#35;12", "AB&#35; 12"),
+            ("<p>AB&num;12</p>", "<p>AB&num; 12</p>"),
+            ("**AB**#12", "**AB**# 12"),
+            ("AB#**12**", "AB# **12**"),
+            ("AB<b></b>#12", "AB<b></b># 12"),
+        ] {
+            assert_eq!(made(text, Host::Github), wanted);
+        }
+        for text in ["gitlab#12, tab#12 and 1ab#12", "AB# 12, AB#x", "AB 12"] {
             assert_eq!(made(text, Host::Github), text);
         }
     }

@@ -1561,9 +1561,14 @@ pub(crate) async fn run_plan_reporting(
     let mut pull_asks: Box<HashMap<String, crate::pulls::PullRequestAsk>> = Box::default();
     let mut handovers: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
     let mut handing: Box<HashMap<String, crate::resume::ContinuedPull>> = Box::default();
-    // The repository each step this run sent worked in, as its peer's folder was linked then,
-    // if it was: only a step in a pull request's own repository writes its description (#4643).
-    let mut step_repos: Box<BTreeMap<String, Option<StepRepo>>> = Box::default();
+    // The repository each step this run sent works in, as its peer's folder was linked then, if
+    // it was, until its state keeps it once it is done (#4643). A step taken up again after a
+    // restart keeps the one it was sent with.
+    let mut step_repos: Box<BTreeMap<String, Option<StepRepo>>> = Box::new(
+        (ctx.resume.sent.iter())
+            .map(|(id, sent)| (id.clone(), sent.repo.clone()))
+            .collect(),
+    );
     // Steps whose peer refused them while installing an upgrade, waiting for it (#1264).
     let mut upgrade_waits: Box<HashMap<String, UpgradeWait>> = Box::default();
     let mut upgrade_aways = Box::<UpgradeAways>::default();
@@ -1970,6 +1975,7 @@ pub(crate) async fn run_plan_reporting(
                         merge_attempts: BTreeMap::new(),
                         reviewed_declines: BTreeMap::new(),
                         built_on: None,
+                        repo: None,
                         work: SentWork::PullWatch,
                     });
                     let watching = match &step.target {
@@ -2370,6 +2376,7 @@ pub(crate) async fn run_plan_reporting(
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
+                                        repo: None,
                                         work: SentWork::Approval {
                                             title: title.clone(),
                                             text: text.clone(),
@@ -2491,6 +2498,7 @@ pub(crate) async fn run_plan_reporting(
                                         merge_attempts: BTreeMap::new(),
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
+                                        repo: None,
                                         work: SentWork::Changes,
                                     },
                                 );
@@ -3578,28 +3586,22 @@ pub(crate) async fn run_plan_reporting(
                                     ask.takeover.is_none() && !ask.supersedes.is_empty()
                                 }));
                                 // The description its plan wrote (#4643): an older peer
-                                // ignores it, and what may hold Microsoft 365 content stays
-                                // off the pull request. A step this run didn't send, as it
-                                // was resumed, worked where its peer's folder is linked now.
+                                // ignores it, and what may hold Microsoft 365 content, or is
+                                // about code no one knows the repository of, stays off the
+                                // pull request.
                                 if ask.takeover.is_none() {
-                                    let peers = agent.peers();
-                                    let repo_of = |s: &Step, by: &str| {
-                                        step_repos.get(&s.id).cloned().unwrap_or_else(|| {
-                                            let by = peers.iter().find(|p| p.name == by)?;
-                                            StepRepo::of_folder(by, s.share.as_deref()?)
-                                        })
-                                    };
                                     match pr_description(
                                         plan,
                                         original,
                                         &states,
                                         worked_in.as_ref(),
-                                        repo_of,
                                     ) {
                                         Ok(Some(section)) => {
-                                            skipped.extend(description_version_note(&peer));
                                             skipped.extend(section.note());
-                                            ask.description = Some(section.text);
+                                            if !section.text.is_empty() {
+                                                skipped.extend(description_version_note(&peer));
+                                                ask.description = Some(section.text);
+                                            }
                                         }
                                         Ok(None) => {}
                                         Err(why) => skipped.push(why),
@@ -3727,6 +3729,7 @@ pub(crate) async fn run_plan_reporting(
                             merge_attempts: BTreeMap::new(),
                             reviewed_declines: BTreeMap::new(),
                             built_on: built_on.get(&step.id).cloned(),
+                            repo: worked_in,
                             work: SentWork::Task {
                                 task: Box::new(task),
                                 origin: Some(origin),
@@ -5082,6 +5085,8 @@ pub(crate) async fn run_plan_reporting(
                 // Its result keeps what the work it started from was made on, for the fan-ins
                 // after it (#2480).
                 let state = state.built_on_with(built_on.get(&id).cloned());
+                // And the repository it worked in, for a pull request's description (#4643).
+                let state = state.worked_in(step_repos.get(&id).cloned().flatten());
                 // Made again from its kept work, it ends as it did before unless it is done:
                 // its pull request step fails, saying why (#2176).
                 let (state, failed) = holder_waits.remakes.ended(&id, state);
@@ -6072,6 +6077,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         };
         let mut states = BTreeMap::from([
@@ -6139,6 +6145,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     }
 
