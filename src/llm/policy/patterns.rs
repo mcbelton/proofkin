@@ -409,6 +409,103 @@ pub(super) fn regex_word(word: &str) -> bool {
         && !word.contains(['*', '?', '['])
 }
 
+/// Whether the word at `span` in the shell command `text` is a whole quoted string of line end
+/// and tab escapes (`'\r\n'`, `b"\n"`) that is a value in a script's code, as one given to Python
+/// or Node in the command has them (`s.replace('\r\n', '\n')`, `if "\r\n" in s`), rather than a
+/// path from the drive's root on Windows. An argument of a command (`type "\n"`) isn't, nor a
+/// string that `cmd` joins to what follows it (`"\t"emp`).
+pub(super) fn quoted_line_end(text: &str, span: &std::ops::Range<usize>) -> bool {
+    let word = text[span.clone()].as_bytes();
+    let escapes = word.len() % 2 == 0
+        && word
+            .chunks(2)
+            .all(|escape| matches!(escape, br"\r" | br"\n" | br"\t"));
+    let before = &text[..span.start];
+    let after = &text[span.end..];
+    let Some(quote) = before
+        .chars()
+        .next_back()
+        .filter(|c| matches!(c, '\'' | '"'))
+    else {
+        return false;
+    };
+    let (Some(before), Some(after)) = (before.strip_suffix(quote), after.strip_prefix(quote))
+    else {
+        return false;
+    };
+    let ends = match after.strip_prefix('.') {
+        // A method of the string: `'\n'.join(...)`.
+        Some(method) => method
+            .trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '_')
+            .starts_with('('),
+        None => after.starts_with([' ', '\n', '\r', ',', ')', ']', '}', ';', '+']),
+    };
+    let name = |c: char| c.is_alphanumeric() || c == '_';
+    // Python's bytes: `b'\r\n'`.
+    let before = before
+        .strip_suffix('b')
+        .filter(|rest| !rest.ends_with(name))
+        .unwrap_or(before)
+        .trim_end_matches([' ', '\t']);
+    let value = before.ends_with(['(', ',', '=', '+', '['])
+        || [
+            "if", "elif", "while", "and", "or", "not", "assert", "return",
+        ]
+        .iter()
+        .any(|keyword| {
+            before
+                .strip_suffix(keyword)
+                .is_some_and(|rest| !rest.ends_with(name))
+        });
+    escapes && ends && value
+}
+
+/// Whether the `..` at `span` in the shell command `text` is PowerShell's range operator between
+/// two groups, where only an expression can stand: in the index of a variable or a group
+/// (`$l[($a-1)..($b-1)]`, `(gc $f)[($a)..($b)]`), or first in a group or a block
+/// (`{ ($n-12)..($n+45) | ... }`). Anywhere else it may be an argument of its own, so the folder
+/// above: also after a `;` or a line end, which a comma or a backtick before it goes on with, and
+/// in a bare word (`dir [($x)..($x)]`).
+pub(super) fn range_operator(text: &str, span: &std::ops::Range<usize>) -> bool {
+    let before = &text[..span.start];
+    if &text[span.clone()] != ".." || !text[span.end..].starts_with('(') || before.contains('`') {
+        return false;
+    }
+    let mut depth = 0;
+    let mut group = None;
+    for (at, c) in before.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' => depth -= 1,
+            _ if depth == 0 => return false,
+            // Only names, numbers and arithmetic: a quote may hold a parenthesis of its own.
+            _ if c.is_ascii_alphanumeric() || "$_.+-*/ ".contains(c) => {}
+            _ => return false,
+        }
+        if depth == 0 {
+            group = Some(at);
+            break;
+        }
+    }
+    let Some(before) = group.map(|at| before[..at].trim_end_matches([' ', '\t'])) else {
+        return false;
+    };
+    let Some(indexed) = before.strip_suffix('[') else {
+        return before.ends_with(['(', '{']);
+    };
+    // The whole word before the index: a variable and its members, or a group.
+    let word = indexed
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || "$_.".contains(c)))
+        .map_or(indexed, |at| {
+            &indexed[at + indexed[at..].chars().next().map_or(1, char::len_utf8)..]
+        });
+    let around = indexed[..indexed.len() - word.len()].chars().next_back();
+    let variable = word.strip_prefix('$').is_some_and(|name| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && !name.contains('$')
+    }) && around.is_none_or(|c| c.is_whitespace() || "({;=,|".contains(c));
+    variable || indexed.ends_with(')')
+}
+
 /// The parts of the shell command `text` ([`Segment`]) and their arguments, with `'` and `"`
 /// quoting as PowerShell and POSIX shells read them.
 fn segments(text: &str) -> Vec<Segment> {

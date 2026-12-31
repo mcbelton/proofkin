@@ -171,6 +171,10 @@ pub enum AccountStatus {
     Missing,
 }
 
+/// How the reason of [`Checked::Unregistered`] says it, also as an earlier release saved it.
+/// Compare its start only: the end names an account, in a peer's own words.
+pub(crate) const NOT_REGISTERED: &str = "the key that signed it isn't one of ";
+
 /// How checking a peer's account ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checked {
@@ -179,6 +183,9 @@ pub enum Checked {
     /// The proof doesn't hold, or GitHub no longer finds the account or reports it
     /// suspended: why.
     Refused(String),
+    /// The key that signed the proof isn't one of the account's on GitHub: why. A peer whose key
+    /// was made and never registered sends this, and proves no more than one that sends none.
+    Unregistered(String),
     /// The peer sent no proof: it can't make one, or didn't answer. [`verify`] doesn't
     /// return it.
     NoProof(String),
@@ -212,8 +219,8 @@ pub async fn verify(
         .iter()
         .any(|line| sshsig::key_of_line(line) == Some(key))
     {
-        return Checked::Refused(format!(
-            "the key that signed it isn't one of {account}'s SSH signing keys on GitHub"
+        return Checked::Unregistered(format!(
+            "{NOT_REGISTERED}{account}'s SSH signing keys on GitHub"
         ));
     }
     Checked::Proven(GithubAccount {

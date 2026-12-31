@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-SCAN-NO-PATHS-4822",
+      "area": "security",
+      "claim": "On Windows, the scan of a worker's shell command doesn't take a script's quoted line ends that name nothing at the drive's root, a drive that isn't there or PowerShell's range operator between two groups for a path outside the workspace, and refuses the same words where they may be one (issue #4822). A task's model whose shell gets the temp folder is told what its shell can't reach.",
+      "tests": [
+        {
+          "test": "lib::llm::policy::line_ends_absent_drives_and_ranges_in_a_command_are_no_paths",
+          "os": "windows"
+        },
+        "lib::llm::copilot::only_a_task_whose_shell_gets_the_temp_folder_is_told_not_to_delete_it"
+      ]
+    },
+    {
+      "id": "PEER-UNREGISTERED-KEY-4823",
+      "area": "peers",
+      "claim": "A peer whose GitHub signing key isn't registered on GitHub is paused only if it proved an account before; one that never did stays as it was, and gets back the grants that an earlier release took for it (issue #4823).",
+      "tests": [
+        "lib::agent::peer_accounts::a_key_that_isnt_registered_pauses_only_a_peer_that_proved_an_account"
+      ]
+    }
+  ]
+}
