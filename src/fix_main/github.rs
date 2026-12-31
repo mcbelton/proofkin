@@ -81,7 +81,7 @@ impl Run {
         )
     }
 
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         self.completed() && self.conclusion.as_deref() == Some("cancelled")
     }
 
@@ -364,6 +364,34 @@ impl Github {
         Ok(Vec::new())
     }
 
+    /// The newest completed push run of `workflow` on `branch`, a cancelled one too.
+    pub(super) async fn last_push_run(
+        &self,
+        repo: &str,
+        branch: &str,
+        workflow: u64,
+    ) -> Result<Option<Run>> {
+        let branch_name = crate::repo_account::percent_encode(branch);
+        let listed = self
+            .get(&format!(
+                "repos/{repo}/actions/workflows/{workflow}/runs?branch={branch_name}&event=push\
+                 &status=completed&per_page={PUSH_RUNS_PER_PAGE}"
+            ))
+            .await?;
+        let rows = listed["workflow_runs"]
+            .as_array()
+            .context("GitHub didn't list the branch's push runs")?;
+        let runs = rows
+            .iter()
+            .filter(|r| r["event"] == "push" && r["head_branch"] == branch)
+            .map(|r| Run::of(r).context("GitHub didn't identify a push run"))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(runs
+            .into_iter()
+            .filter(|run| run.workflow_id == workflow && run.completed())
+            .max_by_key(|run| run.id))
+    }
+
     /// Whether commit `head` comes after commit `base` in `repo`'s history: GitHub compares them
     /// as `ahead`. A commit GitHub doesn't have (HTTP 404) comes after none.
     pub(super) async fn comes_after(&self, repo: &str, base: &str, head: &str) -> Result<bool> {
@@ -426,22 +454,26 @@ impl Github {
         }
     }
 
-    /// The jobs of the latest attempt of run `id` of `repo`, 100 at most, and how many GitHub
+    /// The jobs of the latest attempt of run `id` of `repo`, from every page, and how many GitHub
     /// says it has.
     pub(super) async fn jobs(&self, repo: &str, id: u64) -> Result<(Vec<Job>, u64)> {
-        let listed = self
-            .get(&format!(
-                "repos/{repo}/actions/runs/{id}/jobs?filter=latest&per_page=100"
-            ))
-            .await?;
-        let jobs: Vec<Job> = listed["jobs"]
-            .as_array()
-            .with_context(|| format!("GitHub didn't list the jobs of run {id} of {repo}"))?
-            .iter()
-            .filter_map(Job::of)
-            .collect();
-        let total = listed["total_count"].as_u64().unwrap_or(jobs.len() as u64);
-        Ok((jobs, total))
+        let first = format!("repos/{repo}/actions/runs/{id}/jobs?filter=latest&per_page=100");
+        let mut endpoint = first.clone();
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut page = 1;
+        loop {
+            let listed = self.get(&endpoint).await?;
+            let rows = listed["jobs"]
+                .as_array()
+                .with_context(|| format!("GitHub didn't list the jobs of run {id} of {repo}"))?;
+            jobs.extend(rows.iter().filter_map(Job::of));
+            let total = listed["total_count"].as_u64().unwrap_or(jobs.len() as u64);
+            if rows.len() < 100 || jobs.len() as u64 >= total {
+                return Ok((jobs, total));
+            }
+            page += 1;
+            endpoint = format!("{first}&page={page}");
+        }
     }
 
     /// The jobs of attempt `attempt` of run `id` of `repo`, all of them: none when GitHub has no

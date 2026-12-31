@@ -22,13 +22,13 @@ use crate::protocol::{Phase, Progress, Waiting};
 use crate::pulls::ci::rust::{RustChecks, clippy_job, runs_clippy};
 use crate::pulls::ci::{
     CiComments, CiRerun, ClaimsFix, FlakeRerun, FlakeReruns, MainFailures, MainNotReady,
-    NoCiChange, Rerun, nextest_failed,
+    NoCiChange, Rerun, nextest_failed, worth_judging,
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
-    CiInstructions, KeptRound, LateMerge, MachineStop, PassedTree, PushFailed, RetryRound,
-    SignInStop, Stop, ThreadChanges, Unpushed, WorkFailed, branch_moved, failed_checks,
-    stopped_here, why_failed,
+    AT_LIMIT, CiInstructions, KeptRound, LateMerge, MachineStop, NEAR_TIMEOUT, PassedTree,
+    PushFailed, RetryRound, RoundLimit, SignInStop, Stop, ThreadChanges, Unpushed, WorkFailed,
+    branch_moved, failed_checks, stopped_here, why_failed,
 };
 use crate::pulls::reviews::{self, Decision, ReviewAnswer, ReviewThread, ReviewThreads, Since};
 use crate::pulls::round_model::{About, RoundPick};
@@ -2044,6 +2044,15 @@ impl Inner {
             {
                 return Ok(work);
             }
+            // So does a re-run of failures that look unrelated to the change (#4664).
+            if !resends
+                && flakes.unrelated.waits_for(queued)
+                && let Some(work) = CiWork::of_flakes(
+                    flakes.unrelated.start(&repo, &creds, opened.number).await?,
+                )
+            {
+                return Ok(work);
+            }
             let unread_flakes = |error: anyhow::Error| {
                 CiWork::Waiting(format!("couldn't read known flaky tests: {error:#}"))
             };
@@ -2173,6 +2182,60 @@ impl Inner {
                                     && let Some(work) =
                                         CiWork::of_flakes(flakes.rerun(&repo, &creds).await?)
                                 {
+                                    return Ok(work);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Before the head's first CI fix, failures that all look unrelated to the change
+                // run again once, without a model either (#4664). A re-run of a job GitHub
+                // stopped doesn't count as this one.
+                if default_base
+                    && !resends
+                    && !retry.requested
+                    && retry.ci_repeat == 0
+                    && queued.iter().all(FailedCheck::on_actions)
+                    && !reruns.iter().any(|(_, rerun)| rerun.of_known_flakes())
+                    && flakes.unrelated.may_judge(queued)
+                    && worth_judging(&log)
+                {
+                    for (at, failed) in queued.iter().enumerate().skip(1) {
+                        if waited.iter().any(|(read, _)| read.same_attempt(failed)) {
+                            continue;
+                        }
+                        let waits = LogWait { failed: &queued[at..], ..queued_wait };
+                        let Some(other) = pulls.ci_log(&share.name, failed, &waits).await? else {
+                            return Ok(passed(failed).await);
+                        };
+                        report(&format!(
+                            "{round}: {} for failed check `{}`",
+                            other.source, failed.name
+                        ));
+                        waited.push((failed.clone(), other));
+                    }
+                    let mut logs = vec![(check.clone(), log.clone())];
+                    logs.extend(waited.iter().cloned());
+                    let head = (tip.branch.as_str(), tip.commit.as_str());
+                    let look = &mut flakes.unrelated;
+                    if let Some(why) = look.judge(&repo, &creds, head, queued, logs).await {
+                        report(&format!("{round}: not re-running the failed jobs first: {why}"));
+                    } else {
+                        // CI may have changed while main's results were read.
+                        match current_checks().await? {
+                            AtSlot::Dropped(note, same_head) => {
+                                return Ok(CiWork::Dropped(note, same_head));
+                            }
+                            AtSlot::Failing(failing) => {
+                                // The next look judges the new set.
+                                if !look.waits_for(&failing) {
+                                    return Ok(CiWork::Waiting(
+                                        "the failed checks changed; judging them again".to_owned(),
+                                    ));
+                                }
+                                if let Some(work) = CiWork::of_flakes(
+                                    look.start(&repo, &creds, opened.number).await?,
+                                ) {
                                     return Ok(work);
                                 }
                             }
@@ -2448,6 +2511,8 @@ impl Inner {
                             log.read_artifacts(failed, &repo, &creds).await;
                         }
                     }
+                    let look = &mut flakes.unrelated;
+                    look.add_first_logs(&creds, &repo.slug, &mut failures).await;
                     Some(failures)
                 }
             };
@@ -2521,6 +2586,7 @@ impl Inner {
                     // A lessons repair pushes only what its rules allow (#2816): its model runs
                     // again, told why, when its change breaks a lesson line rule (#3032), as often
                     // in all of the round's tries.
+                    retry.model.limit = pulls.maintenance_model_limit();
                     let fix = loop {
                         let fixed = on_heap(|| {
                             self.run_pull_task(
@@ -3326,6 +3392,7 @@ impl Inner {
         };
         let round = format!("{kind} with {base} at `{short}`");
         retry.done = true;
+        retry.model.limit = pulls.maintenance_model_limit();
         progress(&format!("{kind}: merging {target} into {branch}"));
         statuses
             .set(
@@ -3371,7 +3438,9 @@ impl Inner {
                 progress(&format!(
                     "{kind}: push rejected; merging {base} again on `{head}`"
                 ));
+                let model = retry.model;
                 *retry = RetryRound::default();
+                retry.model = model;
                 retry.done = true;
                 merge_failures.clear();
                 files.clear();
@@ -3785,11 +3854,13 @@ impl Inner {
                         index + 1
                     );
                 }
-                if error.is::<MachineStop>() {
+                let limited = error.is::<RoundLimit>();
+                if limited || error.is::<MachineStop>() {
+                    let tries = if limited { "tries" } else { "machine tries" };
                     comment += &format!(
                         "
 
-All three machine tries stopped. The last stopped because {}.",
+All three {tries} stopped. The last stopped because {}.",
                         crate::runs::one_line(&format!("{error:#}")),
                     );
                 }
@@ -5388,6 +5459,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         let mut resumed: Option<String> = None;
         // Why the last run ended, when its model stopped answering (#4360).
         let mut silent: Option<String> = None;
+        // The running attempt's reporter, whose session a stop before the step's timeout ends.
+        let current: std::sync::Mutex<Option<ActivityReporter>> = std::sync::Mutex::default();
         if !grants.is_empty()
             && let Some(asks) = self.pull_asks(id, task_id)
         {
@@ -5399,7 +5472,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
             }
         }
-        let work = async {
+        let running = async {
             for used in first..=attempts {
                 if let Some(here) = &here {
                     here.round_answered(None);
@@ -5437,6 +5510,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     reporter.without_events()
                 };
                 self.report_sleeps_to(id, task_id, Some(reporter.clone()));
+                *current.lock().unwrap() = Some(reporter.clone());
                 let answered = handed.as_mut().and_then(|handed| {
                     let answer = handed.answer.take()?;
                     let whose = match &handed.stopped {
@@ -5471,21 +5545,31 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     let activity = copilot.then(|| reporter.clone());
                     let started = std::time::Instant::now();
                     let ran = loop {
-                        let ran = reporter
-                            .during_limited(
-                                executor.execute_with_activity(&task, &ctx, Some(&reporter)),
-                                |activity| {
-                                    self.send_progress(
-                                        id,
-                                        task_id,
-                                        Progress {
-                                            activity: Some(activity),
-                                            ..progress.clone()
-                                        },
-                                    );
-                                },
-                            )
-                            .await;
+                        let run = reporter.during_limited(
+                            executor.execute_with_activity(&task, &ctx, Some(&reporter)),
+                            |activity| {
+                                self.send_progress(
+                                    id,
+                                    task_id,
+                                    Progress {
+                                        activity: Some(activity),
+                                        ..progress.clone()
+                                    },
+                                );
+                            },
+                        );
+                        // Its model ran for as long as a round may (#4664): what it changed is
+                        // kept, and the round's next try goes on from it.
+                        let waits = || reporter.waits_for_check();
+                        let Some(ran) = retry.model.limited(waits, run).await else {
+                            let here = here.as_deref();
+                            let ran = retry.model.ran();
+                            let step = (id, task_id, round);
+                            let stop = (AT_LIMIT, ran);
+                            return Err(self
+                                .stopped_at_limit(step, wt, work, here, Some(&reporter), stop)
+                                .await);
+                        };
                         // A session that didn't answer after a sleep: the attempt starts over
                         // on what it left, without using a try (#4360).
                         let Err(error) = &ran else {
@@ -6043,23 +6127,116 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             }
             unreachable!("both attempts return or retry")
         };
-        let done = if let Some(limit) = pinned.and_then(|p| p.budgets.timeout_secs) {
-            // In awake time: waking never ends a round for the time its machine slept.
-            match crate::awake::timeout(Duration::from_secs(limit), work).await {
-                Some(done) => done,
-                None => {
-                    let why = format!("the model's {label} task reached the agent's time limit");
-                    let files = left_count(wt, counts_files).await;
-                    Err(MachineStop(kept_for_next_try(here.as_deref(), &why, files)).into())
-                }
+        let mut running = Box::pin(running);
+        // Its step's `timeout=` never ends it without a word on what it changed (#4664).
+        let guarded = async {
+            tokio::select! {
+                biased;
+                done = &mut running => Ok(done),
+                ran = self.near_timeout(id, task_id) => Err(ran),
             }
-        } else {
-            work.await
+        };
+        let ended = match pinned.and_then(|p| p.budgets.timeout_secs) {
+            // In awake time: waking never ends a round for the time its machine slept.
+            Some(limit) => crate::awake::timeout(Duration::from_secs(limit), guarded).await,
+            None => Some(guarded.await),
+        };
+        drop(running);
+        let done = match ended {
+            Some(Ok(done)) => done,
+            Some(Err(ran)) => {
+                let here = here.as_deref();
+                let reporter = current.into_inner().unwrap();
+                let step = (id, task_id, round);
+                let stop = (NEAR_TIMEOUT, ran);
+                Err(self
+                    .stopped_at_limit(step, wt, work, here, reporter.as_ref(), stop)
+                    .await)
+            }
+            None => {
+                let why = format!("the model's {label} task reached the agent's time limit");
+                let files = left_count(wt, counts_files).await;
+                Err(MachineStop(kept_for_next_try(here.as_deref(), &why, files)).into())
+            }
         };
         // The step waits for its pull request now: its machine's sleeps are no attempt's, but
         // its timeout leaves them out all the same.
         self.report_sleeps_to(id, task_id, None);
         done
+    }
+
+    /// Ends a try of a round that a time limit stopped (#4664): `stop` says which and how long
+    /// it ran ([`AT_LIMIT`] or [`NEAR_TIMEOUT`]). Its edits are kept for its next try, as those
+    /// of any stopped try are, even if its step ends before this does. Its model's session gets
+    /// to stop, and its files to be listed, in part of the time its step has left. Then its card
+    /// and the feed say how long it ran and which files it had changed.
+    async fn stopped_at_limit(
+        &self,
+        (id, task_id, round): (&EndpointId, u64, &str),
+        wt: &Worktree,
+        work: PullTask<'_>,
+        here: Option<&PullAsks>,
+        reporter: Option<&ActivityReporter>,
+        (reached, ran): (&str, Duration),
+    ) -> anyhow::Error {
+        const NAMED: usize = 10;
+        let mut why = format!("{reached}{}", took_words(ran));
+        if let Some(here) = here {
+            here.limit_round(&why);
+        }
+        let half_left = || self.step_left(id, task_id).map(|left| left / 2);
+        if let Some(reporter) = reporter {
+            match half_left() {
+                Some(limit) => drop(reporter.stopped_within(limit).await),
+                None => reporter.stopped().await,
+            }
+        }
+        self.workspaces.end_session(&wt.path);
+        let listed = async {
+            match work {
+                PullTask::Conflicts(merge) => wt.resolved_files(merge).await,
+                PullTask::Ci(..) | PullTask::Fix(..) | PullTask::Reviews(..) => {
+                    wt.left_files().await
+                }
+            }
+        };
+        let files = match half_left() {
+            Some(limit) => crate::awake::timeout(limit, listed)
+                .await
+                .unwrap_or_else(|| Err(anyhow::anyhow!("its step has too little time left"))),
+            None => listed.await,
+        };
+        let files = files
+            .inspect_err(|error| {
+                eprintln!(
+                    "could not list what is left in {}: {error:#}",
+                    wt.path.display()
+                );
+            })
+            .ok();
+        if let Some(files) = files.as_ref().filter(|files| !files.is_empty()) {
+            let named = &files[..files.len().min(NAMED)];
+            why += &format!(", having changed {}", conflicts_named(named));
+            if files.len() > NAMED {
+                why += &format!(" and {} more", files.len() - NAMED);
+            }
+        }
+        let why = crate::redact::redact(&why).0;
+        let count = files.map(|files| files.len());
+        let text = kept_for_next_try(here, &why, count);
+        if let Some(here) = here.filter(|_| count == Some(0)) {
+            here.nothing_to_keep();
+        }
+        let said = format!("{round} · {text}");
+        self.send_progress(
+            id,
+            task_id,
+            Progress {
+                notice: Some(said.clone()),
+                ..Progress::new(Phase::Running, said)
+            },
+        );
+        RoundLimit(text).into()
     }
 
     /// What `wt` changed so far, for the prompt of a model that goes on from it: none when
@@ -10126,6 +10303,107 @@ mod tests {
         assert_eq!(fx.file_in(&fixed.tree, "b2.txt"), "added\n");
         drop(wt);
         fx.agent.shutdown().await;
+    }
+
+    /// Step 7 as `fx`'s agent serves it, with `left` of its `timeout=`.
+    fn serve_step(fx: &TimingOut, left: Duration) {
+        let key = (fx.requester, 7);
+        let step = crate::agent::ServedTask {
+            cancel: None,
+            plan_step: true,
+            repair: false,
+            label: None,
+            awaiting_replay: None,
+            named: None,
+            branch: None,
+            sessions: Default::default(),
+            work: Default::default(),
+            checks_tool: None,
+            opening_warning: None,
+            conflicts: None,
+            log: None,
+            reporter: Default::default(),
+            time_left: None,
+        };
+        let inner = &fx.agent.inner;
+        inner.served.lock().unwrap().running.insert(key, step);
+        inner.hear_time_left(key, left.as_secs(), 0);
+    }
+
+    /// Issue #4664: a round near its step's `timeout=` isn't ended while its checks run, as that
+    /// time doesn't count toward the timeout, unless it merges: then it counts as merging.
+    #[tokio::test]
+    async fn a_round_near_its_timeout_is_not_ended_while_its_checks_run() {
+        const LEFT: Duration = Duration::from_secs(2);
+        let fx = TimingOut::new(Staller::new(0, true, None)).await;
+        let inner = &fx.agent.inner;
+        let report = |phase| {
+            let progress = Progress::new(phase, "running check test");
+            inner.send_progress(&fx.requester, 7, progress);
+        };
+        let soon = Duration::from_secs(20);
+
+        report(Phase::Checking);
+        serve_step(&fx, LEFT);
+        let mut ending = Box::pin(inner.near_timeout(&fx.requester, 7));
+        let checked = tokio::time::timeout(LEFT * 3 / 2, &mut ending).await;
+        assert!(checked.is_err(), "its checks were cut short: {checked:?}");
+        report(Phase::Running);
+        let worked = tokio::time::timeout(soon, ending).await;
+        assert!(worked.is_ok(), "its model's time counts again");
+
+        fx.asks.merging.store(true, Ordering::SeqCst);
+        report(Phase::Checking);
+        serve_step(&fx, LEFT);
+        let merged = tokio::time::timeout(soon, inner.near_timeout(&fx.requester, 7)).await;
+        assert!(merged.is_ok(), "the time it merges counts");
+        inner.served.lock().unwrap().running.clear();
+        fx.agent.shutdown().await;
+    }
+
+    /// Issue #4664: a model session that doesn't stop never holds up a round that its step's
+    /// `timeout=` is about to end: the round says what it kept within the time left. Its edits
+    /// stay here even if its step ends while it still waits for the session.
+    #[tokio::test]
+    async fn a_session_that_does_not_stop_never_costs_a_round_near_its_timeout_its_edits() {
+        const LEFT: Duration = Duration::from_secs(8);
+        for cancelled in [false, true] {
+            let fx = TimingOut::new(Staller::new(0, true, None)).await;
+            let (wt, _) = fx.worktree().await;
+            std::fs::write(wt.path.join("a.txt"), "one\nrun 1\n").unwrap();
+            let inner = &fx.agent.inner;
+            let reporter = ActivityReporter::default();
+            reporter.stopping(tokio::spawn(std::future::pending()));
+            serve_step(&fx, LEFT);
+            let stopping = inner.stopped_at_limit(
+                (&fx.requester, 7, TIMING_OUT_ROUND),
+                &wt,
+                PullTask::Ci(&fx.failures, None, &fx.head),
+                Some(&fx.asks),
+                Some(&reporter),
+                (NEAR_TIMEOUT, Duration::from_secs(60)),
+            );
+            let within = if cancelled {
+                Duration::from_millis(50)
+            } else {
+                LEFT
+            };
+            let ended = tokio::time::timeout(within, stopping).await;
+            assert_eq!(ended.is_err(), cancelled, "{ended:?}");
+            if let Ok(error) = ended {
+                let text = format!("{error:#}");
+                assert!(text.contains("the next try goes on from"), "{text}");
+                assert!(fx.card().contains(&text), "{}", fx.card());
+            }
+            drop(wt);
+            inner.keep_round_left(&fx.requester, 7, None);
+            let left = inner
+                .round_left(&fx.requester, &fx.opened.url)
+                .expect("it stays here");
+            assert!(left.patch.contains("+run 1"), "{}", left.patch);
+            inner.served.lock().unwrap().running.clear();
+            fx.agent.shutdown().await;
+        }
     }
 
     /// Issue #4476: a CI fix whose model provider's sign-in failed stops at once, with its

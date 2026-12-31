@@ -4050,6 +4050,7 @@ mod tests {
             conflicts: None,
             log: None,
             reporter: Default::default(),
+            time_left: None,
         };
         let inner = &agent.inner;
         inner
@@ -4106,6 +4107,7 @@ mod tests {
             conflicts: None,
             log: None,
             reporter: Default::default(),
+            time_left: None,
         };
         let inner = &agent.inner;
         inner
@@ -4166,6 +4168,7 @@ mod tests {
             conflicts: None,
             log: None,
             reporter: round,
+            time_left: None,
         };
         let inner = &agent.inner;
         inner

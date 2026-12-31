@@ -726,6 +726,32 @@ pub(crate) async fn completed_push(
         .map(|run| (run.id, run.passed())))
 }
 
+/// The newest completed push of this workflow on the default branch, and whether it was
+/// cancelled: a test may have failed in it before that.
+pub(crate) async fn last_push(
+    creds: &crate::github::GithubCredentials,
+    repo: &crate::github::Repo,
+    workflow: u64,
+) -> Result<Option<(u64, bool)>> {
+    Ok(Github::new(creds.clone())
+        .last_push_run(&repo.slug, &repo.branch, workflow)
+        .await?
+        .map(|run| (run.id, run.cancelled())))
+}
+
+/// The failed jobs of the latest attempt of `run`, each with its id and name: none when GitHub
+/// didn't list all its jobs, as another may have failed.
+pub(crate) async fn all_failed_jobs(
+    creds: &crate::github::GithubCredentials,
+    repo: &str,
+    run: u64,
+) -> Result<Option<Vec<(u64, String)>>> {
+    let (jobs, total) = Github::new(creds.clone()).jobs(repo, run).await?;
+    let failed = jobs.iter().filter(|job| job.failed());
+    let failed = failed.map(|job| (job.id, job.name.clone())).collect();
+    Ok((jobs.len() as u64 >= total).then_some(failed))
+}
+
 pub(crate) async fn failed_run_jobs(
     creds: &crate::github::GithubCredentials,
     repo: &str,
@@ -736,6 +762,25 @@ pub(crate) async fn failed_run_jobs(
         .into_iter()
         .filter(github::Job::failed)
         .map(|j| (j.id, j.name))
+        .collect())
+}
+
+/// The jobs of the latest attempt of `run`, each with its id, name and conclusion: all of them,
+/// or an error.
+pub(crate) async fn run_jobs(
+    creds: &crate::github::GithubCredentials,
+    repo: &str,
+    run: u64,
+) -> Result<Vec<(u64, String, Option<String>)>> {
+    let (jobs, total) = Github::new(creds.clone()).jobs(repo, run).await?;
+    anyhow::ensure!(
+        jobs.len() as u64 >= total,
+        "GitHub listed only {} of the {total} jobs of run {run}",
+        jobs.len()
+    );
+    Ok(jobs
+        .into_iter()
+        .map(|j| (j.id, j.name, j.conclusion))
         .collect())
 }
 

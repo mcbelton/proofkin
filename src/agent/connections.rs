@@ -1022,6 +1022,7 @@ impl Inner {
                 conflicts: None,
                 log: None,
                 reporter: Default::default(),
+                time_left: None,
             },
         );
         Ok(stop)
@@ -2443,6 +2444,11 @@ async fn run_connection(
                             .send_replace(paused);
                     }
                 }
+                Message::PullTimeLeft {
+                    task_id,
+                    secs,
+                    merging_secs,
+                } => inner.hear_time_left((peer_id, task_id), secs, merging_secs),
                 Message::PullUpdate { task_id } => {
                     if let Some((_, _, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))

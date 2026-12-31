@@ -182,6 +182,52 @@ pub(crate) async fn read_reports(dir: &Path, closing: Closing) -> Option<ClaimsF
     None
 }
 
+/// How each test went in each evidence report downloaded into folder `dir` (as [`read_reports`]
+/// finds them), whether or not its gate passed. None when there is no report or one can't be
+/// read: a test it leaves out may have failed there.
+pub(crate) async fn read_tests(dir: &Path) -> Option<Vec<CiTests>> {
+    let mut paths = vec![dir.join("report.json")];
+    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
+    while let Some(entry) = entries.next_entry().await.ok()? {
+        if entry.file_type().await.ok()?.is_dir() {
+            paths.push(entry.path().join("report.json"));
+        }
+    }
+    let mut runs = Vec::new();
+    for path in paths {
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        runs.push(tests_of(&serde_json::from_slice(&bytes).ok()?)?);
+    }
+    (!runs.is_empty()).then_some(runs)
+}
+
+/// How each test went that evidence report `report` says it of: those the claims cite and those
+/// that failed. Of a test no claim names (`orphan_tests`) it doesn't say whether it was ignored.
+fn tests_of(report: &Value) -> Option<CiTests> {
+    let windows = report["meta"]["platform"].as_str()?.starts_with("Windows");
+    let mut tests = BTreeMap::new();
+    for claim in report["claims"].as_array()? {
+        let evidence = claim["evidence"].as_array().map_or(&[][..], Vec::as_slice);
+        for item in evidence.iter().filter(|item| item["kind"] == "test") {
+            let ran = match item["status"].as_str()? {
+                "pass" => "ok",
+                "failed" => "FAILED",
+                "ignored" => "ignored",
+                _ => continue,
+            };
+            tests.insert(item["id"].as_str()?.to_owned(), ran.to_owned());
+        }
+    }
+    for test in report["failed_tests"].as_array().into_iter().flatten() {
+        tests.insert(test["id"].as_str()?.to_owned(), "FAILED".to_owned());
+    }
+    (!tests.is_empty()).then_some(CiTests { windows, tests })
+}
+
 /// A failed check's failure of CI's claims gate alone, as its run reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClaimsFailure {
@@ -320,6 +366,22 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn a_test_no_claim_names_is_not_taken_as_passed() {
+        let report = json!({
+            "meta": { "platform": "Linux-6.8" },
+            "claims": [{ "id": "UI", "evidence": [
+                { "kind": "test", "id": "ui::loads", "status": "pass" },
+                { "kind": "test", "id": "ui::waits", "status": "ignored" },
+            ] }],
+            "orphan_tests": ["ui::ignored_or_passed", "ui::saves"],
+            "failed_tests": [{ "id": "ui::saves" }],
+        });
+        let went = [("loads", "ok"), ("saves", "FAILED"), ("waits", "ignored")];
+        let went = went.map(|(test, how)| (format!("ui::{test}"), how.to_owned()));
+        assert_eq!(tests_of(&report).unwrap().tests, BTreeMap::from(went));
     }
 
     /// The test id PR #2232's CHAT-INDEX-5 cites, and the one the claims gate knows its test

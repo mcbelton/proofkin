@@ -23,7 +23,9 @@ use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, LlmTask};
 use crate::plan::NamedWorkItem;
 use crate::protocol::{Origin, Phase, Progress, PullRetryState, Waiting};
-use crate::pulls::ci::{CiRerun, FlakeRerun, MainFailures, SavedFlakes, StalledCi, StalledLook};
+use crate::pulls::ci::{
+    CiRerun, FlakeRerun, Looked, MainFailures, SavedFlakes, StalledCi, StalledLook,
+};
 use crate::pulls::maintenance::{
     KeptOn, KeptReply, KeptRound, MachineStop, PushFailed, RetryRound, RetryWait, ReviewChanges,
     Stop, ThreadChanges, WorkFailed, branch_moved, why_failed,
@@ -1735,6 +1737,20 @@ impl Inner {
                 if run_ci_requested {
                     notice("Run CI again didn't run: the pull request is no longer open");
                 }
+                // It can merge before the step saw its failed jobs pass when they ran again.
+                if now.state == "MERGED"
+                    && let Some(mut rounds) = round_watch.as_ref().and_then(|w| w.try_lock().ok())
+                    && let Err(error) = self
+                        .settle_unrelated(pulls, id, task_id, share, opened, &head, &mut rounds)
+                        .await
+                {
+                    progress(
+                        &crate::redact::redact(&format!(
+                            "couldn't read what came of the re-run of its failed jobs: {error:#}"
+                        ))
+                        .0,
+                    );
+                }
                 let checked = no_ci
                     .and_then(|(at, checked)| checked.ok().filter(|_| at == head))
                     .filter(|_| now.state == "MERGED");
@@ -1999,6 +2015,30 @@ impl Inner {
                         .map(str::to_owned)
                         .collect();
                     snapshot.hold_others(&self.review_from(id, &share.name, ask, &asked));
+                }
+            }
+            // What came of the head's unrelated failures that ran again (#4664), before a fix of
+            // them or a merge.
+            match self
+                .settle_unrelated(pulls, id, task_id, share, opened, &head, &mut rounds)
+                .await
+            {
+                Ok(true) => last_wait.clear(),
+                Ok(false) => {}
+                Err(error) => {
+                    let note = crate::redact::redact(&format!(
+                        "waiting for GitHub: couldn't read what came of the re-run of its failed \
+                         jobs: {error:#}"
+                    ))
+                    .0;
+                    if Stop::of(&error).is_some() {
+                        report(&mut last_wait, &note, Waiting::Github);
+                        continue;
+                    }
+                    if ci_note != note {
+                        last_wait.clear();
+                    }
+                    report(&mut ci_note, &note, Waiting::Github);
                 }
             }
             // A review round asks again whenever it reads the threads: the owner may have
@@ -2614,7 +2654,8 @@ impl Inner {
                         if ci_stalled {
                             flakes.asked();
                         }
-                        let still_waits = flakes.waits_for(&queued);
+                        let still_waits =
+                            flakes.waits_for(&queued) || flakes.unrelated.waits_for(&queued);
                         let retry = rounds.ci_retries.entry(head.clone()).or_default();
                         retry_requested = false;
                         if let Some(wait) = retry.waiting() {
@@ -4042,6 +4083,57 @@ impl Inner {
         Ok(Some(note))
     }
 
+    /// Looks what came of the one re-run of `head`'s failures that looked unrelated to its
+    /// change (#4664): whether something did. The tests that passed are flaky, which the step's
+    /// card says, and the feed once.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_unrelated(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        task_id: u64,
+        share: &Share,
+        opened: &Opened,
+        head: &str,
+        rounds: &mut MaintenanceRounds,
+    ) -> Result<bool> {
+        let Some(flakes) = rounds.flakes.get_mut(head) else {
+            return Ok(false);
+        };
+        if !flakes.unrelated.unsettled() {
+            return Ok(false);
+        }
+        let (repo, creds) = self.ci_repository(pulls, id, share).await?;
+        match flakes.unrelated.look(&creds, &repo.slug).await? {
+            Looked::Nothing => return Ok(false),
+            Looked::Failed => {}
+            Looked::NotStarted(jobs) => {
+                for job in jobs {
+                    rounds.forget_ci_rerun(head, &job);
+                }
+            }
+            Looked::Passed { notes, new } => {
+                let redact = |text: &str| crate::redact::redact(text).0;
+                let all = redact(&notes.join("; "));
+                let wait = format!("{all}; {}", rounds.budgets());
+                let said = |notice| Progress {
+                    rerun: Some(all.as_str().into()),
+                    notice,
+                    ..pull_request_wait(opened, &wait, Waiting::Github)
+                };
+                if new {
+                    for note in &notes {
+                        let note = format!("pull request #{}: {}", opened.number, redact(note));
+                        self.send_progress(id, task_id, said(Some(note)));
+                    }
+                } else {
+                    self.send_progress(id, task_id, said(None));
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// GitHub re-runs failed `jobs` of `tip` instead of a CI fix: what the step says of it.
     /// Known flakes are saved on the pull request, so that after a restart a CI fix still
     /// leaves them alone.
@@ -4926,6 +5018,7 @@ impl Inner {
             (merged, handed)
         };
         let mut problems = Vec::new();
+        retry.model.limit = pulls.maintenance_model_limit();
         loop {
             if retry.kept.is_none() {
                 // A lessons repair pushes only what its rules allow, and replies to nothing when

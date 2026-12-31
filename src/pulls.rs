@@ -2269,6 +2269,12 @@ pub trait PullRequests: Send + Sync {
     fn maintenance_check_timeout(&self) -> Duration {
         crate::evidence::CHECK_TIMEOUT
     }
+
+    /// How long the model of a round's try may run ([`maintenance::ROUND_MODEL_LIMIT`], #4664).
+    #[doc(hidden)]
+    fn maintenance_model_limit(&self) -> Duration {
+        maintenance::ROUND_MODEL_LIMIT
+    }
 }
 
 /// Whether `branch` can be a task branch: `p2p/`, then letters, digits, `-`, `_`, `.` and

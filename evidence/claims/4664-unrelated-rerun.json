@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "UNRELATED-CI-RERUN-4664",
+      "area": "pull-requests",
+      "claim": "Before the first CI fix on a head, a pull request step re-runs the head's failed jobs once, with no model, when their failures all look unrelated to the change (issue #4664). It waits for the re-run as for running checks. When the re-run passes, no CI fix is used, and the step's card, one pull request comment and the feed name each flaky test with links to the failed and the passing run. When it fails again, the CI fix gets the logs of both runs. When GitHub doesn't re-run the jobs, or doesn't list all of a failed run's jobs, or a failure looks related to the change or fails on main too, or main's latest finished run was cancelled, the CI fix starts at once. When the failed checks change while the step judges them, it judges them again. A run of more than 100 jobs is read to its last page. The comment saves the re-run before GitHub is asked for it, so a restarted step neither re-runs the head nor comments again, and neither does a step on a peer with another GitHub account when the comment's author can write to the repository. The re-run of a job GitHub stopped doesn't use this one up.",
+      "tests": [
+        "lib::pulls::reruns::an_unrelated_re_runs_comment_names_the_flaky_tests_and_saves_the_re_run",
+        "pull_reviews::an_unrelated_failure_that_passes_its_rerun_uses_no_model_and_names_the_flaky_test",
+        "pull_reviews::an_unrelated_failure_that_fails_again_reaches_the_ci_fix_with_the_logs_of_both_runs",
+        "pull_reviews::a_failed_test_the_pull_request_changes_goes_straight_to_the_ci_fix",
+        "pull_reviews::a_failed_test_main_fails_too_goes_straight_to_the_ci_fix",
+        "pull_reviews::a_failure_is_not_judged_by_main_when_its_latest_run_was_cancelled",
+        "pull_reviews::failed_jobs_github_lists_in_part_are_not_rerun",
+        "pull_reviews::after_a_restart_an_unrelated_failure_is_neither_rerun_nor_commented_on_again",
+        "pull_reviews::a_rerun_saved_by_another_account_that_can_write_is_not_asked_for_again",
+        "pull_reviews::a_rerun_saved_by_an_account_that_cannot_write_does_not_count",
+        "pull_reviews::an_unrelated_failure_github_does_not_rerun_goes_to_the_ci_fix",
+        "pull_reviews::a_check_that_fails_while_an_unrelated_failure_is_judged_is_judged_too",
+        "pull_reviews::the_rerun_of_an_unrelated_failure_in_a_run_of_over_100_jobs_is_read",
+        "pull_reviews::the_rerun_of_a_job_github_stopped_leaves_the_one_of_an_unrelated_failure"
+      ]
+    }
+  ]
+}

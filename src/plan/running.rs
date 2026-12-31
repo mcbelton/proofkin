@@ -3772,7 +3772,8 @@ pub(crate) async fn run_plan_reporting(
                     // Started again there, another step's peer stops it first (#4360).
                     let work: Work = match handing_over {
                         Some(stop) if step.pr => {
-                            pausing_rounds(delegation, &ctx.pauses, &step.id, progress, stop)
+                            let pauses = &ctx.pauses;
+                            pausing_rounds(delegation, pauses, &step.id, &clock, progress, stop)
                         }
                         Some(stop) => Box::pin(delegation.stopping(stop).finish(progress)),
                         None => Box::pin(delegation.finish(progress)),
@@ -5010,7 +5011,17 @@ pub(crate) async fn run_plan_reporting(
                         Some(why) => StepState::failed(Some(peer), why),
                         None => StepState::from_delivered(peer, step, delivered),
                     },
-                    Err(e) => StepState::from_error(Some(peer), &e),
+                    Err(e) => {
+                        let mut state = StepState::from_error(Some(peer), &e);
+                        // Its timeout says what its last round had changed (#4664).
+                        if let StepState::Failed { error, .. } = &mut state
+                            && e.is::<super::TimedOut>()
+                            && let Some(said) = clock.as_ref().and_then(StepClock::round_stop)
+                        {
+                            error.push_str(&format!("\n\n{said}."));
+                        }
+                        state
+                    }
                 };
                 let state = gave_up.unwrap_or(state).judged_on(judged);
                 // A review told to change nothing whose checks failed on the work it reviews

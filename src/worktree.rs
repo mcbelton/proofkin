@@ -2600,6 +2600,16 @@ impl Worktree {
     /// [`Worktree::hand_on`] would hand it on: build and tool caches stay out. Its own index
     /// stays as it is.
     pub async fn left_files(&self) -> Result<Vec<String>> {
+        self.files_since(&self.base).await
+    }
+
+    /// The files what is left in the worktree changes since `merge`, with its conflicts still
+    /// marked, was checked out in it: what its base brought in isn't the model's.
+    pub(crate) async fn resolved_files(&self, merge: &PendingMerge) -> Result<Vec<String>> {
+        self.files_since(&merge.tree).await
+    }
+
+    async fn files_since(&self, since: &str) -> Result<Vec<String>> {
         let index = self.copy_index().await?;
         index.git(&["add", "-A"]).await?;
         unstage_caches(&self.path, &self.hooks, Some(&index.path), None)?;
@@ -2611,7 +2621,7 @@ impl Worktree {
                 "--cached",
                 "--name-only",
                 "-z",
-                &self.base,
+                since,
                 "--",
             ])
             .await?;

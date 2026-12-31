@@ -278,9 +278,16 @@ function answerForPeers() {
   if (!pullRequest) refuse(`unexpected query ${op}`);
   answer({ data: { viewer: { login: "boss" }, repository: { pullRequest } } });
 }
-// Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead.
+// What GitHub reports once the step read how main's tests went, while it judges a failure.
+if (state.afterMainReport && prior.some((call) => call.op === "MainReport")) {
+  Object.assign(state, state.afterMainReport);
+}
+// Once the step re-ran the failed jobs, `state.rerun` gives what GitHub reports instead: a list
+// gives it for each re-run in turn.
 const reruns = prior.filter((call) => call.op === "RerunFailedJobs").length;
-if (reruns && state.rerun) Object.assign(state, state.rerun);
+if (reruns && state.rerun) {
+  Object.assign(state, Array.isArray(state.rerun) ? state.rerun[reruns - 1] : state.rerun);
+}
 // A failed job's run other than 42, as `state.runs` lists it.
 const otherRun = (id) => {
   const run = (state.runs ?? []).find((r) => r.id === Number(id));
@@ -461,6 +468,23 @@ if (args[0] === "run") {
     }) : undefined;
     record({ op: "RunStatus", variables: { status } });
     console.log(JSON.stringify({ status, attempt: state.runAttempt ?? reruns + 1, jobs }));
+    process.exit(0);
+  }
+  // How main's tests went, which tells an unrelated failure (#4664): `state.mainReports` gives
+  // each run's evidence report.
+  if (args[1] === "download" && args[2] !== "42") {
+    const run = args[2];
+    assert.deepEqual(args.slice(0, 8), ["run", "download", run, ...repo, "--pattern", "evidence-report*", "--dir"]);
+    otherRun(run);
+    record({ op: "MainReport", variables: { run: Number(run) } });
+    const report = state.mainReports?.[run];
+    if (!report) {
+      fs.writeSync(2, "no valid artifacts found to download");
+      process.exit(1);
+    }
+    const dir = path.join(args[8], "evidence-report");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "report.json"), JSON.stringify(report));
     process.exit(0);
   }
   if (args[1] === "download") {
@@ -755,7 +779,7 @@ if (jobEndpoint) {
   }
   record({ op: "JobSteps", variables: { job: id } });
   console.log(JSON.stringify({ id, status: "completed", conclusion: "failure",
-    steps: state.jobSteps?.[id] ?? [] }));
+    labels: ["ubuntu-latest"], steps: state.jobSteps?.[id] ?? [] }));
   process.exit(0);
 }
 // A job whose check run is stuck in progress (#1623): the boss reads its workflow run (42) and
@@ -879,15 +903,20 @@ if (runsEndpoint === "repos/acme/app/actions/runs/123/jobs?filter=latest&per_pag
   console.log(JSON.stringify({ total_count: jobs.length, jobs }));
   process.exit(0);
 }
-// The jobs of the failed checks' run 42: `state.pullJobs`, or those the checks name.
-if (runsEndpoint === "repos/acme/app/actions/runs/42/jobs?filter=latest&per_page=100") {
+// The jobs of the failed checks' run 42: `state.pullJobs`, or those the checks name. GitHub
+// counts `state.unlistedJobs` more than it lists.
+const jobsPage = runsEndpoint.match(
+  /^repos[/]acme[/]app[/]actions[/]runs[/]42[/]jobs[?]filter=latest&per_page=100(?:&page=(\d+))?$/);
+if (jobsPage) {
   assert.equal(args[args.indexOf("--method") + 1], "GET");
   const jobs = state.pullJobs ?? (state.checks ?? []).flatMap((check) => {
     const id = check.detailsUrl?.match(/\/actions\/runs\/42\/job\/(\d+)$/)?.[1];
     return id ? [{ id: Number(id), name: check.name,
       conclusion: check.conclusion?.toLowerCase() ?? null }] : [];
   });
-  console.log(JSON.stringify({ total_count: jobs.length, jobs }));
+  const end = Number(jobsPage[1] ?? 1) * 100;
+  console.log(JSON.stringify({ total_count: jobs.length + (state.unlistedJobs ?? 0),
+    jobs: jobs.slice(end - 100, end) }));
   process.exit(0);
 }
 const runsMatch = runsEndpoint.match(
@@ -923,6 +952,12 @@ if (runsMatch) {
         fs.writeSync(2, "gh: This workflow is already running (HTTP 403)");
         process.exit(1);
       }
+      // GitHub doesn't let the worker re-run it at all.
+      if (state.rerunForbidden) {
+        record({ op: "RerunForbidden", variables: { id } });
+        fs.writeSync(2, "gh: Resource not accessible by integration (HTTP 403)");
+        process.exit(1);
+      }
       record({ op: "RerunFailedJobs", variables: { id, head: head() } });
       console.log("{}");
     } else {
@@ -932,7 +967,7 @@ if (runsMatch) {
       const attempt = state.runAttempt ?? reruns + 1;
       record({ op: "RunAttempt", variables: { id: 42, attempt } });
       console.log(JSON.stringify({ id: 42, run_attempt: attempt,
-        status: state.runStatus ?? "completed",
+        status: state.runStatus ?? "completed", workflow_id: 9,
         path: ".github/workflows/ci.yml", head_sha: head() }));
     }
     process.exit(0);
@@ -1064,6 +1099,24 @@ if (rulesEndpoint) {
   console.log(JSON.stringify({ message: "Branch not protected" }));
   fs.writeSync(2, "gh: Branch not protected (HTTP 404)");
   process.exit(1);
+}
+// The comment that saves the re-run of failures unrelated to the pull request (#4664): the step's
+// agent posts it, then edits it with what came of the re-run.
+const commentEndpoint = args.find((arg) =>
+  /^repos[/]acme[/]app[/]issues[/](7[/]comments|comments[/]\d+)$/.test(arg));
+if (commentEndpoint) {
+  assert.equal(process.env.GH_TOKEN, "fake-token", "the step's agent comments as itself");
+  assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
+  const edited = commentEndpoint.match(/comments[/](\d+)$/)?.[1];
+  assert.equal(args[args.indexOf("--method") + 1], edited ? "PATCH" : "POST");
+  const { body, ...rest } = JSON.parse(fs.readFileSync(0, "utf8"));
+  assert.deepEqual(rest, {});
+  const posted = prior.filter((call) => call.op === "PostComment");
+  const id = edited ? Number(edited) : 9000 + posted.length;
+  if (edited) assert.ok(posted.some((call) => call.variables.id === id), `no comment ${id}`);
+  record({ op: edited ? "EditComment" : "PostComment", variables: { id, body } });
+  console.log(JSON.stringify({ id, body }));
+  process.exit(0);
 }
 if (args[1] !== "graphql") {
   const match = args.at(-1).match(/^repos[/]acme[/]app[/]collaborators[/]([^/]+)[/]permission$/);
@@ -1391,6 +1444,11 @@ switch (op) {
       ...(state.conversation ?? []),
       ...prior.filter((c) => c.op === "PullRequestUpdateComment" && !state.hidePostedComments)
         .map((c) => ({ author: user("Worker"), body: c.variables.body })),
+      ...prior.filter((c) => c.op === "PostComment").map(({ variables: { id, body } }) => ({
+        author: user(state.rerunSavedBy ?? "Worker"),
+        body: prior.findLast((c) => c.op === "EditComment" && c.variables.id === id)?.variables.body ?? body,
+        url: `https://github.com/acme/app/pull/7#issuecomment-${id}`,
+      })),
     ]) } });
     break;
   case "ReplyToReviewThread": {
