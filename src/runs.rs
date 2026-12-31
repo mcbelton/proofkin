@@ -731,13 +731,29 @@ impl RunRecord {
             .collect()
     }
 
-    /// A run passes when it wasn't cancelled, has claims and every one is proven.
+    /// A run passes when it wasn't cancelled, has claims and every one is proven, and no step
+    /// failed on its own answer: one that proves no claim says so nowhere else (#4569).
     pub fn passed(&self) -> bool {
-        if self.cancelled() {
+        if self.cancelled() || self.failed_on_answer() {
             return false;
         }
         let results = self.claim_results();
         !results.is_empty() && results.iter().all(|r| r.verdict == Verdict::Proven)
+    }
+
+    /// Whether a step's own answer failed it, which fails the run too (#4569): a step of this
+    /// run, or of the team run, at any depth, that a failed team step brought back.
+    fn failed_on_answer(&self) -> bool {
+        self.steps.iter().any(|s| {
+            let team = match &s.state {
+                StepState::Failed {
+                    evidence: Some(evidence),
+                    ..
+                } => evidence.team.as_ref(),
+                _ => None,
+            };
+            s.state.failed_on_answer() || team.is_some_and(|run| run.failed_on_answer())
+        })
     }
 
     pub fn summary(&self) -> RunSummary {
@@ -978,6 +994,7 @@ impl RunRecord {
             pin: Default::default(),
             os: Vec::new(),
             read_only: false,
+            expect: None,
         };
         // The task as the plan step it amounts to.
         let mut text: String = claims
@@ -1044,9 +1061,10 @@ impl RunRecord {
                 .is_some_and(|g| g.commit.is_some())
     }
 
-    /// Run evidence from GitHub instead of claims, attested by the pull request worker.
+    /// Run evidence from GitHub instead of claims, attested by the pull request worker. None
+    /// for a run that a step's own answer failed.
     pub(crate) fn checked_pull_request(&self) -> Option<&MergedPullRequest> {
-        if !self.claims.is_empty() || self.cancelled() {
+        if !self.claims.is_empty() || self.cancelled() || self.failed_on_answer() {
             return None;
         }
         self.steps.iter().filter(|s| s.step.pr).find_map(|s| {
@@ -1136,9 +1154,10 @@ impl RunRecord {
                     StepState::Failed {
                         evidence: Some(e),
                         error,
+                        judged,
                         peer,
                         ..
-                    } => (e, error, peer.as_ref()),
+                    } => (e, judged.as_ref().unwrap_or(error), peer.as_ref()),
                     _ => return None,
                 };
                 let check = self
@@ -2002,6 +2021,135 @@ mod tests {
         assert_eq!(run.claim_results()[0].verdict, Verdict::Unverified);
     }
 
+    /// Issue #4569: a step its own answer failed fails its run, though the run's claims are
+    /// proven by its other steps.
+    #[test]
+    fn a_step_its_answer_failed_fails_a_run_whose_claims_are_proven() {
+        let text = "claim: C-1 the parser handles empty input\n\
+                    impl @worker:repo verify=test attempts=2 claims=C-1 Fix the parser\n\
+                    sync after impl @worker expect=*synced* Sync the calendars";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let run = |sync: StepState| {
+            let proven = done("fixed", Some(task_evidence(&key, "fixed", true)), true);
+            let states = BTreeMap::from([("impl".to_owned(), proven), ("sync".to_owned(), sync)]);
+            RunRecord::new("boss", "x", text, &plan, &states, 0)
+        };
+        let failed = || StepState::failed(Some("worker".into()), "Not done: no access".into());
+        let judged = run(failed().judged_on(Some("NOT DONE: no access".into())));
+        assert_eq!(judged.claim_results()[0].verdict, Verdict::Proven);
+        assert!(!judged.passed());
+        let verdict = judged.verdict_line();
+        assert!(verdict.starts_with("FAIL: 1/1 claims proven"), "{verdict}");
+
+        // One that failed for another reason leaves it to the claims, as before.
+        assert!(run(failed()).passed());
+    }
+
+    /// Issue #4569: a step its own answer failed in a team's run, or in that of a team under it,
+    /// fails the run of the team step too, though other steps prove every claim.
+    #[test]
+    fn a_teams_step_its_answer_failed_fails_the_run_that_asked_the_team() {
+        let key = SecretKey::generate();
+        let record = |text: &str, states: BTreeMap<String, StepState>| {
+            RunRecord::new("boss", "x", text, &Plan::parse(text).unwrap(), &states, 0)
+        };
+        let team_failed = |team: RunRecord| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 3);
+            e.team = Some(Box::new(team));
+            StepState::Failed {
+                peer: Some("worker".into()),
+                error: "the team didn't finish".into(),
+                evidence: Some(e.sign("the team didn't finish", &key)),
+                verified: true,
+                model: None,
+                note: None,
+                machine_stop: None,
+                judged: None,
+            }
+        };
+        let run = |judged: Option<&str>, levels: usize| {
+            let mut sync = StepState::failed(Some("worker".into()), "Not done: no access".into())
+                .judged_on(judged.map(Into::into));
+            // As a lead sends its record.
+            sync.without_judged();
+            let mut team = record(
+                "sync @worker:repo Sync the calendars",
+                BTreeMap::from([("sync".to_owned(), sync)]),
+            );
+            for _ in 1..levels {
+                team = record(
+                    "lead team @worker:repo Sync the calendars",
+                    BTreeMap::from([("lead".to_owned(), team_failed(team))]),
+                );
+            }
+            let proven = done("fixed", Some(task_evidence(&key, "fixed", true)), true);
+            record(
+                "claim: C-1 the parser handles empty input\n\
+                 impl @worker:repo verify=test claims=C-1 Fix the parser\n\
+                 lead team @worker:repo Sync the calendars",
+                BTreeMap::from([
+                    ("impl".to_owned(), proven),
+                    ("lead".to_owned(), team_failed(team)),
+                ]),
+            )
+        };
+        for levels in [1, 2] {
+            let judged = run(Some("NOT DONE: no access"), levels);
+            assert_eq!(judged.claim_results()[0].verdict, Verdict::Proven);
+            assert!(!judged.summary().passed, "{levels}");
+
+            // One that failed for another reason leaves it to the claims, as before.
+            assert!(run(None, levels).summary().passed, "{levels}");
+        }
+    }
+
+    /// Issue #4569: a run without claims doesn't pass by its merged pull request's checks when
+    /// the answer of another step failed that step.
+    #[test]
+    fn a_step_its_answer_failed_fails_a_run_whose_pull_request_merged() {
+        use crate::pulls::{MergedPullRequest, PullRequestCheck};
+        let text = "impl @worker:repo Fix the parser\n\
+                    ship after impl pr @worker:repo Fix the parser\n\
+                    sync @worker expect=*synced* Sync the calendars";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let run = |sync: StepState| {
+            let mut e = Evidence::new(EvidenceKind::Task, "worker", key.public(), key.public(), 2);
+            e.pull_request = Some(MergedPullRequest {
+                number: 7,
+                head: "abc1234".into(),
+                checks: vec![PullRequestCheck {
+                    name: "CI / test".into(),
+                    required: true,
+                    result: "SUCCESS".into(),
+                    millis: None,
+                }],
+            });
+            let states = BTreeMap::from([
+                ("impl".to_owned(), done("fixed", None, false)),
+                (
+                    "ship".to_owned(),
+                    done("merged", Some(e.sign("merged", &key)), true),
+                ),
+                ("sync".to_owned(), sync),
+            ]);
+            RunRecord::new("boss", "x", text, &plan, &states, 0)
+        };
+        let failed = || StepState::failed(Some("worker".into()), "Not done: no access".into());
+        let judged = run(failed().judged_on(Some("NOT DONE: no access".into())));
+        let summary = judged.summary();
+        assert!(!summary.passed && !summary.pull_request_checks_passed);
+        let verdict = judged.verdict_line();
+        assert!(
+            verdict.starts_with("NO CLAIMS: 2/3 steps done"),
+            "{verdict}"
+        );
+
+        // One that failed for another reason leaves it to the pull request, as before.
+        assert!(run(failed()).summary().pull_request_checks_passed);
+    }
+
     /// Issue #2884: a step whose checks its change didn't affect proves its claim by the signed
     /// record that says so, as by checks that passed; a record with neither checks nor such
     /// checks proves nothing.
@@ -2247,6 +2395,7 @@ mod tests {
             peer: Some("worker".into()),
             error: "Pull request #7 was closed without being merged".into(),
             machine_stop: None,
+            judged: None,
             evidence: Some(shipped(None)),
             verified: true,
             model: None,
@@ -2523,6 +2672,7 @@ mod tests {
                 model: None,
                 note: None,
                 machine_stop: None,
+                judged: None,
             },
         );
         let report = RunRecord::new("boss", "x", text, &plan, &states, 0).render_markdown();
@@ -2884,6 +3034,7 @@ mod tests {
             model_refused: None,
             quota_refused: false,
             timing: Vec::new(),
+            answer: None,
         };
         assert!(RunRecord::worth_keeping(&task, &delivered));
         let mut run = RunRecord::for_task(
@@ -2942,6 +3093,7 @@ mod tests {
             model_refused: None,
             quota_refused: false,
             timing: Vec::new(),
+            answer: None,
         };
         assert!(!RunRecord::worth_keeping(&question, &answer));
         // Without checks, a run's title is its task.

@@ -1725,6 +1725,7 @@ impl StoppedPull<'_> {
                 &stopped["ship"],
                 StepState::Failed {
                     machine_stop: Some(_),
+                    judged: _,
                     peer: _,
                     error: _,
                     evidence: _,
@@ -3260,6 +3261,7 @@ impl StoppedPull<'_> {
                             .unwrap();
                         let StepState::Failed {
                             machine_stop: Some(reason),
+                            judged: _,
                             peer: _,
                             error: _,
                             evidence: _,
@@ -3297,7 +3299,7 @@ impl StoppedPull<'_> {
             }
             Case::TakeoverRewritten => {
                 assert!(
-                    matches!(ship, StepState::Failed { peer: Some(peer), error, machine_stop: _, evidence: _, verified: _, model: _, note: _ }
+                    matches!(ship, StepState::Failed { peer: Some(peer), error, machine_stop: _, judged: _, evidence: _, verified: _, model: _, note: _ }
                     if peer == "replacement" && error.contains("the branch no longer contains the signed work")),
                     "{ship:?}"
                 );

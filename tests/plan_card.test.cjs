@@ -5,7 +5,8 @@
 // project plan's card groups its pull requests by repository in the order they merge. `paused`
 // and `page` (#4359) draw the cards in Tasks on tests/fake-page.cjs: a paused plan and a paused
 // step say who paused them, where from when the agent says so, and when; and pausing and resuming
-// name the page they are sent from.
+// name the page they are sent from. `failed` (#4569) checks that a failed step's card says why, as
+// text.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -152,6 +153,45 @@ const cases = {
     await sandbox.setPause(7, "review", { pause: true, busy: "Holding…", merge: true });
     assert.deepEqual(requests, sent("/api/plans/7/steps/review/hold", undefined));
     return "pausing and resuming a plan and a step from Tasks name the Tasks page";
+  },
+
+  /// A failed step (#4569) as `GET /api/state` sums it up (its `reason`, no output), then its
+  /// whole error from `GET /api/tasks/ID` once its details open.
+  async failed() {
+    const { sandbox, show } = tasksPage();
+    sandbox.openPlans.set(8, true); // A plan that ended is closed until you open it.
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", "markdown.js"), "utf8"), sandbox, { filename: "markdown.js" });
+    const step = { id: 80, plan: 8, step: "ask", status: "failed", provider: "copilot", target: "helper:app", started_ms: 1000, finished_ms: 2000 };
+    const markup = "<img src=x onerror=alert(1)><b>no</b> [link](https://example.com) **bold**";
+    for (const output of [
+      `Not done: ${markup}`,
+      `Its answer doesn't match expect=*done*\n\nIts answer:\n\n${markup}\n\n# Heading\n\`\`\`\n<script>alert(2)</script>`,
+    ]) {
+      const [reason] = output.split("\n");
+      sandbox.api = async (url) => {
+        assert.equal(url, "/api/tasks/80");
+        return { ...step, prompt: "Ask it", output };
+      };
+      sandbox.openTaskDetails().clear();
+      show([{ ...step, title: "Ask it", has_output: true, reason }]);
+      const card = page.document.querySelector("#task-80");
+      const why = card.querySelector(".task-why");
+      assert.equal(why.textContent, reason);
+      assert.equal(why.querySelectorAll("*").length, 0);
+
+      const details = card.querySelector(".task-details");
+      details.open = true;
+      await page.fire(details, "toggle");
+      for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+      const result = details.querySelector(".result");
+      assert.equal(result.querySelector("code").textContent.trimEnd(), output);
+      for (const tag of ["img", "b", "a", "strong", "script", "h1"]) {
+        assert.equal(card.querySelectorAll(`.task-why ${tag}, .result ${tag}`).length, 0, tag);
+      }
+    }
+    show([{ ...step, title: "Ask it", status: "done", has_output: true }]);
+    assert.equal(page.document.querySelector("#task-80 .task-why"), null);
+    return "a failed step's card says why it failed, as text";
   },
 
   overlaps() {

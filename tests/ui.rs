@@ -3,6 +3,8 @@
 mod common;
 #[path = "common/factory.rs"]
 mod factory_fixture;
+#[path = "common/told.rs"]
+mod told;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,6 +42,7 @@ impl Executor for Echo {
     }
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let task = &told::as_written(task);
         // "hang" asked alone, or last in a conversation's context.
         if task.prompt == "hang" || task.prompt.ends_with("\n\nhang") {
             std::future::pending::<()>().await;
@@ -640,6 +643,7 @@ impl ReleasePeer {
             failed_sign_ins: None,
             quota: None,
             timing: None,
+            answer: None,
         })
         .await;
     }
@@ -6576,6 +6580,7 @@ impl Executor for Gated {
     }
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let task = &told::as_written(task);
         self.started.lock().unwrap().push(task.prompt.clone());
         let mut stop = NoteStop(&self.stopped, Some(task.prompt.clone()));
         if let Some(gate) = self.gates.get(&task.prompt) {
@@ -6759,7 +6764,10 @@ async fn a_plan_goes_on_after_its_agent_restarts() {
         assert!(file["sent"][step]["task_id"].as_u64().is_some(), "{file}");
     }
     assert_eq!(file["sent"]["ok"]["kind"], "approval");
-    assert_eq!(file["sent"]["mid"]["task"]["prompt"], "mid");
+    assert_eq!(
+        file["sent"]["mid"]["task"]["prompt"],
+        format!("mid{}", proofkin::plan::NOT_DONE_NOTE)
+    );
     let run_id = file["run_id"].as_str().unwrap().to_owned();
     let late_id = file["sent"]["late"]["task_id"].as_u64().unwrap();
 
@@ -6919,6 +6927,74 @@ async fn schedule_saves_identify_invalid_fields_and_accept_spaced_days_like_the_
     boss.agent.shutdown().await;
 }
 
+/// The warning for a scheduled plan with no claims and no `expect=` (#4569).
+const UNJUDGED: &str = "nothing in this plan can tell a run that did its work from one that \
+                        didn't: add expect= to its step";
+
+/// Issue #4569: a scheduled run fails when its step's answer doesn't match the step's `expect=`,
+/// and when the answer's last line says the work isn't done. The step's error says why, and the
+/// schedule shows the run as failed, in its last status and its recent runs.
+#[tokio::test]
+async fn a_scheduled_run_whose_answer_says_its_work_isnt_done_shows_as_failed() {
+    let rig = PauseRig::new(&[]).await;
+    let boss = rig.boss().await;
+    // The worker answers `echo: ` and the step's task.
+    for (name, plan, why) in [
+        (
+            "mismatch",
+            "sync @worker expect=*all-synced* Sync the calendars",
+            "Its answer doesn't match expect=*all-synced*\n\nIts answer:\n\n\
+             echo: Sync the calendars",
+        ),
+        (
+            "not-done",
+            "sync @worker Sync the calendars\n  NOT DONE: the calendar tool is signed out",
+            "Not done: the calendar tool is signed out",
+        ),
+    ] {
+        let body = json!({ "name": name, "when": "every 1h", "plan": plan });
+        let saved = boss.send("POST", "/api/schedules", body).await;
+        assert_eq!(saved.status, 200, "{name}: {}", saved.body);
+        let ran = boss
+            .call("POST", &format!("/api/schedules/{name}/run"))
+            .await;
+        assert_eq!(ran.status, 200, "{name}: {}", ran.body);
+        let row = tokio::time::timeout(wait(), async {
+            loop {
+                let listed = boss.call("GET", "/api/schedules").await.json();
+                let rows = listed["schedules"].as_array().unwrap();
+                let row = rows.iter().find(|s| s["name"] == name).unwrap();
+                if row["running"] == false && row["last_run_id"].is_string() {
+                    return row.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the run of {name} ends"));
+        assert_eq!(row["last_status"], "failed", "{row}");
+        let recent = row["recent_runs"].as_array().unwrap();
+        assert_eq!(recent.len(), 1, "{row}");
+        assert_eq!(recent[0]["status"], "failed", "{row}");
+        assert_eq!(recent[0]["id"], row["last_run_id"], "{row}");
+
+        let run = format!("/api/runs/{}", row["last_run_id"].as_str().unwrap());
+        let run = boss.call("GET", &run).await.json();
+        assert_eq!(run["summary"]["passed"], false, "{run}");
+        assert_eq!(run["summary"]["steps_done"], 0, "{run}");
+        assert_eq!(run["verdict"], row["last_result"], "{run}");
+        let steps = boss.steps().await;
+        let step = steps
+            .iter()
+            .find(|t| t["plan"] == run["summary"]["plan"])
+            .unwrap_or_else(|| panic!("no step of {run} in {steps:#?}"));
+        assert_eq!(step["status"], "failed", "{step}");
+        let detail = task_detail(boss.port, &boss.token, &step["id"]).await;
+        assert_eq!(detail["output"], why, "{detail}");
+    }
+    boss.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer() {
     let rig = PauseRig::new(&[]).await;
@@ -6949,11 +7025,21 @@ async fn schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer() {
     assert_eq!(refused.status, 400, "{}", refused.body);
     assert!(refused.body.contains("no-such-peer is not connected"));
 
+    // Nothing in it can tell whether a run did its work (#4569): it is saved with that warning,
+    // which Schedule… shows before it is saved too, and the check of a plan to run now doesn't.
     let good = "note @worker Read README.md";
     let added = boss.send("POST", "/api/schedules", body(good)).await;
     assert_eq!(added.status, 200, "{}", added.body);
-    assert_eq!(added.json()["warnings"], json!([]));
+    assert_eq!(added.json()["warnings"], json!([UNJUDGED]));
     assert_eq!(added.json()["schedules"][0]["plan"], good);
+    let judged = "note @worker expect=*read* Read README.md";
+    for (plan, warnings) in [(good, json!([UNJUDGED])), (judged, json!([]))] {
+        let check = json!({ "text": plan, "shown_names": true });
+        let check = boss.send("POST", "/api/schedule-check", check).await;
+        assert_eq!(check.status, 200, "{}", check.body);
+        assert_eq!(check.json()["warnings"], warnings, "{plan}");
+        assert_eq!(boss.check(plan).await, Vec::<Value>::new(), "{plan}");
+    }
 
     let path = "/api/schedules/nightly";
     for bad in [
@@ -7016,7 +7102,10 @@ async fn schedule_saves_refuse_plan_errors_but_warn_for_an_offline_peer() {
         assert_eq!(saved.json()["schedules"][0]["plan"], offline);
         assert_eq!(
             saved.json()["warnings"],
-            json!(["step note: away isn't connected now: each run waits up to an hour for it."])
+            json!([
+                "step note: away isn't connected now: each run waits up to an hour for it.",
+                UNJUDGED,
+            ])
         );
         assert_eq!(saved.json()["problems"][0]["error"], false);
     }
@@ -7400,6 +7489,8 @@ async fn schedule_add_checks_the_saved_allowlist_and_the_running_agents_folders(
         warning.contains("worker isn't connected now: each run waits up to an hour for it."),
         "{warning}"
     );
+    let unjudged = format!("Warning: {UNJUDGED}");
+    assert!(warning.contains(&unjudged), "{warning}");
     assert_eq!(saved().get("nightly").unwrap().plan, offline);
 
     let boss = rig.boss_with_profile(profile.clone()).await;
@@ -7417,6 +7508,7 @@ async fn schedule_add_checks_the_saved_allowlist_and_the_running_agents_folders(
     let good = "note @worker:data Read README.md";
     let (stdout, stderr) = add(good, true).await;
     assert!(!stderr.contains("isn't connected"), "{stderr}");
+    assert!(stderr.contains(&unjudged), "{stderr}");
     assert_eq!(saved().get("nightly").unwrap().plan, good);
     let next = saved().get("nightly").unwrap().next_run().unwrap();
     assert!(
@@ -7570,6 +7662,61 @@ async fn identical_schedules_link_only_to_their_own_live_plans_on_a_tick_and_run
         steps.len() == 3 && steps.iter().all(|t| t["status"] == "done")
     })
     .await;
+    boss.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_scheduled_run_that_proved_nothing_is_listed_as_unverified_and_a_proven_one_as_passed() {
+    let rig = PauseRig::new(&[]).await;
+    let boss = rig.boss().await;
+    for (name, plan) in [
+        ("claimless", "check @worker check"),
+        (
+            "proven",
+            "claim: C-1 The brief is reviewed\nreview approve @me claims=C-1 Accept the brief",
+        ),
+    ] {
+        let body = json!({ "name": name, "when": "every 1h", "plan": plan, "confirm_waits": true });
+        let added = boss.send("POST", "/api/schedules", body).await;
+        assert_eq!(added.status, 200, "{}", added.body);
+        let path = format!("/api/schedules/{name}/run");
+        let ran = boss.call("POST", &path).await;
+        assert_eq!(ran.status, 200, "{}", ran.body);
+    }
+    let rows = tokio::time::timeout(wait(), async {
+        loop {
+            let state = boss.call("GET", "/api/state").await.json();
+            if let Some(approval) = state["approvals"].as_array().and_then(|a| a.first()) {
+                let path = format!("/api/approvals/{}", approval["id"]);
+                let yes = json!({ "approved": true, "note": "checked" });
+                boss.send("POST", &path, yes).await;
+            }
+            let listed = boss.call("GET", "/api/schedules").await.json();
+            let rows = listed["schedules"].as_array().unwrap().clone();
+            if rows
+                .iter()
+                .all(|s| s["running"] == false && s["last_run_id"].is_string())
+            {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both scheduled runs end");
+    for (name, status, verdict) in [
+        ("claimless", "unverified", "NO CLAIMS: 1/1 steps done"),
+        ("proven", "passed", "PASS: 1/1 claims proven"),
+    ] {
+        let row = rows.iter().find(|s| s["name"] == name).unwrap();
+        assert_eq!(row["last_status"], status, "{row}");
+        let recent = row["recent_runs"].as_array().unwrap();
+        assert_eq!(recent.len(), 1, "{row}");
+        assert_eq!(recent[0]["id"], row["last_run_id"], "{row}");
+        assert_eq!(recent[0]["status"], status, "{row}");
+        let last = row["last_result"].as_str().unwrap();
+        assert!(last.starts_with(verdict), "{row}");
+    }
     boss.agent.shutdown().await;
 }
 
@@ -8795,6 +8942,7 @@ impl Executor for HeldRuns {
     }
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let task = &told::as_written(task);
         self.started.lock().unwrap().push(task.prompt.clone());
         let mut stop = NoteStop(&self.stopped, Some(task.prompt.clone()));
         self.gate.acquire().await.unwrap().forget();
@@ -9022,6 +9170,7 @@ impl Executor for SlowToStop {
     }
 
     async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let task = told::as_written(task);
         let prompt = task.prompt.lines().last().unwrap_or_default().to_owned();
         self.did.lock().unwrap().push(format!("{prompt} started"));
         let mut stops = StopsSlowly(self, Some(prompt.clone()));
@@ -9157,6 +9306,7 @@ async fn a_late_result_of_the_attempt_a_restart_stopped_changes_nothing() {
         failed_sign_ins: None,
         quota: None,
         timing: None,
+        answer: None,
     };
     let says = |task_id: u64, text: &str| Message::TaskProgress {
         task_id,
@@ -11235,6 +11385,7 @@ impl Executor for Builder {
     }
 
     async fn execute(&self, task: &LlmTask, ctx: &TaskContext) -> anyhow::Result<Ran> {
+        let task = &told::as_written(task);
         if task.prompt.contains("## Changes asked for\n\n") {
             self.0.acquire().await.unwrap().forget();
             let line = task
@@ -11964,6 +12115,13 @@ fn pausing_and_resuming_from_tasks_name_the_tasks_page() {
     plan_card_case("page");
 }
 
+/// Issue #4569: the card of a step that failed on its answer says why before its details open,
+/// and its details give the whole error, both as plain text even when they hold HTML or Markdown.
+#[test]
+fn a_failed_steps_card_says_why_as_plain_text() {
+    plan_card_case("failed");
+}
+
 /// Runs one part of tests/fix_main_cards.test.cjs (#1879) in node.
 fn fix_main_cards_case(part: &str) {
     let cases =
@@ -12206,6 +12364,13 @@ fn schedules_show_agent_time_and_explain_skipped_slots_without_losing_the_run() 
 #[test]
 fn schedules_without_claims_show_and_filter_by_failed_or_passed_steps() {
     plan_editor_case("tests/schedules.test.cjs", "claimless");
+}
+
+/// Issue #4569: a scheduled run that ended done with no claims shows as "done · nothing proven",
+/// apart from a passed and a failed run by its words and icon as well as its color.
+#[test]
+fn a_scheduled_run_that_proved_nothing_shows_apart_from_passed_and_failed_runs() {
+    plan_editor_case("tests/schedules.test.cjs", "unverified");
 }
 
 #[test]
@@ -33788,6 +33953,7 @@ async fn a_peers_tool_summary_shows_live_in_the_asking_chat_and_goes_with_its_tu
         failed_sign_ins: None,
         quota: None,
         timing: None,
+        answer: None,
     })
     .await;
     let failed = task_event(&mut live, &third, ended).await;

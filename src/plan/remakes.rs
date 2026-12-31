@@ -123,20 +123,26 @@ impl Remakes {
         let Some(remake) = self.0.remove(id) else {
             return (state, None);
         };
-        let (peer, why, machine_stop) = match &state {
+        let (peer, why, machine_stop, judged) = match &state {
             StepState::Done { .. } => return (state, None),
             StepState::Failed {
                 peer,
                 error,
                 machine_stop,
+                judged,
                 ..
-            } => (peer.clone(), error.clone(), machine_stop.clone()),
-            StepState::Skipped { reason } => (None, reason.clone(), None),
+            } => (
+                peer.clone(),
+                error.clone(),
+                machine_stop.clone(),
+                judged.clone(),
+            ),
+            StepState::Skipped { reason } => (None, reason.clone(), None, None),
             StepState::Cancelled { peer, by, .. } => {
-                (peer.clone(), format!("{by} cancelled it"), None)
+                (peer.clone(), format!("{by} cancelled it"), None, None)
             }
             StepState::Waiting | StepState::WaitingForPeer { .. } | StepState::Running { .. } => {
-                (None, "it didn't end".to_owned(), None)
+                (None, "it didn't end".to_owned(), None, None)
             }
         };
         let on = peer.map(|peer| format!(" on {peer}")).unwrap_or_default();
@@ -152,6 +158,8 @@ impl Remakes {
             note: None,
             // A machine stop there is one here too: the boss resumes it by itself.
             machine_stop,
+            // Its own answer failed it: `why` is its model's words (#4569).
+            judged,
         };
         (remake.before, Some((remake.pr, failed)))
     }
@@ -340,6 +348,13 @@ mod tests {
              it again from the kept work on w2 failed: w2 dropped"
         );
         assert_eq!(machine_stop.as_deref(), Some("w2 dropped"));
+
+        // Its own answer failed it: its pull request step's error holds its model's words.
+        start(&mut remakes, Presence::Away);
+        let not_done = StepState::failed(Some("w2".into()), "Not done: no access".into())
+            .judged_on(Some("NOT DONE: no access".into()));
+        let (_, failed) = remakes.ended("review", not_done);
+        assert!(failed.is_some_and(|(_, ship)| ship.failed_on_answer()));
 
         start(&mut remakes, Presence::Away);
         assert_eq!(remakes.unfinished(), [("review".to_owned(), kept())]);

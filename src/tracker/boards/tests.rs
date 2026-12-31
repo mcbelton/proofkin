@@ -179,6 +179,7 @@ fn failed(error: &str) -> StepState {
         model: None,
         note: None,
         machine_stop: None,
+        judged: None,
     }
 }
 

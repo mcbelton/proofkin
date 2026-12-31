@@ -1419,6 +1419,75 @@ it took over. Use **Resume…** to take over a run without waiting for the boss.
 whether a run was resumed, and why a second resume is refused, see
 [Did it resume?](troubleshooting.md#did-it-resume)
 
+<a id="step-answers"></a>
+
+### A step that fails on its answer
+
+A model that couldn't do its work still answers, and an answer alone doesn't show that the
+work was done: a step that only reads or reports ends done whatever its model says. The boss
+that runs the plan reads each model step's answer before it is saved as knowledge, proves a
+claim or reaches a later step, and fails the step in two cases (#4569):
+
+- **Its last line says so.** Each step a model runs is told to end its answer with
+  `NOT DONE: <why>` when it couldn't do its work, and only then. The step then fails with
+  `Not done: <why>`. Only the last line that isn't empty counts, starting with `NOT DONE:` in
+  capitals: the same words earlier in the answer change nothing.
+- **It doesn't match the step's `expect=`.** The step fails with the pattern and the model's
+  answer, secrets redacted and cut at 8,000 characters. An empty answer never matches.
+
+When the repository moves on while a step works and its model runs again only to resolve the
+conflicts, the answer from before that run counts, unless that run itself ends with
+`NOT DONE:`. If that run leaves conflict markers and the step has an attempt left, the next
+one removes them, and the answer from before counts again. A step whose branch a resumed run
+makes again from its kept work isn't held to its `expect=`, as its model only resolves
+conflicts, but a `NOT DONE:` still fails it.
+
+```text
+sync @alice:notes expect=*synced* Sync the two calendars, then say "synced" and what changed
+report after sync @alice:notes Write what changed to today's note
+```
+
+A pattern is plain text without spaces, never a regular expression. `*` stands for any text,
+line breaks included; every other character stands for itself, so `.`, `?` or `[` is only
+that character. It is matched against the **whole answer**, letter case and the blank space
+around the answer ignored: `expect=synced` takes only the answer *Synced*, and a word
+anywhere in the answer is `expect=*word*`, as in `expect=*synced*`. It also takes
+*not synced*, so ask for words that only a finished step says, and say in the step's text
+which words to answer with. A pattern without any `*` takes nothing but the whole answer, and
+a model rarely answers in one word: the plan check warns that the pattern must match the
+whole answer, and the plan still runs. The plan check refuses `expect=` on sign-offs, team
+steps, pull request steps, `@workiq` steps and other steps no model runs, when it is given
+twice, and when the pattern is empty.
+
+A [scheduled plan](#scheduled-plans) with neither claims nor `expect=` gets a warning: see
+[a scheduled run that proved nothing](#a-scheduled-run-that-proved-nothing).
+
+The step's card says why it failed, and the run fails with it. A step that fails this way
+isn't tried again by itself: it gets no further attempt, no stronger model and no other peer,
+the steps after it are skipped, and the boss doesn't resume the run on its own
+([what the boss resumes](troubleshooting.md#when-the-boss-resumes-on-its-own)).
+On a `NOT DONE:`, the worker stops there and doesn't run the step's checks. When the model
+also left conflict markers or files the step may not change, the step's error gives the
+model's reason first, then those files. A check that stops for a reason of its machine, such
+as a full disk, doesn't save an answer that fails the step.
+The run fails with the step even when its other steps prove every claim, and one without claims
+isn't shown as *PR checks passed*, though its pull request merged. A step that fails this way in
+a team's run fails the run that asked the team too. What the step's worker would learn from it
+into its [memory](accounts-and-profiles.md#digital-workers) waits until the boss takes the
+answer, and is dropped when it doesn't.
+**Resume…** still runs it again when you ask. The reason and the answer are the model's
+words, so they stay off GitHub and Azure Boards wherever the step's answer would.
+
+**Older peers.** The worker never learns the pattern: it gets only the step's task, and the
+boss reads the answer itself. A worker from before this release doesn't say where its model's
+answer is, so the boss takes its last attempt, by the lines that number the attempts. When
+those don't agree with the attempts its signed record counts, or another model took over, the
+step fails with `can't be checked: upgrade Proofkin on that worker` rather than being held to
+an earlier attempt's words. A note such a worker adds after the answer can hide a last line
+`NOT DONE:`, it goes on to the step's next attempt after one when its checks fail, and its
+memory learns from the step at once. The record of a team's plan leaves `expect=` out, for
+older releases that would read it as part of the task.
+
 ### What the boss does by itself
 
 While the boss runs, it resumes a plan that stopped because a peer stopped or could
@@ -3666,6 +3735,16 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   plan before it had. A goal about something else that runs every hour, or about a release
   schedule, keeps them.
   Claims are optional in a plan: the plan check doesn't require them.
+  Without claims, the drafter gives the step that does the work an
+  [`expect=`](#step-answers), and tells it which word to answer with once the work is done. A
+  draft without one goes back to the model once, and one that still has none says so (#4569).
+- **A plan that can't tell whether it did its work gets a warning.** When a scheduled plan has
+  no claims and none of its steps has an `expect=`, a run whose model only answered looks like
+  one that did its work. **Schedule…** and `proofkin schedule add` then warn: "nothing in this
+  plan can tell a run that did its work from one that didn't: add expect= to its step". The
+  plan can still be scheduled. A plan with no step a model runs gets no such warning, as none
+  of its steps can have an `expect=`. See
+  [a scheduled run that proved nothing](#a-scheduled-run-that-proved-nothing).
 - After a [restart](#a-scheduled-run-that-was-going-when-the-agent-restarted), a recovered
   run still holds its schedule. **Run now** is refused and due times are skipped until it
   ends. Its result, including a cancellation or failure, belongs to that schedule alone,
@@ -3707,13 +3786,22 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
 
   | The run ended with | The card shows | `proofkin schedule list` shows |
   | --- | --- | --- |
-  | every step done | **Passed**, in green | `passed` |
-  | a step failed or was skipped | **Failed**, in red | `failed` |
+  | every step done | **done · nothing proven** | `unverified` |
+  | a step failed or was skipped, or its answer failed it ([`expect=`](#step-answers)) | **Failed**, in red | `failed` |
   | cancelled | **Cancelled** | the cancellation verdict |
 
   **Last run › Failed** finds failed plans even when the verdict still says
   `NO CLAIMS: 0/1 steps done (add claim: lines to prove something)`. A plan with claims
-  is shown by its claims, as before.
+  is shown by its claims, as before: **Passed**, in green (`passed`), only when they are all
+  proven and no step's answer failed it.
+
+  `unverified` means that nothing proved the run did its work, even when its `pr` step merged a
+  pull request whose checks passed: see
+  [a scheduled run that proved nothing](#a-scheduled-run-that-proved-nothing).
+  `GET /api/schedules` gives it in `last_status` and in the `status` of each entry of
+  `recent_runs`. Runs an older release saved as `passed` are corrected from their evidence when
+  the schedules are read: one without claims shows what its steps came to, and one whose
+  evidence was deleted shows `unknown`.
 
 - **Past runs.** The card links to the five most recent saved runs, newest first. Choose
   **Open run** for the latest result or an earlier result to open its evidence. **All runs**
@@ -3773,3 +3861,26 @@ Like other plan runs, a scheduled run can continue after a restart.
   due time, and **Run now** works again at once. If the schedule was removed or replaced,
   the run goes on as a plain plan, the feed says it isn't recorded on the schedule, and
   a replacement keeps its own last result.
+
+<a id="a-scheduled-run-that-proved-nothing"></a>
+
+### A scheduled run that proved nothing
+
+A plan drafted for a schedule has no sign-off and no claims, so its run can end with every
+step done and nothing proven: a step whose model couldn't do its work (it never called its
+tool, it couldn't read a folder) still answers, and the step ends done (#4569).
+
+- **Unverified, not passed.** A run with no claims whose steps all ended done is listed as
+  **done · nothing proven** on the schedule's card, in its past runs and in **Last run**, and
+  is `unverified` in the API: neither `passed` nor `failed`. The next run starts on time.
+- **The plan check warns about it** when you schedule a plan with no claims and no `expect=`
+  ([the warning](#scheduled-plans)).
+- **How to fix it.** Add [`expect=`](#step-answers) to the plan's step, such as
+  `expect=*checked*`, and say in the step's words to answer with that word when it did its
+  work. A run whose step doesn't answer so, or whose model ends its answer with
+  `NOT DONE: <why>`, **fails**, with the model's reason on the step's card, and the schedule
+  says **Failed**. Such a failure isn't resumed on its own. Or give the plan a claim that a
+  check proves. A run that ends done with `expect=` met is still shown as done and nothing
+  proven when the plan has no claims: the answer is the model's word.
+
+Edit the schedule to change its plan; runs already saved keep the status they had.

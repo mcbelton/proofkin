@@ -80,6 +80,7 @@ use crate::workiq::notice::Notifier;
 
 mod absences;
 pub mod agent_picks;
+mod answers;
 mod away;
 mod boss_hub;
 mod checking;
@@ -128,11 +129,12 @@ mod testing;
 mod upgrade_rounds;
 pub mod waits;
 
+pub(crate) use answers::not_done_line;
 pub(crate) use away::squad_of;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{
     WAITS_FOR_HOLDER, admits_step, awaits_offline_peer, preflight_for, preflight_resumed,
-    preflight_untimed, work_folders, work_repo, work_repos,
+    preflight_untimed, unjudged_schedule, work_folders, work_repo, work_repos,
 };
 pub(crate) use controls::cancellation_text;
 pub use controls::{
@@ -154,7 +156,7 @@ pub use parsing::{FORMAT, MAX_ABOUT, issue_number, parse_reviewers, timeout_text
 use parsing::{add_workiq, union};
 pub(crate) use parsing::{
     continuation_after, is_option, parse_timeout, parse_tracker, split_tracker_host, step_text_at,
-    valid_tracker_repo, with_agent,
+    valid_tracker_repo, with_agent, without_expect,
 };
 pub use placement::{Choice, choose_peer, model_wait};
 pub(crate) use placement::{off_machine, pause_wait};
@@ -163,7 +165,9 @@ pub use priority::{
     with_priority,
 };
 pub(crate) use prompts::cut_text;
-pub use prompts::{Earlier, IssueText, issue_section, step_prompt, step_prompt_with};
+pub use prompts::{
+    Earlier, IssueText, NOT_DONE_NOTE, issue_section, step_prompt, step_prompt_with,
+};
 pub(crate) use pull_requests::{applies, delegable, pr_ask, pr_branch_sources, pr_sources};
 pub use release_bump::ReleaseBump;
 pub use releases::AgentRelease;
@@ -534,6 +538,11 @@ pub struct Step {
     /// [`crate::llm::READ_ONLY_SINCE`] run it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// The pattern its model's whole answer must match (`expect=*done*`, #4569), else the step
+    /// fails and isn't tried again: plain text with `*` wildcards, letter case ignored. The boss
+    /// that runs the plan judges it (see [`answers`]); its task never says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
 }
 
 /// A step pinned to a peer with no fallback squad of its own (#1943): while its peer is away
@@ -1713,6 +1722,11 @@ pub enum StepState {
         /// A stop reported by the runtime or transport, not inferred from task output.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine_stop: Option<String>,
+        /// Its own answer failed it (#4569, see [`answers`]): all its peer sent back, which its
+        /// evidence is signed for. `error` says what of the answer failed it. None for any other
+        /// failure, whose `error` is what its peer sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judged: Option<String>,
     },
     Skipped {
         reason: String,
@@ -1763,6 +1777,7 @@ impl StepState {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         }
     }
 
@@ -1777,6 +1792,7 @@ impl StepState {
             machine_stop: error
                 .downcast_ref::<crate::agent::PeerGone>()
                 .map(ToString::to_string),
+            judged: None,
         }
     }
 
@@ -1913,6 +1929,7 @@ impl StepState {
             model: d.model,
             note: None,
             machine_stop,
+            judged: None,
         }
     }
 }
@@ -3095,6 +3112,7 @@ mod tests {
             model_refused: None,
             quota_refused: false,
             timing: Vec::new(),
+            answer: None,
         };
         let StepState::Failed { error, .. } =
             StepState::from_delivered("w".into(), &step, delivered(false))

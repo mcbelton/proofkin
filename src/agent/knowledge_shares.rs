@@ -30,6 +30,10 @@ use crate::llm::LlmTask;
 /// The most received knowledge a peer holds for its owner: the oldest goes first.
 const MAX_RECEIVED: usize = 20;
 
+/// The most lessons that wait for their requesters to take the answers they come from: the
+/// oldest goes first, as nothing says when an answer isn't taken.
+const MAX_UNACCEPTED: usize = 100;
+
 /// An approval a plan step waits for to take a topic or profile skill of the owner's to a peer
 /// outside its sharing scope: what, by its name, scope, size and hash (never its text), the
 /// peer and why.
@@ -156,6 +160,17 @@ pub(super) struct Received {
     /// Each part's text, as the task had it.
     texts: Vec<Option<String>>,
     held: Option<Lesson>,
+}
+
+/// A lesson from a plan step whose requester hasn't said yet that it takes the step's answer
+/// (#4569).
+#[derive(Debug)]
+pub(super) struct Unaccepted {
+    from: EndpointId,
+    task_id: u64,
+    /// Whether its task carried another person's knowledge.
+    others: bool,
+    lesson: Lesson,
 }
 
 /// What [`Inner::note_received`] noted, by id.
@@ -460,19 +475,18 @@ impl Inner {
         }
     }
 
-    /// Holds `lesson`, from task `task_id` of `id`, for this agent's owner if `task` carried
-    /// another person's knowledge: whether it did (then it isn't learned now). If nothing of
+    /// Learns `lesson`, from task `task_id` of `id`. If the task carried another person's
+    /// knowledge (`others`), it is held for this agent's owner instead (#1551); if nothing of
     /// the task waits for its owner any more (they answered while it ran, or newer shares
-    /// pushed it out), the lesson is dropped: they never let its memory learn from it.
-    pub(super) fn hold_lesson(
-        &self,
-        id: &EndpointId,
-        task_id: u64,
-        task: &LlmTask,
-        lesson: &Lesson,
-    ) -> bool {
-        if !self.carries_others_knowledge(id, task) {
-            return false;
+    /// pushed it out), it is dropped: they never let its memory learn from it.
+    pub(super) fn take_lesson(&self, id: &EndpointId, task_id: u64, others: bool, lesson: Lesson) {
+        if !others {
+            if let Some(memory) = &self.memory
+                && let Err(e) = memory.learn(&lesson)
+            {
+                eprintln!("{}: {e:#}", self.name);
+            }
+            return;
         }
         let mut received = self.received.lock().unwrap();
         let from = id.to_string();
@@ -481,15 +495,50 @@ impl Inner {
             .values_mut()
             .find(|r| r.info.from_id == from && r.info.task_id == task_id)
         {
-            entry.held = Some(lesson.clone());
+            entry.held = Some(lesson);
             entry.info.lesson = true;
         }
-        true
+    }
+
+    /// Keeps `lesson`, from task `task_id` of `from`, until its requester takes the task's
+    /// answer (see [`Self::answer_accepted`]). In memory only: a restart drops it.
+    pub(super) fn await_acceptance(
+        &self,
+        from: EndpointId,
+        task_id: u64,
+        others: bool,
+        lesson: Lesson,
+    ) {
+        let mut waiting = self.unaccepted.lock().unwrap();
+        waiting.retain(|one| (one.from, one.task_id) != (from, task_id));
+        if waiting.len() >= MAX_UNACCEPTED {
+            waiting.remove(0);
+        }
+        waiting.push(Unaccepted {
+            from,
+            task_id,
+            others,
+            lesson,
+        });
+    }
+
+    /// `from` takes the answer of its task `task_id`: what it teaches is learned now.
+    pub(super) fn answer_accepted(&self, from: &EndpointId, task_id: u64) {
+        let accepted = {
+            let mut waiting = self.unaccepted.lock().unwrap();
+            let at = waiting
+                .iter()
+                .position(|one| (&one.from, one.task_id) == (from, task_id));
+            at.map(|at| waiting.remove(at))
+        };
+        if let Some(Unaccepted { others, lesson, .. }) = accepted {
+            self.take_lesson(from, task_id, others, lesson);
+        }
     }
 
     /// Whether `task`, from `id`, carries knowledge of another person's: it names some (see
     /// [`LlmTask::shared`]), and `id` isn't this agent's owner's own.
-    fn carries_others_knowledge(&self, id: &EndpointId, task: &LlmTask) -> bool {
+    pub(super) fn carries_others_knowledge(&self, id: &EndpointId, task: &LlmTask) -> bool {
         !task.shared.is_empty() && !self.sent_by_own(id)
     }
 
@@ -555,9 +604,14 @@ mod tests {
             received.into_iter().find(|r| r.task_id == task_id)
         };
 
+        let teach = |id: &EndpointId, task_id: u64, task: &LlmTask| {
+            let others = inner.carries_others_knowledge(id, task);
+            inner.take_lesson(id, task_id, others, lesson(task_id));
+        };
+
         // Held while the share waits, then learned once its owner lets it.
         inner.note_received(&boss, "boss", 1, &task);
-        assert!(inner.hold_lesson(&boss, 1, &task, &lesson(1)));
+        teach(&boss, 1, &task);
         assert!(!learned(1));
         let share = waiting(1).expect("the share waits");
         assert!(share.lesson && share.parts[0].keepable, "{share:?}");
@@ -567,7 +621,7 @@ mod tests {
         // Its owner kept nothing while the task ran: the lesson it teaches later isn't learned.
         inner.note_received(&boss, "boss", 2, &task);
         assert!(agent.drop_received(waiting(2).unwrap().id));
-        assert!(inner.hold_lesson(&boss, 2, &task, &lesson(2)));
+        teach(&boss, 2, &task);
         assert!(!learned(2) && waiting(2).is_none());
 
         // Newer shares pushed it out: nor is that one.
@@ -575,13 +629,14 @@ mod tests {
             inner.note_received(&boss, "boss", task_id, &task);
         }
         assert!(waiting(3).is_none());
-        assert!(inner.hold_lesson(&boss, 3, &task, &lesson(3)));
+        teach(&boss, 3, &task);
         assert!(!learned(3));
 
         // A task that carried none, or one from the owner's own, isn't held.
         let plain = LlmTask::new(Provider::Copilot, "Do it");
-        assert!(!inner.hold_lesson(&boss, 90, &plain, &lesson(90)));
-        assert!(!inner.hold_lesson(&owner, 91, &task, &lesson(91)));
+        teach(&boss, 90, &plain);
+        teach(&owner, 91, &task);
+        assert!(learned(90) && learned(91));
         agent.shutdown().await;
     }
 
