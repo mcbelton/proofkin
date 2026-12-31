@@ -361,7 +361,8 @@ the boss by hand after a hold.
 ### The other agents on the machine
 
 ([#4742](https://github.com/mcbelton/proofkin/issues/4742).) The boss then asks each other
-agent on its own machine, also in WSL, to upgrade to the version it released. It asks as
+agent on its own machine, also in WSL, to upgrade to the version it released, or to the newer
+one it runs if you upgraded it past that. It asks as
 [automatic peer upgrades](plans.md) do, but doesn't need them on. The release doesn't wait
 for these agents: they hold up neither the backlog's set nor the next release.
 

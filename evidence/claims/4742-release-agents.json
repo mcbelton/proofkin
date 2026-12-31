@@ -13,9 +13,10 @@
     {
       "id": "RELEASE-AGENTS-PERMISSION-4742",
       "area": "evidence",
-      "claim": "The boss reads its permission to release again before it asks each agent to upgrade. Once automatic releases are off, its account lost its role, GitHub gives another repository's id or the boss no longer runs the released version, it asks no further agent, and the status says why.",
+      "claim": "The boss reads its permission to release again before it asks each agent to upgrade. Once automatic releases are off, its account lost its role, GitHub gives another repository's id or the boss runs an older version than the released one, it asks no further agent, and the status says why. A boss that its owner upgraded past the release still asks.",
       "tests": [
-        "lib::repo_lessons::release_flow::no_agent_is_asked_once_the_permission_to_release_is_gone"
+        "lib::repo_lessons::release_flow::no_agent_is_asked_once_the_permission_to_release_is_gone",
+        "lib::repo_lessons::release_flow::a_set_counts_as_released_also_once_the_boss_was_upgraded_by_hand_or_past_its_release"
       ]
     },
     {

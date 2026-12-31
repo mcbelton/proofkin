@@ -861,6 +861,7 @@ async fn a_set_counts_as_released_also_once_the_boss_was_upgraded_by_hand_or_pas
             scheduler::tests::finish_set(&p).await;
             let mut fake = ready();
             fake.rejected = rejected;
+            fake.agent("ada", "1.2.3", Stands::Free);
             reach(&p, &repo, &fake, stage).await;
             for _ in 0..2 {
                 tick(&p, &repo, &fake, &fake).await.unwrap();
@@ -875,6 +876,15 @@ async fn a_set_counts_as_released_also_once_the_boss_was_upgraded_by_hand_or_pas
             assert!(scheduler::pending_set(&p, &repo).unwrap().is_empty());
             let installs = usize::from(stage == Stage::Restart);
             assert_eq!(fake.called("upgrade 1.2.4"), installs);
+            // An agent still below the release follows the boss, also past it.
+            let ada = due(&p, &repo, &fake);
+            assert_eq!(ada, ["ada"], "{running}");
+            let asked = agents::ask(&p, &repo, Ok(&fake), &fake, &ada).await;
+            assert!(asked.unwrap());
+            assert_eq!(fake.called("ask ada"), 1);
+            fake.agent("ada", running, Stands::Free);
+            assert!(due(&p, &repo, &fake).is_empty());
+            assert!(said(&p, &repo).ends_with("ada upgraded"));
         }
     }
 }

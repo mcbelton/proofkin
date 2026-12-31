@@ -233,10 +233,11 @@ pub(crate) fn refresh(profile: &Profile, repo: &Repo, boss: &dyn Boss) -> Result
     Ok(due)
 }
 
-/// A boss can only ask for the version it runs itself.
+/// A boss can only ask for the version it runs itself: the `wanted` one, or a newer one that its
+/// owner installed.
 fn not_running(repo: &Repo, boss: &dyn Boss, wanted: Version) -> Option<String> {
     match boss.running(repo) {
-        Ok(running) if running == wanted => None,
+        Ok(running) if running >= wanted => None,
         Ok(running) => Some(format!("the boss runs v{running} now, not v{wanted}")),
         Err(error) => Some(format!("{error:#}")),
     }
