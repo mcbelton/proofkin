@@ -662,12 +662,13 @@ pub(super) trait LeadGithub: Send + Sync {
         number: u64,
     ) -> Result<PullState>;
     /// GitHub's APIs as releases of `repo` (none: the tracker's) are read and published, with
-    /// the repository's `owner/name` (see [`crate::release_notes::signed_in`]).
-    fn releases(
+    /// the account this agent uses for it, and the repository (see
+    /// [`crate::release_publish::account_api`]).
+    async fn releases(
         &self,
         profile: &Profile,
         repo: Option<&str>,
-    ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)>;
+    ) -> Result<(Arc<dyn crate::release_publish::GitHub>, RepoRef)>;
     /// The latest completed run of each workflow pushed to the default branch of each
     /// repository this agent links (one request each), for the session keeping watch (see
     /// [`super::watch`]).
@@ -875,13 +876,14 @@ const PULL_REQUEST: &str = "query LeadPullRequest($owner: String!, $name: String
 
 #[async_trait]
 impl LeadGithub for LiveGithub {
-    fn releases(
+    async fn releases(
         &self,
         profile: &Profile,
         repo: Option<&str>,
-    ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)> {
-        let (api, slug) = crate::release_notes::signed_in(profile, repo)?;
-        Ok((Arc::new(api), slug))
+    ) -> Result<(Arc<dyn crate::release_publish::GitHub>, RepoRef)> {
+        let repo = crate::release_publish::repository(profile, repo)?;
+        let api = crate::release_publish::account_api(profile, &repo).await?;
+        Ok((Arc::new(api), repo))
     }
 
     fn reader(

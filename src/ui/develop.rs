@@ -760,16 +760,20 @@ pub(in crate::ui) mod tests {
 
     #[async_trait]
     impl LeadGithub for FakeGithub {
-        fn releases(
+        async fn releases(
             &self,
             _: &Profile,
             repo: Option<&str>,
-        ) -> Result<(Arc<dyn crate::release_publish::GitHub>, String)> {
+        ) -> Result<(
+            Arc<dyn crate::release_publish::GitHub>,
+            crate::repo_account::RepoRef,
+        )> {
             let repo = repo.unwrap_or("acme/app");
             if !["acme/app", "mcbelton/proofkin"].contains(&repo) {
                 bail!("this agent isn't signed in to GitHub for {repo}");
             }
-            Ok((self.release.clone(), repo.to_owned()))
+            let repo = crate::repo_account::RepoRef::parse(repo)?;
+            Ok((self.release.clone(), repo))
         }
 
         fn reader(

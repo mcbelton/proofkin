@@ -3,7 +3,7 @@
     {
       "id": "RELEASE-PERMISSION-RECORD-4742",
       "area": "evidence",
-      "claim": "The owner's permission to release a protected repository is kept in the profile's own state with GitHub's id of the repository, its host, and who allowed it and when. It covers no repository with another id or host, whatever its name, and an old name or alias of the protected repository is judged by the name and id GitHub returns. Turning automatic releases off removes it, so turning them on again needs a new one. Allowing it and taking it back are audited.",
+      "claim": "The owner's permission to release a protected repository is kept in the profile's own state with GitHub's id of the repository, its host, and who allowed it and when. It covers no repository with another id or host, whatever its name. An old name or alias, which GitHub answers with the protected repository's name, can't be allowed: the refusal says to link the repository by GitHub's name. Turning automatic releases off removes it, so turning them on again needs a new one. Allowing it and taking it back are audited.",
       "tests": [
         "lib::repo_lessons::release_auto::a_protected_repository_is_allowed_once_and_turning_it_off_takes_that_back",
         "lib::repo_lessons::release_auto::a_protected_permission_is_only_for_the_id_and_host_github_returned",

@@ -2187,8 +2187,9 @@ impl MergeHost for AzureRepos {
         branch: &str,
         base_head: &str,
         heads: &[(u64, &str)],
+        may_write: &crate::pulls::MayWrite<'_>,
     ) -> Result<BatchBuild> {
-        AzureRepos::build_batch(self, branch, base_head, heads).await
+        AzureRepos::build_batch(self, branch, base_head, heads, may_write).await
     }
 
     async fn start_batch_ci(
@@ -5317,7 +5318,7 @@ mod tests {
         assert_eq!(host.branch_head(slug, "main").await.unwrap(), main);
 
         let built = host
-            .build_batch(slug, branch, &main, &[(5, &five), (7, &signed)])
+            .build_batch(slug, branch, &main, &[(5, &five), (7, &signed)], &|| Ok(()))
             .await
             .unwrap();
         let BatchBuild::Built(head) = built else {
@@ -5372,6 +5373,7 @@ mod tests {
                 "proofkin/queue/4",
                 &main,
                 &[(5, &five), (9, &nine), (7, &signed)],
+                &|| Ok(()),
             )
             .await
             .unwrap();
@@ -5396,7 +5398,7 @@ mod tests {
             );
         }
         let error = host
-            .build_batch(slug, "main", &main, &[(5, &five)])
+            .build_batch(slug, "main", &main, &[(5, &five)], &|| Ok(()))
             .await
             .unwrap_err();
         assert!(

@@ -49751,13 +49751,13 @@ async fn release_auto_allows_a_protected_repository_only_after_its_role_and_a_ty
     ] {
         refused("real", &[setting, "--allow-protected"], why).await;
     }
-    for repo in ["real", "alias"] {
+    for (repo, last) in [("real", "no terminal"), ("alias", "link mcbelton/proofkin")] {
         github_role(&fixture, json!({"admin": false, "maintain": false}));
         refused(repo, &allow, "neither the admin nor the maintain").await;
         github_role(&fixture, Value::Null);
         refused(repo, &allow, "didn't say").await;
         github_role(&fixture, admin.clone());
-        refused(repo, &allow, "no terminal").await;
+        refused(repo, &allow, last).await;
         let (_, shown) = run(repo, &["--json"]).await;
         let shown: Value = serde_json::from_str(&shown).unwrap();
         assert_eq!(shown["enabled"], false);
@@ -49786,6 +49786,24 @@ async fn release_auto_allows_a_protected_repository_only_after_its_role_and_a_ty
     .unwrap();
     let (_, shown) = run("real", &["show"]).await;
     assert!(shown.contains("releases allowed by ada on 20"), "{shown}");
+
+    // What the owner allowed isn't a model's to use.
+    let notes = fixture.home.path().join("notes.md");
+    std::fs::write(&notes, "Notes").unwrap();
+    let published = fixture
+        .command(&["release", "publish", "v9.9.9", "--profile", "boss"])
+        .args(["--repo", "mcbelton/proofkin", "--notes"])
+        .arg(&notes)
+        .env(proofkin::profile::MODEL_SHELL_VAR, "1")
+        .output()
+        .await
+        .unwrap();
+    let said = String::from_utf8(published.stderr).unwrap();
+    assert!(
+        !published.status.success() && said.contains("may publish a release of a protected"),
+        "{said}"
+    );
+
     let (ok, off) = run("real", &["off"]).await;
     assert!(ok && off.contains("releases refused"), "{off}");
     refused("real", &["on"], "--allow-protected").await;
@@ -49877,13 +49895,27 @@ async fn release_auto_route_allows_a_protected_repository_only_from_the_owners_o
     let alice = alice.json()["session"].as_str().unwrap().to_owned();
     let alias = "/api/repos/alias/release-auto";
     assert_eq!(read(alias).await["protected"], false);
-    let allowed = put(tunnel, Some(&alice), alias, allow).await;
+    let refused = put(tunnel, Some(&alice), alias, allow.clone()).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("link mcbelton/proofkin"),
+        "{}",
+        refused.body
+    );
+    assert_eq!(read(alias).await["protected_allowed"], false);
+    let allowed = put(tunnel, Some(&alice), path, allow).await;
     assert_eq!(allowed.status, 200, "{}", allowed.body);
-    assert_eq!(allowed.json()["protected"], true);
     assert_eq!(allowed.json()["protected_by"], "alice");
-    assert_eq!(read(path).await, before, "the other link got nothing");
-    let off = put(tunnel, Some(&alice), alias, json!({"enabled": false})).await;
-    assert_eq!(off.json()["protected_allowed"], false);
+
+    // Anyone signed in may turn it off, and the audit log says who did.
+    let off = put(tunnel, Some(&bob), path, json!({"enabled": false})).await;
+    assert_eq!(off.json()["protected_allowed"], false, "{}", off.body);
+    let audit = std::fs::read_to_string(fixture.profile.audit_path()).unwrap();
+    let last = audit
+        .lines()
+        .rfind(|line| line.contains("protected"))
+        .unwrap();
+    assert!(last.contains("bob") && !last.contains("alice"), "{last}");
     child.kill().await.unwrap();
 }
 

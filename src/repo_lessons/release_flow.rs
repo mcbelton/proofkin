@@ -66,8 +66,9 @@ pub(crate) struct State {
     pub commit: Option<String>,
     pub hold: Option<String>,
     pub held_ms: Option<u64>,
-    /// Its owner took back the permission to release a protected repository under way (#4742):
-    /// `hold` says what was already done, also while automatic releases are off.
+    /// The release of a protected repository under way may not go on (#4742): its owner took
+    /// the permission back, or GitHub answers with another repository, name or role than it
+    /// needs. `hold` says so and what was already done, also while automatic releases are off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,7 +321,13 @@ impl State {
             <= now.try_into()?)
     }
 
-    async fn trigger(&mut self, api: &dyn Api, repo: &Repo, trigger: &Trigger) -> Result<()> {
+    async fn trigger(
+        &mut self,
+        api: &dyn Api,
+        gate: &Gate<'_>,
+        repo: &Repo,
+        trigger: &Trigger,
+    ) -> Result<()> {
         let now = now_ms();
         if self.stage == Stage::Trigger && !self.due(trigger, now)? {
             return Ok(());
@@ -330,6 +337,7 @@ impl State {
             notes.repo.eq_ignore_ascii_case(&repo.slug),
             "repository changed"
         );
+        gate.check_node(&repo.slug, signals.node.as_deref())?;
         let old: Version = notes.since.parse()?;
         if self.stage == Stage::Deployed {
             // Don't start a second bump from a stale Latest read.
@@ -565,7 +573,19 @@ pub(crate) async fn tick(
         before = Some(reserved.clone());
         Ok(())
     };
+    // The bump's plan signs off, opens and merges its pull request by the store alone, so each
+    // look checks for it that GitHub still answers with the repository its owner allowed.
+    let bumping = match state.stage {
+        Stage::Bump => !state.drafting,
+        stage => stage == Stage::Merge,
+    };
+    let confirmed = if bumping {
+        gate.confirm(github, &repo.slug).await
+    } else {
+        Ok(())
+    };
     let result = match state.stage {
+        _ if confirmed.is_err() => confirmed,
         Stage::Trigger | Stage::Deployed => {
             if state.stage == Stage::Deployed {
                 // Replay the acknowledgement if the boss stopped between the two saves.
@@ -573,7 +593,7 @@ pub(crate) async fn tick(
             } else {
                 state.backlog_set = scheduler::pending_set(profile, repo)?;
             }
-            state.trigger(github, repo, &settings.trigger).await
+            state.trigger(github, &gate, repo, &settings.trigger).await
         }
         Stage::Bump if state.plan.is_none() => {
             if state.drafting {
@@ -630,7 +650,12 @@ pub(crate) async fn tick(
             state.stopped = false;
         }
         Err(error) => {
-            refused = error.downcast_ref::<Refused>().is_some();
+            let refusal = error.downcast_ref::<Refused>();
+            refused = refusal.is_some();
+            // GitHub not answering is no reason to stop the bump's plan for good.
+            if bumping && refusal.is_some_and(|refusal| !refusal.unanswered) {
+                state.stopped = true;
+            }
             let mut why = crate::redact::redact(&format!("{error:#}")).0;
             if refused {
                 why += &format!(". {}", state.done());
@@ -647,6 +672,7 @@ pub(crate) async fn tick(
             // The permission went while it worked: keep what it did meanwhile.
             if refused {
                 state.hold = None;
+                state.stopped = false;
             }
             state.stop(&repo.slug);
             save(&gate, repo, &settings, &before, &state, true)?;

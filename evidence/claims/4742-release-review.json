@@ -1,0 +1,63 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-SHELL-PUBLISH-4742",
+      "area": "evidence",
+      "claim": "Once a protected repository's releases are allowed, proofkin release publish still refuses to publish one in a shell that Proofkin marks as a model's or a check's. Resuming the release's bump by a command counts as such a release, and its sign-offs are never delegated to a model.",
+      "tests": [
+        "ui::release_auto_allows_a_protected_repository_only_after_its_role_and_a_typed_confirmation",
+        "lib::resume::a_resumed_releases_bump_still_opens_only_while_its_owner_allows_it"
+      ]
+    },
+    {
+      "id": "RELEASE-LOCAL-MCP-MARKED-4742",
+      "area": "evidence",
+      "claim": "A local MCP server that Proofkin starts is marked as a model's process, whatever the server's own variables say.",
+      "tests": [
+        "lib::mcp_client::a_local_server_is_marked_as_a_models_whatever_its_own_settings_say"
+      ]
+    },
+    {
+      "id": "RELEASE-PERMISSION-AUDITED-USE-4742",
+      "area": "evidence",
+      "claim": "The first release that uses a permission the audit log has no entry for, such as one written into the profile's file, writes one that says so.",
+      "tests": [
+        "lib::repo_lessons::release_auto::using_a_permission_the_audit_log_has_no_entry_for_writes_one"
+      ]
+    },
+    {
+      "id": "RELEASE-REPO-ACCOUNT-4742",
+      "area": "evidence",
+      "claim": "Publishing a release uses the GitHub account connected to the repository, also where the profile has no GitHub sign-in or one on another host, and else the profile's own.",
+      "tests": [
+        "lib::release_publish::publishing_uses_the_account_connected_to_the_repository"
+      ]
+    },
+    {
+      "id": "RELEASE-KNOWN-ID-4742",
+      "area": "evidence",
+      "claim": "Every boss knows mcbelton/proofkin by its GitHub id: renamed, or linked by an old name, its release is refused before its bump starts and before any tag, until its owner allows it by the name GitHub gives it. A repository whose releases were allowed once stays protected by its GitHub id after the permission is taken back and the repository is renamed. A boss that never allowed one asks GitHub nothing more for other repositories.",
+      "tests": [
+        "lib::release_publish::protected_release_targets_are_refused_by_name_and_after_github_resolves_an_alias",
+        "lib::repo_lessons::release_flow::the_protected_repository_under_another_name_starts_no_bump",
+        "lib::release_publish::a_renamed_protected_repository_stays_protected_after_its_permission_went"
+      ]
+    },
+    {
+      "id": "RELEASE-ROLE-AFTER-CONFIRM-4742",
+      "area": "evidence",
+      "claim": "After the owner types the repository's name, GitHub is asked again. If the account's role or the repository's id or name changed meanwhile, nothing is allowed.",
+      "tests": [
+        "bin::release::a_role_that_changed_while_its_owner_confirmed_allows_nothing"
+      ]
+    },
+    {
+      "id": "RELEASE-REVOKED-BY-4742",
+      "area": "evidence",
+      "claim": "When someone signed in to the web UI turns a protected repository's releases off, the audit log names their GitHub account, not the owner.",
+      "tests": [
+        "ui::release_auto_route_allows_a_protected_repository_only_from_the_owners_own_session"
+      ]
+    }
+  ]
+}

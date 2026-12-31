@@ -3393,6 +3393,9 @@ pub(crate) struct ChangedFile {
     pub(crate) patch: Option<String>,
 }
 
+/// Whether the next write of a batch branch may still be made: why not, as an error.
+pub(crate) type MayWrite<'a> = dyn Fn() -> Result<()> + Send + Sync + 'a;
+
 /// Where the boss merges a pull request step's pull request for its owner (see
 /// [`merge_host`]): GitHub through gh with the account the owner connected the repository to,
 /// else their GitHub account, or Azure Repos through az with the account the owner connected
@@ -3608,13 +3611,15 @@ pub(crate) trait MergeHost: Send + Sync {
 
     /// Builds batch branch `branch` of repository `slug`: from `base_head`, with each of
     /// `heads` (pull request numbers and heads, in order) merged in with a merge commit. A
-    /// branch of that name left from before goes first.
+    /// branch of that name left from before goes first. It asks `may_write` right before each
+    /// write, and stops at the first one that refuses.
     async fn build_batch(
         &self,
         slug: &str,
         branch: &str,
         base_head: &str,
         heads: &[(u64, &str)],
+        may_write: &MayWrite<'_>,
     ) -> Result<BatchBuild>;
 
     /// Starts CI on `head`, the head of batch branch `branch` of repository `slug`, built on
@@ -3839,8 +3844,9 @@ impl MergeHost for GithubCredentials {
         branch: &str,
         base_head: &str,
         heads: &[(u64, &str)],
+        may_write: &MayWrite<'_>,
     ) -> Result<BatchBuild> {
-        GithubCredentials::build_batch(self, slug, branch, base_head, heads).await
+        GithubCredentials::build_batch(self, slug, branch, base_head, heads, may_write).await
     }
 
     /// The branch's push starts the workflows that run on pushes to batch branches.

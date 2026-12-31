@@ -265,11 +265,12 @@ impl Release {
 
     /// Refuses it before the owner is asked when it couldn't be made: the repository isn't
     /// one this agent may read, or a peer can't be upgraded.
-    pub(super) fn check(&self, s: &Shared) -> Result<()> {
+    pub(super) async fn check(&self, s: &Shared) -> Result<()> {
         match self {
             Self::Notes { repo, .. } | Self::Publish { repo, .. } => {
                 let profile = s.profile_now();
-                s.develop.github().releases(&profile, repo.as_deref())?;
+                let github = s.develop.github();
+                github.releases(&profile, repo.as_deref()).await?;
                 Ok(())
             }
             Self::Upgrade { version, peers, .. } => peers_behind(s, version, peers).map(|_| ()),
@@ -372,7 +373,7 @@ pub(super) async fn carry_out(
                 Err(e) => (None, Err(anyhow!(e))),
             }
         }
-        Release::Publish { .. } => (None, publish(s, origin, release, arguments)),
+        Release::Publish { .. } => (None, publish(s, origin, release, arguments).await),
         Release::Upgrade {
             version,
             peers,
@@ -395,8 +396,8 @@ impl Api for AsApi<'_> {
 /// knowledge `topic`.
 async fn notes(s: &Shared, repo: Option<&str>, since: Option<&str>, topic: &str) -> Result<Done> {
     let profile = s.profile_now();
-    let (api, slug) = s.develop.github().releases(&profile, repo)?;
-    let notes = crate::release_notes::notes(&AsApi(api.as_ref()), &slug, since).await?;
+    let (api, repo) = s.develop.github().releases(&profile, repo).await?;
+    let notes = crate::release_notes::notes(&AsApi(api.as_ref()), &repo.slug, since).await?;
     let markdown = notes.markdown();
     let source = format!(
         "{LEAD}: the changes merged into {} since {}",
@@ -426,7 +427,12 @@ async fn notes(s: &Shared, repo: Option<&str>, since: Option<&str>, topic: &str)
 
 /// Starts publishing `release` in the background: its progress goes to the activity, and
 /// its end to the activity, the audit and the session.
-fn publish(s: &Arc<Shared>, origin: &Origin, release: &Release, arguments: &Value) -> Result<Done> {
+async fn publish(
+    s: &Arc<Shared>,
+    origin: &Origin,
+    release: &Release,
+    arguments: &Value,
+) -> Result<Done> {
     let Release::Publish {
         version,
         notes,
@@ -437,7 +443,9 @@ fn publish(s: &Arc<Shared>, origin: &Origin, release: &Release, arguments: &Valu
         bail!("not a release to publish");
     };
     let profile = s.profile_now();
-    let (api, slug) = s.develop.github().releases(&profile, repo.as_deref())?;
+    let github = s.develop.github();
+    let (api, target) = github.releases(&profile, repo.as_deref()).await?;
+    let slug = target.slug.clone();
     let key = slug.to_ascii_lowercase();
     if !s
         .develop
@@ -467,14 +475,12 @@ fn publish(s: &Arc<Shared>, origin: &Origin, release: &Release, arguments: &Valu
         release.clone(),
         arguments.clone(),
     );
-    let (tag, repo) = (version.clone(), slug.clone());
+    let tag = version.clone();
     tokio::spawn(async move {
+        let repo = target.slug;
         let prefix = format!("{LEAD}: release {tag} of {repo}");
         let mut progress = |line: String| shared.system("info", format!("{prefix}: {line}"));
-        let host = profile
-            .github()
-            .map_or_else(|_| "github.com".to_owned(), |creds| creds.host);
-        let published = match Gate::find(&profile, &host, &repo) {
+        let published = match Gate::find(&profile, &target.host, &repo) {
             Ok(gate) => {
                 release_publish::publish(api.as_ref(), &gate, &repo, &request, &mut progress).await
             }

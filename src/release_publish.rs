@@ -25,12 +25,15 @@ use crate::evidence::sha256_hex;
 use crate::github::Repo;
 use crate::profile::Profile;
 use crate::release_notes::failure;
-use crate::repo_account::{Cli, github_for};
+use crate::repo_account::{Cli, RepoRef, github_for};
+use crate::repo_lessons::release_auto::owners_own;
 use crate::tracker::{Api, GhApi};
 
 mod gate;
 
-pub(crate) use gate::{Gate, Refused, protected};
+pub(crate) use gate::{Gate, Refused, is_known, protected, remember};
+#[cfg(test)]
+pub(crate) use gate::{PROTECTED_ID, PROTECTED_NODE};
 
 /// How often the workflows the tag starts are read while waiting.
 pub const POLL: Duration = Duration::from_secs(30);
@@ -96,17 +99,45 @@ pub async fn role_for(profile: &Profile, repo: &Repo) -> Result<Role> {
 
 /// GitHub as the account `profile` uses for `repo`.
 pub(crate) async fn repo_api(profile: &Profile, repo: &Repo) -> Result<GhApi> {
+    let repo = RepoRef {
+        host: repo.host.clone(),
+        slug: repo.slug.clone(),
+    };
+    account_api(profile, &repo).await
+}
+
+/// GitHub as the account `profile` uses for `repo`: the one connected to it, else the
+/// profile's own sign-in, which must be on its host.
+pub(crate) async fn account_api(profile: &Profile, repo: &RepoRef) -> Result<GhApi> {
     let creds = github_for(profile, &repo.host, &repo.slug, &Cli::gh()).await?;
     ensure!(
         creds.host.eq_ignore_ascii_case(&repo.host),
-        "wrong GitHub host"
+        "{} is on {}, but profile '{}' is signed in to {}",
+        repo.slug,
+        repo.host,
+        profile.name,
+        creds.host
     );
     Ok(GhApi::new(creds))
 }
 
-/// The repository, its default branch's head and the tag, if it exists (through an
+/// The repository `repo` names (else the tracked one).
+pub(crate) fn repository(profile: &Profile, repo: Option<&str>) -> Result<RepoRef> {
+    let (host, slug) = match repo {
+        // An account connected to the repository needs no sign-in of the profile's own.
+        Some(repo) => {
+            let host = profile.github_host();
+            let host = host.as_deref().unwrap_or(crate::github::default_host());
+            crate::github::parse_repo(repo, host)?
+        }
+        None => crate::release_notes::target(profile, None)?,
+    };
+    Ok(RepoRef { host, slug })
+}
+
+/// The repository, its id, its default branch's head and the tag, if it exists (through an
 /// annotated tag to its commit).
-const TARGET_QUERY: &str = "query ReleaseTarget($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { name nameWithOwner defaultBranchRef { name target { oid } } ref(qualifiedName: $tag) { target { oid ... on Tag { target { oid } } } } } }";
+const TARGET_QUERY: &str = "query ReleaseTarget($owner: String!, $name: String!, $tag: String!) { repository(owner: $owner, name: $name) { id name nameWithOwner defaultBranchRef { name target { oid } } ref(qualifiedName: $tag) { target { oid ... on Tag { target { oid } } } } } }";
 
 /// The UX check's workflow: a commit that has it is released only once its latest run on the
 /// commit passed, as its CI and the Windows tests must have (#1753).
@@ -168,16 +199,21 @@ pub struct Published {
     pub checked: Option<usize>,
 }
 
-/// [`publish`] in `repo` (else the tracked repository) with the profile's GitHub sign-in.
+/// [`publish`] in `repo` (else the tracked repository) with the account the profile uses for
+/// it. A model's shell or check may not publish a protected one, whatever its owner allowed.
 pub async fn for_profile(
     profile: &Profile,
     repo: Option<&str>,
     request: &Publish,
     progress: &mut (dyn FnMut(String) + Send),
 ) -> Result<Published> {
-    let (api, slug) = crate::release_notes::signed_in(profile, repo)?;
-    let gate = Gate::find(profile, &profile.github()?.host, &slug)?;
-    publish(&api, &gate, &slug, request, progress).await
+    let repo = repository(profile, repo)?;
+    let gate = Gate::find(profile, &repo.host, &repo.slug)?;
+    if gate.protects(&repo.slug) {
+        owners_own("publish a release of a protected repository")?;
+    }
+    let api = account_api(profile, &repo).await?;
+    publish(&api, &gate, &repo.slug, request, progress).await
 }
 
 /// Tags the commit `request` names in `slug`, waits for the workflows the tag starts,
@@ -256,6 +292,7 @@ async fn target(api: &dyn GitHub, gate: &Gate<'_>, slug: &str, tag: &str) -> Res
             format!("GitHub has no repository {slug}")
         }));
     }
+    gate.check_node(slug, reply.data["repository"]["id"].as_str())?;
     Ok(reply.data["repository"].clone())
 }
 
@@ -1336,18 +1373,24 @@ mod tests {
 
     #[tokio::test]
     async fn protected_release_targets_are_refused_by_name_and_after_github_resolves_an_alias() {
-        let github = Fake::new(
-            |query, vars| {
-                assert!(query.starts_with("query ReleaseTarget("));
-                assert_eq!(vars["owner"], "acme");
-                let mut reply = target(Value::Null);
-                reply["data"]["repository"]["nameWithOwner"] = json!("mcbelton/proofkin");
-                reply
-            },
-            |call, _| panic!("unexpected {call}"),
-        );
         let request = request(None, Duration::ZERO);
-        for slug in ["McBelton/Proofkin", "mcbelton/proofkin.git", "acme/shop"] {
+        // An old name answers with the protected one, a new name only with its id.
+        for (slug, field, value) in [
+            ("McBelton/Proofkin", "id", ""),
+            ("mcbelton/proofkin.git", "id", ""),
+            ("acme/shop", "nameWithOwner", "mcbelton/proofkin"),
+            ("acme/shop", "id", PROTECTED_NODE),
+        ] {
+            let github = Fake::new(
+                move |query, vars| {
+                    assert!(query.starts_with("query ReleaseTarget("));
+                    assert_eq!(vars["owner"], "acme");
+                    let mut reply = target(Value::Null);
+                    reply["data"]["repository"][field] = json!(value);
+                    reply
+                },
+                |call, _| panic!("unexpected {call}"),
+            );
             let error = publish(&github, slug, &request, &mut |_| {})
                 .await
                 .unwrap_err();
@@ -1464,6 +1507,91 @@ mod tests {
                 assert!(error.contains(why), "{field}: {error}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn publishing_uses_the_account_connected_to_the_repository() {
+        use crate::profile::GithubAuth;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut profile = Profile::open_in(home.path(), "boss").unwrap();
+        let shop = repository(&profile, Some("acme/shop")).unwrap();
+        assert_eq!(shop.to_string(), "github.com/acme/shop");
+        assert!(account_api(&profile, &shop).await.is_err());
+        crate::tracker::testing::connect(&profile, shop.clone(), "releaser");
+        for own in [
+            None,
+            Some(("alice", "github.com")),
+            Some(("alice", "ghe.example")),
+        ] {
+            profile.config.github = own.map(|(user, host)| GithubAuth::Gh {
+                user: user.into(),
+                host: host.into(),
+            });
+            let api = account_api(&profile, &shop).await.unwrap();
+            assert_eq!(api.account().unwrap().user, "releaser");
+        }
+        let other = repository(&profile, Some("github.com/acme/other")).unwrap();
+        let error = account_api(&profile, &other).await.err().unwrap();
+        assert!(error.to_string().contains("signed in to ghe.example"));
+    }
+
+    /// The id of a repository allowed once stays protected without a permission or its name.
+    #[tokio::test]
+    async fn a_renamed_protected_repository_stays_protected_after_its_permission_went() {
+        use crate::repo_lessons::{By, release_auto::Change};
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let asked = async |slug: &str, id: u64| {
+            let name = slug.to_owned();
+            let github = Fake::new(
+                |query, _| panic!("unexpected {query}"),
+                move |_, _| {
+                    json!({ "id": id, "full_name": name,
+                        "permissions": { "admin": true, "maintain": true } })
+                },
+            );
+            let gate = Gate::find(&profile, "github.com", slug).unwrap();
+            let answer = gate.confirm(&github, slug).await;
+            (answer.map_err(|e| e.to_string()), github.calls().len())
+        };
+        assert_eq!(asked("acme/shop", 8).await, (Ok(()), 0));
+
+        let linked = Repo {
+            name: "app".into(),
+            slug: "mcbelton/proofkin".into(),
+            host: "github.com".into(),
+            branch: "main".into(),
+            path: home.path().join("app"),
+        };
+        let by = By {
+            name: "owner".into(),
+            id: "id".into(),
+        };
+        let role = Role {
+            id: 7,
+            repo: linked.slug.clone(),
+            allowed: true,
+        };
+        let on = Change {
+            enabled: Some(true),
+            allow_protected: Some(true),
+            ..Default::default()
+        };
+        on.save_with(Some(&role), &profile, &linked, &by, "test")
+            .unwrap();
+        let off = Change {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        off.save(&profile, &linked, &by, "test").unwrap();
+
+        let (refused, calls) = asked("acme/renamed", 7).await;
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("acme/renamed are protected"), "{refused}");
+        assert_eq!(calls, 1);
+        assert_eq!(asked("acme/shop", 8).await, (Ok(()), 1));
     }
 
     #[tokio::test]

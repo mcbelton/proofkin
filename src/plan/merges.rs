@@ -4164,13 +4164,28 @@ impl BatchLead {
         // Building its branch and starting CI on it hold this agent busy (#1800); waiting for
         // its CI doesn't.
         let building = self.agent.run_section().await;
-        let build = creds.build_batch(slug, &branch, &base_head, &heads);
-        let head = match self.unless_stopped(build).await?? {
-            BatchBuild::Built(head) => head,
+        // The owner may take a release back at any of these reads and writes.
+        let may_write = || {
+            batch
+                .members
+                .iter()
+                .try_for_each(|member| self.permitted(member))
+        };
+        let build = creds.build_batch(slug, &branch, &base_head, &heads, &may_write);
+        let head = match self.unless_stopped(build).await? {
+            Ok(BatchBuild::Built(head)) => head,
             // It conflicts with the base or those before it: its own turn finds which. A
             // train's first goes alone too, so the same train isn't built again behind it while
             // its CI runs; once ready, its merge checks it against the base as it is then.
-            BatchBuild::Conflict(index) => return Ok(alone(&batch.members[index])),
+            Ok(BatchBuild::Conflict(index)) => return Ok(alone(&batch.members[index])),
+            Err(error) => {
+                let refused = batch.members.iter().find(|m| self.permitted(m).is_err());
+                let Some(member) = refused else {
+                    return Err(error);
+                };
+                eprintln!("#{} of {slug} goes alone: {error:#}", member.number);
+                return Ok(alone(member));
+            }
         };
         // On GitHub, the branch's push started CI; on Azure Repos, the boss queues it (#1894).
         let start = creds.start_batch_ci(slug, &base, &branch, &head);
@@ -6155,6 +6170,8 @@ mod tests {
         branches: HashMap<String, String>,
         conflict: Option<usize>,
         protected_on: Option<String>,
+        /// Runs once the batch's branch is made, before the pull requests are merged into it.
+        on_build: Option<Box<dyn Fn() + Send + Sync>>,
         made: std::sync::Mutex<HashMap<u64, String>>,
         asked: std::sync::Mutex<Vec<String>>,
     }
@@ -6379,12 +6396,18 @@ mod tests {
             _branch: &str,
             base_head: &str,
             heads: &[(u64, &str)],
+            may_write: &crate::pulls::MayWrite<'_>,
         ) -> Result<BatchBuild> {
+            may_write()?;
             let heads: Vec<String> = heads
                 .iter()
                 .map(|(number, head)| format!("#{number} at {head}"))
                 .collect();
             self.ask(format!("build on {base_head}: {}", heads.join(", ")));
+            if let Some(on_build) = &self.on_build {
+                on_build();
+            }
+            may_write()?;
             Ok(match self.conflict {
                 Some(index) => BatchBuild::Conflict(index),
                 None => BatchBuild::Built("t1".into()),
@@ -6645,9 +6668,9 @@ mod tests {
     }
 
     /// #4742: a release's bump (#9) merges in a batch only while its owner allows the release,
-    /// looked at before the batch is built and again right before the merge. Refused, it goes
-    /// alone from then on, so the same batch isn't made and tested again and again, and the
-    /// others merge. A pull request that bumps no release merges either way.
+    /// looked at before the batch is built, while it is and again right before the merge.
+    /// Refused, it goes alone from then on, so the same batch isn't made and tested again and
+    /// again, and the others merge. A pull request that bumps no release merges either way.
     #[tokio::test]
     async fn a_batch_with_a_protected_releases_bump_merges_only_while_its_owner_allows_it() {
         use crate::repo_lessons::release_flow::tests::{protected_bump, turn_off};
@@ -6656,6 +6679,7 @@ mod tests {
         for (bump, off, merged) in [
             (true, "", &both[..]),
             (true, "before", &both[..0]),
+            (true, "building", &both[..0]),
             (true, "passed", &both[..1]),
             (false, "before", &both[..]),
         ] {
@@ -6671,12 +6695,16 @@ mod tests {
             if off == "before" {
                 turn_off(&profile, &repo);
             }
-            let host = TrainHost::new(&["m1"], &[("p2p/a", "a1")]);
+            let mut host = TrainHost::new(&["m1"], &[("p2p/a", "a1")]);
+            if off == "building" {
+                let (profile, repo) = (profile.clone(), repo.clone());
+                host.on_build = Some(Box::new(move || turn_off(&profile, &repo)));
+            }
             let lead = lead_of(&agent, &profile, &path, train.clone());
             let mut section = None;
             let joins = async {
-                // Refused before the train is built: CI never runs on it.
-                if bump && off == "before" {
+                // Refused before the train is built, or while it is: CI never runs on it.
+                if bump && ["before", "building"].contains(&off) {
                     return;
                 }
                 once_passed(&path, &host).await;
@@ -6694,14 +6722,17 @@ mod tests {
             if !refused {
                 continue;
             }
-            let built = host.asked().iter().any(|asked| asked.starts_with("build"));
-            assert_eq!(built, off == "passed", "{case}");
+            let asked = host.asked();
+            let built = asked.iter().any(|asked| asked.starts_with("build"));
+            assert_eq!(built, off != "before", "{case}");
+            let tested = asked.iter().any(|asked| asked.starts_with("CI"));
+            assert_eq!(tested, off == "passed", "{case}");
             merge_queue::end_batch(&path, &train, &end).unwrap();
             let turn = merge_queue::turn(&path, "r1", "b", 4).unwrap().1;
-            let waits = if off == "before" {
-                Turn::Wait
-            } else {
+            let waits = if off == "passed" {
                 Turn::Alone
+            } else {
+                Turn::Wait
             };
             assert_eq!(turn, waits, "{case}");
         }

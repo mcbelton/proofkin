@@ -8,9 +8,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{By, Store, audit_repo};
 use crate::Profile;
+use crate::audit::AuditLog;
+use crate::evidence::sha256_hex;
 use crate::github::Repo;
 use crate::profile::MODEL_SHELL_VAR;
-use crate::release_publish::{Gate, Role, is_protected, role_for};
+use crate::release_publish::{Gate, Role, is_known, is_protected, remember, role_for};
 use crate::schedule::When;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +83,50 @@ impl Permission {
     }
 }
 
+/// What the audit log says when a permission is taken back.
+const REFUSED: &str = "refused again";
+
+/// How each audit entry about a permission begins.
+fn audited(p: &Permission, did: &str) -> String {
+    format!(
+        "releases of the protected repository {} ({} repository {}) {did}",
+        p.repo, p.host, p.id
+    )
+}
+
+/// Says in the audit log that `permission` is in use when no entry there says who gave it: it
+/// was written into the profile's file, not allowed as [`Change`] does.
+pub(crate) fn audit_use(profile: &Profile, repo: &Repo, permission: &Permission) -> Result<()> {
+    let about = serde_json::to_string(permission)?;
+    let last = AuditLog::last_about(&profile.audit_path(), &sha256_hex(about.as_bytes()))
+        .context("reading the audit log for who allowed these releases")?;
+    let taken_back = audited(permission, REFUSED);
+    if last.is_some_and(|entry| !entry.origin.unwrap_or_default().starts_with(&taken_back)) {
+        return Ok(());
+    }
+    let by = By {
+        name: profile.name.clone(),
+        id: profile.identity()?.public().to_string(),
+    };
+    let did = format!(
+        "are in use, although this log doesn't say that anyone allowed them: the profile's file \
+         names {}",
+        permission.by
+    );
+    audit_repo(profile, repo, &by, &about, audited(permission, &did));
+    Ok(())
+}
+
+/// Refuses what only this boss's owner may do, in a shell or a check of a model.
+pub(crate) fn owners_own(what: &str) -> Result<()> {
+    ensure!(
+        std::env::var_os(MODEL_SHELL_VAR).is_none(),
+        "only this boss's owner may {what}, not a model's shell or a check: run this command \
+         yourself in a terminal"
+    );
+    Ok(())
+}
+
 /// The settings as the command and the web UI show them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Shown {
@@ -149,11 +195,12 @@ fn check_host(repo: &Repo) -> Result<()> {
 }
 
 /// Whether `role` lets its owner lift the refusal of `repo`, by the name and id GitHub returned.
-fn check_role(repo: &Repo, role: &Role, kept: Option<&Permission>) -> Result<()> {
+/// Its flow reads and writes by the linked name, so an old name or an alias isn't enough.
+fn check_role(profile: &Profile, repo: &Repo, role: &Role) -> Result<()> {
     ensure!(
         is_protected(&repo.slug)
             || is_protected(&role.repo)
-            || kept.is_some_and(|p| p.covers(&repo.host, role.id)),
+            || is_known(profile, &repo.host, role.id)?,
         "{} isn't a protected repository: turn its automatic releases on without allowing that",
         role.repo
     );
@@ -161,6 +208,13 @@ fn check_role(repo: &Repo, role: &Role, kept: Option<&Permission>) -> Result<()>
         role.allowed,
         "the GitHub account this profile uses for {} has neither the admin nor the maintain \
          role there",
+        role.repo
+    );
+    ensure!(
+        role.repo.eq_ignore_ascii_case(&repo.slug),
+        "GitHub's name for {} is {} now, and the automatic releases need the repository linked \
+         under it: link {1} (proofkin repo link), then allow its releases there",
+        repo.slug,
         role.repo
     );
     Ok(())
@@ -182,14 +236,10 @@ impl Change {
             return Ok(None);
         }
         self.check_lift()?;
-        ensure!(
-            std::env::var_os(MODEL_SHELL_VAR).is_none(),
-            "only this boss's owner may allow releases of a protected repository, not a model's \
-             shell or a check: run this command yourself in a terminal"
-        );
+        owners_own("allow releases of a protected repository")?;
         check_host(repo)?;
         let role = role_for(profile, repo).await?;
-        check_role(repo, &role, Permission::read(profile, repo)?.as_ref())?;
+        check_role(profile, repo, &role)?;
         Ok(Some(role))
     }
 
@@ -238,7 +288,8 @@ impl Change {
                 let revoked = self.enabled == Some(false) || self.allow_protected == Some(false);
                 let protected = is_protected(&repo.slug) || had.is_some();
                 if let Some(role) = role {
-                    check_role(repo, role, had.as_ref())?;
+                    check_role(profile, repo, role)?;
+                    remember(profile, &repo.host, role)?;
                 } else if self.enabled == Some(true)
                     && protected
                     && (revoked || had.is_none() || !store.release_auto.enabled)
@@ -301,23 +352,11 @@ impl Change {
             },
         )??;
         if let Some((had, now)) = permission {
-            let did = if now.is_some() {
-                "allowed"
-            } else {
-                "refused again"
-            };
+            let did = if now.is_some() { "allowed" } else { REFUSED };
             if let Some(p) = now.or(had) {
-                audit_repo(
-                    profile,
-                    repo,
-                    by,
-                    &serde_json::to_string(&p)?,
-                    format!(
-                        "releases of the protected repository {} ({} repository {}) {did} by {} \
-                         from {from}",
-                        p.repo, p.host, p.id, by.name
-                    ),
-                );
+                let did = format!("{did} by {} from {from}", by.name);
+                let about = serde_json::to_string(&p)?;
+                audit_repo(profile, repo, by, &about, audited(&p, &did));
             }
         }
         if changed {
@@ -343,7 +382,6 @@ impl Change {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audit::AuditLog;
 
     fn linked(slug: &str) -> Repo {
         Repo {
@@ -463,33 +501,67 @@ mod tests {
         let lift = |repo: &Repo, role: &Role, by: &str| {
             change(Some(true), Some(true)).save_with(Some(role), &p, repo, &owner(by), "test")
         };
-        // An alias is protected by the name GitHub returns, and stays so by the id kept.
+        // Its flow could never start under an alias, so it has to be linked by its name.
         let alias = linked("acme/alias");
-        lift(&alias, &role(42, "mcbelton/proofkin"), "ada").unwrap();
-        let kept = Permission::read(&p, &alias).unwrap().unwrap();
-        assert!(Shown::read(&p, &alias).unwrap().protected);
+        let error = lift(&alias, &role(42, "mcbelton/proofkin"), "ada").unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("link mcbelton/proofkin"), "{error}");
+        assert!(!Settings::read(&p, &alias).unwrap().enabled);
+
+        let real = linked("mcbelton/proofkin");
+        lift(&real, &role(42, "mcbelton/proofkin"), "ada").unwrap();
+        let kept = Permission::read(&p, &real).unwrap().unwrap();
         assert!(kept.covers("GitHub.com", 42));
         assert!(!kept.covers("github.com", 43) && !kept.covers("ghe.example", 42));
-        // Renamed, it is allowed again under its new name.
-        lift(&alias, &role(42, "acme/renamed"), "bo").unwrap();
-        let renamed = Permission::read(&p, &alias).unwrap().unwrap();
-        assert_eq!((renamed.id, renamed.repo.as_str()), (42, "acme/renamed"));
-        assert_eq!(renamed.by, "bo");
-        // Another repository that took the name doesn't inherit it.
-        let error = lift(&alias, &role(43, "acme/alias"), "bo").unwrap_err();
+        // Renamed and linked again, it is still protected by its id, and allowed anew.
+        let renamed = linked("acme/renamed");
+        assert_eq!(Permission::read(&p, &renamed).unwrap(), None);
+        lift(&renamed, &role(42, "acme/renamed"), "bo").unwrap();
+        let new = Permission::read(&p, &renamed).unwrap().unwrap();
+        assert_eq!((new.id, new.repo.as_str()), (42, "acme/renamed"));
+        assert_eq!(new.by, "bo");
+        // Another repository that took the name isn't it.
+        let error = lift(&renamed, &role(43, "acme/renamed"), "bo").unwrap_err();
         assert!(error.to_string().contains("isn't a protected"), "{error}");
-        lift(&alias, &role(43, "mcbelton/proofkin"), "bo").unwrap();
-        let new = Permission::read(&p, &alias).unwrap().unwrap();
-        assert_eq!((new.id, new.by.as_str()), (43, "bo"));
 
-        let mut other = alias.clone();
+        let mut other = real.clone();
         other.host = "ghe.example".into();
         assert_eq!(Permission::read(&p, &other).unwrap(), None);
-        assert!(lift(&other, &role(43, "mcbelton/proofkin"), "bo").is_err());
-        assert_eq!(
-            Permission::read(&p, &linked("mcbelton/proofkin")).unwrap(),
-            None
-        );
+        assert!(lift(&other, &role(42, "mcbelton/proofkin"), "bo").is_err());
+    }
+
+    /// One written into the profile's file instead of given is seen in the audit log, once.
+    #[test]
+    fn using_a_permission_the_audit_log_has_no_entry_for_writes_one() {
+        let root = tempfile::tempdir().unwrap();
+        let p = Profile::open_in(root.path(), "boss").unwrap();
+        let repo = linked("mcbelton/proofkin");
+        let github = role(42, "mcbelton/proofkin");
+        change(Some(true), Some(true))
+            .save_with(Some(&github), &p, &repo, &owner("ada"), "test")
+            .unwrap();
+        let given = Permission::read(&p, &repo).unwrap().unwrap();
+        let seen = || {
+            let log = origins(&p);
+            let unknown = "doesn't say that anyone allowed them: the profile's file names ada";
+            log.iter().filter(|line| line.contains(unknown)).count()
+        };
+        audit_use(&p, &repo, &given).unwrap();
+        assert_eq!(seen(), 0);
+
+        let written = Permission {
+            at_ms: given.at_ms + 1,
+            ..given.clone()
+        };
+        for _ in 0..2 {
+            audit_use(&p, &repo, &written).unwrap();
+            assert_eq!(seen(), 1);
+        }
+        // One taken back and then put back into the file is no longer the owner's.
+        let off = change(Some(false), None);
+        off.save(&p, &repo, &owner("ada"), "test").unwrap();
+        audit_use(&p, &repo, &given).unwrap();
+        assert_eq!(seen(), 2);
     }
 
     #[test]

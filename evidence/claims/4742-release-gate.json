@@ -3,7 +3,7 @@
     {
       "id": "RELEASE-GATE-REFUSES-4742",
       "area": "evidence",
-      "claim": "Without its owner's permission, every way to release a protected repository refuses with \"releases of mcbelton/proofkin are protected\" and writes nothing: the automatic flow, its bump's plan before its pull request opens and before it merges, alone or in a batch, a run that resumes that plan from the command line or the web UI, proofkin release publish, and a lead's release_publish even once a person approved it. The bump's folder and the repository its pull request goes to must both be allowed.",
+      "claim": "Without its owner's permission, every way to release a protected repository refuses with \"releases of mcbelton/proofkin are protected\" and writes nothing: the automatic flow, its bump's plan before its pull request opens and before it merges, alone or in a batch, a run that resumes that plan from the command line or the web UI, proofkin release publish, and a lead's release_publish even once a person approved it. The bump's folder and the repository its pull request goes to must both be allowed, and a folder that isn't linked on the boss is refused.",
       "tests": [
         "lib::repo_lessons::release_flow::protected_repositories_cannot_be_enabled_or_resume_release_writes",
         "lib::repo_lessons::release_flow::a_protected_releases_bump_may_go_on_only_while_its_owner_allows_it",

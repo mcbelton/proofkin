@@ -80,7 +80,8 @@ async fn base_lock(profile: &crate::Profile, repo: &Repo, base: &str) -> Result<
 
 /// Whether the run of a release's bump may still open or merge its pull request (#4742), asked
 /// right before each: about this boss's own link of the bump's `folder`, whatever its peer says
-/// the folder is, and about `target`, the host and repository the write goes to.
+/// the folder is, and about `target`, the host and repository the write goes to. A folder that
+/// isn't linked here is refused, whatever the target.
 pub(super) fn permitted(
     profile: &crate::Profile,
     folder: Option<&str>,
@@ -88,7 +89,8 @@ pub(super) fn permitted(
 ) -> Result<()> {
     let repos = crate::github::RepoStore::load(&profile.repos_path())?;
     let linked = folder
-        .and_then(|name| repos.get(name).ok())
+        .map(|name| repos.get(name))
+        .transpose()?
         .map(|repo| (repo.host.as_str(), repo.slug.as_str()));
     ensure!(
         linked.or(target).is_some(),
@@ -744,18 +746,18 @@ index 3456789..4567890 100644
         for (folder, target) in [(Some("app"), None), (None, own), (Some("app"), own)] {
             ask(folder, target).unwrap();
         }
-        let why = ask(Some("elsewhere"), None).unwrap_err().to_string();
+        let why = ask(None, None).unwrap_err().to_string();
         assert!(why.contains("isn't known"), "{why}");
+        for target in [None, own, other] {
+            let why = ask(Some("elsewhere"), target).unwrap_err().to_string();
+            assert!(why.contains("no linked repository 'elsewhere'"), "{why}");
+        }
         turn_off(&profile, &repo);
-        for (folder, target) in [
-            (Some("app"), None),
-            (Some("app"), other),
-            (Some("elsewhere"), own),
-        ] {
+        for (folder, target) in [(Some("app"), None), (Some("app"), other), (None, own)] {
             let why = ask(folder, target).unwrap_err().to_string();
             assert!(why.contains("mcbelton/proofkin are protected"), "{why}");
         }
-        ask(Some("elsewhere"), other).unwrap();
+        ask(None, other).unwrap();
     }
 
     /// #4742: whatever repository its peer says the folder is, a release's bump opens its pull

@@ -41,6 +41,8 @@ struct Fake {
     restart_due: bool,
     /// The repository, instead of example/app.
     slug: Option<&'static str>,
+    /// The name and the GraphQL id GitHub answers with for the linked name.
+    resolved: Option<(&'static str, &'static str)>,
     /// What GitHub answers of a protected one, instead of [`role`]'s maintainer.
     role: Option<fn(&Fake) -> Value>,
     /// The owner turns the releases off during this call.
@@ -56,7 +58,8 @@ impl Api for Fake {
         assert_eq!(vars["name"], name);
         let repo = if query.contains("query ReleaseRepo") {
             self.calls.lock().unwrap().push("trigger".into());
-            json!({"nameWithOwner":slug, "defaultBranchRef":{"name":"main"},
+            let (name, id) = self.resolved.unwrap_or((slug, "R_other"));
+            json!({"id":id, "nameWithOwner":name, "defaultBranchRef":{"name":"main"},
                 "latestRelease":{"tagName":"v1.2.3","tagCommit":{
                     "oid":"old","committedDate":"2026-01-01T00:00:00Z"}}})
         } else if query.contains("query ReleaseTarget") {
@@ -1074,6 +1077,7 @@ async fn only_the_selected_trigger_starts_a_bump_and_disabled_repositories_do_no
         ordinary: true,
         ..Default::default()
     };
+    let gate = Gate::of(&p, &repo).unwrap();
     for (trigger, github, starts) in [
         (Trigger::After(2.try_into().unwrap()), &fake, false),
         (Trigger::After(1.try_into().unwrap()), &ordinary, true),
@@ -1083,15 +1087,15 @@ async fn only_the_selected_trigger_starts_a_bump_and_disabled_repositories_do_no
         (Trigger::Urgent, &fake, true),
     ] {
         let mut state = State::waiting_for_trigger();
-        state.trigger(github, &repo, &trigger).await.unwrap();
+        state.trigger(github, &gate, &repo, &trigger).await.unwrap();
         assert_eq!(state.stage == Stage::Bump, starts, "{trigger:?}");
     }
     let mut state = State::waiting_for_trigger();
     let schedule = Trigger::Schedule("every 2h".into());
-    state.trigger(&fake, &repo, &schedule).await.unwrap();
+    state.trigger(&fake, &gate, &repo, &schedule).await.unwrap();
     assert_eq!(state.stage, Stage::Trigger);
     state.scheduled_from_ms -= 7_201_000;
-    state.trigger(&fake, &repo, &schedule).await.unwrap();
+    state.trigger(&fake, &gate, &repo, &schedule).await.unwrap();
     assert_eq!(state.stage, Stage::Bump);
     assert!(
         state
@@ -1371,7 +1375,36 @@ async fn a_renamed_repository_or_another_under_its_name_does_not_inherit_the_per
             );
             assert_eq!(fake.called(write), 0);
         }
+        // Its bump goes no further either, its plan's pull request included.
+        for (stage, step) in [(Stage::Bump, "draft"), (Stage::Merge, "pulls/17")] {
+            let (_root, p, repo) = protected_fixture();
+            let mut fake = protected_fake();
+            reach(&p, &repo, &fake, stage).await;
+            fake.role = Some(answer);
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            let why = may_bump(&p, &repo.host, PROTECTED).unwrap_err().to_string();
+            assert!(why.contains("not with the repository and name"), "{why}");
+            assert_eq!((held(&p), fake.called(step)), (why, 0));
+            // GitHub not answering changes nothing; its right answer lets it go on.
+            fake.role = Some(|_| json!({}));
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            assert!(may_bump(&p, &repo.host, PROTECTED).is_err());
+            fake.role = None;
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            assert!(held(&p).is_empty());
+            may_bump(&p, &repo.host, PROTECTED).unwrap();
+            assert_eq!(fake.called(step), 1);
+        }
     }
+
+    let (_root, p, repo) = protected_bump().await;
+    let fake = Fake {
+        role: Some(|_| json!({})),
+        ..protected_fake()
+    };
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert!(held(&p).contains("couldn't check the GitHub account's role"));
+    may_bump(&p, &repo.host, PROTECTED).unwrap();
 }
 
 #[tokio::test]
@@ -1381,6 +1414,48 @@ async fn a_protected_releases_bump_may_go_on_only_while_its_owner_allows_it() {
     turn_off(&p, &repo);
     let why = may_bump(&p, &repo.host, PROTECTED).unwrap_err().to_string();
     assert!(why.contains("the release stopped"), "{why}");
+}
+
+/// Known by its id, also on a boss that never allowed it.
+#[tokio::test]
+async fn the_protected_repository_under_another_name_starts_no_bump() {
+    use crate::release_publish::{PROTECTED_ID, PROTECTED_NODE};
+
+    const RENAMED: &str = "acme/renamed";
+    for (slug, name, why) in [
+        ("acme/alias", PROTECTED, "repository changed"),
+        (RENAMED, RENAMED, "releases of acme/renamed are protected"),
+    ] {
+        let (_root, p, repo) = linked(slug);
+        switch(&p, &repo, true);
+        let fake = Fake {
+            slug: Some(slug),
+            resolved: Some((name, PROTECTED_NODE)),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            assert!(held(&p).contains(why), "{}", held(&p));
+        }
+        assert_eq!(fake.called("draft"), 0);
+        if slug != RENAMED {
+            continue;
+        }
+        // Its owner can allow it under its new name.
+        let role = Role {
+            id: PROTECTED_ID,
+            repo: RENAMED.into(),
+            allowed: true,
+        };
+        let on = Change {
+            enabled: Some(true),
+            allow_protected: Some(true),
+            ..Default::default()
+        };
+        on.save_with(Some(&role), &p, &repo, &owner(), "test")
+            .unwrap();
+        reach(&p, &repo, &fake, Stage::Bump).await;
+    }
 }
 
 /// Nothing a peer sends and nothing a plan says carries the permission: it is read from the

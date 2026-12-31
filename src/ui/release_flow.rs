@@ -62,6 +62,22 @@ pub(super) async fn permission_owner(
     Err((StatusCode::FORBIDDEN, Json(json!({ "error": error }))))
 }
 
+/// Who the audit log names for turning automatic releases off, which anyone signed in may. It
+/// names whom it can and refuses no one.
+pub(super) async fn asker_name(s: &AppState, caller: Option<Caller>) -> String {
+    let Some(caller) = caller else {
+        return "the agent's link".to_owned();
+    };
+    let local = caller.local;
+    match OwnerAsker::identify(s, local, Some(caller)).await {
+        Ok(OwnerAsker::Owner { .. }) if local => factory::owner(s),
+        Ok(OwnerAsker::Owner { by } | OwnerAsker::Peer(by)) => by,
+        Ok(OwnerAsker::LinkSession) => "a link's session".to_owned(),
+        Ok(OwnerAsker::StandIn) => "the stand-in".to_owned(),
+        Err(_) => "a session that couldn't be identified".to_owned(),
+    }
+}
+
 struct Hands(AppState);
 
 #[async_trait::async_trait]

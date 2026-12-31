@@ -417,12 +417,14 @@ function profilesWordRefusal(words) {
   return null;
 }
 
-/** Whether a command (in lower case) allows releases of a protected repository (#4742), as
- * allows_protected_release in src/llm/policy.rs finds it. */
+/** Whether a command (in lower case) names the program and allows releases of a protected
+ * repository (#4742), as allows_protected_release in src/llm/policy.rs finds it. */
 function allowsProtectedRelease(lower) {
   const said = lower.replace(/['"`^\\]/g, "");
   const words = said.split(/[\s;|&()<>,={}]+/);
-  return said.includes("allow-protected") && words.includes("release") && words.includes("auto");
+  const program = (name) => words.some((word) => word.replace(/\.exe$/, "").endsWith(name));
+  return said.includes("allow-protected") && words.includes("release") && words.includes("auto")
+    && (program("proofkin") || (program("cargo") && words.includes("run")));
 }
 
 /** Best-effort scan of a shell command (same rules as Workspace::check_command); not a sandbox. */

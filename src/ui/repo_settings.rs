@@ -47,8 +47,11 @@ pub(super) async fn change_release_auto(
     body: Result<Json<release_auto::Change>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<release_auto::Shown>, ApiError> {
     let Json(change) = body.map_err(|e| bad_request(e.body_text()))?;
+    let caller = caller.map(|Extension(c)| c);
     let owner = if change.allow_protected.is_some() {
-        super::release_flow::permission_owner(&s, caller.map(|Extension(c)| c)).await?
+        super::release_flow::permission_owner(&s, caller).await?
+    } else if change.enabled == Some(false) {
+        super::release_flow::asker_name(&s, caller).await
     } else {
         factory::owner(&s)
     };

@@ -127,27 +127,35 @@ box turns both off.
 **In the web API:** send `{"enabled": true, "allow_protected": true}` to the `PUT` route
 [above](#turning-it-on).
 
-**Only you can allow it:** at a terminal, or from your own signed-in web session, on this
-computer or with your own GitHub account. The agent's bare link and another person's session
-get a 403, and the command refuses in the shell of a model or of a check that Proofkin runs.
-[Trust](trust.md#releasing-a-protected-repository) says what else can't.
+**Only you can allow it through Proofkin:** at a terminal, or from your own signed-in web
+session, on this computer or with your own GitHub account. The agent's bare link and another
+person's session get a 403. The command, and `release publish` of a protected repository, refuse
+in the shell of a model or of a check that Proofkin runs. Code that runs unsandboxed as your
+user, such as a step's checks, a local MCP server or another agent, isn't kept out:
+[Trust](trust.md#releasing-a-protected-repository) says why, and what to do about it.
 
 - **What is kept.** The permission is kept in the profile for the id GitHub gives the
-  repository, and its host. Another repository never gets it by taking the name, and an old
-  name or alias of a protected repository is still protected. The settings show an alias as
-  `protected` only once it is allowed, because showing them doesn't ask GitHub. After the
-  repository is renamed, allow it again under its new name.
+  repository, its host and its name. Another repository never gets it by taking the name. An
+  old name or alias of a protected repository can't be allowed: link the repository by the name
+  GitHub gives it. After it is renamed, link it by its new name (`proofkin repo link`) and allow
+  it there. Every boss knows `mcbelton/proofkin` by its GitHub id, so it stays protected under
+  any name. The boss also keeps the id of each repository it allowed once, which stays protected
+  in the same way, also after you turn its releases off. The settings don't show an alias or a
+  new name as `protected`, because showing them doesn't ask GitHub: its release holds before the
+  bump starts instead.
 - **Who allowed it.** The form, `proofkin release auto` and the web API's `protected_allowed`,
   `protected_by` and `protected_at` (Unix time in milliseconds) show whether it is allowed,
   who allowed it and when. Allowing it and removing it go in the
-  [audit log](commands.md#audit-log). It isn't in the settings history, so restoring earlier
+  [audit log](commands.md#audit-log), with who did, and so does the first use of a permission
+  that the log has no entry for. It isn't in the settings history, so restoring earlier
   settings never brings it back.
 - **Checked before each write.** The boss reads the permission again before each write of a
-  release: opening and merging the bump, tagging, publishing and deploying. A resumed bump
-  plan is checked too. Right before each tag and each publication it also asks GitHub again
-  for the repository's id and name, and for the account's role. If the account lost its role
-  before the tag, the release waits and looks again by itself. If a check refuses at a later
-  stage, fix the cause, then turn the releases off and allow them again.
+  release: opening and merging the bump, alone or in a batch, tagging, publishing and
+  deploying. A resumed bump plan is checked too, and its sign-offs are always yours. Each time
+  the boss looks at a bump under way, and right before each tag and each publication, it also
+  asks GitHub again for the repository's id and name, and for the account's role. If the account
+  lost its role before the tag, the release waits and looks again by itself. If a check refuses
+  at a later stage, fix the cause, then turn the releases off and allow them again.
 - **Turning it off.** `proofkin release auto off`, the form, or `"allow_protected": false`
   removes the permission and turns the flow off at once. Turning it on again needs a new
   confirmation. A running release stops before its next write, and

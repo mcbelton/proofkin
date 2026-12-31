@@ -1,4 +1,5 @@
 use super::*;
+use proofkin::release_publish::Role;
 use proofkin::repo_lessons::By;
 use proofkin::repo_lessons::release_auto::{Change, Shown, Trigger};
 
@@ -190,6 +191,29 @@ fn confirm_protected(
     Ok(())
 }
 
+/// The role `read` answers, once `confirm` took it and `read` still answers the same: the
+/// account may lose it, or the repository its name, while the owner types.
+async fn confirm_role(
+    read: impl AsyncFn() -> Result<Option<Role>>,
+    confirm: impl FnOnce(&Role) -> Result<()>,
+) -> Result<Option<Role>> {
+    let Some(role) = read().await? else {
+        return Ok(None);
+    };
+    confirm(&role)?;
+    let now = read()
+        .await
+        .context("nothing was changed: GitHub was asked again after you confirmed")?;
+    if now.as_ref() != Some(&role) {
+        bail!(
+            "nothing was changed: what GitHub says of {} changed while you confirmed. Run this \
+             command again",
+            role.repo
+        );
+    }
+    Ok(now)
+}
+
 async fn auto(args: AutoArgs) -> Result<()> {
     let change = Change {
         enabled: match args.setting {
@@ -219,8 +243,7 @@ async fn auto(args: AutoArgs) -> Result<()> {
             name: profile.name.clone(),
             id: profile.identity()?.public().to_string(),
         };
-        let role = change.role(&profile, &repo).await?;
-        if let Some(role) = &role {
+        let typed = |role: &Role| {
             let stdin = std::io::stdin();
             let terminal = stdin.is_terminal() && std::io::stderr().is_terminal();
             confirm_protected(
@@ -228,8 +251,9 @@ async fn auto(args: AutoArgs) -> Result<()> {
                 terminal,
                 &mut stdin.lock(),
                 &mut std::io::stderr(),
-            )?;
-        }
+            )
+        };
+        let role = confirm_role(async || change.role(&profile, &repo).await, typed).await?;
         change.save_with(role.as_ref(), &profile, &repo, &by, "the command line")?;
     }
     let shown = Shown::read(&profile, &repo)?;
@@ -290,5 +314,44 @@ mod tests {
         let (refused, question) = asked(false, "acme/shop\n");
         assert!(refused.unwrap_err().contains("no terminal"));
         assert_eq!(question, "");
+    }
+
+    #[tokio::test]
+    async fn a_role_that_changed_while_its_owner_confirmed_allows_nothing() {
+        use std::cell::Cell;
+
+        let role = |id: u64, repo: &str| Role {
+            id,
+            repo: repo.into(),
+            allowed: true,
+        };
+        let first = role(42, "acme/shop");
+        for (after, kept) in [
+            (Ok(first.clone()), true),
+            (Ok(role(43, "acme/shop")), false),
+            (Ok(role(42, "acme/renamed")), false),
+            (Err("the account has no such role"), false),
+        ] {
+            let confirmed = Cell::new(false);
+            let read = async || {
+                if !confirmed.get() {
+                    return Ok(Some(first.clone()));
+                }
+                after.clone().map(Some).map_err(anyhow::Error::msg)
+            };
+            let answer = confirm_role(read, |asked| {
+                assert_eq!(asked, &first);
+                confirmed.set(true);
+                Ok(())
+            });
+            match answer.await {
+                Ok(role) => assert!(kept && role.as_ref() == Some(&first)),
+                Err(error) => {
+                    assert!(!kept && error.to_string().contains("nothing was changed"))
+                }
+            }
+        }
+        let refused = confirm_role(async || Ok(Some(first.clone())), |_| bail!("not typed")).await;
+        assert_eq!(refused.unwrap_err().to_string(), "not typed");
     }
 }

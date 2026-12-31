@@ -142,9 +142,16 @@ assert.match(write("Write", { file_path: ".mcp.json" }), /could run code/);
 assert.match(write("Bash", { command: "whoami" }), /not allowed with workspace-write/);
 assert.equal(toolRefusal(ws, "full", "Bash", { command: "cargo test" }), null);
 assert.equal(toolRefusal(ws, "full", "Bash", { command: "npm test 2>&1 > /dev/null" }), null);
-assert.equal(toolRefusal(ws, "full", "Bash", { command: "git grep -n allow-protected src" }), null);
+for (const ok of [
+  "git grep -n allow-protected src",
+  'rg -n "release auto on --allow-protected" docs',
+  'git commit -m "docs: explain release auto on --allow-protected"',
+]) {
+  assert.equal(toolRefusal(ws, "full", "Bash", { command: ok }), null, ok);
+}
 for (const bad of [
   "proofkin release auto on --repo app --allow-protected",
+  "target\\debug\\proofkin.exe release auto on --allow-protected",
   'script -c "cargo run -- release auto on --allow-protected" /dev/null',
   `PROOFKIN Release 'auto' on --allow"-prot"ected`,
   "proofkin rel^ease auto on --allow`-protected",
