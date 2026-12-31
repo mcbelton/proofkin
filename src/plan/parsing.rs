@@ -799,7 +799,7 @@ pub(super) const TODO_CLAIM: &str = "What must be true at the end";
 const STEP_OPTIONS: &[&str] = &[
     "verify", "force", "attempts", "claims", "claim", "apply", "context", "skill", "skills", "mcp",
     "save", "agent", "levels", "timeout", "issue", "workiq", "model", "effort", "pin", "os",
-    "access",
+    "access", "expect",
 ];
 
 /// How plan text is written, for a model that writes a plan (see [`crate::plan_draft`]):
@@ -978,6 +978,12 @@ loops pass on Windows`), but not a system only mentioned (`the test that fails o
 whatever access you have there (read tools, no shell, no writes), and only a member whose \
 release does that runs it. Only on a step a model runs, and not with `verify=`, `attempts=`, \
 `apply=`, `base=` or `mcp=`.
+- `expect=pattern`: what its model's whole answer must match, else the step fails and is not \
+tried again: one word of plain text without spaces, letter case ignored, where `*` stands for \
+any text, line breaks included. A word anywhere in the answer is `expect=*word*`. Only on a \
+step a model runs, at most one. Say in what to do which words to answer with. (Any step a \
+model runs also fails when its answer's last line starts with `NOT DONE:`; its model is told \
+so, and what to do needn't say it.)
 
 Other kinds of step:
 - `id after x approve @person [claims=ID] [changes=N] [delegate=off] what to approve`: a sign-off: that \
@@ -986,7 +992,7 @@ person (`@me`: you) approves the work so far before the steps after it go on. `c
 makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets you have \
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
-`save=`, `workiq=`, `agent=`, `model=`, `effort=`, `context=max|default` or `os=`, and isn't for a squad.
+`save=`, `workiq=`, `agent=`, `model=`, `effort=`, `context=max|default`, `os=` or `expect=`, and isn't for a squad.
 - `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [approvers=auto|ask|people|none] [labels=a,b] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
@@ -1016,12 +1022,12 @@ Of the other options it takes only `timeout=` and `issue=`, and no `using`.
 - `id team @lead:folder [levels=N] what to do`: hands the task to that lead, whose own team \
 does it, in a folder that takes team steps. `levels=N` (1 to 3): how many levels down it \
 may go. It has no `verify=`, `attempts=`, `apply=`, `base=`, `mcp=`, `agent=`, `model=`, \
-`effort=`, `context=max|default` or `os=`.
+`effort=`, `context=max|default`, `os=` or `expect=`.
 - `id [after x] @workiq [agent=id] [save=topic] question`: asks Microsoft 365 through Work \
 IQ (it must be signed in), with the results of the steps it runs after; `agent=` names a \
 Work IQ agent. Its answer is context for the steps after it, never proof: it has no folder, \
 `approve`, `team`, `claims=`, `verify=`, `attempts=`, `base=`, `mcp=`, `skill=`, `context=`, \
-`workiq=`, `model=`, `effort=` or `os=`.
+`workiq=`, `model=`, `effort=`, `os=` or `expect=`.
 - `id after ok @workiq apply=STEP`: makes the Microsoft 365 changes step STEP's result \
 proposes, with your account, once you signed them off: it runs after STEP through your own \
 sign-off (`ok after STEP approve @me Make these changes?`), the profile must allow changes, \
@@ -1173,6 +1179,32 @@ pub(crate) fn step_text_at(line: &str) -> Option<usize> {
         .collect();
     let at = starts.len().checked_sub(words)?;
     (words > 0).then(|| starts[at])
+}
+
+/// `text`, a plan's, without its steps' `expect=` options (#4569): an older parser would take
+/// one as the start of the step's task. What the steps are told stays as it is.
+pub(crate) fn without_expect(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    let mut at = 0;
+    while at < lines.len() {
+        let line = lines[at];
+        let step = parse_step(line, "x").is_ok();
+        if step {
+            let (options, task) = line.split_at(step_text_at(line).unwrap_or(line.len()));
+            let kept: String = options
+                .split_inclusive(char::is_whitespace)
+                .filter(|word| !word.starts_with("expect="))
+                .collect();
+            out[at] = format!("{kept}{task}").trim_end().to_owned();
+        }
+        at = if step || line.trim_start().starts_with("about:") {
+            continuation_after(&lines, at).1
+        } else {
+            at + 1
+        };
+    }
+    out.join("\n")
 }
 
 fn parse_step(line: &str, continuation: &str) -> Result<Step> {
@@ -1337,6 +1369,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let mut pin = Pin::default();
     let mut os: Vec<String> = Vec::new();
     let mut read_only = false;
+    let mut expect: Option<String> = None;
     let mut once = std::collections::HashSet::new();
     loop {
         match words.peek().copied() {
@@ -1372,6 +1405,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "move-after"
                         | "pin"
                         | "access"
+                        | "expect"
                 ) && !once.insert(key)
                 {
                     bail!("{key}= is given twice; a step has one");
@@ -1411,6 +1445,14 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                             );
                         }
                         read_only = true;
+                    }
+                    "expect" => {
+                        if value.is_empty() {
+                            bail!(
+                                "expect= needs a pattern the step's answer must match: one word without spaces, where * stands for any text, e.g. expect=*done*"
+                            );
+                        }
+                        expect = Some(value.to_owned());
                     }
                     "delegate" => {
                         if !approve && !pr {
@@ -1821,6 +1863,23 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
             );
         }
     }
+    // What the model's answer must match (#4569): only a model answers in its own words.
+    if expect.is_some() {
+        let kind = if approve {
+            Some("is a person's sign-off")
+        } else if pr {
+            Some("opens a pull request with the work before it")
+        } else if team {
+            Some("is a team step: its lead's team plan says who runs what")
+        } else if target == Target::Workiq {
+            Some("is answered by Work IQ")
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            bail!("expect= is for steps a model runs; step '{id}' {kind}");
+        }
+    }
     let step = Step {
         id,
         after,
@@ -1868,6 +1927,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         pin,
         os,
         read_only,
+        expect,
     };
     if let Some(why) = step.workiq_refusal() {
         bail!("{why}");
@@ -3551,6 +3611,74 @@ p after a pr @bob:app {option}"
             assert!(err.contains(why), "{text}: {err}");
         }
     }
+
+    /// Issue #4569: `expect=` is the pattern a model step's answer must match, given once and
+    /// never empty; every other kind of step refuses it by name.
+    #[test]
+    fn expect_is_a_pattern_given_once_on_steps_a_model_runs() {
+        let step = &Plan::parse("sync #devs:app expect=*done* timeout=30m Sync, then say done")
+            .unwrap()
+            .steps[0];
+        assert_eq!(step.expect.as_deref(), Some("*done*"));
+        assert_eq!(step.prompt, "Sync, then say done");
+        // The pattern is the whole word after the first '=', whatever it holds.
+        let step = &Plan::parse("sync @w1:app expect=a=b?[c] Sync")
+            .unwrap()
+            .steps[0];
+        assert_eq!(step.expect.as_deref(), Some("a=b?[c]"));
+        for (text, why) in [
+            ("sync @w1:app expect= Sync", "expect= needs a pattern"),
+            (
+                "sync @w1:app expect=a expect=b Sync",
+                "expect= is given twice; a step has one",
+            ),
+            (
+                "ok approve @me expect=*done* Check it",
+                "expect= is for steps a model runs; step 'ok' is a person's sign-off",
+            ),
+            (
+                "lead team @w1:app expect=*done* Do it",
+                "expect= is for steps a model runs; step 'lead' is a team step",
+            ),
+            (
+                "ask @workiq expect=*done* What changed?",
+                "expect= is for steps a model runs; step 'ask' is answered by Work IQ",
+            ),
+            (
+                "a @w1:app Do it\nb after a pr @w1:app expect=*done* Open it",
+                "expect= is for steps a model runs; step 'b' opens a pull request",
+            ),
+            (
+                "up online @w1 expect=*done*",
+                "unexpected \"expect=*done*\"",
+            ),
+        ] {
+            let err = format!("{:#}", Plan::parse(text).unwrap_err());
+            assert!(err.contains(why), "{text}: {err}");
+        }
+    }
+
+    /// Issue #4569: a plan's text for an older release has no `expect=` options, and is
+    /// otherwise as it was.
+    #[test]
+    fn without_expect_leaves_out_the_option_and_nothing_a_step_is_told() {
+        let text = "// expect=a in a comment\nabout: What expect=b is\n  one @w1:app expect=b Do\n\
+                    a @w1:app expect=*done* timeout=30m Say expect=c\n  two @w1:app expect=d Do\n\
+                    b after a @w1:app timeout=30m expect=*\n  Do it";
+        let older = without_expect(text);
+        assert_eq!(
+            older,
+            "// expect=a in a comment\nabout: What expect=b is\n  one @w1:app expect=b Do\n\
+             a @w1:app timeout=30m Say expect=c\n  two @w1:app expect=d Do\n\
+             b after a @w1:app timeout=30m\n  Do it"
+        );
+        let mut plan = Plan::parse(text).unwrap();
+        for step in &mut plan.steps {
+            assert!(step.expect.take().is_some());
+        }
+        assert_eq!(Plan::parse(&older).unwrap(), plan);
+    }
+
     /// (`keywords`), option keys, header lines (`key:`) and targets that are neither a
     /// peer nor a squad.
     struct ParserWords {

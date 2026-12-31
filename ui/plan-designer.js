@@ -1036,6 +1036,16 @@ const planDesigner = (() => {
         (v) => change(d, "attempts", setOption(d.opts.getText(), s.id, "attempts", v === "1" ? null : v)),
         "How many times the model tries while its checks fail, each told what failed"));
     }
+    if (planText.takesOption(s, "expect")) {
+      const expect = html("input", { type: "text", class: "mono", spellcheck: "false", autocomplete: "off", placeholder: "Any answer" });
+      expect.value = planText.valuesOf(s, "expect")[0] ?? "";
+      expect.addEventListener("change", () => {
+        const value = expect.value.trim();
+        change(d, "expect", /\s/.test(value) ? { error: "The pattern has no spaces" }
+          : setOption(d.opts.getText(), s.id, "expect", value || null), expect);
+      });
+      fields.push(field(d, "expect", "Expected answer", expect, "The pattern its answer must match, or the step fails"));
+    }
     if (planText.takesOption(s, "timeout")) {
       fields.push(selectField(d, "timeout", "Timeout", TIMEOUTS, planText.valuesOf(s, "timeout")[0] ?? "",
         (v) => change(d, "timeout", setOption(d.opts.getText(), s.id, "timeout", v || null)),

@@ -1,0 +1,79 @@
+{
+  "claims": [
+    {
+      "id": "STEP-ANSWER-CONFLICT-RUN",
+      "area": "plans",
+      "claim": "A step is judged on its model's answer on the task, not on that of a run that only resolved the conflicts a repository update brought, unless that run ends with NOT DONE:. A step made again from its kept work isn't held to its expect=, and a NOT DONE: still fails it (#4569).",
+      "tests": [
+        "agents::a_step_is_judged_on_the_answer_from_before_its_conflicts_were_resolved",
+        "lib::plan::answers::a_step_made_again_from_kept_work_isnt_held_to_what_it_expects_but_may_say_not_done"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-NOT-DONE-ENDS-ATTEMPTS",
+      "area": "plans",
+      "claim": "A worker whose model ends its answer with NOT DONE: runs no check and no other attempt of the step, also when the model changed nothing and a later step builds on its work, and the step fails with the model's reason. A task that isn't told of that line is tried again as before (#4569).",
+      "tests": [
+        "agents::a_step_whose_model_says_not_done_gets_no_other_attempt_and_fails_with_its_reason"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-REASON-SHOWN",
+      "area": "plans",
+      "claim": "The plan graph and the timeline show the model's reason for a step its own answer failed, not a check that failed too (#4569).",
+      "tests": [
+        "lib::ui::plan_view::a_step_its_answer_failed_shows_the_models_reason_not_its_failed_check"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-FAILS-CLAIMED-RUN",
+      "area": "plans",
+      "claim": "A step its own answer failed fails its run, though the run's other steps prove every claim (#4569).",
+      "tests": [
+        "lib::runs::a_step_its_answer_failed_fails_a_run_whose_claims_are_proven"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-STOPPED-CHECK",
+      "area": "plans",
+      "claim": "A step whose check stopped for a reason of its machine is still judged on the answer its model had given: one that fails the step fails it at once, and no other machine tries it (#4569).",
+      "tests": [
+        "agents::an_answer_that_fails_its_step_is_judged_though_its_check_stopped",
+        "lib::plan::answers::only_a_model_step_whose_model_answered_is_judged"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-OLDER-PEER",
+      "area": "plans",
+      "claim": "The answer of a worker that doesn't say where its model's answer is, is its last attempt, by the lines that number them. When they don't agree with the attempts its signed record counts, a step with expect= fails saying that it can't be checked and to upgrade the worker (#4569).",
+      "tests": [
+        "lib::plan::answers::an_older_peers_last_attempt_alone_is_held_to_what_the_step_expects"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-OWN-WORDS",
+      "area": "plans",
+      "claim": "A worker marks where its model's own words end before it adds the files the run changed, and the boss judges all of them: an answer that ends in a list like that one isn't cut there (#4569).",
+      "tests": [
+        "agents::a_steps_answer_fails_it_at_once_and_its_peer_never_hears_what_it_expects",
+        "lib::plan::answers::an_answer_its_peer_marked_is_judged_whole_whatever_it_looks_like"
+      ]
+    },
+    {
+      "id": "STEP-ANSWER-LESSONS-WAIT",
+      "area": "plans",
+      "claim": "A worker's memory learns from a plan step only once the boss takes the step's answer: one that fails the step teaches nothing, though its checks passed (#4569).",
+      "tests": [
+        "agents::a_workers_memory_learns_only_from_the_answers_its_plan_takes"
+      ]
+    },
+    {
+      "id": "SCHEDULE-PAST-RUNS-CORRECTED",
+      "area": "plans",
+      "claim": "Past scheduled runs that an older release called passed are corrected once from their saved records: one without claims is unverified, and one whose record is gone is unknown (#4569).",
+      "tests": [
+        "lib::schedule::past_runs_an_older_release_called_passed_are_corrected_from_their_records_once"
+      ]
+    }
+  ]
+}

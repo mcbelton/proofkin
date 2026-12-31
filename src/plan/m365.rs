@@ -249,6 +249,7 @@ pub(super) fn ask_workiq(
             model_refused: None,
             quota_refused: false,
             timing: Vec::new(),
+            answer: None,
         })
     }
 }
@@ -402,6 +403,7 @@ pub(super) fn apply_changes(
             model_refused: None,
             quota_refused: false,
             timing: Vec::new(),
+            answer: None,
         })
     }
 }
@@ -480,6 +482,7 @@ mod tests {
             model: None,
             note: None,
             machine_stop: None,
+            judged: None,
         };
         assert_eq!(result_labels(&failed), list(&["Confidential"]));
         assert_eq!(result_labels(&StepState::failed(None, "x".into())), None);
