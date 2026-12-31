@@ -846,8 +846,9 @@ What a digital worker is, and what it does:
     `agent.log`. A worker started independently without a terminal keeps running if its
     standard input closes.
   - **Stopping it has limits** ([#4663](https://github.com/mcbelton/proofkin/issues/4663)).
-    It gets 10 s to quit, then its process is ended, which gets 5 s, and its profile's lock
-    another 5 s to be free. What a stop gave up on is in the feed or in its error. If the
+    It gets 10 s to quit, then its process (after an upgrade, the one that replaced it) is
+    ended, which gets 5 s, and its profile's lock another 5 s to be free. What a stop gave up
+    on is in the feed or in its error, and a command says it on standard error. If the
     process or the lock outlasts its limit, the worker can't start again until they are gone,
     so two copies never run on one profile, and the error says why. **Offline** still waits
     for the worker's running steps, however long they take. After them it has 60 s to stop,

@@ -1109,6 +1109,17 @@ pub struct Host {
     pub ready_wait: Duration,
 }
 
+impl Host {
+    /// Stops worker `name`. What its stop gave up on is said in the agent's feed, and on
+    /// standard error too: from the command line, nothing reads the feed.
+    pub(super) async fn stop_worker(&self, name: &str) {
+        if let Err(why) = self.supervisor.stop(name).await {
+            eprintln!("{why:#}");
+            self.agent.report_worker_control(true, format!("{why:#}"));
+        }
+    }
+}
+
 /// Runs the canary of agent `name`'s deployment on worker `worker` (or goes on with the one
 /// that didn't end), whose record says it is in its canary: the release's smoke cases on the
 /// worker, started first if it doesn't run. Then it takes work; or, if a case failed, it goes
@@ -1346,10 +1357,8 @@ async fn decide_canary(
     // Off the async threads: the shared folders may be locked a while.
     let (updated, settled) =
         tokio::task::spawn_blocking(move || settle_canary(&owner, &agent, &on, canary)).await??;
-    if settled == Settled::Stop
-        && let Err(why) = host.supervisor.stop(worker).await
-    {
-        host.agent.report_worker_control(true, format!("{why:#}"));
+    if settled == Settled::Stop {
+        host.stop_worker(worker).await;
     }
     if !passed {
         let _ = host.agent.alert(format!(

@@ -4976,6 +4976,100 @@ setInterval(() => existsSync(holding) || process.exit(), 50);
     );
 }
 
+/// A process that a worker started, and that keeps the worker's output open, doesn't keep what
+/// reads it once the worker has failed: that would add up with each start again, and write to
+/// the next run's log. What the worker said last is still in what its owner is told.
+#[tokio::test]
+async fn a_worker_that_failed_lets_go_of_its_output_though_a_process_it_started_keeps_it_open() {
+    let bin = tempfile::tempdir().unwrap();
+    // The process writes to the worker's output until nothing reads it, then says so here.
+    let released = bin.path().join("released");
+    std::fs::write(
+        bin.path().join("writer.mjs"),
+        r#"import { writeFileSync } from "node:fs";
+process.stdout.on("error", () => {
+  writeFileSync(new URL("released", import.meta.url), "");
+  process.exit();
+});
+setInterval(() => process.stdout.write("late\n"), 50);
+setTimeout(() => process.exit(), 120000);
+"#,
+    )
+    .unwrap();
+    let exe = script(
+        bin.path(),
+        "failing-held",
+        "@start \"\" /b node \"%~dp0writer.mjs\" <nul\r\n@echo its last words\r\n@exit /b 3\r\n",
+        "#!/bin/sh\nnode \"${0%/*}/writer.mjs\" </dev/null &\necho its last words\nexit 3\n",
+    );
+    let once = Duration::from_secs(600);
+    let waits = Waits {
+        restart: Retry {
+            initial: once,
+            max: once,
+            reset_after: once,
+        },
+        ..Waits::default()
+    };
+    let (agent, mut events, supervisor) = supervising("holder", exe, waits).await;
+    let (failed, _) = worker_starting_with(&agent, "failing-held");
+    supervisor.start("failing-held").unwrap();
+    until("the failed worker's output is let go of", || {
+        released.is_file()
+    })
+    .await;
+    let mut said = String::new();
+    until("the worker's end is told", || {
+        let Process::Exited { log, .. } = supervisor.process(&failed) else {
+            return false;
+        };
+        said = log;
+        true
+    })
+    .await;
+    assert!(said.contains("its last words"), "{said}");
+    stop_all(&supervisor, &agent, &mut events).await;
+    shutdown(&agent).await;
+}
+
+/// A worker that upgrades itself starts its replacement and exits: a stop that the replacement
+/// doesn't answer ends the replacement, not only the process that its owner's agent started.
+#[tokio::test]
+async fn a_stop_ends_the_process_that_replaced_a_workers_own() {
+    let bin = tempfile::tempdir().unwrap();
+    // It doesn't read the worker's input, so a stop's request to quit never reaches it.
+    let run = format!("\"{EXE}\" --name upgraded --network local --listen 127.0.0.1:0");
+    let exe = script(
+        bin.path(),
+        "upgrading",
+        &format!("@start \"\" /b {run} <nul\r\n@exit /b 0\r\n"),
+        &format!("#!/bin/sh\n{run} </dev/null &\nexit 0\n"),
+    );
+    let waits = Waits {
+        quit: Duration::from_millis(500),
+        end: Duration::from_secs(30),
+        ..Waits::default()
+    };
+    let (agent, mut events, supervisor) = supervising("upgrader", exe, waits).await;
+    let (upgraded, _) = worker_starting_with(&agent, "upgraded");
+    supervisor.start("upgraded").unwrap();
+    until("the replacement runs the worker", || {
+        upgraded.is_running() && upgraded.instance_process().is_some()
+    })
+    .await;
+    let stopped = supervisor.stop("upgraded").await;
+    assert!(
+        matches!(stopped, Ok(true)) && !upgraded.is_running(),
+        "the replacement still runs: {stopped:?}"
+    );
+    assert!(matches!(
+        supervisor.process(&upgraded),
+        Process::Stopped { .. }
+    ));
+    stop_all(&supervisor, &agent, &mut events).await;
+    shutdown(&agent).await;
+}
+
 /// A worker that stops on its own starts again, after a wait that doubles with each stop
 /// up to the longest, so one that keeps failing doesn't restart in a tight loop; stopping
 /// it ends that.

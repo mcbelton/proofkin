@@ -495,8 +495,8 @@ async fn evaluate(
     let id = setup.evaluation.id.clone();
     let ran = runner.run(setup.evaluation, &setup.share, on_change).await;
     let _ = runner::clean(&store, Some(&profile));
-    if !running && let Err(why) = host.supervisor.stop(&worker).await {
-        host.agent.report_worker_control(true, format!("{why:#}"));
+    if !running {
+        host.stop_worker(&worker).await;
     }
     let evaluation = match ran {
         Ok(e) => e,
