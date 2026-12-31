@@ -128,6 +128,7 @@ mod testing;
 mod upgrade_rounds;
 pub mod waits;
 
+pub(crate) use answers::says_not_done;
 pub(crate) use away::squad_of;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{

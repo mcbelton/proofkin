@@ -145,20 +145,23 @@ pub(crate) fn without_summary(output: &str) -> &str {
 
 /// Runs `task` and, if `access` lets it edit files, appends the workspace changes it
 /// made to its output. Changes by anything else running in the same workspace at
-/// the same time are included too.
-pub async fn track_changes<F>(workspace: &Path, access: Access, task: F) -> Result<String>
+/// the same time are included too. Also returns where the task's own output ends.
+pub async fn track_changes<F>(workspace: &Path, access: Access, task: F) -> Result<(String, usize)>
 where
     F: Future<Output = Result<String>>,
 {
     if access < Access::WorkspaceWrite {
-        return task.await;
+        let output = task.await?;
+        let end = output.len();
+        return Ok((output, end));
     }
     let root = workspace.to_path_buf();
     let before = tokio::task::spawn_blocking(move || Snapshot::take(&root)).await?;
     let output = task.await?;
     let root = workspace.to_path_buf();
     let after = tokio::task::spawn_blocking(move || Snapshot::take(&root)).await?;
-    Ok(output + &summary(&before.diff(&after)))
+    let end = output.len();
+    Ok((output + &summary(&before.diff(&after)), end))
 }
 
 #[cfg(test)]
@@ -175,7 +178,7 @@ mod tests {
         std::fs::write(ws.join("same.txt"), "y").unwrap();
         std::fs::create_dir_all(ws.join("target")).unwrap();
 
-        let out = track_changes(&ws, Access::WorkspaceWrite, async {
+        let (out, end) = track_changes(&ws, Access::WorkspaceWrite, async {
             std::fs::write(ws.join("src/lib.rs"), "changed").unwrap();
             std::fs::write(ws.join("src/new.rs"), "n").unwrap();
             std::fs::remove_file(ws.join("old.txt")).unwrap();
@@ -185,6 +188,7 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(&out[..end], "done");
         assert!(out.starts_with("done\n\n---\n**Files changed in the workspace (3):**"));
         assert!(out.contains("- deleted `old.txt`"));
         assert!(out.contains("- modified `src/lib.rs`"));
@@ -202,11 +206,11 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(out, "answer");
+        assert_eq!(out, ("answer".to_owned(), 6));
         let out = track_changes(&ws, Access::Full, async { Ok("answer".to_owned()) })
             .await
             .unwrap();
-        assert_eq!(out, "answer");
+        assert_eq!(out, ("answer".to_owned(), 6));
     }
 
     #[test]

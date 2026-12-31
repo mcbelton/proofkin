@@ -574,6 +574,8 @@ pub struct Ran {
     pub effort: Option<String>,
     pub context: Option<crate::models::ContextUsed>,
     pub usage: Option<Usage>,
+    /// Where the model's own words end in `output`, if this agent added its own after them.
+    pub answer_end: Option<usize>,
 }
 
 impl Ran {
@@ -584,7 +586,15 @@ impl Ran {
             effort: None,
             context: None,
             usage: None,
+            answer_end: None,
         }
+    }
+
+    /// The model's own words, without what this agent added after them.
+    pub fn answer(&self) -> &str {
+        self.answer_end
+            .and_then(|end| self.output.get(..end))
+            .unwrap_or(&self.output)
     }
 
     /// The run, saying it worked at `effort` (dropped if it isn't a reasoning effort).
@@ -1288,11 +1298,13 @@ impl Executor for SdkExecutor {
             usage = ran.usage;
             Ok(ran.output)
         };
-        let output = changes::track_changes(&ctx.workspace, ctx.access, run).await?;
-        Ok(Ran::new(output, model)
+        let (output, end) = changes::track_changes(&ctx.workspace, ctx.access, run).await?;
+        let mut ran = Ran::new(output, model)
             .with_effort(effort)
             .with_context(crate::models::ContextUsed::with_refused(context, refused))
-            .with_usage(usage))
+            .with_usage(usage);
+        ran.answer_end = Some(end);
+        Ok(ran)
     }
 }
 

@@ -766,7 +766,8 @@ review @alice:app verify=test Check the change:
 | ⚠️ unverified | It rests on a model's word: a step that claims it has neither checks nor a sign-off (even if another step proves it), or no step claims it. The plan check warns about both before the run, and the web UI offers the fix (e.g. **Let review prove C-1**) |
 | ⏳ pending | The run was cancelled before its steps finished |
 
-A run **passes** only if every claim is proven. Runs are saved in the boss's profile under
+A run **passes** only if every claim is proven and no step failed on its model's
+[answer](plans.md#step-answers). Runs are saved in the boss's profile under
 `runs/<id>/`: `run.json`, a Markdown `report.md`, and `<step>.patch` for each commit. A plan
 run also keeps `metrics.json` there as it goes: its [performance
 ledger](#the-run-performance-ledger), which says where its time and premium requests went. It

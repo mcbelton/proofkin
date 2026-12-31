@@ -31,7 +31,7 @@ use crate::worktree::{UNFINISHED, Worktree, branch_part, conflicts_named};
 
 /// What a step's progress says while its last attempt goes on past its model's time limit
 /// (#2490).
-const PAST_LIMIT: &str = "going on past the 1 h limit (once)";
+pub(crate) const PAST_LIMIT: &str = "going on past the 1 h limit (once)";
 
 /// How recently a model stopped at its time limit last did something to count as still at
 /// work (#2490).
@@ -2191,8 +2191,11 @@ Your task:
         let mut fixed_checks = crate::repo_lessons::FixedChecks::default();
         let mut perf_reports = Vec::<crate::perf::PerfReport>::new();
         let (mut reports, mut used) = (Vec::<String>::new(), 0);
-        // Which of the reports is its model's latest answer (#4569).
-        let mut answered = None::<usize>;
+        // Which of the reports holds its model's latest answer on the task, and where in it the
+        // model's own words end (#4569). None once the model's run stopped without one.
+        let mut answered = None::<(usize, usize)>;
+        // The next attempt only removes the conflict markers a repository update's run left.
+        let mut only_markers = false;
         let mut check_comparisons = CheckComparisons::new();
         let mut failed_before = Vec::<String>::new();
         // The last attempt ended because the model's run stopped, not because checks failed.
@@ -2234,6 +2237,7 @@ Your task:
         let mut reporter: Option<ActivityReporter> = None;
         while used < attempts || resolving_update || fallback_progress.is_some() || going_past {
             let resolving = std::mem::take(&mut resolving_update);
+            let only_resolves = std::mem::take(&mut only_markers) || resolving;
             let switching = fallback_progress.take();
             let past = std::mem::take(&mut going_past);
             let silent = silent_before.take();
@@ -2453,6 +2457,7 @@ Your task:
                         }
                         stopped = Some(format!("the model's run stopped: {first}"));
                         reports.push(format!("{route}'s run failed: {why}"));
+                        answered = None;
                         results.clear();
                         break;
                     };
@@ -2572,6 +2577,7 @@ Your task:
                         format!("the model's run stopped: {e:#}")
                     });
                     reports.push(format!("{e:#}"));
+                    answered = None;
                     results.clear();
                     break;
                 }
@@ -2597,11 +2603,21 @@ Your task:
                 effort = None;
                 window_used = None;
             }
+            let said = ran.answer().len();
             model = ran.model.or(model);
             effort = ran.effort.or(effort);
             window_used = ran.context.or(window_used);
             usage = Usage::sum(usage.iter().chain(ran.usage.iter()));
-            answered = (!kept).then_some(reports.len());
+            // Its model says that it couldn't do the work: no attempt or check changes that. Only
+            // for a requester that asked for that line, as an older one would take the step as
+            // done (#4569).
+            let gave_up = !kept
+                && task.prompt.ends_with(crate::plan::NOT_DONE_NOTE)
+                && crate::plan::says_not_done(&ran.output[..said]);
+            // A run that only resolved conflicts leaves the answer on the task as it was.
+            if gave_up || !only_resolves || answered.is_none() {
+                answered = (!kept).then_some((reports.len(), said));
+            }
             reports.push(ran.output);
             if let Some(wt) = &mut worktree {
                 // What the model changed, by any means (its file tools, a shell command, Codex,
@@ -2658,6 +2674,7 @@ Your task:
                             used + 1
                         ));
                         prompt.prompt = crate::evidence::markers_prompt(&current, &named, false);
+                        only_markers = only_resolves;
                         continue;
                     }
                     let mut why = format!("conflict markers are left in {named}");
@@ -2677,6 +2694,21 @@ Your task:
                     let why = with_task_notes(why, &updates);
                     bail!("{why}");
                 }
+            }
+            if gave_up {
+                report(
+                    used,
+                    Observation::AttemptEnded {
+                        reason: AttemptEnd::Finished,
+                    },
+                );
+                // What an earlier attempt's checks said isn't of this work.
+                results.clear();
+                not_affected.clear();
+                perf_reports.clear();
+                break;
+            }
+            if let Some(wt) = &mut worktree {
                 let base = wt.base.clone();
                 if let Some((note, conflicts)) =
                     self.update_task_base(id, task_id, share, wt).await?
@@ -2965,7 +2997,7 @@ Your task:
         if !results.is_empty()
             && results.iter().all(|r| r.passed)
             && !task.kept_work
-            && let Some(memory) = &self.memory
+            && self.memory.is_some()
         {
             use crate::knowledge::union_labels;
             let mut labels = union_labels(&recall.labels, &task.m365);
@@ -2988,24 +3020,26 @@ Your task:
                 output: crate::redact::redact(reports.last().map_or("", String::as_str)).0,
                 labels,
             };
-            // A task that carried another person's knowledge teaches nothing until this
-            // agent's owner lets its memory learn from it (#1551).
-            if !self.hold_lesson(id, task_id, task, &lesson)
-                && let Err(e) = memory.learn(&lesson)
-            {
-                eprintln!("{}: {e:#}", self.name);
+            let others = self.carries_others_knowledge(id, task);
+            if task.prompt.ends_with(crate::plan::NOT_DONE_NOTE) {
+                // Its requester judges the answer first, and says if it takes it (#4569).
+                self.await_acceptance(*id, task_id, others, lesson);
+            } else {
+                self.take_lesson(id, task_id, others, lesson);
             }
         }
         // Each later attempt's report follows a line saying why it was made.
         let mut output = String::new();
-        // Where the answer the task ends on starts, for its requester to judge (#4569).
-        let mut answer_from = None;
+        // The answer on the task and what comes before it, for its requester to judge (#4569).
+        let mut answer = None;
         for (i, part) in reports.iter().enumerate() {
             if i > 0 {
                 output += "\n\n";
             }
-            if stopped.is_none() && answered == Some(i) && i + 1 == reports.len() {
-                answer_from = Some(output.len());
+            if let Some((at, end)) = answered
+                && at == i
+            {
+                answer = Some((output.clone(), part[..end].trim_end().to_owned()));
             }
             output += if i == 0 {
                 part.as_str()
@@ -3013,10 +3047,6 @@ Your task:
                 part.trim_end()
             };
         }
-        let answer = answer_from.map(|at| {
-            let (before, answer) = output.split_at(at);
-            (before.to_owned(), answer.trim_end().to_owned())
-        });
         if let Some(note) = &kept {
             output = format!("{}\n\n{note}", output.trim_end());
         }

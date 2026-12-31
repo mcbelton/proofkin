@@ -86,6 +86,7 @@ pub use peer_upgrade::{
 };
 pub use queues::{PeerQueue, QueuePlace};
 use slots::Slots;
+pub(crate) use tasks::PAST_LIMIT;
 pub use upgrade_holds::{BranchHold, BranchHolds, PinnedWait};
 
 #[cfg(test)]
@@ -1632,6 +1633,8 @@ struct Inner {
     /// Knowledge of other people's that tasks from their agents carried, waiting for its
     /// owner to keep it or not (#1551).
     received: Mutex<knowledge_shares::ReceivedStore>,
+    /// Lessons from plan steps whose bosses haven't taken their answers yet (#4569).
+    unaccepted: Mutex<Vec<knowledge_shares::Unaccepted>>,
     /// When it approved a pull request for a peer: (requester, host/owner/repo, Unix ms),
     /// for the hourly limit.
     approved_at: Mutex<Vec<(String, String, u64)>>,
@@ -1916,6 +1919,7 @@ impl Agent {
             pull_approvals: Mutex::new(BTreeMap::new()),
             knowledge_asks: Mutex::default(),
             received: Mutex::default(),
+            unaccepted: Mutex::default(),
             approved_at: Mutex::new(Vec::new()),
             lead: lead::LeadTurns::default(),
             peer_usage: config.peer_usage,
@@ -2874,6 +2878,25 @@ impl Agent {
         peers
             .get(&peer)
             .is_some_and(|handle| handle.tx.send(said).is_ok())
+    }
+
+    /// Tells the peer that signed `delivered`, a model step's result, that its plan takes the
+    /// answer (#4569): what the peer's memory learns from the step waited for that.
+    pub(crate) fn accept_answer(&self, delivered: &Delivered) {
+        let Some(evidence) = &delivered.evidence else {
+            return;
+        };
+        if !(delivered.ok && delivered.verified) {
+            return;
+        }
+        let Ok(peer) = evidence.signer_id.parse::<EndpointId>() else {
+            return;
+        };
+        if let Some(handle) = self.inner.peers.lock().unwrap().get(&peer) {
+            let _ = handle.tx.send(Message::AnswerAccepted {
+                task_id: evidence.task_id,
+            });
+        }
     }
 
     pub(crate) fn keep_awake(&self) -> Option<&crate::keep_awake::Keeper> {

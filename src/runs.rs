@@ -731,9 +731,10 @@ impl RunRecord {
             .collect()
     }
 
-    /// A run passes when it wasn't cancelled, has claims and every one is proven.
+    /// A run passes when it wasn't cancelled, has claims and every one is proven, and no step
+    /// failed on its own answer: one that proves no claim says so nowhere else (#4569).
     pub fn passed(&self) -> bool {
-        if self.cancelled() {
+        if self.cancelled() || self.steps.iter().any(|s| s.state.failed_on_answer()) {
             return false;
         }
         let results = self.claim_results();
@@ -2002,6 +2003,31 @@ mod tests {
         );
         let run = RunRecord::new("boss", "x", text, &plan, &states, 0);
         assert_eq!(run.claim_results()[0].verdict, Verdict::Unverified);
+    }
+
+    /// Issue #4569: a step its own answer failed fails its run, though the run's claims are
+    /// proven by its other steps.
+    #[test]
+    fn a_step_its_answer_failed_fails_a_run_whose_claims_are_proven() {
+        let text = "claim: C-1 the parser handles empty input\n\
+                    impl @worker:repo verify=test attempts=2 claims=C-1 Fix the parser\n\
+                    sync after impl @worker expect=*synced* Sync the calendars";
+        let plan = Plan::parse(text).unwrap();
+        let key = SecretKey::generate();
+        let run = |sync: StepState| {
+            let proven = done("fixed", Some(task_evidence(&key, "fixed", true)), true);
+            let states = BTreeMap::from([("impl".to_owned(), proven), ("sync".to_owned(), sync)]);
+            RunRecord::new("boss", "x", text, &plan, &states, 0)
+        };
+        let failed = || StepState::failed(Some("worker".into()), "Not done: no access".into());
+        let judged = run(failed().judged_on(Some("NOT DONE: no access".into())));
+        assert_eq!(judged.claim_results()[0].verdict, Verdict::Proven);
+        assert!(!judged.passed());
+        let verdict = judged.verdict_line();
+        assert!(verdict.starts_with("FAIL: 1/1 claims proven"), "{verdict}");
+
+        // One that failed for another reason leaves it to the claims, as before.
+        assert!(run(failed()).passed());
     }
 
     /// Issue #2884: a step whose checks its change didn't affect proves its claim by the signed

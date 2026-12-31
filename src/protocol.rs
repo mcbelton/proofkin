@@ -383,6 +383,11 @@ pub enum Message {
         #[serde(default)]
         rank: Rank,
     },
+    /// The sender's plan takes the model's answer of its task `task_id`, a step told how to say
+    /// that it isn't done (#4569): the worker's memory may learn from it. Older peers ignore it.
+    AnswerAccepted {
+        task_id: u64,
+    },
     /// Ask for the action its card offered. Older peers send no offer number.
     PullRetry {
         task_id: u64,

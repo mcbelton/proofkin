@@ -520,6 +520,30 @@ impl Schedule {
         }
     }
 
+    /// Corrects the runs an older release called passed though they proved nothing, from their
+    /// records in `runs_dir`: one whose record is gone is `unknown`, not passed.
+    fn correct_history(&mut self, runs_dir: &Path) {
+        let last = match self.last_status() {
+            Some("passed" | "unverified") => self.last_run_id.clone(),
+            _ => None,
+        };
+        for run in &mut self.recent_runs {
+            // The last run's own verdict tells what it was (see `correct_last_run`).
+            if run.status != "passed" || last.as_ref() == Some(&run.id) {
+                continue;
+            }
+            let status = match crate::runs::RunRecord::load(runs_dir, &run.id) {
+                Ok(record) if !record.claims.is_empty() => continue,
+                Ok(record) => {
+                    let outcome = Outcome::from_run(&record);
+                    claimless_status(&outcome.verdict, outcome.all_steps_done)
+                }
+                Err(_) => None,
+            };
+            run.status = status.unwrap_or("unknown").into();
+        }
+    }
+
     /// The last run's state: `running`, `passed` (every claim proven), `unverified` (its steps
     /// are done, but its plan has no claims), `failed`, `not-run` (it couldn't start), `missed`
     /// or `cancelled`.
@@ -659,10 +683,23 @@ pub fn upcoming(when: &str, from: &DateTime<Local>, n: usize) -> Result<Vec<Date
         .collect())
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleStore {
     #[serde(default)]
     pub schedules: Vec<Schedule>,
+    /// Whether the past runs of its schedules tell `unverified` from `passed`. Older releases
+    /// didn't, and leave this out: their runs are corrected as they are loaded.
+    #[serde(default)]
+    tells_unverified: bool,
+}
+
+impl Default for ScheduleStore {
+    fn default() -> Self {
+        Self {
+            schedules: Vec::new(),
+            tells_unverified: true,
+        }
+    }
 }
 
 impl ScheduleStore {
@@ -674,9 +711,15 @@ impl ScheduleStore {
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut store: Self =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        // The profile's runs are beside its schedules.
+        let runs_dir = (!store.tells_unverified).then(|| path.with_file_name("runs"));
         for schedule in &mut store.schedules {
             schedule.correct_last_run();
+            if let Some(runs_dir) = &runs_dir {
+                schedule.correct_history(runs_dir);
+            }
         }
+        store.tells_unverified = true;
         Ok(store)
     }
 
@@ -1335,6 +1378,72 @@ mod tests {
             assert_eq!(saved.recent_runs[0].status, expected);
             assert_eq!(saved.recent_runs[1].status, "failed");
         }
+    }
+
+    /// Issue #4569: each past run an older release called passed gets its status from its saved
+    /// record, not only the last one, once: what this release saves isn't corrected again.
+    #[test]
+    fn past_runs_an_older_release_called_passed_are_corrected_from_their_records_once() {
+        use crate::plan::{Plan, StepState};
+        use crate::runs::RunRecord;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedules.json");
+        let runs = dir.path().join("runs");
+        let done = StepState::Done {
+            peer: "worker".into(),
+            output: "ok".into(),
+            evidence: None,
+            verified: false,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+        };
+        let mut old = Schedule::new("smoke", "every 1h", "check @worker Check", "").unwrap();
+        let ran_unix = old.created_unix;
+        for (id, text) in [
+            (
+                "run-claimed",
+                "claim: C-1 it works\none @worker claims=C-1 Check",
+            ),
+            ("run-claimless", "one @worker Check"),
+        ] {
+            let plan = Plan::parse(text).unwrap();
+            let states = [("one".into(), done.clone())].into();
+            let mut run = RunRecord::new("boss", "id", text, &plan, &states, 0);
+            run.id = id.into();
+            run.save(&runs).unwrap();
+            old.remember_run(id.into(), ran_unix, "passed");
+        }
+        old.remember_run("run-gone".into(), ran_unix, "passed");
+        old.remember_run("run-failed".into(), ran_unix, "failed");
+        old.remember_run("run-last".into(), ran_unix, "passed");
+        old.last_run_unix = Some(ran_unix);
+        old.last_result = Some("PASS: 1/1 claims proven, 1/1 steps done".into());
+        old.last_run_id = Some("run-last".into());
+        let store = serde_json::json!({ "schedules": [old] });
+        std::fs::write(&path, store.to_string()).unwrap();
+
+        let statuses = || {
+            let saved = ScheduleStore::load(&path).unwrap().schedules.remove(0);
+            let runs = saved.recent_runs.into_iter();
+            runs.map(|run| (run.id, run.status)).collect::<Vec<_>>()
+        };
+        let expected = [
+            ("run-last", "passed"),
+            ("run-failed", "failed"),
+            ("run-gone", "unknown"),
+            ("run-claimless", "unverified"),
+            ("run-claimed", "passed"),
+        ]
+        .map(|(id, status)| (id.to_owned(), status.to_owned()));
+        assert_eq!(statuses(), expected);
+
+        ScheduleStore::update(&path, |_| Ok(())).unwrap();
+        std::fs::remove_dir_all(&runs).unwrap();
+        assert_eq!(statuses(), expected);
     }
 
     #[test]

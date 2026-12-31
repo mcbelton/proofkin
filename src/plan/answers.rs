@@ -16,7 +16,8 @@ pub(super) const NOT_DONE: &str = "NOT DONE:";
 
 /// `result` of `step` as its model's answer leaves it: one whose answer fails the step is not
 /// ok, with why as its output, and what it sent back, as its peer signed it, comes with it.
-/// `remade`: the step is made again from its kept work.
+/// `remade`: the step is made again from its kept work, so a model that ran only resolved that
+/// work's conflicts: its answer isn't held to `expect=`, but may still say it isn't done.
 pub(super) fn judge(
     step: &Step,
     remade: bool,
@@ -32,44 +33,105 @@ pub(super) fn judge(
     if !step.runs_model() || committed || !answered(&delivered) {
         return (Ok(delivered), None);
     }
-    let Some(why) = failure(step.expect.as_deref(), answer(&delivered)) else {
+    let expect = step.expect.as_deref().filter(|_| !remade);
+    let (said, sure) = answer(&delivered);
+    let why = match expect {
+        Some(pattern) if !sure && not_done(said).is_none() => Some(format!(
+            "Its worker's release doesn't say which part of its output is its model's last \
+             answer, so expect={pattern} can't be checked: upgrade Proofkin on that worker"
+        )),
+        _ => failure(expect, said),
+    };
+    let Some(why) = why else {
         return (Ok(delivered), None);
     };
     delivered.ok = false;
+    // Its checks may have stopped after its model answered: no other machine changes the answer.
+    delivered.stopped = None;
     let output = std::mem::replace(&mut delivered.output, why);
     (Ok(delivered), Some(output))
 }
 
-/// Whether `delivered` holds an answer to judge: its task ran to the end, whatever its checks
-/// said. A result whose evidence isn't its peer's fails for that instead.
+/// Whether `delivered` holds an answer to judge: its model finished, whatever its checks said.
+/// A task that stopped has one only where its peer says so, as its checks stopped then and not
+/// its model. A result whose evidence isn't its peer's fails for that instead.
 fn answered(delivered: &Delivered) -> bool {
     let ran = match &delivered.evidence {
         Some(evidence) => delivered.verified && evidence.kind == EvidenceKind::Task,
         None => delivered.ok,
     };
-    ran && !delivered.refused && delivered.stopped.is_none() && delivered.model_refused.is_none()
+    let finished = delivered.stopped.is_none() || delivered.answer.is_some();
+    ran && finished && !delivered.refused && delivered.model_refused.is_none()
 }
 
-/// What the model of `delivered` answered, without what its peer wrote around it: where its
-/// peer says it is, else, from an older peer, all of the output before its summary.
-fn answer(delivered: &Delivered) -> &str {
-    let said = delivered
-        .answer
-        .clone()
-        .and_then(|at| delivered.output.get(at))
-        .unwrap_or_else(|| crate::factory::runner::answer_of(&delivered.output));
-    crate::llm::changes::without_summary(said).trim()
+/// What the model of `delivered` answered, without what its peer wrote around it, and whether
+/// that is sure to be its last answer only: where its peer says it is, else as
+/// [`last_attempt`] finds it.
+fn answer(delivered: &Delivered) -> (&str, bool) {
+    let at = delivered.answer.clone();
+    match at.and_then(|at| delivered.output.get(at)) {
+        Some(said) => (said, true),
+        None => last_attempt(delivered),
+    }
+}
+
+/// The last attempt's part of what an older peer sent back, which doesn't say where its model's
+/// answer is, and whether it is sure to be that. Each attempt after the first follows a line
+/// that numbers it: they must be as many as its signed record says, in order, as a model may
+/// write such a line too.
+fn last_attempt(delivered: &Delivered) -> (&str, bool) {
+    let all = crate::factory::runner::answer_of(&delivered.output);
+    let all = crate::llm::changes::without_summary(all);
+    // Before a fallback's answer comes why the first model's run failed, unmarked.
+    let (attempts, fell_back) = delivered
+        .evidence
+        .as_ref()
+        .map_or((1, false), |e| (e.attempts.max(1), e.fallback.is_some()));
+    let (mut said, mut at, mut in_order) = (all, 1, true);
+    for (start, gap) in all.match_indices("\n\n") {
+        let rest = &all[start + gap.len()..];
+        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+        let Some((number, past)) = attempt_line(line) else {
+            continue;
+        };
+        in_order &= number == if past { at } else { at + 1 };
+        at = number;
+        said = after;
+    }
+    if in_order && at == attempts && !fell_back {
+        (said, true)
+    } else {
+        (all, false)
+    }
+}
+
+/// The attempt that `line` of a worker's output says comes next, and whether it is the same
+/// one going on past its model's time limit; none for any other line.
+fn attempt_line(line: &str) -> Option<(u32, bool)> {
+    let (number, rest) = line.strip_prefix("Attempt ")?.split_once(" of ")?;
+    let (of, why) = rest.split_once(", ")?;
+    of.parse::<u32>().ok()?;
+    let past = why.starts_with(crate::agent::PAST_LIMIT);
+    (past || why.starts_with("after ")).then_some((number.parse().ok()?, past))
+}
+
+/// Why the model of `answer` couldn't do its work, if the last line says so.
+fn not_done(answer: &str) -> Option<&str> {
+    let last = answer.trim().lines().next_back()?;
+    last.trim_start().strip_prefix(NOT_DONE)
+}
+
+/// Whether `answer`, a model's own words, says that it couldn't do its work: its worker then
+/// tries no further.
+pub(crate) fn says_not_done(answer: &str) -> bool {
+    not_done(answer).is_some()
 }
 
 /// Why `answer` fails a step whose `expect=` is `expect`, if it does. It holds the model's own
 /// words, so it is redacted.
 fn failure(expect: Option<&str>, answer: &str) -> Option<String> {
     let answer = answer.trim();
-    let said = if let Some(why) = answer
-        .lines()
-        .next_back()
-        .and_then(|last| last.trim_start().strip_prefix(NOT_DONE))
-    {
+    let said = if let Some(why) = not_done(answer) {
         match crate::redact::redact(why.trim()).0 {
             why if why.is_empty() => "Not done: its model didn't say why".to_owned(),
             why => format!("Not done: {}", cut_text(&why, MAX_DEP_CHARS)),
@@ -293,6 +355,59 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_its_peer_marked_is_judged_whole_whatever_it_looks_like() {
+        let answer = "NOT DONE: at first.\n\n---\n**Files changed in the workspace (1):**\n\
+                      - added `synced.txt`";
+        let delivered = Delivered {
+            ok: true,
+            output: format!("{answer}\n\n---\n**Model** `m`\n"),
+            answer: Some(0..answer.len()),
+            ..Delivered::default()
+        };
+        for line in ["Sync it", "expect=*synced.txt* Sync it"] {
+            let step = step(&format!("sync @w1:app {line}"));
+            assert_eq!(judge(&step, false, Ok(delivered.clone())).1, None, "{line}");
+        }
+    }
+
+    #[test]
+    fn an_older_peers_last_attempt_alone_is_held_to_what_the_step_expects() {
+        let key = iroh::SecretKey::generate().public();
+        let judged = |pattern: &str, attempts: u32, output: &str| {
+            let mut evidence = Evidence::new(EvidenceKind::Task, "w1", key, key, 1);
+            evidence.attempts = attempts;
+            let delivered = Delivered {
+                evidence: Some(evidence),
+                verified: true,
+                ..older(output)
+            };
+            let step = step(&format!("sync @w1:app expect={pattern} Sync it"));
+            let (result, judged) = judge(&step, false, Ok(delivered));
+            judged.map(|_| result.unwrap().output)
+        };
+        let two = "All synced\n\nAttempt 2 of 2, after these checks failed: test\n\nIt is away";
+        let why = judged("*synced*", 2, two).unwrap();
+        assert!(why.ends_with("Its answer:\n\nIt is away"), "{why}");
+        assert_eq!(judged("it*away", 2, two), None);
+        let past = format!(
+            "Stopped\n\nAttempt 1 of 1, {}, after its limit\n\nSynced",
+            crate::agent::PAST_LIMIT
+        );
+        assert_eq!(judged("synced", 1, &past), None);
+
+        // More or fewer attempts than its signed record says: which answer is the last isn't
+        // sure, so none matches, but its last line still says that it isn't done.
+        for (attempts, output) in [(1, two), (3, two), (2, "All synced")] {
+            let why = judged("*", attempts, output).unwrap();
+            assert!(why.contains("can't be checked: upgrade Proofkin"), "{why}");
+        }
+        assert_eq!(
+            judged("*", 3, "Away\nNOT DONE: no access").as_deref(),
+            Some("Not done: no access")
+        );
+    }
+
+    #[test]
     fn only_a_model_step_whose_model_answered_is_judged() {
         let not_done = || older("NOT DONE: no access");
         let model = step("sync @w1:app expect=synced Sync it");
@@ -326,7 +441,18 @@ mod tests {
             stopped: Some("w1 stopped before it finished the task".to_owned()),
             ..checks_failed.clone()
         };
-        unjudged(&model, false, stopped);
+        unjudged(&model, false, stopped.clone());
+        // Only its checks stopped, as its peer says where its answer is: one that did its work
+        // still goes on elsewhere, and one that didn't goes nowhere.
+        let answered = |answer: &str| Delivered {
+            output: answer.to_owned(),
+            answer: Some(0..answer.len()),
+            ..stopped.clone()
+        };
+        unjudged(&model, false, answered("Synced"));
+        let (result, judged) = judge(&model, false, Ok(answered("It is away")));
+        assert!(judged.is_some());
+        assert_eq!(result.unwrap().stopped, None);
         // One whose checks failed too says why itself.
         let (result, judged) = judge(&model, false, Ok(checks_failed));
         assert!(judged.is_some());
@@ -336,5 +462,18 @@ mod tests {
         let kept = older(KEPT_WORK_COMMITTED);
         unjudged(&model, true, kept.clone());
         assert!(judge(&model, false, Ok(kept)).1.is_some());
+    }
+
+    #[test]
+    fn a_step_made_again_from_kept_work_isnt_held_to_what_it_expects_but_may_say_not_done() {
+        let step = step("fix @w1:app expect=*parser-fixed* Fix the parser");
+        let resolved = older("Resolved the conflict in src/a.rs");
+        let (result, judged) = judge(&step, true, Ok(resolved.clone()));
+        assert_eq!((result.unwrap(), judged), (resolved.clone(), None));
+        assert!(judge(&step, false, Ok(resolved)).1.is_some());
+
+        let (result, judged) = judge(&step, true, Ok(older("NOT DONE: both sides moved it")));
+        assert!(judged.is_some());
+        assert_eq!(result.unwrap().output, "Not done: both sides moved it");
     }
 }

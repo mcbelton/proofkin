@@ -4441,7 +4441,13 @@ pub(crate) async fn run_plan_reporting(
                 let (result, judged) = match plan.steps.iter().find(|step| step.id == id) {
                     Some(step) => {
                         let remade = holder_waits.remakes.work(&id).is_some();
-                        answers::judge(step, remade, result)
+                        let (result, judged) = answers::judge(step, remade, result);
+                        if step.runs_model()
+                            && let Ok(delivered) = &result
+                        {
+                            agent.accept_answer(delivered);
+                        }
+                        (result, judged)
                     }
                     None => (result, None),
                 };

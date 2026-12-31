@@ -647,12 +647,13 @@ fn wait_kind(progress: &Progress) -> Option<&'static str> {
 
 /// Why a step that ended as `state` failed, in a line, if it failed: what stopped it, its pull
 /// request closed without being merged (`pull_request`: it is a pull request step), the
-/// checks that failed, or else the first line of its error.
+/// checks that failed unless its own answer failed it, or else the first line of its error.
 fn failure(state: &StepState, pull_request: bool) -> Option<String> {
     let StepState::Failed {
         error,
         evidence,
         machine_stop,
+        judged,
         ..
     } = state
     else {
@@ -669,8 +670,10 @@ fn failure(state: &StepState, pull_request: bool) -> Option<String> {
     {
         return Some(outcome);
     }
+    // Its answer failed it, whatever its checks said (#4569): its error says why.
     let failed: Vec<&str> = evidence
         .iter()
+        .filter(|_| judged.is_none())
         .flat_map(|e| &e.checks)
         .filter(|check| !check.passed)
         .map(|check| check.name.as_str())
@@ -1463,6 +1466,24 @@ mod tests {
             serde_json::to_value(&signoff.card).unwrap()["waits"],
             json!([{ "kind": "approval", "since_ms": 2000, "until_ms": 7000 }])
         );
+    }
+
+    /// #4569: a step its own answer failed says its model's reason, though a check failed too.
+    #[test]
+    fn a_step_its_answer_failed_shows_the_models_reason_not_its_failed_check() {
+        let id = iroh::SecretKey::generate().public();
+        let mut signed = Evidence::new(EvidenceKind::Task, "w1", id, id, 1);
+        signed.checks = vec![check("test", false, 500)];
+        let mut failed =
+            StepState::failed(Some("w1".into()), "Not done: no access to the feed".into());
+        if let StepState::Failed { evidence, .. } = &mut failed {
+            *evidence = Some(signed);
+        }
+        let shown = failure(&failed, false);
+        assert_eq!(shown.as_deref(), Some("check test failed"));
+        let judged = failed.judged_on(Some("NOT DONE: no access to the feed".into()));
+        let shown = failure(&judged, false);
+        assert_eq!(shown.as_deref(), Some("Not done: no access to the feed"));
     }
 
     /// A step's card keeps what the boss said when it sent the step where it runs (#1943): a

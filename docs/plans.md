@@ -1430,6 +1430,11 @@ claim or reaches a later step, and fails the step in two cases (#4569):
 - **It doesn't match the step's `expect=`.** The step fails with the pattern and the model's
   answer, secrets redacted and cut at 8,000 characters. An empty answer never matches.
 
+When the repository moves on while a step works and its model runs again only to resolve the
+conflicts, the answer from before that run counts, unless that run itself ends with
+`NOT DONE:`. A step whose branch a resumed run makes again from its kept work isn't held to
+its `expect=`, as its model only resolves conflicts, but a `NOT DONE:` still fails it.
+
 ```text
 sync @alice:notes expect=*synced* Sync the two calendars, then say "synced" and what changed
 report after sync @alice:notes Write what changed to today's note
@@ -1454,14 +1459,23 @@ The step's card says why it failed, and the run fails with it. A step that fails
 isn't tried again by itself: it gets no further attempt, no stronger model and no other peer,
 the steps after it are skipped, and the boss doesn't resume the run on its own
 ([what the boss resumes](troubleshooting.md#when-the-boss-resumes-on-its-own)).
+On a `NOT DONE:`, the worker stops there and doesn't run the step's checks. A check that stops
+for a reason of its machine, such as a full disk, doesn't save an answer that fails the step.
+The run fails with the step even when its other steps prove every claim. What the step's worker
+would learn from it into its [memory](accounts-and-profiles.md#digital-workers) waits until
+the boss takes the answer, and is dropped when it doesn't.
 **Resume…** still runs it again when you ask. The reason and the answer are the model's
 words, so they stay off GitHub and Azure Boards wherever the step's answer would.
 
-**Older peers.** The worker never learns the pattern: it gets only the step's task, so
-`expect=` works with workers on any release, and the boss reads the answer itself. A worker
-from before this release doesn't say where its model's answer ends, so a note it adds after
-the answer can hide a last line `NOT DONE:`; upgrade it, or use `expect=`. The record of a
-team's plan leaves `expect=` out, for older releases that would read it as part of the task.
+**Older peers.** The worker never learns the pattern: it gets only the step's task, and the
+boss reads the answer itself. A worker from before this release doesn't say where its model's
+answer is, so the boss takes its last attempt, by the lines that number the attempts. When
+those don't agree with the attempts its signed record counts, or another model took over, the
+step fails with `can't be checked: upgrade Proofkin on that worker` rather than being held to
+an earlier attempt's words. A note such a worker adds after the answer can hide a last line
+`NOT DONE:`, it goes on to the step's next attempt after one when its checks fail, and its
+memory learns from the step at once. The record of a team's plan leaves `expect=` out, for
+older releases that would read it as part of the task.
 
 ### What the boss does by itself
 
@@ -3768,14 +3782,15 @@ proofkin schedule add morning --when "weekdays 07:00" --plan morning.plan --prof
   **Last run › Failed** finds failed plans even when the verdict still says
   `NO CLAIMS: 0/1 steps done (add claim: lines to prove something)`. A plan with claims
   is shown by its claims, as before: **Passed**, in green (`passed`), only when they are all
-  proven.
+  proven and no step's answer failed it.
 
   `unverified` means that nothing proved the run did its work, even when its `pr` step merged a
   pull request whose checks passed: see
   [a scheduled run that proved nothing](#a-scheduled-run-that-proved-nothing).
   `GET /api/schedules` gives it in `last_status` and in the `status` of each entry of
-  `recent_runs`. A run from before this status can still say `passed` among the earlier
-  results.
+  `recent_runs`. Runs an older release saved as `passed` are corrected from their evidence when
+  the schedules are read: one without claims shows what its steps came to, and one whose
+  evidence was deleted shows `unknown`.
 
 - **Past runs.** The card links to the five most recent saved runs, newest first. Choose
   **Open run** for the latest result or an earlier result to open its evidence. **All runs**

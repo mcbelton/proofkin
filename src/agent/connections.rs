@@ -2419,6 +2419,7 @@ async fn run_connection(
                 }
                 // Its requester changed where its task waits in the queue (#1839).
                 Message::TaskRank { task_id, rank } => inner.rerank((peer_id, task_id), rank),
+                Message::AnswerAccepted { task_id } => inner.answer_accepted(&peer_id, task_id),
                 Message::PullRetry { task_id, offer } => {
                     if let Some((_, signal, asks)) =
                         inner.served.lock().unwrap().pulls.get(&(peer_id, task_id))
