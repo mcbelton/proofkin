@@ -11,6 +11,7 @@ section is the source.
 - [Untrusted text](#untrusted-text)
 - [Unrelated text](#unrelated-text)
 - [Responsible AI](#responsible-ai)
+- [A project or a repository keeping merges with a person](#a-project-or-a-repository-keeping-merges-with-a-person)
 - [The boss approving a sign-off by itself](#the-boss-approving-a-sign-off-by-itself)
 - [Privacy](#privacy)
 - [Compliance](#compliance)
@@ -573,6 +574,15 @@ section is the source.
     ([improvement](agent-factory.md#12-improvement)).
   - No sensitive task content is copied into a proposal: it gets outcomes, case ids and
     redacted outputs, never a task's text.
+
+## A project or a repository keeping merges with a person
+
+([#4620](https://github.com/mcbelton/proofkin/issues/4620).) A project or a repository can keep
+its merges and its plans' sign-offs with a person: the boss then doesn't merge its pull
+requests or answer its sign-offs, whatever its own setting says, and a setting it can't read
+does the same. The stricter setting wins
+([who merges and signs off](pull-request-steps.md#who-merges-and-signs-off),
+[how to set it](plans.md#keep-merges-and-sign-offs-with-the-owner)).
 
 ## The boss approving a sign-off by itself
 

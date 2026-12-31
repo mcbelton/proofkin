@@ -1,0 +1,59 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-KEEPS-ANYWAY-4620",
+      "area": "plans",
+      "claim": "Merge anyway on a merge that a project's or a repository's setting keeps with its owner counts only for the ready head its card showed. Any new head, by a push or by the boss's own update from the base branch, a setting that starts to keep the merge after the click, or another failing-main issue ends it, and the boss merges nothing without a new click. The request is refused for a head that isn't the ready one, or without one, and for anyone but the owner. Where the boss merges by itself, the click only releases the pull request from main's hold (#4620).",
+      "tests": [
+        "lib::plan::merges::a_kept_merge_anyway_stands_only_for_the_head_its_card_showed",
+        "lib::ui::plan_controls::merge_anyway_on_a_kept_merge_is_for_the_head_the_card_shows",
+        "pull_reviews::an_earlier_merge_anyway_doesnt_merge_once_the_project_starts_to_keep_merges",
+        "pull_reviews::a_kept_merge_anyway_ends_with_a_new_push_or_another_break_of_main",
+        "pull_reviews::a_kept_merge_anyway_ends_with_any_new_head_even_the_bosss_own_update"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-LAST-LOOK-4620",
+      "area": "plans",
+      "claim": "A setting that starts to keep a merge with its owner during the boss's last check before it merges, alone or in a batch, or while the merge itself reads the host once more, stops that merge: the boss sends no merge request and adds nothing to GitHub's merge queue. One made while the pull request is in that queue has the boss take it out and leave it to its owner, a plan's, a dependency bot's and a lessons pull request alike; when GitHub doesn't let it, the boss says that the queue will still merge it (#4620).",
+      "tests": [
+        "lib::plan::merges::a_batch_stops_at_a_member_whose_project_starts_to_keep_merges_with_its_owner",
+        "lib::repo_deps::a_bot_pull_request_in_the_merge_queue_leaves_it_once_its_repository_keeps_merges",
+        "lib::repo_deps::a_repository_that_keeps_merges_leaves_its_bots_pull_requests_to_its_owner",
+        "lib::repo_lessons::merge::a_lessons_pull_request_isnt_merged_or_left_in_the_queue_once_its_repository_keeps_merges",
+        "lib::azure_repos::an_azure_pull_request_completes_with_the_merge_type_its_branch_policy_allows",
+        "pull_reviews::a_setting_made_during_the_last_check_before_a_merge_keeps_it_with_the_owner",
+        "pull_reviews::a_setting_made_in_githubs_merge_queue_takes_the_pull_request_out_of_it"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-SIGNOFF-REPOS-4620",
+      "area": "plans",
+      "claim": "A sign-off goes by the repository that a finished step's evidence says its folder was linked to when the work was done, whatever it is linked to now and not known where the evidence doesn't say, and by those of every member of a step's squad, and of the squad a pinned step names to fall back to, while it isn't finished. A peer that isn't connected, or that can't read its repository links, leaves the repository not known, which keeps the sign-off with the owner while any repository's setting keeps sign-offs. A release bump's sign-off asks the settings again after its check, right before the boss signs, and declined comments before each answer (#4620).",
+      "tests": [
+        "pull_reviews::a_setting_made_between_two_answers_to_declined_comments_leaves_the_rest_to_the_owner",
+        "lib::project::a_plans_work_is_in_every_repository_its_folders_are_linked_to_and_unknown_when_offline",
+        "lib::project::finished_work_is_in_the_repository_its_record_names",
+        "lib::evidence::an_older_requester_verifies_a_record_that_names_its_repository",
+        "ui::a_repository_that_keeps_sign_offs_leaves_those_of_plans_in_no_project_to_the_owner",
+        "lib::plan::release_bump::a_setting_made_while_a_bump_is_checked_leaves_it_to_its_owner"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-WWW-4620",
+      "area": "plans",
+      "claim": "A repository's setting given by its www.github.com URL holds for the folder linked to that repository on github.com (#4620).",
+      "tests": [
+        "lib::repo_settings::a_www_github_com_url_sets_what_a_folder_linked_to_that_repository_keeps"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-BOTH-SAVED-4620",
+      "area": "plans",
+      "claim": "A command that changes a repository's Inbox settings and what it keeps with its owner saves both, or neither when one of them can't be read, is refused or can't be written (#4620).",
+      "tests": [
+        "lib::repo_settings::a_change_of_both_a_repositorys_inbox_settings_and_what_it_keeps_saves_both_or_neither"
+      ]
+    }
+  ]
+}

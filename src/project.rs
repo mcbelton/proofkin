@@ -22,9 +22,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::PeerInfo;
+use crate::owner_keeps::{KeepsChange, OwnerKeeps};
 use crate::plan::{Plan, Problem, SquadStore, Step, StepState, Target};
 use crate::profile::Profile;
 use crate::repo_account::{AzureRepo, RepoHost};
+use crate::shares::ShareInfo;
 
 /// The most repositories a project links.
 pub const MAX_REPOS: usize = 20;
@@ -157,6 +159,9 @@ pub struct Project {
     /// The repository given first, when the project has no tracker and another lands first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) first: Option<String>,
+    /// Whether its merges and its sign-offs stay with its owner (#4620).
+    #[serde(default, skip_serializing_if = "OwnerKeeps::is_unset")]
+    pub keeps: OwnerKeeps,
 }
 
 /// The repository a step works in.
@@ -255,6 +260,7 @@ impl Project {
             repos: landing.into_iter().map(Named::text).collect(),
             tracker,
             first,
+            keeps: OwnerKeeps::default(),
         })
     }
 
@@ -429,7 +435,17 @@ impl ProjectStore {
             repos: Vec::new(),
             tracker: None,
             first: None,
+            keeps: OwnerKeeps::default(),
         })
+    }
+
+    /// Adds `project`, or replaces the one of its name, and returns it as set: it keeps with
+    /// its owner what the one it replaces does, with `change` made.
+    pub fn replace(&mut self, mut project: Project, change: KeepsChange) -> Project {
+        let was = self.get(&project.name).map(|p| p.keeps).unwrap_or_default();
+        project.keeps = change.apply(was);
+        self.set(project.clone());
+        project
     }
 
     /// Adds `project`, or replaces the one of its name.
@@ -506,6 +522,119 @@ pub fn plan_repos(
         .iter()
         .filter_map(|step| Some((step.id.clone(), step_repo(step, peers, squads)?)))
         .collect()
+}
+
+/// Every repository `plan`'s steps work in, for a setting that any of them may have (see
+/// [`crate::owner_keeps::Settings::read`]). A step finished in `done` worked in the one its
+/// record says its folder was linked to then ([`crate::evidence::Evidence::repo`]), and any
+/// other in those that [`step_repos`] tells. None for one that isn't known: a finished step's
+/// record doesn't say, or as `step_repos` says.
+pub(crate) fn work_repos(
+    plan: &Plan,
+    done: &[(String, StepState)],
+    peers: &[PeerInfo],
+    squads: Option<&SquadStore>,
+    allowed: Option<&[String]>,
+) -> Vec<Option<StepRepo>> {
+    let of = |step: &Step| {
+        let state = done.iter().find(|(id, _)| *id == step.id);
+        if let Some((_, StepState::Done { evidence, .. })) = state
+            && step.share.is_some()
+            && step.target != Target::Workiq
+        {
+            return match evidence.as_ref().and_then(|record| record.repo.as_deref()) {
+                Some("") => Vec::new(),
+                Some(repo) => vec![linked_repo(crate::shares::repo_parts(repo))],
+                None => vec![None],
+            };
+        }
+        step_repos(step, peers, squads, allowed)
+    };
+    plan.steps.iter().flat_map(of).collect()
+}
+
+/// The repositories `step` may work in: those that the connected peers that share its folder
+/// have linked to it, those of the squad it falls back to (`or #squad`) included, and maybe
+/// another while a member of either squad isn't connected. None for one that isn't known now:
+/// no connected peer shares the folder, or the peer can't tell; a step without a folder, or in
+/// one linked to no repository, has none. `squads` and `allowed`, the allowlist's names, which
+/// are `#any`'s members, are none when they can't be read.
+pub(crate) fn step_repos(
+    step: &Step,
+    peers: &[PeerInfo],
+    squads: Option<&SquadStore>,
+    allowed: Option<&[String]>,
+) -> Vec<Option<StepRepo>> {
+    let Some(folder) = step.share.as_deref() else {
+        return Vec::new();
+    };
+    let connected = |name: &String| peers.iter().any(|info| info.name == *name);
+    let fallback = (step.fallback.as_ref()).map(|to| Target::Squad(to.squad.clone()));
+    let mut repos = Vec::new();
+    for target in std::iter::once(&step.target).chain(&fallback) {
+        let all_connected = match target {
+            Target::Peer(_) | Target::Workiq => true,
+            Target::Squad(name) if squads.is_some_and(|squads| squads.is_any(name)) => {
+                allowed.is_some_and(|names| names.iter().all(connected))
+            }
+            Target::Squad(name) => squads
+                .and_then(|squads| squads.get(name))
+                .is_some_and(|squad| squad.members.iter().all(connected)),
+        };
+        let mut found = target_repos(target, folder, peers, squads);
+        if !all_connected {
+            found.push(None);
+        }
+        for repo in found {
+            if !repos.contains(&repo) {
+                repos.push(repo);
+            }
+        }
+    }
+    repos
+}
+
+/// The repositories that `target`'s connected members have linked to `folder` (see
+/// [`step_repos`]).
+fn target_repos(
+    target: &Target,
+    folder: &str,
+    peers: &[PeerInfo],
+    squads: Option<&SquadStore>,
+) -> Vec<Option<StepRepo>> {
+    let members: Vec<&PeerInfo> = match target {
+        Target::Peer(name) => peers.iter().filter(|p| &p.name == name).collect(),
+        Target::Squad(name) => squads
+            .and_then(|squads| squads.online(name, peers))
+            .unwrap_or_default(),
+        Target::Workiq => return Vec::new(),
+    };
+    let shared: Vec<_> = members
+        .into_iter()
+        .filter_map(|peer| peer.shares.iter().find(|share| share.name == folder))
+        .collect();
+    if shared.is_empty() {
+        return vec![None];
+    }
+    share_repos(shared)
+}
+
+/// The repository each of `shares` is linked to, or none for one that can't be told, as when its
+/// agent doesn't say that it read its links; one linked to no repository is left out.
+fn share_repos<'a>(shares: impl IntoIterator<Item = &'a ShareInfo>) -> Vec<Option<StepRepo>> {
+    shares
+        .into_iter()
+        .filter(|share| share.repo.is_some() || !share.links_read)
+        .map(|share| linked_repo(share.repo_parts()))
+        .collect()
+}
+
+/// The repository of a link's host and slug.
+fn linked_repo(parts: Option<(&str, &str)>) -> Option<StepRepo> {
+    parts.map(|(host, slug)| StepRepo {
+        host: Some(host.to_owned()),
+        slug: slug.to_owned(),
+    })
 }
 
 /// Each folder connected `peers` share that is linked to `repo`, as steps name it
@@ -821,8 +950,8 @@ pub fn warnings(
 pub(crate) mod tests {
     use super::*;
     use crate::llm::{Access, Provider};
+    use crate::owner_keeps::{DelegateKept, MergeKept};
     use crate::plan::merge_queue::{self, Entry};
-    use crate::shares::ShareInfo;
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -902,6 +1031,125 @@ pub(crate) mod tests {
             built_on: None,
             repo: None,
         }
+    }
+
+    #[test]
+    fn a_plans_work_is_in_every_repository_its_folders_are_linked_to_and_unknown_when_offline() {
+        let mut dev = peer("dev", &[("web", "acme/web"), ("notes", "")]);
+        dev.shares[1].repo = None;
+        dev.shares[1].links_read = true;
+        let mut old = dev.shares[1].clone();
+        (old.name, old.links_read) = ("old".into(), false);
+        dev.shares.push(old);
+        let peers = [dev, peer("ops", &[("web", "ghe.example/acme/web")])];
+        let mut squads = SquadStore::default();
+        squads
+            .set("team", strings(&["dev", "ops", "away"]))
+            .unwrap();
+        let on = |host: &str| {
+            Some(StepRepo {
+                host: Some(host.into()),
+                slug: "acme/web".into(),
+            })
+        };
+        squads.set("both", strings(&["dev", "ops"])).unwrap();
+        let plan =
+            |step: &str| Plan::parse(&format!("{step}\nok after work approve @me Fine?")).unwrap();
+        let allowed = strings(&["dev", "ops"]);
+        let work = |step: &str, squads: Option<&SquadStore>| {
+            work_repos(&plan(step), &[], &peers, squads, Some(&allowed))
+        };
+        for (step, repos) in [
+            ("work @dev:web Add it", vec![on("github.com")]),
+            // Each connected member's, though they differ.
+            (
+                "work #both:web Add it",
+                vec![on("github.com"), on("ghe.example")],
+            ),
+            (
+                "work #any:web Add it",
+                vec![on("github.com"), on("ghe.example")],
+            ),
+            // And maybe that of the member that isn't connected.
+            (
+                "work #team:web Add it",
+                vec![on("github.com"), on("ghe.example"), None],
+            ),
+            ("work #team:notes Add it", vec![None]),
+            // Those it may move to, too.
+            (
+                "work @dev:web or #both Add it",
+                vec![on("github.com"), on("ghe.example")],
+            ),
+            (
+                "work @dev:web or #team Add it",
+                vec![on("github.com"), on("ghe.example"), None],
+            ),
+            // Linked to no repository, which is known.
+            ("work @dev:notes Add it", vec![]),
+            ("work @dev Add it", vec![]),
+            // An older agent doesn't say whether it could read its links.
+            ("work @dev:old Add it", vec![None]),
+            // Only a peer that isn't connected could tell.
+            ("work @away:web Add it", vec![None]),
+            ("work #team:api Add it", vec![None]),
+        ] {
+            assert_eq!(work(step, Some(&squads)), repos, "{step}");
+        }
+        assert_eq!(work("work #team:web Add it", None), [None]);
+        let any = plan("work #any:web Add it");
+        for allowed in [None, Some(&strings(&["dev", "ops", "away"])[..])] {
+            let repos = work_repos(&any, &[], &peers, Some(&squads), allowed);
+            assert_eq!(repos, [on("github.com"), on("ghe.example"), None]);
+        }
+    }
+
+    /// Finished work stays in the repository its folder was linked to then, wherever its
+    /// peer's folder is linked now and wherever the rest of its squad works.
+    #[test]
+    fn finished_work_is_in_the_repository_its_record_names() {
+        use crate::evidence::{Evidence, EvidenceKind};
+
+        let key = iroh::SecretKey::from_bytes(&[7; 32]);
+        // Its folder was relinked since the work was done.
+        let mut dev = peer("dev", &[("web", "acme/other")]);
+        dev.id = key.public();
+        let peers = [dev, peer("ops", &[("web", "acme/ops")])];
+        let mut squads = SquadStore::default();
+        squads.set("team", strings(&["dev", "ops"])).unwrap();
+        let plan = Plan::parse("work #team:web Add it\nok after work approve @me Fine?").unwrap();
+        let work = |repo: Option<&str>, peers: &[PeerInfo]| {
+            let mut signed =
+                Evidence::new(EvidenceKind::Task, "dev", key.public(), key.public(), 7);
+            signed.share = Some("web".into());
+            signed.repo = repo.map(str::to_owned);
+            let mut state = done();
+            if let StepState::Done { evidence, .. } = &mut state {
+                *evidence = Some(signed.sign("done", &key));
+            }
+            let finished = [("work".to_owned(), state)];
+            work_repos(&plan, &finished, peers, Some(&squads), None)
+        };
+        let on = |host: &str| {
+            Some(StepRepo {
+                host: Some(host.into()),
+                slug: "acme/web".into(),
+            })
+        };
+        for peers in [&peers[..], &[]] {
+            assert_eq!(work(Some("acme/web"), peers), [on("github.com")]);
+            assert_eq!(
+                work(Some("ghe.example/acme/web"), peers),
+                [on("ghe.example")]
+            );
+            assert_eq!(work(Some(""), peers), [], "linked to no repository then");
+            assert_eq!(work(None, peers), [None], "an older record doesn't say");
+        }
+        let unsigned = [("work".to_owned(), done())];
+        assert_eq!(
+            work_repos(&plan, &unsigned, &peers, Some(&squads), None),
+            [None]
+        );
     }
 
     #[test]
@@ -1457,6 +1705,39 @@ b-pr after b pr @ent:web
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
         // Another project's change keeps it as it was.
         assert_eq!(serde_json::to_string_pretty(&store).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_project_replaced_without_the_options_still_keeps_merges_and_sign_offs_with_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.json");
+        let replace = |repos: &[&str], change: KeepsChange| {
+            let shop = project(repos, None).unwrap();
+            ProjectStore::update(&path, |store| Ok(store.replace(shop, change))).unwrap()
+        };
+        let new = replace(&["acme/web"], KeepsChange::default());
+        assert!(new.keeps.is_unset());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("keeps"));
+
+        let kept = OwnerKeeps {
+            merge_owner: true,
+            delegate_off: true,
+        };
+        let change = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: Some(DelegateKept::Off),
+        };
+        assert_eq!(replace(&["acme/web"], change).keeps, kept);
+        let replaced = replace(&["acme/web", "acme/api"], KeepsChange::default());
+        assert_eq!(replaced.keeps, kept);
+        let saved = ProjectStore::load(&path).unwrap();
+        assert_eq!(saved.find("shop").unwrap(), &replaced);
+
+        let back = KeepsChange {
+            merge: Some(MergeKept::Default),
+            delegate: Some(DelegateKept::Default),
+        };
+        assert!(replace(&["acme/web"], back).keeps.is_unset());
     }
 
     #[test]

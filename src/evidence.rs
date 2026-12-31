@@ -522,6 +522,12 @@ pub struct Evidence {
     pub provider: Option<Provider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<String>,
+    /// The repository `share` was linked to when the work started, as
+    /// [`crate::shares::ShareInfo::repo`] names it, or empty when it was linked to none. Absent
+    /// when its signer couldn't tell, and in records from before it. Not signed, so older peers
+    /// verify the record as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub prompt_sha256: String,
     /// Hash of the exact output text returned with this record.
     pub output_sha256: String,
@@ -608,6 +614,7 @@ impl Evidence {
             task_id,
             provider: None,
             share: None,
+            repo: None,
             prompt_sha256: String::new(),
             output_sha256: String::new(),
             attempts: 0,
@@ -641,15 +648,17 @@ impl Evidence {
         for report in &mut unsigned.e2e {
             report.drop_data();
         }
-        unsigned.drop_measurements();
+        unsigned.drop_unsigned();
         let mut bytes = DOMAIN.to_vec();
         bytes.extend(serde_json::to_vec(&unsigned).expect("evidence serializes"));
         bytes
     }
 
-    /// Leaves out what its checks cost and their Rust versions, and those of the team run it
-    /// carries (see [`CheckCost`] and [`CheckResult::toolchain`]).
-    fn drop_measurements(&mut self) {
+    /// Leaves out what its checks cost, their Rust versions and its repository, and those of the
+    /// team run it carries (see [`CheckCost`], [`CheckResult::toolchain`] and
+    /// [`Evidence::repo`]).
+    fn drop_unsigned(&mut self) {
+        self.repo = None;
         for check in &mut self.checks {
             check.cost = None;
             check.toolchain = None;
@@ -664,7 +673,7 @@ impl Evidence {
                 ..
             } = &mut step.state
             {
-                evidence.drop_measurements();
+                evidence.drop_unsigned();
             }
         }
     }
@@ -3064,6 +3073,21 @@ mod tests {
             older.checks[0].toolchain = None;
             older.verify(&key.public(), "out").unwrap();
         }
+    }
+
+    /// Issue #4620: a requester on a release without the field reads the record without it.
+    #[test]
+    fn an_older_requester_verifies_a_record_that_names_its_repository() {
+        let key = SecretKey::generate();
+        let mut e = record(&key);
+        e.repo = Some("acme/web".into());
+        let json = serde_json::to_string(&e.sign("out", &key)).unwrap();
+        let back: Evidence = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.repo.as_deref(), Some("acme/web"));
+        back.verify(&key.public(), "out").unwrap();
+        let mut older = back;
+        older.repo = None;
+        older.verify(&key.public(), "out").unwrap();
     }
 
     /// A timed-out check's processes all die, one it left behind too: on Linux its whole process

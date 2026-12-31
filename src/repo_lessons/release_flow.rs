@@ -839,7 +839,6 @@ impl State {
                 && matches!(&ok.target, Target::Peer(name) if name == "me")
                 && ok.after == std::slice::from_ref(&work.id)
                 && !ok.delegate_off
-                && !plan.delegate_off
                 && pr.pr
                 && pr.share == work.share
                 && pr.after.contains(&ok.id)

@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "MERGE-BY-RULE-4620",
+      "area": "plans",
+      "claim": "Before the boss merges a plan's pull request by itself, it asks who merges it by the settings as saved then (issue #4620). When the boss merges by its own setting but the plan's project keeps merges with its owner, a ready pull request of a step with no merge= waits for the owner, whether a peer follows it or the boss watches it alone. The same boss still merges by itself in no project and in a project that keeps nothing. A repository's setting holds for a plan in no project, and releasing the step's merge=hold doesn't loosen it. A project's or repository's setting that can't be read keeps the merge with the owner. The step's progress has the decision as merge_by, with who, from and why, and why says when a setting couldn't be read.",
+      "tests": [
+        "pull_reviews::a_projects_setting_keeps_a_ready_pull_request_with_its_owner_though_the_boss_merges",
+        "pull_reviews::the_boss_still_merges_by_itself_outside_a_project_that_keeps_merges",
+        "pull_reviews::a_repositorys_setting_holds_in_no_project_and_releasing_a_hold_doesnt_loosen_it",
+        "pull_reviews::a_merge_setting_that_cant_be_read_keeps_the_merge_with_the_owner_and_says_so"
+      ]
+    },
+    {
+      "id": "MERGE-BY-QUEUE-4620",
+      "area": "plans",
+      "claim": "The merge queue never has the boss merge by itself a pull request whose project keeps merges with its owner (issue #4620). When the setting changes while the pull request is queued, it leaves the queue and the next one takes its turn. When the setting goes back to the boss's, it joins again at the end and the boss merges it, with no restart. A batch asks again right before each member's merge, and stops at one whose project started to keep merges after its CI passed.",
+      "tests": [
+        "pull_reviews::the_merge_queue_never_merges_a_kept_pull_request_and_the_others_go_on",
+        "lib::plan::merges::a_batch_stops_at_a_member_whose_project_starts_to_keep_merges_with_its_owner"
+      ]
+    },
+    {
+      "id": "MERGE-ANYWAY-KEPT-4620",
+      "area": "plans",
+      "claim": "Merge anyway stays the owner's own merge in a project that keeps merges with its owner (issue #4620). While main is failing, the ready pull request's card names the issue, which the button and its confirmation need, and nothing merges before the click. After it the boss merges the pull request once, and merge_by still names the owner and says they asked for it. The button asks first, as before.",
+      "tests": [
+        "pull_reviews::the_owners_merge_anyway_still_merges_in_a_project_that_keeps_merges",
+        "ui::a_held_pull_requests_card_says_main_is_failing_and_offers_merge_anyway"
+      ]
+    },
+    {
+      "id": "MERGE-OUTSIDE-PLANS-4620",
+      "area": "plans",
+      "claim": "A repository that keeps merges with its owner also keeps the pull requests the boss would merge outside plans (issue #4620). The boss doesn't merge its dependency bots' pull requests, nor ask the bot to rebase them, and leaves them to the owner. Its lessons pull request, set to merge automatically, asks the owner to approve it first.",
+      "tests": [
+        "lib::repo_deps::a_repository_that_keeps_merges_leaves_its_bots_pull_requests_to_its_owner",
+        "lib::repo_lessons::merge::under_auto_a_repository_that_keeps_merges_has_the_boss_ask_its_owner_first"
+      ]
+    }
+  ]
+}

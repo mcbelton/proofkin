@@ -13,7 +13,10 @@
 //!   rebased head;
 //! - only as the base branch's rules allow, never bypassing them, through its merge queue when
 //!   they require one (#2496);
-//! - not while a merge freeze or a failing-main hold holds the repository's merges.
+//! - not while a merge freeze or a failing-main hold holds the repository's merges;
+//! - not when the repository's setting keeps merges with its owner (#4620), or can't be read:
+//!   one the boss added to the merge queue before that, it takes out first, whatever its CI and
+//!   the review of its diff say since.
 //!
 //! One that a plan takes over, or supersedes, isn't merged. One that changes a version's first
 //! non-zero number, which Cargo and npm count as breaking (lopdf 0.38 to 0.42), isn't merged
@@ -25,9 +28,11 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use super::review::{Diffs, review_pull};
-use super::{BotPull, Github, Planner, State, Update, clip, now_ms, record};
-use crate::github::Repo;
+use super::{BotPull, Github, Handled, Planner, Records, State, Update, clip, now_ms, record};
+use crate::github::{MergeRefusal, MergeStart, Repo, StillMay};
 use crate::profile::{PlanMergeQueue, Profile};
+use crate::project::StepRepo;
+use crate::protocol::ReadyPullRequest;
 use crate::pulls::retry::PullRef;
 use crate::repo_lessons::{By, audit_repo, merge_hold};
 use crate::tracker::GhApi;
@@ -48,8 +53,18 @@ pub trait Merges: Diffs {
     /// commit the review read.
     async fn ready(&self, repo: &Repo, pull: &BotPull, head: &str) -> Result<Ready>;
     /// Merges pull request `pull` of `repo`, whose node ID is `id`, at `head`, as its base
-    /// branch's rules allow: true once merged, false when their merge queue has it (#2496).
-    async fn merge(&self, repo: &Repo, pull: &BotPull, id: &str, head: &str) -> Result<bool>;
+    /// branch's rules allow (#2496), unless `still_may` says no right before it does (#4620).
+    async fn merge(
+        &self,
+        repo: &Repo,
+        pull: &BotPull,
+        id: &str,
+        head: &str,
+        still_may: StillMay<'_>,
+    ) -> Result<MergeStart>;
+    /// Takes pull request `pull` of `repo`, which [`Self::merge`] added at `head`, out of its
+    /// base branch's merge queue (#4620). An error leaves it there.
+    async fn dequeue(&self, repo: &Repo, pull: &BotPull, head: &str) -> Result<()>;
     /// Whether commit `head` of `repo` doesn't hold the current commit of its branch.
     async fn behind(&self, repo: &Repo, head: &str) -> Result<bool>;
     /// Asks `bot`, which opened pull request `pull` of `repo`, to rebase it on its base branch.
@@ -72,6 +87,125 @@ fn named(updates: &[Update]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Why `repo` keeps the merges of its bots' pull requests with its owner (#4620), if it does.
+pub(super) fn kept_by(profile: &Profile, repo: &Repo) -> Option<String> {
+    let repo = StepRepo {
+        host: Some(repo.host.clone()),
+        slug: repo.slug.clone(),
+    };
+    crate::owner_keeps::keeps_merge_outside_plans(profile, repo)
+}
+
+/// Takes bot pull request `pull` of `repo` out of its base branch's merge queue, where the boss
+/// added it earlier as `had` says, once the repository keeps its merges with its owner (#4620).
+/// While it can't, the feed says once that the queue will still merge it, and the next look tries
+/// again. Returns whether that was all to do with it now.
+pub(super) async fn withdraw(
+    profile: &Profile,
+    merges: &dyn Merges,
+    planner: &dyn Planner,
+    repo: &Repo,
+    pull: &BotPull,
+    had: &Handled,
+) -> Result<bool> {
+    let Some(at) = had.queued_at() else {
+        return Ok(false);
+    };
+    let Some(why) = kept_by(profile, repo) else {
+        return Ok(false);
+    };
+    let (bot, them) = (&had.bot, format!("{}#{}", repo.slug, pull.number));
+    if let Err(e) = merges.dequeue(repo, pull, at).await {
+        let (at_ms, stays) = match &had.state {
+            State::Queued { at_ms, stays, .. } => (*at_ms, *stays),
+            // What a plan does with it stays recorded.
+            State::Taking { .. } | State::Taken { .. } | State::Failed { .. } => return Err(e),
+            _ => (now_ms(), false),
+        };
+        if !stays {
+            let state = State::Queued {
+                head: at.to_owned(),
+                at_ms,
+                stays: true,
+            };
+            record(profile, repo, pull, bot, state)?;
+            let failed = clip(&crate::redact::redact(&format!("{e:#}")).0, 300);
+            planner.tell(
+                "warn",
+                &format!(
+                    "{bot}'s pull request {them} is in its base branch's merge queue already, \
+                     which will merge it, though {why}: the boss couldn't take it out ({failed})"
+                ),
+            );
+        }
+        return Ok(true);
+    }
+    let left = matches!(had.state, State::Queued { .. });
+    Records::update(&profile.dir, repo, |records| {
+        if let Some(handled) = records.pulls.get_mut(&pull.number) {
+            handled.in_queue = None;
+            if left {
+                handled.state = State::Held {
+                    why: why.clone(),
+                    head: at.to_owned(),
+                };
+            }
+        }
+    })?;
+    // Its owner heard already of one that waits for them for another reason.
+    if left {
+        planner.tell(
+            "info",
+            &format!(
+                "{bot}'s pull request {them} waits for you at {}: it is no longer in its base \
+                 branch's merge queue, as {why}",
+                short(at)
+            ),
+        );
+    }
+    Ok(true)
+}
+
+/// Records that the boss is about to ask for the merge of `pull` of `repo` at `head`, which may
+/// add it to its base branch's merge queue: [`withdraw`] finds it there though the boss stops
+/// before it records the answer (#4620). Returns what the boss had recorded of it.
+fn intend(
+    profile: &Profile,
+    repo: &Repo,
+    pull: &BotPull,
+    bot: &str,
+    head: &str,
+) -> Result<Option<Handled>> {
+    Records::update(&profile.dir, repo, |records| {
+        let had = records.pulls.get(&pull.number).cloned();
+        let mut handled = had.clone().unwrap_or_else(|| Handled {
+            title: clip(&pull.title, super::MAX_TITLE),
+            url: pull.url.clone(),
+            bot: bot.to_owned(),
+            in_queue: None,
+            state: State::Queued {
+                head: head.to_owned(),
+                at_ms: now_ms(),
+                stays: false,
+            },
+        });
+        handled.in_queue = Some(head.to_owned());
+        records.pulls.insert(pull.number, handled);
+        had
+    })
+}
+
+/// Puts back what the boss `had` recorded of `pull` of `repo` before [`intend`]: the merge queue
+/// didn't take it.
+fn not_queued(profile: &Profile, repo: &Repo, pull: &BotPull, had: Option<Handled>) -> Result<()> {
+    Records::update(&profile.dir, repo, |records| {
+        match had {
+            Some(had) => records.pulls.insert(pull.number, had),
+            None => records.pulls.remove(&pull.number),
+        };
+    })
 }
 
 /// Follows bot pull request `pull` of `repo`, whose CI passes, as `by`, which the boss last
@@ -136,6 +270,11 @@ pub(super) async fn follow(
             named(&breaking)
         ));
     }
+    // The repository may keep merges with its owner (#4620), asked again right before the merge.
+    let kept = || kept_by(profile, repo);
+    if let Some(why) = kept() {
+        return hold(why);
+    }
     if merge_hold(profile, repo)?.is_some() {
         return Ok(());
     }
@@ -174,9 +313,25 @@ pub(super) async fn follow(
         // Its head moved since the review: the next look reviews the new one.
         Ready::Ready { .. } | Ready::Waiting(_) => return Ok(()),
     };
-    let merged = match merges.merge(repo, pull, &id, &head).await {
-        Ok(merged) => merged,
+    if let Some(why) = kept() {
+        return hold(why);
+    }
+    let still_may = || kept().is_none();
+    let before = intend(profile, repo, pull, bot, &head)?;
+    let merged = match merges.merge(repo, pull, &id, &head, &still_may).await {
+        Ok(MergeStart::Merged) => true,
+        Ok(MergeStart::Queued) => false,
+        // Back at the boss's setting already, the next look merges it.
+        Ok(MergeStart::Kept) => {
+            not_queued(profile, repo, pull, before)?;
+            return kept().map_or(Ok(()), hold);
+        }
         Err(e) => {
+            // Without a clear answer, the queue may have taken it.
+            if (e.downcast_ref::<MergeRefusal>()).is_some_and(|refused| refused.passes().is_none())
+            {
+                not_queued(profile, repo, pull, before)?;
+            }
             let why = clip(&crate::redact::redact(&format!("{e:#}")).0, 300);
             return hold(format!("its merge was refused: {why}"));
         }
@@ -197,6 +352,7 @@ pub(super) async fn follow(
         let state = State::Queued {
             head: head.clone(),
             at_ms,
+            stays: false,
         };
         (state, "added to its base branch's merge queue by the boss")
     };
@@ -220,6 +376,18 @@ pub(super) async fn follow(
         ),
     );
     Ok(())
+}
+
+/// Pull request `pull` of `repo`, ready at `head` on its branch's commit `base_commit`.
+fn ready_at(repo: &Repo, pull: &BotPull, head: &str, base_commit: String) -> ReadyPullRequest {
+    ReadyPullRequest {
+        url: pull.url.clone(),
+        number: pull.number,
+        head: head.to_owned(),
+        base: repo.branch.clone(),
+        base_commit,
+        without_ci: None,
+    }
 }
 
 #[async_trait]
@@ -281,20 +449,26 @@ impl Merges for Github<'_> {
         })
     }
 
-    async fn merge(&self, repo: &Repo, pull: &BotPull, id: &str, head: &str) -> Result<bool> {
+    async fn merge(
+        &self,
+        repo: &Repo,
+        pull: &BotPull,
+        id: &str,
+        head: &str,
+        still_may: StillMay<'_>,
+    ) -> Result<MergeStart> {
         let creds = self.creds(repo).await?;
-        let ready = crate::protocol::ReadyPullRequest {
-            url: pull.url.clone(),
-            number: pull.number,
-            head: head.to_owned(),
-            base: repo.branch.clone(),
-            base_commit: creds.plan_pull_base(&repo.slug, pull.number).await?.commit,
-            without_ci: None,
-        };
-        let start = creds
-            .merge_plan_pull(&repo.slug, id, &ready, &|_| Ok(()))
-            .await?;
-        Ok(start == crate::github::MergeStart::Merged)
+        let base_commit = creds.plan_pull_base(&repo.slug, pull.number).await?.commit;
+        let ready = ready_at(repo, pull, head, base_commit);
+        creds
+            .merge_plan_pull(&repo.slug, id, &ready, still_may, &|_| Ok(()))
+            .await
+    }
+
+    async fn dequeue(&self, repo: &Repo, pull: &BotPull, head: &str) -> Result<()> {
+        let creds = self.creds(repo).await?;
+        let ready = ready_at(repo, pull, head, String::new());
+        creds.leave_merge_queue(&repo.slug, &ready).await
     }
 
     async fn behind(&self, repo: &Repo, head: &str) -> Result<bool> {

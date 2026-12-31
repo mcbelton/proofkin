@@ -6,6 +6,7 @@ alter what acts in your name, so Settings says where each value comes from, keep
 who changed it and lets you take a change back. This page describes three parts:
 
 - [Inherited, Modified and Reset](#inherited-modified-and-reset)
+- [Merges and sign-offs kept with the owner](#merges-and-sign-offs-kept-with-the-owner)
 - [The change history](#the-change-history)
 - [Remote access devices](#remote-access-devices)
 
@@ -52,6 +53,34 @@ settings can also be read and changed with `proofkin repo notify`, and this vers
 test message to you
 ([details](pull-request-steps.md#asking-code-owners-for-approval-4783),
 [trust](trust.md#asking-code-owners-in-a-teams-channel)).
+
+## Merges and sign-offs kept with the owner
+
+([#4620](https://github.com/mcbelton/proofkin/issues/4620).) Besides the boss's own switches
+(`proofkin plans merge` and `proofkin plans delegate`), a project and a repository can keep
+merges and sign-offs with you. Unlike the settings above, none of them is inherited as a
+value: the **stricter** one wins, whoever starts the plan
+([who merges and signs off](pull-request-steps.md#who-merges-and-signs-off)).
+
+| Where | How | Options |
+|---|---|---|
+| A project | `proofkin project create … --merge … --delegate …` | `--merge owner`, `--delegate off` |
+| A repository, connected or not | `proofkin inbox repo set <repo> --merge … --delegate …` | the same |
+
+- `--merge owner` keeps its pull requests' merges with you, and `--delegate off` its plans'
+  sign-offs. **`default` goes back to the boss's setting**, which is what a project or a
+  repository without the setting has. An option you leave out stays as it is.
+- `proofkin project list`, `proofkin inbox repo list`, `proofkin repo list` and
+  `proofkin repo show` say what each keeps.
+- **The project's form** in Settings › GitHub and the tracker shows and changes a project's
+  setting too, under **What stays with you**. A repository's is set with the command.
+- A project's setting is for its own plans. A repository's is for everything the boss does
+  there, and goes by the repository's name: set it again after a rename or a transfer.
+- These settings have no history or Reset yet: change them with the commands above or in the
+  form.
+
+More: [keep merges and sign-offs with the owner](plans.md#keep-merges-and-sign-offs-with-the-owner),
+[commands](commands.md).
 
 ## The change history
 

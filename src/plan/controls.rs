@@ -295,6 +295,12 @@ pub struct Paused {
     /// is open; a new break holds them again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub merged_anyway: BTreeMap<String, u64>,
+    /// The ready head each of those clicks was for, as its card showed it, where a project's or
+    /// a repository's setting keeps the merge with its owner (#4620): the boss makes that merge
+    /// for them while the ready head is that one. A click without one only releases the pull
+    /// request from main's hold.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub merged_anyway_heads: BTreeMap<String, String>,
     /// Pull request steps whose `.proofkin/` change its owner approved with Merge as owner
     /// (#3040): the boss merges such a step's pull request in its turn while what it changes
     /// in `.proofkin/` hashes the same, and drops the approval once it doesn't.
@@ -390,6 +396,7 @@ impl Paused {
             && self.merge_retries.is_empty()
             && self.merge_retry_heads.is_empty()
             && self.merged_anyway.is_empty()
+            && self.merged_anyway_heads.is_empty()
             && self.owner_merges.is_empty()
             && self.marked_handled.is_empty()
             && self.replied_reviews.is_empty()
@@ -668,12 +675,53 @@ impl RunPauses {
     /// Releases step `id`'s pull request from the merge hold of failing main's issue `issue`
     /// (#1879, Merge anyway); false if it was released from it already.
     pub fn merge_anyway(&self, id: &str, issue: u64) -> bool {
-        self.change(|p| p.merged_anyway.insert(id.to_owned(), issue) != Some(issue))
+        self.change(|p| {
+            let had_head = p.merged_anyway_heads.remove(id).is_some();
+            p.merged_anyway.insert(id.to_owned(), issue) != Some(issue) || had_head
+        })
+    }
+
+    /// [`Self::merge_anyway`] where a project's or a repository's setting keeps the merge with
+    /// its owner (#4620): the boss makes it for them, of ready head `head` alone, as its card
+    /// showed it. False if they asked for that already.
+    pub fn merge_anyway_of(&self, id: &str, issue: u64, head: &str) -> bool {
+        self.change(|p| {
+            let head_changed = p
+                .merged_anyway_heads
+                .insert(id.to_owned(), head.to_owned())
+                .as_deref()
+                != Some(head);
+            p.merged_anyway.insert(id.to_owned(), issue) != Some(issue) || head_changed
+        })
     }
 
     /// The issue of a failing main whose merge hold step `id`'s owner released it from.
     pub fn merged_anyway(&self, id: &str) -> Option<u64> {
         self.tx.borrow().merged_anyway.get(id).copied()
+    }
+
+    /// The ready head step `id`'s owner asked the boss to merge for them, though a setting keeps
+    /// the merge with them (see [`Self::merge_anyway_of`]).
+    pub fn merged_anyway_head(&self, id: &str) -> Option<String> {
+        self.tx.borrow().merged_anyway_heads.get(id).cloned()
+    }
+
+    /// Drops step `id`'s click that was for head `head`, or that named none: whether there was
+    /// one.
+    pub(crate) fn drop_merge_anyway(&self, id: &str, head: Option<&str>) -> bool {
+        self.change(|p| {
+            if p.merged_anyway_heads.get(id).map(String::as_str) != head {
+                return false;
+            }
+            p.merged_anyway_heads.remove(id);
+            p.merged_anyway.remove(id).is_some()
+        })
+    }
+
+    /// Has step `id`'s click only release it from main's hold, as no setting keeps its merge
+    /// with its owner any more: one made later finds no click to go by.
+    pub(crate) fn unbind_merge_anyway(&self, id: &str) {
+        self.change(|p| p.merged_anyway_heads.remove(id).is_some());
     }
 
     /// Notes its owner's approval of step `id`'s `.proofkin/` change (#3040, Merge as owner);

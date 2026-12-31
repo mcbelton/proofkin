@@ -91,7 +91,8 @@ requests it handled under it (the same as `proofkin repo deps`). It keeps that s
 the repository's merge settings and leaves them as they were. With it on, the boss merges a
 bot pull request whose CI passes once its diff passes a review, by the same rules as a plan's
 pull request: it never bypasses them, it uses the merge queue when they require one, and it
-waits while merges are frozen or main is failing. See
+waits while merges are frozen or main is failing. It leaves them to you when the repository
+[keeps merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner). See
 [Dependency bots' pull requests](pull-request-steps.md#dependency-bots-pull-requests).
 
 ## Conversations
@@ -104,6 +105,12 @@ the merge then waits for them, and the step says "writer to resolve 1 conversati
 are shown without `@`, so the card and progress don't mention anyone.
 
 ## How the boss merges
+
+Whether the boss merges a pull request by itself is a question of your settings, not of the
+branch's rules: a project or a repository can
+[keep merges with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner). The boss asks it
+again right before each merge, before it adds a pull request to GitHub's merge queue, and on
+each look while the pull request is in that queue.
 
 Issue #2496, part 2. The boss merges a plan's pull request only in ways the base branch's
 rules allow:
@@ -122,12 +129,37 @@ rules allow:
   A merge by the queue is recorded once, like the boss's own merge. A removal is left to the
   owner with GitHub's reason. The boss stops following after 12 hours, and leaves the pull
   request in the queue. A pull request step whose merge is blocked only by the queue doesn't
-  wait for a person.
+  wait for a person. On each look the boss asks again who merges it: once a setting keeps the
+  merge with its owner, the boss takes the pull request out of the queue and leaves it to them.
+  When GitHub doesn't let it, the card says that the queue will still merge it, with why, and
+  the boss tries again at its next look. That holds too for one a batch added to the queue, and
+  after the boss restarts or the run is resumed, though it no longer follows the pull request
+  there, and whether or not its checks block it by then: the boss records the pull request before
+  it adds it to the queue, until GitHub says that it left. One the queue merged before that stays
+  recorded as the boss's merge.
 - **Never bypassing.** The boss never asks GitHub to bypass the rules (no `--admin`). GitHub
   may call a pull request clean for an account that could bypass them. So before it merges,
   the boss checks the rules itself: the approvals they require, their conversations resolved
   and their required checks passed on the head. It waits while any is missing. If they are
   still missing when its checks' wait ends, it leaves the merge to its owner and names them.
+
+## Who merges
+
+([#4620](https://github.com/mcbelton/proofkin/issues/4620).) Every merge the boss would do by
+itself respects who the pull request's merge is kept with: the boss's own setting, the
+project's, the repository's, the plan's and the step's, the stricter winning
+([who merges and signs off](pull-request-steps.md#who-merges-and-signs-off)). That includes
+the [merge queue](plans.md#the-merge-queue): a pull request that is kept with you doesn't join
+it, and nothing here merges it for you.
+
+**Merge anyway…** stays your own merge, with its confirmation
+([Fix main first](fix-main-first.md#in-the-web-ui)): where a project's or a repository's setting
+keeps merges with you, the boss still makes that one merge for you once you confirm it, and no
+other. It counts for the ready commit its card showed you alone. Any other head, the boss's own
+update from the base branch included, another break of main or a setting that starts to keep the
+merge with you after your click ends it: the merge is yours again, and while main fails the card
+offers **Merge anyway…** again. The boss looks once more right before it merges, and takes a pull
+request that is in GitHub's merge queue by then out of it.
 
 ## Azure Repos branch policies
 

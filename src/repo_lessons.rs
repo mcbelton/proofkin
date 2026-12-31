@@ -58,7 +58,7 @@ use crate::audit::{AuditEntry, AuditLog, Outcome};
 use crate::boundary::{guard, wrap};
 use crate::evidence::{CheckResult, EvidenceKind, sha256_hex};
 use crate::factory::draft::EmptyFolder;
-use crate::github::{GithubCredentials, Repo, RepoStore};
+use crate::github::{GithubCredentials, MergeStart, Repo, RepoStore, StillMay};
 use crate::models::Models;
 use crate::plan::{Plan, StepState, ancestors};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
@@ -815,11 +815,38 @@ pub(crate) trait Github: Send + Sync {
     /// Pushes `commit`, made on `head`, to `repo`'s branch `branch` while it is at `head`.
     async fn push_on(&self, repo: &Repo, branch: &str, head: &str, commit: &str) -> Result<()>;
     /// Merges `repo`'s lessons pull request `pull`, whose node ID is `id`, at head `head`, as
-    /// its base branch's rules allow: true once merged, false when their merge queue has it
-    /// (#2496).
-    async fn merge(&self, repo: &Repo, pull: &LessonsPull, id: &str, head: &str) -> Result<bool>;
+    /// its base branch's rules allow (#2496), unless `still_may` says no right before it does
+    /// (#4620).
+    async fn merge(
+        &self,
+        repo: &Repo,
+        pull: &LessonsPull,
+        id: &str,
+        head: &str,
+        still_may: StillMay<'_>,
+    ) -> Result<MergeStart>;
+    /// Takes `repo`'s lessons pull request `pull`, which [`Self::merge`] added at `head`, out of
+    /// its base branch's merge queue (#4620). An error leaves it there.
+    async fn dequeue(&self, repo: &Repo, pull: &LessonsPull, head: &str) -> Result<()>;
     /// Closes `repo`'s lessons pull request `pull` without merging it, saying `comment` on it.
     async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()>;
+}
+
+/// Lessons pull request `pull` of `repo`, ready at `head` on its branch's commit `base_commit`.
+fn ready_at(
+    repo: &Repo,
+    pull: &LessonsPull,
+    head: &str,
+    base_commit: String,
+) -> crate::protocol::ReadyPullRequest {
+    crate::protocol::ReadyPullRequest {
+        url: pull.url.clone(),
+        number: pull.number,
+        head: head.to_owned(),
+        base: repo.branch.clone(),
+        base_commit,
+        without_ci: None,
+    }
 }
 
 /// GitHub itself, with the profile's account.
@@ -1027,24 +1054,24 @@ impl Github for Account {
             .await
     }
 
-    async fn merge(&self, repo: &Repo, pull: &LessonsPull, id: &str, head: &str) -> Result<bool> {
-        let ready = crate::protocol::ReadyPullRequest {
-            url: pull.url.clone(),
-            number: pull.number,
-            head: head.to_owned(),
-            base: repo.branch.clone(),
-            base_commit: self
-                .creds
-                .plan_pull_base(&repo.slug, pull.number)
-                .await?
-                .commit,
-            without_ci: None,
-        };
-        let start = self
-            .creds
-            .merge_plan_pull(&repo.slug, id, &ready, &|_| Ok(()))
-            .await?;
-        Ok(start == crate::github::MergeStart::Merged)
+    async fn merge(
+        &self,
+        repo: &Repo,
+        pull: &LessonsPull,
+        id: &str,
+        head: &str,
+        still_may: StillMay<'_>,
+    ) -> Result<MergeStart> {
+        let base = self.creds.plan_pull_base(&repo.slug, pull.number).await?;
+        let ready = ready_at(repo, pull, head, base.commit);
+        self.creds
+            .merge_plan_pull(&repo.slug, id, &ready, still_may, &|_| Ok(()))
+            .await
+    }
+
+    async fn dequeue(&self, repo: &Repo, pull: &LessonsPull, head: &str) -> Result<()> {
+        let ready = ready_at(repo, pull, head, String::new());
+        self.creds.leave_merge_queue(&repo.slug, &ready).await
     }
 
     async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
@@ -2495,6 +2522,11 @@ pub(crate) mod tests {
         /// What happens, once, while it reads a pull request's readiness: what its owner does
         /// while the boss follows it.
         meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// What happens, once, while a merge reads GitHub, before it merges.
+        pub(super) in_merge: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Its rules require GitHub's merge queue, and why it takes nothing out of the queue.
+        pub(super) queues: Mutex<bool>,
+        pub(super) stuck: Mutex<Option<&'static str>>,
         /// Each commit's check runs, every attempt in the order they started, and its statuses.
         check_runs: Mutex<BTreeMap<String, Vec<Value>>>,
         statuses: Mutex<BTreeMap<String, Vec<Value>>>,
@@ -2881,19 +2913,41 @@ pub(crate) mod tests {
             pull: &LessonsPull,
             id: &str,
             head: &str,
-        ) -> Result<bool> {
+            still_may: StillMay<'_>,
+        ) -> Result<MergeStart> {
             assert_eq!(id, format!("PR_{}", pull.number));
             anyhow::ensure!(
                 self.branch(&pull.branch).as_deref() == Some(head),
                 "the head moved"
             );
+            if let Some(act) = self.in_merge.lock().unwrap().take() {
+                act();
+            }
+            if !still_may() {
+                return Ok(MergeStart::Kept);
+            }
+            if *self.queues.lock().unwrap() {
+                let queued = format!("queued #{}", pull.number);
+                self.calls.lock().unwrap().push(queued);
+                return Ok(MergeStart::Queued);
+            }
             self.calls
                 .lock()
                 .unwrap()
                 .push(format!("merged #{}", pull.number));
             // It merges as its head: the skill there is the skill as it merged.
             self.set(pull.number, "MERGED", head);
-            Ok(true)
+            Ok(MergeStart::Merged)
+        }
+
+        async fn dequeue(&self, _repo: &Repo, pull: &LessonsPull, head: &str) -> Result<()> {
+            if let Some(why) = *self.stuck.lock().unwrap() {
+                anyhow::bail!("{why}");
+            }
+            assert_eq!(self.branch(&pull.branch).as_deref(), Some(head));
+            let dequeued = format!("dequeued #{}", pull.number);
+            self.calls.lock().unwrap().push(dequeued);
+            Ok(())
         }
 
         async fn close(&self, _repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {

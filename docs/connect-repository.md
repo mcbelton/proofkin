@@ -240,6 +240,9 @@ proofkin repo show shop --profile alice
 proofkin repo show https://dev.azure.com/acme/shop/_git/shop --profile alice
 ```
 
+It also says whether the repository's merges and sign-offs
+[stay with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner).
+
 ## Its tracker and its account
 
 Where a connected repository's plan runs are tracked is its own mapping (issue #2197): its own

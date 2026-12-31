@@ -7228,7 +7228,9 @@ async fn a_schedule_that_waits_for_a_person_is_saved_only_once_confirmed() {
 /// for the owner still need it.
 #[tokio::test]
 async fn a_schedule_whose_sign_offs_are_delegated_is_saved_without_confirmation() {
+    use proofkin::owner_keeps::{DelegateKept, KeepsChange, MergeKept};
     use proofkin::profile::PlanMerge;
+    use proofkin::repo_settings::change_keeps;
 
     let rig = PauseRig::new(&[]).await;
     let profile = Profile::open_in(rig.home.path(), "boss").unwrap();
@@ -7277,6 +7279,24 @@ async fn a_schedule_whose_sign_offs_are_delegated_is_saved_without_confirmation(
     profile.set_plan_merge(PlanMerge::Owner).unwrap();
     refuse(ship, "ship").await;
     profile.set_plan_merge(PlanMerge::Auto).unwrap();
+    // A repository keeps merges and sign-offs with the owner (#4620), and carol, who isn't
+    // connected, may share that one. The check that `schedule add` asks for says the same.
+    let keep = |merge, delegate| {
+        let change = KeepsChange {
+            merge: Some(merge),
+            delegate: Some(delegate),
+        };
+        change_keeps(&profile, "github.com/acme/web", change).unwrap();
+    };
+    keep(MergeKept::Owner, DelegateKept::Off);
+    let refused = refuse(ship, "ship").await;
+    let check = json!({ "text": ship });
+    let check = boss.send("POST", "/api/schedule-check", check).await;
+    assert_eq!(check.json()["person_waits"]["waits"], refused["waits"]);
+    let signed = "fix @carol:data Fix it\nconfirm after fix approve @me Is it right?";
+    let refused = refuse(signed, "confirm").await;
+    assert!(refused.get("delegated").is_none(), "{refused}");
+    keep(MergeKept::Default, DelegateKept::Default);
 
     let plan = format!("{note} Is it right?\n{ship}");
     let saved = boss.send("POST", "/api/schedules", body(&plan)).await;
@@ -7343,6 +7363,17 @@ async fn schedule_add_refuses_a_plan_that_waits_for_a_person_without_confirm_wai
         "{added}"
     );
     assert!(!added.contains("each run waits for your"), "{added}");
+
+    // Kept by a repository (#4620), which may be the one of the folder its peer shares.
+    let change = proofkin::owner_keeps::KeepsChange {
+        delegate: Some(proofkin::owner_keeps::DelegateKept::Off),
+        ..Default::default()
+    };
+    proofkin::repo_settings::change_keeps(&profile, "github.com/acme/web", change).unwrap();
+    std::fs::write(&file, plan.replace("@worker", "@worker:app")).unwrap();
+    let refused = add("kept", &[], false).await;
+    assert!(refused.contains(warning), "{refused}");
+    assert!(!refused.contains("the boss's model"), "{refused}");
 }
 
 #[tokio::test]
@@ -11454,6 +11485,15 @@ async fn signoff_worker_with(
     repo: &std::path::Path,
     access: Access,
 ) -> (Agent, Arc<Semaphore>) {
+    signoff_worker_with_config(profile, repo, access, |_| {}).await
+}
+
+async fn signoff_worker_with_config(
+    profile: &Profile,
+    repo: &std::path::Path,
+    access: Access,
+    configure: impl FnOnce(&mut AgentConfig),
+) -> (Agent, Arc<Semaphore>) {
     let mut config = AgentConfig::new("worker", SecretKey::generate());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -11475,6 +11515,7 @@ async fn signoff_worker_with(
             true,
         )
         .unwrap();
+    configure(&mut config);
     (Agent::bind(config).await.unwrap().0, redo)
 }
 
@@ -13578,6 +13619,194 @@ async fn opt_outs_and_microsoft_365_changes_leave_sign_offs_for_the_owner() {
     page.agent.shutdown().await;
     server.stopped().await.unwrap();
     worker.shutdown().await;
+}
+
+/// The change that keeps sign-offs with the owner, or goes back to the boss's setting.
+fn sign_offs_kept(kept: bool) -> proofkin::owner_keeps::KeepsChange {
+    use proofkin::owner_keeps::{DelegateKept, KeepsChange};
+
+    KeepsChange {
+        delegate: Some(if kept {
+            DelegateKept::Off
+        } else {
+            DelegateKept::Default
+        }),
+        ..Default::default()
+    }
+}
+
+/// Saves project shop, which keeps its sign-offs with the owner or doesn't.
+fn shop_keeps_sign_offs(profile: &Profile, kept: bool) {
+    use proofkin::project::{Project, ProjectStore};
+
+    let shop = Project::new("shop", &["acme/web".to_owned()], &[], None).unwrap();
+    ProjectStore::update(&profile.projects_path(), |store| {
+        Ok(store.replace(shop, sign_offs_kept(kept)))
+    })
+    .unwrap();
+}
+
+async fn answer_signoff(page: &ChatPage, approval: &str, approved: bool) {
+    let answer = json!({ "approved": approved, "note": "Owner review" });
+    let result = page.call("POST", approval, Some(answer)).await;
+    assert_eq!(result.status, 200, "{}", result.body);
+}
+
+const SHOP_KEEPS: &str = "The owner signs off: project shop keeps sign-offs with the owner.";
+
+/// A project that keeps its sign-offs (#4620) leaves its plans' to the owner with delegation
+/// on, also once delegation is turned off and on, until it no longer keeps them; a plan outside
+/// it is delegated.
+#[tokio::test]
+async fn a_project_that_keeps_sign_offs_leaves_them_to_the_owner_and_others_are_delegated() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    shop_keeps_sign_offs(&profile, true);
+    let model = Arc::new(SignoffReviewer::new([
+        Ok("APPROVE\nOutside the project."),
+        Ok("APPROVE\nThe project no longer keeps it."),
+    ]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), None, Some(model.clone())).await;
+    submit_review_plan(&page, "project: shop\nok approve @me Review it").await;
+    let approval = delegated_handoff(&page, SHOP_KEEPS).await;
+    for enabled in [false, true] {
+        let set = json!({ "enabled": enabled });
+        let set = page.call("PUT", "/api/plans/delegate", Some(set)).await;
+        assert_eq!(set.status, 200, "{}", set.body);
+    }
+    assert!(model.prompts.lock().unwrap().is_empty());
+
+    submit_review_plan(&page, "ok approve @me Review it").await;
+    runs_listed(page.port, &page.token, 1).await;
+    assert_eq!(model.prompts.lock().unwrap().len(), 1);
+    assert_eq!(delegated_handoff(&page, SHOP_KEEPS).await, approval);
+    assert_eq!(page.agent.approvals().len(), 1);
+    // Once the project no longer keeps it, the boss answers the one that waits.
+    shop_keeps_sign_offs(&profile, false);
+    runs_listed(page.port, &page.token, 2).await;
+    assert_eq!(model.prompts.lock().unwrap().len(), 2);
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_project_that_starts_keeping_sign_offs_during_a_review_leaves_it_to_the_owner() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    shop_keeps_sign_offs(&profile, false);
+    let gate = Arc::new(Semaphore::new(0));
+    let mut model = SignoffReviewer::new([Ok("APPROVE\nToo late.")]);
+    model.gate = Some(gate.clone());
+    let model = Arc::new(model);
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), None, Some(model.clone())).await;
+    submit_review_plan(&page, "project: shop\nok approve @me Review it").await;
+    wait_until("the model is reviewing", || {
+        !model.prompts.lock().unwrap().is_empty()
+    })
+    .await;
+    shop_keeps_sign_offs(&profile, true);
+    gate.add_permits(1);
+    let approval = delegated_handoff(&page, SHOP_KEEPS).await;
+    answer_signoff(&page, &approval, true).await;
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+}
+
+/// A repository's setting (#4620) holds for a plan in no project whose steps work in it, by
+/// the folder a peer linked to it, and not for one that works in another repository.
+#[tokio::test]
+async fn a_repository_that_keeps_sign_offs_leaves_those_of_plans_in_no_project_to_the_owner() {
+    use proofkin::github::{Repo, RepoStore};
+    use proofkin::repo_settings::change_keeps;
+
+    let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    change_keeps(&profile, "github.com/acme/web", sign_offs_kept(true)).unwrap();
+    let links = home.path().join("worker-repos.json");
+    let (worker, _) =
+        signoff_worker_with_config(&profile, repo.path(), Access::WorkspaceWrite, |config| {
+            let linked = Repo {
+                name: "app".into(),
+                slug: "acme/web".into(),
+                host: "github.com".into(),
+                path: config.shares.get("app").unwrap().path.clone(),
+                branch: "main".into(),
+            };
+            let store = RepoStore {
+                repos: vec![linked],
+            };
+            store.save(&links).unwrap();
+            config.repos_path = Some(links);
+        })
+        .await;
+    let model = Arc::new(SignoffReviewer::new([Ok("APPROVE\nAnother repository.")]));
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), Some(&worker), Some(model.clone())).await;
+    let plan = "ok approve @me Start?\nimpl after ok @worker:app build it";
+    submit_review_plan(&page, plan).await;
+    let why = "The owner signs off: repository github.com/acme/web keeps sign-offs with the owner.";
+    let approval = delegated_handoff(&page, why).await;
+    assert!(model.prompts.lock().unwrap().is_empty());
+    answer_signoff(&page, &approval, false).await;
+    // Finished work there too, by what the worker's evidence says.
+    let finished = "impl @worker:app build it\nok after impl approve @me Fine?";
+    submit_review_plan(&page, finished).await;
+    let approval = delegated_handoff(&page, why).await;
+    assert!(model.prompts.lock().unwrap().is_empty());
+    answer_signoff(&page, &approval, false).await;
+
+    change_keeps(&profile, "github.com/acme/web", sign_offs_kept(false)).unwrap();
+    change_keeps(&profile, "github.com/acme/api", sign_offs_kept(true)).unwrap();
+    submit_review_plan(&page, plan).await;
+    wait_until("the boss answers the sign-off", || {
+        model.prompts.lock().unwrap().len() == 1 && page.agent.approvals().is_empty()
+    })
+    .await;
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_setting_that_cant_be_read_keeps_the_sign_off_with_the_owner_and_says_so() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = signoff_profile(home.path());
+    profile.set_delegate_signoffs(true).unwrap();
+    let damaged = profile.dir.join("repo-settings.json");
+    std::fs::write(&damaged, "{").unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    let mut model = SignoffReviewer::new([Ok("APPROVE\nToo late.")]);
+    model.gate = Some(gate.clone());
+    let model = Arc::new(model);
+    let (page, server) =
+        signoff_page_with_executor(profile.clone(), None, Some(model.clone())).await;
+    submit_review_plan(&page, "ok approve @me Review it").await;
+    let why = "The owner signs off: the repositories' settings couldn't be read.";
+    let approval = delegated_handoff(&page, why).await;
+    assert!(model.prompts.lock().unwrap().is_empty());
+    answer_signoff(&page, &approval, true).await;
+    runs_listed(page.port, &page.token, 1).await;
+
+    // A plan can't start while its project can't be read, so that happens during the review.
+    std::fs::remove_file(&damaged).unwrap();
+    shop_keeps_sign_offs(&profile, false);
+    submit_review_plan(&page, "project: shop\nok approve @me Review it").await;
+    wait_until("the model is reviewing", || {
+        !model.prompts.lock().unwrap().is_empty()
+    })
+    .await;
+    std::fs::write(profile.projects_path(), "{").unwrap();
+    gate.add_permits(1);
+    let why = "The owner signs off: project shop's setting couldn't be read.";
+    let approval = delegated_handoff(&page, why).await;
+    answer_signoff(&page, &approval, true).await;
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
 }
 
 #[test]
@@ -17829,6 +18058,21 @@ async fn settings_makes_and_removes_a_project_of_three_repositories() {
     );
     assert!(home.path().join("boss/projects.json").is_file());
 
+    // What the command line set for its merges and sign-offs outlasts each save below.
+    use proofkin::owner_keeps::{DelegateKept, KeepsChange, MergeKept};
+    use proofkin::project::ProjectStore;
+    let path = home.path().join("boss/projects.json");
+    let kept = ProjectStore::update(&path, |store| {
+        let shop = store.find("shop")?.clone();
+        let change = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: Some(DelegateKept::Off),
+        };
+        Ok(store.replace(shop, change).keeps)
+    })
+    .unwrap();
+    assert!(kept.merge_owner && kept.delegate_off);
+
     // Changed without a tracker, it stays tracked as its first repository, though its URL is
     // written in another form and another repository lands before it.
     let azure = "https://dev.azure.com/acme/shop/_git/api";
@@ -17853,6 +18097,8 @@ async fn settings_makes_and_removes_a_project_of_three_repositories() {
     assert_eq!(changed.status, 200, "{}", changed.body);
     let state = boss.call("GET", "/api/state", None).await.json();
     assert_eq!(state["projects"].as_array().unwrap().len(), 1, "replaced");
+    let saved = ProjectStore::load(&path).unwrap();
+    assert_eq!(saved.find("shop").unwrap().keeps, kept);
     assert_eq!(repos(&state), ["acme/api", "acme/web"]);
     assert_eq!(state["projects"][0]["tracker"], "acme/tasks");
     assert_eq!(state["projects"][0]["first"], Value::Null);
@@ -17958,10 +18204,64 @@ async fn settings_makes_projects_with_hosts_and_says_which_field_is_refused() {
     }
 }
 
+/// Issue #4620: the project form's route saves who keeps the project's merges and sign-offs,
+/// and gives it back in its answer and in the page's state. Unset, both follow the boss's
+/// setting; what a save leaves out stays as it is, and `default` goes back. A setting it doesn't
+/// know is refused, and saves nothing.
+#[tokio::test]
+async fn the_project_forms_route_saves_and_returns_what_stays_with_the_owner() {
+    use proofkin::project::ProjectStore;
+
+    let home = tempfile::tempdir().unwrap();
+    let [boss] = chat_pages(home.path(), ["boss"], None).await;
+    let path = home.path().join("boss/projects.json");
+    let body = |keeps: Option<Value>| {
+        let mut body = json!({ "name": "shop", "repos": ["acme/web"] });
+        if let Some(keeps) = keeps {
+            body["keeps"] = keeps;
+        }
+        body
+    };
+    let shown = |merge: &str, delegate: &str| json!({ "merge": merge, "delegate": delegate });
+    for (keeps, merge, delegate) in [
+        (None, "default", "default"),
+        (Some(json!({ "merge": "owner" })), "owner", "default"),
+        (Some(json!({ "delegate": "off" })), "owner", "off"),
+        (None, "owner", "off"),
+        (Some(json!({})), "owner", "off"),
+        (Some(json!({ "merge": "default" })), "default", "off"),
+        (Some(shown("owner", "default")), "owner", "default"),
+    ] {
+        let sent = body(keeps);
+        let saved = boss.call("POST", "/api/projects", Some(sent.clone())).await;
+        assert_eq!(saved.status, 200, "{sent}: {}", saved.body);
+        assert_eq!(saved.json()["keeps"], shown(merge, delegate), "{sent}");
+        let state = boss.call("GET", "/api/state", None).await.json();
+        let listed = &state["projects"][0]["keeps"];
+        assert_eq!(*listed, shown(merge, delegate), "{sent}");
+        let store = ProjectStore::load(&path).unwrap();
+        let kept = store.find("shop").unwrap().keeps;
+        assert_eq!(kept.merge_owner, merge == "owner", "{sent}");
+        assert_eq!(kept.delegate_off, delegate == "off", "{sent}");
+    }
+
+    let before = std::fs::read(&path).unwrap();
+    for keeps in [
+        json!({ "merge": "boss" }),
+        json!({ "delegate": true }),
+        json!({ "merge": "default", "merges": "owner" }),
+    ] {
+        let sent = body(Some(keeps));
+        let refused = boss.call("POST", "/api/projects", Some(sent.clone())).await;
+        assert!((400..500).contains(&refused.status), "{sent}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{sent}");
+    }
+}
+
 /// Issue #4183: the project form in Settings takes one repository or more, in each form a
 /// repository and a tracker have, and sends them as typed; what is missing, or refused by the
 /// agent, such as an Azure Repos URL as the tracker, shows by its field and goes as the field
-/// changes. Lead on a project picks the folder linked to its repository on the host it names.
+/// changes. Its two checkboxes keep merges and sign-offs with the owner (#4620). Lead on a project picks the folder linked to its repository on the host it names.
 /// The cases (tests/project_form.test.cjs) run in node on ui/index.html's own dialog.
 #[test]
 fn the_project_form_takes_hosts_and_shows_each_error_by_its_field() {
@@ -18574,14 +18874,21 @@ async fn peer_repositories_are_visible_and_the_plan_check_offers_to_track_with_t
     assert_eq!(
         state["peers"][0]["shares"],
         json!([
-            {"name": "docs", "access": "full", "repo": "acme/docs", "tasks": idle},
+            {
+                "name": "docs",
+                "access": "full",
+                "repo": "acme/docs",
+                "links_read": true,
+                "tasks": idle,
+            },
             {
                 "name": "intranet",
                 "access": "full",
                 "repo": "code.example.com/acme/intranet",
+                "links_read": true,
                 "tasks": idle,
             },
-            {"name": "notes", "access": "full", "tasks": idle},
+            {"name": "notes", "access": "full", "links_read": true, "tasks": idle},
         ]),
         "only linked folders shared with the boss include repository names"
     );

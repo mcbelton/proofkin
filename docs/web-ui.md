@@ -1328,6 +1328,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `confirm_waits: true` to confirm. Without it, such a plan gets a 400 with `error` and
   `waits`, a list of `{step, warning}`. The 400 and the answer to a saved schedule both
   carry `delegated`, a list of the same form for sign-offs that go to the boss's model.
+  `POST /api/schedule-check` answers both lists under `person_waits`.
   **Custom (as text)** accepts day lists with or without spaces, like `mon, wed 17:00`.
   See [Scheduled plans](plans.md#scheduled-plans) for clock changes and retries.
   While the card is in view or **Get started** is open, the list refreshes when a run

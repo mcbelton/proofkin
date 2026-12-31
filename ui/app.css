@@ -3213,6 +3213,10 @@ dialog h2 { font-size: 16px; }
 .team-by .check { font-weight: 400; }
 .team-sub { margin-left: 28px; }
 div.team-sub { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+/* What a project keeps with its owner: each choice's hint sits under its label's text. */
+.project-keeps .check { font-weight: 400; min-height: 24px; align-items: center; }
+.project-keeps .check input { flex: none; width: 16px; height: 16px; margin: 0; }
+.project-keeps > p { margin: 0 0 4px 24px; }
 /* A peer's Microsoft 365 grant: its labels and Work IQ tools sit under the checkbox that gives it. */
 .m365-grant .check { font-weight: 400; }
 .m365-sub { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 0 28px; }

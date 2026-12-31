@@ -3033,6 +3033,7 @@ impl Inner {
         };
         // The allowlist the one rule of the owner's own reads, with the marks saved now.
         let now = self.trust_now(&trust);
+        let mut unread = false;
         let repos = self
             .repos_path
             .as_deref()
@@ -3040,6 +3041,7 @@ impl Inner {
             .transpose()
             .unwrap_or_else(|err| {
                 eprintln!("could not read the repository links for shared folders: {err:#}");
+                unread = true;
                 None
             })
             .unwrap_or_default();
@@ -3088,6 +3090,7 @@ impl Inner {
         let share_tools = self.share_tools.lock().unwrap();
         let repo_checks = self.repo_checks.lock().unwrap();
         for share in &mut shares {
+            share.links_read = !unread;
             share.toolchain = toolchains.get(&share.name).cloned();
             share.tools = share_tools.get(&share.name).cloned().unwrap_or_default();
             share.github_check = repo_checks
@@ -3126,6 +3129,13 @@ impl Inner {
             .transpose()?
             .unwrap_or_default()
             .repos)
+    }
+
+    /// The repository `share` is linked to now, for [`Evidence::repo`]: empty for none, and none
+    /// when it can't be read.
+    fn repo_now(&self, share: &crate::shares::Share) -> Option<String> {
+        let repos = self.read_linked_repos().ok()?;
+        Some(crate::shares::repo_of(share, &repos).unwrap_or_default())
     }
 
     /// The owner's own besides the allowlist's marks (see

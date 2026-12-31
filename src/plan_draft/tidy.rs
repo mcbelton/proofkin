@@ -867,7 +867,7 @@ fn quoted(line: &str) -> Vec<Range<usize>> {
 }
 
 /// `lines` (each none where it was dropped) as plan text, ending in a newline where `text` did.
-fn rejoined(lines: impl Iterator<Item = Option<String>>, text: &str) -> String {
+pub(super) fn rejoined(lines: impl Iterator<Item = Option<String>>, text: &str) -> String {
     let mut out = lines.flatten().collect::<Vec<_>>().join("\n");
     if text.ends_with('\n') {
         out.push('\n');

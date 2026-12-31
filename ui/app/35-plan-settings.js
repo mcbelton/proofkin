@@ -1353,10 +1353,28 @@ async function takeDepsPull(r, p) {
   }
 }
 
-/** Merge anyway (#1879), by `plan:step:issue`: the releases under way, whose buttons stay
- * busy and say so while the cards are drawn again, and those done, until the boss's next
- * word on the pull request. */
+/** Merge anyway (#1879), by `mergeAnywayKey`: the releases under way, whose buttons stay
+ * busy and say so while the cards are drawn again, and those done, until its card no longer
+ * says that main is failing, or shows another key. */
 const mergeAnyways = { going: new Set(), done: new Set() };
+
+/** The key in `mergeAnyways` of plan step `t`'s release from the failing main its card shows. A
+ * new head or a setting that now keeps the merge with its owner (#4620) isn't released yet. */
+function mergeAnywayKey(t) {
+  const { main_failing: issue, merge_by: by, ready_pull_request: ready } = t.progress ?? {};
+  return `${t.plan}:${t.step}:${issue}:${by?.who ?? ""}:${ready?.head ?? ""}`;
+}
+
+/** Forgets the releases of plan step `t` that are over: its card, in the merge queue or not, no
+ * longer shows what they were for (another head, issue or setting, or none, #4620). Back at it,
+ * the pull request needs a new one. */
+function forgetMergeAnyways(t) {
+  if (!t.pull_request || t.plan == null || t.for_peer || typeof mergeAnyways === "undefined") return;
+  const key = mergeAnywayKey(t);
+  for (const done of mergeAnyways.done) {
+    if (done !== key && done.startsWith(`${t.plan}:${t.step}:`)) mergeAnyways.done.delete(done);
+  }
+}
 
 /** A ready pull request held while its repository's main is failing (`progress.main_failing`,
  * the issue that says so): Merge anyway… for its owner while its plan runs, or that it was
@@ -1364,8 +1382,8 @@ const mergeAnyways = { going: new Set(), done: new Set() };
 function mergeAnywayNode(t, planGoing) {
   const issue = t.progress?.main_failing;
   const pr = t.progress?.pull?.url ?? t.pull?.url;
+  const key = mergeAnywayKey(t);
   if (!issue || !t.pull_request || t.plan == null || t.for_peer || !planGoing || !pr) return null;
-  const key = `${t.plan}:${t.step}:${issue}`;
   if (mergeAnyways.done.has(key)) {
     return el("span", { class: "muted small merge-anyway-done", text: "Released: it merges once it's ready" });
   }
@@ -1384,13 +1402,16 @@ function mergeAnywayNode(t, planGoing) {
  * agent's words. */
 async function mergeAnyway(t) {
   const issue = t.progress?.main_failing;
-  const key = `${t.plan}:${t.step}:${issue}`;
+  const key = mergeAnywayKey(t);
+  const head = t.progress?.ready_pull_request?.head;
+  // The boss merges one a setting keeps with its owner only at the head its card showed (#4620).
+  const kept = t.progress?.merge_by?.who === "owner" && head;
   if (mergeAnyways.going.has(key)) return;
   const button = () => document.querySelector(`[data-merge-anyway="${CSS.escape(key)}"]`);
   const name = mergeHoldName(t);
   if (!(await confirmDialog({
     title: `Merge ${name} anyway?`,
-    body: `Main is failing (#${issue}): the boss holds the other pull requests until it passes. Released, ${name} merges as soon as it's ready, before main is fixed, and may make main harder to fix. Only this pull request goes on.`,
+    body: `Main is failing (#${issue}): the boss holds the other pull requests until it passes. Released, ${name} merges as soon as it's ready, before main is fixed, and may make main harder to fix. Only this pull request goes on.${kept ? ` You merge it by your settings: the boss does it for you at commit ${head.slice(0, 7)}, and asks again after a new push.` : ""}`,
     confirm: `Merge ${name} anyway`,
     danger: true,
     irreversible: true,
@@ -1404,7 +1425,7 @@ async function mergeAnyway(t) {
     // An idempotency key, the same for each try until one succeeds: a retry can't release it twice.
     const result = await api("/api/pr/merge-anyway", {
       method: "POST", headers: { "Idempotency-Key": requestKey(`merge-anyway:${key}`) },
-      body: JSON.stringify({ pr: t.progress?.pull?.url ?? t.pull?.url }),
+      body: JSON.stringify({ pr: t.progress?.pull?.url ?? t.pull?.url, ...(kept ? { head } : {}) }),
     });
     requestKey(`merge-anyway:${key}`, true);
     mergeAnyways.done.add(key);

@@ -1,0 +1,66 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-KEEPS-QUEUE-RECORD-4620",
+      "area": "plans",
+      "claim": "The boss records a pull request before it asks GitHub to add it to its merge queue, and keeps the record until GitHub says that the pull request left the queue, merged or closed, however long that takes. A run resumed under another ID takes the record over, and the pull request leaves the queue once a setting keeps its merge with its owner, though its checks block it by then (#4620).",
+      "tests": [
+        "lib::plan::merge_queue::a_pull_request_in_githubs_merge_queue_is_kept_until_it_ends_and_follows_a_resumed_run",
+        "lib::plan::merges::a_batch_records_a_pull_request_before_it_adds_it_to_githubs_merge_queue",
+        "lib::repo_lessons::merge::a_lessons_pull_request_isnt_merged_or_left_in_the_queue_once_its_repository_keeps_merges",
+        "pull_reviews::a_restart_leaves_no_kept_pull_request_in_githubs_merge_queue"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-LAST-TOKEN-4620",
+      "area": "plans",
+      "claim": "The boss asks who merges a pull request again after it reads its GitHub token, a second one after a refused sign-in included, right before it asks GitHub to add the pull request to its merge queue. While the pull request is there, its card follows the setting even when the queue's words stay the same (#4620).",
+      "tests": [
+        "pull_reviews::a_setting_made_during_the_last_check_before_a_merge_keeps_it_with_the_owner",
+        "pull_reviews::a_setting_made_in_githubs_merge_queue_takes_the_pull_request_out_of_it"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-PULL-REPO-4620",
+      "area": "plans",
+      "claim": "Who merges a pull request goes by the repository it is in, also once its folder is linked to another one (#4620).",
+      "tests": [
+        "lib::plan::merges::a_pull_request_stays_in_its_repository_once_its_folder_is_linked_to_another"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-ANYWAY-SETTING-4620",
+      "area": "plans",
+      "claim": "A Merge anyway on a merge that a project's or a repository's setting keeps ends with that setting, also while the boss leaves every merge to its owner: a setting made later doesn't revive it (#4620).",
+      "tests": [
+        "lib::plan::owner_merge::a_merge_anyway_ends_with_the_setting_it_overrides_whoever_merges_then"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-BOT-QUEUE-OFF-4620",
+      "area": "plans",
+      "claim": "A dependency bot's pull request that the boss added to GitHub's merge queue is taken out of it once its repository keeps merges with its owner, also when the repository's dependency handling was turned off since, or GitHub never answered the request that added it (#4620).",
+      "tests": [
+        "lib::repo_deps::a_bot_pull_request_leaves_the_merge_queue_with_no_answer_and_the_setting_off"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-WAITING-SIGNOFF-4620",
+      "area": "plans",
+      "claim": "While a setting keeps a sign-off with its owner, the boss reads the settings, the connected peers and the run's finished steps again every few seconds, and answers the sign-off itself once nothing keeps it and delegated sign-offs are on. A finished step beside the sign-off counts in the repository it ran in; a folder whose agent, as an older one, doesn't say whether it could read its links is in a repository that isn't known (#4620).",
+      "tests": [
+        "lib::plan::release_bump::a_waiting_sign_off_goes_by_where_a_parallel_step_ran_once_it_is_done",
+        "lib::project::a_plans_work_is_in_every_repository_its_folders_are_linked_to_and_unknown_when_offline",
+        "ui::a_project_that_keeps_sign_offs_leaves_them_to_the_owner_and_others_are_delegated"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-REPO-FILE-4620",
+      "area": "plans",
+      "claim": "A repo-settings.json without its list of repositories counts as one that can't be read: it keeps merges and sign-offs with the owner, and no change overwrites it (#4620).",
+      "tests": [
+        "lib::repo_settings::a_change_never_overwrites_repository_settings_that_cant_be_read"
+      ]
+    }
+  ]
+}

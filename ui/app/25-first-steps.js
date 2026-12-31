@@ -330,6 +330,18 @@ function mergeMethodNode(method) {
   return el("p", { class: "task-progress merge-method" }, `Merge method: ${method}`);
 }
 
+/** Who merges pull request step `t`'s pull request, and why (#4620), from its `merge_by`
+ * ({ who, from, why }): `why` in the boss's words, which also say when a setting couldn't be
+ * read, after who merges unless they already say it. None for a step without it. */
+function mergeByNode(t) {
+  const by = t.merge_by ?? t.progress?.merge_by;
+  const who = { owner: "The owner merges", boss: "The boss merges" }[by?.who];
+  const why = String(by?.why ?? "").trim();
+  if (!who && !why) return null;
+  const text = !who || why.startsWith(who) ? why : why ? `${who}: ${why}` : `${who}.`;
+  return el("p", { class: "task-progress merge-by", text });
+}
+
 /** Merge as owner… (#3040), by `plan:step`: the approvals under way, whose button stays busy
  * and says so while the cards are drawn again, and the last refusal of each ({ hash, text }), in
  * the agent's words, shown while the card shows the diff it refused until the next try. */
@@ -2120,6 +2132,7 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
   if (inLine) node.append(inLine);
   const noChecksTool = checksToolGap(t);
   if (noChecksTool) node.append(checksToolGapNode(noChecksTool));
+  forgetMergeAnyways(t);
   // A ready pull request's turn in the boss's merge queue for its repository.
   if (t.status === "running" && t.progress?.merge_queue) {
     // Held while its repository's main is failing (#1879): its owner may merge it anyway.
@@ -2131,6 +2144,9 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
         text: `waiting since ${stamp(t.progress.merge_queue_since_ms)}` }));
     }
   }
+  // Who merges its pull request, and the setting that says so (#4620).
+  const mergeBy = t.pull_request && ["running", "waiting"].includes(t.status) ? mergeByNode(t) : null;
+  if (mergeBy) node.append(mergeBy);
   // The .proofkin/ change of a merge the boss left to its owner, who may approve it (#3040).
   const ownerMerge = t.status === "running" ? ownerMergeNode(t, planGoing) : null;
   if (ownerMerge) node.append(ownerMerge);

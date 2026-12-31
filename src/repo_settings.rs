@@ -11,12 +11,21 @@
 //! Change sets a repository's account once it reaches the repository again, as Connect checks it
 //! ([`change_account`]), and its tracker as `proofkin tracker link <tracker> --repo` maps it,
 //! with the same privacy guard ([`crate::tracker::link_repo`]).
+//!
+//! A repository also saves whether its merges and its sign-offs stay with its owner (#4620, see
+//! [`crate::owner_keeps`]), in the owner's `repo-settings.json` ([`RepoKeeps`]). It holds for
+//! every plan that works in it, in a project or not.
 
-use anyhow::Result;
-use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::gh_auth::GhAccount;
+use crate::inbox::repos::{InboxRepos, RepoChange, RepoSettings as InboxSettings};
+use crate::owner_keeps::{KeepsChange, OwnerKeeps};
 use crate::profile::Profile;
+use crate::project::{StepRepo, same_host};
 use crate::repo_account::{
     AZURE_HOST, Cli, CredentialStore, Reach, RepoAccount, RepoAccounts, RepoHost, RepoRef,
 };
@@ -109,7 +118,8 @@ fn kind(account: &RepoAccount) -> &'static str {
     }
 }
 
-pub(crate) fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
+/// Whether `a` and `b` are the same repository, in any case.
+pub fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
     a.host.eq_ignore_ascii_case(&b.host) && a.slug.eq_ignore_ascii_case(&b.slug)
 }
 
@@ -285,13 +295,213 @@ pub async fn change_account(
     Ok((repo, reach))
 }
 
+/// A repository that keeps its merges or its sign-offs with its owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct KeptRepo {
+    repo: RepoRef,
+    keeps: OwnerKeeps,
+}
+
+/// The owner's `repo-settings.json`: the repositories that keep their merges or sign-offs with
+/// their owner. The boss's setting holds for one that isn't in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoKeeps {
+    // Required: a file without it can't be read as one that keeps nothing.
+    repos: Vec<KeptRepo>,
+}
+
+impl RepoKeeps {
+    pub fn path(profile_dir: &Path) -> PathBuf {
+        profile_dir.join("repo-settings.json")
+    }
+
+    /// Those saved in `profile_dir`: none when there is no such file.
+    pub fn load(profile_dir: &Path) -> Result<Self> {
+        let path = Self::path(profile_dir);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.repos.is_empty()
+    }
+
+    /// The repositories in it, each with what it keeps.
+    pub fn all(&self) -> impl Iterator<Item = (&RepoRef, OwnerKeeps)> {
+        self.repos.iter().map(|kept| (&kept.repo, kept.keeps))
+    }
+
+    /// What `repo` keeps with its owner.
+    pub fn get(&self, repo: &RepoRef) -> OwnerKeeps {
+        self.all()
+            .find(|(kept, _)| same_repo(kept, repo))
+            .map(|(_, keeps)| keeps)
+            .unwrap_or_default()
+    }
+
+    /// Those that `repos` name, each with what it keeps. One whose host isn't known names the
+    /// repository of its slug on any host.
+    pub fn of<'a>(
+        &self,
+        repos: impl IntoIterator<Item = &'a StepRepo>,
+    ) -> Vec<(&RepoRef, OwnerKeeps)> {
+        let repos: Vec<&StepRepo> = repos.into_iter().collect();
+        self.all()
+            .filter(|(kept, _)| {
+                repos.iter().any(|repo| {
+                    repo.slug.eq_ignore_ascii_case(&kept.slug)
+                        && repo
+                            .host
+                            .as_deref()
+                            .is_none_or(|host| same_host(host, &kept.host))
+                })
+            })
+            .collect()
+    }
+
+    /// Makes `change` to what `repo` keeps, and returns it. One that keeps nothing is left out.
+    fn set(&mut self, repo: &RepoRef, change: KeepsChange) -> OwnerKeeps {
+        let keeps = change.apply(self.get(repo));
+        self.repos.retain(|kept| !same_repo(&kept.repo, repo));
+        if !keeps.is_unset() {
+            self.repos.push(KeptRepo {
+                repo: repo.clone(),
+                keeps,
+            });
+            self.repos.sort_by_key(|kept| kept.repo.to_string());
+        }
+        keeps
+    }
+}
+
+/// A repository whose [`OwnerKeeps`] was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepsChanged {
+    pub repo: RepoRef,
+    pub keeps: OwnerKeeps,
+    /// Whether the owner has it connected or linked. A folder of only a peer's may still be
+    /// linked to one they haven't, but its name may also be misspelled.
+    pub known: bool,
+}
+
+/// Makes `change` to what repository `input` (as `proofkin inbox repo list` shows it, a linked
+/// repository's folder, `host/owner/repo` or its URL) keeps with the owner of `profile`. It
+/// needn't be connected. Nothing is saved over a file that can't be read.
+pub fn change_keeps(profile: &Profile, input: &str, change: KeepsChange) -> Result<KeepsChanged> {
+    let owner = profile.account_profile()?;
+    let accounts = RepoAccounts::load(&owner.dir)?;
+    let repo = match crate::inbox::repos::named(&accounts, input) {
+        Ok(repo) => repo,
+        Err(_) => {
+            let default_host = owner.github_account().map_or_else(
+                || crate::github::default_host().to_owned(),
+                |(host, _)| host,
+            );
+            let named = crate::tracker::parse_repository(&owner, input, &default_host)?;
+            // As a linked folder has it, or the setting would never apply there.
+            RepoRef {
+                host: crate::github::canonical_host(&named.host),
+                ..named
+            }
+        }
+    };
+    let known = accounts
+        .accounts
+        .iter()
+        .any(|connected| same_repo(&connected.repo, &repo))
+        || crate::github::RepoStore::load(&owner.repos_path())?
+            .repos
+            .iter()
+            .any(|linked| {
+                same_host(&linked.host, &repo.host) && linked.slug.eq_ignore_ascii_case(&repo.slug)
+            });
+    let (keeps, ()) = save_keeps(&owner.dir, &repo, change, |save| save())?;
+    Ok(KeepsChanged { repo, keeps, known })
+}
+
+/// Makes `change` to the Inbox settings of the connected repository `name` in `profile`, and
+/// `keeps` to what it keeps with its owner: both, or neither on an error.
+pub fn change_repo(
+    profile: &Profile,
+    name: &str,
+    change: RepoChange,
+    keeps: KeepsChange,
+) -> Result<InboxSettings> {
+    let accounts = RepoAccounts::load(&profile.dir)?;
+    let repo = crate::inbox::repos::named(&accounts, name)?;
+    if keeps.is_empty() {
+        return crate::inbox::repos::set(profile, &repo, change);
+    }
+    let owner = profile.account_profile()?;
+    let (_, set) = save_keeps(&owner.dir, &repo, keeps, |save| {
+        InboxRepos::update(profile, |inbox| {
+            let set = inbox.set(&accounts, &repo, change)?.clone();
+            save()?;
+            Ok(set)
+        })
+    })?;
+    Ok(set)
+}
+
+/// Makes `change` to what `repo` keeps in the settings in `dir`, and returns it with what `write`
+/// does. `write` saves the change with its argument; when it fails after that, the settings go
+/// back to what they were.
+fn save_keeps<T>(
+    dir: &Path,
+    repo: &RepoRef,
+    change: KeepsChange,
+    write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
+) -> Result<(OwnerKeeps, T)> {
+    let path = RepoKeeps::path(dir);
+    let _lock = crate::store::FileLock::acquire(&path)?;
+    let before = RepoKeeps::load(dir)?;
+    let mut after = before.clone();
+    let keeps = after.set(repo, change);
+    let save =
+        |kept: &RepoKeeps| crate::store::write_atomic(&path, &serde_json::to_vec_pretty(kept)?);
+    let mut saved = false;
+    let written = write(&mut || {
+        save(&after)?;
+        saved = true;
+        Ok(())
+    });
+    match written {
+        Ok(value) => Ok((keeps, value)),
+        Err(e) if saved => {
+            save(&before)
+                .with_context(|| format!("putting {} back after: {e:#}", path.display()))?;
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What `repo` keeps with the owner of `profile`, in words, or that it couldn't be read.
+pub fn describe_keeps(profile: &Profile, repo: &RepoRef) -> String {
+    let kept = profile
+        .account_profile()
+        .and_then(|owner| RepoKeeps::load(&owner.dir));
+    match kept {
+        Ok(kept) => kept.get(repo).describe(),
+        Err(_) => UNREADABLE.to_owned(),
+    }
+}
+
+/// What the commands say of repositories' settings that can't be read.
+pub const UNREADABLE: &str = "merges and sign-offs: owner, as the repositories' settings (repo-settings.json) couldn't be \
+     read";
+
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::owner_keeps::{DelegateKept, MergeKept};
     use crate::profile::GithubAuth;
     use crate::repo_account::Connected;
     use crate::tracker::{RepoTrackers, TrackerRef};
@@ -382,6 +592,151 @@ mod tests {
                 dir.join("gh.log").display().to_string(),
             ],
         )
+    }
+
+    #[test]
+    fn a_repository_saves_what_stays_with_its_owner_until_it_goes_back_to_the_bosss_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let azure = repo("dev.azure.com", "acme/Shop App/api");
+        connect(&profile, azure.clone(), RepoAccount::AzureToken);
+        let owner = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: None,
+        };
+        let off = KeepsChange {
+            merge: None,
+            delegate: Some(DelegateKept::Off),
+        };
+
+        // A connected one by the name the commands show, any other by its host and name.
+        let api = change_keeps(&profile, "dev.azure.com/acme/Shop App/api", owner).unwrap();
+        assert_eq!((&api.repo, api.known), (&azure, true));
+        let web = change_keeps(&profile, "acme/web", off).unwrap();
+        assert_eq!(web.repo, repo("github.com", "acme/web"));
+        assert!(!web.known, "neither connected nor linked");
+        let web = change_keeps(&profile, "https://github.com/Acme/Web", owner).unwrap();
+        assert!(web.keeps.merge_owner && web.keeps.delegate_off, "one entry");
+        let kept = RepoKeeps::load(&profile.dir).unwrap();
+        assert_eq!(kept.all().count(), 2);
+        assert_eq!(
+            describe_keeps(&profile, &azure),
+            "merges: owner; sign-offs: the boss's setting"
+        );
+        assert!(
+            change_keeps(&profile, "web", owner).is_err(),
+            "no such folder"
+        );
+
+        // A digital worker's plans go by its owner's.
+        let mut worker = Profile::open_in(dir.path(), "worker").unwrap();
+        worker.config.owner = Some("boss".into());
+        assert_eq!(
+            describe_keeps(&worker, &repo("github.com", "acme/web")),
+            "merges: owner; sign-offs: owner"
+        );
+
+        let back = KeepsChange {
+            merge: Some(MergeKept::Default),
+            delegate: Some(DelegateKept::Default),
+        };
+        for name in ["dev.azure.com/acme/Shop App/api", "acme/web"] {
+            assert!(change_keeps(&profile, name, back).unwrap().keeps.is_unset());
+        }
+        assert!(RepoKeeps::load(&profile.dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_www_github_com_url_sets_what_a_folder_linked_to_that_repository_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let owner = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: None,
+        };
+        let url = "https://www.github.com/acme/web";
+        let set = change_keeps(&profile, url, owner).unwrap();
+        assert_eq!(set.repo, repo("github.com", "acme/web"));
+        let (host, slug) = crate::github::parse_link(url, "github.com").unwrap();
+        let linked = StepRepo {
+            host: Some(host),
+            slug,
+        };
+        let kept = RepoKeeps::load(&profile.dir).unwrap();
+        assert_eq!(kept.of([&linked]).len(), 1);
+
+        connect(
+            &profile,
+            repo("github.com", "acme/web"),
+            RepoAccount::GhAuth { user: "bob".into() },
+        );
+        assert!(change_keeps(&profile, url, owner).unwrap().known);
+        assert_eq!(RepoKeeps::load(&profile.dir).unwrap().all().count(), 1);
+    }
+
+    #[test]
+    fn a_change_never_overwrites_repository_settings_that_cant_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let path = RepoKeeps::path(&profile.dir);
+        // One without `repos` isn't one that keeps nothing.
+        for damaged in ["{\"repos\": [", "{\"repositories\": []}", "{}"] {
+            std::fs::write(&path, damaged).unwrap();
+            let change = KeepsChange {
+                merge: Some(MergeKept::Default),
+                delegate: None,
+            };
+            assert!(change_keeps(&profile, "acme/web", change).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+            let shown = describe_keeps(&profile, &repo("github.com", "acme/web"));
+            assert_eq!(shown, UNREADABLE);
+        }
+    }
+
+    #[test]
+    fn a_change_of_both_a_repositorys_inbox_settings_and_what_it_keeps_saves_both_or_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let web = repo("github.com", "acme/web");
+        let bob = RepoAccount::GhAuth { user: "bob".into() };
+        connect(&profile, web.clone(), bob);
+        let on = RepoChange {
+            on: Some(true),
+            ..RepoChange::default()
+        };
+        let owner = KeepsChange {
+            merge: Some(MergeKept::Owner),
+            delegate: None,
+        };
+        let path = RepoKeeps::path(&profile.dir);
+        std::fs::write(&path, "{\"repos\": [").unwrap();
+        assert!(change_repo(&profile, "acme/web", on.clone(), owner).is_err());
+        assert_eq!(InboxRepos::load(&profile).unwrap().get(&web), None);
+
+        std::fs::remove_file(&path).unwrap();
+        let refused = RepoChange {
+            description: Some("two\nlines".into()),
+            ..on.clone()
+        };
+        assert!(change_repo(&profile, "acme/web", refused, owner).is_err());
+        assert!(RepoKeeps::load(&profile.dir).unwrap().is_empty());
+
+        assert!(change_repo(&profile, "acme/web", on, owner).unwrap().on);
+        let kept = RepoKeeps::load(&profile.dir).unwrap();
+        assert!(kept.get(&web).merge_owner);
+
+        // The Inbox's settings couldn't be written after those were.
+        let back = KeepsChange {
+            merge: Some(MergeKept::Default),
+            delegate: None,
+        };
+        let failed = save_keeps(&profile.dir, &web, back, |save| -> Result<()> {
+            save()?;
+            assert!(RepoKeeps::load(&profile.dir)?.is_empty());
+            anyhow::bail!("the disk is full")
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "the disk is full");
+        assert_eq!(RepoKeeps::load(&profile.dir).unwrap(), kept);
     }
 
     #[test]

@@ -3258,6 +3258,13 @@
         <input id="project-tracker" type="text" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="acme/tasks" aria-describedby="project-tracker-hint">
       </label>
       <p class="muted small" id="project-tracker-hint">Where the project's plans are tracked: a repository's issues, as <span class="mono">owner/repo</span> or <span class="mono">host/owner/repo</span>, or Azure Boards, as <span class="mono">ado:organization/project</span>. Empty: <span id="project-tracker-first">the first repository</span>, or its project's Azure Boards if it is on Azure Repos.</p>
+      <fieldset class="field project-keeps">
+        <legend>What stays with you <span class="muted">(optional)</span></legend>
+        <label class="check"><input id="project-keep-merges" type="checkbox" aria-describedby="project-keep-merges-hint"> <span>You merge its pull requests</span></label>
+        <p class="muted small" id="project-keep-merges-hint">Ticked, the boss leaves every merge of this project's plans to you. Not ticked, the boss's setting applies. For everything in a repository, use <span class="mono">proofkin inbox repo set owner/repo --merge owner</span>.</p>
+        <label class="check"><input id="project-keep-signoffs" type="checkbox" aria-describedby="project-keep-signoffs-hint"> <span>You answer its sign-offs</span></label>
+        <p class="muted small" id="project-keep-signoffs-hint">Ticked, the boss leaves every sign-off of this project's plans to you. Not ticked, the boss's setting applies. For everything in a repository, use <span class="mono">proofkin inbox repo set owner/repo --delegate off</span>.</p>
+      </fieldset>
       <p class="form-error" id="project-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" class="btn" id="project-cancel">Cancel</button>

@@ -27,6 +27,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub use super::owner_merge::MergeAsk;
+
 /// How long an entry stays without its plan marking it seen.
 pub const STALE: Duration = Duration::from_secs(5 * 60);
 
@@ -95,6 +97,10 @@ pub struct Entry {
     /// What it waits for besides its turn, if anything (#3041); see [`Waits`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<Waits>,
+    /// What its plan says about who merges it (#4620), which the boss asks again before it
+    /// merges it in a batch. None is an entry of an older release, which takes its turn alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<MergeAsk>,
     /// The folder of the automatic release whose version it bumps (#4742): the boss merges it
     /// only while its owner lets it release that folder's repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +124,7 @@ impl Entry {
             alone_turn: false,
             held: false,
             waits: None,
+            asks: Some(MergeAsk::default()),
             release: None,
         }
     }
@@ -132,6 +139,12 @@ impl Entry {
     /// The entry, held or not (see [`Entry::held`]).
     pub fn with_held(mut self, held: bool) -> Self {
         self.held = held;
+        self
+    }
+
+    /// The entry, with what its plan says about who merges it (see [`Entry::asks`]).
+    pub fn with_asks(mut self, asks: MergeAsk) -> Self {
+        self.asks = Some(asks);
         self
     }
 
@@ -153,11 +166,17 @@ impl Entry {
     }
 
     fn has_head(&self) -> bool {
-        self.head.is_some() && self.branch.is_some()
+        self.head.is_some() && self.branch.is_some() && self.asks.is_some()
+    }
+
+    /// Whether the boss merges it only by its owner's Merge anyway (#4620), which may end before
+    /// the merge: only its own plan sees that, so it is never tested in a batch.
+    fn by_anyway(&self) -> bool {
+        self.asks.as_ref().is_some_and(|asks| asks.anyway)
     }
 
     fn batchable(&self) -> bool {
-        self.has_head() && !self.alone && self.waits.is_none()
+        self.has_head() && !self.alone && !self.by_anyway() && self.waits.is_none()
     }
 
     fn member(&self) -> Member {
@@ -168,6 +187,7 @@ impl Entry {
             url: self.url.clone(),
             head: self.head.clone().unwrap_or_default(),
             branch: self.branch.clone().unwrap_or_default(),
+            asks: self.asks.clone(),
             release: self.release.clone(),
         }
     }
@@ -182,6 +202,9 @@ pub struct Member {
     pub url: String,
     pub head: String,
     pub branch: String,
+    /// What its plan says about who merges it (see [`Entry::asks`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<MergeAsk>,
     /// As its [`Entry::release`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
@@ -359,6 +382,24 @@ pub struct Checked {
     pub at: u64,
 }
 
+/// A ready pull request the boss added to GitHub's merge queue, or is about to, and the head it
+/// added (#4620): its plan takes it out once a setting keeps its merge with its owner, though a
+/// batch added it, this agent restarted or its run was resumed since. It is kept until GitHub says
+/// that the pull request left the queue, merged or closed, however long that takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnGithub {
+    pub run: String,
+    pub step: String,
+    /// The repository's queue: its host and owner/repo, in lowercase.
+    pub repo: String,
+    pub slug: String,
+    pub number: u64,
+    pub url: String,
+    pub head: String,
+    /// When (milliseconds since the Unix epoch).
+    pub at: u64,
+}
+
 /// The profile's merge queues.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Queues {
@@ -375,6 +416,9 @@ pub struct Queues {
     /// The pull requests found to break batches lately, newest last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broke: Vec<Broke>,
+    /// The pull requests the boss added to GitHub's merge queue, until it finds them out of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_github: Vec<OnGithub>,
     /// How many batches the profile's plans made: the next one's number follows.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub batches_made: u64,
@@ -789,6 +833,45 @@ impl Queues {
         }
     }
 
+    /// Records that the boss added a step's pull request to GitHub's merge queue.
+    pub fn added_to_github(&mut self, added: OnGithub) {
+        self.on_github
+            .retain(|on| !(on.run == added.run && on.step == added.step));
+        self.on_github.push(added);
+    }
+
+    /// The step's pull request in GitHub's merge queue, if the boss added it there.
+    pub fn on_github(&self, run: &str, step: &str) -> Option<&OnGithub> {
+        self.on_github
+            .iter()
+            .find(|on| on.run == run && on.step == step)
+    }
+
+    /// Records that the step's pull request is no longer in GitHub's merge queue at `head`.
+    pub fn left_github(&mut self, run: &str, step: &str, head: &str) {
+        self.on_github
+            .retain(|on| !(on.run == run && on.step == step && on.head == head));
+    }
+
+    /// Records that the step's pull request merged or closed, which ended the step: none of its
+    /// heads is in GitHub's merge queue.
+    pub fn ended_on_github(&mut self, run: &str, step: &str) {
+        self.on_github
+            .retain(|on| !(on.run == run && on.step == step));
+    }
+
+    /// Gives pull request `number` of the repository `repo` (its key), which `step` of `run` took
+    /// over from another run, to that step where the boss added it to GitHub's merge queue for the
+    /// other run.
+    pub fn adopt_on_github(&mut self, repo: &str, number: u64, run: &str, step: &str) {
+        for on in &mut self.on_github {
+            if on.repo == repo && on.number == number {
+                run.clone_into(&mut on.run);
+                step.clone_into(&mut on.step);
+            }
+        }
+    }
+
     /// Takes the steps' pull requests out of their queues.
     pub fn leave(&mut self, run: &str, steps: &[&str]) {
         self.entries
@@ -1031,7 +1114,10 @@ impl Queues {
         // are tested on top of it in a train (#3041). One that goes alone for another reason
         // than its turn doesn't lead a train.
         let train = line.first().is_some_and(|first| {
-            first.waits == Some(Waits::Ci) && first.has_head() && (!first.alone || first.alone_turn)
+            first.waits == Some(Waits::Ci)
+                && first.has_head()
+                && !first.by_anyway()
+                && (!first.alone || first.alone_turn)
         });
         let members: Vec<Member> = if train {
             line.iter()
@@ -1631,6 +1717,60 @@ mod tests {
         );
     }
 
+    /// Issue #4620: the queues keep that a pull request is in GitHub's merge queue for as long as
+    /// GitHub doesn't say that it left, also for the run that takes it over from a stopped one.
+    #[test]
+    fn a_pull_request_in_githubs_merge_queue_is_kept_until_it_ends_and_follows_a_resumed_run() {
+        let mut queues = Queues::default();
+        let long_ago = now_ms() - 30 * 24 * 60 * 60 * 1000;
+        for (number, step) in [(5, "a"), (9, "b")] {
+            queues.added_to_github(OnGithub {
+                run: "stopped".into(),
+                step: step.into(),
+                repo: APP.into(),
+                slug: "acme/app".into(),
+                number,
+                url: format!("https://github.com/acme/app/pull/{number}"),
+                head: "h".into(),
+                at: long_ago,
+            });
+        }
+        queues.drop_stale(now_ms());
+        queues.adopt_on_github(APP, 5, "resumed", "ship");
+        assert!(queues.on_github("stopped", "a").is_none());
+        assert_eq!(queues.on_github("resumed", "ship").unwrap().number, 5);
+        assert_eq!(queues.on_github("stopped", "b").unwrap().number, 9);
+        queues.ended_on_github("resumed", "ship");
+        assert!(queues.on_github("resumed", "ship").is_none());
+        assert_eq!(queues.on_github.len(), 1);
+    }
+
+    /// Issue #4620: one the boss merges only by its owner's Merge anyway takes its turn alone,
+    /// and leads no train, as only its own plan sees that the click ended.
+    #[test]
+    fn a_merge_anyway_is_never_tested_or_merged_in_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        let anyway = |entry: Entry| {
+            entry.with_asks(MergeAsk {
+                anyway: true,
+                ..MergeAsk::default()
+            })
+        };
+        join(&path, anyway(ready(5, "a"))).unwrap();
+        for (number, step) in [(9, "b"), (7, "c")] {
+            join(&path, ready(number, step)).unwrap();
+        }
+        set_trigger(&path, APP, None).unwrap();
+        assert_eq!(turn(&path, "r1", "a", 4).unwrap().1, Turn::Alone);
+        set_waits(&path, "a", Some(Waits::Ci));
+        assert_eq!(turn(&path, "r1", "b", 4).unwrap().1, Turn::Wait, "no train");
+        leave(&path, "r1", &["a"]).unwrap();
+        // One behind the others ends their batch.
+        join(&path, anyway(ready(11, "d"))).unwrap();
+        assert_eq!(numbers(&led(&path, "b", 4)), [9, 7]);
+    }
+
     /// Issue #3041: a train that fails CI is split as a batch is; the pull request that leaves
     /// for its CI-fix round while under suspicion is named as the one that breaks it, and the
     /// others are tested together again.
@@ -1756,6 +1896,7 @@ mod tests {
             url: String::new(),
             head: String::new(),
             branch: String::new(),
+            asks: None,
             release: None,
         };
         let mut batch = Batch {

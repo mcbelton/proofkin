@@ -472,8 +472,19 @@ impl GhApi {
     }
 
     async fn call(&self, query: &str, variables: &Value) -> Result<Reply> {
+        self.graphql_if(query, variables, &|| Ok(())).await
+    }
+
+    /// Asks GitHub `query` once, unless `may` refuses it: asked with each token this tries, once
+    /// it has the token and right before it sends the request.
+    pub(crate) async fn graphql_if(
+        &self,
+        query: &str,
+        variables: &Value,
+        may: &(dyn Fn() -> Result<()> + Send + Sync),
+    ) -> Result<Reply> {
         let body = serde_json::to_vec(&json!({ "query": query, "variables": variables }))?;
-        let out = self.run_with_body(&["graphql"], &body).await?;
+        let out = self.run_with_body_if(&["graphql"], &body, may).await?;
         let retry_after = retry_after_header(&out.stdout);
         let out = self.without_headers(out);
         graphql_reply(&out.stdout, &out.stderr, retry_after)
@@ -490,7 +501,18 @@ impl GhApi {
     /// Calls `gh api` with `body` as its input; the output starts with the status line and
     /// headers of GitHub's answer (`--include`).
     async fn run_with_body(&self, args: &[&str], body: &[u8]) -> Result<std::process::Output> {
+        self.run_with_body_if(args, body, &|| Ok(())).await
+    }
+
+    /// [`Self::run_with_body`], unless `may` refuses it (see [`Self::graphql_if`]).
+    async fn run_with_body_if(
+        &self,
+        args: &[&str],
+        body: &[u8],
+        may: &(dyn Fn() -> Result<()> + Send + Sync),
+    ) -> Result<std::process::Output> {
         self.with_gh(|mut cmd| {
+            let allowed = may();
             cmd.arg("api")
                 .args(args)
                 .args(["--hostname", &self.creds.host, "--input", "-", "--include"])
@@ -498,6 +520,7 @@ impl GhApi {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             async move {
+                allowed?;
                 let mut child = cmd.spawn().context("running the GitHub CLI (gh)")?;
                 if let Some(mut stdin) = child.stdin.take() {
                     stdin

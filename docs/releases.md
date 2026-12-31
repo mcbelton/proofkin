@@ -263,6 +263,11 @@ Only this run's designated sign-off uses the **bump sign-off policy**, without a
   ([commands](commands.md#audit-log)), with its reason. An approval says that the policy
   gave it, and no person.
 
+In a repository that
+[keeps sign-offs with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner), or with
+`delegate: off` in the bump's plan, the policy doesn't answer: the sign-off waits for you. One
+that keeps merges leaves the bump's pull request for you to merge.
+
 If the plan is stopped and resumed, the release follows the run that resumed it, and its
 sign-off is yours. To **give up a bump** before it is tagged, stop its plan or close its pull
 request, wait for the hold, then turn automatic releases off and back on. The audit log

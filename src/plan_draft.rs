@@ -1497,6 +1497,7 @@ fn prompt_with_times(request: &Request, available: &Available, history: &History
             ),
         );
     }
+    text += &defaults::owner_keeps_section(project_of(request).as_deref(), available);
     if !request.attached.is_empty() {
         text += &attached_section(request);
     }
@@ -1871,6 +1872,19 @@ fn subject_of(text: &str) -> Option<String> {
     Some(subject.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
+/// The project the plan `request` asks for is in. A plan written again stays in its own, unless
+/// the owner asks to drop it (#4421).
+fn project_of(request: &Request) -> Option<String> {
+    match (&request.project, &request.change) {
+        (Some(project), _) => Some(project.name.clone()),
+        (None, Some(change)) => kept_parts::kept_project(
+            &Plan::parse_lines(&change.plan).0,
+            &kept_parts::asked_for(&change.note, &request.answers),
+        ),
+        (None, None) => None,
+    }
+}
+
 /// Plan `plan` drafted in `project`: with its `project:` line first if the model left it
 /// out.
 fn in_project(plan: String, project: Option<&str>) -> String {
@@ -2044,15 +2058,7 @@ pub(crate) async fn write(
             &redacted(&note),
         );
     }
-    // A plan written again stays in its project, unless the owner asks to drop it (#4421).
-    let project = match (&request.project, &request.change) {
-        (Some(project), _) => Some(project.name.clone()),
-        (None, Some(change)) => kept_parts::kept_project(
-            &Plan::parse_lines(&change.plan).0,
-            &kept_parts::asked_for(&change.note, &request.answers),
-        ),
-        (None, None) => None,
-    };
+    let project = project_of(request);
     // Whether the prompt that asks again after each answer names the plan's gaps: they go back
     // once.
     let named: Mutex<Vec<bool>> = Mutex::new(Vec::new());
@@ -2172,6 +2178,7 @@ pub(crate) async fn write(
     }
     let plan = tidy::options_in_backticks(&written.plan);
     let (plan, left) = tidy::without_placeholders(&plan);
+    let plan = defaults::with_owner_keeps(&plan, available);
     let questions = questions::merged(written.questions, left);
     let plan = format!(
         "{}\n{plan}\n",
@@ -2523,7 +2530,10 @@ mod tests {
     use crate::factory::draft::tests::Scripted;
     use crate::github::RepoStore;
     use crate::models::ModelChoice;
+    use crate::owner_keeps::tests::{change, free_boss, set_project, set_repo, setting};
+    use crate::owner_keeps::{DelegateKept, MergeKept};
     use crate::plan::{Squad, StepState};
+    use crate::profile::PlanMerge;
     use crate::shares::ShareInfo;
 
     const SECRET: &str = "ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2";
@@ -6660,6 +6670,242 @@ mod tests {
             assert!(!matches!(drafted, Ok(Ok(_))), "{first}");
             assert_eq!(model.script.asked().len(), 1, "{first}");
             assert!(draft.finish(), "{first}");
+        }
+    }
+
+    /// [`checked`] for a boss that merges and signs off by its own setting, whose worker alice
+    /// takes pull request steps in folder app of acme/app and web of acme/web.
+    fn two_repos() -> (Fixture, Profile) {
+        let mut f = checked();
+        let profile = free_boss(f.dir.path());
+        let alice = &mut f.available.peers[0];
+        alice.shares[0].pull_requests = true;
+        alice.shares[0].repo = Some("acme/app".into());
+        let mut web = alice.shares[0].clone();
+        web.name = "web".into();
+        web.repo = Some("acme/web".into());
+        alice.shares.push(web);
+        f.available.profile = Some(profile.clone());
+        f.available.recipients.owner = Some(profile.clone().into());
+        (f, profile)
+    }
+
+    /// The request for a plan in project shop, as saved now.
+    fn in_shop(f: &mut Fixture, profile: &Profile) -> Request {
+        f.available.projects = ProjectStore::load(&profile.projects_path()).unwrap();
+        Request {
+            project: f.available.projects.get("shop").cloned(),
+            ..goal("Keep empty lines")
+        }
+    }
+
+    /// A plan that says nothing of who merges or signs off, but for a merge it holds.
+    const TWO_PULLS: &str = "claim: C-1 Empty lines are kept\n\
+                             fix @alice:app Fix the parser\n\
+                             ok after fix approve @me claims=C-1 Are empty lines kept?\n\
+                             ship after ok pr @alice:app merge=hold Keep empty lines\n\
+                             show after fix @alice:web Show them\n\
+                             ship-web after show pr @alice:web Show empty lines";
+
+    /// [`TWO_PULLS`] with the owner merging in web, and in app too if `both`.
+    fn owner_merges(both: bool) -> String {
+        let plan = TWO_PULLS.replace("pr @alice:web Show", "pr @alice:web merge=owner Show");
+        if both {
+            plan.replace("merge=hold", "merge=owner")
+        } else {
+            plan
+        }
+    }
+
+    /// The draft of a model that writes `plan` for `request`: its plan without the header, what
+    /// its problems say of who merges and signs off (whether as a note, and the message), and
+    /// the prompt.
+    async fn drafted_as(
+        plan: &str,
+        request: &Request,
+        available: &Available,
+    ) -> (String, BTreeMap<String, bool>, String) {
+        let model = Scripted::new(&[fenced(plan)]);
+        let out = write(&model, default_model(), request, available, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(out.errors(), 0, "{:?}", out.problems);
+        let said = out
+            .problems
+            .iter()
+            .filter(|p| p.code == Some("owner-keeps"))
+            .map(|p| (p.message.clone(), p.info))
+            .collect();
+        let asked = model.asked()[0].0.prompt.clone();
+        (without_header(&out.plan), said, asked)
+    }
+
+    const KEEPS_SECTION: &str = "## Who merges and who signs off";
+
+    /// #4620: a draft for a project that keeps merges and sign-offs with its owner says so on
+    /// each pull request step and for the plan, once each, though neither the goal nor the
+    /// model does; and the model is told why.
+    #[tokio::test]
+    async fn a_draft_for_a_project_that_keeps_merges_and_sign_offs_says_so() {
+        let (mut f, profile) = two_repos();
+        set_project(&profile, setting(true));
+        let request = in_shop(&mut f, &profile);
+        let want = format!("project: shop\ndelegate: off\n{}", owner_merges(true));
+        let merges = "The owner merges: project shop keeps merges with the owner.";
+        let signs_off = "The owner signs off: project shop keeps sign-offs with the owner.";
+        // A model that writes the lines itself gets none twice.
+        for written in [TWO_PULLS, want.as_str()] {
+            let (plan, said, asked) = drafted_as(written, &request, &f.available).await;
+            assert_eq!(plan, want);
+            let notes = [(merges.to_owned(), true), (signs_off.to_owned(), true)];
+            assert_eq!(said, BTreeMap::from(notes));
+            for told in [
+                KEEPS_SECTION.to_owned(),
+                format!("- Put `merge=owner` on every `pr` step. {merges}\n"),
+                format!("- Write the line `delegate: off`. {signs_off}\n"),
+            ] {
+                assert!(asked.contains(&told), "{told:?} in {asked}");
+            }
+        }
+
+        // Only what the project keeps, also in a plan of it that is written again.
+        set_project(&profile, change(MergeKept::Default, DelegateKept::Off));
+        let again = Request {
+            change: Some(Change {
+                plan: format!("project: shop\n{TWO_PULLS}"),
+                note: "Say it in the docs".into(),
+            }),
+            ..goal("Keep empty lines")
+        };
+        let (plan, _, asked) = drafted_as(TWO_PULLS, &again, &f.available).await;
+        assert_eq!(plan, format!("project: shop\ndelegate: off\n{TWO_PULLS}"));
+        assert!(
+            asked.contains(signs_off) && !asked.contains(merges),
+            "{asked}"
+        );
+    }
+
+    /// #4620: a draft in no project follows a repository's setting on the pull requests in that
+    /// repository only, and a plan with no work there is as it was.
+    #[tokio::test]
+    async fn a_draft_in_no_project_follows_a_repositorys_setting_only_for_work_in_it() {
+        let (f, profile) = two_repos();
+        set_repo(&profile, setting(true));
+        let request = goal("Keep empty lines");
+        let web = "repository github.com/acme/web keeps";
+        let merges = format!("The owner merges: {web} merges with the owner.");
+        let signs_off = format!("The owner signs off: {web} sign-offs with the owner.");
+        let (plan, said, asked) = drafted_as(TWO_PULLS, &request, &f.available).await;
+        assert_eq!(plan, format!("delegate: off\n{}", owner_merges(false)));
+        for told in [
+            format!("- Put `merge=owner` on each `pr` step in this repository. {merges}\n"),
+            format!(
+                "- Write the line `delegate: off` if a step works in this repository. {signs_off}\n"
+            ),
+        ] {
+            assert!(asked.contains(&told), "{told:?} in {asked}");
+        }
+        assert_eq!(said, BTreeMap::from([(merges, true), (signs_off, true)]));
+
+        let elsewhere = TWO_PULLS.split("\nshow after").next().unwrap();
+        let (plan, said, _) = drafted_as(elsewhere, &request, &f.available).await;
+        assert_eq!(plan, elsewhere);
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// #4620: a draft whose work may be in a repository that isn't known now, that of a squad's
+    /// member that is away, gets no `delegate: off` or `merge=owner`, which would stay once the
+    /// member is back. The check still says that the owner signs off and merges now.
+    #[tokio::test]
+    async fn a_draft_keeps_nothing_with_the_owner_only_because_a_repository_isnt_known() {
+        let (mut f, profile) = two_repos();
+        set_repo(&profile, setting(true));
+        let members = ["alice", "away"].map(str::to_owned).to_vec();
+        f.available.squads.set("team", members).unwrap();
+        let written = "claim: C-1 Empty lines are kept\n\
+                       fix #team:app Fix the parser\n\
+                       ok after fix approve @me claims=C-1 Are empty lines kept?\n\
+                       ship after ok pr #team:app Keep empty lines";
+        let request = goal("Keep empty lines");
+        let (plan, said, _) = drafted_as(written, &request, &f.available).await;
+        assert_eq!(plan, written);
+        let waits = ["The owner signs off", "The owner merges"].map(|who| {
+            let why = "the repository's setting couldn't be read, as it isn't known which \
+                       repository this is.";
+            (format!("{who}: {why}"), false)
+        });
+        assert_eq!(said, BTreeMap::from(waits));
+
+        // Known work in the repository that keeps them still gets both.
+        let known = written.replace("#team:app", "#team:web");
+        let (plan, _, _) = drafted_as(&known, &request, &f.available).await;
+        let kept = known.replace("pr #team:web", "pr #team:web merge=owner");
+        assert_eq!(plan, format!("delegate: off\n{kept}"));
+    }
+
+    /// #4620: with no setting of the project or a repository, the draft and its prompt are as
+    /// they were, also when the boss's own setting leaves merges and sign-offs to the owner.
+    #[tokio::test]
+    async fn a_draft_without_a_projects_or_repositorys_setting_is_as_it_was() {
+        let (mut f, profile) = two_repos();
+        set_project(&profile, setting(false));
+        let request = in_shop(&mut f, &profile);
+        let alone = goal("Keep empty lines");
+        for owner_by_default in [false, true] {
+            if owner_by_default {
+                profile.set_plan_merge(PlanMerge::Owner).unwrap();
+                profile.set_delegate_signoffs(false).unwrap();
+            }
+            for (request, first) in [(&alone, ""), (&request, "project: shop\n")] {
+                let (plan, said, asked) = drafted_as(TWO_PULLS, request, &f.available).await;
+                assert_eq!(plan, format!("{first}{TWO_PULLS}"));
+                assert!(said.is_empty(), "{said:?}");
+                assert!(!asked.contains(KEEPS_SECTION), "{asked}");
+            }
+        }
+    }
+
+    /// #4620: a draft for which a setting can't be read, the repositories' or its project's,
+    /// keeps merges and sign-offs with the owner, warns that it couldn't be read, and tells the
+    /// model.
+    #[tokio::test]
+    async fn a_draft_with_a_setting_that_cant_be_read_keeps_both_with_the_owner() {
+        let (mut f, profile) = two_repos();
+        set_project(&profile, setting(false));
+        let in_shop = in_shop(&mut f, &profile);
+        let repos = crate::repo_settings::RepoKeeps::path(&profile.dir);
+        let projects = profile.projects_path();
+        // A plan in a project that can't be read has no tracker either, so that one has none.
+        for (damaged, request, project, track, whose) in [
+            (
+                &repos,
+                goal("Keep empty lines"),
+                "",
+                "",
+                "the repositories' settings",
+            ),
+            (
+                &projects,
+                in_shop,
+                "project: shop\n",
+                "track: off\n",
+                "project shop's setting",
+            ),
+        ] {
+            std::fs::write(damaged, "{").unwrap();
+            let written = format!("{track}{TWO_PULLS}");
+            let (plan, said, asked) = drafted_as(&written, &request, &f.available).await;
+            assert_eq!(
+                plan,
+                format!("{project}delegate: off\n{track}{}", owner_merges(true))
+            );
+            let merges = format!("The owner merges: {whose} couldn't be read.");
+            let signs_off = format!("The owner signs off: {whose} couldn't be read.");
+            for told in [&merges, &signs_off] {
+                assert!(asked.contains(told), "{told:?} in {asked}");
+            }
+            assert_eq!(said, BTreeMap::from([(merges, false), (signs_off, false)]));
+            std::fs::remove_file(damaged).unwrap();
         }
     }
 }

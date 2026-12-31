@@ -169,7 +169,15 @@ pub async fn check_schedule_plan(
     )
     .await?;
     match answer {
-        Some(answer) => serde_json::from_value(answer).context("reading the schedule check"),
+        Some(answer) => {
+            let mut messages: ScheduleMessages =
+                serde_json::from_value(answer).context("reading the schedule check")?;
+            if messages.person_waits.is_none() {
+                let waits = schedules::person_waits_offline(profile, &schedule.plan)?;
+                messages.person_waits = Some(waits);
+            }
+            Ok(messages)
+        }
         None => schedules::check_offline(profile, &schedule.plan).await,
     }
 }

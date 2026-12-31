@@ -1,0 +1,49 @@
+{
+  "claims": [
+    {
+      "id": "OWNER-KEEPS-GITHUB-QUEUE-4620",
+      "area": "plans",
+      "claim": "A plan's pull request that the boss added to GitHub's merge queue, and that no merge of the boss's follows there, because a batch added it or the boss restarted since, is taken out of the queue once a setting keeps its merge with its owner. While GitHub refuses, its card says that the queue will still merge it, and who merges it by the setting as it is now (#4620).",
+      "tests": [
+        "pull_reviews::a_batch_leaves_no_kept_pull_request_in_githubs_merge_queue",
+        "pull_reviews::a_restart_leaves_no_kept_pull_request_in_githubs_merge_queue",
+        "pull_reviews::a_setting_made_in_githubs_merge_queue_takes_the_pull_request_out_of_it"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-UNKNOWN-REPO-4620",
+      "area": "plans",
+      "claim": "A repository that isn't known, as while its peer is offline, keeps only what some repository's setting keeps, merges and sign-offs apart, and a draft writes neither delegate: off nor merge=owner only because a repository isn't known. A pull request step's merge follows the repository of every peer that may open it, those of its squad and of the squad it falls back to included (#4620).",
+      "tests": [
+        "lib::owner_keeps::a_repository_that_isnt_known_keeps_only_what_some_repository_keeps",
+        "lib::owner_keeps::a_merge_is_kept_by_the_repository_of_any_peer_that_may_open_the_pull_request",
+        "lib::plan_draft::a_draft_keeps_nothing_with_the_owner_only_because_a_repository_isnt_known"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-ANYWAY-BREAK-4620",
+      "area": "plans",
+      "claim": "When another failing-main issue opens while the boss makes a merge its owner released with Merge anyway, during the merge's last look at the host or while GitHub's merge queue has the pull request, the boss doesn't merge it, takes it out of that queue, and the card asks for a new click. Such a merge is never made in a batch (#4620).",
+      "tests": [
+        "pull_reviews::another_break_of_main_during_a_kept_merge_anyway_stops_that_merge",
+        "lib::plan::merge_queue::a_merge_anyway_is_never_tested_or_merged_in_a_batch"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-BOT-QUEUE-4620",
+      "area": "plans",
+      "claim": "A dependency bot's pull request that the boss added to GitHub's merge queue is taken out of it once its repository keeps merges with its owner, whatever its CI, its diff and the review of it say by then, and the boss tries again until it is out (#4620).",
+      "tests": [
+        "lib::repo_deps::a_queued_bot_pull_request_is_taken_out_whatever_its_ci_and_review_say"
+      ]
+    },
+    {
+      "id": "OWNER-KEEPS-ANYWAY-CARD-4620",
+      "area": "ui",
+      "claim": "Once a card no longer says that main is failing, or shows another issue, setting or ready head, a Merge anyway made on it is forgotten: when the card is again as it was, it offers the button again instead of saying that the pull request was released (#4620).",
+      "tests": [
+        "ui::a_held_pull_requests_card_says_main_is_failing_and_offers_merge_anyway"
+      ]
+    }
+  ]
+}
