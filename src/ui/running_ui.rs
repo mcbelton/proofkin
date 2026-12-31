@@ -150,6 +150,7 @@ pub async fn pause_plan_in_running_ui(
 }
 
 const SCHEDULE_CHECK: &str = "/api/schedule-check";
+const APPROVAL_CONNECTIONS: &str = "/api/approval-messages/connections";
 
 /// Check a CLI schedule against the running agent's peers and their offers when possible.
 /// Without a UI, or with one from before this check, check against the saved profile; no
@@ -272,7 +273,7 @@ pub async fn deps_take_in_running_ui(
 
 /// Sends `body` to `path` of the profile's running web UI with `method`, waiting at most
 /// `timeout`: what it answers, its error, or `None` if no web UI is running, or the one running
-/// is of a release without [`SCHEDULE_CHECK`].
+/// is of a release without [`SCHEDULE_CHECK`] or [`APPROVAL_CONNECTIONS`].
 async fn ask_running_ui_json(
     profile: &Profile,
     method: reqwest::Method,
@@ -302,7 +303,8 @@ async fn ask_running_ui_json(
     };
     let reply = request.send().await?;
     let status = reply.status();
-    if path == SCHEDULE_CHECK && status == reqwest::StatusCode::NOT_FOUND {
+    let newer = [SCHEDULE_CHECK, APPROVAL_CONNECTIONS].contains(&path);
+    if newer && status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     let result: Value =
@@ -314,6 +316,20 @@ async fn ask_running_ui_json(
         );
     }
     Ok(Some(result))
+}
+
+/// The folders the profile's running web UI knows to be connected to repositories, its connected
+/// peers' too, or `None` if none is running, or the one running is of a release that doesn't
+/// say.
+pub async fn approval_connections_in_running_ui(
+    profile: &Profile,
+) -> Result<Option<crate::approval_messages::settings::Connections>> {
+    let (path, timeout) = (APPROVAL_CONNECTIONS, Duration::from_secs(30));
+    ask_running_ui_json(profile, reqwest::Method::GET, path, &Value::Null, timeout)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()
+        .context("reading the web UI's connected folders")
 }
 
 /// Use the running boss's view of the plans already working on board items.

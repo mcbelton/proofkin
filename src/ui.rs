@@ -30,6 +30,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::agent::{Agent, Event, Network, PeerInfo};
+use crate::approval_messages::settings::ApprovalMessages;
 use crate::audit::{AuditLog, MergeHoldFrom, Outcome};
 use crate::keep_awake::{SleepWarnings, Snapshot};
 use crate::llm::{Access, Executor, LlmTask, Provider, TaskContext, Usage};
@@ -45,6 +46,7 @@ use crate::trust::{
 };
 use crate::workiq::notice::Notifier;
 
+mod approval_messages;
 mod attach;
 mod backlog;
 mod bundle;
@@ -193,11 +195,11 @@ use repo_links::{
     repo_fit, sync_repo, tell_kept_clones, unlink_repo, yes,
 };
 pub use running_ui::{
-    approvals_in_running_ui, backlog_plan_in_running_ui, backlog_status_in_running_ui,
-    check_health, check_schedule_plan, deps_take_in_running_ui, freeze_merges_in_running_ui,
-    hold_pull_in_running_ui, idea_in_running_ui, merge_pull_in_running_ui, move_step_in_running_ui,
-    pause_plan_in_running_ui, repo_connect_member_in_running_ui, retry_pull_in_running_ui,
-    running_link, schedule_listing,
+    approval_connections_in_running_ui, approvals_in_running_ui, backlog_plan_in_running_ui,
+    backlog_status_in_running_ui, check_health, check_schedule_plan, deps_take_in_running_ui,
+    freeze_merges_in_running_ui, hold_pull_in_running_ui, idea_in_running_ui,
+    merge_pull_in_running_ui, move_step_in_running_ui, pause_plan_in_running_ui,
+    repo_connect_member_in_running_ui, retry_pull_in_running_ui, running_link, schedule_listing,
 };
 use runs::{
     answer_approval, approval_changes, approvals_json, audit, get_run, going_resumes, list_runs,
@@ -312,6 +314,7 @@ const STANDIN_SETUP_JS: &str = include_str!("../ui/standin-setup.js");
 const INBOX_JS: &str = include_str!("../ui/inbox.js");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
 const SETTINGS_HISTORY_JS: &str = include_str!("../ui/settings-history.js");
+const APPROVAL_MESSAGES_JS: &str = include_str!("../ui/approval-messages.js");
 const START_JS: &str = include_str!("../ui/start.js");
 const DEVELOP_JS: &str = include_str!("../ui/develop.js");
 const DEVELOP_FACTORY_JS: &str = include_str!("../ui/develop-factory.js");
@@ -977,6 +980,8 @@ struct Shared {
     /// At most one directory search across all of the owner's tabs. Never queue prefixes.
     /// Keeps the searches' connection while the owner can search.
     people_search: tokio::sync::Mutex<Option<crate::workiq::people::Directory>>,
+    /// The check of a Teams channel the owner was last shown, until they confirm it.
+    channel_check: Mutex<Option<workiq::ShownCheck>>,
     /// The owner's kept chat conversations' answers coming (see [`chats`]).
     chats: chats::Chats,
     /// The versions of the stand-in's log, queue and digest (see [`standin_versions`]).
@@ -2391,6 +2396,7 @@ async fn start_inner(
         private_chat: Mutex::default(),
         workiq_chat: Arc::default(),
         people_search: Default::default(),
+        channel_check: Default::default(),
         chats: chats::Chats::default(),
         standin_versions: standin_versions::Versions::kept_in(&versions_dir, version),
         tasks: Mutex::new(tasks),
@@ -2515,11 +2521,21 @@ async fn start_inner(
     tokio::task::spawn_blocking(move || runs::prepare_previews(&previews));
 
     let pump = shared.clone();
+    let mut connected_seen = approval_messages::connections(&shared, &shared.profile_now()).ok();
     tokio::spawn(async move {
         // A CLI edit doesn't emit an agent event. Refresh the settings it changes
         // on open pages.
         let mut peer_settings = tokio::time::interval(Duration::from_secs(1));
         peer_settings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let approval_file = ApprovalMessages::path(&pump.info.profile);
+        let refusals_file = crate::workiq::channel_refusals::path(&pump.info.profile);
+        let stamps = move || {
+            (
+                standin_versions::stamp(&approval_file),
+                standin_versions::stamp(&refusals_file),
+            )
+        };
+        let mut approval_seen = stamps();
         loop {
             let event = tokio::select! {
                 event = events.recv() => event,
@@ -2545,12 +2561,31 @@ async fn start_inner(
                     // It may wait for the peers' lock. On a runtime thread, that would hold up
                     // the timers and requests of everyone else, such as a state read's limit.
                     let s = pump.clone();
+                    let stamps = stamps.clone();
                     let looked = tokio::task::spawn_blocking(move || {
                         s.publish_peers(true);
                         s.refresh_ui_hosts();
+                        // Only while a page is open, as it reads each worker's profile. A change
+                        // meanwhile is found once one is.
+                        let connected = (s.tx.receiver_count() > 0)
+                            .then(|| approval_messages::connections(&s, &s.profile_now()).ok());
+                        (stamps(), connected)
                     });
-                    if let Err(error) = looked.await {
-                        eprintln!("could not look for changed peer settings: {error}");
+                    match looked.await {
+                        // Saved in a page, by a restore or by the CLI (#4783), or a channel's
+                        // check was refused or posts again, or a repository was connected or
+                        // disconnected, or a peer that may have one came or went.
+                        Ok((files, connected)) => {
+                            let connected = connected.unwrap_or_else(|| connected_seen.clone());
+                            if files != approval_seen || connected != connected_seen {
+                                approval_seen = files;
+                                connected_seen = connected;
+                                pump.send(json!({ "type": "approval-messages" }));
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("could not look for changed peer settings: {error}");
+                        }
                     }
                     continue;
                 }
@@ -3456,6 +3491,29 @@ async fn start_inner(
         .route("/api/workiq/budget", put(workiq::budget))
         .route("/api/workiq/agents", get(workiq::agents))
         .route("/api/workiq/people", post(workiq::people))
+        .route("/api/workiq/channel-check", post(workiq::show_channel))
+        .route("/api/workiq/channel-check/post", post(workiq::post_channel))
+        .route(
+            "/api/approval-messages",
+            get(approval_messages::list).put(approval_messages::put),
+        )
+        .route(
+            "/api/approval-messages/preview",
+            post(approval_messages::preview),
+        )
+        .route("/api/approval-messages/test", post(approval_messages::test))
+        .route(
+            "/api/approval-messages/connections",
+            get(approval_messages::connected),
+        )
+        .route(
+            "/api/approval-messages/teams",
+            get(approval_messages::teams),
+        )
+        .route(
+            "/api/approval-messages/teams/{id}/channels",
+            get(approval_messages::channels_of),
+        )
         .route(
             "/api/profile/name",
             get(profile_name::get).put(profile_name::put),
@@ -3972,6 +4030,10 @@ async fn start_inner(
         .route(
             "/settings-history.js",
             get(|| async { built_in("text/javascript; charset=utf-8", SETTINGS_HISTORY_JS) }),
+        )
+        .route(
+            "/approval-messages.js",
+            get(|| async { built_in("text/javascript; charset=utf-8", APPROVAL_MESSAGES_JS) }),
         )
         .route(
             "/start.js",

@@ -105,7 +105,7 @@ async function settingsBudget() {
 
   await open("#settings", "agent", ["/api/plans/settings", "/api/profile/name", "/api/reviews"]);
   await open("#settings/github", "github", ["/api/plans/merge-freeze", "/api/lessons/pulls",
-    "/api/deps/pulls", "/api/repo-accounts", "/api/inbox/repos"]);
+    "/api/deps/pulls", "/api/repo-accounts", "/api/inbox/repos", "/api/approval-messages", "/api/settings/history"]);
   await open("#settings/workers", "workers", ["/api/factory/agents", "/api/factory/catalog", "/api/skills"]);
   const reads = requests.slice(visit).map(endpoint);
   assert.deepEqual(reads, [...new Set(reads)], "one read per endpoint across the entire Settings visit");

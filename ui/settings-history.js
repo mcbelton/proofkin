@@ -1,10 +1,11 @@
 // Proofkin web UI: the settings history (#2622) in Settings. Each Inbox handler's policies, the
-// stand-in's settings and instructions, chat memory and each allowlisted peer show their last change in
-// words ("Changed by you yesterday, 09:00 · web UI"), with History…, which lists the setting's
-// changes the agent keeps (its last 20) and offers Restore previous value on the change that
-// still holds; on any other it says why not. Uses app.js helpers: $, el, api, busyButton,
-// confirmAsYou, confirmDialog, showRequestError, stamp and toast. The cards that show a change
-// (ui/inbox.js, ui/standin.js, ui/index.html's stand-in card and app.js's allowlist) call
+// stand-in's settings and instructions, chat memory, each repository's messages to code owners
+// and each allowlisted peer show their last change in words ("Changed by you yesterday, 09:00 ·
+// web UI"), with History…, which lists the setting's changes the agent keeps (its last 20) and
+// offers Restore previous value on the change that still holds; on any other it says why not.
+// Uses app.js helpers: $, el, api, busyButton, confirmAsYou, confirmDialog, showRequestError,
+// stamp and toast. The cards that show a change (ui/inbox.js, ui/standin.js,
+// ui/approval-messages.js, ui/index.html's stand-in card and app.js's allowlist) call
 // settingsHistoryHolder and settingsHistoryWatch only when this script is on the page, as chat
 // memory's saves call settingsHistoryChanged.
 "use strict";
@@ -60,8 +61,11 @@ function settingsHistoryChanged() {
 /// stand-in's, "standin."), newest first: each with its setting's key and label.
 function settingsHistoryChanges(key) {
   const group = key.endsWith(".");
+  // A repository's name may hold a dot: the messages of acme/web aren't those of acme/web.app.
+  const within = (setting) => setting.startsWith(key)
+    && !(/^approval_messages\../.test(key) && setting.slice(key.length).includes("."));
   return (settingsHistory.answer?.settings ?? [])
-    .filter((s) => (group ? s.setting.startsWith(key) : s.setting === key))
+    .filter((s) => (group ? within(s.setting) : s.setting === key))
     .flatMap((s) => (s.changes ?? []).map((change) => ({ setting: s.setting, label: s.label, change })))
     .sort((a, b) => b.change.at_ms - a.change.at_ms || b.change.id - a.change.id);
 }
@@ -368,9 +372,10 @@ function settingsHistoryRaises(item) {
 
 /// Restore previous value of `item`, from `button`: busy meanwhile ("Restoring…"); confirmed,
 /// as the allowlist's Change… is, where it lets another person's peer act as you or run shell
-/// commands, as a handler's Reset is where it raises what its actions do, and as Remove is
-/// where it takes a peer off the allowlist. Done, the list and the cards show it; refused, the
-/// agent's words show in the dialog, and its list is read again.
+/// commands, as a handler's Reset is where it raises what its actions do, as Save is where
+/// messages to code owners reach more, and as Remove is where it takes a peer off the
+/// allowlist. Done, the list and the cards show it; refused, the agent's words show in the
+/// dialog, and its list is read again.
 async function restoreSettingsHistory(item, button) {
   if (buttonBusy(button)) return;
   const error = $("#settings-history-error");
@@ -397,14 +402,20 @@ async function restoreSettingsHistory(item, button) {
     danger: true,
     irreversible: true,
   }))) return;
+  const messages = item.setting.startsWith("approval_messages.");
+  const send = (more) => api("/api/settings/history/restore", {
+    method: "POST", body: JSON.stringify({ setting: item.setting, change: item.change.id, ...more }),
+  });
   let answer;
   try {
-    answer = await busyButton(button, "Restoring…", () => confirmAsYou((confirm) => api("/api/settings/history/restore", {
-      method: "POST",
-      body: JSON.stringify({ setting: item.setting, change: item.change.id, confirm, ...(shell ? { allow_shell: true } : {}) }),
-    })));
+    answer = await busyButton(button, "Restoring…", () => (messages
+      ? approvalAgreed({ title: `Restore the previous value of ${item.label}?`, confirm: "Restore previous value", irreversible: true },
+        (agreed) => send(agreed ? { agreed } : {}), () => $("#settings-history-dialog").open)
+      : confirmAsYou((confirm) => send({ confirm, ...(shell ? { allow_shell: true } : {}) }))));
   } catch (err) {
     showRequestError(error, err);
+    // It may have been saved though its answer was lost.
+    if (messages) loadApprovalMessages();
     await loadSettingsHistory();
     return;
   }
@@ -422,6 +433,7 @@ async function restoreSettingsHistory(item, button) {
   }
   if (item.setting.startsWith("standin.") && typeof loadStandin === "function") loadStandin().catch(() => {});
   if (item.setting.startsWith("handler.") && typeof loadInboxHandlers === "function") loadInboxHandlers().catch(() => {});
+  if (messages) loadApprovalMessages();
   $("#settings-history-h").focus();
 }
 

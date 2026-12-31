@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MESSAGES-POLICY-REFUSAL-4783",
+      "area": "integrations",
+      "claim": "Once a policy refuses the owner's check of a Teams channel, the messages to code owners in that channel are listed as on but not sent, with the policy as what limits them, and proofkin repo notify exits with 1, for that Work IQ account and that channel alone, until a check posts there. A check without a clear answer changes neither. Open pages hear of the refusal and of the post. Tested with the Work IQ fakes: no plan sends these messages yet, and a refusal is known only from the owner's check.",
+      "tests": [
+        "ui::a_channel_check_the_policy_refused_stops_messages_there_until_one_posts",
+        "bin::repo_notify::a_refused_channel_check_makes_the_command_exit_with_1_until_one_posts"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "TEMP-FOLDER-LEFT-OUT-4836",
+      "area": "sandbox",
+      "claim": "A new file in the model's temp folder, .proofkin-tmp at the top of its workspace, such as a long unredacted output saved there, is in none of what a step's worktree reports or keeps of its work, whether or not the repository's .gitignore names the folder: the diff summary a retry's prompt shows, the list of files left, the task's commit, its files and its patch, the patch handed on to another peer, the unfinished work committed to a stopped task's branch and that branch's history, and what a pull request's round stages for its commit. The real change beside it is in each. That holds where the repository has files in that folder, in any case of its name, and where the model committed the file by itself (issue #4836).",
+      "tests": [
+        "lib::worktree::a_saved_tool_output_stays_out_of_a_steps_changed_files_diff_and_commit",
+        "lib::worktree::a_saved_tool_output_stays_out_of_handed_on_unfinished_and_pull_request_work"
+      ]
+    },
+    {
+      "id": "TEMP-FOLDER-NOT-A-CHANGED-FILE-4836",
+      "area": "sandbox",
+      "claim": "The files a task's result lists as changed in its workspace, also in a shared folder where it runs without a worktree, leave out .proofkin-tmp at the workspace's top; a folder of that name deeper down is listed like any other (issue #4836).",
+      "tests": [
+        "lib::llm::changes::a_saved_tool_output_in_the_temp_folder_isnt_a_changed_file"
+      ]
+    }
+  ]
+}

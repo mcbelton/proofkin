@@ -710,10 +710,7 @@ mod tests {
         assert_eq!(models[0]["via"], "web_ui");
         let restore = |setting: &str| {
             let body = json!({ "setting": setting, "change": changes(setting)[0]["id"] });
-            settings_history::restore(
-                State(s.clone()),
-                Json(serde_json::from_value(body).unwrap()),
-            )
+            settings_history::restored(s.clone(), true, serde_json::from_value(body).unwrap())
         };
         let error = restore("chat.memory_model").await.unwrap_err();
         assert_eq!(error.0, 400);

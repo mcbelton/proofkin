@@ -1,0 +1,18 @@
+{
+  "claims": [
+    {
+      "id": "workiq-channel-check",
+      "area": "work-iq",
+      "claim": "The owner's check of a Teams channel (`proofkin workiq check-writes --channel`, and the web UI's API) shows exactly what it will post, where and as whom, posts that one message once and only after the owner confirms it, through the audited Work IQ client, and says whether Work IQ posted it, refused it and why, or gave no clear answer, without trying again. The command refuses a run marked as a model's or a check's or without a terminal, a model's shell command that names it is refused before it runs, and the API refuses a page opened through another address and a digital worker. Tested with the Work IQ fakes: whether a real tenant's policy lets a channel message through is not tested.",
+      "tests": [
+        "workiq_cli::the_channel_check_posts_once_exactly_what_it_showed",
+        "workiq_cli::the_channel_check_reports_a_refusal_and_no_answer_and_never_tries_again",
+        "workiq_e2e::check_writes_refuses_a_channel_from_a_model_or_without_a_terminal",
+        "ui::the_channel_check_api_posts_what_it_showed_once_and_only_for_the_owner_here",
+        "lib::workiq::write_check::a_channel_post_is_posted_or_refused_only_when_work_iq_clearly_says_so",
+        "lib::llm::policy::a_models_shell_cant_run_what_only_the_owner_may_about_messages_to_code_owners",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    }
+  ]
+}

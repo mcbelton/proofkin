@@ -127,9 +127,11 @@ function within(path, folder) {
 
 /**
  * Whether `target`, a resolved path in workspace `root`, is in one of Proofkin's profile folders
- * that the workspace itself isn't in (a worktree in a PROOFKIN_HOME of its own works on its files).
+ * that the workspace itself isn't in (a worktree in a PROOFKIN_HOME of its own works on its files),
+ * or among the long outputs of Copilot sessions.
  */
 function inProfile(root, target) {
+  if (target.toLowerCase().split(sep).includes(PRIVATE_OUTPUTS)) return true;
   return profileFolders().some((folder) => {
     const resolved = real(folder);
     return within(target, resolved) && !within(root, resolved);
@@ -417,20 +419,66 @@ function profilesWordRefusal(words) {
   return null;
 }
 
-/** Whether a command (in lower case) names the program and allows releases of a protected
- * repository, or sets or clears a release's notes (#4742), as owners_release_command in
- * src/llm/policy.rs finds it. */
-function ownersReleaseCommand(lower) {
+/** Whether no character in a command could start another one (one_command in src/llm/policy.rs). */
+const oneCommand = (command) => !/[;|&`$()<>\n\r]/.test(command);
+
+/** What `proofkin repo notify` does beside showing the settings. */
+const NOTIFY_ACTIONS = ["on", "set", "off", "reset", "test"];
+
+/** `lower`, a command in lower case, without each repository, project or profile it names that is
+ * called as one of NOTIFY_ACTIONS (`--repo on`), so that the name isn't taken for the action: only
+ * in one command with no escaped space or tab and no `:::` (as without_named in
+ * src/llm/policy.rs, which says why). */
+function withoutNamed(lower) {
+  if (!oneCommand(lower) || /\^|\\[ \t]|:::/.test(lower)) return lower;
+  const options = ["--repo", "--project", "--profile"];
+  const named = (value) => NOTIFY_ACTIONS.includes(value.replace(/^(["'])(.*)\1$/, "$2"));
+  const kept = [];
+  // Whether the last word is an option still without its value.
+  let open = false;
+  for (const word of lower.split(/[ \t\f]+/)) {
+    const at = word.indexOf("=");
+    const given = at > 0 && options.includes(word.slice(0, at)) && named(word.slice(at + 1));
+    if ((open && named(word)) || given) {
+      open = false;
+      continue;
+    }
+    open = options.includes(word);
+    kept.push(word);
+  }
+  return kept.join(" ");
+}
+
+/** Why a command (in lower case) is refused that only the profile's owner may run, or null: one that
+ * allows releases of a protected repository or sets or clears a release's notes (#4742), changes
+ * or tests the messages to code owners, or posts in a Teams channel to check it (#4783), as
+ * owners_command in src/llm/policy.rs finds it. */
+function ownersCommand(lower) {
   // One search or one commit only names a command in its words (only_quotes there).
   const quotes = /^\s*(?:(?:rg|grep)(?:\.exe)?|git(?:\.exe)?\s+commit)\s/.test(lower);
-  if (quotes && !/[;|&`$()<>\n\r]/.test(lower)) return false;
-  const said = lower.replace(/['"`^\\]/g, "");
-  const words = said.split(/[\s;|&()<>,={}]+/);
-  const allows = said.includes("allow-protected") && words.includes("auto");
+  if (quotes && oneCommand(lower)) return null;
+  const unquoted = (text) => text.replace(/['"`^\\]/g, "");
+  const split = (text) => text.split(/[\s;|&()<>,={}]+/);
+  const said = unquoted(lower);
+  const words = split(said);
+  const word = (wanted) => words.includes(wanted);
+  const program = (name) => words.some((one) => one.replace(/\.exe$/, "").endsWith(name));
+  if (!program("proofkin") && !(program("cargo") && word("run"))) return null;
+  if (said.includes("allow-protected") && word("release") && word("auto")) {
+    return "only a boss's owner may allow releases of a protected repository, not a model";
+  }
   const editsNotes = words.some((word, i) => word === "notes" && /^(?:set|clear)$/.test(words[i + 1]));
-  const program = (name) => words.some((word) => word.replace(/\.exe$/, "").endsWith(name));
-  return (allows || editsNotes) && words.includes("release")
-    && (program("proofkin") || (program("cargo") && words.includes("run")));
+  if (word("release") && editsNotes) {
+    return "only a boss's owner may set or clear a release's notes, not a model";
+  }
+  if (word("repo") && word("notify")
+    && split(unquoted(withoutNamed(lower))).some((one) => NOTIFY_ACTIONS.includes(one))) {
+    return "only the profile's owner may change or test messages to code owners, not a model";
+  }
+  if (word("check-writes") && word("--channel")) {
+    return "only the profile's owner may post in a Teams channel to check it, not a model";
+  }
+  return null;
 }
 
 /** Best-effort scan of a shell command (same rules as Workspace::check_command); not a sandbox. */
@@ -438,10 +486,8 @@ export function commandRefusal(cwd, text) {
   if (typeof text !== "string" || !text) return "missing command";
   const lower = text.toLowerCase();
   if (lower.includes("://")) return "shell commands may not access URLs";
-  if (ownersReleaseCommand(lower)) {
-    return "only a boss's owner may allow releases of a protected repository, or set or clear a "
-      + "release's notes, not a model";
-  }
+  const owners = ownersCommand(lower);
+  if (owners) return owners;
   const tokens = text.split(/[\s'"`;|&()<>,={}]+/).filter(Boolean);
   // Every word as written, options and switches too: the shell may build what comes before a
   // `.proofkin` in it. Before the home folder's names, so that a command that names both is
@@ -510,6 +556,9 @@ const HOME_SECRETS = [
   ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".proofkin", ".p2pagents", ".copilot",
   ".config/gh", ".git-credentials", ".netrc", ".npmrc", ".pypirc",
 ];
+
+// The folder of Copilot sessions' long tool outputs, as in src/llm/policy.rs: no Claude session's.
+const PRIVATE_OUTPUTS = ".proofkin-outputs";
 
 /** How Claude names MCP servers and tools in `mcp__<server>__<tool>`. */
 const mcpName = (name) => String(name).replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -766,7 +815,7 @@ export function claudeMcp(mcp) {
 export function claudeSandbox(access) {
   if (access !== "full") return undefined;
   const home = homedir();
-  const denyRead = HOME_SECRETS.map((rel) => join(home, rel)).filter((p) => existsSync(p));
+  const denyRead = [...HOME_SECRETS, PRIVATE_OUTPUTS].map((rel) => join(home, rel)).filter((p) => existsSync(p));
   for (const root of [process.env.PROOFKIN_HOME, process.env.P2PAGENTS_HOME]) {
     if (root && existsSync(root)) denyRead.push(root);
   }

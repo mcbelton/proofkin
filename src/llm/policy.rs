@@ -390,7 +390,7 @@ impl RustToolchain {
 }
 
 /// `path`, then, where it exists, its path with every link followed ([`without_verbatim`]).
-fn named_and_real(path: &Path) -> Vec<PathBuf> {
+pub(super) fn named_and_real(path: &Path) -> Vec<PathBuf> {
     let real = std::fs::canonicalize(path).ok().map(without_verbatim);
     std::iter::once(path.to_path_buf()).chain(real).collect()
 }
@@ -650,6 +650,20 @@ fn is_within(path: &Path, folder: &Path) -> bool {
 /// `TEMP` point there. It is in the workspace, which the model may write anyway, so it needs
 /// no grant of its own, and a task's commit always leaves it out, as it does build caches.
 pub const TEMP_DIR: &str = ".proofkin-tmp";
+
+/// What the name of each file has that the Copilot CLI saves a tool's long output in.
+pub(crate) const SAVED_OUTPUT: &str = "-copilot-tool-output-";
+
+/// The folder that holds the private folders of Copilot sessions for long outputs
+/// ([`crate::profile::Profile::outputs_folder`]). A session reads only its own folder there, even
+/// one whose workspace holds them all ([`Workspace::in_profile`]).
+pub(crate) const PRIVATE_OUTPUTS: &str = ".proofkin-outputs";
+
+/// Whether `path` is or is in a folder named [`PRIVATE_OUTPUTS`], in any letter case.
+fn in_private_outputs(path: &Path) -> bool {
+    path.components()
+        .any(|name| lower(name.as_os_str()) == PRIVATE_OUTPUTS)
+}
 
 /// The temp folder of the model whose workspace is `workspace` (see [`TEMP_DIR`]).
 pub fn temp_folder(workspace: &Path) -> PathBuf {
@@ -1155,6 +1169,9 @@ pub struct Workspace {
     root: PathBuf,
     /// Folders outside it that reads may be in too, canonicalized ([`Self::with_readable`]).
     readable: Vec<PathBuf>,
+    /// The private folder of its session's long outputs, as named and canonicalized
+    /// ([`Self::with_outputs`]).
+    outputs: Option<(PathBuf, PathBuf)>,
     /// Folders outside it whose programs shell commands may name, canonicalized
     /// ([`Self::with_programs`]).
     programs: Vec<PathBuf>,
@@ -1184,6 +1201,7 @@ impl Workspace {
         Ok(Self {
             root,
             readable: Vec::new(),
+            outputs: None,
             programs: Vec::new(),
             profile,
             changes: Vec::new(),
@@ -1201,6 +1219,20 @@ impl Workspace {
             .filter_map(|folder| std::fs::canonicalize(folder).ok())
             .collect();
         self
+    }
+
+    /// This workspace, whose session may also read what is in `folder`, its own for long outputs,
+    /// with its tools and in its shell commands: this very folder, and nothing beside it. Any
+    /// other session's reads there stay refused. A folder that can't be resolved is left out.
+    pub(crate) fn with_outputs(mut self, folder: &Path) -> Self {
+        let real = std::fs::canonicalize(folder).ok();
+        self.outputs = real.map(|real| (folder.to_path_buf(), real));
+        self
+    }
+
+    /// The folder of [`Self::with_outputs`], as named.
+    pub(super) fn outputs(&self) -> Option<&Path> {
+        self.outputs.as_ref().map(|(named, _)| named.as_path())
     }
 
     /// This workspace, whose shell commands may name the programs in `folders` by their paths
@@ -1295,6 +1327,9 @@ impl Workspace {
 
     /// Why reading `path` is refused, or `None` if allowed.
     pub fn check_read(&self, path: &str) -> Option<String> {
+        if self.in_outputs(path) {
+            return None;
+        }
         let (resolved, rel) = match self.locate(path) {
             Ok(found) => found,
             Err(reason) => match self.in_readable(path) {
@@ -1304,6 +1339,14 @@ impl Workspace {
         };
         (self.in_profile(&resolved) || is_sensitive(&rel))
             .then(|| format!("{path} may contain credentials"))
+    }
+
+    /// Whether `path`, after resolving `..` and symlinks, is in its session's private folder
+    /// ([`Self::with_outputs`]).
+    fn in_outputs(&self, path: &str) -> bool {
+        self.outputs.as_ref().is_some_and(|(_, folder)| {
+            resolve(&self.root, Path::new(path)).is_some_and(|path| path.starts_with(folder))
+        })
     }
 
     /// `path` after resolving `..` and symlinks, and relative to the folder outside the
@@ -1348,13 +1391,15 @@ impl Workspace {
     }
 
     /// Whether `resolved`, a path with `..` and links resolved, is in one of Proofkin's profile
-    /// folders, in any letter case. A workspace that lies in one itself (a worktree in a
-    /// `PROOFKIN_HOME` of its own, say) still reads and writes its own files there.
+    /// folders, in any letter case, or among the sessions' private outputs ([`PRIVATE_OUTPUTS`]).
+    /// A workspace that lies in a profile folder itself (a worktree in a `PROOFKIN_HOME` of its
+    /// own, say) still reads and writes its own files there, but not those outputs.
     fn in_profile(&self, resolved: &Path) -> bool {
         let own = resolved.starts_with(&self.root);
-        self.profile
-            .iter()
-            .any(|folder| is_within(resolved, folder) && !(own && is_within(&self.root, folder)))
+        in_private_outputs(resolved)
+            || self.profile.iter().any(|folder| {
+                is_within(resolved, folder) && !(own && is_within(&self.root, folder))
+            })
     }
 
     /// Why changing `rel` is refused when it is in a repository's `.proofkin/`
@@ -1402,15 +1447,16 @@ impl Workspace {
     }
 
     /// Why the shell command `text` is refused, or `None`. Best effort only: it
-    /// catches plain URLs, paths outside the workspace (and the folders reads may be in, and the
-    /// programs of [`Self::with_programs`]), credential files named in the command, any
+    /// catches plain URLs, paths outside the workspace (and the folders reads may be in, its
+    /// session's own folder for long outputs among them, and the programs of
+    /// [`Self::with_programs`]), credential files named in the command, any
     /// `.proofkin` folder but the workspace's
     /// own ([`proofkin_word_refusal`]) and `profiles` beside one ([`profiles_word_refusal`]),
     /// not obfuscated ones, so it is no sandbox. A word in a regex pattern ([`patterns::spans`])
     /// isn't checked as a path, nor on Windows one that starts as only a regex does
     /// ([`patterns::regex_word`], `\s+`), which Windows would read from the drive's root, while
-    /// nothing by its name is there ([`Self::names_nothing`]), nor a word of a quoted program's
-    /// path with spaces ([`Self::quoted_programs`]), nor the backslashes that escape a separator
+    /// nothing by its name is there ([`Self::names_nothing`]), nor a word of a quoted path with
+    /// spaces of a program or a saved output ([`Self::quoted_paths`]), nor the backslashes that escape a separator
     /// in a quoted string ([`escapes_separator`]) of a search's regex
     /// ([`patterns::likely_regexes`]): the search may read any other argument as a file, and
     /// another command may run the string. Nor, on Windows, is a quoted line end
@@ -1423,12 +1469,8 @@ impl Workspace {
         if lower.contains("://") {
             return Some("shell commands may not access URLs".into());
         }
-        if owners_release_command(&lower) {
-            return Some(
-                "only a boss's owner may allow releases of a protected repository, or set or \
-                 clear a release's notes, not a model"
-                    .into(),
-            );
+        if let Some(why) = owners_command(&lower) {
+            return Some(why.into());
         }
         let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
         // Each word with where it starts in the text, a slice of it.
@@ -1471,7 +1513,7 @@ impl Workspace {
             return Some("shell commands may not reference the home folder".into());
         }
         let regexes = patterns::spans(text);
-        let programs = self.quoted_programs(text);
+        let quoted = self.quoted_paths(text);
         let likely = patterns::likely_regexes(text);
         let mut strings = quoted_strings(text);
         strings.retain(|s| {
@@ -1482,7 +1524,7 @@ impl Workspace {
         spans
             .into_iter()
             .filter(|(at, _)| !regexes.iter().any(|regex| regex.contains(at)))
-            .filter(|(at, _)| !programs.iter().any(|program| program.contains(at)))
+            .filter(|(at, _)| !quoted.iter().any(|path| path.contains(at)))
             .filter(|&(at, t)| !escapes_separator(&strings, text, at, t))
             .filter(|&(at, t)| !(cfg!(windows) && self.only_looks_like_a_path(text, at, t)))
             .map(|(_, t)| t)
@@ -1499,11 +1541,12 @@ impl Workspace {
     }
 
     /// Where in `text`, a shell command, a quoted word (`'…'` or `"…"`) names a program of
-    /// [`Self::with_programs`] ([`Self::is_program`]) by its whole path, spaces and all, as
+    /// [`Self::with_programs`] ([`Self::is_program`]), or what is in its session's own folder for
+    /// long outputs ([`Self::in_outputs`]), by its whole path, spaces and all, as
     /// `& 'C:\Rust Tools\…\bin\rustfmt.exe'` does: the shell reads it as one word, so the words
     /// it splits into at its spaces aren't paths of their own. Only a quoted word that stands
     /// alone, with nothing a shell expands in it.
-    fn quoted_programs(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+    fn quoted_paths(&self, text: &str) -> Vec<std::ops::Range<usize>> {
         let mut found = Vec::new();
         let mut chars = text.char_indices();
         while let Some((open, quote)) = chars.find(|&(_, c)| c == '\'' || c == '"') {
@@ -1522,7 +1565,7 @@ impl Workspace {
                 "$`%"
             };
             let plain = !word.contains(|c| escapes.contains(c));
-            if alone && plain && self.is_program(word) {
+            if alone && plain && (self.is_program(word) || self.in_outputs(word)) {
                 found.push(open..close + 1);
             }
         }
@@ -1771,40 +1814,103 @@ fn same_file(named: &str, file: &str) -> bool {
     }
 }
 
-/// Whether a command (in lower case) allows releases of a protected repository, or sets or
-/// clears the notes prepared for a release (#4742), which only the boss's owner may, in a
-/// terminal of their own. It must name the program too, so that
-/// a search or a commit message with the option's words still runs, and one with the whole
-/// command does too when it runs nothing else ([`only_quotes`]).
-/// [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan doesn't see. `bridge/index.mjs` has
-/// the same check.
-fn owners_release_command(lower: &str) -> bool {
+/// Why a command (in lower case) is refused that only the profile's owner may run, in a terminal
+/// of their own, or `None`: one that allows releases of a protected repository or sets or clears
+/// a release's notes (#4742), changes or tests the messages to code owners, or posts in a Teams
+/// channel to check it (#4783). It must name the program too, so that a search or a commit message
+/// with the command's words still runs, and one with the whole command does too when it runs
+/// nothing else ([`only_quotes`]). [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan
+/// doesn't see. `bridge/index.mjs` has the same check.
+fn owners_command(lower: &str) -> Option<&'static str> {
     if only_quotes(lower) {
-        return false;
+        return None;
     }
-    let said = lower.replace(['\'', '"', '`', '^', '\\'], "");
-    let words: Vec<&str> = said
-        .split(|c: char| c.is_whitespace() || ";|&()<>,={}".contains(c))
-        .filter(|w| !w.is_empty())
-        .collect();
+    let unquoted = |text: &str| text.replace(['\'', '"', '`', '^', '\\'], "");
+    let split = |c: char| c.is_whitespace() || ";|&()<>,={}".contains(c);
+    let said = unquoted(lower);
+    let words: Vec<&str> = said.split(split).filter(|w| !w.is_empty()).collect();
     let word = |wanted: &str| words.contains(&wanted);
-    let allows = said.contains("allow-protected") && word("auto");
-    let edits_notes = words
-        .windows(2)
-        .any(|pair| pair[0] == "notes" && matches!(pair[1], "set" | "clear"));
     // By its end: a path before the program's name lost its backslashes above.
     let program = |name: &str| {
         words
             .iter()
             .any(|w| w.strip_suffix(".exe").unwrap_or(w).ends_with(name))
     };
-    (allows || edits_notes)
-        && word("release")
-        && (program("proofkin") || (program("cargo") && word("run")))
+    if !(program("proofkin") || (program("cargo") && word("run"))) {
+        return None;
+    }
+    if said.contains("allow-protected") && word("release") && word("auto") {
+        return Some(
+            "only a boss's owner may allow releases of a protected repository, not a model",
+        );
+    }
+    let edits_notes = words
+        .windows(2)
+        .any(|pair| pair[0] == "notes" && matches!(pair[1], "set" | "clear"));
+    if word("release") && edits_notes {
+        return Some("only a boss's owner may set or clear a release's notes, not a model");
+    }
+    let acts = || {
+        unquoted(&without_named(lower))
+            .split(split)
+            .any(|word| NOTIFY_ACTIONS.contains(&word))
+    };
+    if word("repo") && word("notify") && acts() {
+        return Some(
+            "only the profile's owner may change or test messages to code owners, not a model",
+        );
+    }
+    (word("check-writes") && word("--channel"))
+        .then_some("only the profile's owner may post in a Teams channel to check it, not a model")
+}
+
+/// What `proofkin repo notify` does beside showing the settings.
+const NOTIFY_ACTIONS: [&str; 5] = ["on", "set", "off", "reset", "test"];
+
+/// `lower`, a command in lower case, without each repository, project or profile it names that is
+/// called as one of [`NOTIFY_ACTIONS`] (`--repo on`, `--profile="test"`), so that the name isn't
+/// taken for the action. Only a value written out right after its option goes, and only in a
+/// command that can't start another, which could take the word from there (`xargs`, a loop, GNU
+/// parallel's `:::`), and has no escaped space or tab, which could make the option the end of
+/// another value.
+fn without_named(lower: &str) -> String {
+    let unsure = ["^", "\\ ", "\\\t", ":::"];
+    if !one_command(lower) || unsure.iter().any(|part| lower.contains(part)) {
+        return lower.to_owned();
+    }
+    let options = ["--repo", "--project", "--profile"];
+    let named = |value: &str| {
+        let bare = ['"', '\'']
+            .into_iter()
+            .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
+            .unwrap_or(value);
+        NOTIFY_ACTIONS.contains(&bare)
+    };
+    let mut kept: Vec<&str> = Vec::new();
+    // Whether the last word is an option still without its value.
+    let mut open = false;
+    for word in lower.split_ascii_whitespace() {
+        let value = word
+            .split_once('=')
+            .filter(|(option, _)| options.contains(option))
+            .map(|(_, value)| value);
+        if (open && named(word)) || value.is_some_and(named) {
+            open = false;
+            continue;
+        }
+        open = options.contains(&word);
+        kept.push(word);
+    }
+    kept.join(" ")
+}
+
+/// Whether no character in a command (in lower case) could start another one.
+fn one_command(lower: &str) -> bool {
+    !lower.contains([';', '|', '&', '`', '$', '(', ')', '<', '>', '\n', '\r'])
 }
 
 /// Whether a command (in lower case) is one search or one commit, which only names a command in
-/// its words: no character in it could start another one.
+/// its words.
 fn only_quotes(lower: &str) -> bool {
     let mut words = lower.split_whitespace();
     let program = words.next().map(|w| w.strip_suffix(".exe").unwrap_or(w));
@@ -1813,7 +1919,7 @@ fn only_quotes(lower: &str) -> bool {
         Some("git") => words.next() == Some("commit"),
         _ => false,
     };
-    quotes && !lower.contains([';', '|', '&', '`', '$', '(', ')', '<', '>', '\n', '\r'])
+    quotes && one_command(lower)
 }
 
 /// Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or
@@ -2418,6 +2524,73 @@ pub(crate) mod tests {
             "cd ~".to_owned(),
         ] {
             assert!(w.check_command(&bad).is_some(), "{bad} should be refused");
+        }
+    }
+
+    /// #4783: a model could unset the mark its shell carries and fake a terminal, so its command
+    /// that changes or tests the messages to code owners, or posts in a channel to check it, is
+    /// refused before it runs. One that shows the settings, searches or commits still runs.
+    #[test]
+    fn a_models_shell_cant_run_what_only_the_owner_may_about_messages_to_code_owners() {
+        let (_ws, _outside, w) = setup();
+        for ok in [
+            "proofkin repo notify --repo app --json",
+            "cargo run -- repo notify --help",
+            // A repository, project or profile may be called as an action is.
+            "proofkin repo notify --repo on --json",
+            "proofkin repo notify --repo app --profile test --json",
+            "proofkin repo notify --project=\"set\" --profile 'off'",
+            "cargo test --locked --test ui repo_notify_test_mails_the_owner_alone",
+            "rg -n \"proofkin repo notify on --repo\" docs",
+            "git commit -m \"docs: explain proofkin repo notify set\"",
+            "proofkin workiq check-writes --account a@contoso.com --mail",
+        ] {
+            assert_eq!(w.check_command(ok), None, "{ok} should run");
+        }
+        let messages = "change or test messages to code owners";
+        let channel = "post in a Teams channel to check it";
+        for (bad, why) in [
+            ("proofkin repo notify on --repo app --channel A/B", messages),
+            (
+                r"target\debug\proofkin.exe repo notify --repo app set --channel=A/B",
+                messages,
+            ),
+            (
+                "env -u PROOFKIN_MODEL_SHELL script -qc \"cargo run -- repo notify reset on\" x",
+                messages,
+            ),
+            ("PROOFKIN Repo 'not'ify off --repo app", messages),
+            ("rg x; proofkin repo notify test --repo app", messages),
+            ("proofkin repo notify --repo on on --profile test", messages),
+            (
+                "proofkin repo notify --repo app --profile \"\" on",
+                messages,
+            ),
+            ("proofkin repo notify --repo= on", messages),
+            (
+                r"proofkin repo notify --channel a/b\ --repo on --repo app",
+                messages,
+            ),
+            (
+                "proofkin repo notify --channel a/b\\\t--repo test --repo app",
+                messages,
+            ),
+            (
+                "echo --repo on | xargs -n1 proofkin repo notify --repo app",
+                messages,
+            ),
+            (
+                "parallel proofkin repo notify --repo app ::: --repo off",
+                messages,
+            ),
+            ("sh -c 'proofkin repo notify --repo test off'", messages),
+            (
+                "proofkin workiq check-writes --account a@contoso.com --channel=A/B",
+                channel,
+            ),
+        ] {
+            let refused = w.check_command(bad).unwrap_or_default();
+            assert!(refused.contains(why), "{bad}: {refused:?}");
         }
     }
 
@@ -3265,6 +3438,64 @@ pub(crate) mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "").unwrap();
         }
+    }
+
+    /// Issue #4836: a session reads its own private folder, with its tools and by its path in a
+    /// shell command, and nothing else there: not another session's, nor through `..` or a link.
+    /// It writes nothing there. A session whose folder holds them all, or is among them, doesn't
+    /// read another's.
+    #[test]
+    fn a_private_folder_is_read_by_its_own_session_only() {
+        let (machine, review) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let home = machine.path().join("my home");
+        let all = home.join(PRIVATE_OUTPUTS).join("desk");
+        let (own, other) = (all.join("outputs-1"), all.join("outputs-2"));
+        for folder in [&own, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("saved.txt"), "an output").unwrap();
+        }
+        link_dir(&other, &own.join("link"));
+        let saved = own.join("saved.txt");
+        let ws = |dir: &Path| Workspace::with_profile(dir, std::slice::from_ref(&home)).unwrap();
+        let session = ws(review.path()).with_outputs(&own);
+        let read = |ws: &Workspace, path: &Path| ws.check_read(path.to_str().unwrap());
+        let commands = |path: &Path| {
+            let path = path.display();
+            [
+                format!("Select-String -Pattern 'error' -Path '{path}'"),
+                format!("tail -n 20 '{path}'"),
+            ]
+        };
+        for path in [&saved, &own] {
+            assert_eq!(read(&session, path), None);
+            for command in commands(path) {
+                assert_eq!(session.check_command(&command), None, "{command}");
+            }
+        }
+        for path in [
+            all.clone(),
+            other.join("saved.txt"),
+            own.join("..").join("outputs-2").join("saved.txt"),
+            own.join("link").join("saved.txt"),
+            all.join("outputs-11"),
+        ] {
+            assert!(read(&session, &path).is_some(), "{}", path.display());
+            for command in commands(&path) {
+                assert!(session.check_command(&command).is_some(), "{command}");
+            }
+        }
+        assert!(session.check_write(saved.to_str().unwrap()).is_some());
+        for root in [machine.path(), &home, &home.join(PRIVATE_OUTPUTS), &all] {
+            let session = ws(root).with_outputs(&other);
+            assert_eq!(read(&session, &other.join("saved.txt")), None);
+            for ws in [ws(root), session] {
+                assert!(read(&ws, &saved).is_some(), "{}", root.display());
+                assert!(ws.check_write(saved.to_str().unwrap()).is_some());
+            }
+        }
+        // The other files of a workspace that holds them stay its own.
+        std::fs::write(home.join("notes.txt"), "its own").unwrap();
+        assert_eq!(read(&ws(&home), &home.join("notes.txt")), None);
     }
 
     /// Links folder `link` to `target` (on Windows a junction, which needs no privileges).

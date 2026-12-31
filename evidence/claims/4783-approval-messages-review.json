@@ -1,0 +1,59 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MESSAGES-MENTION-CHECK-4783",
+      "area": "integrations",
+      "claim": "While a repository's messages to code owners are on, starting to mention the whole channel, or restoring that from the settings history, checks the channel through Work IQ as turning them on does, so that what the owner agrees to warns when people outside the organization can read it. A failed check changes nothing, and mentioning it no longer needs no Work IQ. Tested with the Work IQ fakes only.",
+      "tests": [
+        "ui::messages_to_code_owners_reach_more_only_once_the_owner_agreed_to_what_that_does",
+        "ui::messages_to_code_owners_are_turned_off_reset_and_restored_with_the_same_checks"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGE-SIZE-4783",
+      "area": "work-iq",
+      "claim": "A message to code owners is at most 28,000 bytes as it is sent, its HTML and mentions as JSON in UTF-8, also with wide or escaped characters: titles, points, folders, issues and the people named are shortened until it fits, each pull request still listed, and one too long even then is refused with why. One that fits is unchanged. That this is within Teams' own limit of about 28 KB isn't tested against Teams.",
+      "tests": [
+        "lib::approval_messages::message::long_details_in_wide_or_escaped_characters_are_shortened_until_the_message_fits",
+        "lib::approval_messages::message::a_message_too_long_even_when_shortened_is_refused",
+        "lib::approval_messages::message::ten_long_pull_requests_fit_in_one_message_and_an_eleventh_is_refused"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-LIVE-4783",
+      "area": "integrations",
+      "claim": "Each open page hears of a change to messages to code owners, whether a page saved it, the CLI did or a value was restored from the settings history, and reads the card and the settings history again while Settings uses them, keeping the focus.",
+      "tests": [
+        "ui::open_pages_hear_of_each_change_to_messages_to_code_owners_wherever_it_was_made",
+        "ui::approval_messages_follow_a_change_made_elsewhere_while_settings_shows"
+      ]
+    },
+    {
+      "id": "WORKIQ-CLEAR-ANSWERS-4783",
+      "area": "work-iq",
+      "claim": "The test message of messages to code owners counts as sent only when Work IQ answers with a status of success (2xx). The channel check's message counts as posted only with one other than 202, or with the message's ID when the answer has no status. An empty reply, one that says neither, and a status that is neither a success nor an error, such as 302, are told as no clear answer, and neither is tried again. So is an error Work IQ gives only in words, such as a JSON-RPC internal error; one about policy, consent, billing, sign-in, throttling or the EULA, and a method or arguments Work IQ doesn't take, are refusals. Tested with made-up answers and the Work IQ fakes only.",
+      "tests": [
+        "lib::workiq::write_check::a_mail_is_sent_only_when_work_iq_clearly_says_so",
+        "lib::workiq::write_check::a_channel_post_is_posted_or_refused_only_when_work_iq_clearly_says_so",
+        "ui::a_test_of_messages_to_code_owners_says_how_it_ended_and_is_never_sent_again"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-LOST-ANSWERS-4783",
+      "area": "integrations",
+      "claim": "When the answer to Turn off, a value's Reset or Restore previous value of messages to code owners is lost, the page reads the rows again, so that they show whether it was saved, and the row's own error for a lost answer goes once that read succeeds, while a refusal stays. Restore previous value waits up to 10 minutes, as Save does, while the agent checks the channel.",
+      "tests": [
+        "ui::approval_messages_rows_show_their_state_origins_and_limits_and_reset_at_once",
+        "ui::approval_messages_history_restores_only_what_the_owner_agreed_to"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-UNREADABLE-4783",
+      "area": "integrations",
+      "claim": "While the file of messages to code owners can't be read, the settings history still lists every setting and restores the others; only the changes of these messages can't be restored, and the last of each says that they can't be read and why.",
+      "tests": [
+        "ui::unreadable_messages_to_code_owners_leave_the_other_settings_their_history"
+      ]
+    }
+  ]
+}

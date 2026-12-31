@@ -18,8 +18,9 @@
 //! read isn't known (Work IQ doesn't give the members, or the read fails), the chat or channel
 //! counts as including people outside it.
 //!
-//! Each read is a Work IQ `fetch` on the stand-in's own daily budget, following
-//! `@odata.nextLink` for at most [`MAX_PAGES`] fetches. What Work IQ gives is untrusted data.
+//! Each read is a Work IQ `fetch` on the stand-in's own daily budget (the profile's, for a
+//! channel the owner chooses for [`crate::approval_messages`]), following `@odata.nextLink`
+//! for at most [`MAX_PAGES`] fetches. What Work IQ gives is untrusted data.
 //! Throttling, the budget and failures that stop every call skip the watcher's whole poll, as
 //! for messages, so nothing is decided until the members are read. Only the result is kept,
 //! in memory, with its time, for at most [`READ_EVERY_SECS`], as the Outlook automatic
@@ -194,14 +195,21 @@ fn outside(member: &Value, tenant: &str) -> Option<Outside> {
 }
 
 /// Why people outside the organization of the tenant `tenant` can read the channel `channel`
-/// of the team `team`, or may, read through `client` on the stand-in's own daily Work IQ
-/// budget, as the watcher reads it; none when everyone who can is in it. A read that fails
-/// counts as [`Outside::Unknown`]. For `proofkin standin channel add` and the Where it
-/// listens tab, which say why questions there get only take-a-message replies: it is shared,
-/// guests or people from another organization are among its members, or Proofkin couldn't
-/// read them.
-pub async fn channel(client: &Client, team: &str, channel: &str, tenant: &str) -> Option<Outside> {
-    let read = read_channel(client, team.trim(), channel.trim(), tenant.trim()).await;
+/// of the team `team`, or may, read through `client` for `context`, whose budget counts it, as
+/// the watcher reads it; none when everyone who can is in it. A read that fails counts as
+/// [`Outside::Unknown`]. For `proofkin standin channel add` and the Where it listens tab, which
+/// say why questions there get only take-a-message replies: it is shared, guests or people from
+/// another organization are among its members, or Proofkin couldn't read them.
+pub async fn channel(
+    client: &Client,
+    context: &CallContext,
+    team: &str,
+    channel: &str,
+    tenant: &str,
+) -> Option<Outside> {
+    let channels = [channel.trim()];
+    let read = read_channels_for(client, context, team.trim(), &channels, tenant.trim()).await;
+    let read = read.ok().and_then(|mut read| read.pop());
     read.unwrap_or(Some(Outside::Unknown))
 }
 
@@ -230,7 +238,9 @@ pub(super) async fn read_chat(
     if check_chat_id(chat).is_err() {
         return Ok(Some(Outside::Unknown));
     }
-    let members = collections(client, &[chat_members(chat)]).await?.pop();
+    let members = collections(client, &stand_in(), &[chat_members(chat)])
+        .await?
+        .pop();
     Ok(match members.flatten() {
         Some(members) => outside_of(&members, tenant),
         None => Some(Outside::Unknown),
@@ -265,6 +275,17 @@ pub(super) async fn read_channels(
     channels: &[&str],
     tenant: &str,
 ) -> Result<Vec<Option<Outside>>, Skip> {
+    read_channels_for(client, &stand_in(), team, channels, tenant).await
+}
+
+/// [`read_channels`], with each fetch made for `context`, whose budget counts it.
+async fn read_channels_for(
+    client: &Client,
+    context: &CallContext,
+    team: &str,
+    channels: &[&str],
+    tenant: &str,
+) -> Result<Vec<Option<Outside>>, Skip> {
     let mut found = vec![Some(Outside::Unknown); channels.len()];
     if !team_id_ok(team) {
         return Ok(found);
@@ -274,7 +295,7 @@ pub(super) async fn read_channels(
         .filter(|&n| channel_id_ok(channels[n]))
         .map(|n| (n, index_of(&mut infos, channel_info(team, channels[n]))))
         .collect();
-    let given = entities_at(client, &infos).await?;
+    let given = entities_at(client, context, &infos).await?;
     // Who can read each: its members, and the teams a shared one is shared with.
     let mut paths = Vec::new();
     let mut reading: Vec<(usize, usize, Option<usize>)> = Vec::new();
@@ -294,7 +315,7 @@ pub(super) async fn read_channels(
         let shared = shared.then(|| index_of(&mut paths, shared_with(team, channel)));
         reading.push((n, members, shared));
     }
-    let read = collections(client, &paths).await?;
+    let read = collections(client, context, &paths).await?;
     let mut allowed = Vec::new();
     let mut checking: Vec<(usize, Vec<usize>)> = Vec::new();
     for (n, members, shared) in reading {
@@ -323,7 +344,7 @@ pub(super) async fn read_channels(
             Err(why) => found[n] = Some(why),
         }
     }
-    let read = collections(client, &allowed).await?;
+    let read = collections(client, context, &allowed).await?;
     for (n, allowed_in) in checking {
         let (mut unknown, mut outside) = (false, false);
         for members in allowed_in.into_iter().map(|at| read[at].as_deref()) {
@@ -378,13 +399,22 @@ fn index_of(paths: &mut Vec<String>, path: String) -> usize {
     }
 }
 
+/// The stand-in's own reads, which its own daily budget counts.
+fn stand_in() -> CallContext {
+    CallContext::local(Purpose::StandIn)
+}
+
 /// What Work IQ's `fetch` gave for each of `paths` (see [`fetch`]), [`MAX_BATCH`] a fetch for
 /// at most [`MAX_PAGES`] fetches: none for those left.
-async fn entities_at(client: &Client, paths: &[String]) -> Result<Vec<Option<Value>>, Skip> {
+async fn entities_at(
+    client: &Client,
+    context: &CallContext,
+    paths: &[String],
+) -> Result<Vec<Option<Value>>, Skip> {
     let mut given = Vec::with_capacity(paths.len());
     for batch in paths.chunks(MAX_BATCH).take(MAX_PAGES) {
         let urls: Vec<&str> = batch.iter().map(String::as_str).collect();
-        given.extend(fetch(client, &urls).await?);
+        given.extend(fetch(client, context, &urls).await?);
     }
     given.resize(paths.len(), None);
     Ok(given)
@@ -393,7 +423,11 @@ async fn entities_at(client: &Client, paths: &[String]) -> Result<Vec<Option<Val
 /// The items of the collections at `paths`, read in batches through `client` (see [`fetch`]),
 /// following each one's `@odata.nextLink`, for at most [`MAX_PAGES`] fetches in all: for each,
 /// all its items, or none when Work IQ didn't give them all.
-async fn collections(client: &Client, paths: &[String]) -> Result<Vec<Option<Vec<Value>>>, Skip> {
+async fn collections(
+    client: &Client,
+    context: &CallContext,
+    paths: &[String],
+) -> Result<Vec<Option<Vec<Value>>>, Skip> {
     let mut read: Vec<Option<Vec<Value>>> = vec![Some(Vec::new()); paths.len()];
     let mut queue: Vec<(usize, String)> = paths.iter().cloned().enumerate().collect();
     for _ in 0..MAX_PAGES {
@@ -402,7 +436,7 @@ async fn collections(client: &Client, paths: &[String]) -> Result<Vec<Option<Vec
         }
         let batch: Vec<(usize, String)> = queue.drain(..queue.len().min(MAX_BATCH)).collect();
         let urls: Vec<&str> = batch.iter().map(|(_, url)| url.as_str()).collect();
-        let given = fetch(client, &urls).await?;
+        let given = fetch(client, context, &urls).await?;
         for ((n, _), data) in batch.into_iter().zip(given) {
             match (page(data.as_ref(), &paths[n]), &mut read[n]) {
                 (Some((items, next)), Some(kept)) => {
@@ -434,12 +468,15 @@ fn page(data: Option<&Value>, path: &str) -> Option<(Vec<Value>, Option<String>)
     Some((items, next))
 }
 
-/// What Work IQ's `fetch` gave for each of `urls`, through `client` on the stand-in's own
-/// budget: each one's data, or none when it gave none. Throttling, the budget and failures
+/// What Work IQ's `fetch` gave for each of `urls`, through `client` for `context`, whose budget
+/// counts it: each one's data, or none when it gave none. Throttling, the budget and failures
 /// that stop every call skip the poll, as when reading a channel's messages (see [`Stop`]).
-async fn fetch(client: &Client, urls: &[&str]) -> Result<Vec<Option<Value>>, Skip> {
-    let context = CallContext::local(Purpose::StandIn);
-    let result = match client.fetch_in(&context, urls).await {
+async fn fetch(
+    client: &Client,
+    context: &CallContext,
+    urls: &[&str],
+) -> Result<Vec<Option<Value>>, Skip> {
+    let result = match client.fetch_in(context, urls).await {
         Ok(result) => result,
         Err(e) => {
             return match Stop::of(Skip::of(&e)) {

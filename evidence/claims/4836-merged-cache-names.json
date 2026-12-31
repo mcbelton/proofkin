@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "MERGED-CACHE-NAMES-4836",
+      "area": "pull-requests",
+      "claim": "The files a pull request round lists as changed by the model that resolved a merge's conflicts are counted from the merge, not from the pull request's head (#4836): a file in a folder named like a cache, such as node_modules, that the merged base brought in is not listed as deleted, and new caches and the model's temp folder stay out.",
+      "tests": [
+        "lib::worktree::a_merged_bases_files_named_like_caches_are_not_among_the_resolved_ones"
+      ]
+    }
+  ]
+}

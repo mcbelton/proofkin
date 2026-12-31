@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MESSAGES-SETTINGS-4783",
+      "area": "integrations",
+      "claim": "Whether messages ask a repository's code owners for approval, in which one Teams channel and whether they mention the whole channel are kept in the owner's profile on the boss, by the repository's host, owner and name: the same name on two hosts has settings of its own on each. By default nothing is sent. Turning them on needs a channel, and an invalid value changes nothing and says why. Each value says whether it is set for the repository or its default and has its own Reset, each change is in the settings history, and a change keeps settings a newer release saved. A plan has no header for them and a peer no message: what a peer says of its folder only lists its repository, off.",
+      "tests": [
+        "lib::approval_messages::settings::the_same_name_on_two_hosts_has_settings_of_its_own_on_each",
+        "lib::approval_messages::settings::a_repository_only_a_workers_folder_is_connected_to_is_listed_and_takes_settings",
+        "lib::approval_messages::settings::an_invalid_value_changes_nothing_and_says_why",
+        "lib::approval_messages::settings::each_value_has_its_origin_and_its_own_reset_and_each_change_is_in_the_history",
+        "lib::approval_messages::settings::a_change_keeps_what_a_newer_release_saved",
+        "lib::approval_messages::settings::nothing_a_plan_says_or_a_peer_sends_turns_messages_on_or_names_their_channel"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-REPOSITORIES-4783",
+      "area": "integrations",
+      "claim": "The settings list every repository with a folder for pull request steps on the boss, its digital workers or a connected peer, also one only a worker's folder is connected to. One that is connected nowhere any more keeps its settings, is listed as such and sends nothing; while an allowlisted peer that may have it is offline, the list names that peer instead.",
+      "tests": [
+        "lib::approval_messages::settings::a_repository_only_a_workers_folder_is_connected_to_is_listed_and_takes_settings",
+        "lib::approval_messages::settings::a_repository_the_boss_or_its_offline_digital_worker_linked_stays_connected",
+        "lib::approval_messages::settings::a_repository_connected_nowhere_any_more_keeps_its_settings_and_sends_nothing"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-LIMITS-4783",
+      "area": "integrations",
+      "claim": "A repository's effective setting says what limits it: the tenant's Work IQ policy, and the profile's Work IQ budgets per day and, for what is sent in a run, per run, less the calls made. The most restrictive wins: a refusal by policy or a budget used up stops the messages, and otherwise the budget with the fewest calls left is named. A policy no message has tried yet is said to be not known.",
+      "tests": [
+        "lib::approval_messages::settings::the_most_restrictive_of_the_policy_and_the_budgets_wins_and_is_named",
+        "lib::approval_messages::settings::the_budgets_are_the_profiles_and_count_the_calls_it_made"
+      ]
+    }
+  ]
+}

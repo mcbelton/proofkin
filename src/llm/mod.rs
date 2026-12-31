@@ -1012,7 +1012,7 @@ impl SdkExecutor {
         let mut accounts = Vec::new();
 
         let copilot = if providers.contains(&Provider::Copilot) {
-            let backend = CopilotBackend::start(profile.credentials().await?).await?;
+            let backend = profile.start(profile.credentials().await?).await?;
             accounts.push((Provider::Copilot, backend.account().await?));
             Some(Shared::new(backend))
         } else {

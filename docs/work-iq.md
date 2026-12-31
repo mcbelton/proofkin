@@ -74,6 +74,8 @@ account, `proofkin auth logout workiq --profile me` removes it. What each connec
 | Being told by mail or in Teams when a sign-off waits for you | `proofkin workiq notices mail`, or `proofkin workiq notices teams --chat <id>` (`--list` shows your chats) | [Sign-off notices in Teams or mail](commands.md#sign-off-notices-in-teams-or-mail) |
 | What it cost and the limits | `proofkin workiq usage`, `proofkin workiq budget --per-day N --per-run N` | [Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets) |
 | A live check that Proofkin's writes work, on your own mail, Teams chat and status message only | `proofkin workiq check-writes --account <you> --mail --chat <id> --status` | [Testing](#testing) |
+| A check that Proofkin can post in a Teams channel you choose | **Check a channel…** on the Work IQ card, or `proofkin workiq check-writes --account <you> --channel "<team>/<channel>"` | [Checking a Teams channel](#checking-a-teams-channel) |
+| The Teams channel for messages that ask a repository's code owners for approval (settings and a test only: no plan sends them yet) | `proofkin repo notify on --repo R --channel "<team>/<channel>"` | [Messages to code owners](#messages-to-code-owners) |
 
 What keeps your work data yours (who gets what, and the checks on every send) is in
 [4. Data boundary](#4-data-boundary).
@@ -834,6 +836,13 @@ in Proofkin: in the web UI, or with `/approve` in the agent's terminal.
   #N)` instead of the run and step. The title is cut to 200 characters, redacted, and
   stripped of control characters (and of characters that change how text around them shows).
 
+**Messages to code owners in a Teams channel**
+([#4783](https://github.com/mcbelton/proofkin/issues/4783), part 1) are another kind, off by
+default and set for each repository: see [Messages to code owners](#messages-to-code-owners).
+This version keeps their settings and mails a test to you; pull request steps don't post yet.
+Whether a message may go to a channel at all, [a check you run](#checking-a-teams-channel)
+shows.
+
 #### Actions from chat
 
 An answer in **Chat › Ask an agent** can offer the owner's next steps in Microsoft 365 that it
@@ -1103,7 +1112,8 @@ withheld counts, labels, request and correlation ids, and duration. The purposes
 step (`step`), `knowledge-import`, `spec-import`, `attachment`, a gateway task (`gateway`),
 `doctor`, a chat question (`chat-ask`), a chat answer's card, the read of its item or its change
 (`chat-action`, see [Actions from chat](#actions-from-chat)), a search for people
-(`people-search`), a command (`command`), a sign-off's notice (`notice`), and the stand-in's
+(`people-search`), a command (`command`), a sign-off's notice (`notice`), a test of the
+[messages to code owners](#messages-to-code-owners) (`approval-message`), and the stand-in's
 (`stand-in`) and the inbox's (`inbox`) calls.
 The outcome is `ok`, a classified error, `refused` (over a budget), `cancelled`, `over-budget`
 or `uncertain-change`. If a tool's answer has a status
@@ -1337,6 +1347,159 @@ The terminal's `/ask-m365` conversation is still kept only while the agent runs.
   cleaned up. The test suite runs the
   script with `--writes-only` against the fake Work IQ CLI, with and without the flag
   (`workiq_e2e::live_writes_happen_only_with_the_flag_and_only_on_the_owners_own_surfaces`).
+
+### Checking a Teams channel
+
+`proofkin workiq check-writes --account you@contoso.com --channel "Payments/Releases" --profile me`
+checks whether Proofkin can post in one Teams channel you choose (#4783). Name it as
+`team/channel`, by the names Teams shows or the IDs, or by the channel's ID alone (looked for in
+your first 25 teams). It is looked up among the teams the account is a member of.
+
+1. It says exactly what it will post, where and as whom, and what isn't known yet. The message
+   is marked as a check, holds a marker (`p2p-…`) to find it by, and mentions nobody. Everyone
+   who can read the channel sees it.
+2. It posts that message, once, only after you type `yes`.
+3. It says what Work IQ answered, and what stays unknown:
+   - **posted**, with the message's ID and link when Work IQ gave them. The message stays in the
+     channel: delete it in Teams when you like.
+   - **refused**, and why. A policy's refusal is a decision, so it isn't tried again: an admin
+     can change the tenant's Work IQ policy. A channel's own settings can refuse too. The refusal
+     is kept for that account and channel (`workiq-channel-refusals.json` in the profile's
+     folder) and stops the [messages to code owners](#messages-to-code-owners) there until a
+     check posts in the channel.
+   - **no clear answer** (a lost connection, a timeout, a server error, an error Work IQ gives
+     only in words or an answer that doesn't say): the message may be there. Look in the channel for the marker; it isn't tried again.
+   - **not sent**, when the profile's budget is used up.
+
+The command exits with 1 unless the message was posted.
+
+What is known: Work IQ lists `create_entity` on `/teams/{team-id}/channels/{channel-id}/messages`,
+with the body a chat message takes. What isn't, until you run the check: whether your tenant's
+policy lets it through, as by default it allows no changes. A posted check shows one message in
+that channel at that time, not replies, other channels or a later policy.
+
+Only you can run it, at this machine. The command refuses to run without a terminal to ask on,
+and in what a model or a task's check runs, which Proofkin marks with `PROOFKIN_MODEL_SHELL`; a
+model's shell command that names it is refused before it runs. These are guards, not a hard
+boundary: a program running as you could remove the mark. No peer request or MCP tool offers
+the check. Its calls go through the audited client with the purpose `command`, and count toward
+the profile's budget.
+
+In **Settings**, **Check a channel…** on the Work IQ card runs the same check: **Show the
+message** looks the channel up and shows exactly what it will post, where and as whom, and
+**Post in the channel** posts that, once. The dialog then says what Work IQ answered; to post
+again, look the channel up again.
+
+The page uses two requests. `POST /api/workiq/channel-check` with `{"channel"}` answers what
+would be posted, and `POST /api/workiq/channel-check/post` with its `{"marker"}` posts exactly
+that, once, and answers with the `result` (`posted`, `refused`, `no-answer` or `not-sent`) and a
+`line` that says it in words. A check confirmed twice, replaced by a newer one, or shown more
+than 10 minutes ago answers 409. A page opened through another address and a digital worker get
+403.
+
+### Messages to code owners
+
+For each repository, you can set whether a Teams channel gets messages that ask a pull request's
+code owners for their approval, and which channel
+([#4783](https://github.com/mcbelton/proofkin/issues/4783)). They are off until you turn them on.
+So far there are only the settings, a preview and a test message to yourself: no plan sends
+these messages yet. Set them with `proofkin repo notify`, or in **Settings** as described below:
+
+```powershell
+proofkin repo notify --repo shop --profile me            # what is set, from where, and its limits
+proofkin repo notify test --repo shop --channel "Payments/General" --profile me  # mail to you only
+proofkin repo notify on --repo shop --channel "Payments/General" --profile me    # asks first
+proofkin repo notify set --repo shop --mention-channel on --profile me
+proofkin repo notify reset mention-channel --repo shop --profile me
+proofkin repo notify off --project store --profile me    # each of the project's repositories
+```
+
+- **What asks first.** `on` shows where and as whom messages are posted, what they say and who
+  sees them, warns when people outside your organization can read the channel, or may, and saves
+  only once you type `yes`. While messages are on, `set` asks the same before they go to another
+  channel or start to mention the whole one.
+- **Which repositories.** `--repo` takes a folder's name or `owner/name`, also of a repository
+  that only a digital worker or a peer has. Which ones your peers have is known only while your
+  agent runs with `--ui`. `--project` changes all of a project's repositories or none: `on` and
+  `set` are refused while one isn't connected and has no settings, and the others leave it out
+  and say so.
+- **JSON and exit code.** `--json` prints what the API answers; for a project,
+  `{"project", "repos", "missing"}`. The exit code is 1 while messages are on but can't be sent,
+  when a test wasn't sent, and when the command is refused.
+- **Who may.** In a model's step, its checks included, and for a digital worker the command only
+  shows the settings: `on`, `set`, `off`, `reset` and `test` are refused. `on`, `set` and
+  `reset` also need a terminal, which a check, a repository's hook and an MCP server don't
+  have; `off` and `test` work without one. As for the
+  [channel check](#checking-a-teams-channel), these are guards, not a hard boundary against a
+  program running as you.
+
+**Settings › Merging › Ask code owners for approval** (`#settings/merging/approval-messages`)
+has a row for each repository. It says whether messages are on, what stops them now (no
+channel, no connected peer with the repository, a policy that refused the last
+[check of the channel](#checking-a-teams-channel), or the day's Work IQ budget used up), where each
+value comes from, and its last change, with **History…**.
+
+- **Set up…** or **Edit…** opens a dialog where you choose the channel from your teams or type
+  it, and can have each message mention the whole channel. A preview follows what you enter.
+  **Send a test to me** mails that example to you only, and saves nothing. Nothing changes until
+  you press **Save changes**.
+- When messages would reach more than now (they turn on, go to another channel or start to
+  mention the whole one), Save first checks the channel, then asks in the words of the command's
+  question, with the warning when people outside your organization can read the channel, or may.
+  Nothing is saved before you agree, and the row keeps the warning until the page is loaded
+  again.
+- **Turn off** and each value's own **Reset** apply at once. The channel can't be reset while
+  messages are on, as they need one.
+- **History…** lists the repository's changes. **Restore previous value** asks as Save does when
+  messages would reach more with it.
+- A change made in another page, by a restore or with the command shows in each open page within
+  a few seconds.
+
+The page uses these requests:
+
+| Request | What it does |
+| --- | --- |
+| `GET /api/approval-messages` | Lists each repository with its values, where each comes from (`origins`), the `limits`, whether its messages could be sent now (`sends`) and that in words (`shown`). `can_change` and `why_not` say whether this page may change them. |
+| `PUT /api/approval-messages` | Changes one repository's values, and answers it as the list does, with `warnings` and what stays `unknown`. A change with which messages reach more than now is answered 409, changing nothing, until it comes with exactly what you agreed to (below). |
+| `POST /api/approval-messages/preview` | Shows a made-up message (`html` and `text`) with these values, without saving or sending anything. |
+| `POST /api/approval-messages/test` | Mails the made-up message to you only, with these values, without saving them. |
+| `GET /api/approval-messages/teams` | Lists the teams your account is a member of. |
+| `GET /api/approval-messages/teams/{id}/channels` | Lists that team's channels. |
+| `GET /api/approval-messages/connections` | Lists the repositories your folders, digital workers and connected peers have, for `proofkin repo notify`. |
+
+The `PUT` and both `POST` requests take the same body: `repo` (`HOST/SLUG`), and any of `on`,
+`channel` (`team`, `team_id`, `channel` and `channel_id`) and `mention_channel`. A value left
+out stays as it is saved, and `null` resets it to its default. An invalid value answers 400
+with the `error` and, when it is about one value, its `field`, and changes nothing.
+
+Turning messages on, or choosing another channel or mentioning the whole one while they are on,
+first checks through Work IQ that your account is signed in, is a member of the channel and may
+post in it, as far as can be told without posting. If a check fails, nothing is saved. When
+messages then reach more than
+now, the 409's `agree` lists, in sentences, what you agree to: where and as whom they are posted,
+what they say, and a warning when people outside your organization can read the channel, or may.
+The same request with that list as `agreed` saves the change; should what it does have changed
+since, it is answered 409 again, with the new list. Your organization is the tenant of your Work
+IQ sign-in. The Work IQ CLI doesn't say which that is, so after a sign-in through it Proofkin
+takes the tenant that your own entry among the team's members gives; when it can't read that, the
+warning says that people outside *may* read the channel. Whether the tenant's policy
+and the channel's own settings let a message through is only known once one is posted:
+[check the channel](#checking-a-teams-channel) to find out. Turning messages off, or no longer
+mentioning the whole channel, needs no check.
+These reads are audited with the purpose `command` and count toward the profile's budget.
+
+The test goes by mail to your own Work IQ account, its only recipient, and nothing is posted in
+the channel. Without a channel it is refused, and nothing is sent. Its `result` is `sent`,
+`refused`, `not-sent` (the budget is used up) or `no-answer` (Work IQ gave no answer, or one that
+doesn't say it was sent, so it may have been: look in your inbox), with a `line` that says it in
+words. It is never tried again by itself. It is audited
+with the purpose `approval-message` and counts toward the profile's budget.
+
+Only you can change these settings or send a test, with the command or in a page open at this
+machine, where you can also list your teams: a page opened through another address and a digital
+worker get 403. No peer request, plan option or MCP tool of Proofkin's leads to them, a file in a
+repository is never read for them, and a model's step doesn't have the page's access token.
+Changes are kept in the [settings history](web-ui.md#settings-history).
 
 ## Design notes
 

@@ -440,9 +440,10 @@ Always enforced, at every level and for local tasks too:
 
 - **No file access outside the workspace.** Paths are resolved (`..`, symlinks, junctions, and
   a leading `~` as the home folder, as file tools read it) before checking, so `../`, `~/`,
-  absolute paths and links pointing outside are refused. The one
-  exception is read-only: at `full`, a Copilot model may read the sources of its project's
-  dependencies in Cargo's home (see [the shell sandbox](#the-shell-sandbox-full)).
+  absolute paths and links pointing outside are refused. The two exceptions are only for
+  reading: at `full`, a Copilot model may read the sources of its project's dependencies in
+  Cargo's home, and a Copilot session may read the long tool outputs in its own private folder
+  (see [the shell sandbox](#the-shell-sandbox-full) for both).
 - **No credential files**, even inside the workspace: `.env`/`.env.*` (templates such as
   `.env.example` are fine), `*.pem`, `*.key`, `*.pfx`, `*.p12`, SSH keys (`id_rsa`,
   `id_ed25519`, ...), `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials*`,
@@ -452,7 +453,9 @@ Always enforced, at every level and for local tasks too:
   refused by their own paths, however a path reaches them (`..`, `~`, a symlink or junction,
   another letter case), even in a workspace that holds them, such as a share of the home
   folder. A workspace that lies in one itself, as worktrees, clones and the data folder do
-  when `PROOFKIN_HOME` is set, still works on its own files.
+  when `PROOFKIN_HOME` is set, still works on its own files. Copilot sessions' long outputs,
+  in `.proofkin-outputs` beside the profiles, are refused the same way, even in a workspace that
+  holds them: a session may read only its own.
 - **A repository's `.proofkin/` is read, and changed only when the step says so**: a task may
   read the plan conventions and skills there, which tell every later step what to do, and may
   change a file there only when its plan step names that file as one it changes, counted as
@@ -1088,7 +1091,8 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
 - **Credential folders unreadable** (`~/.ssh`, `~/.aws`, `~/.azure`, `~/.config/gh`,
   `~/.proofkin`, ...): for Copilot wherever the sandbox reports the `denied_paths`
   capability (Linux, macOS, and Windows with Copilot CLI 1.0.112+ on a current Windows
-  build), and on every platform for Claude.
+  build), and on every platform for Claude, whose sandbox also denies the long outputs of
+  Copilot's sessions (`~/.proofkin-outputs`, below).
 - **Rust toolchain access** (Copilot): the Copilot CLI makes its own development tool
   grants, which can include all of Cargo's home. Proofkin adds read-only grants for
   Cargo's config files (`config.toml` and the older `config`, in `CARGO_HOME`, else
@@ -1286,6 +1290,35 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   (issue #1533). A command that deletes it anyway doesn't break the next one, which makes
   it again before the model's own part runs. A task's
   [images](web-ui.md#attachments-in-a-message) are written there too, owner-only, and go with its run.
+- **Long outputs of Copilot's tools** (issue #4836): when a tool's output is longer than
+  about 20 KB, the Copilot runtime saves it in a file and answers the model with the start of
+  it and the file's name. The model can read and search that file with its read and search
+  tools and, at `full`, with a shell command that names it by its path, so it needn't run the
+  command again with a filter: the sandbox grants the shell the session's own folder,
+  read-only. What the runtime saves isn't redacted: it is what the command could print to the
+  model anyway, and Proofkin sends the file nowhere. The machine's temp folder stays refused:
+  the model can't read a file there, as it holds other programs' files.
+- **A private folder for them**: each session's file is in a folder of its own with a
+  random name, `~/.proofkin-outputs/<profile>/outputs-<id>` (in `PROOFKIN_HOME` if that is
+  set), owner-only, and never in its workspace, a worktree of its own included. It isn't in the
+  profile, as the sandbox denies the shell all of that. The runtime writes the file
+  outside the sandbox, which covers shell commands only, so in the workspace a script the
+  model runs could put a link in the folder's place and have the output written where the
+  link leads. In a shared folder, other sessions could read the file or remove it, and the owner
+  could commit it. The session's read policy and sandbox allow that one folder, and nothing
+  beside it or any other session's, even where the session's own workspace holds them. It is
+  removed when the run ends, also when that fails; after a cancel, once the session stopped (at
+  most 30 seconds). What a crash left goes when the profile's next such folder is made, or with
+  the profile. If the folder can't be made, would be in a folder that this profile or another
+  one beside it shares (checked when a run makes it; also if the profiles can't be listed or
+  what they share can't be read) or, at `full`, in a credential folder the sandbox denies, or a
+  link is in place of `.proofkin-outputs` or the profile's folder in it, the CLI is told to save
+  no file, and each long result of a tool that
+  succeeded is cut to its first 20 KiB, counted over all its fields and parts together, with
+  the model told so and to narrow its command. A shell tool's result keeps its last line, which
+  says how the command ended or in which shell it runs on. A
+  chat question's are always cut so, as its model has no tool to read a file with. A tool that
+  failed isn't cut by Proofkin: the CLI lets it add to such a result, not change it.
 - **`proofkin doctor` says whether a model can link here** (Windows): a line such as
   `OK   model linking (Rust) a model step can link and run tests: its shell gets a
   developer prompt's PATH, LIB, INCLUDE, LIBPATH and VCINSTALLDIR from the Copilot CLI, and
@@ -1299,7 +1332,8 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   Rust steps need it.
 
 On top of the sandbox, commands that name a URL, a path outside the workspace (other than
-the dependency sources above), the home folder (`~`, `$HOME`, `$env:USERPROFILE`,
+the dependency sources above and the session's own long outputs), the home folder (`~`,
+`$HOME`, `$env:USERPROFILE`,
 `%APPDATA%`, `%HOMEDRIVE%%HOMEPATH%`, `[Environment]::GetFolderPath(...)`, ...; any mention
 of `USERPROFILE` counts) or a credential file are refused before they run. So is a word with
 a `.proofkin` folder anywhere in its path, unless the word starts with the workspace's own

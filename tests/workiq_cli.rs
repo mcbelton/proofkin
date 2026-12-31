@@ -12,7 +12,7 @@ use proofkin::workiq::account::account_line;
 use proofkin::workiq::audit::{Audit, read};
 use proofkin::workiq::login::CliLogin;
 use proofkin::workiq::stdio::{NoToken, StdioTransport};
-use proofkin::workiq::write_check::WriteCheck;
+use proofkin::workiq::write_check::{Answer, ChannelCheck, WriteCheck};
 use proofkin::workiq::{
     Class, Client, Outgoing, TokenSource, ToolResult, Transport, WorkIqError, connect,
 };
@@ -628,4 +628,99 @@ async fn the_write_check_posts_only_in_a_chat_the_account_is_a_member_of() {
     assert!(nothing.is_err());
     assert!(owner_writes(state.path()).is_empty());
     assert!(report.writes.is_empty());
+}
+
+const PAYMENTS: &str = "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f";
+const RELEASES: &str = "19:releases0a1b2c@thread.tacv2";
+
+/// The check of a channel (#4783) finds it by names or IDs, posts nothing until it is told to,
+/// then posts once exactly what it showed, audited as the owner's command.
+#[tokio::test]
+async fn the_channel_check_posts_once_exactly_what_it_showed() {
+    let state = tempfile::tempdir().unwrap();
+    let audit = state.path().join("workiq-audit.jsonl");
+    let client = owner_client(state.path(), "owner", &audit);
+
+    let by_ids = format!("{PAYMENTS}/{RELEASES}");
+    for text in ["payments / releases", RELEASES, by_ids.as_str()] {
+        let found = ChannelCheck::prepare(&client, text, OWNER).await.unwrap();
+        assert_eq!(found.preview().team_id, PAYMENTS, "{text}");
+        assert_eq!(found.preview().channel_id, RELEASES, "{text}");
+    }
+    for (text, why) in [
+        ("Payments/Nowhere", "no channel"),
+        ("Releases", "<team>/<channel>"),
+        ("19:nowhere@thread.tacv2", "no channel"),
+    ] {
+        let refused = ChannelCheck::prepare(&client, text, OWNER).await;
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains(why), "{text}: {error}");
+    }
+
+    let check = ChannelCheck::prepare(&client, "Payments/Releases", OWNER)
+        .await
+        .unwrap();
+    let shown = check.preview().clone();
+    let words = shown.describe();
+    for part in ["Payments / Releases", OWNER, &shown.text, "Not known yet"] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    assert!(shown.text.contains(&shown.marker) && shown.text.contains("only a check"));
+    assert!(
+        owner_writes(state.path()).is_empty(),
+        "nothing is posted yet"
+    );
+
+    let report = check.post(&client).await;
+    assert!(report.posted(), "{}", report.describe());
+    assert!(report.describe().contains("message ID msg-1"));
+    assert!(report.describe().contains("Still not known"));
+    let writes = owner_writes(state.path());
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    let (tool, path, arguments) = &writes[0];
+    assert_eq!(tool, "create_entity");
+    assert_eq!(
+        *path,
+        format!("/teams/{PAYMENTS}/channels/{RELEASES}/messages")
+    );
+    assert_eq!(arguments["jsonBody"], shown.body);
+    assert_eq!(
+        shown.body["body"]["content"],
+        format!("<p>{}</p>", shown.text)
+    );
+    let entries = read(&audit).unwrap();
+    assert!(entries.iter().any(|entry| entry.tool == "create_entity"));
+    assert!(entries.iter().all(|entry| entry.purpose == "command"));
+}
+
+/// A refusal says why and that an admin can change it; no answer says to look in the channel.
+/// Neither is sent again.
+#[tokio::test]
+async fn the_channel_check_reports_a_refusal_and_no_answer_and_never_tries_again() {
+    for (answer, says) in [
+        ("refuse", "Blocked by the tenant's Work IQ MCP policy"),
+        ("no-answer", "Look in the channel for p2p-"),
+    ] {
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(state.path().join(answer), "").unwrap();
+        let audit = state.path().join("workiq-audit.jsonl");
+        let client = owner_client(state.path(), "owner", &audit);
+        let check = ChannelCheck::prepare(&client, "Payments/Releases", OWNER)
+            .await
+            .unwrap();
+
+        let report = check.post(&client).await;
+        let words = report.describe();
+        assert!(!report.posted(), "{words}");
+        assert!(words.contains(says), "{words}");
+        match &report.answer {
+            Answer::Refused { who, .. } => {
+                assert_eq!((answer, who.as_str()), ("refuse", "admin"));
+                assert!(words.contains("Work IQ policy doesn't allow"), "{words}");
+            }
+            Answer::NoAnswer { .. } => assert_eq!(answer, "no-answer"),
+            other => panic!("{answer}: {other:?}"),
+        }
+        assert_eq!(owner_writes(state.path()).len(), 1, "{answer}");
+    }
 }

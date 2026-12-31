@@ -495,12 +495,20 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   [doctor](commands.md#checking-the-work-iq-connection) and lists each check (passed, failed or
   skipped) with its detail and, for the one that failed, the fix and who makes it (you, an
   admin or support); its last check is one real call, counted against the budget.
+  **Check a channel…** finds out whether Proofkin can post in one
+  [Teams channel you choose](work-iq.md#checking-a-teams-channel): it shows the message first,
+  and posts it, once, only when you press **Post in the channel**.
   **Budget…** sets the calls a day and per run, and **Sign out** asks first (the budgets and
   the audit file stay). A digital worker that uses its owner's account shows "Uses alice's
   account: …" with only **Check**; one its owner hasn't allowed to says how the owner turns
   that on. (API: `GET` and `DELETE /api/workiq`, `POST /api/workiq/sign-in` with
-  `{"account", "cli_path"}`, `POST /api/workiq/doctor`, and `PUT /api/workiq/budget` with
-  `{"per_day", "per_run"}`.)
+  `{"account", "cli_path"}`, `POST /api/workiq/doctor`, `PUT /api/workiq/budget` with
+  `{"per_day", "per_run"}`, and, for **Check a channel…**, `POST /api/workiq/channel-check` and
+  `POST /api/workiq/channel-check/post`.)
+- **Ask code owners for approval**, at `#settings/merging/approval-messages`: for each
+  repository, whether a Teams channel gets [messages to code owners](work-iq.md#messages-to-code-owners),
+  which channel, and where each value comes from. No plan sends these messages yet. (API:
+  `/api/approval-messages`.)
 - **Tracker**: link the repository (and project board) your plan runs are tracked on, by
   default for the repositories on its host that have no tracker of their own (**Repository
   trackers**, beside it, maps a repository to another; see
@@ -1883,11 +1891,13 @@ read reflects the change.
 Proofkin keeps a history of each change to an [Inbox](inbox.md#inbox) handler's policies (its actions
 with their policies, and when `auto` acts), a [stand-in](stand-in.md#stand-in) setting or its
 instructions (including each place's brief), what an allowlisted peer may do
-([#2622](https://github.com/mcbelton/proofkin/issues/2622)), and the chat memory model and size
-limit (`chat.memory_model` and `chat.memory_chars`, [#3683](https://github.com/mcbelton/proofkin/issues/3683)).
-Each change says who made it
-(you, a peer by its name, or Proofkin itself), when, from where (the web UI, the CLI, a peer
-or automatic), and the value before and after. Each setting keeps its last 20 changes, with no
+([#2622](https://github.com/mcbelton/proofkin/issues/2622)), the chat memory model and size
+limit (`chat.memory_model` and `chat.memory_chars`, [#3683](https://github.com/mcbelton/proofkin/issues/3683)),
+and a repository's [messages to code owners](work-iq.md#messages-to-code-owners)
+(`approval_messages.HOST/SLUG.NAME`, [#4783](https://github.com/mcbelton/proofkin/issues/4783)).
+Each change says who made it (you, a peer by its name, or Proofkin itself), when, from where (the
+web UI, the CLI, a peer or automatic), and the value before and after. Each setting keeps its
+last 20 changes, with no
 time limit: the 21st drops the oldest, and none is dropped for its age. A save that changes
 none of these values, such as the agent noting a
 peer's operating system or holding a peer until it proves its GitHub account again, isn't a
@@ -1899,19 +1909,28 @@ while the setting still holds the value that change set, so only its last change
 restored. Otherwise it is refused, saying who changed it since and from where, and changes
 nothing. A restore is checked as the same change made by hand is: an Inbox handler's
 policies as Change… checks them, and a peer's grants as the allowlist's Change… does,
-asking again to confirm what another person's peer gets as you. It is kept as a change of
-its own, which names the change it restored, so it can be restored in turn. Restoring the
+asking again to confirm what another person's peer gets as you. Messages to code owners are
+restored only in a page open at this machine, and a restore with which they reach more (they turn
+on, go to another channel or mention the whole one) asks first, after the checks the change by
+hand makes. It is kept as a change of its own, which names the change it restored, so it can be
+restored in turn. Restoring the
 change that added a peer removes it from the allowlist. The change that added an Inbox
 handler isn't restored (remove the handler instead), nor one that removed a peer (add it again
-with an invite or ticket), nor a place's brief once the stand-in no longer listens there.
+with an invite or ticket), nor a place's brief once the stand-in no longer listens there, nor a
+change of the messages to code owners while their file can't be read. The other settings keep
+their history and restores meanwhile.
 
 The web UI's API: `GET /api/settings/history` lists each setting's changes, newest first,
 each with whether it can be restored now and why not (`?setting=KEY` lists one setting's);
 `POST /api/settings/history/restore` with `{"setting": KEY, "change": ID}` restores one and
 answers that setting's history, or `409` with why it was refused (`404` for a change the
-history no longer keeps). Both answer only the owner's web UI session.
+history no longer keeps). A restore with which messages to code owners reach more is first
+answered `409` with `agree`, what it does in sentences, and is made only with exactly those as
+`agreed` ([as a change is](work-iq.md#messages-to-code-owners)). Both answer only the owner's web
+UI session.
 
-In **Settings**, the two chat memory cards, each Inbox handler's card, the stand-in's card and each allowlisted peer
+In **Settings**, the two chat memory cards, each Inbox handler's card, the stand-in's card, each
+repository's messages to code owners and each allowlisted peer
 say who changed them last, when and from where, such as "Changed by you yesterday, 09:00 ·
 web UI". **History…** next to it lists that setting's kept changes, newest first, each with
 the value before and after (for a group of values, one line per value that changed). A
@@ -2819,6 +2838,15 @@ route of the check's own ([e2e/ux/inbox-settings.mjs](../e2e/ux/inbox-settings.m
 Settings › Inbox, Assigned work says no handler is made from it and **Add the assigned-work
 handler…** opens Add a handler with it picked; members no peer or squad matches are saved with
 a warning each. They run on agents of their own, as they save assigned-work members.
+The `approval-messages-light` and `approval-messages-dark` projects
+(`e2e/tests/approval-messages.spec.mjs`, #4783) check Settings' **Ask code owners for approval**
+and the Work IQ card's **Check a channel…** at the same two window sizes: each state of the card
+and of a repository's row, the dialog's title and buttons staying in view, the confirmations
+before messages turn on or mention the whole channel, the warning about a channel people outside
+the organization can read, and setting a repository up with the keyboard alone. The
+repositories, the teams and what Work IQ answers come from routes of the check's own
+([e2e/ux/approval-messages.mjs](../e2e/ux/approval-messages.mjs)), so nothing is posted or
+mailed.
 The `standin-messages-light` and `standin-messages-dark` projects
 (`e2e/tests/standin-messages.spec.mjs`, #2749) check Settings › Stand-in's Messages at a
 desktop's window (1440 × 900) and a phone's (390 × 844), on 56 synthetic messages that routes of
@@ -2902,6 +2930,7 @@ npx playwright test --project plan-card    # Tab through a plan's card that scro
 npx playwright test --project recoverable-light --project recoverable-dark    # Undo and busy buttons
 npx playwright test --project standin-setup-light --project standin-setup-dark    # Set up answering here
 npx playwright test --project inbox-settings-light --project inbox-settings-dark    # Inbox settings and Assigned work
+npx playwright test --project approval-messages-light --project approval-messages-dark    # Ask code owners for approval, Check a channel…
 npx playwright test --project standin-messages-light --project standin-messages-dark    # the stand-in's Messages
 npx playwright test --project worker-dialog    # New worker and Edit… of a digital worker
 npx playwright test --project worker-row    # a folder only a digital worker shares, in its row and Edit…

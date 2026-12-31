@@ -1,0 +1,179 @@
+// Settings › Merging › Ask code owners for approval, and the Work IQ card's Check a channel…
+// (#4783), as the UX check walks them on the test agent. The test agent has no Work IQ and one
+// repository, so what these screens read and send goes to routes of the check's own, in the shape
+// src/ui/approval_messages.rs and src/ui/workiq.rs answer: nothing reaches Microsoft 365, and
+// nothing is saved in the agent's profile. Every other request goes to the agent.
+import { expect } from "@playwright/test";
+
+/** The window sizes the card and its dialogs are checked at: a laptop's and a phone's. */
+export const APPROVAL_SIZES = [
+  { width: 1366, height: 768 },
+  { width: 390, height: 844 },
+];
+
+/** The card, its dialog and the Work IQ card's. */
+export const CARD = '[data-setting="approval-messages"]';
+export const DIALOG = "#approval-messages-dialog";
+export const CHANNEL_DIALOG = "#workiq-channel-dialog";
+
+export const WEB = "github.com/acme/web";
+export const SHOP = "corp.ghe.com/acme/shop";
+const ME = "ada@contoso.com";
+
+/** Markup in a name from Teams: the page shows it as text. */
+export const MARKUP = '<img src="x" onerror="alert(1)"> <b>Releases</b>';
+
+export const RELEASES = { team: "Payments", team_id: "t-payments", channel: "Releases", channel_id: "19:releases@thread.tacv2" };
+/** A channel people outside the organization can read. */
+export const PARTNERS = { team: "Payments", team_id: "t-payments", channel: "Partners", channel_id: "19:partners@thread.tacv2" };
+const TEAMS = [{ id: "t-design", name: "Design" }, { id: "t-payments", name: "Payments" }];
+
+/** What limits messages, in the agent's words. */
+export const LIMITS = {
+  away: "no connected peer has a folder of it now; these are offline and may have one: devbox",
+  gone: "it isn't connected on this machine or any peer's: connect it first",
+  budget: "the daily Work IQ budget of 100 calls is used up: raise it with `proofkin workiq budget --per-day <calls> --profile boss`, or wait until tomorrow",
+};
+
+export const NOT_HERE = "Only the owner at this machine may change messages to code owners or send a test: open Proofkin on the machine it runs on.";
+export const OUTSIDERS = "Payments/Partners: people outside your organization can read this channel. Each message names pull requests, what they change and who can approve them.";
+const NOT_KNOWN = "Whether your tenant's Work IQ policy and the channel's own settings let Proofkin post there isn't known until a message is posted.";
+
+const words = (channel) => channel && [channel.team, channel.channel || channel.channel_id].filter(Boolean).join("/");
+
+/** What the owner agrees to before messages reach more with `row`'s values, in the agent's words. */
+export function agreement(row) {
+  const whole = row.mention_channel ? " Each message mentions the whole channel, so Teams can notify everyone in it." : "";
+  return [
+    `Pull requests in ${row.repo} will post in ${row.channel_shown} as Ada Example (${ME}), without asking you about each.${whole}`,
+    "Each message asks a pull request's code owners for their approval. It names the pull request, what it changes and who can approve it, everyone who can read the channel sees it, and it stays there until it is deleted in Teams.",
+    ...(row.channel?.channel === "Partners" ? [`Warning: ${OUTSIDERS}`] : []),
+    NOT_KNOWN,
+    "No plan sends these messages yet: this release only keeps the settings.",
+  ];
+}
+
+/** A repository as GET /api/approval-messages lists it, with `set` its own values (null or left
+ * out: the default) and `limits` what stops its messages. */
+export function repository(repo, { on = null, channel = null, mention_channel: mention = null } = {}, limits = []) {
+  const origin = (value, fallback, set) => ({ value, source: set ? "set" : "default", level: "repository", fallback, modified: set && value !== fallback });
+  const to = words(channel);
+  const stops = on && !channel ? [...limits, "no Teams channel is set"] : limits;
+  let shown = "Off: nothing is sent";
+  if (on) {
+    shown = stops.length ? `On, but nothing is sent: ${stops[0]}`
+      : `On, in ${to}: 90 of the 100 Work IQ calls a day are left today; whether the tenant's Work IQ policy allows it isn't known until the first message`;
+  }
+  return {
+    repo, on: on ?? false, channel, channel_shown: to, mention_channel: mention ?? false,
+    origins: {
+      on: origin(on ?? false, false, on !== null),
+      channel: origin(to, null, channel !== null),
+      mention_channel: origin(mention ?? false, false, mention !== null),
+    },
+    agents: limits.length ? [] : ["boss"], offline: limits.includes(LIMITS.away) ? ["devbox"] : [],
+    sends: Boolean(on) && stops.length === 0, limits: stops, shown,
+  };
+}
+
+/** Answers the card's requests from `fake.list` (what the card reads), or with `fake.refusal`, a
+ * 400 in those words, once `fake.wait` (a promise) ends. A PUT changes the repository in the list,
+ * as the agent does: one with which messages reach more is first answered 409 with what the owner
+ * agrees to (`agreement`), until it comes with that, and `fake.saveRefusal` ({ error, field })
+ * refuses any. `fake.saved` are the changes made or refused, and `fake.tests` the tests' bodies. */
+export async function routeApprovalMessages(page, repos) {
+  const fake = {
+    list: { repos, can_change: true, why_not: null }, refusal: null, saveRefusal: null, wait: null, saved: [], tests: [],
+  };
+  const values = (row) => ({
+    on: row.origins.on.source === "set" ? row.on : null, channel: row.channel,
+    mention_channel: row.origins.mention_channel.source === "set" ? row.mention_channel : null,
+  });
+  await page.route((url) => url.pathname === "/api/approval-messages", async (route) => {
+    if (route.request().method() === "GET") {
+      await fake.wait;
+      return fake.refusal ? route.fulfill({ status: 400, json: { error: fake.refusal } }) : route.fulfill({ json: fake.list });
+    }
+    const { repo, agreed, ...change } = route.request().postDataJSON();
+    const before = fake.list.repos.find((r) => r.repo === repo);
+    const row = repository(repo, { ...values(before), ...change });
+    const more = row.on && (!before.on || words(before.channel) !== words(row.channel) || (row.mention_channel && !before.mention_channel));
+    if (more && !fake.saveRefusal && JSON.stringify(agreed) !== JSON.stringify(agreement(row))) {
+      const error = "nothing was changed, as messages would reach more than now and you haven't agreed to that";
+      return route.fulfill({ status: 409, json: { error, agree: agreement(row) } });
+    }
+    fake.saved.push({ repo, ...change });
+    if (fake.saveRefusal) return route.fulfill({ status: 400, json: fake.saveRefusal });
+    fake.list = { ...fake.list, repos: fake.list.repos.map((r) => (r.repo === repo ? row : r)) };
+    const checked = row.on && (change.on || change.channel);
+    return route.fulfill({
+      json: { ...row, warnings: checked && row.channel?.channel === "Partners" ? [OUTSIDERS] : [], unknown: checked ? NOT_KNOWN : null },
+    });
+  });
+  await page.route((url) => url.pathname === "/api/approval-messages/preview", (route) => {
+    const { channel, mention_channel: mention } = route.request().postDataJSON();
+    const text = `${mention && channel ? `@${channel.channel} ` : ""}Hi Mona, could you approve acme/shop#101? <b>Keeps the cart</b> after a reload.`;
+    return route.fulfill({ json: { html: `<p>${text}</p>`, text, to: words(channel), note: "This is an example, and nothing was sent. Its pull requests and people are made up." } });
+  });
+  await page.route((url) => url.pathname === "/api/approval-messages/test", (route) => {
+    const body = route.request().postDataJSON();
+    fake.tests.push(body);
+    return route.fulfill({ json: {
+      result: "sent", to: ME,
+      line: `Sent to ${ME} only, as “Proofkin test: approval message for ${body.repo}”. Nothing was posted in the channel.`,
+    } });
+  });
+  await page.route((url) => url.pathname === "/api/approval-messages/teams", (route) => route.fulfill({ json: { teams: TEAMS, more: false } }));
+  await page.route((url) => /^\/api\/approval-messages\/teams\/[^/]+\/channels$/.test(url.pathname), (route) => route.fulfill({
+    json: { channels: [PARTNERS, RELEASES].map((c) => ({ id: c.channel_id, name: c.channel })), more: false },
+  }));
+  return fake;
+}
+
+/** Opens the card by its address, which gives its heading the focus. */
+export async function openApprovalMessages(page) {
+  await page.evaluate(() => { location.hash = "#settings/merging/approval-messages"; });
+  await expect(page.locator("#setting-approval-messages-h")).toBeFocused();
+}
+
+/** Reads the card's list again, as a change elsewhere has it read. */
+export async function readAgain(page) {
+  await page.evaluate(() => loadApprovalMessages());
+}
+
+/** `repo`'s row. */
+export function approvalRow(page, repo) {
+  return page.locator(`#approval-messages li[data-repo="${repo}"]`);
+}
+
+/** Answers the Work IQ card as signed in with an account of its own, and its check of a channel:
+ * the message it would post, and a post with `result` and `line`. Returns the bodies sent, by
+ * step. */
+export async function routeChannelCheck(page, { result, line }) {
+  const sent = { shown: [], posted: [] };
+  const marker = "p2p-0123456789ab";
+  await page.route((url) => url.pathname === "/api/workiq", (route) => route.fulfill({ json: {
+    own: true, signed_in: true, holder: "boss", profile: "boss", hint: "proofkin auth login workiq --profile boss",
+    line: `${ME} through the Work IQ CLI`, changes: false, notices_line: null, usage: { today: 3, per_day: 100, per_run: 10 },
+  } }));
+  await page.route((url) => url.pathname === "/api/workiq/channel-check", (route) => {
+    sent.shown.push(route.request().postDataJSON());
+    return route.fulfill({ json: {
+      marker, account: ME, ...RELEASES,
+      text: `Proofkin live write check ${marker}: this is only a check, which the person it is from runs by hand, that Proofkin can post in this channel through Work IQ. There is nothing to do, and it can be deleted.`,
+      body: {}, unknown: "Whether your tenant's Work IQ policy lets it through. Only a real post shows it.",
+    } });
+  });
+  await page.route((url) => url.pathname === "/api/workiq/channel-check/post", (route) => {
+    sent.posted.push(route.request().postDataJSON());
+    return route.fulfill({ json: { marker, account: ME, team: "Payments", channel: "Releases", result, line } });
+  });
+  return { sent, marker };
+}
+
+/** Opens Settings at the Work IQ card, read again so that it is the routes' own. */
+export async function openWorkiqCard(page) {
+  await page.evaluate(() => { location.hash = "#settings/workiq"; });
+  await page.evaluate(() => loadWorkiq());
+  await expect(page.getByRole("button", { name: "Check a channel…", exact: true })).toBeVisible();
+}

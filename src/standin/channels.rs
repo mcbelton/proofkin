@@ -34,6 +34,7 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::audience;
 use super::away::Failure;
 use super::chats::{
     Asked, ChatKind, Listener, MAX_PAGES, Skip, entities, graph_link, next_link, question, said,
@@ -57,6 +58,8 @@ pub const JOINED_TEAMS: &str = "/me/joinedTeams";
 pub const MAX_NAME_CHARS: usize = 256;
 /// The longest team or channel ID accepted, in characters.
 const MAX_ID_CHARS: usize = 200;
+/// The most teams whose channels [`find`] looks through for a channel's ID given alone.
+const MAX_TEAMS_SEARCHED: usize = 25;
 /// What `show` and `channel list` say about when the agent reads the channels.
 pub const READ_WHILE_AWAY: &str = "the agent reads those looked up while you are away";
 /// The longest delta or next link kept, in characters.
@@ -870,6 +873,195 @@ pub async fn resolve(client: &Client, team: &str, channel: &str) -> Result<Chann
     })
 }
 
+/// The channel `text` names, as `<team>/<channel>` (each a name, whatever its case, or an ID)
+/// or by its ID alone, looked up through `client` as the owner's own command: among the teams
+/// the owner is a member of, then their channels. A name may hold a slash, so `text` is tried
+/// split at each. Refuses what it can't find, and what several channels match, giving their
+/// IDs to choose from.
+pub async fn find(client: &Client, text: &str) -> Result<Channel> {
+    let text = text.trim();
+    ensure!(
+        text.chars().count() <= 2 * MAX_NAME_CHARS + 1 && !text.chars().any(char::is_control),
+        "a team's and a channel's names are one line of at most {MAX_NAME_CHARS} characters each"
+    );
+    let splits: Vec<(&str, &str)> = text
+        .match_indices('/')
+        .map(|(at, _)| (text[..at].trim(), text[at + 1..].trim()))
+        .filter(|(team, channel)| !team.is_empty() && !channel.is_empty())
+        .collect();
+    let by_id = splits.is_empty();
+    ensure!(
+        !by_id || (text.contains(':') && channel_id_ok(text)),
+        "give the channel as <team>/<channel>, by their names as Teams shows them or their IDs, \
+         or by the channel's ID (like 19:...@thread.tacv2)"
+    );
+    let context = CallContext::command();
+    let among = "the teams you are a member of";
+    let (teams, more) = list_in(client, &context, JOINED_TEAMS, among, team_id_ok).await?;
+    let mut found: Vec<Channel> = Vec::new();
+    let mut searched = 0;
+    for team in &teams {
+        let names: Vec<&str> = if by_id {
+            vec![text]
+        } else {
+            splits
+                .iter()
+                .filter(|(name, _)| same_id(&team.id, name) || same_name(&team.name, name))
+                .map(|(_, channel)| *channel)
+                .collect()
+        };
+        if names.is_empty() {
+            continue;
+        }
+        ensure!(
+            searched < MAX_TEAMS_SEARCHED,
+            "no channel \"{text}\" in the first {MAX_TEAMS_SEARCHED} of {among}; give it as \
+             <team>/<channel>, by their IDs"
+        );
+        searched += 1;
+        let of_team = format!("the channels of the team \"{}\"", team.name);
+        let path = channels_of(&team.id);
+        let (channels, _) = list_in(client, &context, &path, &of_team, channel_id_ok).await?;
+        let named = |channel: &Named| {
+            names.iter().any(|name| {
+                same_id(&channel.id, name) || (!by_id && same_name(&channel.name, name))
+            })
+        };
+        found.extend(channels.into_iter().filter(named).map(|channel| Channel {
+            team: team.name.clone(),
+            team_id: Some(team.id.clone()),
+            channel: channel.name,
+            channel_id: Some(channel.id),
+            ..Channel::default()
+        }));
+        if by_id && !found.is_empty() {
+            break;
+        }
+    }
+    match found.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => {
+            let unread = if more {
+                format!(" (Proofkin reads only the first {MAX_PAGES} pages of them)")
+            } else {
+                String::new()
+            };
+            bail!("no channel \"{text}\" in {among}{unread}")
+        }
+        several => {
+            let id = |id: &Option<String>| id.clone().unwrap_or_default();
+            let ids: Vec<String> = several
+                .iter()
+                .map(|one| format!("{}/{}", id(&one.team_id), id(&one.channel_id)))
+                .collect();
+            bail!(
+                "\"{text}\" names {} channels; give the IDs of the one you mean instead: {}",
+                several.len(),
+                ids.join(", ")
+            )
+        }
+    }
+}
+
+/// The teams `client`'s account is a member of, read as the owner's own command, to choose one
+/// from, and whether more were left unread.
+pub async fn teams_to_choose(client: &Client) -> Result<(Vec<Named>, bool)> {
+    let among = "the teams you are a member of";
+    let context = CallContext::command();
+    list_in(client, &context, JOINED_TEAMS, among, team_id_ok).await
+}
+
+/// [`teams_to_choose`] for the channels of the team whose ID is `team`.
+pub async fn channels_to_choose(client: &Client, team: &str) -> Result<(Vec<Named>, bool)> {
+    ensure!(team_id_ok(team), "\"{team}\" isn't a Teams team's ID");
+    let context = CallContext::command();
+    let path = channels_of(team);
+    list_in(
+        client,
+        &context,
+        &path,
+        "the team's channels",
+        channel_id_ok,
+    )
+    .await
+}
+
+/// Refuses the channel whose IDs are `team` and `channel`, in a team `client`'s account is a
+/// member of, when that account can't post in it as far as Work IQ says, read as the owner's
+/// own command: it or its team is archived, or it is private or shared and the account isn't
+/// among its members (a standard channel's are its team's). Whether the tenant's policy and
+/// the channel's moderation let a message in shows only once one is posted.
+pub(crate) async fn check_member(client: &Client, team: &str, channel: &str) -> Result<()> {
+    let context = CallContext::command();
+    let path = audience::channel_info(team, channel);
+    let unread = |why: String| anyhow!("couldn't check that you may post in it: {why}");
+    let info = fetch(client, &context, &path).await.map_err(unread)?;
+    let archived = |data: &Value| data.get("isArchived").and_then(Value::as_bool) == Some(true);
+    // A team that can't be read isn't held against its channel, which could be.
+    let of_team = fetch(client, &context, &format!("/teams/{team}")).await;
+    ensure!(
+        !archived(&info) && !of_team.is_ok_and(|team| archived(&team)),
+        "it is archived, so nobody can post in it: choose another channel, or restore it in Teams"
+    );
+    let kind = str_of(&info, "membershipType").unwrap_or_default();
+    let members = match kind.to_ascii_lowercase().as_str() {
+        "standard" => return Ok(()),
+        "private" => audience::channel_members(team, channel),
+        // Also those who are in it through a team it is shared with, its own among them.
+        "shared" => format!("{path}/allMembers"),
+        _ => {
+            return Err(unread("Work IQ didn't say who its members are".to_owned()));
+        }
+    };
+    let (me, more) = own_entry(client, &context, &members, "the channel's members")
+        .await
+        .map_err(|why| unread(format!("{why:#}")))?;
+    if me.is_some() {
+        return Ok(());
+    }
+    if more {
+        return Err(unread("you weren't found among its members".to_owned()));
+    }
+    bail!("you aren't a member of it: ask one of its owners to add you, or choose another")
+}
+
+/// The tenant of `client`'s account, as its entry among the members of the team `team`, which
+/// it is in, gives it, read for `context`: for a sign-in that didn't say it. None when Work IQ
+/// doesn't give it.
+pub(crate) async fn own_tenant(
+    client: &Client,
+    context: &CallContext,
+    team: &str,
+) -> Option<String> {
+    let members = audience::team_members(team);
+    let (me, _) = own_entry(client, context, &members, "the team's members")
+        .await
+        .ok()?;
+    str_of(&me?, "tenantId")
+        .filter(|tenant| !tenant.is_empty())
+        .map(str::to_owned)
+}
+
+/// The entry of `client`'s account among the conversation members at `path` (`what`, in
+/// words), read for `context`, and, without one, whether it may be there all the same: some
+/// were left unread, or Work IQ didn't say who the account is.
+async fn own_entry(
+    client: &Client,
+    context: &CallContext,
+    path: &str,
+    what: &str,
+) -> Result<(Option<Value>, bool)> {
+    let me = fetch(client, context, "/me?$select=id")
+        .await
+        .map_err(|why| anyhow!(why))?;
+    let Some(me) = str_of(&me, "id").filter(|id| !id.is_empty()) else {
+        return Ok((None, true));
+    };
+    let (members, more) = pages_in(client, context, path, what).await?;
+    let is_me = |member: &Value| str_of(member, "userId").is_some_and(|id| same_id(id, me));
+    Ok((members.into_iter().find(is_me), more))
+}
+
 /// What [`add`] did: the channel as the stand-in saved it, whether it replaced one it watched,
 /// the channel in words (see [`Channel::describe`]), and why questions there get only
 /// take-a-message replies, when they do (see [`super::places::take_messages_only`]).
@@ -917,10 +1109,10 @@ pub async fn add(
 }
 
 /// A team or channel as Work IQ gave it: only its ID and name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Named {
-    pub(super) id: String,
-    pub(super) name: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Named {
+    pub id: String,
+    pub name: String,
 }
 
 impl Named {
@@ -956,7 +1148,19 @@ pub(super) async fn list(
     what: &str,
     id_ok: fn(&str) -> bool,
 ) -> Result<(Vec<Named>, bool)> {
-    let (items, more) = pages(client, path, what).await?;
+    let context = CallContext::local(Purpose::StandIn);
+    list_in(client, &context, path, what, id_ok).await
+}
+
+/// [`list`], with each fetch made for `context`, whose budget counts it.
+async fn list_in(
+    client: &Client,
+    context: &CallContext,
+    path: &str,
+    what: &str,
+    id_ok: fn(&str) -> bool,
+) -> Result<(Vec<Named>, bool)> {
+    let (items, more) = pages_in(client, context, path, what).await?;
     let named = items.iter().filter_map(|item| Named::of(item, id_ok));
     Ok((named.collect(), more))
 }
@@ -965,10 +1169,20 @@ pub(super) async fn list(
 /// from at most [`MAX_PAGES`] fetches on the stand-in's own budget, following
 /// `@odata.nextLink`, and whether more pages were left. A failure is said in Proofkin's words.
 pub(super) async fn pages(client: &Client, path: &str, what: &str) -> Result<(Vec<Value>, bool)> {
+    pages_in(client, &CallContext::local(Purpose::StandIn), path, what).await
+}
+
+/// [`pages`], with each fetch made for `context`, whose budget counts it.
+async fn pages_in(
+    client: &Client,
+    context: &CallContext,
+    path: &str,
+    what: &str,
+) -> Result<(Vec<Value>, bool)> {
     let mut items = Vec::new();
     let mut url = path.to_owned();
     for _ in 0..MAX_PAGES {
-        let data = fetch(client, &url)
+        let data = fetch(client, context, &url)
             .await
             .map_err(|why| anyhow!("couldn't read {what} through Work IQ: {why}"))?;
         let page = values(&data)
@@ -985,12 +1199,16 @@ pub(super) async fn pages(client: &Client, path: &str, what: &str) -> Result<(Ve
 }
 
 /// The data Work IQ gave for `url`, or why it gave none, in Proofkin's words.
-async fn fetch(client: &Client, url: &str) -> Result<Value, String> {
-    let context = CallContext::local(Purpose::StandIn);
+async fn fetch(client: &Client, context: &CallContext, url: &str) -> Result<Value, String> {
     let result = client
-        .fetch_in(&context, &[url])
+        .fetch_in(context, &[url])
         .await
-        .map_err(|e| Failure::of(&e).describe())?;
+        .map_err(|e| match Failure::of(&e) {
+            Failure::Budget if context.purpose != Purpose::StandIn => {
+                "the profile's Work IQ budget is used up (see proofkin workiq usage)".to_owned()
+            }
+            failure => failure.describe(),
+        })?;
     let (answer, _) = result.answer_with_status();
     let unreadable = || "Proofkin couldn't read Work IQ's answer".to_owned();
     let entity = entities(&answer, &[url])

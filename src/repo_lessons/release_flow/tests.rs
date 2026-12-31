@@ -4806,8 +4806,8 @@ async fn a_named_workflow_passes_only_with_a_success_and_the_status_names_it_unt
     tick(&p, &repo, &fake, &fake).await.unwrap();
     let why = hold(&p, &repo);
     assert!(why.contains("ci on") && why.contains("ux on"), "{why}");
-    // GitHub re-runs the failed jobs of one that failed.
-    fake.runs = with_ux(Some(run_of("ux", 3, "completed", Some("failure"))));
+    // A timeout also counts as a failure: GitHub re-runs its failed jobs.
+    fake.runs = with_ux(Some(run_of("ux", 3, "completed", Some("timed_out"))));
     tick(&p, &repo, &fake, &fake).await.unwrap();
     assert_eq!(fake.called("POST actions/runs/3/rerun-failed-jobs"), 1);
     assert_eq!(

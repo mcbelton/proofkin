@@ -31,6 +31,7 @@ use super::channels::{
 use super::chats::{MAX_PAGES, str_of};
 use super::listening::{ChatType, chat_id_ok, not_a_team_id};
 use crate::profile::Profile;
+use crate::workiq::audit::{CallContext, Purpose};
 use crate::workiq::client::Client;
 
 /// The owner's chats, each with its members, which name a chat without a topic.
@@ -182,7 +183,8 @@ pub async fn outsiders(
     let Some(tenant) = audience::tenant(profile) else {
         return Some(Outside::Unknown);
     };
-    audience::channel(client, team, channel, &tenant).await
+    let context = CallContext::local(Purpose::StandIn);
+    audience::channel(client, &context, team, channel, &tenant).await
 }
 
 /// [`outsiders`] for each of the channels `channels` of the team `team`, read together (see

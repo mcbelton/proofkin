@@ -1,26 +1,36 @@
 //! The web UI's Work IQ account (see [`crate::workiq`] and docs/work-iq.md): the account the
 //! agent uses and today's calls against its budgets, the doctor's checks, a sign-in through
 //! Microsoft's Work IQ CLI (as `proofkin auth login workiq --cli`), signing out, the
-//! budgets, and the declarative agents a `@workiq` step can ask. Each handler reads the
-//! profile as it is now, so a sign-in made in another process counts.
+//! budgets, the declarative agents a `@workiq` step can ask, and the owner's check of a Teams
+//! channel (as `proofkin workiq check-writes --channel`). Each handler reads the profile as
+//! it is now, so a sign-in made in another process counts.
+
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{FromRequest, Request, State};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::{ApiError, AppState, Shared, bad_request, chat, internal, is_local_request};
 use crate::device::{Management, management_of};
-use crate::profile::{Profile, WorkIqConnection};
+use crate::profile::{Profile, WorkIqAccount, WorkIqConnection};
 use crate::runs::one_line;
 use crate::workiq::account::{account_line, logout};
 use crate::workiq::audit::{Audit, set_budget};
+use crate::workiq::channel_refusals;
 use crate::workiq::content::read_agents;
 use crate::workiq::context::client_for_profile;
 use crate::workiq::doctor::Doctor;
 use crate::workiq::login::CliLogin;
 use crate::workiq::notice::Setting;
+use crate::workiq::write_check::ChannelCheck;
+
+/// How long the owner may take to confirm the check of a channel they were shown.
+const CONFIRM_WITHIN: Duration = Duration::from_secs(10 * 60);
 
 fn refused(e: anyhow::Error) -> ApiError {
     bad_request(format!("{e:#}"))
@@ -185,6 +195,118 @@ pub(super) async fn doctor(State(s): State<AppState>) -> Json<Value> {
     let profile = s.profile_now();
     let report = Doctor::new(&profile).run().await;
     Json(report.to_json())
+}
+
+/// The check of a channel the owner was shown and hasn't confirmed.
+pub(super) struct ShownCheck {
+    check: ChannelCheck,
+    account: WorkIqAccount,
+    at: Instant,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelBody {
+    /// `<team>/<channel>`, by their names or IDs, or the channel's ID.
+    channel: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmBody {
+    /// The `marker` of the check the owner was shown.
+    marker: String,
+}
+
+/// The JSON body of `req`, with the profile and its own Work IQ account, only when the owner
+/// asks at this machine: a page opened through another address, and a digital worker, may not
+/// post in a channel to check it.
+async fn from_the_owner_here<T: DeserializeOwned>(
+    s: &Shared,
+    req: Request,
+) -> Result<(T, Profile, WorkIqAccount), ApiError> {
+    let refused_here = |why: &str| (StatusCode::FORBIDDEN, Json(json!({ "error": why })));
+    if !is_local_request(s, &req) {
+        return Err(refused_here(
+            "Only the owner at this machine may post in a channel to check it: open Proofkin on \
+             the machine it runs on.",
+        ));
+    }
+    let profile = s.info.profile.reload().map_err(refused)?;
+    if s.agent.owner_id().is_some()
+        || s.info.profile.config.owner.is_some()
+        || profile.config.owner.is_some()
+    {
+        return Err(refused_here(
+            "A digital worker may not post in a channel to check it: its owner does that in \
+             their own Proofkin.",
+        ));
+    }
+    refuse_owners(&profile, "check its channels there")?;
+    let (_, account) = profile.workiq_account().map_err(refused)?;
+    let Json(body) = Json::<T>::from_request(req, &())
+        .await
+        .map_err(|e| bad_request(e.body_text()))?;
+    Ok((body, profile, account))
+}
+
+/// Shows the owner the one message the check would post in the channel they chose: exactly
+/// what, where and as whom, and what isn't known until it is posted. It posts nothing.
+pub(super) async fn show_channel(
+    State(s): State<AppState>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let (body, profile, account) = from_the_owner_here::<ChannelBody>(&s, req).await?;
+    let failed = |e: anyhow::Error| bad_request(one_line(&format!("{e:#}")));
+    let client = client_for_profile(&profile).map_err(failed)?;
+    let check = ChannelCheck::prepare(&client, &body.channel, &account.upn)
+        .await
+        .map_err(failed)?;
+    let shown = json!(check.preview());
+    *s.channel_check.lock().unwrap() = Some(ShownCheck {
+        check,
+        account,
+        at: Instant::now(),
+    });
+    Ok(Json(shown))
+}
+
+/// Posts the message the owner was shown and confirms by its marker, once: a second
+/// confirmation of it posts nothing. What Work IQ answered is the reply, a refusal too.
+pub(super) async fn post_channel(
+    State(s): State<AppState>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let (body, profile, account) = from_the_owner_here::<ConfirmBody>(&s, req).await?;
+    let shown = s
+        .channel_check
+        .lock()
+        .unwrap()
+        .take_if(|shown| shown.check.preview().marker == body.marker)
+        .filter(|shown| shown.at.elapsed() <= CONFIRM_WITHIN && shown.account == account);
+    let Some(shown) = shown else {
+        let error = "This check was already posted, or is no longer the one shown. Look in the \
+                     channel for its message before you check the channel again.";
+        return Err((StatusCode::CONFLICT, Json(json!({ "error": error }))));
+    };
+    let client = client_for_profile(&profile).map_err(refused)?;
+    // Its own task: a page that closes meanwhile doesn't cut the post off, and the activity
+    // still says how it ended.
+    let state = s.clone();
+    let posting = tokio::spawn(async move {
+        let report = shown.check.post(&client).await;
+        let level = if report.posted() { "info" } else { "warn" };
+        state.system(level, one_line(&report.describe()));
+        if let Err(e) = channel_refusals::keep(&profile, &shown.account, &report) {
+            let error = format!("Couldn't keep the answer for messages to code owners: {e:#}");
+            state.system("warn", one_line(&error));
+        }
+        report
+    });
+    let report = posting.await.map_err(internal)?;
+    let mut answer = json!(report);
+    answer["line"] = report.describe().into();
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]
