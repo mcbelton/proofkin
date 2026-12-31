@@ -142,7 +142,8 @@ function needsYouItems(tasks, approvals, inbox, counts = null, releases = [], ba
     });
   }
   for (const r of releases) {
-    if (!r.hold) continue;
+    // One its owner stopped waits for nothing (#4742): only its card says what was done.
+    if (!r.hold || r.enabled === false) continue;
     items.push({
       key: `release:${r.folder}`, rank: 0, what: r.version ? `Release v${r.version}` : "Automatic release",
       where: r.repo, why: needsYouReleaseWhy(r), since_ms: r.held_ms,
@@ -482,7 +483,9 @@ function releaseFixer(r, by) {
 /** The lines of release `r`'s card on why it doesn't go on, what goes on for it, and the
  * release it replaces or that replaces it. */
 function releaseFacts(r) {
-  const { paused_by_hand: hand, paused_for_fix: fix, check_again: again } = r;
+  // One its owner stopped (#4742) goes on with neither a resume nor a fix.
+  const stopped = r.enabled === false;
+  const { paused_by_hand: hand, paused_for_fix: fix, check_again: again } = stopped ? {} : r;
   const tried = r.hold || fix || again ? releaseTried(r) : [];
   const repairs = r.tried?.length && r.repairs > 0 ? ` (${releaseRepairs(r)})` : "";
   return [
@@ -494,7 +497,7 @@ function releaseFacts(r) {
       fix.stage !== r.stage ? ` (stage: ${releaseStage(fix.stage)})` : null) : null,
     fix ? releaseFact("Being fixed by:", releaseFixer(r, fix.fixed_by)) : null,
     fix ? releaseFact("Waits for:", ...wholeWords(fix.waits_for)) : null,
-    r.hold ? el("p", { class: "small warn-text", text: `On hold: ${r.hold}` }) : null,
+    r.hold ? el("p", { class: "small warn-text", text: stopped ? r.hold : `On hold: ${r.hold}` }) : null,
     again ? releaseFact(again.after_fix ? "Its fix is in:" : "Resumed without its fix:",
       ...wholeWords(again.what.replace(/\.$/, "")),
       ". The failed check must run again and pass before the release goes on.") : null,
@@ -506,14 +509,15 @@ function releaseFacts(r) {
 }
 
 function releaseCard(r) {
-  const status = releaseStatus(r);
+  const stopped = r.enabled === false;
+  const status = stopped ? null : releaseStatus(r);
   const acted = releaseActing().get(r.folder);
   return el("li", { class: "task", tabindex: "-1", "data-release": r.folder },
     el("div", { class: "task-top" },
       el("span", { class: "task-title", text: r.version ? `${r.repo} · v${r.version}` : r.repo }),
       status ? statusNode(status) : null),
-    el("div", { class: "small" }, `${releaseStage(r.stage)} · `,
-      el("span", { class: "elapsed", "data-start": r.entered_ms, "data-waiting": true },
+    el("div", { class: "small" }, `${releaseStage(r.stage)} · `, stopped ? `stopped ${stamp(r.held_ms)}`
+      : el("span", { class: "elapsed", "data-start": r.entered_ms, "data-waiting": true },
         `${duration(Date.now() - r.entered_ms)} so far`)),
     ...releaseFacts(r),
     el("div", { class: "task-actions" },
@@ -521,8 +525,8 @@ function releaseCard(r) {
         type: "button", class: "btn small", "data-focus": "bump-plan",
         onclick: () => needsYouGo({ kind: "plan", id: r.plan_id, run: r.run }),
       }, `Bump plan ${r.plan_id}`) : null,
-      r.pause_refused === null ? releaseButton(r, "pause") : null,
-      r.resume_refused === null ? releaseButton(r, "resume") : null),
+      !stopped && r.pause_refused === null ? releaseButton(r, "pause") : null,
+      !stopped && r.resume_refused === null ? releaseButton(r, "resume") : null),
     acted?.error && acted.of === releaseActed(r)
       ? el("p", { class: "form-error", role: "alert", text: acted.error }) : null);
 }

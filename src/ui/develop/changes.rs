@@ -483,7 +483,7 @@ pub(super) async fn change_or_ask(
         Vec::new()
     };
     if let Change::Release(release) = &change {
-        release.check(s)?;
+        release.check(s).await?;
     }
     let releases = matches!(change, Change::Release(_));
     let changes_decisions = matches!(change, Change::Decisions(_));

@@ -1332,6 +1332,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Remove team plan, squad or project | Unrecoverable | The config is gone; a window would be simple to add |
 | Delete schedule | Unrecoverable | A window would be simple to add |
 | Remove playbook | Unrecoverable | A window would be simple to add |
+| Let the boss release a protected repository | Unrecoverable | Opens on **Cancel**; it tags, publishes and deploys by itself, and a published release can't be taken back |
 | Stop reviewing a repository | Unrecoverable | The offer's settings are lost |
 | Stop approving | Unrecoverable | Waiting approval requests are declined |
 | Approve automatically for other people's agents | Merge-leading | Approvals can meet a two-person review rule |

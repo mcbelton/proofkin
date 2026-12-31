@@ -17,7 +17,7 @@ use crate::plan::{Plan, ReleaseBump, Target};
 use crate::plan_draft::Ask;
 use crate::pulls::approvals::Hub;
 use crate::pulls::retry::PullRef;
-use crate::release_publish::GitHub;
+use crate::release_publish::{Gate, GitHub, Refused, protected};
 use crate::repo_account::RepoRef;
 use crate::tracker::Api;
 use crate::upgrade::Version;
@@ -28,13 +28,18 @@ mod paused;
 mod publish;
 mod repairs;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use paused::{Answer, Confirm, pause, resume};
 use repairs::Main;
 
 /// How long required or tag workflows may take to appear.
 const WAIT: Duration = Duration::from_secs(90 * 60);
+
+/// What the run of a release's bump came through, as its record says, and the record of a run
+/// that resumes it: either opens and merges the bump's pull request only while its owner lets
+/// the boss release there (#4742).
+pub(crate) const VIA: &str = "Automatic release";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -67,6 +72,11 @@ pub(crate) struct State {
     pub commit: Option<String>,
     pub hold: Option<String>,
     pub held_ms: Option<u64>,
+    /// The release of a protected repository under way may not go on (#4742): its owner took
+    /// the permission back, or GitHub answers with another repository, name or role than it
+    /// needs. `hold` says so and what was already done, also while automatic releases are off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication: Option<publish::Publication>,
     /// The bump ended unmerged, so turning the flow off and on starts another release.
@@ -246,23 +256,52 @@ pub(crate) fn merging(profile: &Profile, slug: &str) -> Result<Option<Merging>> 
     Ok(None)
 }
 
-/// The live snapshot needs the hold and its destination, not a copy of the plan.
+/// Whether the bump of a release of `slug` on `host` may still open and merge its pull request.
+/// On a host with a repository allowed once, a linked `slug` also needs a release under way: a
+/// new link to that repository under a new name has neither its permission nor its hold.
+pub(crate) fn may_bump(profile: &Profile, host: &str, slug: &str) -> Result<()> {
+    let (mut linked, mut under_way) = (false, false);
+    for repo in RepoStore::load(&profile.repos_path())?.repos {
+        if !repo.host.eq_ignore_ascii_case(host) || !repo.slug.eq_ignore_ascii_case(slug) {
+            continue;
+        }
+        linked = true;
+        if let Some(flow) = read(profile, &repo)? {
+            if flow.stopped {
+                bail!(flow.hold.unwrap_or_else(|| protected(slug)));
+            }
+            under_way |= !matches!(flow.stage, Stage::Trigger | Stage::Deployed);
+        }
+    }
+    let gate = Gate::find(profile, host, slug)?;
+    gate.check(slug)?;
+    ensure!(
+        !linked || under_way || !gate.may_be_renamed()?,
+        "no automatic release of {slug} is under way here, so a release's bump can't go there: \
+         it may be a protected repository's new name"
+    );
+    Ok(())
+}
+
+/// The live snapshot needs the hold and its destination, not a copy of the plan. A release its
+/// owner stopped stays, not `enabled`, so that its card says what was done.
 pub(crate) fn cards(profile: &Profile) -> Result<Vec<Value>> {
     let mut cards = Vec::new();
     for repo in RepoStore::load(&profile.repos_path())?.repos {
         let store = Store::read(&profile.dir, &repo)?;
-        if store.release_auto.enabled
-            && let Some(s) = store.release_flow
+        if let Some(s) = store.release_flow
+            && (store.release_auto.enabled || s.stopped)
         {
             let pause = s.pause_fields(&repo);
             let (hold, held_ms) = match s.setup {
                 // Paused for a fix, it needs nothing from GitHub or its owner.
-                _ if s.waits_for_fix() => (None, None),
-                Some(setup) => (Some(setup.why), Some(setup.since_ms)),
-                None => (s.hold, s.held_ms),
+                _ if s.waits_for_fix() && !s.stopped => (None, None),
+                Some(setup) if !s.stopped => (Some(setup.why), Some(setup.since_ms)),
+                _ => (s.hold, s.held_ms),
             };
             let mut card = json!({
-                "folder":repo.name, "repo":repo.slug, "stage":s.stage, "entered_ms":s.entered_ms,
+                "folder":repo.name, "repo":repo.slug, "enabled":store.release_auto.enabled,
+                "stage":s.stage, "entered_ms":s.entered_ms,
                 "version":s.version, "plan_id":s.plan_id, "run":s.run, "pull_request":s.pull_request,
                 "commit":s.commit, "hold":hold, "held_ms":held_ms,
             });
@@ -292,6 +331,7 @@ impl State {
             commit: None,
             hold: None,
             held_ms: None,
+            stopped: false,
             publication: None,
             abandoned: false,
             setup: None,
@@ -331,15 +371,52 @@ impl State {
         self.entered_ms = now_ms();
         self.hold = None;
         self.held_ms = None;
+        self.stopped = false;
         self.abandoned = false;
+    }
+
+    /// Its owner took back the permission to release `slug`: says so, and what was already
+    /// done, unless no release is under way.
+    pub(super) fn stop(&mut self, slug: &str) {
+        if self.stopped || matches!(self.stage, Stage::Trigger | Stage::Deployed) {
+            return;
+        }
+        let before = self
+            .hold
+            .take()
+            .map_or_else(String::new, |why| format!(". Before that: {why}"));
+        self.hold = Some(format!(
+            "{}: its owner took the permission back, so the release stopped. {}{before}",
+            protected(slug),
+            self.done()
+        ));
+        self.held_ms = Some(now_ms());
+        self.stopped = true;
+    }
+
+    /// Whether turning the flow off and on again starts another release: its bump ended
+    /// unmerged, or was held before it had a plan. One that only its owner stopped goes on.
+    pub(super) fn starts_over(&self) -> bool {
+        let undrafted = self.hold.is_some() && self.plan.is_none();
+        self.abandoned || (undrafted && (self.drafting || !self.stopped))
+    }
+
+    /// The same release as `other`, whatever its hold says.
+    fn same_but_hold(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        other.hold.clone_from(&self.hold);
+        other.held_ms = self.held_ms;
+        other.stopped = self.stopped;
+        *self == other
     }
 
     /// Only the owner re-arms a failed publication. A tag or release edit is then made
     /// again only when GitHub shows that it never happened; an install never is.
     pub(super) fn resume_publication(&mut self) {
-        if matches!(self.stage, Stage::Publish | Stage::Verify | Stage::Deploy) {
+        if self.stopped || matches!(self.stage, Stage::Publish | Stage::Verify | Stage::Deploy) {
             self.hold = None;
             self.held_ms = None;
+            self.stopped = false;
         }
     }
 
@@ -357,7 +434,13 @@ impl State {
             <= now.try_into()?)
     }
 
-    async fn trigger(&mut self, api: &dyn Api, repo: &Repo, trigger: &Trigger) -> Result<()> {
+    async fn trigger(
+        &mut self,
+        api: &dyn Api,
+        gate: &Gate<'_>,
+        repo: &Repo,
+        trigger: &Trigger,
+    ) -> Result<()> {
         let now = now_ms();
         if self.stage == Stage::Trigger && !self.due(trigger, now)? {
             return Ok(());
@@ -367,6 +450,7 @@ impl State {
             notes.repo.eq_ignore_ascii_case(&repo.slug),
             "repository changed"
         );
+        gate.check_node(&repo.slug, signals.node.as_deref())?;
         let old: Version = notes.since.parse()?;
         if self.stage == Stage::Deployed {
             // Don't start a second bump from a stale Latest read.
@@ -658,7 +742,7 @@ async fn look(
         return Ok(());
     }
     // A checkpoint can predate the restrictions on enabling a repository.
-    super::release_auto::check_repo(repo)?;
+    let gate = super::release_auto::check_repo(profile, repo)?;
     let mut before = store.release_flow;
     let me = boss.me();
     let repairs = repairs::Repairs {
@@ -676,12 +760,28 @@ async fn look(
         return repairs.watch(stopped).await;
     }
     let mut state = before.clone().unwrap_or_else(State::waiting_for_trigger);
+    // A write whose checkpoint wasn't kept was never made.
+    let mut unreserved = false;
     let mut reserve = |reserved: &State| -> Result<()> {
-        save(profile, repo, &me, &settings, &before, reserved)?;
+        unreserved = true;
+        save(&repairs, &gate, &settings, &before, reserved, false)?;
+        unreserved = false;
         before = Some(reserved.clone());
         Ok(())
     };
+    // The bump's plan signs off, opens and merges its pull request by the store alone, so each
+    // look checks for it that GitHub still answers with the repository its owner allowed.
+    let bumping = match state.stage {
+        Stage::Bump => !state.drafting,
+        stage => stage == Stage::Merge,
+    };
+    let confirmed = if bumping {
+        gate.confirm(github, &repo.slug).await
+    } else {
+        Ok(())
+    };
     let result = match state.stage {
+        _ if confirmed.is_err() => confirmed,
         Stage::Trigger | Stage::Deployed => {
             if state.stage == Stage::Deployed {
                 // Replay the acknowledgement if the boss stopped between the two saves.
@@ -689,7 +789,7 @@ async fn look(
             } else {
                 state.backlog_set = scheduler::pending_set(profile, repo)?;
             }
-            state.trigger(github, repo, &settings.trigger).await
+            state.trigger(github, &gate, repo, &settings.trigger).await
         }
         Stage::Bump if state.plan.is_none() => {
             if state.drafting {
@@ -705,7 +805,7 @@ async fn look(
                 };
                 // Reserve the model call durably. A crash cannot cause a second draft.
                 state.drafting = true;
-                save(profile, repo, &me, &settings, &before, &state)?;
+                save(&repairs, &gate, &settings, &before, &state, false)?;
                 before = Some(state.clone());
                 state.draft(repo, boss).await
             }
@@ -718,7 +818,7 @@ async fn look(
                 Ok(Some(head)) => match repairs.bump(&mut state, &head, &mut reserve).await {
                     Ok(Some(failed)) => {
                         if before.as_ref() != Some(&state) {
-                            save(profile, repo, &me, &settings, &before, &state)?;
+                            save(&repairs, &gate, &settings, &before, &state, false)?;
                         }
                         return paused::pause_for_fix(profile, repo, &me, failed);
                     }
@@ -743,10 +843,10 @@ async fn look(
             };
             match looked {
                 Ok(Main::Passed) if state.stage == Stage::Publish => {
-                    state.publish(github, reserve).await
+                    state.publish(github, &gate, reserve).await
                 }
                 Ok(Main::Passed) if state.stage == Stage::Ready => {
-                    state.tag(github, repo, reserve).await
+                    state.tag(github, &gate, repo, reserve).await
                 }
                 Ok(Main::Passed) => {
                     state.enter(Stage::Ready);
@@ -754,14 +854,14 @@ async fn look(
                 }
                 Ok(Main::Failed(failed)) => {
                     if before.as_ref() != Some(&state) {
-                        save(profile, repo, &me, &settings, &before, &state)?;
+                        save(&repairs, &gate, &settings, &before, &state, false)?;
                     }
                     return paused::pause_for_fix(profile, repo, &me, failed);
                 }
                 // What held it isn't settled until the checks that run now pass.
                 Ok(Main::Waits) if state.hold.is_some() => {
                     if before.as_ref() != Some(&state) {
-                        save(profile, repo, &me, &settings, &before, &state)?;
+                        save(&repairs, &gate, &settings, &before, &state, false)?;
                     }
                     return Ok(());
                 }
@@ -774,23 +874,46 @@ async fn look(
                 }
             }
         }
-        Stage::Verify => state.verify(github, boss).await,
+        Stage::Verify => state.verify(github, &gate, boss).await,
         Stage::Deploy | Stage::Restart => state.deploy(&repairs, &mut reserve).await,
     };
+    let mut refused = false;
     match result {
         Ok(()) => {
             state.hold = None;
             state.held_ms = None;
+            state.stopped = false;
         }
         // Nothing was started, so what this look read is read again after the resume.
         Err(error) if error.is::<paused::PausedByHand>() => return Err(error),
         Err(error) => {
-            state.hold = Some(crate::redact::redact(&format!("{error:#}")).0);
+            let refusal = error.downcast_ref::<Refused>();
+            refused = refusal.is_some();
+            // GitHub not answering is no reason to stop the bump's plan for good.
+            if bumping && refusal.is_some_and(|refusal| !refusal.unanswered) {
+                state.stopped = true;
+            }
+            let mut why = crate::redact::redact(&format!("{error:#}")).0;
+            if refused {
+                why += &format!(". {}", state.done());
+            }
+            state.hold = Some(why);
             state.held_ms.get_or_insert_with(now_ms);
         }
     }
     if before.as_ref() != Some(&state) {
-        save(profile, repo, &me, &settings, &before, &state)?;
+        if let Err(error) = save(&repairs, &gate, &settings, &before, &state, false) {
+            if unreserved || state.stage == Stage::Trigger || gate.check(&repo.slug).is_ok() {
+                return Err(error);
+            }
+            // The permission went while it worked: keep what it did meanwhile.
+            if refused {
+                state.hold = None;
+                state.stopped = false;
+            }
+            state.stop(&repo.slug);
+            save(&repairs, &gate, &settings, &before, &state, true)?;
+        }
         if state.stage == Stage::Deployed {
             scheduler::deployed(profile, repo, &state.backlog_set)?;
         }
@@ -798,14 +921,16 @@ async fn look(
     Ok(())
 }
 
+/// Keeps `state` unless something else changed the flow since `before`, or its protected
+/// repository may no longer be released. A `stopping` one is kept then too: it goes no further.
 /// A pause by hand can be saved during a look: the look keeps it, and starts nothing more.
 fn save(
-    profile: &Profile,
-    repo: &Repo,
-    me: &By,
+    ctx: &repairs::Repairs<'_>,
+    gate: &Gate<'_>,
     settings: &Settings,
     before: &Option<State>,
     state: &State,
+    stopping: bool,
 ) -> Result<()> {
     let but_by_hand = |state: &Option<State>| {
         let mut state = state.clone();
@@ -814,11 +939,21 @@ fn save(
         }
         state
     };
-    let saved = Store::update(&profile.dir, repo, |store| {
+    let saved = Store::update(gate.dir(), ctx.repo, |store| {
+        if !stopping {
+            gate.check_kept(&ctx.repo.slug, store.release_permission.is_some())?;
+        }
+        // Taking the permission back or giving it again changes only the hold.
+        let same = match (but_by_hand(&store.release_flow), but_by_hand(before)) {
+            (Some(kept), Some(before)) if gate.protects(&ctx.repo.slug) => {
+                kept.same_but_hold(&before)
+            }
+            (kept, before) => kept == before,
+        };
         ensure!(
-            but_by_hand(&store.release_flow) == but_by_hand(before)
-                && (store.release_auto == *settings
-                    || before.as_ref().is_some_and(|s| s.drafting || s.submitting)),
+            same && (stopping
+                || store.release_auto == *settings
+                || before.as_ref().is_some_and(|s| s.drafting || s.submitting)),
             "automatic release settings or state changed"
         );
         let mut state = state.clone();
@@ -832,6 +967,6 @@ fn save(
         store.release_flow = Some(state.clone());
         Ok(state)
     })??;
-    paused::audit_change(profile, repo, me, before.as_ref(), &saved);
+    paused::audit_change(ctx.profile, ctx.repo, ctx.me, before.as_ref(), &saved);
     Ok(())
 }

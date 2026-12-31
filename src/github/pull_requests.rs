@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::pulls::merge_rules::{self, MergeRules};
-use crate::pulls::{PullBase, approvals};
+use crate::pulls::{MayMerge, MergeWrite, PullBase, approvals};
 
 fn pull_base(pr: &serde_json::Value) -> Result<PullBase> {
     let branch = pr["baseRefName"]
@@ -977,13 +977,14 @@ impl GithubCredentials {
     /// GitHub's merge queue, it adds the pull request to the queue ([`MergeStart::Queued`]);
     /// otherwise it merges with the method the repository's merge settings and the rules allow,
     /// the repository's default first, and never a merge commit when they require a linear
-    /// history. A squash keeps its commits' trailers. A refusal, or no answer, is a
-    /// [`MergeRefusal`].
+    /// history. A squash keeps its commits' trailers. It asks `may` right before either write. A
+    /// refusal, or no answer, is a [`MergeRefusal`].
     pub(crate) async fn merge_plan_pull(
         &self,
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
+        may: &MayMerge<'_>,
     ) -> Result<MergeStart> {
         let api = GhApi::new(self.clone());
         let rules = merge_rules::read(&api, slug, &ready.base).await;
@@ -1020,6 +1021,7 @@ impl GithubCredentials {
             return Ok(MergeStart::Queued);
         }
         if needs.merge_queue {
+            may(MergeWrite::Queue)?;
             return self.enqueue_plan_pull(id, ready).await;
         }
         let Some(method) = rules.method() else {
@@ -1057,7 +1059,10 @@ impl GithubCredentials {
                     let (_, out) = tokio::join!(send, child.wait_with_output());
                     out.context("running the GitHub CLI (gh) to merge the pull request")
                 };
+                // Asked for each token it tries.
+                let allowed = may(MergeWrite::Merge);
                 async move {
+                    allowed?;
                     match tokio::time::timeout(Duration::from_secs(60), run).await {
                         Ok(out) => out,
                         Err(_) => Err(MergeRefusal::new(MERGE_NO_ANSWER).into()),

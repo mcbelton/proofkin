@@ -1,5 +1,6 @@
 use super::*;
-use proofkin::repo_lessons::release_auto::{Change, Settings, Trigger};
+use proofkin::release_publish::Role;
+use proofkin::repo_lessons::release_auto::{Change, Shown, Trigger};
 use proofkin::repo_lessons::{By, ReleaseAnswer, pause_release, resume_release};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -35,6 +36,10 @@ pub(super) struct AutoArgs {
     /// Follow the default branch's required workflows again (the default).
     #[arg(long, conflicts_with = "workflow")]
     branch_protection: bool,
+    /// With on: let the boss release a protected repository. Needs the admin or maintain role
+    /// there and a confirmation typed at a terminal, which no option skips.
+    #[arg(long)]
+    allow_protected: bool,
     /// Print settings as JSON.
     #[arg(long)]
     json: bool,
@@ -49,6 +54,7 @@ pub(super) enum ReleaseCommand {
 examples:
   proofkin release auto --repo shop --profile boss
   proofkin release auto on --after 5 --workflow ci --workflow ux --repo acme/shop --profile boss
+  proofkin release auto on --repo OWNER/REPO --allow-protected --profile boss
   proofkin release auto off --repo shop --profile boss")]
     Auto(AutoArgs),
     /// Pause a linked repository's automatic release, at any stage before its tag. The boss
@@ -136,7 +142,7 @@ examples:
 
 pub(super) async fn run_release(command: ReleaseCommand) -> Result<()> {
     match command {
-        ReleaseCommand::Auto(args) => auto(args)?,
+        ReleaseCommand::Auto(args) => auto(args).await?,
         ReleaseCommand::Pause { repo, profile } => {
             let profile = Profile::open(&profile.name)?;
             let repo = repo::linked_repo(&profile, &repo)?;
@@ -236,7 +242,58 @@ fn resume(profile: &Profile, repo: &proofkin::github::Repo, yes: bool) -> Result
     }
 }
 
-fn auto(args: AutoArgs) -> Result<()> {
+/// Asks before the boss may release a protected repository, on standard error so `--json`'s
+/// output stays JSON.
+fn confirm_protected(
+    repo: &str,
+    terminal: bool,
+    input: &mut impl std::io::BufRead,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    if !terminal {
+        bail!(
+            "nothing was changed: {repo} is protected, and there is no terminal to confirm on. \
+             Run this command yourself in a terminal"
+        );
+    }
+    write!(
+        out,
+        "{repo} is protected. If you allow its releases, this boss will tag, publish and deploy \
+         {repo} by itself.\nType {repo} to confirm: "
+    )?;
+    out.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case(repo) {
+        bail!("nothing was changed: you didn't type {repo}");
+    }
+    Ok(())
+}
+
+/// The role `read` answers, once `confirm` took it and `read` still answers the same: the
+/// account may lose it, or the repository its name, while the owner types.
+async fn confirm_role(
+    read: impl AsyncFn() -> Result<Option<Role>>,
+    confirm: impl FnOnce(&Role) -> Result<()>,
+) -> Result<Option<Role>> {
+    let Some(role) = read().await? else {
+        return Ok(None);
+    };
+    confirm(&role)?;
+    let now = read()
+        .await
+        .context("nothing was changed: GitHub was asked again after you confirmed")?;
+    if now.as_ref() != Some(&role) {
+        bail!(
+            "nothing was changed: what GitHub says of {} changed while you confirmed. Run this \
+             command again",
+            role.repo
+        );
+    }
+    Ok(now)
+}
+
+async fn auto(args: AutoArgs) -> Result<()> {
     let change = Change {
         enabled: match args.setting {
             Some(AutoSetting::On) => Some(true),
@@ -253,20 +310,33 @@ fn auto(args: AutoArgs) -> Result<()> {
             args.schedule.map(Trigger::Schedule)
         },
         workflows: (args.branch_protection || !args.workflow.is_empty()).then_some(args.workflow),
+        allow_protected: args.allow_protected.then_some(true),
     };
     let profile = Profile::open(&args.profile.name)?;
     let repo = repo::linked_repo(&profile, &args.repo)?;
-    let settings = if change == Change::default() {
-        Settings::read(&profile, &repo)?
-    } else {
+    if change != Change::default() {
         if matches!(args.setting, Some(AutoSetting::Show)) {
-            bail!("show cannot change the trigger or workflows");
+            bail!("show cannot change the settings");
         }
-        change.save(&profile, &repo, &owner(&profile)?, FROM)?
-    };
+        let by = owner(&profile)?;
+        let typed = |role: &Role| {
+            let stdin = std::io::stdin();
+            let terminal = stdin.is_terminal() && std::io::stderr().is_terminal();
+            confirm_protected(
+                &role.repo,
+                terminal,
+                &mut stdin.lock(),
+                &mut std::io::stderr(),
+            )
+        };
+        let role = confirm_role(async || change.role(&profile, &repo).await, typed).await?;
+        change.save_with(role.as_ref(), &profile, &repo, &by, FROM)?;
+    }
+    let shown = Shown::read(&profile, &repo)?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&settings)?);
+        println!("{}", serde_json::to_string_pretty(&shown)?);
     } else {
+        let settings = shown.settings;
         let state = if settings.enabled { "on" } else { "off" };
         let trigger = match settings.trigger {
             Trigger::After(n) => format!("after {n} merged items"),
@@ -282,6 +352,82 @@ fn auto(args: AutoArgs) -> Result<()> {
         println!("automatic releases of {}: {state}", repo.slug);
         println!("  start: {trigger}");
         println!("  default branch workflows: {workflows}");
+        if let (Some(by), Some(at)) = (shown.protected_by, shown.protected_at) {
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(at);
+            let at = chrono::DateTime::<chrono::Local>::from(at).format("%Y-%m-%d %H:%M");
+            println!("  protected: releases allowed by {by} on {at}");
+        } else if shown.protected {
+            println!("  protected: releases refused (on --allow-protected allows them)");
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_protected_release_is_confirmed_only_by_its_name_typed_at_a_terminal() {
+        let asked = |terminal: bool, typed: &str| {
+            let (mut input, mut out) = (typed.as_bytes(), Vec::new());
+            let answer = confirm_protected("acme/shop", terminal, &mut input, &mut out);
+            (
+                answer.map_err(|e| e.to_string()),
+                String::from_utf8(out).unwrap(),
+            )
+        };
+        let (confirmed, question) = asked(true, " Acme/Shop\n");
+        assert_eq!(confirmed, Ok(()));
+        assert!(
+            question.contains("will tag, publish and deploy acme/shop by itself"),
+            "{question}"
+        );
+        for typed in ["", "\n", "y\n", "yes\n", "acme/other\n"] {
+            let refused = asked(true, typed).0.unwrap_err();
+            assert!(refused.contains("nothing was changed"), "{refused}");
+        }
+        let (refused, question) = asked(false, "acme/shop\n");
+        assert!(refused.unwrap_err().contains("no terminal"));
+        assert_eq!(question, "");
+    }
+
+    #[tokio::test]
+    async fn a_role_that_changed_while_its_owner_confirmed_allows_nothing() {
+        use std::cell::Cell;
+
+        let role = |id: u64, repo: &str| Role {
+            id,
+            repo: repo.into(),
+            allowed: true,
+        };
+        let first = role(42, "acme/shop");
+        for (after, kept) in [
+            (Ok(first.clone()), true),
+            (Ok(role(43, "acme/shop")), false),
+            (Ok(role(42, "acme/renamed")), false),
+            (Err("the account has no such role"), false),
+        ] {
+            let confirmed = Cell::new(false);
+            let read = async || {
+                if !confirmed.get() {
+                    return Ok(Some(first.clone()));
+                }
+                after.clone().map(Some).map_err(anyhow::Error::msg)
+            };
+            let answer = confirm_role(read, |asked| {
+                assert_eq!(asked, &first);
+                confirmed.set(true);
+                Ok(())
+            });
+            match answer.await {
+                Ok(role) => assert!(kept && role.as_ref() == Some(&first)),
+                Err(error) => {
+                    assert!(!kept && error.to_string().contains("nothing was changed"))
+                }
+            }
+        }
+        let refused = confirm_role(async || Ok(Some(first.clone())), |_| bail!("not typed")).await;
+        assert_eq!(refused.unwrap_err().to_string(), "not typed");
+    }
 }

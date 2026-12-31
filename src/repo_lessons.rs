@@ -93,6 +93,7 @@ pub use proposals::{
 };
 pub(crate) use proposals::{
     audit as audit_repo, decline_compaction, scheduled, tend_named, tend_scheduled,
+    try_audit as try_audit_repo,
 };
 pub use release_flow::{
     Answer as ReleaseAnswer, Confirm as ReleaseConfirm, pause as pause_release,
@@ -1039,7 +1040,10 @@ impl Github for Account {
                 .commit,
             without_ci: None,
         };
-        let start = self.creds.merge_plan_pull(&repo.slug, id, &ready).await?;
+        let start = self
+            .creds
+            .merge_plan_pull(&repo.slug, id, &ready, &|_| Ok(()))
+            .await?;
         Ok(start == crate::github::MergeStart::Merged)
     }
 
@@ -2137,6 +2141,9 @@ struct Store {
     deps: bool,
     #[serde(skip_serializing_if = "release_auto::Settings::is_default")]
     release_auto: release_auto::Settings,
+    /// Its owner let the boss release it although it is protected (#4742).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release_permission: Option<release_auto::Permission>,
     #[serde(skip_serializing_if = "Option::is_none")]
     release_flow: Option<release_flow::State>,
     /// The lessons waiting for a lessons pull request, oldest first.

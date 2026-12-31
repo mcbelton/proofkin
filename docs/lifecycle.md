@@ -1837,7 +1837,9 @@ Add `--json` for JSON. Releases are **off by default**. Use `on` or `off` to cha
 the switch, or `show` for a read-only command. Changing the trigger or workflows alone
 leaves the switch as it was. The running boss with the web UI checks enabled repositories
 in the background; the command itself doesn't start a plan. Automatic releases and
-`release publish` refuse the protected repository `mcbelton/proofkin`.
+`release publish` refuse the protected repository `mcbelton/proofkin` until the boss's owner
+[allows its releases](releases.md#releasing-a-protected-repository) with
+`on --allow-protected` or in the web UI.
 
 ```powershell
 proofkin release auto --after 5 --workflow ci --workflow "Windows CI" --repo shop --profile boss

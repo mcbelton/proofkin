@@ -95,6 +95,10 @@ pub struct Entry {
     /// What it waits for besides its turn, if anything (#3041); see [`Waits`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<Waits>,
+    /// The folder of the automatic release whose version it bumps (#4742): the boss merges it
+    /// only while its owner lets it release that folder's repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 
 impl Entry {
@@ -114,6 +118,7 @@ impl Entry {
             alone_turn: false,
             held: false,
             waits: None,
+            release: None,
         }
     }
 
@@ -127,6 +132,12 @@ impl Entry {
     /// The entry, held or not (see [`Entry::held`]).
     pub fn with_held(mut self, held: bool) -> Self {
         self.held = held;
+        self
+    }
+
+    /// The entry of the version bump of `folder`'s automatic release (see [`Entry::release`]).
+    pub fn with_release(mut self, folder: &str) -> Self {
+        self.release = Some(folder.to_owned());
         self
     }
 
@@ -157,6 +168,7 @@ impl Entry {
             url: self.url.clone(),
             head: self.head.clone().unwrap_or_default(),
             branch: self.branch.clone().unwrap_or_default(),
+            release: self.release.clone(),
         }
     }
 }
@@ -170,6 +182,9 @@ pub struct Member {
     pub url: String,
     pub head: String,
     pub branch: String,
+    /// As its [`Entry::release`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 
 impl Member {
@@ -1741,6 +1756,7 @@ mod tests {
             url: String::new(),
             head: String::new(),
             branch: String::new(),
+            release: None,
         };
         let mut batch = Batch {
             repo: APP.into(),
