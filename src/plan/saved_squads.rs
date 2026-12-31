@@ -16,6 +16,10 @@ pub(crate) struct SavedSquads {
     /// that finds one it doesn't know may have squads the file lacks, and keeps them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) made: Option<String>,
+    /// The squads the command line removed from a file it made, until a running agent changes
+    /// or takes the file: one that keeps the squads the file lacks doesn't bring these back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) removed: Vec<String>,
 }
 
 impl SavedSquads {
@@ -51,5 +55,23 @@ impl SavedSquads {
             crate::store::write_atomic(path, &serde_json::to_vec_pretty(&saved)?)?;
         }
         Ok((out, saved))
+    }
+
+    /// Makes the command line's `change`, keeping in `removed` the squads it removes from a
+    /// file the command line made.
+    pub(crate) fn change_noting_removed<T>(
+        &mut self,
+        change: impl FnOnce(&mut SquadStore) -> Result<T>,
+    ) -> Result<T> {
+        let had: Vec<String> = self.squads.squads.iter().map(|s| s.name.clone()).collect();
+        let out = change(&mut self.squads)?;
+        if self.made.is_some() {
+            self.removed.extend(had);
+            self.removed.sort();
+            self.removed.dedup();
+            let squads = &self.squads;
+            self.removed.retain(|name| squads.get(name).is_none());
+        }
+        Ok(out)
     }
 }

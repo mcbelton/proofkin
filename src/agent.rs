@@ -2169,15 +2169,24 @@ impl Agent {
     }
 
     /// Why peer `name` is gone on purpose, if it is (#1309): removed from the allowlist, or it
-    /// said it was stopping. None once it connects again.
+    /// said it was stopping. None once it connects again, or once the allowlist has the name
+    /// under another key and the removed peer's connection has closed.
     pub fn departure(&self, name: &str) -> Option<Departure> {
-        self.inner
-            .departed
-            .lock()
-            .unwrap()
-            .values()
-            .find(|(peer, _)| peer == name)
-            .map(|(_, departure)| departure.clone())
+        let now = {
+            let trust = self.inner.trust.lock().unwrap();
+            trust.get_by_name(name).map(|peer| peer.id)
+        };
+        // Locked in the order `drop_peers` locks them.
+        let peers = self.inner.peers.lock().unwrap();
+        let departed = self.inner.departed.lock().unwrap();
+        departed
+            .iter()
+            .filter(|(_, (peer, _))| peer == name)
+            .find(|(id, (_, departure))| {
+                let replaced = now.is_some_and(|now| now != **id);
+                !(departure.removed && replaced && !peers.contains_key(*id))
+            })
+            .map(|(_, (_, departure))| departure.clone())
     }
 
     /// Whether connected peer `name` answers a stopped task only once its model session stopped,

@@ -6,12 +6,20 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
 
 use super::Agent;
 use crate::plan::{SavedSquads, SquadStore};
 use crate::profile::Profile;
+use crate::trust::TrustStore;
+
+/// `profile`'s saved allowlist. A missing one is an error: read as empty, it would take away
+/// every peer.
+fn saved_trust(profile: &Profile) -> Result<TrustStore> {
+    let path = profile.trust_path();
+    TrustStore::read(&path)?.with_context(|| format!("there is no {}", path.display()))
+}
 
 /// The owner's squads as this agent uses them now.
 pub(super) struct Squads {
@@ -38,7 +46,8 @@ impl Squads {
 
     /// Makes `change` to the squads saved at `path`, then uses them. `used` are those this agent
     /// uses, from the file's making `made`: they are what is changed while there is no file, and
-    /// a file the command line made since gets those it lacks first.
+    /// a file the command line made since gets those it lacks first, except those the command
+    /// line removed from it.
     fn update<T>(
         &self,
         path: &Path,
@@ -49,12 +58,14 @@ impl Squads {
         let missing = || SavedSquads {
             squads: used.clone(),
             made: made.clone(),
+            removed: Vec::new(),
         };
         let (out, saved) = SavedSquads::update(path, missing, |saved| {
+            let removed = std::mem::take(&mut saved.removed);
             let squads = &mut saved.squads;
             if saved.made.is_some() && saved.made != *made {
                 for squad in &used.squads {
-                    if squads.get(&squad.name).is_none() {
+                    if squads.get(&squad.name).is_none() && !removed.contains(&squad.name) {
                         squads.squads.push(squad.clone());
                     }
                 }
@@ -81,10 +92,7 @@ impl Agent {
     /// nothing here.
     pub(super) fn take_peer_from(&self, profile: &Profile, id: EndpointId) -> Result<String> {
         let _edit = self.trust_edit();
-        let path = profile.trust_path();
-        // One that is missing reads as empty, which would remove the peer.
-        ensure!(path.is_file(), "there is no {}", path.display());
-        let saved = profile.trust()?;
+        let saved = saved_trust(profile)?;
         if saved.get(&id).is_some() {
             return self.take_saved_peer(&saved, id);
         }
@@ -144,9 +152,7 @@ impl Agent {
     pub(crate) fn take_saved_squads(&self, profile: &Profile, gone: Option<&str>) -> Result<()> {
         let gone = match gone {
             Some(name) => {
-                let path = profile.trust_path();
-                ensure!(path.is_file(), "there is no {}", path.display());
-                let saved = profile.trust()?;
+                let saved = saved_trust(profile)?;
                 saved.get_by_name(name).is_none().then_some(name)
             }
             None => None,
@@ -236,6 +242,85 @@ mod tests {
         agent.shutdown().await;
     }
 
+    /// The command line makes the squads file anew with a squad the agent has, and removes that
+    /// squad, before the agent takes either request: it stays removed, and the agent's others
+    /// are kept. One created again after that is kept as it was created.
+    #[tokio::test]
+    async fn a_squad_removed_before_a_new_squads_file_is_taken_stays_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, profile) = keeps_devs_without_a_file(dir.path()).await;
+        let path = profile.squads_path();
+        agent
+            .edit_squads(&profile, |squads| squads.set("ops", vec!["m1".into()]))
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let create = |name: &str| {
+            SquadStore::update(&path, |squads| squads.set(name, vec!["m2".into()])).unwrap();
+        };
+        let remove = |name: &str| {
+            let removed = SquadStore::update(&path, |squads| Ok(squads.remove(name)));
+            assert!(removed.unwrap().0);
+        };
+        create("devs");
+        remove("devs");
+        for _request in 0..2 {
+            agent.take_saved_squads(&profile, None).unwrap();
+            assert_eq!(names(&agent, &profile), ["ops"]);
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        create("ops");
+        remove("ops");
+        create("ops");
+        agent.take_saved_squads(&profile, None).unwrap();
+        assert_eq!(names(&agent, &profile), ["ops"]);
+        let ops = agent.live_squads().lock().unwrap().get("ops").cloned();
+        assert_eq!(ops.unwrap().members, ["m2"]);
+        agent.shutdown().await;
+    }
+
+    /// An allowlist file that goes missing as a request is taken is an error, never read as an
+    /// empty allowlist: its peers stay, in their squads too.
+    #[tokio::test]
+    async fn an_allowlist_that_goes_missing_as_it_is_read_removes_no_peer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, profile) = keeps_devs_without_a_file(dir.path()).await;
+        let m1 = SecretKey::generate().public();
+        profile
+            .update_trust(|trust| {
+                trust.allow(grant("m1", m1, "data"));
+                Ok(())
+            })
+            .unwrap();
+        agent.take_peer_from(&profile, m1).unwrap();
+
+        let (path, away) = (profile.trust_path(), dir.path().join("away.json"));
+        let done = AtomicBool::new(false);
+        let kept = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    // Windows may refuse either while the file is being read.
+                    let _ = std::fs::rename(&path, &away);
+                    let _ = std::fs::rename(&away, &path);
+                }
+            });
+            // Each time, as the next request may add a removed peer again.
+            let kept = (0..5_000).all(|_| {
+                let _ = agent.take_peer_from(&profile, m1);
+                let _ = agent.take_saved_squads(&profile, Some("m1"));
+                let squads = agent.live_squads();
+                let in_squad = squads.lock().unwrap().get("devs").is_some();
+                in_squad && agent.trusted().get(&m1).is_some()
+            });
+            done.store(true, Ordering::Relaxed);
+            kept
+        });
+        assert!(kept, "the missing allowlist was read as an empty one");
+        agent.shutdown().await;
+    }
+
     /// Removing the last squad while its file is missing saves that there is none, so a running
     /// plan, which keeps its squads while there is no file, stops using it.
     #[tokio::test]
@@ -319,6 +404,42 @@ mod tests {
             assert_eq!(agent.trusted().ignored.contains(&gone), ignored);
             agent.shutdown().await;
         }
+    }
+
+    /// A new peer allowed under a removed peer's name isn't gone once the removed one's
+    /// connection has closed, and is when it is removed itself.
+    #[tokio::test]
+    async fn a_new_peer_with_a_removed_peers_name_isnt_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let [old, new] = [(); 2].map(|()| SecretKey::generate().public());
+        let (agent, _events) = Agent::bind(local_peer("boss")).await.unwrap();
+        let allow = |id| {
+            let allowed = profile.update_trust(|trust| {
+                trust.allow(grant("peer", id, "data"));
+                Ok(())
+            });
+            allowed.unwrap();
+            agent.take_peer_from(&profile, id).unwrap();
+        };
+        let remove = |id| {
+            let removed = profile.update_trust(|trust| Ok(trust.remove("peer")));
+            removed.unwrap();
+            agent.take_peer_from(&profile, id).unwrap();
+        };
+        let removed = || agent.departure("peer").is_some_and(|gone| gone.removed);
+
+        allow(old);
+        let _sent = connected_peer(&agent, old, 1);
+        remove(old);
+        assert!(removed());
+        allow(new);
+        assert!(removed(), "the removed peer's connection is still closing");
+        agent.inner.unregister(old, 1).unwrap();
+        assert!(agent.departure("peer").is_none());
+        remove(new);
+        assert!(removed());
+        agent.shutdown().await;
     }
 
     /// A peer the command line removed is disconnected even when the agent took it off its live

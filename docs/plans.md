@@ -1212,7 +1212,9 @@ finished the task*).
   you move it (Move to…)*). One pinned to a peer that stopped fails as before, and the
   boss [resumes it](#run-resume) once the peer is back.
 - A pull request step isn't moved this way: it is resumed and its pull request taken over,
-  as before. A peer that connects again is no longer gone.
+  as before. A peer that connects again is no longer gone. Nor is a new peer, with a key of
+  its own, that you allow under a removed peer's name: it gets steps without a restart of the
+  boss.
 
 <a id="run-resume"></a>
 

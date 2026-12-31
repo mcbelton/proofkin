@@ -228,8 +228,8 @@ impl SquadStore {
 
     /// Changes the saved squads from the command line, under their file's lock (#4420). Where
     /// there is no file, one it makes is marked as new, so that a running agent keeps the squads
-    /// it uses too (see [`SavedSquads::made`]). One that can't be read is left as it is, with an
-    /// error. Returns the result and the squads as saved.
+    /// it uses too (see [`SavedSquads::made`]), except those removed here since. One that can't
+    /// be read is left as it is, with an error. Returns the result and the squads as saved.
     pub fn update<T>(
         path: &Path,
         change: impl FnOnce(&mut Self) -> Result<T>,
@@ -237,8 +237,10 @@ impl SquadStore {
         let missing = || SavedSquads {
             squads: Self::default(),
             made: Some(uuid::Uuid::new_v4().to_string()),
+            removed: Vec::new(),
         };
-        let (out, saved) = SavedSquads::update(path, missing, |saved| change(&mut saved.squads))?;
+        let (out, saved) =
+            SavedSquads::update(path, missing, |saved| saved.change_noting_removed(change))?;
         Ok((out, saved.squads))
     }
 
