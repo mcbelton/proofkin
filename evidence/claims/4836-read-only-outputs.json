@@ -13,7 +13,7 @@
     {
       "id": "READ-ONLY-LONG-OUTPUTS-PRIVATE-4836",
       "area": "plans",
-      "claim": "Proofkin's permission check lets a session's model read and search its own private output folder (#4836), and nothing beside it: not the folder that holds all of them, nor another session's, also not through .. or a link. Another session may not read it, and the session may not write there.",
+      "claim": "Proofkin's permission check lets a session's model read and search its own private output folder (#4836), and nothing beside it: not the folder that holds all of them, nor another session's, also not through .. or a link. Another session may not read it, not even one whose workspace is the profile or in it, and the session may not write there.",
       "tests": [
         "lib::llm::copilot::a_read_only_session_reads_its_saved_output_and_no_other_session_does",
         "lib::llm::policy::a_private_folder_in_the_profile_is_read_by_its_own_session_only"
@@ -22,9 +22,10 @@
     {
       "id": "READ-ONLY-LONG-OUTPUTS-CUT-4836",
       "area": "plans",
-      "claim": "Where a session has no private folder for long outputs (#4836), as it can't be made, would be in the workspace or a link is in its place, wherever that leads, or as the session is a chat question's, the Copilot CLI is told to save no file, and nothing is left in the workspace. The model gets the first 20 KiB of a long result, with a note that it was cut and to narrow its command. For an MCP tool's result the note is outside the envelope of external content.",
+      "claim": "Where a session has no private folder for long outputs (#4836), as it can't be made, would be in the workspace or in a folder that its profile or another one beside it shares, what they share can't be read or a link is in its place, wherever that leads, or as the session is a chat question's, the Copilot CLI is told to save no file, and nothing is left in the workspace. The model gets the first 20 KiB of a long result, counted over all its fields and parts together, with a note that it was cut and to narrow its command. For an MCP tool's result the note is outside the envelope of external content.",
       "tests": [
         "lib::llm::copilot::a_session_without_a_private_folder_is_told_its_output_was_cut_and_saves_none",
+        "lib::llm::copilot::a_session_saves_no_output_in_a_folder_any_profile_shares",
         "lib::llm::copilot::permissions::a_long_result_is_cut_only_without_a_folder_for_it_and_says_so_outside_the_envelope"
       ]
     }

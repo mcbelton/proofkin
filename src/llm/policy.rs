@@ -654,6 +654,25 @@ pub const TEMP_DIR: &str = ".proofkin-tmp";
 /// What the name of each file has that the Copilot CLI saves a tool's long output in.
 pub(crate) const SAVED_OUTPUT: &str = "-copilot-tool-output-";
 
+/// The folder in a profile's Copilot home that holds its sessions' private folders for long
+/// outputs. A session reads only its own folder there, even one whose workspace is in the
+/// profile ([`Workspace::in_profile`]).
+pub(crate) const PRIVATE_OUTPUTS: &str = "proofkin-outputs";
+
+/// Whether `path`, in the profile folder `folder`, is or is in the [`PRIVATE_OUTPUTS`] of a
+/// Copilot home there, in any letter case.
+fn in_private_outputs(path: &Path, folder: &Path) -> bool {
+    let names: Vec<String> = path
+        .components()
+        .skip(folder.components().count())
+        .map(|name| lower(name.as_os_str()))
+        .collect();
+    let home = super::Provider::Copilot.to_string();
+    names
+        .windows(2)
+        .any(|pair| pair[0] == home && pair[1] == PRIVATE_OUTPUTS)
+}
+
 /// The temp folder of the model whose workspace is `workspace` (see [`TEMP_DIR`]).
 pub fn temp_folder(workspace: &Path) -> PathBuf {
     workspace.join(TEMP_DIR)
@@ -1375,12 +1394,14 @@ impl Workspace {
 
     /// Whether `resolved`, a path with `..` and links resolved, is in one of Proofkin's profile
     /// folders, in any letter case. A workspace that lies in one itself (a worktree in a
-    /// `PROOFKIN_HOME` of its own, say) still reads and writes its own files there.
+    /// `PROOFKIN_HOME` of its own, say) still reads and writes its own files there, but not the
+    /// sessions' private outputs ([`PRIVATE_OUTPUTS`]).
     fn in_profile(&self, resolved: &Path) -> bool {
         let own = resolved.starts_with(&self.root);
-        self.profile
-            .iter()
-            .any(|folder| is_within(resolved, folder) && !(own && is_within(&self.root, folder)))
+        self.profile.iter().any(|folder| {
+            is_within(resolved, folder)
+                && (!(own && is_within(&self.root, folder)) || in_private_outputs(resolved, folder))
+        })
     }
 
     /// Why changing `rel` is refused when it is in a repository's `.proofkin/`
@@ -3282,7 +3303,7 @@ pub(crate) mod tests {
 
     /// Issue #4836: a session reads its own private folder in the profile, and nothing else there:
     /// not another session's, nor through `..` or a link. It writes nothing there. A session whose
-    /// folder holds the profile doesn't read it.
+    /// folder holds the profile, is the profile or is in it doesn't read it.
     #[test]
     fn a_private_folder_in_the_profile_is_read_by_its_own_session_only() {
         let shared = tempfile::tempdir().unwrap();
@@ -3314,6 +3335,18 @@ pub(crate) mod tests {
         for ws in [ws(shared.path()), ws(shared.path()).with_outputs(&other)] {
             assert!(read(&ws, &saved).is_some());
         }
+        let home = profile.join("copilot");
+        for root in [&profile, &home, &all] {
+            let session = ws(root).with_outputs(&other);
+            assert_eq!(read(&session, &other.join("saved.txt")), None);
+            for ws in [ws(root), session] {
+                assert!(read(&ws, &saved).is_some(), "{}", root.display());
+                assert!(ws.check_write(saved.to_str().unwrap()).is_some());
+            }
+        }
+        // The other files of a workspace in the profile stay its own.
+        std::fs::write(home.join("notes.txt"), "its own").unwrap();
+        assert_eq!(read(&ws(&profile), &home.join("notes.txt")), None);
     }
 
     /// Links folder `link` to `target` (on Windows a junction, which needs no privileges).

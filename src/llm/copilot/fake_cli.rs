@@ -22,7 +22,8 @@ pub(crate) type Sent = Arc<Mutex<Vec<Vec<Value>>>>;
 /// running in the backend's Copilot home then (see [`crate::housekeeping::LiveSession`]).
 pub(crate) type Live = Arc<Mutex<Vec<(String, bool)>>>;
 
-/// In a message, has the fake CLI's model never answer it nor send an event.
+/// In a message, has the fake CLI's model never answer it nor send an event. With
+/// [`FAILS_AT_LENGTH`], it runs that command first.
 pub(crate) const FALLS_SILENT: &str = "(the model falls silent)";
 
 /// In a message, freezes the fake CLI from then on: it answers nothing more.
@@ -546,6 +547,7 @@ impl FakeCli {
             sandbox: SandboxSupport::Unknown,
             models: tokio::sync::Mutex::new(Some(models)),
             home,
+            profile: None,
             frozen: Arc::default(),
             signed_in_with: (
                 token.unwrap_or_else(|| "token".to_owned()),
@@ -693,7 +695,7 @@ async fn fake_copilot_cli(
             if message.contains(FREEZES) {
                 hangs.frozen.store(true, Ordering::SeqCst);
             }
-            if message.contains(FALLS_SILENT) {
+            if message.contains(FALLS_SILENT) && !message.contains(FAILS_AT_LENGTH) {
                 continue;
             }
         }
@@ -756,6 +758,9 @@ async fn fake_copilot_cli(
                         long_command(&mut read, &mut write, id, outputs.as_deref(), hooked).await;
                     let said = got.output.clone();
                     told.lock().unwrap().push(got);
+                    if frame.to_string().contains(FALLS_SILENT) {
+                        continue;
+                    }
                     let start = json!({"toolCallId": "c", "toolName": "bash",
                                        "arguments": {"command": "cargo test"}});
                     let end = json!({"toolCallId": "c", "success": true,

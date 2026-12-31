@@ -106,27 +106,27 @@ impl SessionHooks for TaskHooks {
 
 /// `result` with every text the model reads in an envelope; its shape is kept.
 pub(crate) fn spotlight(source: &str, result: Value) -> Value {
-    each_text(result, 0, &|s, _| crate::boundary::wrap(source, s))
+    each_text(result, &mut 0, &|s, _| crate::boundary::wrap(source, s))
 }
 
 /// `result` with the texts the model reads as `show` shows them, cut to [`SHOWN`] bytes in all.
 fn cut(result: Value, show: &dyn Fn(&str) -> String) -> Value {
-    each_text(result, SHOWN, &|s, left| cut_to(s, left, show))
+    let mut left = SHOWN;
+    each_text(result, &mut left, &|s, left| cut_to(s, left, show))
 }
 
 /// `result` with every text the model reads as `show` gives it; its shape is kept. `show` gets
-/// what is left of `limit` for a text, which the texts of one list share.
-fn each_text(result: Value, limit: usize, show: &dyn Fn(&str, &mut usize) -> String) -> Value {
-    let mut left = limit;
+/// `left`, the bytes that may still be shown, which all the result's fields and lists share.
+fn each_text(result: Value, left: &mut usize, show: &dyn Fn(&str, &mut usize) -> String) -> Value {
     match result {
-        Value::String(s) => Value::String(show(&s, &mut left)),
+        Value::String(s) => Value::String(show(&s, left)),
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
                 .map(|item| match item {
-                    Value::String(s) => Value::String(show(&s, &mut left)),
+                    Value::String(s) => Value::String(show(&s, left)),
                     Value::Object(mut o) if o.get("text").is_some_and(Value::is_string) => {
-                        let text = show(o["text"].as_str().unwrap_or_default(), &mut left);
+                        let text = show(o["text"].as_str().unwrap_or_default(), left);
                         o.insert("text".into(), Value::String(text));
                         Value::Object(o)
                     }
@@ -138,7 +138,7 @@ fn each_text(result: Value, limit: usize, show: &dyn Fn(&str, &mut usize) -> Str
             let mut shown = false;
             for key in ["textResultForLlm", "text"] {
                 if let Some(Value::String(s)) = o.get(key) {
-                    let text = show(s, &mut limit.clone());
+                    let text = show(s, left);
                     o.insert(key.into(), Value::String(text));
                     shown = true;
                 }
@@ -146,16 +146,16 @@ fn each_text(result: Value, limit: usize, show: &dyn Fn(&str, &mut usize) -> Str
             for key in ["content", "contents"] {
                 if let Some(content) = o.remove(key) {
                     shown |= content.is_string() || content.is_array();
-                    o.insert(key.into(), each_text(content, limit, show));
+                    o.insert(key.into(), each_text(content, left, show));
                 }
             }
             if shown {
                 Value::Object(o)
             } else {
-                Value::String(show(&Value::Object(o).to_string(), &mut left))
+                Value::String(show(&Value::Object(o).to_string(), left))
             }
         }
-        other => Value::String(show(&other.to_string(), &mut left)),
+        other => Value::String(show(&other.to_string(), left)),
     }
 }
 
@@ -1652,5 +1652,22 @@ mod tests {
         assert!(enveloped.starts_with("<external_content"));
         assert!(note.contains("narrow your command"), "{note}");
         assert!(texts[2].starts_with("[Proofkin cut this output: 0 of its "));
+
+        // Its fields share the limit too, though each is shorter than it.
+        let text = "#".repeat(SHOWN / 4 * 3);
+        let fields = json!({
+            "textResultForLlm": text, "text": text,
+            "content": [{ "type": "text", "text": text }], "contents": text,
+        });
+        for tool in ["grep", "mcp-docs-search"] {
+            let cut = shown(true, tool, &fields).await.unwrap();
+            assert_eq!(cut.to_string().matches('#').count(), SHOWN, "{tool}");
+            let first = cut["textResultForLlm"].as_str().unwrap();
+            assert!(!first.contains("[Proofkin cut"), "{tool}: {first}");
+            for later in [&cut["text"], &cut["content"][0]["text"], &cut["contents"]] {
+                let later = later.as_str().unwrap();
+                assert!(later.contains("[Proofkin cut this output: "), "{later}");
+            }
+        }
     }
 }

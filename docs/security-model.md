@@ -442,8 +442,9 @@ Always enforced, at every level and for local tasks too:
   a leading `~` as the home folder, as file tools read it) before checking, so `../`, `~/`,
   absolute paths and links pointing outside are refused. The two exceptions are only for
   reading: at `full`, a Copilot model may read the sources of its project's dependencies in
-  Cargo's home, and a Copilot session that may only read its workspace may read the long tool
-  outputs in its own private folder (see [the shell sandbox](#the-shell-sandbox-full) for both).
+  Cargo's home, and a Copilot session that may only read its workspace, or works in a shared
+  folder without a worktree, may read the long tool outputs in its own private folder (see
+  [the shell sandbox](#the-shell-sandbox-full) for both).
 - **No credential files**, even inside the workspace: `.env`/`.env.*` (templates such as
   `.env.example` are fine), `*.pem`, `*.key`, `*.pfx`, `*.p12`, SSH keys (`id_rsa`,
   `id_ed25519`, ...), `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `credentials*`,
@@ -1290,24 +1291,32 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   [images](web-ui.md#attachments-in-a-message) are written there too, owner-only, and go with its run.
 - **Long outputs of Copilot's tools** (issue #4836): when a tool's output is longer than
   about 20 KB, the Copilot runtime saves it in a file and answers the model with the start of
-  it and the file's name. That file is in the step's own `.proofkin-tmp`, in its workspace,
-  where the model can read and search it with its read and search tools, so it needn't run
-  the command again with a filter. What the runtime saves there isn't redacted: it is what the
+  it and the file's name. For a task that writes in a worktree of its own, that file is in the
+  worktree's `.proofkin-tmp`, where the model can read and search it with its read and search
+  tools, so it needn't run the command again with a filter. What the runtime saves there isn't redacted: it is what the
   command could print to the model anyway, and Proofkin sends the file nowhere. It goes with
-  the workspace, and is never in the step's diff, its changed files or its commit, even if the
+  the worktree, and is never in the step's diff, its changed files or its commit, even if the
   repository has files of its own in `.proofkin-tmp`. The machine's temp folder stays refused:
   the model can't read a file there, as it holds other programs' files. If `.proofkin-tmp` is
-  a link or a file, the task fails and says so: remove it from the repository.
-- **Long outputs in a session that may only read its workspace** (Copilot, issue #4836): such
-  a session (a review in a shared folder or a team member's that only reads, say) leaves no file
-  in the folder it reads. It has a private folder with a random name,
-  `copilot/proofkin-outputs/outputs-<id>` in the profile's folder, owner-only, where the CLI
+  a link or a file, the task fails and says so: remove it from the repository. That is checked
+  once, before the session starts. What is left: a script the model runs later can put a link
+  in the folder's place, and the runtime then writes its next long output where the link leads,
+  outside the sandbox, which covers shell commands only. The model can choose what such a file
+  holds, but not its name.
+- **Long outputs in a session without a worktree of its own, or that may only read** (Copilot,
+  issue #4836): such a session (one that works in a folder shared without worktrees, or a team
+  member's that only reads, say) leaves no long output in its workspace, where other sessions
+  could read it or remove it, and the owner could commit it. It has a private folder with a
+  random name, `copilot/proofkin-outputs/outputs-<id>` in the profile's folder, owner-only, where the CLI
   saves long outputs. The session's read policy allows that one folder, and nothing beside it
-  or any other session's. It is removed when the run ends, also when that fails; after a
-  cancel, once the session stopped (at most 30 seconds). What a crash left goes when the next
-  such folder is made. If the folder can't be made, or a link is in place of
+  or any other session's, even where the session's own workspace is in the profile. It is
+  removed when the run ends, also when that fails; after a cancel, once the session stopped (at
+  most 30 seconds). What a crash left goes when the next such folder is made. If the folder
+  can't be made, would be in a folder that this profile or another one beside it shares (checked
+  when a run makes it; also if what they share can't be read), or a link is in place of
   `proofkin-outputs`, the CLI is told to save no file, and each long result of a tool that
-  succeeded is cut to its first 20 KiB, with the model told so and to narrow its command. A
+  succeeded is cut to its first 20 KiB, counted over all its fields and parts together, with
+  the model told so and to narrow its command. A
   chat question's are always cut so, as its model has no tool to read a file with. A tool that
   failed isn't cut by Proofkin: the CLI lets it add to such a result, not change it.
 - **`proofkin doctor` says whether a model can link here** (Windows): a line such as

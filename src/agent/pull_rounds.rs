@@ -5128,6 +5128,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             _ => None,
         };
         let mut ctx = TaskContext::new(access, &wt.path);
+        ctx.own_worktree = true;
         ctx.sessions = self.task_sessions(id, task_id);
         ctx.requester = Some(*id);
         // What a fix of the claims's claims gate is judged against: the tests CI ran, and what

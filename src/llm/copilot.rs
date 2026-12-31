@@ -33,12 +33,12 @@ use super::policy::{
 };
 use super::{Access, ActivityReporter, LlmTask, Provider, Ran, Usage};
 use crate::mcp::McpServer;
-use crate::profile::{CopilotCredentials, DEFAULT_GITHUB_HOST, github_login};
+use crate::profile::{CopilotCredentials, DEFAULT_GITHUB_HOST, Profile, github_login};
 use crate::protocol::{ActivityCheck, ActivityCheckStatus};
 
 pub use cli::{CliCheck, check_cli, find_copilot_cli};
 use cli::{client_options, shell_env, start_client};
-use outputs::{PrivateOutputs, SHOWN, cut_to};
+use outputs::{PrivateOutputs, SHOWN, cut_to, shared_folders};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
 };
@@ -337,25 +337,23 @@ fn shell_temp(access: Access, question_only: bool, workspace: &Path) -> Option<P
         .flatten()
 }
 
-/// Whether a session at `access` keeps its files in the temp folder of its workspace: one that
-/// may write there. A chat question has no workspace of its own.
-fn has_temp_folder(access: Access, question_only: bool) -> bool {
-    access >= Access::WorkspaceWrite && !question_only
+/// Whether a session at `access` saves its long outputs in the temp folder of its workspace
+/// ([`output_folder`]): one that may write there, in a worktree of its own. In a folder it shares,
+/// other sessions would read them, or remove them with the folder, and the owner would commit
+/// what a crash left. A chat question has no workspace of its own.
+fn saves_in_workspace(access: Access, question_only: bool, own_worktree: bool) -> bool {
+    own_worktree && access >= Access::WorkspaceWrite && !question_only
 }
 
-/// The folder where the CLI saves outputs too long for the model of a session at `access` in
-/// `workspace`: the model's temp folder, which it may read, made if missing. A link or a file in
-/// its place is refused, as the outputs would go elsewhere. None for a session without one
-/// ([`has_temp_folder`]), which may have a private one ([`CopilotBackend::private_outputs`]).
-fn output_folder(access: Access, question_only: bool, workspace: &Path) -> Result<Option<PathBuf>> {
-    if !has_temp_folder(access, question_only) {
-        return Ok(None);
-    }
+/// The folder where the CLI saves outputs too long for the model of a session in `workspace`
+/// that saves them there ([`saves_in_workspace`]): the model's temp folder, which it may read,
+/// made if missing. A link or a file in its place is refused, as the outputs would go elsewhere.
+fn output_folder(workspace: &Path) -> Result<PathBuf> {
     let making = || format!("making {TEMP_DIR} for the model's long outputs");
     let folder = std::path::absolute(temp_folder(workspace)).with_context(making)?;
     let made = std::fs::create_dir(&folder);
     match std::fs::symlink_metadata(&folder) {
-        Ok(found) if found.is_dir() => Ok(Some(folder)),
+        Ok(found) if found.is_dir() => Ok(folder),
         Ok(_) => bail!(
             "{TEMP_DIR} in the workspace is a link or a file, so the model's long outputs can't \
              be saved there: remove it"
@@ -389,6 +387,9 @@ pub struct CopilotBackend {
     /// there as running while it runs (see [`crate::housekeeping::LiveSession`]). None: it
     /// marks none.
     home: Option<PathBuf>,
+    /// The profile whose agent's runs go on it ([`Self::of_profile`]), whose shared folders their
+    /// private outputs stay out of. None: it knows of no shared folder.
+    profile: Option<Profile>,
     /// Its CLI answered no probe after the machine slept or before a run had a session, or no
     /// request to stop a session (#4360): new runs need another one.
     frozen: Arc<AtomicBool>,
@@ -463,10 +464,17 @@ impl CopilotBackend {
             sandbox,
             models: tokio::sync::Mutex::new(None),
             home: Some(home),
+            profile: None,
             frozen: Arc::default(),
             signed_in_with: (creds.token, creds.host),
             signed_out: AtomicBool::new(false),
         })
+    }
+
+    /// With `profile` the one whose agent's runs go on it.
+    pub(super) fn of_profile(mut self, profile: Profile) -> Self {
+        self.profile = Some(profile);
+        self
     }
 
     /// Whether its CLI stopped answering, so that no new run can go on it.
@@ -611,20 +619,21 @@ impl CopilotBackend {
         super::images::takes(Provider::Copilot, model, listed.as_slice())
     }
 
-    /// The private folder for the long outputs of a session at `access` that may only read
-    /// `workspace`. None for one that saves them in its workspace, and for a chat question,
-    /// whose model has no tool to read a file with; nor if it can't be made. Without one, long
-    /// outputs are cut rather than saved where others or the owner have their files.
-    fn private_outputs(
-        &self,
-        access: Access,
-        question_only: bool,
-        workspace: &Path,
-    ) -> Option<PrivateOutputs> {
-        if question_only || has_temp_folder(access, question_only) {
+    /// The private folder for the long outputs of a session that doesn't save them in
+    /// `workspace` ([`saves_in_workspace`]). None for a chat question, whose model has no tool to
+    /// read a file with; nor if it can't be made, or would be in a folder shared now. Without
+    /// one, long outputs are cut rather than saved where others or the owner have their files.
+    fn private_outputs(&self, question_only: bool, workspace: &Path) -> Option<PrivateOutputs> {
+        if question_only {
             return None;
         }
-        PrivateOutputs::make(self.home.as_deref()?, workspace)
+        let home = self.home.as_deref()?;
+        let shared = match &self.profile {
+            Some(profile) => shared_folders(profile).context("reading the shared folders"),
+            None => Ok(Vec::new()),
+        };
+        shared
+            .and_then(|shared| PrivateOutputs::make(home, workspace, &shared))
             .inspect_err(|error| {
                 eprintln!(
                     "  copilot: cutting a session's long outputs, as they can't be saved: {error:#}"
@@ -633,7 +642,7 @@ impl CopilotBackend {
             .ok()
     }
 
-    /// Runs `task` in `workspace` with `access` (tools, permissions and sandbox follow
+    /// Runs `task` in `workspace`, a folder that others may use too, with `access` (tools, permissions and sandbox follow
     /// it) and the MCP servers `mcp`, on its model (if it names one) out of `allowed`
     /// (empty: any). The result names the models that answered, as the CLI's usage
     /// events say (else the one the task asked for). Its session's log is kept while it runs;
@@ -651,20 +660,22 @@ impl CopilotBackend {
         timing: Option<&super::timing::TimingRecorder>,
     ) -> Result<Ran> {
         self.run_from(
-            task, access, workspace, mcp, allowed, activity, sessions, timing, None,
+            task, access, workspace, false, mcp, allowed, activity, sessions, timing, None,
         )
         .await
         .map_err(|failed| failed.error)
     }
 
-    /// [`Self::run`], going on with what a run on another CLI `left`, if there was one: in its
-    /// session, or from the start in the same folder if that is gone.
+    /// [`Self::run`], in the task's own worktree if it is an `own_worktree`, going on with what a
+    /// run on another CLI `left`, if there was one: in its session, or from the start in the same
+    /// folder if that is gone.
     #[allow(clippy::too_many_arguments)]
     async fn run_from(
         &self,
         task: &LlmTask,
         access: Access,
         workspace: &Path,
+        own_worktree: bool,
         mcp: &BTreeMap<String, McpServer>,
         allowed: &[String],
         activity: Option<&ActivityReporter>,
@@ -698,11 +709,12 @@ impl CopilotBackend {
             cuts_outputs: false,
             closed: Default::default(),
         };
+        let in_workspace = saves_in_workspace(access, task.question_only, own_worktree);
         let (temp, images, private, earlier) = match left {
             Some(left) => (left.temp, left.images, left.outputs, left.session),
             None => {
                 // The model's temp folder goes when its run does, unless it was there before.
-                let temp = has_temp_folder(access, task.question_only)
+                let temp = (in_workspace || policy.temp.is_some())
                     .then(|| TempFolderGuard::new(temp_folder(workspace)));
                 // Its images, in its temp folder until its run ends, are attached to its
                 // message.
@@ -714,11 +726,14 @@ impl CopilotBackend {
                 )
             }
         };
-        let private =
-            private.or_else(|| self.private_outputs(access, task.question_only, workspace));
+        let private = match private {
+            None if !in_workspace => self.private_outputs(task.question_only, workspace),
+            private => private,
+        };
         let outputs = match &private {
             Some(private) => Some(private.folder().to_owned()),
-            None => output_folder(access, task.question_only, workspace)?,
+            None if in_workspace => Some(output_folder(workspace)?),
+            None => None,
         };
         if let Some(private) = &private {
             policy.workspace = policy.workspace.with_outputs(private.folder());
@@ -3231,17 +3246,20 @@ mod tests {
         let log = AttemptLog::new(None, Some(1));
         let activity = ActivityReporter::logging(log.clone());
         let mcp = BTreeMap::new();
-        let ran = fake.backend.run(
+        let ran = fake.backend.run_from(
             &task,
             Access::Full,
             workspace.path(),
+            true,
             &mcp,
             &[],
             Some(&activity),
             None,
             None,
+            None,
         );
-        assert_eq!(ran.await.unwrap().output, "done");
+        let ran = ran.await.map_err(|failed| failed.error);
+        assert_eq!(ran.unwrap().output, "done");
         let lines = log.snapshot().lines;
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].failure.exit_code, Some(1));
@@ -3290,7 +3308,7 @@ mod tests {
         let note = format!("Saved to: {}\n", told.saved.unwrap().display());
         assert!(told.output.contains(&note), "{}", told.output);
 
-        let made = || PrivateOutputs::make(home.path(), workspace.path()).unwrap();
+        let made = || PrivateOutputs::make(home.path(), workspace.path(), &[]).unwrap();
         let (one, other) = (made(), made());
         let (file, _) = fake_cli::saved_output(one.folder(), "error[E0425]");
         let read = json!({ "kind": "read", "path": file.path() });
@@ -3354,13 +3372,103 @@ mod tests {
         assert!(silent.calls().iter().any(|call| call == "session.abort"));
     }
 
+    /// Issue #4836: sessions that write in one shared folder at once save their long outputs in a
+    /// private folder each. One's stay while its model works, though the session that started
+    /// first is cancelled, and no session of the folder may read another's. Nothing of them is
+    /// ever in the shared folder.
+    #[tokio::test]
+    async fn sessions_that_write_in_one_shared_folder_save_outputs_apart_and_not_in_it() {
+        let gone = async |file: &Path| {
+            let gone = async {
+                while file.exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let gone = tokio::time::timeout(Duration::from_secs(60), gone).await;
+            gone.expect("its outputs go once it stopped");
+        };
+        for access in [Access::WorkspaceWrite, Access::Full] {
+            let workspace = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let start = async || {
+                let cwd = workspace.path().to_owned();
+                let fake = fake_cli::FakeCli::start(cwd.clone(), false, Vec::new());
+                let fake = Arc::new(fake.in_home(home.path().to_owned()));
+                let running = tokio::spawn({
+                    let fake = fake.clone();
+                    async move {
+                        let prompt =
+                            format!("{} {}", fake_cli::FAILS_AT_LENGTH, fake_cli::FALLS_SILENT);
+                        let task = LlmTask::new(Provider::Copilot, prompt);
+                        let mcp = BTreeMap::new();
+                        let run =
+                            (fake.backend).run(&task, access, &cwd, &mcp, &[], None, None, None);
+                        run.await.map(|ran| ran.output)
+                    }
+                });
+                let told = async {
+                    loop {
+                        if let Some(told) = fake.told.lock().unwrap().pop() {
+                            break told;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let told = tokio::time::timeout(Duration::from_secs(60), told).await;
+                (running, told.expect("a long output").saved.unwrap())
+            };
+            let (first, first_saved) = start().await;
+            let (second, second_saved) = start().await;
+            assert_ne!(first_saved.parent(), second_saved.parent());
+            let all = home.path().join("proofkin-outputs");
+            for saved in [&first_saved, &second_saved] {
+                assert!(saved.is_file() && saved.starts_with(&all), "{saved:?}");
+                let ws = Workspace::new(workspace.path()).unwrap();
+                let read = json!({ "kind": "read", "path": saved });
+                assert!(refusal(access, &ws, Some(&Read), &read).is_some());
+            }
+            assert_eq!(names(workspace.path()), [""; 0], "{access}");
+
+            first.abort();
+            gone(&first_saved).await;
+            assert!(second_saved.is_file(), "{access}");
+            second.abort();
+            gone(second_saved.parent().unwrap()).await;
+            assert_eq!(names(&all), [""; 0], "{access}");
+            assert_eq!(names(workspace.path()), [""; 0], "{access}");
+        }
+    }
+
+    /// Issue #4836: a session that writes in a shared folder where a crashed one left its temp
+    /// folder adds no output to it, and leaves it as it was.
+    #[tokio::test]
+    async fn a_session_in_a_shared_folder_saves_no_output_in_a_temp_folder_left_there() {
+        for access in [Access::WorkspaceWrite, Access::Full] {
+            let workspace = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let temp = temp_folder(workspace.path());
+            std::fs::create_dir(&temp).unwrap();
+            std::fs::write(temp.join("left.txt"), "left").unwrap();
+            let fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
+            let fake = fake.in_home(home.path().to_owned());
+            let task = LlmTask::new(Provider::Copilot, fake_cli::FAILS_AT_LENGTH);
+            let (dir, mcp) = (workspace.path(), BTreeMap::new());
+            let ran = (fake.backend).run(&task, access, dir, &mcp, &[], None, None, None);
+            assert_eq!(ran.await.unwrap().output, "done");
+            let saved = fake.told.lock().unwrap().pop().unwrap().saved.unwrap();
+            assert!(saved.starts_with(home.path()), "{access}: {saved:?}");
+            assert!(!saved.exists(), "{access}");
+            assert_eq!(names(&temp), ["left.txt"], "{access}");
+        }
+    }
+
     /// Issue #4836: a private folder that a process left when it ended early goes when the next
     /// one is made; that of a session still running stays.
     #[test]
     fn a_private_folder_left_behind_goes_with_the_next_one_and_a_running_ones_stays() {
         let workspace = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let make = || PrivateOutputs::make(home.path(), workspace.path()).unwrap();
+        let make = || PrivateOutputs::make(home.path(), workspace.path(), &[]).unwrap();
         let running = make();
         let left = running.folder().with_file_name("outputs-left");
         std::fs::create_dir(&left).unwrap();
@@ -3423,13 +3531,58 @@ mod tests {
         }
     }
 
+    /// Issue #4836: a session saves no output where its profile or another one shares the folder,
+    /// as their sessions could read it, nor where what they share can't be read: the output is
+    /// cut. A folder shared elsewhere changes nothing.
+    #[tokio::test]
+    async fn a_session_saves_no_output_in_a_folder_any_profile_shares() {
+        let machine = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let profiles = machine.path().join("profiles");
+        let [desk, lab] = ["desk", "lab"].map(|name| {
+            let profile = Profile::open_in(&profiles, name).unwrap();
+            profile.save().unwrap();
+            profile
+        });
+        let home = desk.home(Provider::Copilot).unwrap();
+        let told = async || {
+            let fake = fake_cli::FakeCli::start(workspace.path().to_owned(), false, Vec::new());
+            let mut fake = fake.in_home(home.clone());
+            fake.backend = fake.backend.of_profile(desk.clone());
+            runs_at_length(&fake, workspace.path(), false).await
+        };
+        for (sharer, folder, saves) in [
+            (&desk, desk.dir.as_path(), false),
+            (&desk, home.as_path(), false),
+            (&desk, machine.path(), false),
+            (&lab, profiles.as_path(), false),
+            (&lab, elsewhere.path(), true),
+        ] {
+            sharer
+                .update_shares(|shares| shares.add("docs", folder, Access::ReadOnly).map(|_| ()))
+                .unwrap();
+            let told = told().await;
+            let case = format!("{} shares {}", sharer.name, folder.display());
+            assert_eq!(told.saved.is_some(), saves, "{case}");
+            let cut = told.output.contains("[Proofkin cut this output: ");
+            assert_eq!(cut, !saves, "{case}");
+            assert_eq!(home.join("proofkin-outputs").exists(), saves, "{case}");
+            sharer
+                .update_shares(|shares| shares.remove("docs"))
+                .unwrap();
+        }
+        std::fs::write(lab.shares_path(), "{").unwrap();
+        assert_eq!(told().await.saved, None);
+    }
+
     /// Issue #4836: a step's model may read and search an output saved in its temp folder. One
     /// in the machine's temp folder stays refused.
     #[test]
     fn a_steps_model_may_read_and_search_its_saved_output_but_none_in_the_machines_temp() {
         let (dir, ws) = workspace();
-        let own = output_folder(Access::Full, false, dir.path()).unwrap();
-        let (own, _) = fake_cli::saved_output(&own.unwrap(), "error[E0425]");
+        let own = output_folder(dir.path()).unwrap();
+        let (own, _) = fake_cli::saved_output(&own, "error[E0425]");
         let (machines, _) = saved_output("error[E0425]");
         for (file, allowed) in [(&own, true), (&machines, false)] {
             let path = file.path().to_str().unwrap();
@@ -3467,11 +3620,9 @@ mod tests {
         link_dir(elsewhere.path(), &temp);
         assert!(temp.join(file.path().file_name().unwrap()).is_file());
         assert_eq!(read(&temp), None);
-        for access in [Access::WorkspaceWrite, Access::Full] {
-            let error = output_folder(access, false, dir.path()).unwrap_err();
-            let told = ".proofkin-tmp in the workspace is a link";
-            assert!(error.to_string().starts_with(told), "{error:#}");
-        }
+        let error = output_folder(dir.path()).unwrap_err();
+        let told = ".proofkin-tmp in the workspace is a link";
+        assert!(error.to_string().starts_with(told), "{error:#}");
         // Nor is it removed when a run ends, even once it leads nowhere.
         drop(file);
         elsewhere.close().unwrap();
@@ -3485,8 +3636,7 @@ mod tests {
     #[test]
     fn a_steps_saved_output_is_read_only_if_it_is_no_link_and_starts_as_its_note_shows() {
         let dir = tempfile::tempdir().unwrap();
-        let folder = output_folder(Access::Full, false, dir.path()).unwrap();
-        let folder = folder.unwrap();
+        let folder = output_folder(dir.path()).unwrap();
         let text = fake_cli::long_output();
         let read = |said: &str| {
             let (path, start) = saved_in(said).unwrap();

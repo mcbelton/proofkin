@@ -1,15 +1,14 @@
-//! Outputs too long for the model of a session that may not write in its workspace (#4836): the
-//! CLI saves them in a private folder of the session's own, or, where it has none, they are cut.
+//! Outputs too long for the model of a session that may not write in its workspace, or shares it
+//! with others (#4836): the CLI saves them in a private folder of the session's own, or, where it
+//! has none, they are cut.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 
 use crate::housekeeping::LiveSession;
-
-/// The folder in a Copilot home that holds the sessions' private folders. It is in the profile,
-/// which no task reads, whatever folder its agent shares.
-const FOLDER: &str = "proofkin-outputs";
+use crate::llm::policy::PRIVATE_OUTPUTS;
+use crate::profile::Profile;
 
 /// A session's own folder for its long outputs, removed when dropped.
 pub(super) struct PrivateOutputs {
@@ -20,16 +19,29 @@ pub(super) struct PrivateOutputs {
 
 impl PrivateOutputs {
     /// Makes one in the Copilot home `home`, for a session that reads `workspace`, and removes
-    /// those that a process which ended early left there. It is never in `workspace`.
-    pub(super) fn make(home: &Path, workspace: &Path) -> Result<Self> {
-        let read = std::fs::canonicalize(workspace)
-            .with_context(|| format!("opening {}", workspace.display()))?;
+    /// those that a process which ended early left there. It is never in `workspace`, nor in one
+    /// of the folders `shared`, which other sessions read.
+    pub(super) fn make(home: &Path, workspace: &Path, shared: &[PathBuf]) -> Result<Self> {
+        let mut read = vec![
+            std::fs::canonicalize(workspace)
+                .with_context(|| format!("opening {}", workspace.display()))?,
+        ];
+        for folder in shared {
+            match std::fs::canonicalize(folder) {
+                Ok(folder) => read.push(folder),
+                // A shared folder that is gone holds nothing.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("opening {}", folder.display()));
+                }
+            }
+        }
         let outside = |folder: &Path| -> Result<()> {
             let real = std::fs::canonicalize(folder)
                 .with_context(|| format!("opening {}", folder.display()))?;
             ensure!(
-                !real.starts_with(&read),
-                "{} is in the folder the session reads",
+                !read.iter().any(|read| real.starts_with(read)),
+                "{} is in the folder the session reads or in a shared one",
                 folder.display()
             );
             Ok(())
@@ -37,7 +49,7 @@ impl PrivateOutputs {
         let home = std::path::absolute(home).context("finding the Copilot home")?;
         std::fs::create_dir_all(&home).with_context(|| format!("making {}", home.display()))?;
         outside(&home)?;
-        let all = home.join(FOLDER);
+        let all = home.join(PRIVATE_OUTPUTS);
         match make_owner_only(&all) {
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
                 return Err(error).with_context(|| format!("making {}", all.display()));
@@ -68,6 +80,21 @@ impl Drop for PrivateOutputs {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.folder);
     }
+}
+
+/// The folders that `profile` and the other profiles in its profiles folder, such as its digital
+/// workers, share now: their sessions may read what is there.
+pub(super) fn shared_folders(profile: &Profile) -> Result<Vec<PathBuf>> {
+    let mut stores = vec![profile.shares()?];
+    if let Some(root) = profile.dir.parent() {
+        for name in Profile::list_in(root) {
+            if name != profile.name {
+                stores.push(Profile::open_in(root, &name)?.shares()?);
+            }
+        }
+    }
+    let shares = stores.into_iter().flat_map(|store| store.shares);
+    Ok(shares.map(|share| share.path).collect())
 }
 
 /// Makes the folder `dir`, for its owner only (0700 on Unix; elsewhere as the profile it is in).

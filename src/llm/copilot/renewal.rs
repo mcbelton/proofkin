@@ -54,7 +54,8 @@ impl CliSource for Profile {
     }
 
     async fn start(&self, creds: CopilotCredentials) -> Result<CopilotBackend> {
-        CopilotBackend::start(creds).await
+        let backend = CopilotBackend::start(creds).await?;
+        Ok(backend.of_profile(self.clone()))
     }
 }
 
@@ -309,6 +310,7 @@ impl SdkExecutor {
                 task,
                 ctx.access,
                 &ctx.workspace,
+                ctx.own_worktree,
                 &ctx.mcp,
                 allowed,
                 activity,
@@ -593,14 +595,15 @@ mod tests {
     }
 
     /// Issue #4836: a step's session is told to save long outputs in the temp folder of its
-    /// workspace, which is there by then, when it is created and when it is resumed, and the
+    /// own worktree, which is there by then, when it is created and when it is resumed, and the
     /// folder goes with the run.
     #[tokio::test]
     async fn a_steps_session_saves_long_outputs_in_its_temp_folder_created_or_resumed() {
         for access in [Access::WorkspaceWrite, Access::Full] {
             let agent = Agent::new(Some(HOUR), true).await;
             let task = LlmTask::new(Provider::Copilot, format!("mend the roof {HOLDS}"));
-            let ctx = TaskContext::new(access, agent.folder());
+            let mut ctx = TaskContext::new(access, agent.folder());
+            ctx.own_worktree = true;
             let renew = async {
                 until(|| agent.github.asked().len() == 1).await;
                 agent.expire();

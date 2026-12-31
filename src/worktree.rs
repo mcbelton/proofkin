@@ -2626,7 +2626,7 @@ impl Worktree {
     async fn files_since(&self, since: &str) -> Result<Vec<String>> {
         let index = self.copy_index().await?;
         index.git(&["add", "-A"]).await?;
-        unstage_caches(&self.path, &self.hooks, Some(&index.path), &self.base)?;
+        unstage_caches(&self.path, &self.hooks, Some(&index.path), since)?;
         let listed = index
             .git(&[
                 "-c",
@@ -3084,11 +3084,14 @@ impl Worktree {
     /// Commits what is left in the worktree but build and tool caches (see
     /// [`Worktree::keep_unfinished`]); the commit, None if nothing was left. Commits the model
     /// made by itself are folded into it, so the caches and temp files they hold aren't in the
-    /// branch's history either. When the worktree holds a model step's work that
+    /// branch's history either. It is on the task's branch, also where the model left `HEAD` on
+    /// another one, which stays where it is: the owner's repository has it too. When the worktree holds a model step's work that
     /// [`refused_changes`] refuses, it fails instead, commits nothing and takes the commits the
     /// model made by itself off the branch. It blocks.
     fn commit_left(&self, message: &str) -> Result<Option<String>> {
         let own = self.head.lock().unwrap().clone();
+        let branch = format!("refs/heads/{}", self.branch);
+        git_blocking(&self.path, &self.hooks, &["symbolic-ref", "HEAD", &branch])?;
         git_blocking(&self.path, &self.hooks, &["add", "-A"])?;
         unstage_caches(&self.path, &self.hooks, None, &own)?;
         if let Some(named) = &self.step_changes {
@@ -3120,8 +3123,9 @@ impl Worktree {
                 bail!("{}", refused_work(&refused));
             }
         }
-        let head = git_blocking(&self.path, &self.hooks, &["rev-parse", "HEAD"])?;
-        if head.trim() != own {
+        // The model may have renamed or deleted the branch: the reset makes it again.
+        let head = git_blocking(&self.path, &self.hooks, &["rev-parse", "HEAD"]);
+        if !head.is_ok_and(|head| head.trim() == own) {
             git_blocking(&self.path, &self.hooks, &["reset", "--soft", "-q", &own])?;
         }
         let staged = git_blocking(
@@ -3948,6 +3952,40 @@ pub(crate) mod tests {
                 .trim(),
             "ours.txt"
         );
+    }
+
+    /// A folder named like a cache that the merged base brought in is the project's: its files
+    /// aren't listed as the model's, neither as changed nor as deleted.
+    #[tokio::test]
+    async fn a_merged_bases_files_named_like_caches_are_not_among_the_resolved_ones() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let hooks = repo.path().join("hooks");
+        let branch = "p2p/boss/merged-cache";
+        let ours = Worktree::create(repo.path(), root.path(), branch)
+            .await
+            .unwrap();
+        write_file(&ours.path, "a.txt", "ours\n");
+        let (work, _) = ours.commit("Our a.txt").await.unwrap();
+        let head = work.commit.unwrap();
+        drop(ours);
+
+        write_file(repo.path(), "a.txt", "theirs\n");
+        write_file(repo.path(), "node_modules/kept.js", "the project's\n");
+        commit_all(repo.path(), &hooks, "Their a.txt").await;
+        let base = git(repo.path(), &hooks, &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let wt = Worktree::for_pull_request(repo.path(), root.path(), branch, &head)
+            .await
+            .unwrap();
+        let merge = wt.merge_base(base.trim()).await.unwrap().unwrap();
+        assert_eq!(merge.conflicts, ["a.txt"]);
+
+        write_file(&wt.path, "a.txt", "both\n");
+        write_file(&wt.path, "scripts/__pycache__/new.pyc", "cache");
+        write_file(&wt.path, SAVED_OUTPUT, "unredacted output\n");
+        assert_eq!(wt.resolved_files(&merge).await.unwrap(), ["a.txt"]);
     }
 
     #[tokio::test]
@@ -5848,6 +5886,63 @@ pub(crate) mod tests {
                 assert!(changed);
                 assert_eq!(round.staged_changes().await.unwrap(), ["a.txt"]);
             }
+        }
+    }
+
+    /// #4836: a stopped task's unfinished work is on the task's own branch wherever its model left
+    /// `HEAD`: on a branch of the owner's, which stays where it was, on one without a commit, on
+    /// the task's branch renamed, or on no branch.
+    #[tokio::test]
+    async fn unfinished_work_goes_on_the_tasks_branch_and_moves_no_other() {
+        const TASK: &str = "p2p/boss/4836-5";
+        for (left_by, named) in [
+            (&["switch", "-q", "release"][..], None),
+            (&["switch", "-q", "release"][..], Some("else.txt")),
+            (&["checkout", "-q", "--orphan", "x"][..], None),
+            (&["branch", "-m", "renamed"][..], None),
+            (&["checkout", "-q", "--detach"][..], None),
+        ] {
+            let repo = repo().await;
+            let hooks = repo.path().join("hooks");
+            let at = async |rev: &str| {
+                let commit = git(repo.path(), &hooks, &["rev-parse", rev]).await;
+                commit.unwrap().trim().to_owned()
+            };
+            let first = at("HEAD").await;
+            write_file(repo.path(), "released.txt", "the owner's\n");
+            commit_all(repo.path(), &hooks, "release").await;
+            let branch = ["branch", "release"];
+            git(repo.path(), &hooks, &branch).await.unwrap();
+            let back = ["reset", "--hard", "-q", &first];
+            git(repo.path(), &hooks, &back).await.unwrap();
+            let release = at("release").await;
+
+            let root = tempfile::tempdir().unwrap();
+            let mut wt = Worktree::create(repo.path(), root.path(), TASK)
+                .await
+                .unwrap();
+            wt.keep_unfinished("Half done (unfinished)".into());
+            if let Some(named) = named {
+                wt.limit_to_step(&[named.to_owned()]);
+                write_file(&wt.path, ".proofkin/plan-conventions.md", "- Mine.\n");
+            }
+            write_file(&wt.path, "work.txt", "half\n");
+            git(&wt.path, &wt.hooks, left_by).await.unwrap();
+            drop(wt);
+
+            assert_eq!(at("release").await, release, "{left_by:?}");
+            if named.is_some() {
+                // The step may not make this change, so none of its work is kept.
+                assert_eq!(at(TASK).await, first);
+                continue;
+            }
+            assert_eq!(at(&format!("{TASK}~1")).await, first, "{left_by:?}");
+            let show = ["show", &format!("{TASK}:work.txt")];
+            let work = git(repo.path(), &hooks, &show).await.unwrap();
+            assert_eq!(work, "half\n", "{left_by:?}");
+            let subject = ["log", "-1", "--format=%s", TASK];
+            let subject = git(repo.path(), &hooks, &subject).await.unwrap();
+            assert_eq!(subject.trim(), "Half done (unfinished)", "{left_by:?}");
         }
     }
 

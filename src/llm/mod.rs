@@ -515,6 +515,9 @@ pub struct TaskContext {
     pub access: Access,
     /// Folder the task works in: a shared folder for peers' tasks, `--workspace` for local ones.
     pub workspace: PathBuf,
+    /// Whether `workspace` is a worktree of the task's own, which goes with it. Otherwise other
+    /// tasks and the owner may use the folder too, so no unredacted file is left there.
+    pub own_worktree: bool,
     /// The MCP servers the task may use, already checked against its folder and access.
     pub mcp: BTreeMap<String, McpServer>,
     /// Local sign-off review: only file tools in a temporary folder, even on Codex.
@@ -536,6 +539,7 @@ impl TaskContext {
         Self {
             access,
             workspace: workspace.into(),
+            own_worktree: false,
             mcp: BTreeMap::new(),
             review_files: false,
             sessions: None,
@@ -1012,7 +1016,7 @@ impl SdkExecutor {
         let mut accounts = Vec::new();
 
         let copilot = if providers.contains(&Provider::Copilot) {
-            let backend = CopilotBackend::start(profile.credentials().await?).await?;
+            let backend = profile.start(profile.credentials().await?).await?;
             accounts.push((Provider::Copilot, backend.account().await?));
             Some(Shared::new(backend))
         } else {
