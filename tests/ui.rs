@@ -24232,6 +24232,46 @@ fn release_cards_time_each_stage_and_needs_you_opens_the_held_release() {
     needs_you_cases("releases");
 }
 
+/// Runs one section of a release card's cases (tests/release_card.test.cjs, #4743) in node.
+fn release_card_cases(section: &str) {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/release_card.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .arg(section)
+        .output()
+        .expect("node must be installed to run the release card's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// Issue #4743: a release's card tells one being fixed from one paused by hand and one that
+/// needs its owner, with what failed, what fixes it, what it waits for and what was tried, and
+/// names the version that replaces it or that it replaces. Pause and Resume show only where the
+/// agent takes them.
+#[test]
+fn a_release_card_tells_being_fixed_from_paused_by_hand_and_needs_you() {
+    release_card_cases("states");
+}
+
+/// Issue #4743: Pause and Resume send one request, stay busy across live updates, keep the
+/// focus on the card, and show an error on the card that was acted on.
+#[test]
+fn a_release_cards_pause_and_resume_send_once_and_show_their_error_on_the_card() {
+    release_card_cases("buttons");
+}
+
+/// Issue #4743: resuming a release whose fix isn't in asks first. Cancel sends nothing; the
+/// action sends the token of what was shown, and asks again if what failed changed meanwhile.
+#[test]
+fn resuming_a_release_without_its_fix_asks_first_and_cancel_sends_nothing() {
+    release_card_cases("resume");
+}
+
 /// The Needs you strip is headed "N need you", and each row says what, where, why and since
 /// when, with the Needs you chip only and no dismiss; past five the rest fold under "N more".
 /// Its status line says what entered and left it, a row stays until it is resolved, the strip
@@ -49912,6 +49952,127 @@ async fn release_auto_round_trips_between_settings_and_the_cli_only_for_the_link
     linked.repos[0].slug = "acme/other".into();
     linked.save(&fixture.profile.repos_path()).unwrap();
     assert_eq!(call("GET", path, Value::Null).await.json(), defaults);
+    agent.shutdown().await;
+}
+
+/// Issue #4743: the web API and the command line pause and resume a release by hand. One that
+/// is being fixed goes on only once the owner confirms what isn't fixed yet.
+#[tokio::test]
+async fn a_release_pauses_and_resumes_from_the_web_api_and_the_cli_with_a_confirmation() {
+    let fixture = release_fixture();
+    release_auto(&fixture, &["on"]).await;
+    let cli = async |args: &[&str]| {
+        let out = fixture
+            .command(&["release"])
+            .args(args)
+            .args(["--repo", "acme/app", "--profile", "boss"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), said, err)
+    };
+    let (ok, said, err) = cli(&["pause"]).await;
+    assert!(
+        ok && said.contains("Paused the next release"),
+        "{said}{err}"
+    );
+    let (ok, _, err) = cli(&["pause"]).await;
+    assert!(!ok && err.contains("already paused by boss"), "{err}");
+    let (ok, said, err) = cli(&["resume"]).await;
+    assert!(
+        ok && said.contains("Resumed the next release"),
+        "{said}{err}"
+    );
+    let (ok, _, err) = cli(&["resume"]).await;
+    assert!(!ok && err.contains("isn't paused"), "{err}");
+
+    let file = fixture.profile.dir.join("repo-lessons/app.json");
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    let break_it = || {
+        let mut store = read();
+        store["release_flow"]["paused"] = json!({
+            "by_hand": null, "check_again": null, "succeeded_by": null, "replaces": null,
+            "for_fix": {"stage": "trigger", "what": "the windows check failed",
+                "fixed_by": {"kind": "issue", "number": 12, "url": null},
+                "waits_for": "issue #12 to close", "since_ms": 5},
+            "repairs": 2, "failed_jobs_rerun": true, "tried": ["re-ran the failed jobs"]
+        });
+        std::fs::write(&file, store.to_string()).unwrap();
+    };
+    break_it();
+    let before = read();
+    let (ok, said, err) = cli(&["resume"]).await;
+    assert!(!ok && said.contains("windows check failed"), "{said}");
+    assert!(
+        err.contains("nothing changed") && err.contains("--yes"),
+        "{err}"
+    );
+    assert_eq!(read(), before);
+    let (ok, said, err) = cli(&["resume", "--yes"]).await;
+    assert!(ok && said.contains("must run again"), "{said}{err}");
+    let paused = read()["release_flow"]["paused"].clone();
+    assert!(paused["for_fix"].is_null(), "{paused}");
+    assert_eq!(paused["check_again"]["what"], "the windows check failed");
+
+    break_it();
+    let home = fixture.home.path().join("profiles");
+    let (agent, port, token) = ui_of(&home, "boss").await;
+    let call = |path, body| call_ui(port, Some(&token), "POST", path, body);
+    let (pause, resume) = (
+        "/api/repos/app/release/pause",
+        "/api/repos/app/release/resume",
+    );
+    for path in [pause, resume] {
+        let denied = call_ui(port, None, "POST", path, Value::Null).await;
+        assert_eq!(denied.status, 401);
+    }
+    let unknown = call("/api/repos/nope/release/pause", Value::Null).await;
+    assert_eq!(unknown.status, 404);
+    let off = call("/api/repos/web/release/pause", Value::Null).await;
+    assert_eq!(off.status, 409);
+    assert!(off.json()["error"].as_str().unwrap().contains("are off"));
+
+    let paused = call(pause, Value::Null).await;
+    assert_eq!(paused.status, 200, "{}", paused.body);
+    let card = paused.json()["release"].clone();
+    assert_eq!(card["status"], "paused_by_hand");
+    assert_eq!(card["paused_by_hand"]["from"], "the web API");
+    assert_eq!(card["paused_by_hand"]["by"], "boss");
+    assert_eq!(card["paused_for_fix"]["fixed_by"]["number"], 12);
+    assert_eq!(card["repairs"], 2);
+    let snapshot = call_ui(port, Some(&token), "GET", "/api/state", Value::Null).await;
+    assert_eq!(
+        snapshot.json()["releases"][0]["paused_by_hand"],
+        card["paused_by_hand"]
+    );
+
+    for body in [Value::Null, json!({}), json!({"confirm": "stale"})] {
+        let asked = call(resume, body).await;
+        assert_eq!(asked.status, 409, "{}", asked.body);
+        let asked = asked.json();
+        assert_eq!(asked["confirm"], card["resume_confirm"]);
+        assert_eq!(asked["error"], asked["confirm"]["text"]);
+        assert!(asked["error"].as_str().unwrap().contains("issue #12"));
+        assert!(read()["release_flow"]["paused"]["by_hand"].is_object());
+    }
+    let resumed = call(resume, json!({"confirm": card["resume_confirm"]["token"]})).await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    let resumed = resumed.json();
+    assert!(
+        resumed["message"]
+            .as_str()
+            .unwrap()
+            .contains("must run again")
+    );
+    let card = &resumed["release"];
+    assert!(card["paused_by_hand"].is_null() && card["paused_for_fix"].is_null());
+    assert_eq!(card["check_again"]["stage"], "trigger");
+    let again = call(resume, Value::Null).await;
+    assert_eq!(again.status, 409);
+    assert!(again.json().get("confirm").is_none());
     agent.shutdown().await;
 }
 

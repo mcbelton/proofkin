@@ -3337,6 +3337,11 @@ async fn start_inner(
             get(repo_settings::release_auto).put(repo_settings::change_release_auto),
         )
         .route("/api/repos/{name}/release", get(release_flow::get))
+        .route("/api/repos/{name}/release/pause", post(release_flow::pause))
+        .route(
+            "/api/repos/{name}/release/resume",
+            post(release_flow::resume),
+        )
         .route(
             "/api/tracker",
             get(tracker_state).put(link_tracker).delete(unlink_tracker),

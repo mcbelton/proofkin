@@ -846,6 +846,18 @@ follow-up's turns, but only if the label policy allows it
   *Ready* items are what **Plan it** and **Suggest next** work from, so other people's stay off
   the board until you add them by number. **Add existing issues** adds only what you chose
   ([Leftover step issues, board status and new issues](troubleshooting.md#leftover-step-issues-board-status-and-new-issues)).
+- **What a release does on GitHub, unasked**
+  ([#4743](https://github.com/mcbelton/proofkin/issues/4743)). While the owner has
+  [automatic releases](releases.md) on for a repository, the boss re-runs the failed jobs of a
+  release's check once. If they fail again, it uses the open `P0` issue of the same failure or
+  opens one, has GitHub merge the default branch into the bump's branch once the fix is in, and
+  leaves a release whose tag's workflow failed as a draft, with a note that names the version
+  that replaces it. It never moves or deletes a tag. The issue is in Proofkin's own words: the
+  version, the commit, tag or pull request, and the names of the failed workflows and jobs with
+  links to their runs, never a log. For a version that didn't work once deployed, it also gives
+  the reason in one line, with credentials, local paths and endpoint ids removed. Anyone can
+  open an issue or copy a marker, so the boss uses an open one only if it opened it, an app's
+  bot such as GitHub Actions did, or Fix main first took it. Each step is in the audit log.
 - **What the stand-in posts and shows is sanitized Teams HTML**
   ([#2825](https://github.com/mcbelton/proofkin/issues/2825)). A reply the stand-in posts, a
   written one or the template's (paragraphs and line breaks), and an answer the owner sends

@@ -80,7 +80,8 @@ pub(super) struct Merges {
     frozen_waiting: bool,
     /// A ready pull request is held while its repository's main is failing (#1879), or its
     /// merge is held and main may start or stop failing meanwhile (#4575): the plan then looks
-    /// every [`merge_queue::POLL`], to go on, or say so, once the issue closes or opens.
+    /// every [`merge_queue::POLL`], to go on, or say so, once the issue closes or opens. So it
+    /// does while a release's version bump holds one (#4743).
     main_waiting: bool,
     /// Whether every merge was held (#1125) as the plan last looked: the clock of a step whose
     /// pull request is ready then leaves that time out of its timeout (#2607).
@@ -150,6 +151,9 @@ struct Pull {
     /// While its ready pull request is held because its repository's main is failing (#1879):
     /// the open `P0` issue that says so.
     main_failing: Option<u64>,
+    /// While its ready pull request is held because a release of its repository merges its
+    /// version bump (#4743), and main isn't failing: why.
+    release_hold: Option<String>,
     /// While its ready pull request is in GitHub's merge queue, which its base branch's rules
     /// require (#2496): its card's words, and since when; set by the merge that added it.
     github_queue: GithubQueue,
@@ -820,6 +824,7 @@ impl Merges {
                     cleared: None,
                     owner_merge: None,
                     main_failing: None,
+                    release_hold: None,
                     github_queue: GithubQueue::default(),
                     github_shown: None,
                     threads: None,
@@ -1261,6 +1266,7 @@ impl Merges {
                     pull.main_failing = failing;
                     changed.push(step.id.clone());
                 }
+                pull.release_hold = None;
                 continue;
             }
             // Its merge waits for the plan's sign-offs that don't run after it (#1510).
@@ -1443,13 +1449,22 @@ impl Merges {
                 .as_ref()
                 .ok()
                 .and_then(|current| main_failing(current, ctx, plan, &step.id, &pull.sent, ready));
-            self.main_waiting |= failing.is_some();
-            if pull.main_failing != failing {
+            // Nor any while a release merges its version bump there, but the bump and a fix it
+            // may wait for (#4743).
+            let release = profile
+                .as_ref()
+                .ok()
+                .filter(|_| failing.is_none())
+                .and_then(|now| release_hold(now, ctx, plan, &step.id, &pull.sent, ready));
+            let held = failing.is_some() || release.is_some();
+            self.main_waiting |= held;
+            if pull.main_failing != failing || pull.release_hold != release {
                 pull.main_failing = failing;
+                pull.release_hold = release;
                 changed.push(step.id.clone());
             }
             let entry = queue_entry(agent, &pull.sent, ready, &self.queue.run, &step.id)
-                .map(|entry| entry.with_held(failing.is_some()));
+                .map(|entry| entry.with_held(held));
             if strict && (entry.is_some() || self.queue.contains(&step.id)) {
                 // A batch merged it, or left its merge to its owner (#1174).
                 if let Some(outcome) = self.queue.take_outcome(&step.id, &ready.head) {
@@ -1479,7 +1494,7 @@ impl Merges {
                 }) {
                     self.queue.join(entry);
                 }
-                if failing.is_some() {
+                if held {
                     continue;
                 }
                 if let Some(updating) = &mut queued.updating
@@ -1571,7 +1586,7 @@ impl Merges {
                     }
                 }
             }
-            if failing.is_some() {
+            if held {
                 continue;
             }
             // How long its folder's CI checks may run before they count as stuck (#1623).
@@ -1717,6 +1732,8 @@ impl Merges {
         // is failing, that it is held (#1879).
         let landing = pull.landing.clone().filter(|_| ready(progress).is_some());
         let failing = pull.main_failing.filter(|_| ready(progress).is_some());
+        let release = pull.release_hold.clone();
+        let release = release.filter(|_| ready(progress).is_some());
         let github = pull
             .github_shown
             .clone()
@@ -1731,6 +1748,7 @@ impl Merges {
             .map(merge_queue::broke_words);
         progress.merge_queue = failing
             .map(crate::fix_main::hold::held_words)
+            .or(release)
             .or_else(|| github.as_ref().map(|(words, _)| words.clone()))
             .or_else(|| pull.queued.as_ref().and_then(|q| q.shown.clone()))
             .or(broke)
@@ -2475,6 +2493,39 @@ impl ThroughHold {
         crate::fix_main::hold::holding_run(profile, slug, &fixes, self.run.as_deref())
             .filter(|issue| self.released != Some(*issue))
     }
+
+    /// Why a release of `slug` holds the merge of pull request `number`, which closes `closes`,
+    /// if it does (#4743, see [`crate::fix_main::hold::release_holding`]).
+    fn release(
+        &self,
+        profile: &Profile,
+        slug: &str,
+        number: u64,
+        closes: &[String],
+    ) -> Option<String> {
+        let fixes: Vec<String> = closes.iter().chain(&self.tracked).cloned().collect();
+        let run = self.run.as_deref();
+        crate::fix_main::hold::release_holding(profile, slug, Some(number), &fixes, run)
+    }
+}
+
+/// Why a release holds the merge of step `step`'s ready pull request `ready`, if it does (see
+/// [`ThroughHold::release`]).
+fn release_hold(
+    profile: &Profile,
+    ctx: &RunContext,
+    plan: &Plan,
+    step: &str,
+    sent: &SentStep,
+    ready: &ReadyPullRequest,
+) -> Option<String> {
+    let pull = PullRef {
+        number: ready.number,
+        url: ready.url.clone(),
+    };
+    let (_, slug) = pull.repository()?;
+    let through = ThroughHold::of(profile, ctx, plan, step);
+    through.release(profile, &slug, ready.number, closes(sent))
 }
 
 /// The open `P0` issue that holds the merge of step `step`'s ready pull request `ready` while
@@ -2695,12 +2746,10 @@ fn show_ready_note(pull: &mut Pull, progress: &mut Progress) {
     } else if boss_merges(&pull.sent) && !pull.signoffs.is_empty() {
         Some(signoffs_words(&pull.signoffs))
     } else {
-        pull.main_failing.map(|issue| {
-            format!(
-                "ready to merge; {}",
-                crate::fix_main::hold::held_words(issue)
-            )
-        })
+        let failing = pull.main_failing.map(crate::fix_main::hold::held_words);
+        failing
+            .or_else(|| pull.release_hold.clone())
+            .map(|why| format!("ready to merge; {why}"))
     };
     progress
         .text
@@ -3697,12 +3746,15 @@ impl MergeFor<'_> {
         }
     }
 
-    /// Whether its repository's main started failing while the boss checked it, so the plan
-    /// holds it (#1879, see [`main_failing`]).
+    /// Whether its repository's main started failing (#1879, see [`main_failing`]), or a release's
+    /// version bump started merging (#4743), while the boss checked it, so the plan holds it.
     fn held(&self) -> Result<bool> {
         let current = self.profile.reload()?;
-        let held = (self.through).held_by(&current, self.slug, &self.task.issues);
-        Ok(held.is_some())
+        let (through, issues) = (&self.through, &self.task.issues);
+        Ok(through.held_by(&current, self.slug, issues).is_some()
+            || through
+                .release(&current, self.slug, self.ready.number, issues)
+                .is_some())
     }
 
     /// Reads the review threads of pull request `id` right before its merge (#3363): one with a
@@ -4558,7 +4610,7 @@ impl UnattendedQueue {
     }
 
     /// Joins its repository's queue at the end, or keeps its place there and marks it seen;
-    /// `held` while its repository's main is failing (#1879).
+    /// `held` while its repository's main is failing (#1879) or a release's bump merges (#4743).
     fn join(&mut self, held: bool) {
         let entry = Entry::new(
             &self.host,
@@ -4802,6 +4854,7 @@ pub(super) async fn watch_without_peer(
         let shown_change = std::sync::Mutex::new(owner_change.clone());
         let line = repo_line(host, slug);
         let seen = line.merges();
+        let mut release = None;
         let checked = async {
             let current = profile.reload()?;
             // On the repository's host, with the account the boss merges with there (#1894).
@@ -4816,11 +4869,12 @@ pub(super) async fn watch_without_peer(
                 .await?;
             // Held while its repository's main is failing (#1879), unless it fixes it or was
             // released.
-            let failing = ThroughHold::of(&current, ctx, plan, &step.id).held_by(
-                &current,
-                slug,
-                &task.issues,
-            );
+            let through = ThroughHold::of(&current, ctx, plan, &step.id);
+            let failing = through.held_by(&current, slug, &task.issues);
+            // So is it while a release merges its version bump there (#4743).
+            release = through
+                .release(&current, slug, pr.number, &task.issues)
+                .filter(|_| failing.is_none());
             Ok::<_, anyhow::Error>((
                 creds,
                 state,
@@ -4907,8 +4961,8 @@ pub(super) async fn watch_without_peer(
                 keep_place = updating.is_some() || brief;
                 if keep_place && queue.joined {
                     // Held while its repository's main is failing, so those after it, such as
-                    // the fix, go on (#1879).
-                    queue.join(failing.is_some());
+                    // the fix, go on (#1879), or while a release's bump merges (#4743).
+                    queue.join(failing.is_some() || release.is_some());
                 }
                 waiting(why, Waiting::Github, None, false, None, place)
             }
@@ -4987,6 +5041,14 @@ pub(super) async fn watch_without_peer(
                         Some(issue),
                         None,
                     );
+                } else if let Some(why) = &release {
+                    if strict && queue.joined {
+                        queue.join(true);
+                        keep_place = true;
+                    }
+                    let place = Some(why.clone());
+                    let why = format!("ready to merge; {why}");
+                    waiting(why, Waiting::Merge, None, false, None, place);
                 } else if let Some(note) = sent.merge_attempts.get(&ready.head) {
                     waiting(
                         note.clone(),
@@ -5805,6 +5867,7 @@ mod tests {
                 unread_note: None,
                 cleared: None,
                 main_failing: None,
+                release_hold: None,
                 github_queue: GithubQueue::default(),
                 github_shown: None,
                 owner_merge: None,

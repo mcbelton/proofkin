@@ -105,7 +105,7 @@ use crate::plan::{NamedIssue, Plan, Priority};
 use crate::profile::Profile;
 
 pub(crate) mod evidence;
-mod github;
+pub(crate) mod github;
 pub mod hold;
 mod merged_fix;
 mod placing;
@@ -512,6 +512,32 @@ impl State {
             .map(|(number, _)| number)
     }
 
+    /// The plan that fixes issue `number` of `repo`: its own, or that of the issue it joined.
+    pub(crate) fn plan_for(&self, repo: &str, number: u64) -> Option<&PlanRef> {
+        let issues = &self.repos.get(&key(repo))?.issues;
+        let taken = issues.get(&number)?;
+        taken
+            .plan
+            .as_ref()
+            .or_else(|| issues.get(&taken.joined?)?.plan.as_ref())
+    }
+
+    /// Whether issue `number` of `repo` waits for the plan of the issue it joined: it gets a plan
+    /// of its own if it is still open once that one ends.
+    pub(crate) fn joins_another(&self, repo: &str, number: u64) -> bool {
+        let issues = self.repos.get(&key(repo));
+        issues
+            .and_then(|issues| issues.issues.get(&number))
+            .is_some_and(|taken| taken.plan.is_none() && taken.joined.is_some())
+    }
+
+    /// Whether this agent, or another of the owner, took issue `number` of `repo`.
+    pub(crate) fn took(&self, repo: &str, number: u64) -> bool {
+        self.repos.get(&key(repo)).is_some_and(|issues| {
+            issues.issues.contains_key(&number) || issues.others.contains_key(&number)
+        })
+    }
+
     /// Stops watching the issues taken, and forgets what the agents it left issues to found,
     /// with Fix main first off: they hold no merge and the Health card shows none, until a look
     /// with it on reads them again. True when that changed anything.
@@ -556,7 +582,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn has_label(labels: &[String], name: &str) -> bool {
+pub(crate) fn has_label(labels: &[String], name: &str) -> bool {
     labels.iter().any(|l| l.trim().eq_ignore_ascii_case(name))
 }
 
@@ -585,7 +611,7 @@ fn run_named(body: &str) -> Option<u64> {
 }
 
 /// The run of `repo` an issue's text names (`…/owner/name/actions/runs/123…`): the first.
-fn run_of_repo_named(body: &str, repo: &str) -> Option<u64> {
+pub(crate) fn run_of_repo_named(body: &str, repo: &str) -> Option<u64> {
     let body = body.to_ascii_lowercase();
     let at = body.find(&format!("/{}/actions/runs/", key(repo)))?;
     run_named(&body[at..])
@@ -1441,32 +1467,6 @@ impl Intake<'_> {
 }
 
 impl Github {
-    /// The attempt `run` of `repo`, as GitHub gives it at its latest attempt, failed on: its
-    /// first attempt that ended failing, none while none did. An attempt that ended cancelled
-    /// ended failing too when its issue says GitHub cancelled a job of that attempt after it ran
-    /// past its time limit (`cancelled`, #3120): main's runs don't cancel each other, but a
-    /// person may have cancelled another attempt.
-    async fn failed_attempt(
-        &self,
-        repo: &str,
-        run: &Run,
-        cancelled: &[Cancelled],
-    ) -> Result<Option<u32>> {
-        let timed_out = |attempt: u32| cancelled.iter().any(|c| c.of_attempt(attempt));
-        for attempt in 1..run.attempt {
-            if self
-                .attempt(repo, run.id, attempt)
-                .await?
-                .ended_failing(timed_out(attempt))
-            {
-                return Ok(Some(attempt));
-            }
-        }
-        Ok(run
-            .ended_failing(timed_out(run.attempt))
-            .then_some(run.attempt))
-    }
-
     /// [`Github::only_timed_out`] for the attempt run `run` of `repo` failed on, else its latest,
     /// as while the workflow that opened the issue still runs.
     async fn fails_only_timed_out(&self, repo: &str, run: u64, taken: &Taken) -> Result<bool> {
@@ -1481,7 +1481,7 @@ impl Intake<'_> {
     /// Re-runs the failed jobs of `run`, which failed on its latest attempt, for issue `number`,
     /// while this agent still holds it (see [`Intake::still_holds`]): its next attempt answers
     /// the triage once it ends, also when GitHub refuses the re-run because one that another
-    /// agent or a person started already runs. A definitive refusal ([`refused`]) answers it
+    /// agent or a person started already runs. A definitive refusal ([`Rerun::Refused`]) answers it
     /// now: a real break. Any other failure (a server error, a rate limit, a timeout, no
     /// connection) fails: the next look tries again, unless it finds the attempt GitHub started
     /// though its answer was lost.
@@ -1494,8 +1494,8 @@ impl Intake<'_> {
         if !self.still_holds(repo, number).await? {
             return Ok(None);
         }
-        match self.gh.rerun_failed(repo, run.id).await {
-            Ok(Rerun::Started) => {
+        match self.gh.rerun_once(repo, run).await? {
+            Rerun::Started => {
                 self.change(repo, number, |t| t.rerun = Some(run.attempt))?;
                 let tell = self
                     .taken(repo, number)
@@ -1511,24 +1511,17 @@ impl Intake<'_> {
                 );
                 Ok(None)
             }
-            Ok(Rerun::AlreadyRunning) => {
+            Rerun::AlreadyRunning => {
                 self.rerun_elsewhere(repo, number, run, run.attempt)?;
                 Ok(None)
             }
-            Err(e) if refused(&format!("{e:#}")) => Ok(Some((
+            Rerun::Refused(why) => Ok(Some((
                 Verdict::Real,
                 format!(
-                    "GitHub didn't re-run the failed jobs of [run {}]({}) ({}), so the boss takes \
-                     it as a real break",
-                    run.id,
-                    run.url,
-                    crate::runs::one_line(&format!("{e:#}"))
+                    "GitHub didn't re-run the failed jobs of [run {}]({}) ({why}), so the boss \
+                     takes it as a real break",
+                    run.id, run.url
                 ),
-            ))),
-            Err(e) => Err(e.context(format!(
-                "re-running the failed jobs of run {} (the next look tries again, unless that \
-                 attempt started)",
-                run.id
             ))),
         }
     }
@@ -2130,20 +2123,6 @@ fn rerun_answer(run: &Run) -> (Verdict, String) {
     (verdict, answer)
 }
 
-/// Whether `said`, why GitHub didn't re-run a run's failed jobs as the GitHub CLI reports it, is
-/// a definitive refusal: GitHub answered with an HTTP 4xx status ("… (HTTP 422)") other than a
-/// rate limit's or a timeout's, as for a missing permission or a run too old to re-run. A failed
-/// connection, a timeout, a server error (5xx) or a rate limit isn't one: the re-run may pass
-/// later, and GitHub may even have started it though its answer was lost.
-fn refused(said: &str) -> bool {
-    let status = said
-        .rsplit_once("(HTTP ")
-        .and_then(|(_, rest)| rest.get(..3)?.parse::<u16>().ok());
-    let limited = crate::github::secondary_rate_limit(said)
-        || said.to_ascii_lowercase().contains("rate limit");
-    !limited && status.is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 429))
-}
-
 /// What the boss says it will do with `taken`, as it takes it.
 fn will_do(taken: &Taken) -> String {
     let triage = |run: u64| {
@@ -2384,6 +2363,7 @@ fn diagnosis_unapplied(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::github::refused;
     use super::*;
 
     /// Issue #3120: a job counts as cancelled past GitHub's time limit only on a line saying so

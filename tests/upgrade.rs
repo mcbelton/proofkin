@@ -5750,6 +5750,40 @@ async fn upgrading_through_a_symlink_replaces_its_target_not_the_link() {
 }
 
 #[tokio::test]
+async fn a_version_that_failed_after_an_automatic_deploy_is_passed_over_with_the_reason() {
+    let (_dir, exe) = installed();
+    let profiles = tempfile::tempdir().unwrap();
+    let failed = |version: [u64; 3]| {
+        let why = "exit code: 1";
+        let failed =
+            serde_json::json!({"version": version, "kind": "start", "why": why, "at_ms": 1});
+        let deploys = serde_json::json!({ "failed": [failed] }).to_string();
+        fs::write(profiles.path().join(".deploys.json"), deploys).unwrap();
+    };
+    let github = GitHub::start(Release::default()).await;
+    let upgrade = || Upgrade {
+        profiles_root: Some(profiles.path()),
+        ..github.upgrade(&exe, "0.0.1")
+    };
+
+    failed([0, 0, 2]);
+    let said = upgrade().run(None, unexpected_try).await.unwrap();
+    assert!(said.contains("v0.0.2 isn't installed again"), "{said}");
+    assert!(said.contains("v0.0.2 didn't start: exit code: 1"), "{said}");
+    assert!(said.contains("stays 0.0.1; nothing changed"), "{said}");
+    let named = Some("0.0.2".parse().unwrap());
+    let error = upgrade().run(named, unexpected_try).await.unwrap_err();
+    assert!(error.to_string().contains("didn't start: exit code: 1"));
+    assert_eq!(github.paths(), [LATEST, NAMED], "nothing is downloaded");
+    assert_only_binary(&exe, OLD);
+
+    // Only that version: one after it installs.
+    failed([0, 0, 1]);
+    upgrade().run(None, read_fake_version).await.unwrap();
+    assert_only_binary(&exe, NEW);
+}
+
+#[tokio::test]
 async fn running_profiles_are_named_in_the_restart_notice() {
     let (_dir, exe) = installed();
     let profiles = tempfile::tempdir().unwrap();

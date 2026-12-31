@@ -2,22 +2,28 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use axum::Json;
 use axum::extract::{Path, State};
-use serde_json::json;
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::{ApiError, AppState, Shared, draft_plan, internal, plan_start, repo_skill};
+use super::{
+    ApiError, AppState, Shared, draft_plan, factory, internal, plan_start, repo_skill, sessions,
+};
 use crate::agent::WorkKind;
 use crate::github::{Repo, RepoStore};
 use crate::plan::ReleaseBump;
 use crate::plan_draft::Ask;
 use crate::repo_account::{Cli, github_for};
+use crate::repo_lessons::By;
 use crate::repo_lessons::release_auto::{Settings, check_repo};
 use crate::repo_lessons::release_flow::{self as flow, Boss, Progress};
 use crate::runs::RunRecord;
@@ -25,6 +31,10 @@ use crate::tracker::GhApi;
 use crate::upgrade::{self, Version, attestation};
 
 pub(super) const VIA: &str = "Automatic release";
+
+/// How often a version just deployed is asked whether its web UI answers, before it fails.
+const CHECKS: usize = 6;
+const CHECK_AGAIN: Duration = Duration::from_secs(10);
 
 pub(super) async fn get(
     State(s): State<AppState>,
@@ -35,10 +45,90 @@ pub(super) async fn get(
     flow::read(&profile, &repo).map(Json).map_err(internal)
 }
 
+/// The GitHub account that asked, else the profile, and from where: a page signs in with a
+/// session, and a script needn't.
+async fn person(
+    s: &AppState,
+    caller: Option<Extension<sessions::Caller>>,
+) -> Result<(By, &'static str), ApiError> {
+    let caller = caller.map(|Extension(caller)| caller);
+    let from = if caller.is_some() {
+        "the web UI"
+    } else {
+        "the web API"
+    };
+    let login = sessions::github_login_of(s, caller).await?;
+    let by = By {
+        name: login.unwrap_or_else(|| factory::owner(s)),
+        id: s.agent.id().to_string(),
+    };
+    Ok((by, from))
+}
+
+/// The card as it is now, or a 409 with why nothing changed. `confirm` in it is what the owner
+/// must confirm, and the token to send back.
+fn answered(s: &AppState, repo: &Repo, answer: flow::Answer) -> Result<Json<Value>, ApiError> {
+    let conflict = |body| Err((StatusCode::CONFLICT, Json(body)));
+    match answer {
+        flow::Answer::Done(message) => {
+            refresh(s);
+            let cards = flow::cards(&s.info.profile).map_err(internal)?;
+            let card = cards.into_iter().find(|card| card["folder"] == repo.name);
+            Ok(Json(json!({ "message": message, "release": card })))
+        }
+        flow::Answer::Refused(why) => conflict(json!({ "error": why })),
+        flow::Answer::Confirm(confirm) => {
+            conflict(json!({ "error": confirm.text, "confirm": confirm }))
+        }
+    }
+}
+
+pub(super) async fn pause(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    caller: Option<Extension<sessions::Caller>>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let repo = repo_skill::linked(&profile, &name)?;
+    let (by, from) = person(&s, caller).await?;
+    let answer = flow::pause(&profile, &repo, &by, from).map_err(internal)?;
+    answered(&s, &repo, answer)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Resume {
+    /// The token of the confirmation the owner agreed to.
+    #[serde(default)]
+    confirm: Option<String>,
+}
+
+pub(super) async fn resume(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    caller: Option<Extension<sessions::Caller>>,
+    body: Option<Json<Resume>>,
+) -> Result<Json<Value>, ApiError> {
+    let profile = s.profile_now();
+    let repo = repo_skill::linked(&profile, &name)?;
+    let (by, from) = person(&s, caller).await?;
+    let confirmed = body.and_then(|Json(body)| body.confirm);
+    let answer =
+        flow::resume(&profile, &repo, &by, from, confirmed.as_deref()).map_err(internal)?;
+    answered(&s, &repo, answer)
+}
+
 struct Hands(AppState);
 
 #[async_trait::async_trait]
 impl Boss for Hands {
+    fn me(&self) -> By {
+        By {
+            name: self.0.info.profile.name.clone(),
+            id: self.0.agent.id().to_string(),
+        }
+    }
+
     async fn upgrade_file(&self, name: &str, url: &str) -> Result<Vec<u8>> {
         upgrade::upgrade_file(name, url).await
     }
@@ -67,6 +157,36 @@ impl Boss for Hands {
             .agent
             .deploy_release(version, manifest, reserve)
             .await
+    }
+
+    async fn check(&self, repo: &Repo) -> Result<()> {
+        let profile = &self.0.info.profile;
+        let saved = || -> Result<()> {
+            let now = profile.reload()?;
+            now.trust()?;
+            now.shares()?;
+            flow::read(&now, repo)?;
+            Ok(())
+        };
+        saved().context("it can't read the profile's saved files")?;
+        // Only a container listens elsewhere, and there the image's next tag is the upgrade.
+        if self.0.listens_wide {
+            return Ok(());
+        }
+        let port = self.0.port.load(Ordering::Relaxed);
+        let mut answered = super::check_health(port).await;
+        for _ in 1..CHECKS {
+            if answered.is_ok() {
+                break;
+            }
+            tokio::time::sleep(CHECK_AGAIN).await;
+            answered = super::check_health(port).await;
+        }
+        answered
+    }
+
+    async fn go_back(&self, from: Version, to: Version) -> Result<()> {
+        self.0.agent.go_back(from, to).await
     }
 
     fn admit_draft(&self) -> Option<Box<dyn Send>> {
@@ -257,8 +377,9 @@ async fn look(s: &AppState, repo: &Repo) -> Result<()> {
         return Ok(());
     }
     let api = signed_in(&profile, repo).await;
-    flow::note_setup(&profile, repo, api.as_ref().err())?;
-    flow::tick(&profile, repo, &api?, &Hands(s.clone())).await
+    let hands = Hands(s.clone());
+    flow::note_setup(&profile, repo, &hands.me(), api.as_ref().err())?;
+    flow::tick(&profile, repo, &api?, &hands).await
 }
 
 /// How often to see which repositories are due for a look.
@@ -315,6 +436,14 @@ async fn look_once(weak: Weak<Shared>, repo: Repo) -> Duration {
     flow::next_look(&s.info.profile, &repo).unwrap_or(ROUND)
 }
 
+/// Tells what started this version, which a release may just have deployed, that it is up.
+fn note_started(s: &Shared) -> Result<()> {
+    let Ok(running) = s.agent.version().parse() else {
+        return Ok(());
+    };
+    upgrade::deploys::started(&s.info.profile, running)
+}
+
 pub(super) fn start(s: &AppState) {
     if s.info.profile.config.owner.is_some() {
         return;
@@ -324,6 +453,7 @@ pub(super) fn start(s: &AppState) {
     let agent = s.agent.clone();
     tokio::spawn(async move {
         let mut looks = Looks::default();
+        let mut started = false;
         let mut round = tokio::time::interval(ROUND);
         loop {
             tokio::select! {
@@ -334,6 +464,13 @@ pub(super) fn start(s: &AppState) {
                 () = looks.ended() => {}
                 _ = round.tick() => {
                     let Some(s) = weak.upgrade() else { return };
+                    // The first round can come before the web UI listens.
+                    if !started && s.port.load(Ordering::Relaxed) != 0 {
+                        match note_started(&s) {
+                            Ok(()) => started = true,
+                            Err(error) => eprintln!("Noting the deployed release: {error:#}"),
+                        }
+                    }
                     match RepoStore::load(&s.info.profile.repos_path()) {
                         Ok(linked) => {
                             looks.start(linked.repos, |repo| look_once(weak.clone(), repo));

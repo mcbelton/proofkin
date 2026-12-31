@@ -1150,8 +1150,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
         None => {
             let ended = run_agent(cli.run).await;
+            let watched = proofkin::upgrade::watch_restart().await;
             tokio::task::spawn_blocking(proofkin::gh_auth::finish_before_exit).await?;
-            return ended;
+            let ended = ended?;
+            watched?;
+            return Ok(ended);
         }
     }?;
     Ok(ExitCode::SUCCESS)

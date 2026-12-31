@@ -1867,17 +1867,28 @@ you. Turning the flow off stops polling and automatic sign-off, not a running pl
 To give up a bump, stop its plan or close its pull request, then turn the flow off and on
 once it is held.
 
+`proofkin release pause --repo shop --profile boss` pauses a release by hand before its
+tag, and `proofkin release resume` lets it go on. If the release is paused while a failure
+is being fixed, `resume` says what isn't fixed yet and asks first, or takes `--yes`. See
+[Pausing a release](releases.md#pausing-a-release).
+
+If a check fails on the bump's pull request, the boss re-runs its failed jobs once, then pauses
+the release while Fix main first fixes the default branch. While the bump is about to merge,
+the repository's other pull requests wait. See
+[When the bump's checks fail](releases.md#when-the-bumps-checks-fail).
+
 After the merge, the boss waits for the required GitHub Actions workflows on the
-**merge commit**. A failed workflow appears in **Needs you** with its name, commit
-and conclusion. The boss checks again but never requests a rerun. A missing run
+**merge commit**. If one fails, the boss repairs it the same way, then goes on with the
+default branch's newest commit that still has the version and passes every required check. See
+[The checks on the merge commit](releases.md#the-checks-on-the-merge-commit). A missing run
 waits up to 90 minutes, then holds the release; unreadable or empty branch requirements
 hold it until you fix access or choose workflows. Skipped and neutral checks pass branch
 protection, but not a workflow you named.
 
 When the release is **ready**, the boss refreshes `release notes` through the bump,
 including pull requests merged while the plan ran. It uses the same CI, UX and tag
-checks as `release publish` below, tagging the bump's merge commit even if the branch
-has moved on. It never moves or adopts an existing tag.
+checks as `release publish` below, tagging the bump's merge commit, or the one chosen after
+a fix, even if the branch has moved on. It never moves or adopts an existing tag.
 
 **Publish and verify.** The automatic flow expects Proofkin's release layout. It waits
 up to 90 minutes for the tag's workflows, including `release.yml`. It requires both
@@ -1885,15 +1896,24 @@ installers, the Windows, Linux and macOS builds, both Windows symbols archives a
 `ATTESTATIONS.jsonl`. Every asset must match `SHA256SUMS`. The boss publishes the
 notes, then checks that both Latest and the version-specific `--upgrade` lookup show
 that release. It downloads the manifest, attestations and archives without a token
-and checks the hashes and build provenance. A missing or failed check goes to
-**Needs you**. The tag stays. Fix the problem on GitHub, then turn automatic releases
-off and back on to resume from the checkpoint. A tag or release edit is made again only
-if GitHub shows that it never happened.
+and checks the hashes and build provenance. A missing or wrong asset, checksum or
+provenance goes to **Needs you**, and nothing repairs it by itself. The tag stays. Fix the
+problem on GitHub, then turn automatic releases off and back on to resume from the
+checkpoint. A tag or release edit is made again only if GitHub shows that it never happened.
+
+If the tag's workflow fails, the boss re-runs its failed jobs once, then has it fixed on the
+default branch. The fix goes out as the next patch version, and the unfinished release stays an
+unpublished draft whose note names that version. If that version's tag fails too, the release
+goes to **Needs you**. See
+[When the tag's workflow fails](releases.md#when-the-tags-workflow-fails).
 
 **Deploy.** Only a release build of the boss can upgrade itself, and only for the
 GitHub repository that built it. When idle it checks its upgrade pin and that its
 configured release source has the verified files, installs the exact version and restarts. The running boss must report
-that version before the release counts as deployed. If installation or restart fails,
+that version and pass its check before the release counts as deployed. If the version doesn't
+start or fails its check, the boss goes back to the last one that ran, doesn't install the
+failed one again and leaves the fix to a `P0` issue
+([more](releases.md#when-the-new-version-doesnt-work)). If the installation itself fails,
 finish it manually; the boss won't install twice. With `proofkin plans upgrade-peers on`,
 older peers that allow the boss to upgrade them follow it when idle, as described in
 [Automatic peer upgrades](plans.md). The release flow doesn't change those permissions.
@@ -1901,9 +1921,11 @@ older peers that allow the boss to upgrade them follow it when idle, as describe
 `GET /api/repos/{name}/release` returns the saved stage (`trigger`, `bump`, `merge`,
 `checks`, `ready`, `publish`, `verify`, `deploy`, `restart` or `deployed`),
 `entered_ms`, `version`, `plan`, `plan_id`, `run`, `pull_request`,
-`commit`, `hold` and `held_ms`, with `setup` while the boss can't sign in to GitHub,
-or `null` before setup. `GET /api/state` includes
-`releases` summaries for enabled repositories; `release-flows` events update them.
+`commit`, `hold` and `held_ms`, with `setup` while the boss can't sign in to GitHub and
+`paused` once the release was paused or repaired, or `null` before setup. `GET /api/state` includes
+`releases` summaries for enabled repositories, with
+[what each says about a pause](releases.md#pausing-from-the-web-api); `release-flows` events
+update them.
 A restart follows the saved plan, pull request, checks, tag or deployment without
 starting over. If a draft was interrupted before it was saved, the boss holds instead
 of asking the model again. Turn the flow off and back on to retry that draft.

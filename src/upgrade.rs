@@ -5,8 +5,9 @@ use std::fmt::{self, Display, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -20,6 +21,7 @@ use crate::gh_auth::GhCli;
 use crate::workiq::client::http_client_builder;
 
 pub mod attestation;
+pub mod deploys;
 
 const MAX_RELEASE: usize = 1024 * 1024;
 const MAX_ARCHIVE: usize = 256 * 1024 * 1024;
@@ -207,6 +209,17 @@ pub trait PeerUpdater: Send + Sync {
     /// ends, it leaves the installed binary as it was.
     async fn install(&self, version: Version) -> Result<Installed>;
 
+    /// Install `to`, the version that ran before `from`, again in place of `from`, which
+    /// doesn't work here, and prepare its restart as [`Self::install`] does.
+    async fn go_back(&self, _from: Version, _to: Version) -> Result<Installed> {
+        bail!("this updater does not go back to an earlier release")
+    }
+
+    /// The version line the installed binary prints now.
+    async fn installed(&self) -> Result<String> {
+        bail!("this updater does not read the installed release")
+    }
+
     /// How long an agent, which takes no tasks while it installs, gives [`Self::install`]
     /// before it drops it and goes on with the release it runs.
     fn install_limit(&self) -> Duration {
@@ -302,6 +315,23 @@ async fn token_from(gh: &GhCli) -> Option<String> {
     Some(token.into_string())
 }
 
+/// The new release was downloaded and checked, but doesn't run on this machine.
+#[derive(Debug)]
+pub struct DoesntRun(pub String);
+
+impl Display for DoesntRun {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let why = &self.0;
+        write!(
+            formatter,
+            "the new binary doesn't run here ({why}); nothing was changed"
+        )
+    }
+}
+
+impl std::error::Error for DoesntRun {}
+
+#[derive(Clone)]
 pub struct ReleaseUpdater {
     repo: &'static str,
     api_base: Url,
@@ -351,6 +381,32 @@ impl ReleaseUpdater {
         ReleaseSource::configured(config.release_source.as_deref())
     }
 
+    /// Starts the agent again once it has ended, holding the installation `lock` until then: no
+    /// other profile can replace this release between the swap and the spawn.
+    fn restart(&self, lock: Option<File>) -> Restart {
+        let updater = self.clone();
+        let service = crate::service::running_under_service();
+        Box::new(move || {
+            let _lock = lock;
+            if service {
+                // The normal shutdown path returns 75; the supervisor starts the new image.
+                return Ok(());
+            }
+            let child = updater.spawn()?;
+            *RESTARTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((updater, child));
+            Ok(())
+        })
+    }
+
+    fn spawn(&self) -> Result<Child> {
+        let mut child = None;
+        self.command.spawn_with(|command| {
+            child = Some(command.spawn()?);
+            Ok(())
+        })?;
+        child.context("the agent didn't start")
+    }
+
     fn upgrade<'a>(&'a self, source: Option<&'a ReleaseSource>) -> Upgrade<'a> {
         Upgrade {
             repo: self.repo,
@@ -367,6 +423,27 @@ impl ReleaseUpdater {
             allow_unattested: false,
         }
     }
+}
+
+/// The agent this process started in its place, without the sign-in service.
+static RESTARTED: Mutex<Option<(ReleaseUpdater, Child)>> = Mutex::new(None);
+
+/// Called once this process's agent has ended. When it started a release that the automatic
+/// releases are trying here (#4743), waits until that has started, and starts the version before
+/// it again if it doesn't.
+pub async fn watch_restart() -> Result<()> {
+    let restarted = RESTARTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    let Some((updater, child)) = restarted else {
+        return Ok(());
+    };
+    let start = || updater.spawn();
+    if let Some(said) = deploys::watch(&updater.profile, &updater, child, start).await? {
+        eprintln!("{said}");
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -388,23 +465,31 @@ impl PeerUpdater for ReleaseUpdater {
         if let Some(refusal) = image_refusal() {
             bail!("{refusal}");
         }
+        deploys::refuse(&self.profile, version)?;
         let source = self.source()?;
         let (note, lock) = self
             .upgrade(source.as_ref())
             .install(version, try_binary, try_binary)
             .await?;
-        let command = self.command.clone();
-        let service = crate::service::running_under_service();
-        let restart: Restart = Box::new(move || {
-            // No other profile can replace this release between the swap and the spawn.
-            let _lock = lock;
-            if service {
-                // The normal shutdown path returns 75; the supervisor starts the new image.
-                return Ok(());
-            }
-            command.spawn_with(|command| command.spawn().map(drop))
-        });
+        let restart = self.restart(lock);
         Ok(Installed { restart, note })
+    }
+
+    async fn go_back(&self, from: Version, to: Version) -> Result<Installed> {
+        if let Some(refusal) = image_refusal() {
+            bail!("{refusal}");
+        }
+        let source = self.source()?;
+        let from = from.to_string();
+        let mut upgrade = self.upgrade(source.as_ref());
+        upgrade.current_version = &from;
+        let (note, lock) = upgrade.install(to, try_binary, try_binary).await?;
+        let restart = self.restart(lock);
+        Ok(Installed { restart, note })
+    }
+
+    async fn installed(&self) -> Result<String> {
+        try_binary(&self.command.exe).await
     }
 }
 
@@ -651,6 +736,19 @@ impl Upgrade<'_> {
             });
         }
 
+        if let Some(root) = self.profiles_root
+            && let Some(failed) = deploys::failed_in(root, version)?
+        {
+            let why = failed.passed_over();
+            ensure!(requested.is_none(), "{why}; nothing was changed");
+            return Ok(Outcome {
+                result: format!("{why}. This proofkin stays {current}; nothing changed{note}"),
+                lock: None,
+                github_cli,
+                already: false,
+            });
+        }
+
         let (archive, _) = self.fetch(&http, &release, version).await?;
 
         let lock = match take_lock(&exe).await? {
@@ -674,7 +772,7 @@ impl Upgrade<'_> {
             Ok(())
         });
         if let Err(why) = result {
-            bail!("the new binary doesn't run here ({why:#}); nothing was changed");
+            return Err(DoesntRun(format!("{why:#}")).into());
         }
         staged.install(&exe)?;
 

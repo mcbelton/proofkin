@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-PAUSE-BY-HAND-4743",
+      "area": "evidence",
+      "claim": "The owner can pause and resume an automatic release by hand, from the command line and the web API, at any stage before its tag. While paused, the boss reads and starts nothing for it. A pause during a look keeps that look's work and starts no plan or tag. After the tag both are refused, with the reason. Each pause, resume and change of stage or status is in the audit log.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_release_pauses_and_resumes_by_hand_at_each_stage_before_its_tag",
+        "lib::repo_lessons::release_flow::a_release_past_its_tag_refuses_a_pause_and_a_resume_by_hand",
+        "lib::repo_lessons::release_flow::a_pause_during_a_look_keeps_its_work_and_starts_nothing_more",
+        "ui::a_release_pauses_and_resumes_from_the_web_api_and_the_cli_with_a_confirmation"
+      ]
+    },
+    {
+      "id": "RELEASE-PAUSE-FOR-FIX-4743",
+      "area": "evidence",
+      "claim": "A release that is paused while its failure is being fixed isn't in Needs you: its card says what failed, what fixes it, what it waits for and what was tried. A pause by hand is a separate fact: a fix that is in ends only the pause for the fix, and a resume by hand ends both. Resuming without the fix needs a confirmation of the exact failure; without it nothing changes, and with it the failed check is saved to run again and GitHub's earlier answer doesn't count.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_release_being_fixed_leaves_needs_you_and_its_card_says_what_it_waits_for",
+        "lib::repo_lessons::release_flow::a_fix_that_is_in_ends_only_its_own_pause",
+        "lib::repo_lessons::release_flow::an_unconfirmed_resume_changes_nothing_and_a_confirmed_one_ends_both_pauses"
+      ]
+    },
+    {
+      "id": "RELEASE-PAUSE-SAVED-4743",
+      "area": "evidence",
+      "claim": "A paused release stays paused across a restart and across turning automatic releases off and on. Giving up an abandoned release keeps its owner's pause, and a release that is being fixed isn't given up. A record saved before releases could pause loads as one that isn't paused.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_paused_release_stays_paused_across_a_restart_and_a_change_of_settings",
+        "lib::repo_lessons::release_flow::giving_up_a_release_keeps_its_owners_pause_but_never_one_being_fixed",
+        "lib::repo_lessons::release_flow::a_record_from_before_pauses_loads_and_goes_on"
+      ]
+    }
+  ]
+}

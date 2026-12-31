@@ -10,6 +10,9 @@
 //! triage removed its `P0`. Nor does an urgent one, a person's that names no failed run on the
 //! default branch.
 //!
+//! An automatic release holds the other merges too while its version bump merges
+//! ([`release_holding`]), but never the fix of an open issue: neither waits for the other.
+//!
 //! What the Health card and a plan's card show of it comes from here too ([`health`],
 //! [`issue_of_plan`]).
 
@@ -70,6 +73,44 @@ impl State {
             taken.verdict == Some(Verdict::Real) && plan.is_some_and(|plan| plan.run == run)
         })
     }
+
+    /// Whether a pull request of plan run `run`, whose Closes lines name `closes`, fixes an open
+    /// issue of `slug` that this agent, or another of the owner, took: a real one, or one a
+    /// release opened for its own failure.
+    fn fixes(&self, slug: &str, closes: &[String], run: Option<&str>) -> bool {
+        let left = self.repos.get(&key(slug)).into_iter();
+        let mut left = left.flat_map(|issues| issues.others.keys().copied());
+        let named = |number| closes.iter().any(|r| names(r, slug, number));
+        left.any(named)
+            || self.open_issues(slug).into_iter().any(|(number, _)| {
+                let plan = self.plan_for(slug, number);
+                named(number) || plan.is_some_and(|plan| run == Some(plan.run.as_str()))
+            })
+    }
+}
+
+/// Why an automatic release of `slug` holds the merge of pull request `number` of plan run `run`,
+/// whose Closes lines name `closes`, if it does: the release's version bump is about to merge
+/// (#4743). The bump itself isn't held, nor is a fix that a release may wait for.
+pub(crate) fn release_holding(
+    profile: &Profile,
+    slug: &str,
+    number: Option<u64>,
+    closes: &[String],
+    run: Option<&str>,
+) -> Option<String> {
+    let release = crate::repo_lessons::release_flow::merging(profile, slug).ok()??;
+    let bump = number == Some(release.pull) || (run.is_some() && run == release.run.as_deref());
+    let its_fix = release
+        .fixed_by
+        .is_some_and(|issue| closes.iter().any(|r| names(r, slug, issue)));
+    if bump || its_fix || State::load(profile).ok()?.fixes(slug, closes, run) {
+        return None;
+    }
+    Some(format!(
+        "held: release v{} is merging its version bump (#{})",
+        release.version, release.pull
+    ))
 }
 
 /// [`State::holds`] for `profile`'s boss: none while Fix main first is turned off. An agent on

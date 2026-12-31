@@ -968,26 +968,7 @@ impl GithubCredentials {
         if !full_commit_id(&ready.head) {
             bail!("the folder's agent didn't report a full head commit ID");
         }
-        let endpoint = format!("repos/{slug}/pulls/{}/update-branch", ready.number);
-        let body = serde_json::json!({ "expected_head_sha": ready.head });
-        match GhApi::new(self.clone())
-            .rest("PUT", &endpoint, Some(&body))
-            .await
-        {
-            Ok(_) => Ok(BranchUpdate::Updated),
-            Err(error) => {
-                let said = format!("{error:#}").to_ascii_lowercase();
-                if said.contains("merge conflict") {
-                    Ok(BranchUpdate::Conflict)
-                } else if said.contains("expected head sha") {
-                    Ok(BranchUpdate::HeadMoved)
-                } else if said.contains("head ref does not exist") {
-                    Ok(BranchUpdate::HeadGone)
-                } else {
-                    Err(error)
-                }
-            }
-        }
+        update_pull_branch(&GhApi::new(self.clone()), slug, ready.number, &ready.head).await
     }
 
     /// Asks GitHub to merge the pull request at its ready head, as the boss, only as the base
@@ -1410,6 +1391,32 @@ pub(crate) enum BranchUpdate {
     /// GitHub said the branch doesn't exist ("Head ref does not exist", #2805): as when the
     /// pull request was merged or closed, and its branch deleted, meanwhile.
     HeadGone,
+}
+
+/// Has GitHub merge the base branch into the branch of pull request `number` of `slug`, only
+/// while its head is still `head`. Any refusal other than a conflict, a moved head or a branch
+/// that is gone fails with GitHub's message.
+pub(crate) async fn update_pull_branch(
+    api: &dyn crate::release_publish::GitHub,
+    slug: &str,
+    number: u64,
+    head: &str,
+) -> Result<BranchUpdate> {
+    let endpoint = format!("repos/{slug}/pulls/{number}/update-branch");
+    let body = serde_json::json!({ "expected_head_sha": head });
+    let Err(error) = api.rest("PUT", &endpoint, Some(body)).await else {
+        return Ok(BranchUpdate::Updated);
+    };
+    let said = format!("{error:#}").to_ascii_lowercase();
+    if said.contains("merge conflict") {
+        Ok(BranchUpdate::Conflict)
+    } else if said.contains("expected head sha") {
+        Ok(BranchUpdate::HeadMoved)
+    } else if said.contains("head ref does not exist") {
+        Ok(BranchUpdate::HeadGone)
+    } else {
+        Err(error)
+    }
 }
 
 /// Whether a pull request is open, merged or closed without a merge (#2805).

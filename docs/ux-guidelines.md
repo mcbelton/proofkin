@@ -1323,6 +1323,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Release all merges; release the hold on a pull request | Merge-leading | Merges as soon as it's ready |
 | Approve or release a lessons pull request | Merge-leading | It merges |
 | Merge anyway | Merge-leading | Merges while main is failing |
+| Resume a release without its fix | Merge-leading | Opens on **Cancel**; the release goes on to its merge and tag once the failed check passes again |
 
 **Settings**
 

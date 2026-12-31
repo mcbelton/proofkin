@@ -97,15 +97,19 @@ impl Change {
             if settings.enabled
                 && (!old.enabled || old.trigger != settings.trigger)
                 && store.release_flow.as_ref().is_none_or(|s| {
-                    s.stage == super::release_flow::Stage::Trigger
-                        || (!old.enabled && (s.abandoned || (s.hold.is_some() && s.plan.is_none())))
+                    // Only its fix, or a confirmed resume, ends that pause.
+                    !s.waits_for_fix()
+                        && (s.stage == super::release_flow::Stage::Trigger
+                            || (!old.enabled
+                                && (s.abandoned || (s.hold.is_some() && s.plan.is_none()))))
                 })
             {
-                let next = super::release_flow::State::waiting_for_trigger();
+                let next = super::release_flow::State::replacing(store.release_flow.as_ref());
                 abandoned = store
                     .release_flow
                     .replace(next)
-                    .filter(|s| s.abandoned)
+                    // One the boss went back from has its tag and stays published.
+                    .filter(|s| s.abandoned && !s.published())
                     .and_then(|s| s.version);
             } else if settings.enabled
                 && !old.enabled

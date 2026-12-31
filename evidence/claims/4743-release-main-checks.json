@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "RELEASE-REPAIR-MAIN-CHECKS-4743",
+      "area": "evidence",
+      "claim": "When a required check fails on the merge commit of an automatic release's version bump, the boss re-runs its failed jobs once. If they pass, it tags that commit. If they fail again, it pauses the release for the fix of a P0 issue on main. A release its owner resumed before the fix, or whose fix changed no commit of main, goes on with that commit only once the failed check ran again and passed, and every other required check too. A restart while it is paused repeats no re-run or issue.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_flake_on_main_passes_on_its_one_re_run_and_the_merge_commit_is_tagged",
+        "lib::repo_lessons::release_flow::a_break_on_main_pauses_the_release_which_then_publishes_the_fixed_commit",
+        "lib::repo_lessons::release_flow::a_release_resumed_before_mains_fix_runs_the_failed_check_again_and_skips_none",
+        "lib::repo_lessons::release_flow::a_fix_that_changed_no_commit_of_main_runs_the_failed_check_again",
+        "lib::repo_lessons::release_flow::a_restart_while_main_is_fixed_repeats_nothing_and_keeps_the_chosen_commit"
+      ]
+    },
+    {
+      "id": "RELEASE-MAIN-COMMIT-4743",
+      "area": "evidence",
+      "claim": "Once main has the fix, the release goes on with main's newest commit that still has its version and passes every required check, and tags and publishes that one. It passes over a commit with another version, or with a required check that failed or is missing, and waits for one whose checks still run, whatever main gets meanwhile. The chosen commit is saved before it is used, so a restart keeps it. If no commit would do for 90 minutes, the release needs its owner, and still goes on with a later one that does. So does one that needs its owner because it had its two repairs or nothing plans the fix.",
+      "tests": [
+        "lib::repo_lessons::release_flow::a_break_on_main_pauses_the_release_which_then_publishes_the_fixed_commit",
+        "lib::repo_lessons::release_flow::a_newer_commit_with_another_version_is_passed_over",
+        "lib::repo_lessons::release_flow::a_newer_commit_whose_required_check_is_missing_or_failed_is_passed_over",
+        "lib::repo_lessons::release_flow::a_newer_commit_whose_checks_still_run_is_waited_for",
+        "lib::repo_lessons::release_flow::a_restart_while_main_is_fixed_repeats_nothing_and_keeps_the_chosen_commit",
+        "lib::repo_lessons::release_flow::a_release_that_finds_no_commit_for_ninety_minutes_asks_its_owner_and_goes_on_with_a_later_one",
+        "lib::repo_lessons::release_flow::a_release_that_needs_its_owner_at_mains_checks_goes_on_with_the_fix_they_put_on_main"
+      ]
+    }
+  ]
+}

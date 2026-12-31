@@ -131,7 +131,7 @@ mod boards;
 mod cache;
 mod cleanup;
 mod closed_work;
-mod comments;
+pub(crate) mod comments;
 mod continuations;
 mod filing;
 mod guard;
