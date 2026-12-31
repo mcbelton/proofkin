@@ -34,6 +34,8 @@ use crate::plan::{
 use crate::profile::{InstanceLock, Profile, name_ok};
 use crate::pulls::retry::{self, PullRepo, Receipt};
 use crate::pulls::{PullRequestAsk, PullTakeover};
+use crate::release_publish::Gate;
+use crate::repo_lessons::release_auto::owners_own;
 use crate::run_ledger::RunLedger;
 use crate::runs::{RunRecord, StepRecord, context_path};
 use crate::shares::ShareInfo;
@@ -790,6 +792,7 @@ impl ContinuedPull {
             // It takes over a pull request already open, whose description it doesn't change.
             supersedes: Vec::new(),
             lessons: None,
+            description: None,
         })
     }
 
@@ -966,6 +969,7 @@ fn signed_work(
             note: _,
             pull: _,
             built_on: _,
+            repo: _,
         } = states.get(&id)?
         else {
             return None;
@@ -2388,7 +2392,9 @@ pub(crate) fn ready_with(
         .filter(|problem| problem.code == Some(plan::WAITS_FOR_HOLDER))
         .filter_map(|problem| problem.step.clone())
         .collect();
-    let ready = resumed.plan.prepare(&kb, &skills)?;
+    let mut ready = resumed.plan.prepare(&kb, &skills)?;
+    // Its sign-offs are the owner's, as when the web UI resumes it.
+    ready.delegate_off |= is_release(&resumed.earlier);
     if let Some(automatic) = &mut automatic {
         // A step stopped on the member holding its branch goes back there: only that member can
         // open its pull request from that branch (#4013).
@@ -2429,6 +2435,36 @@ pub(crate) fn ready_with(
         carried,
         _hold: hold,
     })
+}
+
+/// Refuses a command to resume `run`, the bump of a protected repository's release, in a model's
+/// shell or a check (#4742): it goes on to open and merge the bump's pull request.
+pub fn check_shell(profile: &Profile, run: &RunRecord) -> Result<()> {
+    if bumps_protected(profile, run)? {
+        owners_own("resume a release of a protected repository")?;
+    }
+    Ok(())
+}
+
+/// Whether `run` is the bump of a protected repository's release.
+fn bumps_protected(profile: &Profile, run: &RunRecord) -> Result<bool> {
+    if !is_release(run) {
+        return Ok(false);
+    }
+    let repos = crate::github::RepoStore::load(&profile.repos_path())?;
+    for step in &run.steps {
+        if let Some(repo) = step.step.share.as_deref().and_then(|s| repos.get(s).ok())
+            && Gate::find(profile, &repo.host, &repo.slug)?.protects(&repo.slug)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the automatic release flow started `run`.
+fn is_release(run: &RunRecord) -> bool {
+    run.via.as_deref() == Some(crate::repo_lessons::release_flow::VIA)
 }
 
 impl Resumed {
@@ -2635,6 +2671,7 @@ impl ReadyResume {
                 Some(&resumed.earlier.id),
             ),
             owner_profile: Some(self.profile.clone()),
+            release: is_release(&resumed.earlier),
             ..RunContext::default()
         };
         if let Some(t) = &tracking {
@@ -2890,6 +2927,7 @@ mod tests {
                     note: None,
                     pull: None,
                     built_on: None,
+                    repo: None,
                 },
             ),
             ("ship".to_owned(), StepState::Waiting),
@@ -3166,6 +3204,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let stopped = StepState::failed(Some("w".into()), "w stopped".into());
         let skipped = StepState::Skipped {
@@ -3431,6 +3470,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let failed = StepState::failed(Some("w".into()), "broke".into());
         let skipped = StepState::Skipped {
@@ -3525,6 +3565,7 @@ mod tests {
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             // Older runs marked the model step done even though the boss had no work to send.
             let failed = StepState::failed(None, "step impl left no work to use".into());
@@ -3609,6 +3650,7 @@ review after impl @w:app apply=impl check it";
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             };
             (id.to_owned(), state)
         };
@@ -3632,6 +3674,7 @@ review after impl @w:app apply=impl check it";
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let missing = StepState::failed(None, "step docs left no patch to apply".into());
         let states = BTreeMap::from([
@@ -3658,6 +3701,7 @@ review after impl @w:app apply=impl check it";
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let failed = StepState::failed(Some("w3".into()), "broke".into());
         saved(
@@ -3850,6 +3894,7 @@ review after impl @w:app apply=impl check it";
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let timed_out = TimedOut {
             timeout: 900,
@@ -4213,6 +4258,7 @@ review after impl @w:app apply=impl check it";
                 note: None,
                 pull: None,
                 built_on: None,
+                repo: None,
             }
         };
         let failed = StepState::failed(None, "worker holds the branch from step review".into());
@@ -4272,6 +4318,7 @@ review after impl @w:app apply=impl check it";
                 note: None,
                 pull: None,
                 built_on: Some(from),
+                repo: None,
             }
         };
         let core_from = BTreeMap::from([("core".to_owned(), crate::evidence::sha256_hex(b"C"))]);
@@ -4295,6 +4342,44 @@ review after impl @w:app apply=impl check it";
         let kept = serde_json::to_string(&resumed.resuming()).unwrap();
         let kept: Resuming = serde_json::from_str(&kept).unwrap();
         assert_eq!(kept.redo["docs"].built_on.as_ref(), Some(&core_from));
+    }
+
+    /// #4742: a run that resumes a protected release's bump, or resumes such a run, still opens
+    /// its pull request only while the owner allows the release, and no model answers its
+    /// sign-offs. Any other run isn't asked.
+    #[tokio::test]
+    async fn a_resumed_releases_bump_still_opens_only_while_its_owner_allows_it() {
+        use crate::plan::testing::{
+            BUMP_EMPTY, BUMP_REFUSED, BUMPER, boss_with, stopped_bump, why_not_shipped,
+        };
+        use crate::repo_lessons::release_flow::VIA;
+        use crate::repo_lessons::release_flow::tests::{protected_bump, turn_off};
+
+        let (_root, profile, repo) = protected_bump().await;
+        let agent = boss_with(BUMPER).await;
+        let (runs, boss) = (profile.runs_dir(), agent.id().to_string());
+        for (via, off, expected) in [
+            (Some(VIA), false, BUMP_EMPTY),
+            (Some(VIA), true, BUMP_REFUSED),
+            (None, true, BUMP_EMPTY),
+        ] {
+            if via.is_some() && off {
+                turn_off(&profile, &repo);
+            }
+            stopped_bump(&runs, &boss, via);
+            let mut id = "run-1".to_owned();
+            for _ in 0..2 {
+                let ready = start(&agent, &profile, &id, &Ask::default()).unwrap();
+                assert_eq!(ready.ready.delegate_off, via.is_some());
+                let protected = bumps_protected(&profile, &ready.resumed.earlier).unwrap();
+                assert_eq!(protected, via.is_some(), "a model's shell can't resume it");
+                let run = ready.run(&agent, |_, _| {}).await.unwrap();
+                let why = why_not_shipped(&run);
+                assert!(why.contains(expected), "{via:?} {off} {id}: {why}");
+                id = run.id;
+            }
+        }
+        agent.shutdown().await;
     }
 
     /// The most bytes [`ReadyResume::run`]'s future may take (#4474). Pull request #4446 measured

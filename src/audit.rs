@@ -2049,6 +2049,22 @@ impl AuditLog {
         Self::read_as(path, limit)
     }
 
+    /// The last task entry about the text whose SHA-256 is `sha256`.
+    pub(crate) fn last_about(path: &Path, sha256: &str) -> std::io::Result<Option<AuditEntry>> {
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(std::io::BufReader::new(file)
+            .lines()
+            .map_while(Result::ok)
+            .filter(|line| line.contains(sha256))
+            .filter_map(|line| serde_json::from_str::<AuditEntry>(&line).ok())
+            .filter(|entry| entry.prompt_sha256 == sha256)
+            .last())
+    }
+
     pub fn read_records(path: &Path, limit: usize) -> std::io::Result<Vec<AuditRecord>> {
         Self::read_as(path, limit)
     }

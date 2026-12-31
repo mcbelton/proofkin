@@ -1336,6 +1336,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let skipped = StepState::Skipped {
             reason: "not needed".into(),
@@ -1451,6 +1452,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let mut old = Schedule::new("smoke", "every 1h", "check @worker Check", "").unwrap();
         let ran_unix = old.created_unix;

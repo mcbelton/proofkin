@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "PR-DESCRIPTION-TEMPLATE-DEFAULT-BRANCH-4643",
+      "area": "pull-requests",
+      "claim": "A pull request step reads the repository's template, on GitHub and on Azure Repos, from the default branch its host names now, whatever branch the pull request goes into. When that branch can't be found, no template is used and the step's record says so (issue #4643).",
+      "tests": [
+        "lib::pulls::body::templates_are_the_default_branchs_whatever_branch_a_pull_request_goes_into"
+      ]
+    },
+    {
+      "id": "PR-DESCRIPTION-TEMPLATE-LEVELS-4643",
+      "area": "pull-requests",
+      "claim": "On Azure Repos, a branch with no template of its own gets that of the nearest level above it that has one, such as release/october's before release's for release/october/week1 (issue #4643).",
+      "tests": [
+        "lib::pulls::body::azure_repos_reads_its_target_branchs_template_before_the_default_one"
+      ]
+    },
+    {
+      "id": "INBOX-FOLLOW-THROUGH-OWN-PART-4643",
+      "area": "inbox",
+      "claim": "A follow-through finds its plan's pull request by the run Proofkin's own part of a description names, on GitHub and on Azure Repos: another plan's pull request whose description names that run before that part isn't taken for it, also when Azure DevOps lists only the start of the description (issue #4643).",
+      "tests": [
+        "lib::inbox::actions::following_through::a_plan_for_an_issue_is_followed_through_until_its_pull_request_merges",
+        "lib::inbox::actions::following_through::a_plan_for_a_work_item_gives_up_at_its_time_bound_with_a_note_on_it"
+      ]
+    }
+  ]
+}

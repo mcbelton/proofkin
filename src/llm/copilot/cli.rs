@@ -7,7 +7,7 @@ use std::process::Stdio;
 use copilot_sdk::{ClientMode, ClientOptions, RuntimeConnection, SpawnedProcessOptions};
 
 use super::*;
-use crate::profile::INHERITED_CREDENTIAL_VARS;
+use crate::profile::{INHERITED_CREDENTIAL_VARS, MODEL_SHELL_VAR};
 
 /// Why there is no Copilot CLI to start.
 const NO_CLI: &str = "Copilot CLI not found; install it or set COPILOT_CLI_PATH";
@@ -409,11 +409,13 @@ pub(super) fn client_options(
         .copied()
         .filter(|var| !env.iter().any(|(set, _)| set == var))
         .collect();
+    let mut env = env.to_vec();
+    env.push((MODEL_SHELL_VAR.to_owned(), "1".into()));
     // SDK 2 replaces the whole environment and applies the removals afterward.
     let process = SpawnedProcessOptions::new()
         .with_program(program.to_path_buf())
         .with_env_remove(remove)
-        .with_env(env_with_overrides(std::env::vars_os(), env));
+        .with_env(env_with_overrides(std::env::vars_os(), &env));
     ClientOptions::new(ClientMode::CodingAgent)
         .with_runtime(RuntimeConnection::SpawnedStdio(process))
         .with_github(|github| {
@@ -890,6 +892,10 @@ mod tests {
         assert!(
             values("COPILOT_HOME").eq([OsStr::new("home")]),
             "the CLI gets only the agent's COPILOT_HOME"
+        );
+        assert!(
+            values(MODEL_SHELL_VAR).eq([OsStr::new("1")]),
+            "the commands a model runs are known as its own"
         );
         // The credential variables this process has never reach it; the ones set for it do.
         let removed = |var: &str| process.env_remove.iter().any(|removed| removed == var);

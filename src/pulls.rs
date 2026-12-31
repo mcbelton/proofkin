@@ -38,8 +38,10 @@ use retry::PullRef;
 use reviews::DeclineAnswer;
 
 pub mod approvals;
+pub mod body;
 pub(crate) mod ci;
 pub(crate) mod claims;
+mod closing;
 mod copilot;
 pub(crate) mod maintenance;
 pub mod merge_rules;
@@ -266,6 +268,12 @@ pub struct PullRequestAsk {
     /// own peers at [`LESSONS_REPAIR_SINCE`] or later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lessons: Option<Box<LessonsRepair>>,
+    /// The description the plan's last model step wrote (#4643), as its result has it (see
+    /// [`body::section`]): the pull request's starts with it, redacted and filtered by the agent
+    /// that opens it, else with the repository's template. Agents before [`DESCRIPTION_SINCE`]
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// A lessons pull request the boss asks its owner's own peer to repair (#2816): the step
@@ -411,6 +419,10 @@ pub const WORK_ITEM_SINCE: &str = "0.56.12";
 /// The first release whose pull request steps name the pull requests their plan supersedes
 /// ([`PullRequestAsk::supersedes`]).
 pub const SUPERSEDES_SINCE: &str = "0.56.19";
+
+/// The first release whose pull request steps start the description with the one their plan
+/// wrote, else with the repository's template ([`PullRequestAsk::description`]).
+pub const DESCRIPTION_SINCE: &str = "0.56.46";
 
 /// The first release that takes over an owner's round with what a try of it changed
 /// ([`MovedRound::pending`] with [`MovedRound::patch`], #4476): older ones drop the changes.
@@ -885,6 +897,9 @@ pub struct Opened {
     pub existed: bool,
     /// It carries the commit's signed proof.
     pub proof: bool,
+    /// What the step's record says of the description it was opened with, such as why no
+    /// template was used.
+    pub description_note: Option<String>,
 }
 
 /// The CI check results for the head of a merged pull request: GitHub's checks, or on Azure
@@ -1381,6 +1396,8 @@ pub struct Status {
     /// On Azure Repos, what each blocking branch policy that holds the merge still needs
     /// (#2496): the step names them rather than "Azure DevOps' branch policies to pass".
     pub policies_unmet: Vec<merge_rules::UnmetPolicy>,
+    /// The description the pull request has (#4643); none when its host didn't say.
+    pub description: Option<body::Current>,
 }
 
 impl Status {
@@ -1909,6 +1926,17 @@ pub trait PullRequests: Send + Sync {
     /// State and mergeability of pull request `number` of folder `share`'s repository.
     async fn status(&self, share: &str, number: u64) -> Result<Status>;
 
+    /// Fills in `head` in Proofkin's part of the description of pull request `number`, as it is
+    /// on the pull request now (#4643, see [`body::Current::update`]).
+    async fn update_description(
+        &self,
+        _share: &str,
+        _number: u64,
+        _head: &body::HeadChecks,
+    ) -> Result<body::Update> {
+        Ok(body::Update::Same)
+    }
+
     /// Confirms the merged pull request's head and reads its checks, passing or not: on Azure
     /// Repos, its Azure Pipelines builds.
     async fn merged_evidence(
@@ -2240,6 +2268,12 @@ pub trait PullRequests: Send + Sync {
     #[doc(hidden)]
     fn maintenance_check_timeout(&self) -> Duration {
         crate::evidence::CHECK_TIMEOUT
+    }
+
+    /// How long the model of a round's try may run ([`maintenance::ROUND_MODEL_LIMIT`], #4664).
+    #[doc(hidden)]
+    fn maintenance_model_limit(&self) -> Duration {
+        maintenance::ROUND_MODEL_LIMIT
     }
 }
 
@@ -2759,6 +2793,10 @@ impl PullRequests for ProfilePulls {
             }
             _ => false,
         };
+        let host = body::Host::Github;
+        let mut opening = body::opening(host, &repo, ask, &asked, &creds).await;
+        let body = opening.describe(body, host);
+        opening.keep_note(&creds, &repo, ask).await;
         let url = creds
             .create_pr_with_draft(&repo, &ask.branch, &ask.title, &body, ask.draft)
             .await?;
@@ -2770,6 +2808,7 @@ impl PullRequests for ProfilePulls {
             state: "OPEN".into(),
             existed: false,
             proof,
+            description_note: opening.note,
         };
         Ok((opened, head.is_some()))
     }
@@ -2842,6 +2881,10 @@ impl PullRequests for ProfilePulls {
             merge_state: merge_state.map(str::to_owned),
             is_draft: draft == Some(true),
             ci_started: ci_started(pr),
+            description: pr["body"].as_str().map(|text| body::Current {
+                host: body::Host::Github,
+                text: text.to_owned(),
+            }),
             ..Default::default()
         };
         status.read_checks(checks, jobs.as_ref(), head_commit);
@@ -2851,6 +2894,19 @@ impl PullRequests for ProfilePulls {
             && !status.checks_pending_or_failed
             && reply.errors.is_empty();
         Ok(status)
+    }
+
+    async fn update_description(
+        &self,
+        share: &str,
+        number: u64,
+        head: &body::HeadChecks,
+    ) -> Result<body::Update> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.update_description(number, head).await;
+        }
+        let (repo, creds) = self.linked(share).await?;
+        creds.update_description(&repo.slug, number, head).await
     }
 
     async fn merged_evidence(
@@ -3393,6 +3449,21 @@ pub(crate) struct ChangedFile {
     pub(crate) patch: Option<String>,
 }
 
+/// Whether the next write of a batch branch may still be made: why not, as an error.
+pub(crate) type MayWrite<'a> = dyn Fn() -> Result<()> + Send + Sync + 'a;
+
+/// The write that [`MergeHost::merge`] is about to make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeWrite {
+    Merge,
+    /// Into the merge queue of GitHub, which merges it later on its own.
+    Queue,
+}
+
+/// Whether a merge may still make its write, asked right before it, after all its reads: why
+/// not, as an error.
+pub(crate) type MayMerge<'a> = dyn Fn(MergeWrite) -> Result<()> + Send + Sync + 'a;
+
 /// Where the boss merges a pull request step's pull request for its owner (see
 /// [`merge_host`]): GitHub through gh with the account the owner connected the repository to,
 /// else their GitHub account, or Azure Repos through az with the account the owner connected
@@ -3466,14 +3537,16 @@ pub(crate) trait MergeHost: Send + Sync {
 
     /// Merges `ready` (ID `id`) at its ready head, or adds it to its base branch's merge queue,
     /// as the base branch's rules allow (#2496). A refusal, or no answer, is a
-    /// [`crate::github::MergeRefusal`]. It asks `still_may` right before it does, after all it
-    /// reads first (#4620).
+    /// [`crate::github::MergeRefusal`]. It asks `still_may`, then `may`, right before it does,
+    /// after all it reads first: [`crate::github::MergeStart::Kept`] when the first says no
+    /// (#4620), and the second's error when it refuses.
     async fn merge(
         &self,
         slug: &str,
         id: &str,
         ready: &ReadyPullRequest,
         still_may: crate::github::StillMay<'_>,
+        may: &MayMerge<'_>,
     ) -> Result<crate::github::MergeStart>;
 
     /// Where `ready`, which [`Self::merge`] added to its base branch's merge queue, is now.
@@ -3616,13 +3689,15 @@ pub(crate) trait MergeHost: Send + Sync {
 
     /// Builds batch branch `branch` of repository `slug`: from `base_head`, with each of
     /// `heads` (pull request numbers and heads, in order) merged in with a merge commit. A
-    /// branch of that name left from before goes first.
+    /// branch of that name left from before goes first. It asks `may_write` right before each
+    /// write, and stops at the first one that refuses.
     async fn build_batch(
         &self,
         slug: &str,
         branch: &str,
         base_head: &str,
         heads: &[(u64, &str)],
+        may_write: &MayWrite<'_>,
     ) -> Result<BatchBuild>;
 
     /// Starts CI on `head`, the head of batch branch `branch` of repository `slug`, built on
@@ -3709,8 +3784,9 @@ impl MergeHost for GithubCredentials {
         id: &str,
         ready: &ReadyPullRequest,
         still_may: crate::github::StillMay<'_>,
+        may: &MayMerge<'_>,
     ) -> Result<crate::github::MergeStart> {
-        self.merge_plan_pull(slug, id, ready, still_may).await
+        self.merge_plan_pull(slug, id, ready, still_may, may).await
     }
 
     async fn merge_queue_state(
@@ -3852,8 +3928,9 @@ impl MergeHost for GithubCredentials {
         branch: &str,
         base_head: &str,
         heads: &[(u64, &str)],
+        may_write: &MayWrite<'_>,
     ) -> Result<BatchBuild> {
-        GithubCredentials::build_batch(self, slug, branch, base_head, heads).await
+        GithubCredentials::build_batch(self, slug, branch, base_head, heads, may_write).await
     }
 
     /// The branch's push starts the workflows that run on pushes to batch branches.
@@ -3962,6 +4039,7 @@ async fn opened_from(api: &dyn Api, repo: &Repo, ask: &PullRequestAsk) -> Result
                 state: pr["state"].as_str()?.to_owned(),
                 existed: true,
                 proof: false,
+                description_note: None,
             })
         }))
 }
@@ -4025,6 +4103,7 @@ mod tests {
             work_item: None,
             supersedes: Vec::new(),
             lessons: None,
+            description: None,
             reviewers: ["carol", "Carol", "bad login", "-x", "dave"]
                 .iter()
                 .map(|s| s.to_string())

@@ -93,6 +93,7 @@ pub use proposals::{
 };
 pub(crate) use proposals::{
     audit as audit_repo, decline_compaction, scheduled, tend_named, tend_scheduled,
+    try_audit as try_audit_repo,
 };
 pub(crate) use repair::request as repair_request;
 pub use repair::{
@@ -1060,7 +1061,7 @@ impl Github for Account {
         let base = self.creds.plan_pull_base(&repo.slug, pull.number).await?;
         let ready = ready_at(repo, pull, head, base.commit);
         self.creds
-            .merge_plan_pull(&repo.slug, id, &ready, still_may)
+            .merge_plan_pull(&repo.slug, id, &ready, still_may, &|_| Ok(()))
             .await
     }
 
@@ -2163,6 +2164,9 @@ struct Store {
     deps: bool,
     #[serde(skip_serializing_if = "release_auto::Settings::is_default")]
     release_auto: release_auto::Settings,
+    /// Its owner let the boss release it although it is protected (#4742).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release_permission: Option<release_auto::Permission>,
     #[serde(skip_serializing_if = "Option::is_none")]
     release_flow: Option<release_flow::State>,
     /// The lessons waiting for a lessons pull request, oldest first.
@@ -3118,6 +3122,7 @@ pub(crate) mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     }
 

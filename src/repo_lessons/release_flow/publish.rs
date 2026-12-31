@@ -113,6 +113,41 @@ fn assets(release: &Value) -> Result<BTreeMap<String, u64>> {
 }
 
 impl State {
+    /// What of the release was already done, for a release that stops.
+    pub(super) fn done(&self) -> String {
+        let mut done = Vec::new();
+        if let Some(plan) = self.plan_id {
+            done.push(format!("Plan {plan} was started for the version bump"));
+        }
+        if let Some(pull) = &self.pull_request {
+            done.push(format!("pull request #{} was opened", pull.number));
+        }
+        if let Some(commit) = &self.commit {
+            done.push(format!(
+                "it merged as commit {}",
+                release_publish::short(commit)
+            ));
+        }
+        if let Some(publication) = &self.publication {
+            let tag = &publication.prepared.tag;
+            done.push(if publication.tagged {
+                format!("tag {tag} was made")
+            } else {
+                format!("tag {tag} isn't confirmed on GitHub")
+            });
+            if publication.checked.as_ref().is_some_and(|c| c.edited) {
+                done.push("the release was published".into());
+            }
+        }
+        if self.stage == Stage::Restart {
+            done.push("its upgrade was started".into());
+        }
+        if done.is_empty() {
+            return "Nothing was done yet".into();
+        }
+        format!("Already done: {}", done.join("; "))
+    }
+
     fn wanted(&self) -> Result<Version> {
         self.version
             .as_deref()
@@ -123,12 +158,13 @@ impl State {
     pub(super) async fn tag(
         &mut self,
         api: &impl GitHub,
+        gate: &Gate<'_>,
         repo: &Repo,
         reserve: impl FnOnce(&State) -> Result<()>,
     ) -> Result<()> {
         // GitHub may have been slow to show a tag that an earlier try made.
         if let Some(saved) = &mut self.publication
-            && saved.prepared.confirmed(api).await.is_ok()
+            && saved.prepared.confirmed(api, gate).await.is_ok()
         {
             saved.tagged = true;
             self.enter(Stage::Publish);
@@ -192,7 +228,8 @@ impl State {
             wait: WAIT,
             poll: release_publish::POLL,
         };
-        let prepared = release_publish::prepare(api, &repo.slug, &request, Some(branch)).await?;
+        let prepared =
+            release_publish::prepare(api, gate, &repo.slug, &request, Some(branch)).await?;
         self.publication = Some(Publication {
             prepared: prepared.clone(),
             notes: request.notes,
@@ -201,7 +238,7 @@ impl State {
         });
         self.enter(Stage::Publish);
         reserve(self)?;
-        prepared.push(api).await?;
+        prepared.push(api, gate).await?;
         if let Some(publication) = &mut self.publication {
             publication.tagged = true;
         }
@@ -211,15 +248,16 @@ impl State {
     pub(super) async fn publish(
         &mut self,
         api: &dyn GitHub,
+        gate: &Gate<'_>,
         reserve: impl FnOnce(&State) -> Result<()>,
     ) -> Result<()> {
         let publication = self.publication.as_mut().context("missing saved tag")?;
-        if !publication.tagged && publication.prepared.absent(api).await? {
+        if !publication.tagged && publication.prepared.absent(api, gate).await? {
             // The tag was never made. Check the commit again before another try.
             self.enter(Stage::Checks);
             return Ok(());
         }
-        let tagged = publication.prepared.confirmed(api).await?;
+        let tagged = publication.prepared.confirmed(api, gate).await?;
         publication.tagged = true;
         let elapsed = || Duration::from_millis(now_ms().saturating_sub(self.entered_ms));
         if !tagged
@@ -247,7 +285,7 @@ impl State {
             edited: false,
         });
         let prepared = publication.prepared.clone();
-        let tagged = prepared.confirmed(api).await?;
+        let tagged = prepared.confirmed(api, gate).await?;
         self.enter(Stage::Verify);
         reserve(self)?;
         let publication = self.publication.as_ref().context("missing saved tag")?;
@@ -260,7 +298,12 @@ impl State {
         Ok(())
     }
 
-    pub(super) async fn verify(&mut self, api: &dyn GitHub, boss: &dyn Boss) -> Result<()> {
+    pub(super) async fn verify(
+        &mut self,
+        api: &dyn GitHub,
+        gate: &Gate<'_>,
+        boss: &dyn Boss,
+    ) -> Result<()> {
         let wanted = self.wanted()?;
         let publication = self.publication.as_mut().context("missing saved tag")?;
         let (prepared, notes) = (&publication.prepared, &publication.notes);
@@ -268,7 +311,7 @@ impl State {
             .checked
             .as_mut()
             .context("missing checked assets")?;
-        let tagged = prepared.confirmed(api).await?;
+        let tagged = prepared.confirmed(api, gate).await?;
         let repo = &prepared.repo;
         let tag = &prepared.tag;
         if !checked.edited

@@ -104,6 +104,10 @@ pub struct Entry {
     /// merges it in a batch. None is an entry of an older release, which takes its turn alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<MergeAsk>,
+    /// The folder of the automatic release whose version it bumps (#4742): the boss merges it
+    /// only while its owner lets it release that folder's repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 
 impl Entry {
@@ -124,6 +128,7 @@ impl Entry {
             held: false,
             waits: None,
             asks: Some(MergeAsk::default()),
+            release: None,
         }
     }
 
@@ -143,6 +148,12 @@ impl Entry {
     /// The entry, with what its plan says about who merges it (see [`Entry::asks`]).
     pub fn with_asks(mut self, asks: MergeAsk) -> Self {
         self.asks = Some(asks);
+        self
+    }
+
+    /// The entry of the version bump of `folder`'s automatic release (see [`Entry::release`]).
+    pub fn with_release(mut self, folder: &str) -> Self {
+        self.release = Some(folder.to_owned());
         self
     }
 
@@ -180,6 +191,7 @@ impl Entry {
             head: self.head.clone().unwrap_or_default(),
             branch: self.branch.clone().unwrap_or_default(),
             asks: self.asks.clone(),
+            release: self.release.clone(),
         }
     }
 }
@@ -196,6 +208,9 @@ pub struct Member {
     /// What its plan says about who merges it (see [`Entry::asks`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<MergeAsk>,
+    /// As its [`Entry::release`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 
 impl Member {
@@ -1839,6 +1854,7 @@ mod tests {
             head: String::new(),
             branch: String::new(),
             asks: None,
+            release: None,
         };
         let mut batch = Batch {
             repo: APP.into(),

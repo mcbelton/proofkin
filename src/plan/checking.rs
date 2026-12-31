@@ -331,6 +331,19 @@ pub(super) fn supersedes_version_note(peer: &PeerInfo) -> Option<String> {
     ))
 }
 
+/// What a pull request step's card says when its plan wrote the pull request's description but
+/// `peer` runs a release from before [`crate::pulls::DESCRIPTION_SINCE`], which opens it with
+/// Proofkin's own words alone (#4643).
+pub(super) fn description_version_note(peer: &PeerInfo) -> Option<String> {
+    let since = crate::pulls::DESCRIPTION_SINCE;
+    let version = peer.version.as_deref().filter(|_| peer.older_than(since))?;
+    Some(format!(
+        "its pull request won't have the description the plan wrote: {} runs v{version} \
+         (v{since} adds it)",
+        peer.name
+    ))
+}
+
 /// What the check says of a step that names skills only its folder's repository keeps
 /// (`names`, see [`Skills::sections_in`]) when peers `able` to run it are from before
 /// [`crate::repository_skills::SINCE`]: they don't read repository skills, so they would run
@@ -3502,6 +3515,7 @@ ship after build pr #any:app",
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         BTreeMap::from([("review".to_owned(), state)])
     }
@@ -4066,6 +4080,25 @@ ship after build pr #any:app",
             ))
         );
         assert_eq!(supersedes_version_note(&peers[1]), None);
+    }
+
+    /// Issue #4643: a pull request step whose plan wrote the description names, on its card, a
+    /// peer from before pull requests start with it. v0.56.45 ships without it, so its peers are
+    /// older ones.
+    #[test]
+    fn a_pull_request_steps_card_names_a_peer_before_written_descriptions() {
+        let since = crate::pulls::DESCRIPTION_SINCE;
+        let mut peers = worktree_peers(&["old", "new"]);
+        peers[0].version = Some("0.56.45".into());
+        peers[1].version = Some(since.into());
+        assert_eq!(
+            description_version_note(&peers[0]),
+            Some(format!(
+                "its pull request won't have the description the plan wrote: old runs v0.56.45 \
+                 (v{since} adds it)"
+            ))
+        );
+        assert_eq!(description_version_note(&peers[1]), None);
     }
 
     /// Issue #2309: a fan-in goes only to a peer whose release merges the work of each step it

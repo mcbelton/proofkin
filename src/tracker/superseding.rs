@@ -1019,6 +1019,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     }
 

@@ -120,6 +120,8 @@ name or number that changes.
 | `the model changed files its task may not change, so none of its work was committed: .proofkin/skills/x.md is in .proofkin/, whose plan conventions and skills every later step follows: a task may change it only when its step names the file as one it changes` | In a `--worktrees` folder, the task's model changed a file in the repository's `.proofkin/` that the step's own words don't name as one it changes, past its file tools: with a shell command, through Codex, or in a commit of its own. All of a task's work is checked before it is committed: while the task has attempts left, the next one is told each such file and why, to put it back and keep the rest of its work. Once its last attempt leaves one, the step fails, naming each such file (the first 20), and none of its work is committed, not even as unfinished work. A file no task may write (`<path> may contain credentials`, `<path> is tool configuration that could run code; edit it yourself`) or a link (`<path> is a symbolic link or submodule, which a task may not commit`) fails it the same way ([more](security-model.md#what-tasks-may-do)). | If the step should change the file, name it in the step's text as a file it changes, then run the plan again. Otherwise tell the step to leave it alone. |
 | ``CI fix (review rounds 0 of 3, CI fixes 1 of 2) · attempt 1 of 2: the model is fixing failed check `test` `` | The two CI fixes and three review rounds are independent. Each head pushed by a review round gets one extra automatic CI fix, even when both budgets are spent. The card counts it separately: `review rounds 3 of 3, CI fixes 2 of 2, and 1 for a review round's head`. | Wait, then [review the fix](#commits-the-boss-adds-to-a-pull-request). |
 | ``re-ran `test`: it failed only on a known flake: `ui::opens` (#41)`` | The card says ``re-ran `test` once without using a CI fix: it failed only on a known flake: `ui::opens` (#41)``. The [known flake](pull-request-steps.md#known-flakes) comes from issue #41. | Wait for the re-run. If it fails, the CI fix gets its log and is told to leave that test alone. |
+| ``re-ran `test`: it failed only on tests that look unrelated to this pull request's change: `ui::page_loads` (timed out)`` | Every failed test passed on main's latest run and doesn't depend on what the pull request changes, so the step re-runs the failed jobs once before any CI fix ([more](pull-request-steps.md#unrelated-failures)). | Wait for the re-run. If it passes, the card and a pull request comment name the flaky tests, with links to both runs: fix those tests in work of their own ([more](#a-flaky-test-a-card-names)). If it fails again, a CI fix gets the logs of both runs. |
+| ``review round (review rounds 1 of 3, CI fixes 0 of 2) · the round reached its time limit after 90 minutes, having changed `src/a.rs`; the next try goes on from its 1 changed file`` | A round's model reached its [limit of 90 minutes](pull-request-steps.md#round-time-limit), or what was left of the step's `timeout=` if that was less. Its edits are kept for the next try ([more](#when-a-round-reaches-its-time-limit)). | Wait. |
 | `a person to approve or reject the deployment the run of failed check` … `waits for`, or `a person to look at the run of failed check` … `which didn't complete within its workflow's timeout` | Only [known flakes](pull-request-steps.md#known-flakes) failed, but GitHub re-runs failed jobs only once their workflow run completes, and this one doesn't without a person. | Approve or reject the deployment, or cancel the stuck run, on GitHub. The step then re-runs the failed jobs by itself. |
 | ``waiting for the run to finish to read the log of the failed job `windows / test-windows (part 1)` on `abc1234` `` | A job failed while the rest of its workflow run goes on, so GitHub gives no log yet, and its annotations say only "Process completed with exit code 1". Nothing failed in the code that the step knows of: a setup step such as `taiki-e/install-action` may have failed, with "bash startup failure" or "resolved by re-running" in its message, because the runner's bash didn't start ([more](ci-fix-logs.md#when-the-failed-jobs-run-is-still-going)). | Nothing: nobody has to act. Once the run completes, the step re-runs its failed jobs once if they failed for GitHub's reasons, or if the job's first failed step is a [setup action](pull-request-steps.md) without a `name:` of its own, before any build or test step, with no CI fix and no person, and goes on to merge when they pass. If the code failed, it starts a CI fix, or asks a person when none is left. |
 | ``re-ran `windows / test-windows (part 1)`: it failed for GitHub's reasons (install-action: installation failed due to bash startup failure…)``, or ``(setup step taiki-e/install-action@v2 failed)``, then a CI fix of the same job | The job's re-run failed too. A failed setup step is GitHub's failure once per head, so a second failure of the job on the same head is the code's: the CI fix gets the re-run's log. | Wait. If the CI fix leaves the head to a person (`waiting for a person to fix CI`, below) and the log still shows the runner's setup step failing, re-run the job on GitHub; **Try another round** has no code to fix. |
@@ -139,6 +141,7 @@ name or number that changes.
 | `trying again at 14:05 UTC: the last try stopped for the machine: ...` | A CI fix or conflict update stopped because its agent stopped, or one of its checks timed out or ran out of disk space or memory. It is tried again after 10 minutes, then after 30. A CI fix leaves a timed-out whole suite to CI and runs the tests CI's log names instead. If `failing-tests` times out on an idle worker, the next try uses [smaller batches](pull-request-steps.md#ci-fix-timeout). | Wait for the automatic retry. |
 | ``review round (review rounds 1 of 3, CI fixes 0 of 2) · attempt 2 of 2: the model is addressing pull request review comments, going on from its last run's 14 changed files (it timed out after 60 minutes)`` | The round's model run reached its 60-minute limit with an attempt left. Its next run goes on in the same folder from what the last one changed, told what changed, which checks it ran and its last notes, rather than starting over (#1677, [more](#when-a-rounds-model-times-out)). | Wait. |
 | `trying again at 14:05 UTC: the last try stopped for the machine: the model timed out after 60 minutes; the next try goes on from its 14 changed files` | The round's model run timed out on its last attempt. A review round or CI fix keeps what it changed and hadn't committed for its next try, as a moved round does: that try applies it (`review round (review rounds 1 of 3, CI fixes 0 of 2): applied what its last try changed and hadn't committed when the model timed out after 60 minutes; its model goes on from them`) and its model goes on from there. A run that changed nothing (`…, having changed nothing; the next try starts over`), and a conflict update, start over ([more](#when-a-rounds-model-times-out)). | Wait, or **Try again** now. If a round keeps timing out, split what its review threads ask into a follow-up issue. |
+| ``the round reached its time limit after 90 minutes, having changed `src/a.rs`; the next try goes on from its 1 changed file``, `the round neared the end of its step's time limit after 35 minutes, having changed …` | The round's model ran for its limit of 90 minutes in one try, or to just before its step's `timeout=` (#4664). The try ended with its edits kept: a review round or CI fix goes on from them in its next try, and a conflict update starts over ([more](#when-a-round-reaches-its-time-limit)). | Wait, or **Try again** now. If a round keeps reaching the limit, split what its review threads or its failed check ask for into a follow-up issue. |
 | `review comments need a person: the work passed its checks, but git push failed: … (tried again with a fresh token)`, ``CI needs a person: `test`. the work passed its checks, but git push failed: …`` | GitHub refused the push of a review round's or CI fix's checked work, and also the same commit pushed once more with the account's token read again (#4604). Only the push failed: the model and the checks were done, so it spends none of the pull request's rounds and marks no thread as tried. The clone keeps the commit, as `refs/proofkin/kept/<commit>`, and a review round keeps its replies ([more](#when-a-push-fails)). | Fix what the refusal names (the row below for a refused token or missing write access). Then **Try another round** on the card (`proofkin pr retry <PR>`) pushes the same commit and posts a review round's replies, without running the model again. If GitHub refused the commit for what is in it (a secret or a workflow file, say), or the branch moved, the pull request got another base, the agent restarted or the clone lost the commit meanwhile, an ordinary round runs the model instead and says why. |
 | `git push failed: github.com refused the token (401): …` (or `git fetch failed`, `git clone failed`), `git push failed: remote: Write access to repository not granted…` (403) | The host refused the token of the account Proofkin uses for the repository: with a 401 the token is invalid, expired or revoked; with a 403, which keeps the host's own words, the account can't write to the repository. Proofkin's own git calls send only that token: they use none of the machine's credential helpers, such as Git Credential Manager, and never prompt. | Run `proofkin doctor --profile <profile>` on that machine: its `github` lines say what GitHub refused and what to do. For a 401, `gh auth status` checks the sign-in and `gh auth login` signs in again. If a round's push failed, then press **Try another round** (the row above). |
 | `a call to GitHub failed (TLS handshake timeout); trying again in 5 s` | A review round's or CI fix's call to GitHub failed for a moment: a TLS handshake or other timeout, a connection reset or refused, a host name that didn't resolve, HTTP 502, 503 or 504, or a secondary rate limit. It is made again up to three more times, after 5, 15 and 40 seconds; a reply or comment only when GitHub surely didn't get it. Sign-in and permission errors aren't ([more](#when-github-fails-during-a-round)). | Wait. If it keeps failing, check the machine's network and [GitHub's status](https://www.githubstatus.com). |
@@ -1409,6 +1412,52 @@ repository not granted`) doesn't wait for GitHub's connection: waiting doesn't m
   header: "Authorization"` (HTTP 400), which hid the refused token. Plugin clones and a
   model's commands keep their own settings.
 
+## A flaky test a card names
+
+When a pull request's CI fails on a test the pull request didn't touch, the step re-runs the
+failed jobs once before any CI fix, with no model ([when](pull-request-steps.md#unrelated-failures)).
+If the re-run passes, the card, a comment on the pull request and the feed name the test as
+flaky, with both runs, and no CI fix is spent.
+
+- **File it.** The step doesn't: open an issue for the test, or add it to the `Failing tests`
+  of an open `flaky` issue, and link both runs from the comment, the failed one and the one
+  that passed. A test the card names twice on different pull requests is worth a fix. Once
+  a `flaky` issue lists it, or the repository's [plan
+  conventions](plan-conventions.md#known-flaky-tests) do, it is a [known
+  flake](pull-request-steps.md#known-flakes) and later pull requests re-run it by that rule.
+- **Nothing else to do** for the pull request: its checks passed on the re-run.
+- **If the re-run failed too,** the CI fix starts with both logs, and the card shows the fix
+  as usual.
+
+### Why a failure went to the model without a re-run
+
+The re-run happens only when every condition holds, and in any doubt the failure goes to the
+CI fix, as before. Check these, in the failed job's log and on main's runs:
+
+- A failed test failed on main's latest finished run too, or that run's evidence reports don't
+  say how it went, as for a test that no claim names: it isn't known to pass on main.
+- Main's latest finished run was cancelled: re-run it, or wait for the next one.
+- The pull request changes the test's own file.
+- The pull request changes a file the test's file or its crate module depends on, or one that
+  affects every test, such as `Cargo.lock`. That holds for a test that timed out too, except for
+  files that the crate's code only mentions and files under `ui/` that it only embeds.
+- The pull request changes another crate of the repository, such as a vendored one, which the
+  test's crate may be built with. That holds for a test that timed out too.
+- The failure names no test, or something else failed in the job too, such as a build.
+- GitHub gave no log of the job or only part of it, didn't list all jobs of the failed run, or
+  main's run has no evidence report.
+- The test didn't time out, and what it depends on can't be told, as when its code or its module
+  reads a file whose path is computed or held in a variable, or starts a script, or when the
+  package's `Cargo.toml` can't be read or doesn't tell its targets.
+- The job ran on macOS: main's evidence reports don't tell its results there from Linux's.
+- The labels of the job's runner name no system, as `[self-hosted, build-01]`: add `windows` or
+  `linux` to them.
+- The head's one re-run was already used, by this rule or as [a known flake's
+  re-run](pull-request-steps.md#known-flakes).
+
+If the cause is a flaky test anyway, re-run the job on GitHub, or add the test to a `flaky`
+issue so that the known-flake rule applies.
+
 ## When a round's model times out
 
 A Copilot model run in a review round, CI fix or conflict update stops at its 60-minute limit
@@ -1449,6 +1498,24 @@ of awake time. The round keeps what that run changed rather than starting over (
 
 If a round keeps timing out, split what its review threads or its failed check ask for into a
 follow-up issue, or move the step to a faster peer.
+
+### When a round reaches its time limit
+
+A round's model may run for 90 minutes in one try, over all of the try's attempts (#4664,
+[what counts](pull-request-steps.md#round-time-limit)). That is a limit of the round, besides
+the 60 minutes of one Copilot run above. At the limit the try ends, whatever attempts it has
+left, and the card and the feed say what it did:
+
+- ``the round reached its time limit after 90 minutes, having changed `src/a.rs`; the next try goes on from its 1 changed file``:
+  the round's own limit.
+- `the round neared the end of its step's time limit after 35 minutes, having changed …`: the
+  step had less than that left of its `timeout=`, so the round ended just before it. If the
+  timeout then cancels the step, its error ends with `Its last round neared the end of its
+  step's time limit after 35 minutes, …`.
+
+The next try starts as after a model that timed out on its last attempt: a review round or CI
+fix goes on from its edits, and a conflict update, or a round that had changed nothing, starts
+over. After three stopped tries the step asks a person.
 
 ## A running step with no activity
 

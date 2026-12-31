@@ -106,6 +106,79 @@ ship after ok pr @alice:shop
   The sign-offs and the proof follow. Tests:
   `lib::pulls::a_pull_requests_description_names_who_asked_their_github_account_and_who_did_the_work`
   and `agents::a_pull_request_step_opens_the_work_before_it_and_waits_until_it_is_merged`.
+- **What the description starts with** (#4643), on GitHub and on Azure Repos alike:
+  1. The description the plan wrote: what is under a **Pull request description** heading, of
+     any level, in the result of the last step a model ran before the pull request step (past
+     the sign-offs) in the pull request's own repository. Its own headings stay, and the rest
+     of the result is left out. So ask that step for it: "End your answer with a `#` heading
+     *Pull request description*, and under it the repository's template, filled in." An earlier
+     step's isn't used, as later work may have changed what it says. For example, in the plan:
+
+     ```text
+     feature @alice:shop verify=test Add CSV export to the report page. End your result with the
+       heading "# Pull request description", one level above the headings of the repository's pull
+       request template, and under it that template, filled in.
+     ship after feature pr @alice:shop
+     ```
+
+     - **Only the pull request's own repository counts**, on the same host: a step that worked
+       in another one is passed over, so what it wrote about a private repository never reaches
+       a public one's pull request. A review in another peer's copy of the same repository
+       counts. The run keeps which repository each step worked in, so a resumed run knows it
+       while that step's peer is away. When the last step's isn't known, because its folder is
+       linked to none or the run is from before it was kept, no description the plan wrote is
+       used, as an earlier step's may no longer be true, and the pull request step's card and
+       report say so.
+     - **Ask for a heading above the template's own.** The description ends at the next heading
+       of the same level or higher. Only when a heading of the same level comes first, with
+       nothing or only HTML comments before it, are the headings of that level the
+       description's own. After a line of text, such a heading ends the description, and the
+       pull request step's card and report say that what follows it was left out. When a higher
+       heading comes first, the description is empty: the next in this list is used, and the
+       card and report say so.
+  2. Else the repository's pull request template, as its default branch has it, whatever branch
+     the pull request goes into. When that branch can't be found, no template is used, and the
+     step's record says so. On GitHub it is `pull_request_template.md` (or `.txt`) in
+     `.github`, the root or `docs`, whatever the case of its name. [Azure Repos](azure-repos.md#a-pull-request-step)
+     has its own places. Of several templates (a `PULL_REQUEST_TEMPLATE` folder) with no
+     default one, none is used, and the step's record says so and names them, also when the
+     folder's agent restarted after it opened the pull request.
+  3. Else nothing: the description is Proofkin's part alone, as above.
+
+  After the first two, Proofkin's part (`Closes`, who asked and did it, the sign-offs and the
+  proof) follows, between two HTML comments that don't show on the page. The plan's words are
+  redacted and filtered as all a model's words Proofkin posts are, and any marks of Proofkin's
+  in them or in the template are removed. They close no issue either: after a closing keyword
+  (`Fixes`, `closes:`, `Resolved` and the like), an issue reference or an issue's address is
+  posted as code, which GitHub doesn't read, and on Azure Repos so is every work item mention
+  (`#12`). On GitHub, the Azure Boards app links a work item by `AB#12` alone, and a state's
+  name before it can move the item, so it is posted as `AB# 12`, in code too. Only the issues
+  Proofkin chose, in its own part, are closed. When the step that wrote
+  the description may hold Microsoft 365 content, the description stays off the pull request,
+  and the step's card says
+  so. A description too long for its host is cut before Proofkin's part, which stays whole,
+  with a note where it was cut. The folder's agent needs Proofkin v0.56.46: an older one leaves
+  the plan's description out, and the step's card says so. A pull request opened by hand, or
+  from a finished run, has Proofkin's part alone.
+- **What changes in the description later** (#4643): one line in Proofkin's part, on GitHub and
+  on Azure Repos alike. While the pull request is open, its step writes there the head commit
+  and, once they finish, whether its checks passed (naming up to 5) or failed: "**Head commit**
+  `1a2b3c4d5e6f`: its checks passed (`build`, `test`)." It reads the description the pull
+  request has at that moment and changes only that line, so what people write before and after
+  Proofkin's part stays as it is, line endings included.
+  - Write outside Proofkin's part: what is between its two comments is Proofkin's. An edit
+    saved in the moment between the step's read and its write is lost, as both hosts take only
+    a whole description.
+  - A description without both comments is never changed: one whose comments someone removed or
+    broke, or one that is Proofkin's part alone.
+  - An update that would pass the host's limit (65,536 characters on GitHub, 4,000 on Azure
+    Repos) isn't made, and nothing is cut. The step goes on; its card and its record say that
+    the description wasn't updated and why. Once there is room, the next look makes it. An
+    update the host refuses is tried three times, and the card says why it failed.
+  - When the checks run again on the same commit, the line keeps their last result until they
+    finish: a workflow that runs on edited pull requests would otherwise start itself again.
+  - Only the step's own agent does this: a pull request the boss follows without one keeps the
+    line it has, and so does one that merges before the agent's next look.
 - **Commits by the folder's owner, marked as an AI agent's.** Task commits, and the commits
   the step's rounds push (CI fixes, review fixes, merges of the base and conflict
   resolutions), are authored and committed by the folder owner's GitHub account (the one the
@@ -1139,7 +1212,8 @@ ship after ok pr @alice:shop
   keeps waiting. New comments that leave nothing to push say so instead, as above.
   It reads the failed job's own log as soon as that job ends, even while other jobs of its
   run still go, and can send a test failure to the model at once unless it waits for a
-  known flake's re-run or main's fix. While the log can't be read
+  known flake's re-run, the re-run of [a failure that looks unrelated](#unrelated-failures) or
+  main's fix. While the log can't be read
   yet because the job's run is still in progress, the round waits as long as the run's other
   jobs run, bounded by the workflow's timeout, not for a fixed 10 minutes
   (issue #2968, [when the failed job's run is still going](ci-fix-logs.md#when-the-failed-jobs-run-is-still-going)).
@@ -1282,6 +1356,37 @@ ship after ok pr @alice:shop
   job, or the re-run fails, the usual CI fix uses the latest logs. Its prompt names the
   known flakes seen on this head and tells the model not to change, skip or delete them,
   add retries or raise their timeouts, and its `failing-tests` check leaves them out.
+- <a id="unrelated-failures"></a>**A failure that looks unrelated to the change**
+  ([#4664](https://github.com/mcbelton/proofkin/issues/4664)). Before the first CI fix on a
+  head, the step decides, without a model, whether its failed GitHub Actions jobs failed only on
+  tests that look unrelated to the pull request. That needs all of this for every failed test:
+  - the job's whole log names it, and nothing else failed there, such as a build;
+  - it passed on main's latest finished run of the same workflow, as that run's evidence reports
+    say. They tell it only for a test that a claim names, and a cancelled run tells nothing;
+  - the pull request changes neither the test's own file nor anything that its file and module
+    depend on, such as `Cargo.lock`. If the test timed out, a dependency that can't be told
+    (such as what another program it runs reads) doesn't matter, nor do files that the crate's
+    code only mentions, as in `folder.join("evidence/claims")`, or files under `ui/` that it only
+    embeds. A changed file of another crate in the repository, such as a vendored one, does.
+
+  For example, `ui::page_loads` passes on main and times out on a pull request that changes only
+  `ui/app.js`. Once the workflow completes, the step re-runs its failed jobs once per head,
+  without a model or a CI fix, and waits as for any running checks. It first posts a pull
+  request comment that says so, which it edits with the result. The comment also saves the
+  re-run, so a restarted step doesn't ask for another or comment again. Nor does a step that
+  moved to a peer with another GitHub account, if the comment's author can write to the
+  repository. The card says
+  ``re-ran `test`: it failed only on tests that look unrelated to this pull request's change: `ui::page_loads` (timed out)``.
+  - **It passes**: the step goes on to merge. The card, the comment and the feed name the flaky
+    tests and link the failed and the passing run.
+  - **It fails again**: the CI fix starts, with the logs of both runs.
+  - **GitHub doesn't re-run it**: the CI fix starts as without this rule.
+
+  Anything in doubt goes to the CI fix at once, and the card says why, e.g. "not re-running the
+  failed jobs first: the pull request changes `tests/ui.rs`, the file of `ui::page_loads`". If
+  the failed checks change while the step judges them, it judges them again. The
+  re-run of a job GitHub stopped doesn't use this one up. A head with no CI fix left doesn't get
+  this re-run.
 - **The model a round runs on** (#2269). A CI fix or review round picks its model and
   reasoning effort by what it is about, among the models the folder's agent offers: a fix of
   the claims alone, where only CI's claims gate failed, runs on the smallest capable model at
@@ -1554,6 +1659,28 @@ ship after ok pr @alice:shop
   waits and hands its work on the same way (#4360). A run that changed nothing, and a conflict
   update, start over
   ([more](troubleshooting.md#when-a-rounds-model-times-out)).
+- <a id="round-time-limit"></a>**A round's model has a time limit of its own: 90 minutes in one
+  try** (#4664), over all of the try's attempts. It is the same for review rounds, CI fixes and
+  conflict updates, and for a round that moved to another peer, and there is no setting for it.
+  Only the time the model runs counts: not the wait for a task or check slot, a pause, the
+  machine's sleep, or the round's checks after the model.
+  - At the limit the round's try ends. The step's card and the plan's feed say how long it ran
+    and which files it had changed:
+    ``review round (review rounds 1 of 3, CI fixes 0 of 2) · the round reached its time limit after 90 minutes, having changed `src/a.rs`, `src/b.rs`; the next try goes on from its 2 changed files``,
+    or `…, having changed nothing; the next try starts over`. They name up to ten files, then
+    say how many more.
+  - The try counts as one its machine stopped: the round is tried again after 10 minutes, then
+    after 30 more, and after three such tries the step asks a person. A review round or CI fix
+    keeps its edits, and its next try goes on from them. A conflict update starts over.
+  - The step's own `timeout=` still ends a round earlier. With less than the limit left of it,
+    the round ends up to 2 minutes before the timeout would (with under 4 minutes left, at half
+    of what is left), so that it can keep its edits and say what they are: `the round neared the
+    end of its step's time limit after 35 minutes, having changed …`. If the timeout then
+    cancels the step, its error repeats that. The worker keeps the edits for up to a day, and
+    the step goes on from them if it comes back there. The round doesn't end so while its checks
+    run after the model, as that time doesn't count toward the timeout, except while it merges
+    its base branch in. A worker on an older release doesn't end
+    a round before the timeout.
 - A review round or CI fix calls GitHub again when a call fails for a moment (#1588): a TLS
   handshake timeout, a connection reset or refused, a timeout, a host name that doesn't
   resolve, HTTP 502, 503 or 504, or a secondary rate limit. It tries up to three more

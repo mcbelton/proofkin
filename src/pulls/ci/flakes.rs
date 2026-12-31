@@ -12,6 +12,7 @@ use data_encoding::BASE64URL_NOPAD;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use super::unrelated_rerun::UnrelatedLook;
 use super::{
     CiLog, CiRerun, FailedCheck, GithubFailure, LOG_TRIES, Rerun, excerpt, failed_test,
     named_failures, setup_step, short_test, waiting, without_failures,
@@ -204,16 +205,16 @@ pub(crate) enum FlakeRerun {
 }
 
 /// A re-run to ask GitHub for once the run of the failed `checks` completes.
-struct Pending {
-    checks: Vec<FailedCheck>,
-    jobs: Vec<(String, CiRerun)>,
+pub(super) struct Pending {
+    pub(super) checks: Vec<FailedCheck>,
+    pub(super) jobs: Vec<(String, CiRerun)>,
     /// Until when it waits, and its workflow's timeout: read once the run is found unfinished.
-    until: Option<(Instant, Duration)>,
+    pub(super) until: Option<(Instant, Duration)>,
 }
 
 impl Pending {
     /// What it waits for while its run has `status`: a person once it is `past` its deadline.
-    fn wait(&self, status: &str, past: bool, timeout: Duration) -> FlakeRerun {
+    pub(super) fn wait(&self, status: &str, past: bool, timeout: Duration) -> FlakeRerun {
         let name = &self.checks[0].name;
         if status == "waiting" {
             return FlakeRerun::Person(format!(
@@ -241,6 +242,8 @@ impl Pending {
 #[derive(Default)]
 pub(crate) struct FlakeReruns {
     pub(crate) known: KnownFlakes,
+    /// The head's re-run of failures that look unrelated to its change (#4664).
+    pub(crate) unrelated: UnrelatedLook,
     pending: Option<Pending>,
     /// The attempts that get no free re-run.
     judged: Vec<FailedCheck>,
@@ -298,6 +301,7 @@ impl FlakeReruns {
 
     /// A person's Retry asks for a CI fix now, not for the re-run that waits.
     pub(crate) fn asked(&mut self) {
+        self.unrelated.asked();
         self.judged = self
             .pending
             .take()

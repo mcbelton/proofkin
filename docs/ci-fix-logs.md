@@ -57,7 +57,8 @@ time and ask a person (issues #1096, #1267 and #2968):
   with `gh` 2.108 and later. If an older `gh` rejects the flag, Proofkin retries without it
   and leaves it off until Proofkin restarts (issue #3850).
   A test failure can go to the model at once, unless the step first waits for a
-  [known flake's re-run](pull-request-steps.md#known-flakes) or
+  [known flake's re-run](pull-request-steps.md#known-flakes), the re-run of
+  [a failure that looks unrelated](pull-request-steps.md#unrelated-failures) or
   [main's fix](fix-main-first.md#what-pull-requests-leave-to-main).
 - **A failure for GitHub's reasons waits for the run to complete.** That is a server error, a
   runner that lost contact with GitHub or shut down, a job that exceeded its maximum execution
@@ -148,6 +149,15 @@ of another CI app. It gives each one's log and says what Proofkin read of each. 
 each one's whole log in a file of its own; a check whose file would have the same name as an
 earlier one's gets a number (`.proofkin-tmp/ci/CI-test-2.log`). It saves the artifacts of the
 first check's run only. Its commit is `Fix CI: ux, test`, and its comment names each check.
+
+## A re-run that failed too
+
+When the step first re-ran
+[a failure that looks unrelated](pull-request-steps.md#unrelated-failures) and it failed again,
+the round's model gets the logs of both runs. The prompt has the re-run's log, then the first
+run's after the line `The job above is a re-run. Its first run, on the same commit, failed too.`
+The first run's whole log is saved beside the other, as
+`.proofkin-tmp/ci/<check>-first-run.log`.
 
 ## A short log
 

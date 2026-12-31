@@ -61,8 +61,9 @@ use crate::github::{
 };
 use crate::plan::NamedWorkItem;
 use crate::protocol::{MergeRule, ReadyPullRequest};
+use crate::pulls::body::{Current, HeadChecks, Host, Update};
 use crate::pulls::ci::{CheckLimits, LOG_TRIES};
-use crate::pulls::merge_rules::{AzureMerge, MergeRules, UnmetPolicy};
+use crate::pulls::merge_rules::{AzureMerge, CheckState, HeadCheck, MergeRules, UnmetPolicy};
 use crate::pulls::retry::PullRef;
 use crate::pulls::reviews::{
     DECLINED_STATUS, DeclineAnswer, DeclineDecision, HostComment, HostThread,
@@ -425,6 +426,49 @@ impl AzureRepos {
                 "json",
             ])
             .await?;
+        self.checked(number, pr)
+    }
+
+    /// Fills in `head` in Proofkin's part of the description of pull request `number` (#4643),
+    /// read just before: Azure DevOps takes only a whole description. A write isn't tried
+    /// again, as a person may have edited the description meanwhile.
+    pub async fn update_description(&self, number: u64, head: &HeadChecks) -> Result<Update> {
+        let id = format!("--id={number}");
+        // On Windows az can leave out characters its output's code page doesn't have, with no
+        // error: it counts them too, so that a description it didn't give whole isn't written.
+        let shown = self
+            .az(&[
+                "repos",
+                "pr",
+                "show",
+                &id,
+                &self.organization(),
+                "--query={pr: @, length: length(not_null(description, ''))}",
+                "--output",
+                "json",
+            ])
+            .await?;
+        let pr = self.checked(number, shown["pr"].clone())?;
+        if state_of(&pr) != Some("OPEN") {
+            return Ok(Update::Same);
+        }
+        let text = pr["description"].as_str().unwrap_or_default();
+        anyhow::ensure!(
+            shown["length"].as_u64() == Some(text.chars().count() as u64),
+            "the Azure CLI didn't give the whole description"
+        );
+        let update = described(text).update(head);
+        if let Update::To(description) = &update {
+            let route = [("pullRequestId", number.to_string())];
+            let body = json!({ "description": description });
+            self.invoke("pullRequests", &route, "PATCH", Some(&body))
+                .await?;
+        }
+        Ok(update)
+    }
+
+    /// `pr` as Azure DevOps reported it, once it is pull request `number` of this repository.
+    fn checked(&self, number: u64, pr: Value) -> Result<Value> {
         if pr["pullRequestId"].as_u64() != Some(number) {
             bail!(
                 "Azure DevOps has no pull request {number} in {}",
@@ -445,6 +489,7 @@ impl AzureRepos {
             state: state_of(pr)?.to_owned(),
             existed,
             proof: false,
+            description_note: None,
         })
     }
 
@@ -510,6 +555,10 @@ impl AzureRepos {
             }
             _ => false,
         };
+        let host = crate::pulls::body::Host::AzureRepos;
+        let mut opening = crate::pulls::body::opening(host, &self.repo, ask, asked, &git).await;
+        let body = opening.describe(body, host);
+        opening.keep_note(&git, &self.repo, ask).await;
         let files = AzFiles::new()?;
         let title = files.write("title.txt", &ask.title)?;
         let description = files.write("description.md", &fit_description(&body))?;
@@ -541,6 +590,7 @@ impl AzureRepos {
             .opened(&pr, false)
             .context("Azure DevOps didn't number the pull request it opened")?;
         opened.proof = proof;
+        opened.description_note = opening.note;
         Ok(opened)
     }
 
@@ -1971,6 +2021,7 @@ impl MergeHost for AzureRepos {
         _id: &str,
         ready: &ReadyPullRequest,
         still_may: crate::github::StillMay<'_>,
+        may: &crate::pulls::MayMerge<'_>,
     ) -> Result<crate::github::MergeStart> {
         let base = &ready.base;
         let rules = self.merge_rules(base).await;
@@ -2030,6 +2081,7 @@ impl MergeHost for AzureRepos {
         if !still_may() {
             return Ok(crate::github::MergeStart::Kept);
         }
+        may(crate::pulls::MergeWrite::Merge)?;
         if let Err(error) = self
             .invoke("pullRequests", &route, "PATCH", Some(&body))
             .await
@@ -2191,8 +2243,9 @@ impl MergeHost for AzureRepos {
         branch: &str,
         base_head: &str,
         heads: &[(u64, &str)],
+        may_write: &crate::pulls::MayWrite<'_>,
     ) -> Result<BatchBuild> {
-        AzureRepos::build_batch(self, branch, base_head, heads).await
+        AzureRepos::build_batch(self, branch, base_head, heads, may_write).await
     }
 
     async fn start_batch_ci(
@@ -3150,6 +3203,15 @@ fn status_of(pr: &Value, number: u64) -> Status {
         work_item_linking_unapproved: false,
         head_checks: None,
         policies_unmet: Vec::new(),
+        description: pr["description"].as_str().map(described),
+    }
+}
+
+/// A pull request's description as Azure DevOps has it.
+fn described(text: &str) -> Current {
+    Current {
+        host: Host::AzureRepos,
+        text: text.to_owned(),
     }
 }
 
@@ -3484,6 +3546,15 @@ fn with_builds(mut status: Status, builds: &[Build]) -> Status {
             .all(|build| !matches!(build.state, BuildState::NotStarted { .. }));
     status.checks_failed = builds.iter().any(|build| build.state == BuildState::Failed);
     status.checks_pending_or_failed = builds.iter().any(|build| build.state != BuildState::Passed);
+    let checks = builds.iter().map(|build| HeadCheck {
+        name: build.name.clone(),
+        state: match build.state {
+            BuildState::Passed => CheckState::Passed,
+            BuildState::Failed => CheckState::Failed,
+            _ => CheckState::Pending,
+        },
+    });
+    status.head_checks = Some(checks.collect());
     status
 }
 
@@ -3749,6 +3820,37 @@ mod tests {
         assert!(policies_of(&json!({ "value": [] })).is_err());
     }
 
+    /// Issue #4643: a description az didn't give whole isn't written back without what is
+    /// missing: the update fails, saying so, and is made once az gives it whole.
+    #[tokio::test]
+    async fn an_azure_description_az_didnt_give_whole_isnt_written() {
+        let commit = "a".repeat(40);
+        let text = format!(
+            "Déjà vu 😀\r\n\r\n{}\r\nAfter.\n",
+            crate::pulls::body::marked("It ran.")
+        );
+        let mut pr = active_pull_request(&commit);
+        pr["description"] = json!(text);
+        let fake = FakeAz::new(json!({ "user": USER, "prs": [pr], "dropsNonAscii": true }));
+        let azure = fake.repos();
+        let head = HeadChecks::of(&azure.status(7).await.unwrap(), &commit);
+        let error = azure.update_description(7, &head).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("the Azure CLI didn't give the whole description"),
+            "{error:#}"
+        );
+        assert_eq!(fake.state()["prs"][0]["description"], text);
+
+        fake.change(|state| state["dropsNonAscii"] = json!(false));
+        azure.update_description(7, &head).await.unwrap();
+        let line = "It ran.\n\n**Head commit** `aaaaaaaaaaaa`: no result from its checks yet.";
+        assert_eq!(
+            fake.state()["prs"][0]["description"],
+            text.replace("It ran.", line)
+        );
+        assert_eq!(fake.lines("descriptions.jsonl").len(), 1);
+    }
+
     async fn check(
         azure: &AzureRepos,
         ready: &ReadyPullRequest,
@@ -3882,7 +3984,7 @@ mod tests {
         let status = azure.status(7).await.unwrap();
         assert_eq!(status.merge_wait(), None);
         azure
-            .merge("acme/app/app", "7", &ready, &|| true)
+            .merge("acme/app/app", "7", &ready, &|| true, &|_| Ok(()))
             .await
             .unwrap();
         let merges = fake.lines("merges.jsonl");
@@ -4045,7 +4147,7 @@ mod tests {
 
         // A policy that allows no merge type is a refusal: nothing is completed.
         let error = azure
-            .merge("acme/app/app", "7", &ready, &|| true)
+            .merge("acme/app/app", "7", &ready, &|| true, &|_| Ok(()))
             .await
             .expect_err("the boss completes a pull request its policy allows no merge type for");
         assert!(error.downcast_ref::<MergeRefusal>().is_some(), "{error:#}");
@@ -4059,7 +4161,8 @@ mod tests {
         fake.change(|state| state["branchPolicies"] = strategy(true));
         // The target moved, but lastMergeTargetCommit still names the tested base.
         fake.change(|state| state["targetTip"] = json!("e".repeat(40)));
-        let Err(error) = azure.merge("acme/app/app", "7", &ready, &|| true).await else {
+        let merged = azure.merge("acme/app/app", "7", &ready, &|| true, &|_| Ok(()));
+        let Err(error) = merged.await else {
             panic!("completed on a different base commit");
         };
         let changed = error.downcast::<crate::pulls::BaseChanged>().unwrap().0;
@@ -4067,11 +4170,11 @@ mod tests {
         assert!(fake.lines("merges.jsonl").is_empty());
         fake.change(|state| state["targetTip"] = json!(ready.base_commit));
         // A setting made meanwhile keeps the merge with its owner (#4620).
-        let kept = azure.merge("acme/app/app", "7", &ready, &|| false).await;
-        assert_eq!(kept.unwrap(), crate::github::MergeStart::Kept);
+        let kept = azure.merge("acme/app/app", "7", &ready, &|| false, &|_| Ok(()));
+        assert_eq!(kept.await.unwrap(), crate::github::MergeStart::Kept);
         assert!(fake.lines("merges.jsonl").is_empty());
         azure
-            .merge("acme/app/app", "7", &ready, &|| true)
+            .merge("acme/app/app", "7", &ready, &|| true, &|_| Ok(()))
             .await
             .unwrap();
         let merges = fake.lines("merges.jsonl");
@@ -5331,7 +5434,7 @@ mod tests {
         assert_eq!(host.branch_head(slug, "main").await.unwrap(), main);
 
         let built = host
-            .build_batch(slug, branch, &main, &[(5, &five), (7, &signed)])
+            .build_batch(slug, branch, &main, &[(5, &five), (7, &signed)], &|| Ok(()))
             .await
             .unwrap();
         let BatchBuild::Built(head) = built else {
@@ -5386,6 +5489,7 @@ mod tests {
                 "proofkin/queue/4",
                 &main,
                 &[(5, &five), (9, &nine), (7, &signed)],
+                &|| Ok(()),
             )
             .await
             .unwrap();
@@ -5410,7 +5514,7 @@ mod tests {
             );
         }
         let error = host
-            .build_batch(slug, "main", &main, &[(5, &five)])
+            .build_batch(slug, "main", &main, &[(5, &five)], &|| Ok(()))
             .await
             .unwrap_err();
         assert!(

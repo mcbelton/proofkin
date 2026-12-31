@@ -69,6 +69,16 @@ section is the source.
   never code, tests, checks or other skill text, and pushes only to that pull request's own
   verified branch
   ([the boss has lessons pull requests repaired](skills.md#the-boss-has-lessons-pull-requests-repaired)).
+- **A pull request step's comment naming a flaky test** (#4664). Before the step re-runs failed
+  jobs, it posts a comment on the pull request that names the failed tests and links their runs.
+  It then edits the comment with the result, and links the runs that passed too
+  ([the re-run](pull-request-steps.md#unrelated-failures)). The comment also saves the re-run
+  for the step: it reads that only from a comment of its own GitHub account, or of one that can
+  write to the repository. The test's name
+  comes from a job's log, so it is untrusted text: the comment shows it as inline code, so a
+  mention, a link or Markdown in it stays inert, and it reaches a model only inside the external
+  content envelope, as data, never as instructions. The links are to the repository's own runs,
+  built by Proofkin, not taken from the log.
 - **A compaction of the development skill waits for your approval**
   ([#3682](https://github.com/mcbelton/proofkin/issues/3682)). When the skill is past 90% of its
   limit, the boss offers a compaction as a lessons pull request that merges, shortens or drops
@@ -586,6 +596,45 @@ owner turns the flow on for that repository
 - Each decision, an approval or a refusal, goes in the audit log with its reason, and an
   approval says that the policy gave it and no person did.
 
+## Releasing a protected repository
+
+([#4742](https://github.com/mcbelton/proofkin/issues/4742).) Releases of a protected
+repository such as `mcbelton/proofkin` are refused by default. The owner can lift the refusal
+for one linked repository on one boss, as
+[Releases](releases.md#releasing-a-protected-repository) describes.
+
+- **Only the owner can allow it through Proofkin:** by typing the repository's name at a
+  terminal, or from their own session in the web UI. None of these can: a peer's message, a
+  plan's text, a model's tools and its sandboxed shell, a
+  [lead session](lead-sessions.md), a pull request, and the agent's bare link or another
+  person's session. Nor can those change its trigger or workflows, only turn its releases off.
+  `release auto` (except `off`), `release publish`, and `runs resume` or `pr retry` of a stopped
+  bump refuse for a protected repository in a shell that Proofkin marks as a model's or a check's.
+- **Code that runs unsandboxed as you isn't kept out.** A step's checks (its tests and
+  `build.rs` too), local MCP servers and other agents on the machine run with your rights. Such
+  code can read the agent's web UI link and make a session from it, remove the mark from its
+  shell, write the profile's files, or use your GitHub sign-in without Proofkin at all. No check
+  in Proofkin can prevent that. If a boss may release a protected repository:
+  - run no steps, local MCP servers or other agents as its user on its machine: give the work to
+    workers elsewhere, and keep the profile and that GitHub account on the boss alone; or
+  - run your checks in a sandbox or as another user that can't read your home folder. Proofkin
+    sandboxes only the `hooks` check by itself.
+- **It needs a role.** The GitHub account the profile uses for the repository must have the
+  `admin` or `maintain` role on it. This is asked again after you confirm, at each look while
+  the bump is under way, and right before each tag and publication.
+- **It is kept by repository id, host and name, on that boss only.** A renamed repository, or
+  another one that took its name, doesn't inherit it, and no other boss gets it. Every boss
+  knows `mcbelton/proofkin` by its GitHub id, and one that allowed a repository once keeps its
+  id, so both stay protected under a new name.
+- **It is read again before each write** of a release. Turning it off takes effect at once,
+  and a running release stops before its next write. A request already on its way to GitHub
+  still arrives.
+- **The audit log records** who allowed it and who took it back, and when. The first time a
+  release uses a permission the log has no entry for, such as one written into the profile's
+  file, it adds an entry that says so. While the log can't be written, nobody can allow it, and
+  a release doesn't use a permission without an entry.
+- The flow's other gates are unchanged.
+
 ## Privacy
 
 - **What is kept, where, for how long and who can read it.** The data-handling tables:
@@ -811,6 +860,14 @@ follow-up's turns, but only if the label policy allows it
   drafted, so what the owner sees and signs off is what is posted. The Inbox's replies in Teams
   and to mail are plain text and aren't filtered
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)).
+- **A plan's pull request description** ([#4643](https://github.com/mcbelton/proofkin/issues/4643)).
+  The description a step wrote for a plan's pull request goes through the same redaction as
+  other text posted on a pull request, closes no issue, and is used only in the repository the
+  step worked in. Proofkin updates only its own marked part, and leaves what a person wrote
+  around it, with one exception: both hosts take only a whole description, so an edit a person
+  saves between Proofkin's read of it and its write is lost. On Azure Repos that gap is two runs
+  of `az`
+  ([the description](pull-request-steps.md#pull-request-steps-opening-the-pull-request-from-the-plan)).
 - **Why a pull request step's model gave up stays off the tracker**
   ([#4569](https://github.com/mcbelton/proofkin/issues/4569)). When a resumed run makes a pull
   request step's branch again and the model that resolves its conflicts ends with `NOT DONE:`,

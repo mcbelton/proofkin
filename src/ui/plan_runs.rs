@@ -1393,9 +1393,10 @@ async fn run_plan_here(
     let by_watch = progress.by_watch;
     let via = progress.via.clone();
     let schedule = progress.schedule.clone();
+    let release = via.as_deref() == Some(release_flow::VIA) || progress.release_bump.is_some();
     // A fresh retry of a stopped run isn't the original release checkpoint.
     // Its sign-off must not fall through to ordinary model delegation.
-    if via.as_deref() == Some(release_flow::VIA) && progress.release_bump.is_none() {
+    if release && progress.release_bump.is_none() {
         ready.delegate_off = true;
     }
     let squads = shared.squads.lock().unwrap().clone();
@@ -1766,6 +1767,7 @@ async fn run_plan_here(
         lessons: Default::default(),
         owner_profile: Some(shared.info.profile.clone()),
         release_bump: progress.lock().unwrap().release_bump.clone(),
+        release,
         skills: None,
         merge_checks: Default::default(),
         // Each step's images are kept under its task's id (#1401).
@@ -2650,6 +2652,58 @@ mod tests {
         panic!("never: {what}");
     }
 
+    /// #4742: a release's bump that is resumed here still asks for its owner's permission before
+    /// its pull request opens, and so does the run that resumes that one. Its folder is linked to
+    /// the protected repository, whose releases nobody allowed, so it is refused by that alone.
+    #[tokio::test]
+    async fn a_releases_bump_resumed_in_the_web_ui_still_asks_for_its_owners_permission() {
+        use crate::github::{Repo, RepoStore};
+        use crate::plan::testing::{
+            BUMP_EMPTY, BUMP_REFUSED, BUMPER, join, stand_in, stopped_bump, why_not_shipped,
+        };
+
+        let boss = super::super::images::tests::boss().await;
+        let s = boss.server.shared.clone();
+        let profile = &s.info.profile;
+        RepoStore {
+            repos: vec![Repo {
+                name: "app".into(),
+                slug: "mcbelton/proofkin".into(),
+                host: "github.com".into(),
+                branch: "main".into(),
+                path: s.info.workspace.join("app"),
+            }],
+        }
+        .save(&profile.repos_path())
+        .unwrap();
+        let peers = stand_in(BUMPER);
+        peers.allow(profile).unwrap();
+        for peer in peers.trusted().unwrap() {
+            s.agent.allow(peer);
+        }
+        join(&s.agent, &peers).await;
+        let (runs, going) = (profile.runs_dir(), profile.runs_in_progress_dir());
+        for (via, expected) in [(Some(release_flow::VIA), BUMP_REFUSED), (None, BUMP_EMPTY)] {
+            let _ = std::fs::remove_dir_all(&runs);
+            stopped_bump(&runs, &s.agent.id().to_string(), via);
+            let mut id = "run-1".to_owned();
+            for _ in 0..2 {
+                let ask = crate::resume::Ask::default();
+                let Json(started) = resume_run_for(&s, &id, &ask, None).await.unwrap();
+                id = started["run"].as_str().unwrap().to_owned();
+                until("the resumed run is saved", || {
+                    RunRecord::load(&runs, &id).is_ok()
+                        && crate::resume::still_going(&going, &id).is_none()
+                })
+                .await;
+                let run = RunRecord::load(&runs, &id).unwrap();
+                let why = why_not_shipped(&run);
+                assert!(why.contains(expected), "{via:?}: {why}");
+            }
+        }
+        boss.agent.shutdown().await;
+    }
+
     /// The boss whose folder data's plan conventions say `wait: overlapping`, with plan 1 (a code
     /// step that changed src/x.rs, its pull request, then a sign-off) running and plan 2, which
     /// changes src/x.rs too, about to start.
@@ -2891,6 +2945,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let states = ["fix", "ship", "live"].map(|step| (step.to_owned(), done.clone()));
         let states = BTreeMap::from(states);
@@ -3293,6 +3348,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let mut run = RunRecord::new(
             "boss",
@@ -3344,6 +3400,7 @@ mod tests {
             merge_attempts: Default::default(),
             reviewed_declines: Default::default(),
             built_on: None,
+            repo: None,
             work: SentWork::Task {
                 task: Box::new(LlmTask::new(Provider::Copilot, "Build the ui")),
                 origin: None,

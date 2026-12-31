@@ -165,12 +165,31 @@ pub struct Project {
 }
 
 /// The repository a step works in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRepo {
     /// None when the members of the step's squad share it from several hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// `owner/repo`, or `organization/project/repository` on Azure Repos.
     pub slug: String,
+}
+
+impl StepRepo {
+    /// The one linked to `folder`, as `peer` shares it; none when that isn't known.
+    pub(crate) fn of_folder(peer: &PeerInfo, folder: &str) -> Option<Self> {
+        let share = peer.shares.iter().find(|share| share.name == folder)?;
+        let (host, slug) = share.repo_parts()?;
+        Some(Self {
+            host: Some(host.to_owned()),
+            slug: slug.to_owned(),
+        })
+    }
+
+    /// Whether both are known to be the same repository, on the same host.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        let hosts = self.host.as_deref().zip(other.host.as_deref());
+        self.slug.eq_ignore_ascii_case(&other.slug) && hosts.is_some_and(|(a, b)| same_host(a, b))
+    }
 }
 
 impl Project {
@@ -467,16 +486,7 @@ pub fn named_by(profile: &Profile, plan: &Plan) -> Option<Project> {
 /// or as every connected member of its squad that shares it does. None when that isn't known.
 pub fn step_repo(step: &Step, peers: &[PeerInfo], squads: &SquadStore) -> Option<StepRepo> {
     let folder = step.share.as_deref()?;
-    let linked = |peer: &PeerInfo| {
-        peer.shares
-            .iter()
-            .find(|share| share.name == folder)
-            .and_then(|share| share.repo_parts())
-            .map(|(host, slug)| StepRepo {
-                host: Some(host.to_owned()),
-                slug: slug.to_owned(),
-            })
-    };
+    let linked = |peer: &PeerInfo| StepRepo::of_folder(peer, folder);
     match &step.target {
         Target::Peer(name) => peers.iter().find(|p| &p.name == name).and_then(linked),
         Target::Squad(name) => {
@@ -1019,6 +1029,7 @@ pub(crate) mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         }
     }
 

@@ -25,6 +25,10 @@ use sha2::{Digest, Sha256};
 use crate::llm::Provider;
 use crate::pulls::peer_approve::{AutoApprove, AutoPolicy};
 
+/// Set for every process a model runs or that runs for one, its checks too: what only the
+/// profile's owner may do is refused there (#4742).
+pub const MODEL_SHELL_VAR: &str = "PROOFKIN_MODEL_SHELL";
+
 /// Inherited credential/config variables that must not leak into an agent's
 /// provider processes; each agent sets its own instead. Its work folder (`PROOFKIN_WORK_DIR`,
 /// see [`WORK_DIR_VAR`]) stays its own too, so the tests a check runs never put their profiles'

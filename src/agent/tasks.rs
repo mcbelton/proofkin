@@ -3085,6 +3085,7 @@ Your task:
                 part.trim_end()
             };
         }
+        let reported = output.trim_end().len();
         if let Some(note) = &kept {
             output = format!("{}\n\n{note}", output.trim_end());
         }
@@ -3211,6 +3212,8 @@ Your task:
                 Err(e) => return Err(e),
             }
         }
+        // A pull request description in the report ends where its words do (#4643).
+        output = crate::pulls::body::set_apart(output, reported);
         // Results leave this machine: secrets the model or a check printed stay here.
         output = crate::redact::redact_with_note(&output, &self.name);
         let answer = answer.and_then(|(before, answer)| answer_range(&output, &before, &answer));
@@ -4051,6 +4054,7 @@ mod tests {
             conflicts: None,
             log: None,
             reporter: Default::default(),
+            time_left: None,
         };
         let inner = &agent.inner;
         inner
@@ -4107,6 +4111,7 @@ mod tests {
             conflicts: None,
             log: None,
             reporter: Default::default(),
+            time_left: None,
         };
         let inner = &agent.inner;
         inner
@@ -4167,6 +4172,7 @@ mod tests {
             conflicts: None,
             log: None,
             reporter: round,
+            time_left: None,
         };
         let inner = &agent.inner;
         inner

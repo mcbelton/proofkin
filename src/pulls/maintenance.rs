@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::awake::{TICK, counted};
 use crate::evidence::CheckComparisons;
 use crate::github::Transient;
 use crate::llm::{Access, Provider};
@@ -22,6 +23,82 @@ impl fmt::Display for MachineStop {
 }
 
 impl std::error::Error for MachineStop {}
+
+/// How long the model of a pull request step's round may run in one try (#4664), whichever kind
+/// of round it is and whichever peer runs it. The round's waits and its checks don't count.
+pub(crate) const ROUND_MODEL_LIMIT: Duration = Duration::from_secs(90 * 60);
+
+/// What a round stopped at [`ROUND_MODEL_LIMIT`] says first, before how long it ran and what
+/// it had changed.
+pub(crate) const AT_LIMIT: &str = "the round reached its time limit after ";
+
+/// What a round stopped just before its step's `timeout=` would end it says first.
+pub(crate) const NEAR_TIMEOUT: &str = "the round neared the end of its step's time limit after ";
+
+/// A round stopped at a time limit (#4664), its own ([`AT_LIMIT`]) or its step's
+/// ([`NEAR_TIMEOUT`]): it says how long it ran, what it had changed and what is kept.
+#[derive(Debug)]
+pub(crate) struct RoundLimit(pub String);
+
+impl fmt::Display for RoundLimit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RoundLimit {}
+
+/// How long the model of a round's try may run, and has run so far.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ModelTime {
+    pub(crate) limit: Duration,
+    ran: Duration,
+}
+
+impl Default for ModelTime {
+    fn default() -> Self {
+        Self {
+            limit: ROUND_MODEL_LIMIT,
+            ran: Duration::ZERO,
+        }
+    }
+}
+
+impl ModelTime {
+    pub(crate) fn ran(&self) -> Duration {
+        self.ran
+    }
+
+    /// What the model's run `work` gives, or None, with `work` dropped, once the try's model
+    /// ran for its limit in all. Neither the time the machine sleeps counts, nor a tick that
+    /// ends while `waits()` holds, as when the model waits for a check slot.
+    pub(crate) async fn limited<T>(
+        &mut self,
+        waits: impl Fn() -> bool,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        let mut work = Box::pin(work);
+        loop {
+            let left = self.limit.saturating_sub(self.ran);
+            if left.is_zero() {
+                return None;
+            }
+            let asked = left.min(TICK);
+            let start = Instant::now();
+            let done = tokio::select! {
+                biased;
+                done = &mut work => Some(done),
+                () = tokio::time::sleep(asked) => None,
+            };
+            if !waits() {
+                self.ran += counted(asked, start.elapsed());
+            }
+            if done.is_some() {
+                return done;
+            }
+        }
+    }
+}
 
 /// A round's model never got to work, as its provider's sign-in failed on this machine
 /// (#4476): the round failed for the machine, not for its work, so it costs nothing, and its
@@ -62,11 +139,14 @@ impl fmt::Display for UnreadStop {
 
 impl std::error::Error for UnreadStop {}
 
-/// Whether `error` stopped a round's try for its machine: it stopped the try
-/// ([`MachineStop`]), its model's sign-in failed there ([`SignInStop`]), or what its last try
-/// kept there can't be read ([`UnreadStop`]).
+/// Whether `error` stopped a round's try for its machine or its time: the machine stopped the
+/// try ([`MachineStop`]), it reached a time limit ([`RoundLimit`]), its model's sign-in failed
+/// there ([`SignInStop`]), or what its last try kept there can't be read ([`UnreadStop`]).
 pub(crate) fn stopped_here(error: &anyhow::Error) -> bool {
-    error.is::<MachineStop>() || error.is::<SignInStop>() || error.is::<UnreadStop>()
+    error.is::<MachineStop>()
+        || error.is::<RoundLimit>()
+        || error.is::<SignInStop>()
+        || error.is::<UnreadStop>()
 }
 
 /// A review round's or CI fix's failure in its model's work or the checks of that work
@@ -181,6 +261,8 @@ pub(crate) fn branch_moved(error: &anyhow::Error) -> bool {
 pub(crate) enum Stop {
     /// The machine stopped it ([`MachineStop`]).
     Machine,
+    /// It reached its time limit, or its step's was about to end it ([`RoundLimit`]).
+    Limit,
     /// The sign-in of its model's provider failed on this machine ([`SignInStop`]).
     SignIn(Provider),
     /// What its last try kept can't be read yet ([`UnreadStop`]).
@@ -197,6 +279,9 @@ impl Stop {
     pub(crate) fn of(error: &anyhow::Error) -> Option<Self> {
         if error.is::<MachineStop>() {
             return Some(Self::Machine);
+        }
+        if error.is::<RoundLimit>() {
+            return Some(Self::Limit);
         }
         if let Some(stop) = error.downcast_ref::<SignInStop>() {
             return Some(Self::SignIn(stop.provider));
@@ -215,10 +300,10 @@ impl Stop {
 
     /// What a round whose tries ran out says of its last stop to the person it then needs,
     /// besides its last error: that it was GitHub's connection (#1588). Nothing for the
-    /// machine, whose error says what stopped it.
+    /// machine or a time limit, whose error says what stopped it.
     pub(crate) fn gave_up(self) -> Option<String> {
         match self {
-            Self::Machine | Self::SignIn(_) | Self::Unread => None,
+            Self::Machine | Self::Limit | Self::SignIn(_) | Self::Unread => None,
             Self::Github(transient) => {
                 Some(format!("GitHub's connection kept failing ({transient})"))
             }
@@ -260,6 +345,8 @@ pub(crate) struct RetryRound {
     /// The tries that stopped before they finished ([`Stop`]).
     stops: usize,
     wait: Option<RetryWait>,
+    /// How long this try's model may run, and has run (#4664).
+    pub(crate) model: ModelTime,
     pub(crate) done: bool,
     pub(crate) needs_person: bool,
     pub(crate) requested: bool,
@@ -781,6 +868,7 @@ impl RetryWait {
                 "trying again at {at} UTC: the last try stopped for the machine: {}",
                 self.why,
             ),
+            Stop::Limit => format!("trying again at {at} UTC: {}", self.why),
             Stop::SignIn(_) => format!(
                 "waiting for a sign-in: trying again at {at} UTC, without using a try: {}",
                 self.why,
@@ -852,6 +940,7 @@ impl RetryRound {
             self.stops = 0;
             self.load_waits = 0;
             self.wait = None;
+            self.model.ran = Duration::ZERO;
             self.done = false;
             self.base_merges.clear();
         } else if self.review.edits.is_some() {
@@ -1074,6 +1163,7 @@ impl RetryRound {
         let Some(stop) = Stop::of(error) else {
             return false;
         };
+        self.model.ran = Duration::ZERO;
         let why = match error.downcast_ref::<MachineStop>() {
             Some(machine) => machine.0.clone(),
             None => format!("{error:#}"),
@@ -1217,15 +1307,67 @@ pub(crate) fn failed_checks(results: &[crate::evidence::CheckResult], defer_to_c
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::time::Duration;
 
     use super::{
-        KeptOn, KeptRound, MachineStop, PushFailed, RETRY_DELAYS, RetryRound, SignInStop, Stop,
-        ThreadChanges, Unpushed, WorkFailed, why_failed,
+        KeptOn, KeptRound, MachineStop, ModelTime, PushFailed, RETRY_DELAYS, ROUND_MODEL_LIMIT,
+        RetryRound, RoundLimit, SignInStop, Stop, ThreadChanges, Unpushed, WorkFailed, why_failed,
     };
+    use crate::awake::TICK;
     use crate::github::Transient;
     use crate::llm::policy::WriteRefusals;
     use crate::llm::{Access, Provider};
+
+    /// #4664: the limit counts the time a try's model runs, over all of its runs, and not the
+    /// hour it waits for a check slot. A run that ends in time gives its answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_rounds_time_limit_counts_its_models_runs_but_not_their_waits() {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut model = ModelTime::default();
+        let first = model.limited(|| false, tokio::time::sleep(30 * MINUTE));
+        assert_eq!(first.await, Some(()));
+        assert_eq!(model.ran(), 30 * MINUTE);
+
+        let waits = Cell::new(true);
+        let start = tokio::time::Instant::now();
+        let work = async {
+            tokio::time::sleep(60 * MINUTE).await;
+            waits.set(false);
+            std::future::pending::<()>().await;
+        };
+        assert_eq!(model.limited(|| waits.get(), work).await, None);
+        assert_eq!(model.ran(), ROUND_MODEL_LIMIT);
+        let took = start.elapsed();
+        let expected = 60 * MINUTE + ROUND_MODEL_LIMIT - 30 * MINUTE;
+        assert!(expected - took <= TICK, "{took:?}");
+    }
+
+    /// #4664: a try stopped at a time limit waits and counts as one the machine stopped, and
+    /// its card says the limit stopped it, not the machine. The next try has the whole limit.
+    #[tokio::test(start_paused = true)]
+    async fn tries_stopped_at_a_time_limit_wait_and_count_as_machine_stops_do() {
+        let why = "the round reached its time limit after 90 minutes, having changed `a.rs`";
+        let stop: anyhow::Error = RoundLimit(why.to_owned()).into();
+        let mut retry = RetryRound::default();
+        for delay in RETRY_DELAYS {
+            let model = &mut retry.model;
+            assert_eq!(
+                model.limited(|| false, std::future::pending::<()>()).await,
+                None
+            );
+            assert!(retry.put_off(&stop, RETRY_DELAYS));
+            assert_eq!(retry.model.ran(), Duration::ZERO);
+            let wait = retry.waiting().unwrap();
+            assert_eq!(wait.remaining(), delay);
+            let card = wait.message();
+            assert!(card.starts_with("trying again at "), "{card}");
+            assert!(card.ends_with(&format!(" UTC: {why}")), "{card}");
+            tokio::time::advance(delay).await;
+        }
+        assert!(!retry.put_off(&stop, RETRY_DELAYS));
+        assert!(retry.stops_exhausted());
+    }
 
     #[test]
     fn smaller_test_batches_are_compared_with_the_base_again() {

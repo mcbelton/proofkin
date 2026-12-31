@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::github::RepoStore;
 use crate::pulls::approvals::Hub;
-use crate::release_publish::GitHub;
+use crate::release_publish::{GitHub, Role};
 use crate::repo_lessons::{By, release_auto::Change};
 use crate::tracker::{Api, Reply};
 
@@ -41,16 +41,27 @@ struct Fake {
     restart_due: bool,
     /// The plan it drafts, instead of [`PLAN`].
     drafted: Option<&'static str>,
+    /// The repository, instead of example/app.
+    slug: Option<&'static str>,
+    /// The name and the GraphQL id GitHub answers with for the linked name.
+    resolved: Option<(&'static str, &'static str)>,
+    /// What GitHub answers of a protected one, instead of [`role`]'s maintainer.
+    role: Option<fn(&Fake) -> Value>,
+    /// The owner turns the releases off during this call.
+    turns_off: Option<(&'static str, Profile, Repo)>,
 }
 
 #[async_trait]
 impl Api for Fake {
     async fn graphql(&self, query: &str, vars: Value) -> Result<Reply> {
-        assert_eq!(vars["owner"], "example");
-        assert_eq!(vars["name"], "app");
+        let slug = self.slug();
+        let (owner, name) = slug.split_once('/').unwrap();
+        assert_eq!(vars["owner"], owner);
+        assert_eq!(vars["name"], name);
         let repo = if query.contains("query ReleaseRepo") {
             self.calls.lock().unwrap().push("trigger".into());
-            json!({"nameWithOwner":"example/app", "defaultBranchRef":{"name":"main"},
+            let (name, id) = self.resolved.unwrap_or((slug, "R_other"));
+            json!({"id":id, "nameWithOwner":name, "defaultBranchRef":{"name":"main"},
                 "latestRelease":{"tagName":"v1.2.3","tagCommit":{
                     "oid":"old","committedDate":"2026-01-01T00:00:00Z"}}})
         } else if query.contains("query ReleaseTarget") {
@@ -61,7 +72,7 @@ impl Api for Fake {
             } else {
                 OBJECT
             };
-            json!({"name":"app","nameWithOwner":"example/app",
+            json!({"id":"R_other","name":name,"nameWithOwner":slug,
                 "defaultBranchRef":{"name":"main","target":{"oid":"newer"}},
                 "ref":tagged.then(|| json!({"target":{"oid":object,"target":{"oid":SHA}}}))})
         } else if query.contains("query ReleaseCommit") {
@@ -107,7 +118,7 @@ impl Hub for Fake {
     }
 
     async fn get(&self, endpoint: &str) -> Result<Value> {
-        let path = endpoint.strip_prefix("repos/example/app/").unwrap();
+        let path = self.path(endpoint);
         self.calls.lock().unwrap().push(path.to_owned());
         let status = if self.conclusion.is_some() {
             "completed"
@@ -117,7 +128,7 @@ impl Hub for Fake {
         Ok(match path {
             "pulls/17" => json!({"merged":self.merged, "merged_at":self.merged_at,
                 "state":if self.closed {"closed"} else {"open"},
-                "base":{"ref":"main","repo":{"full_name":"example/app","default_branch":"main"}},
+                "base":{"ref":"main","repo":{"full_name":self.slug(),"default_branch":"main"}},
                 "merge_commit_sha":SHA}),
             "rules/branches/main" if self.protected => json!([]),
             "branches/main/protection" if self.protected => json!({
@@ -158,7 +169,10 @@ impl Boss for Fake {
     async fn upgrade_file(&self, name: &str, url: &str) -> Result<Vec<u8>> {
         assert_eq!(
             url,
-            format!("https://github.com/example/app/releases/download/v1.2.4/{name}")
+            format!(
+                "https://github.com/{}/releases/download/v1.2.4/{name}",
+                self.slug()
+            )
         );
         self.calls.lock().unwrap().push(format!("public {name}"));
         ensure!(
@@ -169,7 +183,7 @@ impl Boss for Fake {
     }
 
     fn attest(&self, repo: &str, bundles: &[u8]) -> Result<crate::upgrade::attestation::Attested> {
-        assert_eq!(repo, "example/app");
+        assert_eq!(repo, self.slug());
         assert_eq!(bundles, b"ATTESTATIONS.jsonl");
         Ok(crate::upgrade::attestation::Attested::for_test(
             "1.2.4".parse()?,
@@ -191,6 +205,7 @@ impl Boss for Fake {
         reserve: &mut (dyn FnMut() -> Result<()> + Send),
     ) -> Result<()> {
         assert_eq!(manifest, crate::evidence::sha256_hex(&self.file(FILES[0])));
+        self.off_at("upgrade");
         reserve()?;
         self.calls
             .lock()
@@ -212,6 +227,7 @@ impl Boss for Fake {
         assert!(ask.plan().contains("1.2.3"));
         assert!(ask.note().contains("1.2.4"));
         self.calls.lock().unwrap().push("draft".into());
+        self.off_at("draft");
         Ok(self.drafted.unwrap_or(PLAN).into())
     }
 
@@ -219,7 +235,7 @@ impl Boss for Fake {
         assert!(!run.is_empty());
         assert_eq!(plan, self.drafted.unwrap_or(PLAN));
         assert_eq!(bump.signoff, "ok");
-        assert_eq!(bump.repository.slug, "example/app");
+        assert_eq!(bump.repository.slug, self.slug());
         assert_eq!(bump.old.to_string(), "1.2.3");
         assert_eq!(bump.new.to_string(), "1.2.4");
         if let Some((profile, patch)) = &self.sign {
@@ -237,7 +253,7 @@ impl Boss for Fake {
             run: run.to_owned(),
             pull: (!self.stopped).then(|| PullRef {
                 number: 17,
-                url: "https://github.com/example/app/pull/17".into(),
+                url: format!("https://github.com/{}/pull/17", self.slug()),
             }),
             ended: self.stopped,
         }))
@@ -260,6 +276,25 @@ const FILES: &[&str] = &[
 ];
 
 impl Fake {
+    fn slug(&self) -> &'static str {
+        self.slug.unwrap_or("example/app")
+    }
+
+    fn path<'a>(&self, endpoint: &'a str) -> &'a str {
+        let path = endpoint
+            .strip_prefix("repos/")
+            .and_then(|path| path.strip_prefix(self.slug()));
+        path.and_then(|path| path.strip_prefix('/')).unwrap()
+    }
+
+    fn off_at(&self, call: &str) {
+        if let Some((at, p, repo)) = &self.turns_off
+            && *at == call
+        {
+            turn_off(p, repo);
+        }
+    }
+
     fn called(&self, what: &str) -> usize {
         self.calls
             .lock()
@@ -288,7 +323,7 @@ impl Fake {
             .filter(|(_, n)| Some(**n) != self.missing)
             .map(|(id, name)| {
                 json!({"id":id,"name":name,"browser_download_url":
-                    format!("https://github.com/example/app/releases/download/v1.2.4/{name}")})
+                    format!("https://github.com/{}/releases/download/v1.2.4/{name}", self.slug())})
             })
             .collect();
         let mut release = self.published.lock().unwrap().clone().unwrap_or(json!({}));
@@ -302,9 +337,16 @@ impl Fake {
 #[async_trait]
 impl GitHub for Fake {
     async fn rest(&self, method: &str, endpoint: &str, body: Option<Value>) -> Result<Value> {
-        let path = endpoint.strip_prefix("repos/example/app/").unwrap();
+        if endpoint == format!("repos/{}", self.slug()) {
+            assert!(self.slug.is_some(), "only a protected one costs a call");
+            self.calls.lock().unwrap().push("role".into());
+            let answer = self.role.unwrap_or(|_| role(7, PROTECTED, true));
+            return Ok(answer(self));
+        }
+        let path = self.path(endpoint);
         let call = format!("{method} {path}");
         self.calls.lock().unwrap().push(call.clone());
+        self.off_at(&call);
         ensure!(self.rejected != Some(call.as_str()), "connection lost");
         Ok(match (method, path) {
             ("GET", p) if p == format!("compare/{SHA}...main") => json!({"status":"ahead"}),
@@ -349,12 +391,14 @@ impl GitHub for Fake {
     }
 
     async fn download(&self, endpoint: &str) -> Result<Vec<u8>> {
-        let id: usize = endpoint
-            .strip_prefix("repos/example/app/releases/assets/")
+        let id: usize = self
+            .path(endpoint)
+            .strip_prefix("releases/assets/")
             .unwrap()
             .parse()?;
         let name = FILES[id];
         self.calls.lock().unwrap().push(format!("asset {name}"));
+        self.off_at(&format!("asset {name}"));
         Ok(if self.broken == Some(name) {
             vec![0]
         } else {
@@ -911,13 +955,13 @@ fn only_github_com_repositories_can_turn_automatic_releases_on() {
     assert!(!Settings::read(&p, &repo).unwrap().enabled);
 }
 
-fn fixture(protected: bool) -> (tempfile::TempDir, Profile, Repo) {
+fn linked(slug: &str) -> (tempfile::TempDir, Profile, Repo) {
     let root = tempfile::tempdir().unwrap();
     let p = Profile::open_in(root.path(), "boss").unwrap();
     p.save().unwrap();
     let repo = Repo {
         name: "app".into(),
-        slug: "example/app".into(),
+        slug: slug.into(),
         host: "github.com".into(),
         branch: "main".into(),
         path: root.path().join("app"),
@@ -927,20 +971,25 @@ fn fixture(protected: bool) -> (tempfile::TempDir, Profile, Repo) {
     }
     .save(&p.repos_path())
     .unwrap();
+    (root, p, repo)
+}
+
+fn owner() -> By {
+    By {
+        name: "owner".into(),
+        id: "id".into(),
+    }
+}
+
+fn fixture(protected: bool) -> (tempfile::TempDir, Profile, Repo) {
+    let (root, p, repo) = linked("example/app");
     Change {
         enabled: Some(true),
         trigger: Some(Trigger::Urgent),
         workflows: (!protected).then(|| vec!["windows".into()]),
+        ..Default::default()
     }
-    .save(
-        &p,
-        &repo,
-        &By {
-            name: "owner".into(),
-            id: "id".into(),
-        },
-        "test",
-    )
+    .save(&p, &repo, &owner(), "test")
     .unwrap();
     (root, p, repo)
 }
@@ -1030,6 +1079,7 @@ async fn only_the_selected_trigger_starts_a_bump_and_disabled_repositories_do_no
         ordinary: true,
         ..Default::default()
     };
+    let gate = Gate::of(&p, &repo).unwrap();
     for (trigger, github, starts) in [
         (Trigger::After(2.try_into().unwrap()), &fake, false),
         (Trigger::After(1.try_into().unwrap()), &ordinary, true),
@@ -1039,15 +1089,15 @@ async fn only_the_selected_trigger_starts_a_bump_and_disabled_repositories_do_no
         (Trigger::Urgent, &fake, true),
     ] {
         let mut state = State::waiting_for_trigger();
-        state.trigger(github, &repo, &trigger).await.unwrap();
+        state.trigger(github, &gate, &repo, &trigger).await.unwrap();
         assert_eq!(state.stage == Stage::Bump, starts, "{trigger:?}");
     }
     let mut state = State::waiting_for_trigger();
     let schedule = Trigger::Schedule("every 2h".into());
-    state.trigger(&fake, &repo, &schedule).await.unwrap();
+    state.trigger(&fake, &gate, &repo, &schedule).await.unwrap();
     assert_eq!(state.stage, Stage::Trigger);
     state.scheduled_from_ms -= 7_201_000;
-    state.trigger(&fake, &repo, &schedule).await.unwrap();
+    state.trigger(&fake, &gate, &repo, &schedule).await.unwrap();
     assert_eq!(state.stage, Stage::Bump);
     assert!(
         state
@@ -1123,4 +1173,413 @@ async fn restart_keeps_the_draft_and_never_submits_an_acknowledged_plan_again() 
     );
     reach(&p, &repo, &second, Stage::Merge).await;
     assert_eq!(second.calls.lock().unwrap().as_slice(), ["submit"]);
+}
+
+const PROTECTED: &str = "mcbelton/proofkin";
+
+/// GitHub's answer about a repository and the account's role there.
+fn role(id: u64, name: &str, maintain: bool) -> Value {
+    json!({"id":id,"full_name":name,
+        "permissions":{"admin":false,"maintain":maintain,"push":true}})
+}
+
+/// The owner turns the releases of a protected repository on.
+fn allow(p: &Profile, repo: &Repo) {
+    let role = Role {
+        id: 7,
+        repo: PROTECTED.into(),
+        allowed: true,
+    };
+    Change {
+        enabled: Some(true),
+        trigger: Some(Trigger::Urgent),
+        workflows: Some(vec!["windows".into()]),
+        allow_protected: Some(true),
+    }
+    .save_with(Some(&role), p, repo, &owner(), "test")
+    .unwrap();
+}
+
+pub(crate) fn turn_off(p: &Profile, repo: &Repo) {
+    let off = Change {
+        enabled: Some(false),
+        ..Default::default()
+    };
+    off.save(p, repo, &owner(), "test").unwrap();
+}
+
+fn protected_fixture() -> (tempfile::TempDir, Profile, Repo) {
+    let (root, p, repo) = linked(PROTECTED);
+    allow(&p, &repo);
+    (root, p, repo)
+}
+
+fn protected_fake() -> Fake {
+    Fake {
+        merged: true,
+        conclusion: Some("success"),
+        slug: Some(PROTECTED),
+        ..Default::default()
+    }
+}
+
+/// A protected repository whose release waits for its bump to merge.
+pub(crate) async fn protected_bump() -> (tempfile::TempDir, Profile, Repo) {
+    let (root, p, repo) = protected_fixture();
+    let fake = Fake {
+        merged: false,
+        ..protected_fake()
+    };
+    reach(&p, &repo, &fake, Stage::Merge).await;
+    (root, p, repo)
+}
+
+fn held(p: &Profile) -> String {
+    let cards = cards(p).unwrap();
+    cards[0]["hold"].as_str().unwrap_or_default().to_owned()
+}
+
+#[tokio::test]
+async fn a_protected_release_goes_through_every_stage_and_is_confirmed_right_before_each_write() {
+    let (_root, p, repo) = protected_fixture();
+    let mut fake = protected_fake();
+    reach(&p, &repo, &fake, Stage::Deploy).await;
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    fake.running = Some("1.2.4");
+    reach(&p, &repo, &fake, Stage::Deployed).await;
+    for call in [
+        "draft",
+        "submit",
+        "POST git/tags",
+        "POST git/refs",
+        "PATCH releases/71",
+        "upgrade 1.2.4",
+    ] {
+        assert_eq!(fake.called(call), 1, "{call}");
+    }
+    let calls = fake.calls.lock().unwrap();
+    for write in ["POST git/tags", "POST git/refs", "PATCH releases/71"] {
+        let at = calls.iter().position(|call| call == write).unwrap();
+        assert_eq!(calls[at - 1], "role", "{write}");
+    }
+}
+
+/// Its permission was written into the profile's file, not given by its owner.
+#[tokio::test]
+async fn a_release_with_a_permission_nobody_gave_is_audited_once_however_often_it_looks() {
+    let (_root, p, repo) = linked(PROTECTED);
+    let permission = json!({"id": 7, "host": "github.com", "repo": PROTECTED, "by": "ada",
+        "by_id": "id", "at_ms": 1});
+    Store::update(&p.dir, &repo, |store| {
+        store.release_auto = Settings {
+            enabled: true,
+            trigger: Trigger::Urgent,
+            workflows: vec!["windows".into()],
+        };
+        store.release_permission = Some(serde_json::from_value(permission).unwrap());
+    })
+    .unwrap();
+    let fake = Fake {
+        merged: false,
+        ..protected_fake()
+    };
+    reach(&p, &repo, &fake, Stage::Merge).await;
+    for _ in 0..2 {
+        let asked = fake.called("role");
+        tick(&p, &repo, &fake, &fake).await.unwrap();
+        assert!(fake.called("role") > asked);
+        let log = crate::audit::AuditLog::read(&p.audit_path(), 20).unwrap();
+        let unknown = "doesn't say that anyone allowed them: the profile's file names ada";
+        let said = log
+            .iter()
+            .filter(|e| e.origin.as_deref().is_some_and(|o| o.contains(unknown)));
+        assert_eq!(said.count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn turning_a_protected_release_off_between_two_stages_stops_it_and_says_what_was_done() {
+    for (stage, done, next) in [
+        (Stage::Bump, "Nothing was done yet", Stage::Merge),
+        (
+            Stage::Merge,
+            "Plan 42 was started for the version bump; pull request #17 was opened",
+            Stage::Checks,
+        ),
+        (Stage::Ready, "it merged as commit aaaaaaa", Stage::Publish),
+        (Stage::Publish, "tag v1.2.4 was made", Stage::Verify),
+        (Stage::Deploy, "the release was published", Stage::Restart),
+    ] {
+        let (_root, p, repo) = protected_fixture();
+        let fake = protected_fake();
+        reach(&p, &repo, &fake, stage).await;
+        turn_off(&p, &repo);
+        let before = fake.calls.lock().unwrap().len();
+        tick(&p, &repo, &fake, &fake).await.unwrap();
+        assert_eq!(fake.calls.lock().unwrap().len(), before, "{stage:?}");
+        let why = held(&p);
+        assert!(
+            why.starts_with("releases of mcbelton/proofkin are protected: its owner took"),
+            "{why}"
+        );
+        assert!(why.ends_with(done), "{stage:?}: {why}");
+        assert_eq!(cards(&p).unwrap()[0]["enabled"], false);
+        // Allowed again, it goes on from there and makes nothing twice.
+        allow(&p, &repo);
+        assert!(held(&p).is_empty());
+        assert_eq!(read(&p, &repo).unwrap().unwrap().stage, stage);
+        assert_eq!(cards(&p).unwrap()[0]["enabled"], true);
+        reach(&p, &repo, &fake, next).await;
+        for write in ["submit", "POST git/refs", "PATCH releases/71"] {
+            assert!(fake.called(write) <= 1, "{stage:?}: {write}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn taking_the_permission_back_while_a_stage_works_stops_its_next_write() {
+    for (during, never, done) in [
+        ("draft", "submit", "Nothing was done yet"),
+        (
+            "POST git/tags",
+            "POST git/refs",
+            "it merged as commit aaaaaaa",
+        ),
+        (
+            "asset SHA256SUMS",
+            "PATCH releases/71",
+            "tag v1.2.4 was made",
+        ),
+        (
+            "PATCH releases/71",
+            "upgrade 1.2.4",
+            "the release was published",
+        ),
+        ("upgrade", "upgrade 1.2.4", "the release was published"),
+    ] {
+        let (_root, p, repo) = protected_fixture();
+        let fake = Fake {
+            turns_off: Some((during, p.clone(), repo.clone())),
+            ..protected_fake()
+        };
+        for _ in 0..12 {
+            // One whose checkpoint wasn't kept says so, and stopped all the same.
+            let _ = tick(&p, &repo, &fake, &fake).await;
+        }
+        let why = held(&p);
+        assert!(why.contains("the release stopped"), "{during}: {why}");
+        assert!(why.contains(done), "{during}: {why}");
+        assert_eq!(fake.called(never), 0, "{during}");
+        assert!(!Settings::read(&p, &repo).unwrap().enabled);
+    }
+}
+
+#[tokio::test]
+async fn an_account_that_lost_its_role_makes_no_tag_and_publishes_nothing() {
+    let (_root, p, repo) = protected_fixture();
+    let mut fake = protected_fake();
+    reach(&p, &repo, &fake, Stage::Ready).await;
+    fake.role = Some(|_| role(7, PROTECTED, false));
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    let why = held(&p);
+    assert!(why.starts_with("releases of mcbelton/proofkin are protected"));
+    assert!(why.contains("neither the admin nor the maintain role"));
+    assert_eq!(fake.called("POST git/tags"), 0);
+    // Its role is asked again each time, not kept from an earlier stage.
+    fake.role = None;
+    reach(&p, &repo, &fake, Stage::Publish).await;
+    fake.role = Some(|_| role(7, PROTECTED, false));
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    let why = held(&p);
+    assert!(why.contains("neither the admin nor the maintain role"));
+    assert!(why.contains("tag v1.2.4 was made"), "{why}");
+    assert_eq!(fake.called("PATCH releases/71"), 0);
+
+    let (_root, p, repo) = protected_fixture();
+    let fake = Fake {
+        role: Some(|fake| role(7, PROTECTED, fake.called("POST git/tags") == 0)),
+        ..protected_fake()
+    };
+    reach(&p, &repo, &fake, Stage::Ready).await;
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert_eq!(fake.called("POST git/refs"), 0);
+    assert!(held(&p).contains("tag v1.2.4 isn't confirmed"));
+}
+
+#[tokio::test]
+async fn a_renamed_repository_or_another_under_its_name_does_not_inherit_the_permission() {
+    let answers: [fn(&Fake) -> Value; 2] = [
+        |_| role(7, "mcbelton/renamed", true),
+        |_| role(8, PROTECTED, true),
+    ];
+    for answer in answers {
+        for (stage, write) in [
+            (Stage::Ready, "POST git/tags"),
+            (Stage::Publish, "PATCH releases/71"),
+        ] {
+            let (_root, p, repo) = protected_fixture();
+            let mut fake = protected_fake();
+            reach(&p, &repo, &fake, stage).await;
+            fake.role = Some(answer);
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            let why = held(&p);
+            assert!(
+                why.contains("not with the repository and name its owner allowed"),
+                "{why}"
+            );
+            assert_eq!(fake.called(write), 0);
+        }
+        // Its bump goes no further either, its plan's pull request included.
+        for (stage, step) in [(Stage::Bump, "draft"), (Stage::Merge, "pulls/17")] {
+            let (_root, p, repo) = protected_fixture();
+            let mut fake = protected_fake();
+            reach(&p, &repo, &fake, stage).await;
+            fake.role = Some(answer);
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            let why = may_bump(&p, &repo.host, PROTECTED).unwrap_err().to_string();
+            assert!(why.contains("not with the repository and name"), "{why}");
+            assert_eq!((held(&p), fake.called(step)), (why, 0));
+            // GitHub not answering changes nothing; its right answer lets it go on.
+            fake.role = Some(|_| json!({}));
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            assert!(may_bump(&p, &repo.host, PROTECTED).is_err());
+            fake.role = None;
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            assert!(held(&p).is_empty());
+            may_bump(&p, &repo.host, PROTECTED).unwrap();
+            assert_eq!(fake.called(step), 1);
+        }
+    }
+
+    let (_root, p, repo) = protected_bump().await;
+    let fake = Fake {
+        role: Some(|_| json!({})),
+        ..protected_fake()
+    };
+    tick(&p, &repo, &fake, &fake).await.unwrap();
+    assert!(held(&p).contains("couldn't check the GitHub account's role"));
+    may_bump(&p, &repo.host, PROTECTED).unwrap();
+}
+
+#[tokio::test]
+async fn a_protected_releases_bump_may_go_on_only_while_its_owner_allows_it() {
+    let (_root, p, repo) = protected_bump().await;
+    may_bump(&p, &repo.host, PROTECTED).unwrap();
+    turn_off(&p, &repo);
+    let why = may_bump(&p, &repo.host, PROTECTED).unwrap_err().to_string();
+    assert!(why.contains("the release stopped"), "{why}");
+}
+
+/// Renamed on GitHub and linked again under its new name, it has neither the permission nor the
+/// stopped release that its old link has. Another repository on that boss releases as before.
+#[tokio::test]
+async fn a_releases_bump_goes_nowhere_that_no_release_of_is_under_way() {
+    let (_root, p, mut repo) = protected_bump().await;
+    turn_off(&p, &repo);
+    repo.slug = "acme/other".into();
+    RepoStore {
+        repos: vec![repo.clone()],
+    }
+    .save(&p.repos_path())
+    .unwrap();
+    let why = may_bump(&p, &repo.host, &repo.slug).unwrap_err();
+    let why = why.to_string();
+    assert!(why.contains("release of acme/other is under way"), "{why}");
+
+    switch(&p, &repo, true);
+    let fake = Fake {
+        merged: false,
+        slug: Some("acme/other"),
+        role: Some(|_| role(8, "acme/other", true)),
+        ..protected_fake()
+    };
+    let urgent = Change {
+        trigger: Some(Trigger::Urgent),
+        ..Default::default()
+    };
+    urgent.save(&p, &repo, &owner(), "test").unwrap();
+    assert!(may_bump(&p, &repo.host, &repo.slug).is_err());
+    reach(&p, &repo, &fake, Stage::Merge).await;
+    may_bump(&p, &repo.host, &repo.slug).unwrap();
+}
+
+/// Known by its id, also on a boss that never allowed it.
+#[tokio::test]
+async fn the_protected_repository_under_another_name_starts_no_bump() {
+    use crate::release_publish::{PROTECTED_ID, PROTECTED_NODE};
+
+    const RENAMED: &str = "acme/renamed";
+    for (slug, name, why) in [
+        ("acme/alias", PROTECTED, "repository changed"),
+        (RENAMED, RENAMED, "releases of acme/renamed are protected"),
+    ] {
+        let (_root, p, repo) = linked(slug);
+        switch(&p, &repo, true);
+        let fake = Fake {
+            slug: Some(slug),
+            resolved: Some((name, PROTECTED_NODE)),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            tick(&p, &repo, &fake, &fake).await.unwrap();
+            assert!(held(&p).contains(why), "{}", held(&p));
+        }
+        assert_eq!(fake.called("draft"), 0);
+        if slug != RENAMED {
+            continue;
+        }
+        // Its owner can allow it under its new name.
+        let role = Role {
+            id: PROTECTED_ID,
+            repo: RENAMED.into(),
+            allowed: true,
+        };
+        let on = Change {
+            enabled: Some(true),
+            allow_protected: Some(true),
+            ..Default::default()
+        };
+        on.save_with(Some(&role), &p, &repo, &owner(), "test")
+            .unwrap();
+        reach(&p, &repo, &fake, Stage::Bump).await;
+    }
+}
+
+/// Nothing a peer sends and nothing a plan says carries the permission: it is read from the
+/// boss's own state, which only [`Change::save_with`] writes.
+#[tokio::test]
+async fn a_peers_message_or_a_plan_cannot_lift_the_refusal() {
+    use crate::protocol::Message;
+
+    let (_root, p, repo) = linked(PROTECTED);
+    let lift = json!({"repo":PROTECTED,"enabled":true,"allow_protected":true});
+    for kind in ["release_auto", "release_permission", "release_publish"] {
+        let mut sent = lift.clone();
+        sent["type"] = json!(kind);
+        let read: Message = serde_json::from_value(sent).unwrap();
+        assert_eq!(read, Message::Unknown, "{kind}");
+    }
+    let mut control = lift.clone();
+    for (key, value) in [("type", "control_request"), ("state", "online")] {
+        control[key] = json!(value);
+    }
+    control["request_id"] = json!(1);
+    control["now"] = json!(true);
+    let read: Message = serde_json::from_value(control).unwrap();
+    let read = serde_json::to_string(&read).unwrap();
+    assert!(!read.contains("allow_protected"), "{read}");
+
+    let named = format!("allow-protected: {PROTECTED}\n{PLAN}");
+    assert!(Plan::parse(&named).is_err());
+    let why = may_bump(&p, &repo.host, PROTECTED).unwrap_err();
+    assert_eq!(
+        why.to_string(),
+        "releases of mcbelton/proofkin are protected"
+    );
+    let on = Change {
+        enabled: Some(true),
+        ..Default::default()
+    };
+    assert!(on.save(&p, &repo, &owner(), "a peer").is_err());
+    assert!(!Settings::read(&p, &repo).unwrap().enabled);
 }

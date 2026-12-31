@@ -446,7 +446,7 @@ pub(super) fn snapshot(s: &Shared) -> Result<StateSnapshot, ApiError> {
     let releases = s.release_cards.lock().unwrap().clone();
     let holds = releases
         .iter()
-        .filter(|card| card["hold"].is_string())
+        .filter(|card| card["hold"].is_string() && card["enabled"] != false)
         .count();
     let backlog = s.backlog_needs_you.lock().unwrap();
     let waiting = waiting + approvals.len() + holds + backlog.len();
@@ -687,6 +687,13 @@ mod tests {
             json!({"repository":"github.com/example/app","number":2,
                 "why":"failed: step work failed","run":failed})
         );
+        // A held release waits for the owner too, unless they turned its releases off (#4742).
+        for (enabled, waiting) in [(true, 3), (false, 2)] {
+            *server.shared.release_cards.lock().unwrap() =
+                vec![json!({ "hold": "why", "enabled": enabled })];
+            let fields = snapshot(&server.shared).unwrap().fields;
+            assert_eq!(fields["counts"]["needs_you"], waiting, "{enabled}");
+        }
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }
@@ -892,6 +899,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         // Restoring a finished task has only its signed result, not its live progress.
         let mut restored = step_view(2, 1, &plan.steps[1], None);

@@ -4144,6 +4144,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let infra_merged = BTreeMap::from([("ship-infra".to_owned(), merged)]);
         assert_eq!(held("ship-api", &infra_merged), None);

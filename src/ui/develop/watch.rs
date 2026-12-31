@@ -1236,6 +1236,7 @@ mod tests {
             note: None,
             pull: None,
             built_on: None,
+            repo: None,
         };
         let states = BTreeMap::from([
             ("make".to_owned(), done("Added it.")),

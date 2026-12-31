@@ -412,7 +412,7 @@ impl Merges for Github<'_> {
         let base_commit = creds.plan_pull_base(&repo.slug, pull.number).await?.commit;
         let ready = ready_at(repo, pull, head, base_commit);
         creds
-            .merge_plan_pull(&repo.slug, id, &ready, still_may)
+            .merge_plan_pull(&repo.slug, id, &ready, still_may, &|_| Ok(()))
             .await
     }
 

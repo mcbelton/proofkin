@@ -701,6 +701,16 @@ impl GithubCredentials {
         .await
     }
 
+    /// The default branch of `repo` on its host, as it is now; none if the host names none.
+    pub(crate) async fn default_branch(&self, repo: &Repo) -> Result<Option<String>> {
+        let args = ["ls-remote", "--symref", "origin", "HEAD"];
+        let said = self.git(Some(&repo.path), &args).await?;
+        Ok(said.lines().find_map(|line| {
+            let (branch, name) = line.strip_prefix("ref: refs/heads/")?.split_once('\t')?;
+            (name == "HEAD").then(|| branch.to_owned())
+        }))
+    }
+
     /// Publishes a commit made on `head`, but only if the remote branch is still at `head`.
     /// With `merge`, the commit is made on `merge`, a merge of the base into `head`, and both
     /// are published. With `late`, a merge of the base's latest commit into the commit made
@@ -943,13 +953,29 @@ impl GithubCredentials {
             crate::worktree::read_note_under(&repo.path, crate::worktree::CI_QUEUED_REF, head)
                 .await?;
         let note = ci_queued_note(before.as_deref().unwrap_or(""), number, times);
+        self.note_in_clone(repo, crate::worktree::CI_QUEUED_REF, head, &note)
+            .await
+    }
+
+    /// Puts `text` on `commit` of the clone as its note under `reference`, in place of the one
+    /// it has. The note stays in the clone.
+    pub(crate) async fn note_in_clone(
+        &self,
+        repo: &Repo,
+        reference: &str,
+        commit: &str,
+        text: &str,
+    ) -> Result<()> {
+        if !full_commit_id(commit) {
+            bail!("{commit:?} isn't a full commit ID");
+        }
         let name = format!("user.name={}", self.user);
         let email = format!("user.email={}@users.noreply.{}", self.user, self.host);
-        let notes = format!("--ref={}", crate::worktree::CI_QUEUED_REF);
+        let notes = format!("--ref={reference}");
         self.git(
             Some(repo.path.as_path()),
             &[
-                "-c", &name, "-c", &email, "notes", &notes, "add", "-f", "-m", &note, head,
+                "-c", &name, "-c", &email, "notes", &notes, "add", "-f", "-m", text, commit,
             ],
         )
         .await
