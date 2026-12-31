@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "STOPPED-SELECTION-WAITS-FOR-EVERY-PROGRAM-4668",
+      "area": "checks",
+      "claim": "A selection of a package's programs that the time limit stopped is left to the pull request's CI until each test has passed in a later run in every program that has it: a pass in one says nothing of another's test of the same name (issue #4668).",
+      "tests": [
+        "lib::changed_tests::a_stopped_selection_runs_again_only_once_every_program_passed_its_tests"
+      ]
+    }
+  ]
+}

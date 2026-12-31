@@ -220,7 +220,7 @@ async fn restore_peer(
     }
     let owners = Own::of(profile);
     let origin = Origin::web_ui().restoring(body.change);
-    let edit = s.trust_edits.lock().unwrap();
+    let edit = s.agent.trust_edit();
     let (raised_control, saved) = s
         .info
         .profile

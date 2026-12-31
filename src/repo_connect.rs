@@ -1185,7 +1185,7 @@ impl<'a> Connector<'a> {
             .await
             .with_context(|| format!("cloning {repo} on {}", on.worker))?;
             crate::repo_new::hand_to_owner(&worker, &clone.name, self.owner_id)?;
-            let restart = if worker.is_running() {
+            let restart = if crate::workers::must_restart(self.owner, &worker).await {
                 format!(" Restart {} so it lets you use the folder.", on.worker)
             } else {
                 String::new()
@@ -2619,6 +2619,62 @@ mod tests {
         let err =
             account_choices(dir.path(), "https://gitlab.com/o/r", &accounts, None).unwrap_err();
         assert!(format!("{err:#}").contains("takes GitHub repositories"));
+    }
+
+    /// The clone stage beside the running worker (#4420): the worker lets its owner use the
+    /// folder at once, so the stage asks for no restart.
+    #[tokio::test]
+    async fn a_running_worker_lets_its_owner_use_the_clone_without_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = Profile::open_in(&tmp.path().join("profiles"), "boss").unwrap();
+        owner.save().unwrap();
+        let id = iroh::SecretKey::generate().public();
+        let spec = crate::workers::WorkerSpec {
+            name: "builder".into(),
+            ..Default::default()
+        };
+        let created =
+            crate::workers::create(&owner, id.into(), &owner.trust().unwrap(), &spec).unwrap();
+        let worker = created.worker;
+        let _lock = worker.lock_instance().unwrap();
+        let mut config = crate::AgentConfig::new("builder", iroh::SecretKey::generate());
+        config.network = crate::Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        config.trust = worker.trust().unwrap();
+        let (agent, _events) = crate::Agent::bind(config).await.unwrap();
+        agent.watch_peer_control_commands(worker.clone(), None);
+
+        let repo_dir = tmp.path().join("origin");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        origin(&repo_dir);
+        let gh = fake_gh(&tmp.path().join("gh.log"));
+        let mut connector = Connector::new(&owner, id, &NoStore, &gh);
+        connector.clone_from = Some(repo_dir.display().to_string());
+        let request = Request {
+            url: "https://github.com/octo/app".into(),
+            workers: vec!["builder".into()],
+            ..Request::default()
+        };
+        let octo = RepoAccount::GhAuth {
+            user: "octo".into(),
+        };
+        connector
+            .connect_account(&request.url, octo, None)
+            .await
+            .unwrap();
+        let done = connector
+            .apply(Stage::Clone, &request, &Answer::default())
+            .await
+            .unwrap();
+        let line = &done.lines[0];
+        assert!(line.contains("shared it as folder app"), "{line}");
+        assert!(!line.contains("Restart"), "{line}");
+        for trust in [agent.trusted(), worker.trust().unwrap()] {
+            let entry = trust.get(&id).unwrap();
+            assert!(entry.shares.contains(&"app".to_owned()), "{entry:?}");
+            assert_eq!(entry.access, Access::Full);
+        }
+        agent.shutdown().await;
     }
 
     #[tokio::test]

@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "SQUADS-REMOVED-BEFORE-TAKEN-4420",
+      "area": "squads",
+      "claim": "A squad the command line creates in a new squads file and removes again before the running agent takes either change stays removed, while the agent's other squads are kept.",
+      "tests": [
+        "lib::agent::saved_changes::a_squad_removed_before_a_new_squads_file_is_taken_stays_removed"
+      ]
+    },
+    {
+      "id": "ALLOWLIST-MISSING-AS-READ-4420",
+      "area": "peers",
+      "claim": "An allowlist file that goes missing while the running agent takes a command's change is never read as an empty one: no peer is removed, and no worker leaves its squads.",
+      "tests": [
+        "lib::agent::saved_changes::an_allowlist_that_goes_missing_as_it_is_read_removes_no_peer"
+      ]
+    }
+  ]
+}

@@ -50,6 +50,18 @@ to a peer only within its scope (or approved beyond it), and only if the peer's 
 its labels ([Work IQ: data boundary](work-iq.md#4-data-boundary)). Neither rule loosens the
 other.
 
+**Who counts as an own peer or a squad's member follows what you saved, also from the
+terminal.** `proofkin peers own <peer> on|off`, `proofkin squad create` and `proofkin squad
+remove` save to the profile and then ask the profile's running agent to read it. The agent uses
+the change within a few seconds, in its web UI, the plan check's warnings (section 4), where a
+step goes and what its peer gets (section 3), and a **Named peers** scope's squads, and its next
+save keeps it. The command says whether the agent does. If no agent is running, the change
+applies when it next starts; if the running one doesn't confirm it, the command says to restart
+it. Nothing a peer sends can mark a peer as yours or change a squad
+([commands](commands.md#peer-and-squad-changes-beside-a-running-agent)). A peer you remove or
+ignore with `proofkin peers remove` or `proofkin peers ignore` is taken from the running agent
+the same way, and its connections close.
+
 ## 2. Seeing and changing a scope
 
 In the web UI's **Knowledge**, each topic's line, and each skill of yours under **Skills** and

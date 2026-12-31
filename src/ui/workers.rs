@@ -493,14 +493,10 @@ pub(super) async fn delete(
         },
     )
     .map_err(super::trust_edit_error)?;
-    let left = {
-        let mut squads = s.squads.lock().unwrap();
-        let left = squads.remove_member(&name);
-        if !left.is_empty() {
-            squads.save(&me.squads_path()).map_err(internal)?;
-        }
-        left
-    };
+    let left = s
+        .agent
+        .edit_squads(&me, |squads| Ok(squads.remove_member(&name)))
+        .map_err(internal)?;
     s.system(
         "info",
         format!(

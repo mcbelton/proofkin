@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "CHANGED-ESTIMATED-FROM-TEST-TIMES-4668",
+      "area": "checks",
+      "claim": "Where the pull request's CI runs the folder's tests, check changed decides whether to run its selection by how long its tests take on the clock on this worker, not by how many of the suite's they are: a small share that took 40 minutes is left to CI, saying how long and in which test binary, and a large share that took 3 minutes runs. The estimate lets a binary's tests run at the same time and adds up the binaries, which run one after another; it never compares the sum of the tests' times with the limit. A change to src/agent/pull_rounds.rs with recorded times stays under 10 minutes (issue #4668).",
+      "tests": [
+        "lib::changed_tests::six_percent_of_the_suite_that_took_forty_minutes_is_left_to_ci_and_says_why",
+        "lib::changed_tests::forty_percent_of_the_suite_that_took_three_minutes_runs",
+        "lib::changed_tests::the_times_of_several_binaries_add_up_and_the_longest_is_named",
+        "lib::changed_tests::a_change_to_pull_rounds_with_recorded_times_stays_under_ten_minutes"
+      ]
+    },
+    {
+      "id": "CHANGED-ESTIMATE-WITHOUT-TIMES-4668",
+      "area": "checks",
+      "claim": "In check changed's estimate, a test with no recorded time counts as the median of its binary's tests. With no such times, the time of this worker's last changed that ran the same binaries, and didn't end with a failed test, counts. With neither, the tests run, however many they are, and their times are recorded (issue #4668).",
+      "tests": [
+        "lib::changed_tests::a_test_with_no_recorded_time_counts_as_its_binarys_median",
+        "lib::changed_tests::with_no_test_times_the_last_changed_run_of_the_same_binaries_counts",
+        "lib::changed_tests::with_no_recorded_time_and_no_such_run_the_tests_run",
+        "lib::changed_tests::runs_of_changed_and_of_test_record_how_long_their_tests_took"
+      ]
+    },
+    {
+      "id": "CHANGED-STOPPED-SELECTION-LEFT-TO-CI-4668",
+      "area": "checks",
+      "claim": "When the time limit stopped the last run of a selection of check changed on this worker after over 10 minutes, the next run of the same tests is left to the pull request's CI, even if the tests that finished were quick or the output didn't say which binaries ran. Other tests of the same binaries still run, and so do these once each has passed in a later run, or when a limit of at most 10 minutes stopped them (issue #4668).",
+      "tests": [
+        "lib::changed_tests::a_selection_whose_last_run_the_limit_stopped_is_left_to_ci",
+        "lib::changed_tests::a_stopped_selection_is_recorded_even_when_its_output_cannot_be_read",
+        "lib::changed_tests::a_changed_run_the_limit_stops_records_what_finished_and_a_cancelled_one_nothing"
+      ]
+    }
+  ]
+}

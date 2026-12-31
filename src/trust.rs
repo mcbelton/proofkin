@@ -703,21 +703,26 @@ fn default_github_host() -> String {
 }
 
 impl TrustStore {
-    /// Reads the allowlist at `path` (empty when there is none). Peers v0.55.1's `proofkin
+    /// Reads the allowlist at `path`, empty when there is none (see [`TrustStore::read`]).
+    pub fn load(path: &Path) -> Result<Self> {
+        Ok(Self::read(path)?.unwrap_or_default())
+    }
+
+    /// Reads the allowlist at `path`; None when there is no such file. Peers v0.55.1's `proofkin
     /// join` recorded as the owner's own in a list of their own get the one mark
     /// [`TrustedPeer::own`] (see [`OwnMarks`]), and the owner's own peers of an allowlist saved
     /// before #2205 that had the old default limit get [`OWN_TASKS_PER_HOUR`].
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn read(path: &Path) -> Result<Option<Self>> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         let mut trust: Self =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         trust.move_joined();
         trust.raise_own_limits();
-        Ok(trust)
+        Ok(Some(trust))
     }
 
     /// Once, for an allowlist saved before #2205: the owner's own peers whose hourly limit is

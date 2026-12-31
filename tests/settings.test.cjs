@@ -4569,7 +4569,7 @@ async function historyCases() {
     "Changed by you at 10:30 · web UI");
 
   // An explicit policy disappeared even though the action's own policy is the same (#3790).
-  const repo = "microsoft.ghe.com/bic/SophiaPlatform";
+  const repo = "corp.ghe.com/acme/App";
   const file = "File an issue or work item";
   const own = { policy: "auto", repos: { [repo]: "auto" } };
   const work = { auto: "away", actions: { reply: own, comment: { policy: "practice" }, file: own } };

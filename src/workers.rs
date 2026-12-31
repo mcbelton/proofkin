@@ -9,7 +9,7 @@
 //! takes over one that starts with its owner but runs outside its owner's agent
 //! without connecting to it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -911,6 +911,40 @@ pub fn take_off(owner: &Profile, name: &str, folder: &str) -> Result<Edited> {
     })
 }
 
+/// Asks the running agent of `owner`'s digital worker `worker` to use what its saved allowlist
+/// lets its owner do now, after a command changed that. Returns whether it has to be restarted
+/// for it instead: never one that doesn't run, which reads it as it starts.
+pub async fn must_restart(owner: &Profile, worker: &Profile) -> bool {
+    if !worker.is_running() {
+        return false;
+    }
+    let trust = worker.trust().ok();
+    let entry = trust.as_ref().and_then(|t| t.get_by_name(&owner.name));
+    match entry {
+        Some(entry) => Agent::request_running_allowlist(worker, entry.id)
+            .await
+            .is_err(),
+        None => true,
+    }
+}
+
+/// Has the running agents of `owner`'s digital workers `names` use what they let their owner do
+/// now (see [`must_restart`]). Returns a line for each that has to be restarted for that.
+pub async fn restart_notes(owner: &Profile, names: &BTreeSet<&str>) -> Vec<String> {
+    let mut notes = Vec::new();
+    for name in names {
+        if let Ok(worker) = worker_of(owner, name)
+            && must_restart(owner, &worker).await
+        {
+            notes.push(format!(
+                "{name} is running and didn't confirm that it uses what you may do on it now: \
+                 restart it to apply that."
+            ));
+        }
+    }
+    notes
+}
+
 /// Deletes `owner`'s digital worker `name`: its identity, provider homes and
 /// profile folder (allowlist, folder settings, audit log, runs). Its data folder
 /// stays, and a factory agent's deployment on it ends first (see
@@ -932,11 +966,13 @@ pub fn delete(owner: &Profile, name: &str) -> Result<Vec<String>> {
 /// was in.
 pub fn forget(owner: &Profile, name: &str) -> Result<Vec<String>> {
     owner.update_trust(|trust| Ok(trust.remove(name)))?;
-    let mut squads = crate::plan::SquadStore::load(&owner.squads_path())?;
-    let left = squads.remove_member(name);
-    if !left.is_empty() {
-        squads.save(&owner.squads_path())?;
+    // Saving a squads file where there is none would clear those a running agent uses.
+    if !owner.squads_path().is_file() {
+        return Ok(Vec::new());
     }
+    let (left, _) = crate::plan::SquadStore::update(&owner.squads_path(), |squads| {
+        Ok(squads.remove_member(name))
+    })?;
     Ok(left)
 }
 

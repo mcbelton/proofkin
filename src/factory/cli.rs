@@ -819,12 +819,15 @@ pub async fn run(command: FactoryCommand) -> Result<()> {
             to,
             reason,
             profile,
-        } => manage::rollback(
-            &Profile::open(&profile.name)?,
-            &name,
-            to.as_deref(),
-            &reason,
-        )?,
+        } => {
+            manage::rollback(
+                &Profile::open(&profile.name)?,
+                &name,
+                to.as_deref(),
+                &reason,
+            )
+            .await?
+        }
         FactoryCommand::Deprecate {
             name,
             replacement,
