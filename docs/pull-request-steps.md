@@ -1350,6 +1350,29 @@ ship after ok pr @alice:shop
   The step's progress names the waiting threads by file and line and says why it can't answer.
   Use `comments=off` to leave review comments to people; unresolved threads that count
   still block readiness, and merge conflict handling is unchanged.
+- <a id="a-review-round-with-failed-tests"></a>**A review round fixes the pull request's failed
+  tests too** ([#4940](https://github.com/mcbelton/proofkin/issues/4940)). Its model gets the
+  open comments together with the tests CI says failed and the part of each log a CI fix gets,
+  and one push publishes both fixes. They are the failed tests of the head, and those of the
+  head just before it in checks that have no result on the new head yet. Which failed checks
+  count is the same as for a CI fix. Left out are:
+  - a failure that main has too, a known flake, and one that passed when it ran again;
+  - a failed check whose log names no test, such as a build error: a CI fix is for those;
+  - every failed test while a comment in the conversation asks to leave a file alone or to wait
+    for main, as below: only a CI fix keeps to those limits.
+
+  The card says so, with how many tests CI had named when the round started: "review round 2
+  of 3, with 2 failed tests". The round doesn't wait for CI that is still running. Before its
+  checks it reads CI's results once more, and runs the failed tests by name as its
+  `failing-tests` check, those that failed meanwhile too. A test that still fails goes back to
+  the model. If it still fails in the round's last try, the round pushes its other fixes, and
+  its comment and report say "`round.test.cjs` still fails: a CI fix of it comes before another
+  review round". The next round is then that CI fix, even with another comment open and after a
+  restart. A review round goes first again once CI no longer fails the test, the CI fix had its
+  turn, no automatic CI fix can run on the head, CI doesn't start on it in time, or you use
+  **Retry** or **Address review comments**. Fixing a
+  failed test in a review round uses up no CI fix, and both limits stay as they are. With
+  `ci=off` a review round fixes only the comments.
 - If a required CI check fails on the pull request's current head, and that head doesn't
   conflict with its base, the folder's agent gives
   its model the failed job's name and its GitHub Actions failure log (redacted, as external

@@ -22,7 +22,7 @@ use crate::protocol::{Phase, Progress, Waiting};
 use crate::pulls::ci::rust::{RustChecks, clippy_job, runs_clippy};
 use crate::pulls::ci::{
     CiComments, CiRerun, ClaimsFix, FlakeRerun, FlakeReruns, MainFailures, MainNotReady,
-    NoCiChange, Rerun, nextest_failed, worth_judging,
+    NoCiChange, Rerun, ReviewChecks, nextest_failed, worth_judging,
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
 use crate::pulls::maintenance::{
@@ -70,6 +70,8 @@ pub(super) struct ReviewWatch<'a> {
     pub(super) skipped: Vec<&'a ReviewThread>,
     /// What the step's requester says of it, the reviews it recorded among that.
     pub(super) asks: Option<std::sync::Arc<PullAsks>>,
+    /// What it reads the pull request's failed tests with, when it fixes those too (#4940).
+    pub(super) ci: Option<Box<ReviewChecks<'a>>>,
 }
 
 impl ReviewWatch<'_> {
@@ -255,11 +257,14 @@ impl PullTask<'_> {
         })
     }
 
+    /// The model's answers to the round's threads. A review round that `fixes_ci` too may
+    /// change files for a failed test alone (#4940).
     fn answers(
         self,
         output: &str,
         changed: bool,
         refusals: &WriteRefusals,
+        fixes_ci: bool,
     ) -> Result<Vec<ReviewAnswer>> {
         if matches!(self, Self::Ci(..)) && !changed {
             return Err(NoCiChange.into());
@@ -321,7 +326,7 @@ impl PullTask<'_> {
         match (fixed, changed) {
             (true, false) => bail!("the model said it fixed review comments but changed no files"),
             // A policy decline is kept: the round discards the partial edits made beside it.
-            (false, true) if answers.iter().all(|a| a.refusal.is_none()) => {
+            (false, true) if !fixes_ci && answers.iter().all(|a| a.refusal.is_none()) => {
                 bail!("the model changed files but fixed no review comment")
             }
             _ => Ok(answers),
@@ -1386,6 +1391,78 @@ fn failing_tests(log: &str) -> FailingTests {
         }
     }
     found
+}
+
+/// The tests `log` says failed that a review round fixes, and runs by name (#4940).
+pub(super) fn review_failures(log: &str) -> Vec<String> {
+    let FailingTests { cargo, node } = failing_tests(&with_named_failures(log));
+    cargo.into_iter().chain(node).collect()
+}
+
+/// `log` with a line of [`failing_tests`]'s own for each test [`ci_failed_test_names`] finds in
+/// it, such as one nextest reports, so that a round runs those by name too.
+fn with_named_failures(log: &str) -> String {
+    let mut text = log.to_owned();
+    for name in ci_failed_test_names(log) {
+        text += &if name.contains('/') {
+            format!("\nnot ok 1 - {name}")
+        } else {
+            format!("\ntest {name} ... FAILED")
+        };
+    }
+    text
+}
+
+/// Which of the failed `tests` still fail, by `results` of the `commands` that ran them by
+/// name. A command that timed out, or a Node one that failed without naming a file, counts
+/// for each test it ran. An error for another failure that names no test, such as a build
+/// error: nothing says then that only those tests are broken.
+fn still_failing(
+    tests: &[String],
+    commands: &[String],
+    results: &[CheckResult],
+) -> Result<Vec<String>> {
+    let mut failing = Vec::new();
+    for (result, command) in results.iter().zip(commands).filter(|(r, _)| !r.passed) {
+        let mut named = review_failures(&result.output);
+        named.extend(cargo_test_failures(&result.output).unwrap_or_default());
+        let ran = |test: &String| command.split_whitespace().any(|word| word == test);
+        let whole = result.stop_reason().is_some()
+            || (named.is_empty() && command.starts_with("node --test"));
+        if named.is_empty() && !whole {
+            bail!(
+                "the tests CI said failed couldn't run: {}",
+                failed_checks(std::slice::from_ref(result), false)
+            );
+        }
+        failing.extend(tests.iter().filter(|test| {
+            (whole && ran(test))
+                || named.iter().any(|name| {
+                    name == *test
+                        || (!test.contains('/') && test_function(name) == test_function(test))
+                })
+        }));
+    }
+    let mut left: Vec<String> = Vec::new();
+    for test in failing {
+        if !left.contains(test) {
+            left.push(test.clone());
+        }
+    }
+    Ok(left)
+}
+
+/// What a review round's report says of the tests that still fail where it pushed (#4940).
+pub(super) fn left_failing_note(tests: &[String]) -> String {
+    let (verb, them) = if tests.len() == 1 {
+        ("fails", "it")
+    } else {
+        ("fail", "them")
+    };
+    format!(
+        "{} still {verb}: a CI fix of {them} comes before another review round",
+        conflicts_named(tests)
+    )
 }
 
 /// The tests CI's `log` says failed, as the checks tool takes them: Rust tests by their full
@@ -2686,6 +2763,7 @@ impl Inner {
                             fact: Some(fact),
                             late: None,
                             unpushed: None,
+                            failing: None,
                         }
                     } else {
                         let report = redact(&format!(
@@ -5257,6 +5335,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                          it said.";
         }
         let failed_check;
+        // Whether a review round's model is told to fix failed tests too (#4940).
+        let mut fixes_ci = false;
         let (asked, action, label) = match work {
             PullTask::Conflicts(merge) => {
                 let named = crate::boundary::wrap("git merge", &conflicts_named(&merge.conflicts));
@@ -5363,8 +5443,17 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         positions.join(", ")
                     );
                 }
+                let ci = &retry.review_ci;
+                let mut failed = None;
+                if !ci.tests().is_empty() {
+                    guidance = ci_fix_guidance(&guidance, &ci.fix_logs(), &wt.path, &offers);
+                    // The prompt has what matters of each log without its file.
+                    let saved = crate::pulls::ci::save_logs(&wt.path, &ci.logs()).await;
+                    failed = ci.prompt(&saved.unwrap_or_default());
+                    fixes_ci = true;
+                }
                 (
-                    reviews::prompt(threads, &guidance, in_ci),
+                    reviews::prompt(threads, &guidance, in_ci, failed),
                     "addressing pull request review comments",
                     "review changes",
                 )
@@ -5771,7 +5860,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         ai,
                     });
                 }
-                let answers = match work.answers(&ran.output, changed, &refusals) {
+                let answers = match work.answers(&ran.output, changed, &refusals, fixes_ci) {
                     Ok(answers) => answers,
                     // Don't ask for an edit to a failure the newer base may already fix.
                     Err(error)
@@ -5801,6 +5890,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 if changed
                     && matches!(work, PullTask::Reviews(..))
                     && answers.iter().all(|a| a.answer != Decision::Fixed)
+                    && (!fixes_ci || answers.iter().any(|a| a.refusal.is_some()))
                 {
                     wt.stage_pull_changes(&workspace, |_| true).await?;
                 }
@@ -5814,6 +5904,24 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                                 && retry.updates.review(&changes, allow.is_empty())
                             {
                                 return Err(changes.into());
+                            }
+                            // A test that failed meanwhile runs before the push too (#4940).
+                            if let Some(from) = &watch.ci {
+                                let head = &watch.tip.commit;
+                                let read = retry.review_ci.refresh(
+                                    watch.pulls,
+                                    &share.name,
+                                    watch.number,
+                                    head,
+                                    &status,
+                                    from,
+                                    review_failures,
+                                );
+                                if let Err(error) = read.await {
+                                    let why = format!("Couldn't refresh failed tests: {error:#}");
+                                    let why = crate::redact::redact(&why).0;
+                                    log.push(EventKind::Tool, Some(false), &why);
+                                }
                             }
                         }
                         Ok(_) => {}
@@ -5879,6 +5987,57 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     let here = here.as_deref();
                     let load = here.and_then(|_| self.check_load(stopped, loaded.clone()));
                     return Err(self.check_stop(here, wt, (stopped, why), load, retry).await);
+                }
+                // The failed tests a review round fixes run by name (#4940). One that still fails
+                // in the last attempt doesn't keep the round's other fixes from its push.
+                let mut named_results = Vec::new();
+                if matches!(work, PullTask::Reviews(..)) {
+                    retry.review_ci.remaining.clear();
+                    let logs = with_named_failures(&retry.review_ci.fix_logs());
+                    let commands = if access >= Access::Full && wt.changes_tree(&tree).await? {
+                        failing_tests_batches(&logs, share, retry.failing_splits)
+                    } else {
+                        Vec::new()
+                    };
+                    let named = failing_tests_names(share, &names, commands.len());
+                    let named: Vec<_> = named.iter().zip(commands.iter().map(Some)).collect();
+                    let checked_in: &Path = &ctx.workspace;
+                    let named = named.as_slice();
+                    if !named.is_empty() {
+                        (named_results, _) = on_heap(move || {
+                            self.run_task_checks(
+                                id,
+                                task_id,
+                                checked_in,
+                                named,
+                                (used, attempts),
+                                check_timeout,
+                                None,
+                                None,
+                            )
+                        })
+                        .await;
+                    }
+                    // A machine that stopped one stops the try, but a timeout counts as a failure.
+                    if let Some((stopped, why)) = named_results
+                        .iter()
+                        .filter(|r| !r.timed_out())
+                        .find_map(stopped_check)
+                    {
+                        let here = here.as_deref();
+                        return Err(self.check_stop(here, wt, (stopped, why), None, retry).await);
+                    }
+                    let left = still_failing(retry.review_ci.tests(), &commands, &named_results);
+                    let again = named_results
+                        .iter()
+                        .any(|r| !r.passed && r.stop_reason().is_none());
+                    if used < attempts && again && !matches!(&left, Ok(left) if left.is_empty()) {
+                        retry.failures.push(failed_checks(&named_results, false));
+                        fixes_ci = true;
+                        task.prompt = retry_prompt_with_ci(&asked, &named_results, false);
+                        continue;
+                    }
+                    retry.review_ci.remaining = left?;
                 }
                 let is_ci = matches!(work, PullTask::Ci(..));
                 let compares = is_ci || matches!(work, PullTask::Reviews(..)) || update.is_some();
@@ -6074,15 +6233,15 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
                 // A check changed that left its tests to the pull request's CI ran none: no pass.
                 let unrun = changed_left_to_ci(&mut results, &mut Vec::new());
-                let ran_checks: Vec<_> = results.iter().map(|r| r.name.clone()).collect();
-                let passed: Vec<_> = results
-                    .iter()
+                let all_ran = || named_results.iter().chain(&results);
+                let ran_checks: Vec<_> = all_ran().map(|r| r.name.clone()).collect();
+                let passed: Vec<_> = all_ran()
                     .filter(|r| r.passed)
                     .map(|r| r.name.clone())
                     .collect();
                 if task.checks.is_empty() && !rust_note.is_empty() && !left_to_ci.is_empty() {
                     details += " No checks ran locally.";
-                } else if task.checks.is_empty() {
+                } else if task.checks.is_empty() && named_results.is_empty() {
                     details += " No checks were requested.";
                 } else if ran_checks.is_empty() {
                     details += " No checks ran locally.";
@@ -6101,6 +6260,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                 }
                 if let Some(note) = &ci_verifies {
                     details += &format!(" {note}");
+                }
+                // None are left when CI cleared them during the round.
+                if matches!(work, PullTask::Reviews(..)) && !retry.review_ci.tests().is_empty() {
+                    let tests = conflicts_named(retry.review_ci.tests());
+                    details += &format!(" Failed tests in CI: {tests}.");
+                }
+                if !retry.review_ci.remaining.is_empty() {
+                    details += &format!(" {}.", left_failing_note(&retry.review_ci.remaining));
                 }
                 for (check, tests) in &waived {
                     details += &format!(" {}", passed_in_ci_warning(check, tests));
@@ -6488,6 +6655,59 @@ mod tests {
             failing_tests_check("test a::b ... FAILED", &bare, true).as_deref(),
             Some("cargo test -- a::b")
         );
+    }
+
+    /// Issue #4940: a review round runs by name each failed test CI's log names, those nextest
+    /// reports too, and says which of them still fail: by the output's own names, or all that a
+    /// Node run which names none ran. A build that fails says nothing of them.
+    #[test]
+    fn a_review_round_says_which_of_the_failed_tests_it_ran_by_name_still_fail() {
+        let log = concat!(
+            "test shares::tests::keeps_ci_checks ... FAILED\n",
+            "        FAIL [   0.004s] proofkin::agents a_step_fails\n",
+            "not ok 3 - tests/menu.test.cjs\n",
+        );
+        let tests = review_failures(log);
+        let (rust, nextest, node) = (
+            "shares::tests::keeps_ci_checks",
+            "a_step_fails",
+            "tests/menu.test.cjs",
+        );
+        assert_eq!(tests, [rust, nextest, node]);
+        let share = ci_share(&["test"]);
+        let commands = failing_tests_batches(&with_named_failures(log), &share, 0);
+        assert_eq!(
+            commands,
+            [
+                format!("cargo test --locked -- {rust} {nextest}"),
+                format!("node --test {node}")
+            ]
+        );
+        let ran = |command: &str, passed: bool, output: &str| CheckResult {
+            name: "failing-tests".into(),
+            command: command.into(),
+            exit_code: Some(i32::from(!passed)),
+            passed,
+            fails_without_change: false,
+            timed_out_to_ci: false,
+            toolchain: None,
+            millis: 1,
+            output: output.into(),
+            cost: None,
+        };
+        let left = |cargo: (bool, &str), node: (bool, &str)| {
+            let results = [
+                ran(&commands[0], cargo.0, cargo.1),
+                ran(&commands[1], node.0, node.1),
+            ];
+            still_failing(&tests, &commands, &results)
+        };
+        assert!(left((true, ""), (true, "")).unwrap().is_empty());
+        let one = (false, "test a_step_fails ... FAILED\n");
+        assert_eq!(left(one, (true, "")).unwrap(), [nextest]);
+        assert_eq!(left(one, (false, "exit 1")).unwrap(), [nextest, node]);
+        let build = (false, "error: could not compile `app`");
+        assert!(left(build, (true, "")).is_err());
     }
 
     /// A worktree with Node.js test files `tests/menu.test.cjs` and `tests/ui/plan.test.mjs`,
@@ -7588,6 +7808,7 @@ mod tests {
                 verified,
                 Access::Full,
                 &[],
+                None,
             )
             .await
             .unwrap();
@@ -7708,7 +7929,12 @@ mod tests {
             }
             let found = threads_on(paths);
             let threads: Vec<_> = found.candidates.iter().collect();
-            PullTask::Reviews(&threads, &[], None).answers(&fixed_answers(paths), true, &refusals)
+            PullTask::Reviews(&threads, &[], None).answers(
+                &fixed_answers(paths),
+                true,
+                &refusals,
+                false,
+            )
         };
         for (paths, refused, unplaced) in [
             (&["a.txt", "b.txt"][..], &[SKILL][..], &[SKILL][..]),

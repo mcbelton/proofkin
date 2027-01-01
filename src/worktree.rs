@@ -2003,6 +2003,13 @@ impl Worktree {
             .to_owned())
     }
 
+    /// Whether `tree` has changes from the commit the round's work builds on.
+    pub(crate) async fn changes_tree(&self, tree: &str) -> Result<bool> {
+        let base = format!("{}^{{tree}}", self.base);
+        let base = git(&self.path, &self.hooks, &["rev-parse", &base]).await?;
+        Ok(base.trim() != tree)
+    }
+
     /// Commits exactly the verified tree on the pinned head, not any model commits.
     pub(crate) async fn commit_pull_changes(&self, tree: &str, message: &str) -> Result<String> {
         self.commit_pull_tree(tree, None, message).await

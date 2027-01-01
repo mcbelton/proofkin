@@ -31,6 +31,7 @@ mod comments;
 mod evidence;
 pub(crate) mod excerpt;
 mod flakes;
+mod review;
 pub(crate) mod rust;
 mod setup_step;
 mod unrelated;
@@ -42,17 +43,15 @@ pub(crate) use comments::CiComments;
 pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
 pub(crate) use flakes::same_attempts;
 pub(crate) use flakes::{FlakeRerun, FlakeReruns, KnownFlakes, SavedFlakes};
+pub(crate) use review::{ReviewChecks, ReviewCi};
 pub(crate) use unrelated::included_files;
 pub(crate) use unrelated_rerun::{Looked, worth_judging};
 pub use waiting::LogWait;
 
-const CHECKS: &str = "(
-    $owner: String!, $name: String!, $number: Int!, $after: String
-) {
-    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-        state headRefOid headRefName isCrossRepository
-        commits(last: 1) { nodes { commit { oid statusCheckRollup {
-            contexts(first: 100, after: $after) {
+/// What the queries of a commit's check results read of each.
+macro_rules! check_contexts {
+    () => {
+        "contexts(first: 100, after: $after) {
                 pageInfo { hasNextPage endCursor }
                 nodes {
                     ... on CheckRun {
@@ -66,10 +65,39 @@ const CHECKS: &str = "(
                         isRequired(pullRequestNumber: $number)
                     }
                 }
-            }
+            }"
+    };
+}
+
+const CHECKS: &str = concat!(
+    "(
+    $owner: String!, $name: String!, $number: Int!, $after: String
+) {
+    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        state headRefOid headRefName isCrossRepository
+        commits(last: 1) { nodes { commit { oid statusCheckRollup {
+            ",
+    check_contexts!(),
+    "
         } } } }
     } }
-}";
+}"
+);
+
+/// The check results of any commit of pull request `$number`, as [`CHECKS`] reads its head's.
+const COMMIT_CHECKS: &str = concat!(
+    "(
+    $owner: String!, $name: String!, $number: Int!, $oid: GitObjectID!, $after: String
+) {
+    repository(owner: $owner, name: $name) { object(oid: $oid) { ... on Commit {
+        oid statusCheckRollup {
+            ",
+    check_contexts!(),
+    "
+        }
+    } } }
+}"
+);
 
 async fn check_page(
     api: &GhApi,
@@ -232,6 +260,87 @@ pub(super) async fn failed_checks(
             break;
         }
     }
+    failed_of(repo, &creds, nodes, head, labels).await.map(Some)
+}
+
+/// Every check result GitHub has of `commit`, a head of pull request `number`.
+async fn commit_checks(api: &GhApi, slug: &str, number: u64, commit: &str) -> Result<Vec<Value>> {
+    let (owner, name) = slug
+        .split_once('/')
+        .context("expected a GitHub owner/repo")?;
+    let mut after: Option<String> = None;
+    let mut nodes = Vec::new();
+    loop {
+        let data = confirmed(
+            api.graphql(
+                &format!("query CommitChecks{COMMIT_CHECKS}"),
+                json!({
+                    "owner": owner, "name": name, "number": number, "oid": commit, "after": after
+                }),
+            )
+            .await?,
+        )?;
+        let rollup = &data["repository"]["object"]["statusCheckRollup"];
+        if rollup.is_null() {
+            return Ok(nodes);
+        }
+        let page = contexts(rollup)?;
+        nodes.extend(page.nodes);
+        after = page.page_info.next(after.as_deref())?;
+        if after.is_none() {
+            return Ok(nodes);
+        }
+    }
+}
+
+/// The failed checks of `earlier`, the head pull request `number` had before `head`, as
+/// [`failed_checks`] counts a head's, less those `head` has its own result of.
+pub(super) async fn earlier_failed_checks(
+    repo: &Repo,
+    creds: GithubCredentials,
+    number: u64,
+    earlier: &str,
+    head: &str,
+    labels: &[String],
+) -> Result<Vec<FailedCheck>> {
+    let api = GhApi::new(creds.clone());
+    let nodes = commit_checks(&api, &repo.slug, number, earlier).await?;
+    let mut failed = failed_of(repo, &creds, nodes, earlier, labels).await?;
+    if failed.is_empty() {
+        return Ok(failed);
+    }
+    let now = commit_checks(&api, &repo.slug, number, head).await?;
+    let rerun = rerun_since(&now, &repo.host, &repo.slug);
+    let settled: BTreeSet<String> = now
+        .iter()
+        .zip(rerun)
+        .filter(|(_, rerun)| !rerun)
+        .filter_map(|(check, _)| {
+            let name = if check["state"].is_string() {
+                let state = check["state"].as_str()?;
+                (!matches!(state, "PENDING" | "EXPECTED")).then(|| check["context"].as_str())??
+            } else {
+                // A cancelled run says nothing of what the earlier one found.
+                let conclusion = check_run_conclusion(check)?;
+                (!matches!(conclusion.as_str(), "CANCELLED" | "STALE"))
+                    .then(|| check["name"].as_str())??
+            };
+            Some(crate::evidence::sha256_hex(name.as_bytes()))
+        })
+        .collect();
+    failed.retain(|check| !settled.contains(&check.name_hash));
+    Ok(failed)
+}
+
+/// The failed checks of `commit` among `nodes`, its rollup's, that count (see
+/// [`failed_checks`]).
+async fn failed_of(
+    repo: &Repo,
+    creds: &GithubCredentials,
+    nodes: Vec<Value>,
+    commit: &str,
+    labels: &[String],
+) -> Result<Vec<FailedCheck>> {
     let rerun = rerun_since(&nodes, &repo.host, &repo.slug);
     let mut any_required = false;
     // The failed required checks with a job log, and those without one.
@@ -290,14 +399,14 @@ pub(super) async fn failed_checks(
             .map(|(_, failed)| failed)
             .partition(|failed| failed.job.is_some());
         failed.extend(rest);
-        return Ok(Some(failed));
+        return Ok(failed);
     }
     // The GitHub Actions jobs of workflows the step's labels start, with their logs.
     if !labels.is_empty() && unrequired.iter().any(|(_, failed)| failed.job.is_some()) {
         let workflows = creds.labeled_workflows(&repo.slug, labels).await?;
         if !workflows.is_empty() {
             let runs = creds
-                .labeled_runs(&repo.host, &repo.slug, head, &workflows)
+                .labeled_runs(&repo.host, &repo.slug, commit, &workflows)
                 .await?;
             with_log.extend(
                 unrequired
@@ -308,7 +417,7 @@ pub(super) async fn failed_checks(
         }
     }
     with_log.extend(without_log);
-    Ok(Some(with_log))
+    Ok(with_log)
 }
 
 /// Which of `checks`, the nodes of a head's rollup, are check runs that a later attempt of
@@ -2150,6 +2259,30 @@ impl FailedCheck {
         self.job == rerun.job
     }
 
+    /// What CI gives of this failed check now, as [`Self::log`] reads it, without waiting for
+    /// its run or trying again: none if there is nothing to read yet.
+    pub(crate) async fn log_now(
+        &self,
+        repo: &Repo,
+        creds: &GithubCredentials,
+    ) -> Result<Option<CiLog>> {
+        let Some((_, job)) = self.job else {
+            return self.kept_log(repo, creds).await.map(Some);
+        };
+        match job_log_now(creds, &repo.slug, job.get()).await? {
+            Some(log) => Ok(Some(log)),
+            None => Ok(self.report_log(repo, creds).await),
+        }
+    }
+
+    /// The failed tests of the evidence report its run published, in place of its job's log.
+    async fn report_log(&self, repo: &Repo, creds: &GithubCredentials) -> Option<CiLog> {
+        let (run, _) = self.job?;
+        let target = format!("{}/{}", creds.host, repo.slug);
+        let report = self.evidence_report(creds, &target, &run.to_string()).await;
+        report.map(|text| CiLog::from_report(&text))
+    }
+
     /// The failed tests in the `evidence-report` artifact of `run`, if it has any.
     async fn evidence_report(
         &self,
@@ -2892,7 +3025,7 @@ impl StalledCi {
             {
                 continue;
             }
-            let (run, job) = check.job.context("this check has no GitHub Actions run")?;
+            let (_, job) = check.job.context("this check has no GitHub Actions run")?;
             let mut log = job_log_now(creds, &repo.slug, job.get()).await?;
             if log.is_none() {
                 self.looks += 1;
@@ -2900,10 +3033,7 @@ impl StalledCi {
                     return Ok(StalledLook::NotYet);
                 }
                 self.looks = 0;
-                let target = format!("{}/{}", creds.host, repo.slug);
-                let run = run.to_string();
-                let report = check.evidence_report(creds, &target, &run).await;
-                log = report.map(|text| CiLog::from_report(&text));
+                log = check.report_log(repo, creds).await;
             }
             let Some(log) = log else {
                 return Ok(StalledLook::NoLog(check.name.clone()));
@@ -3371,6 +3501,7 @@ impl KeptRound {
             replies: Vec::new(),
             fact: None,
             late: None,
+            failing: None,
             unpushed: None,
         }
     }

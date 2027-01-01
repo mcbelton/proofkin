@@ -12,7 +12,7 @@ use super::approvals::ApprovalAsk;
 use super::ci_start::{CI_RESTART_SUBJECT, CiRestarts, CiStart};
 use super::pull_rounds::{
     CiRound, MAX_HELD_LISTED, PullStatuses, PullTask, Push, ReviewHead, ReviewPoll, ReviewWatch,
-    VerifiedPullTask, ci_push_note, merge_wait_on, merged_base_note, on_heap,
+    VerifiedPullTask, ci_push_note, left_failing_note, merge_wait_on, merged_base_note, on_heap,
     pull_request_progress, pull_request_wait, pull_work_basis, pushed_wait, review_head,
 };
 use super::slots::WaitKind;
@@ -25,7 +25,8 @@ use crate::plan::NamedWorkItem;
 use crate::protocol::{Origin, Phase, Progress, PullRetryState, Waiting};
 use crate::pulls::approval_need::{self, ApprovalNeeded, ApprovalReport, Look};
 use crate::pulls::ci::{
-    CiRerun, FlakeRerun, Looked, MainFailures, SavedFlakes, StalledCi, StalledLook,
+    CiRerun, FlakeRerun, Looked, MainFailures, ReviewChecks, ReviewCi, SavedFlakes, StalledCi,
+    StalledLook,
 };
 use crate::pulls::maintenance::{
     KeptOn, KeptReply, KeptRound, MachineStop, PushFailed, RetryRound, RetryWait, ReviewChanges,
@@ -309,6 +310,9 @@ fn merged_head_checks(
         })
 }
 
+/// The CI reruns on a review round's head, and the head before it (#4940).
+type ReviewEarlier = (Vec<(String, CiRerun)>, Option<String>);
+
 /// A completed review try, including changes taken up or left for another round.
 struct ReviewTry {
     based_on: String,
@@ -317,6 +321,8 @@ struct ReviewTry {
     needs_person: bool,
     fact: Option<crate::repo_lessons::Observed>,
     changes: ReviewChanges,
+    /// The tests CI said failed that still fail where it pushed (#4940).
+    failing: Vec<String>,
 }
 
 /// How a try of a review round ended. All but `Done` pushed and answered nothing.
@@ -451,7 +457,8 @@ async fn shown_fixed(
 /// round's later tries until it ends (#1588): its commit if it fixed a thread, built on
 /// `merged` (the base merged in first) or the head, and its reply to each of `threads`.
 /// `trusted`: the GitHub logins of this agent and its trusted peers, which its development
-/// fact says wrote its fixed threads, or not (#2462).
+/// fact says wrote its fixed threads, or not (#2462). `failing`: of a round that fixes failed
+/// tests too, those that still fail (#4940); its commit may fix only them.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn kept_review(
     wt: &Worktree,
@@ -464,6 +471,7 @@ pub(super) async fn kept_review(
     result: VerifiedPullTask,
     access: Access,
     trusted: &[String],
+    failing: Option<Vec<String>>,
 ) -> Result<KeptRound> {
     let fixed_count = result
         .answers
@@ -497,7 +505,8 @@ pub(super) async fn kept_review(
              {declined_count} declined"
         )
     };
-    let commit = if fixed_count > 0 {
+    let fixes_ci = failing.is_some() && wt.changes_tree(&result.tree).await?;
+    let commit = if fixed_count > 0 || fixes_ci {
         let message = authorship::with_trailers("Address review comments", &result.ai);
         Some(wt.commit_pull_changes(&result.tree, &message).await?)
     } else {
@@ -505,7 +514,7 @@ pub(super) async fn kept_review(
     };
     // The threads its fix fixed, a development fact for the boss once it is pushed (#1550).
     let fact = match &commit {
-        Some(commit) => {
+        Some(commit) if fixed_count > 0 => {
             let fixed: Vec<&ReviewThread> = threads
                 .iter()
                 .zip(&result.answers)
@@ -519,7 +528,7 @@ pub(super) async fn kept_review(
             let files = wt.pull_changed_files(commit).await.unwrap_or_default();
             Some(crate::repo_lessons::Observed::review(fixed, commit, &files).trusted(by_trusted))
         }
-        None => None,
+        _ => None,
     };
     let mut fixed = Vec::new();
     let mut already = Vec::new();
@@ -621,6 +630,7 @@ pub(super) async fn kept_review(
         fact,
         late: None,
         unpushed: None,
+        failing,
     })
 }
 
@@ -2040,6 +2050,10 @@ impl Inner {
                 }
                 snapshot.hold_checking(&asks.fix_checkers(), &head);
             }
+            rounds.see_head(&head);
+            if now.ci_started && !now.checks_pending_or_failed {
+                rounds.ci_had_its_turn();
+            }
             // What came of the head's unrelated failures that ran again (#4664), before a fix of
             // them or a merge.
             match self
@@ -2275,8 +2289,64 @@ impl Inner {
                     )),
                 }
             }
+            let reads_ci = !ask.ci_off && conflicting.is_none() && ask.lessons.is_none();
+            // The tests the last review round left failing get their CI fix before another
+            // round (#4940), unless a person asks for one or CI doesn't start.
+            let ci_slow = !now.ci_started
+                && head_seen
+                    .as_ref()
+                    .is_some_and(|(_, seen)| seen.elapsed() > pulls.ci_start_wait());
+            let review_asked = address_requested.is_some()
+                || retrying_reviews.is_some()
+                || retry_requested
+                || rounds.unpushed_review().is_some()
+                || rounds.kept_threads(&head).is_some();
+            let mut ci_first = None;
+            if pushed.is_none()
+                && reads_ci
+                && !ci_slow
+                && !review_asked
+                && !rounds.reviews_exhausted()
+                && let Some(tests) = rounds.ci_goes_first(&head).map(<[String]>::to_vec)
+                && let Some(snapshot) = &snapshot
+                && snapshot.candidates.iter().any(|t| !rounds.tried(t))
+            {
+                let reruns = rounds.ci_reruns_on(&head);
+                let labels = (ask.labels.as_slice(), closes);
+                if self
+                    .review_failures_fixed(
+                        pulls,
+                        id,
+                        share,
+                        opened.number,
+                        &head,
+                        &now,
+                        labels,
+                        reruns,
+                        &tests,
+                    )
+                    .await
+                {
+                    rounds.ci_had_its_turn();
+                } else {
+                    let (fix, fail) = if tests.len() == 1 {
+                        ("a CI fix of it", "fails")
+                    } else {
+                        ("a CI fix of them", "fail")
+                    };
+                    let note = format!(
+                        "CI on {}, which still {fail} after the last review round: {fix} comes \
+                         before another review round",
+                        conflicts_named(&tests)
+                    );
+                    ci_first = Some((crate::redact::redact(&note).0, Waiting::Github));
+                }
+            }
+            let holds_reviews = ci_first.is_some();
+            waiting.extend(ci_first);
             if pushed.is_none()
                 && !ask.comments_off
+                && !holds_reviews
                 && let Some(snapshot) = &snapshot
             {
                 if std::mem::take(&mut lessons_retry) && !snapshot.candidates.is_empty() {
@@ -2307,6 +2377,7 @@ impl Inner {
                     &mut retrying_reviews,
                     &mut address_requested,
                     merger,
+                    reads_ci.then_some((ask.labels.as_slice(), closes)),
                 );
                 let polled = match unless_paused(&mut paused, polled).await {
                     Ok(polled) => polled,
@@ -2835,6 +2906,7 @@ impl Inner {
                             }
                             if changed || !updates_main {
                                 rounds.end_ci(&head, stopped);
+                                rounds.ci_had_its_turn();
                             }
                             rounds.ci_free_push_used |=
                                 changed && pushed.is_some() && !updates_main;
@@ -2847,6 +2919,8 @@ impl Inner {
                                     Some((fix_wait(rounds, &fixing, stop), Waiting::Person));
                             }
                             last_wait.clear();
+                        } else {
+                            rounds.ci_had_its_turn();
                         }
                     }
                     Err(error) => {
@@ -4180,6 +4254,97 @@ impl Inner {
         Ok((repo, creds))
     }
 
+    /// Whether every check on `head` ended and none fails one of `tests` any more, which the
+    /// last review round left failing (#4940). Unsure, it says no: their CI fix reads them too.
+    #[allow(clippy::too_many_arguments)]
+    async fn review_failures_fixed(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        share: &Share,
+        number: u64,
+        head: &str,
+        status: &crate::pulls::Status,
+        reads: (&[String], &[String]),
+        reruns: Vec<(String, CiRerun)>,
+        tests: &[String],
+    ) -> bool {
+        let ended = status.head_checks.as_ref().is_some_and(|checks| {
+            !checks.is_empty()
+                && checks
+                    .iter()
+                    .all(|check| check.state != crate::pulls::merge_rules::CheckState::Pending)
+        });
+        if !ended || !status.ci_started || !reruns.is_empty() {
+            return false;
+        }
+        let from = self
+            .review_checks(pulls, id, share, status, reads, reruns, None)
+            .await;
+        let mut now = ReviewCi::default();
+        let named = super::pull_rounds::review_failures;
+        let read = now.refresh(pulls, &share.name, number, head, status, &from, named);
+        read.await.is_ok() && now.all_read() && !tests.iter().any(|test| now.fails(test))
+    }
+
+    /// The checks a review round reads its failed tests from, and what they say now. Its
+    /// locals stay out of [`Inner::poll_pull_reviews`]' future.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_review_ci<'a>(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        share: &Share,
+        (number, head): (u64, &str),
+        status: &crate::pulls::Status,
+        reads: (&'a [String], &'a [String]),
+        earlier: Box<ReviewEarlier>,
+        now: &mut ReviewCi,
+    ) -> Box<ReviewChecks<'a>> {
+        let (reruns, previous) = *earlier;
+        let mut from = Box::new(
+            self.review_checks(pulls, id, share, status, reads, reruns, previous)
+                .await,
+        );
+        from.keeps_limits = true;
+        let failures = super::pull_rounds::review_failures;
+        if let Err(error) = now
+            .refresh(pulls, &share.name, number, head, status, &from, failures)
+            .await
+        {
+            let why = format!("couldn't read the pull request's failed tests: {error:#}");
+            eprintln!("{}: {}", self.name, crate::redact::redact(&why).0);
+        }
+        from
+    }
+
+    /// What a review round on the head `status` has reads its failed tests with (#4940).
+    #[allow(clippy::too_many_arguments)]
+    async fn review_checks<'a>(
+        &self,
+        pulls: &dyn PullRequests,
+        id: &EndpointId,
+        share: &Share,
+        status: &crate::pulls::Status,
+        (labels, closes): (&'a [String], &'a [String]),
+        reruns: Vec<(String, CiRerun)>,
+        previous: Option<String>,
+    ) -> ReviewChecks<'a> {
+        // A host without one, such as Azure DevOps, has no comparison with main.
+        let repository = self.ci_repository(pulls, id, share).await.ok();
+        ReviewChecks {
+            labels,
+            closes,
+            reruns,
+            previous,
+            repository: repository.map(|(repo, creds)| {
+                let default_base = status.base.as_deref() == Some(repo.branch.as_str());
+                (repo, creds, default_base)
+            }),
+            keeps_limits: false,
+        }
+    }
+
     /// Start the same wait as a CI fix, but without taking a slot or asking for a round, or
     /// waiting for a log: the step's look goes on, for pushes, merges and new threads.
     #[allow(clippy::too_many_arguments)]
@@ -4382,6 +4547,8 @@ impl Inner {
         logins
     }
 
+    /// Runs the review round the open threads need, if any. `ci`: the step's labels and the
+    /// issues its pull request closes, for a round that fixes CI's failed tests too (#4940).
     #[allow(clippy::too_many_arguments)]
     async fn poll_pull_reviews(
         &self,
@@ -4404,6 +4571,7 @@ impl Inner {
         retrying: &mut Option<RequestedReview>,
         address: &mut Option<Vec<String>>,
         merger: Option<&str>,
+        ci: Option<(&[String], &[String])>,
     ) -> Result<ReviewPoll, RetryWait> {
         let (ignored, held) = other_threads(reviews);
         let previously_reported = !last_note.is_empty();
@@ -4554,7 +4722,12 @@ impl Inner {
             });
         }
         // Named before its retry record is borrowed from the rounds.
-        let round = rounds.review_round();
+        let mut round = rounds.review_round();
+        let nth = rounds.next_review();
+        let earlier = Box::new((
+            rounds.ci_reruns_on(&tip.commit),
+            rounds.previous_head().map(str::to_owned),
+        ));
         let unsettled = rounds.reviews_unsettled();
         let lost_push = (!goes_on)
             .then(|| rounds.lost_review_push(&tip.commit))
@@ -4607,8 +4780,8 @@ impl Inner {
             return Ok(ReviewPoll::NeedsPerson);
         }
         // The head and threads are read separately; a push can land between them.
-        let base = match pulls.status(&share.name, opened.number).await {
-            Ok(current) if current.head.as_ref() == Some(tip) => current.base,
+        let status = match pulls.status(&share.name, opened.number).await {
+            Ok(current) if current.head.as_ref() == Some(tip) => Box::new(current),
             Ok(_) => {
                 report(
                     "waiting for GitHub to confirm the head before addressing reviews",
@@ -4624,6 +4797,28 @@ impl Inner {
                 return Ok(ReviewPoll::RefreshHead);
             }
         };
+        // The round fixes the tests CI says failed along with the comments (#4940), unless it
+        // only publishes work that an earlier try checked.
+        let mut review_ci = None;
+        if retry.kept.is_none()
+            && let Some((labels, closes)) = ci
+        {
+            review_ci = Some(
+                Box::pin(self.read_review_ci(
+                    pulls,
+                    id,
+                    share,
+                    (opened.number, &tip.commit),
+                    &status,
+                    (labels, closes),
+                    earlier,
+                    &mut retry.review_ci,
+                ))
+                .await,
+            );
+            round = retry.review_ci.card(&round, &nth);
+        }
+        let base = status.base;
         // Work a try already posted goes on, so its wait for a slot isn't an unstarted request:
         // another peer would take that as a new round and reply again to the threads it answered.
         let posted = retry.kept.as_ref().is_some_and(KeptRound::posted);
@@ -4663,6 +4858,7 @@ impl Inner {
             acts_on,
             skipped,
             asks: self.pull_asks(id, task_id),
+            ci: review_ci,
         };
         let mut reviewing: Vec<_> = pending.iter().map(|t| (*t).clone()).collect();
         // On the heap, or the round would be part of this future and of each that holds it: the
@@ -4690,6 +4886,8 @@ impl Inner {
         let mut change_note = String::new();
         let mut push_failed = None;
         let mut unpushed_commit = None;
+        // The failed tests its push left failing (#4940).
+        let mut failing = Vec::new();
         let result = result.map_err(|error| {
             if resends {
                 retry.before_push(error)
@@ -4737,6 +4935,7 @@ impl Inner {
             }
             Ok(ReviewEnd::Done(done)) => {
                 let done = *done;
+                failing = done.failing;
                 *retry = RetryRound::default();
                 rounds.review_done();
                 tried.retain(|thread| !done.changes.left.skips(&thread.id));
@@ -4847,6 +5046,7 @@ impl Inner {
                 let (based_on, pushed, fact) = match kept {
                     Some(kept) => {
                         let tip = kept.tip().cloned().filter(|_| kept.pushed);
+                        failing = kept.failing.unwrap_or_default();
                         let fact = kept.fact.filter(|_| kept.pushed);
                         (kept.head, tip, fact)
                     }
@@ -4888,8 +5088,9 @@ impl Inner {
                 // Keep the original key for the marker, not the new comments left open.
                 tried.extend(&reviewing);
             }
-            let marker = rounds.start(&tried, pushed.clone(), unanswered).marker();
-            body += &format!("\n\n{marker}");
+            let mut started = rounds.start(&tried, pushed.clone(), unanswered);
+            rounds.leave_failing(&mut started, failing.clone());
+            body += &format!("\n\n{}", started.marker());
         }
         let posted = match retry_transient(Repeat::IfUnsent, || {
             pulls.comment(&share.name, &tip.id, &body)
@@ -4913,6 +5114,9 @@ impl Inner {
         };
         if !change_note.is_empty() {
             note += &format!(". {change_note}");
+        }
+        if pushed.is_some() && !failing.is_empty() {
+            note += &format!(". {}", left_failing_note(&failing));
         }
         let note = format!("{note}{ignored}");
         let mut round = crate::retro::PullRound::review(pushed.is_some());
@@ -5220,6 +5424,8 @@ impl Inner {
                             }
                         };
                         let trusted = self.trusted_review_logins(&creds.user);
+                        let ci = &retry.review_ci;
+                        let failing = (!ci.tests().is_empty()).then(|| ci.remaining.clone());
                         let kept = kept_review(
                             &wt,
                             tip,
@@ -5231,6 +5437,7 @@ impl Inner {
                             result,
                             access,
                             &trusted,
+                            failing,
                         )
                         .await?;
                         let from = merged.as_deref().unwrap_or(&tip.commit);
@@ -5446,6 +5653,7 @@ impl Inner {
             retry.review.left = changes;
             if !kept.posted()
                 && kept.commit.is_some()
+                && kept.failing.is_none()
                 && kept.replies.iter().all(|reply| {
                     !reply.body.starts_with(FIXED_IN)
                         || retry.review.left.unavailable.contains(&reply.thread.id)
@@ -5606,7 +5814,12 @@ impl Inner {
         }
         let kept = retry.kept.take().expect("the round's checked work is kept");
         let pushed = kept.tip().cloned();
-        let KeptRound { head, fact, .. } = kept;
+        let KeptRound {
+            head,
+            fact,
+            failing,
+            ..
+        } = kept;
         Ok(ReviewEnd::Done(Box::new(ReviewTry {
             based_on: head,
             pushed,
@@ -5614,6 +5827,7 @@ impl Inner {
             needs_person: !problems.is_empty(),
             fact,
             changes: std::mem::take(&mut retry.review),
+            failing: failing.unwrap_or_default(),
         })))
     }
 }
@@ -5653,6 +5867,7 @@ mod tests {
         let size = future_size(|| Inner::poll_pull_reviews(
             arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(),
             arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(),
+            arg(),
         ));
         assert!(
             size <= REVIEW_POLL_FUTURE_LIMIT,

@@ -368,6 +368,8 @@ pub(crate) struct RetryRound {
     pub(crate) compared: Vec<super::FailedCheck>,
     /// Known flakes of its head, which a CI fix leaves alone.
     pub(crate) flakes: super::ci::KnownFlakes,
+    /// The failed tests of CI a review round fixes with its comments (#4940).
+    pub(crate) review_ci: super::ci::ReviewCi,
     /// Limits on this head's CI fix, including a checked fix kept for another push.
     pub(crate) comments: super::ci::CiComments,
     /// Keep the model's inputs with the checked commit, even across a delayed push.
@@ -583,6 +585,9 @@ pub(crate) struct KeptRound {
     pub(crate) late: Option<LateMerge>,
     /// Why the last push of the work failed, and what holds its commit since (#4604).
     pub(crate) unpushed: Option<Unpushed>,
+    /// For a review round that worked on tests CI said failed too (#4940): those that still
+    /// failed in its last try.
+    pub(crate) failing: Option<Vec<String>>,
 }
 
 /// Why a [`KeptRound`] has no commit on GitHub though its round tried to push it (#4604): the
@@ -1634,6 +1639,7 @@ mod tests {
             fact: None,
             late: None,
             unpushed: None,
+            failing: None,
         };
         assert_eq!(kept.on_head(&head), KeptOn::GoesOn);
         assert_eq!(kept.on_head(&moved), KeptOn::Redo);
@@ -1674,6 +1680,7 @@ mod tests {
             fact: None,
             late: None,
             unpushed: None,
+            failing: None,
         };
         let stop: anyhow::Error = MachineStop("the model timed out".to_owned()).into();
         let changes = ThreadChanges::default();
@@ -1720,6 +1727,7 @@ mod tests {
             fact: None,
             late: None,
             unpushed: None,
+            failing: None,
         };
         assert!(kept().fixes("test", &head));
         assert!(!kept().fixes("lint", &head));
@@ -1787,6 +1795,7 @@ mod tests {
             fact: None,
             late: None,
             unpushed: None,
+            failing: None,
         });
         assert!(!retry.before_push(fetch()).is::<PushFailed>());
         retry.kept.as_mut().unwrap().unpushed = Some(Unpushed {
