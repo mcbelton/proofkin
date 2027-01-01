@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use crate::protocol::ShareTool;
 use crate::shares::Share;
+use crate::toolsets::{Said, Toolsets};
 
 /// A tool a check needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,6 +35,8 @@ pub enum Tool {
     Maven,
     Gradle,
     Make,
+    /// No check's [`Needs`] name it (it is [`crate::setup`]'s): only what a folder asks for.
+    Rust,
 }
 
 impl Tool {
@@ -53,11 +56,12 @@ impl Tool {
             Self::Maven => "Maven",
             Self::Gradle => "Gradle",
             Self::Make => "make",
+            Self::Rust => "Rust",
         }
     }
 
     /// Its program on PATH.
-    fn program(self) -> &'static str {
+    pub(crate) fn program(self) -> &'static str {
         match self {
             Self::Node => "node",
             Self::Npm => "npm",
@@ -72,6 +76,7 @@ impl Tool {
             Self::Maven => "mvn",
             Self::Gradle => "gradle",
             Self::Make => "make",
+            Self::Rust => "rustc",
         }
     }
 
@@ -109,6 +114,7 @@ impl Tool {
             Self::Maven => "install Maven (https://maven.apache.org), or commit mvnw".into(),
             Self::Gradle => "install Gradle (https://gradle.org), or commit gradlew".into(),
             Self::Make => "install GNU make (https://www.gnu.org/software/make/)".into(),
+            Self::Rust => format!("install Rust{v} with rustup (https://rustup.rs)"),
         }
     }
 
@@ -397,16 +403,17 @@ fn make_rules(text: &str) -> (Option<String>, Rules) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wanted {
     /// `engines.node` (or another package manager's), `.nvmrc`, `requires-python`,
-    /// `.python-version`, `go.mod` or `global.json`.
+    /// `.python-version`, `go.mod` or `global.json`; of a project folder also the other
+    /// sources [`crate::toolsets`] reads.
     pub from: String,
     /// What it says: `>=20`, `20`, `>=3.12`, `1.22`, `8.0.100`.
     pub version: String,
     /// global.json's `rollForward` (`latestPatch` when it says none).
-    roll_forward: Option<String>,
+    pub roll_forward: Option<String>,
 }
 
 impl Wanted {
-    fn new(from: &str, version: &str) -> Self {
+    pub(crate) fn new(from: &str, version: &str) -> Self {
         Self {
             from: from.to_owned(),
             version: version.to_owned(),
@@ -427,23 +434,74 @@ impl Wanted {
     /// can't read).
     pub fn allows(&self, have: &str) -> Option<bool> {
         let have = parts(have)?;
-        match self.from.as_str() {
-            from if from.starts_with("engines.") => npm_range_allows(&have, &self.version),
-            ".nvmrc" | ".python-version" => {
-                let given = given_parts(&self.version)?;
-                (!given.is_empty()).then(|| given.iter().zip(&have).all(|(w, h)| w == h))
+        let mut unreadable = false;
+        for alternative in self.alternatives() {
+            match alternative {
+                Some(bounds) if bounds.iter().all(|b| b.allows(&have)) => return Some(true),
+                Some(_) => {}
+                None => unreadable = true,
             }
-            "requires-python" => {
-                let bounds = pep440_bounds(&self.version)?;
-                Some(bounds.iter().all(|b| b.allows(&have)))
-            }
-            "global.json" => Some(sdk_allows(
-                &have,
-                &parts(&self.version)?,
-                self.roll_forward.as_deref().unwrap_or("latestPatch"),
-            )),
-            _ => Some(have >= parts(&self.version)?),
         }
+        (!unreadable).then_some(false)
+    }
+
+    /// Whether some version meets both it and `other`. None: it can't tell.
+    pub(crate) fn agrees(&self, other: &Self) -> Option<bool> {
+        if self.version == other.version {
+            return Some(true);
+        }
+        let mut unreadable = false;
+        for mine in self.alternatives() {
+            for theirs in other.alternatives() {
+                match (&mine, theirs) {
+                    (Some(mine), Some(theirs)) if can_meet(&[&mine[..], &theirs].concat()) => {
+                        return Some(true);
+                    }
+                    (Some(_), Some(_)) => {}
+                    _ => unreadable = true,
+                }
+            }
+        }
+        (!unreadable).then_some(false)
+    }
+
+    /// The lowest version that may meet it (0.0.0 when that can't be told).
+    pub(crate) fn lowest(&self) -> [u64; 3] {
+        let alternatives = self.alternatives();
+        let lowest = alternatives.iter().flatten().map(|bounds| lowest(bounds));
+        lowest.min().unwrap_or_default()
+    }
+
+    /// The sets of conditions of which a version has to meet one. None in place of a set it
+    /// can't read.
+    fn alternatives(&self) -> Vec<Option<Vec<Bound>>> {
+        let at_least = |version: &str| Some(vec![Bound::AtLeast(parts(version)?)]);
+        vec![match self.from.as_str() {
+            from if from.starts_with("engines.") || from.starts_with("devEngines.") => {
+                return self.version.split("||").map(npm_comparators).collect();
+            }
+            ".nvmrc"
+            | ".node-version"
+            | ".python-version"
+            | ".java-version"
+            | ".tool-versions"
+            | "mise.toml"
+            | "packageManager"
+            | "rust-toolchain.toml"
+            | "rust-toolchain" => given_parts(&self.version)
+                .filter(|given| !given.is_empty())
+                .and_then(|_| npm_bounds("=", &self.version)),
+            "requires-python" => pep440_bounds(&self.version),
+            "global.json" => parts(&self.version).map(|want| {
+                sdk_bounds(want, self.roll_forward.as_deref().unwrap_or("latestPatch"))
+            }),
+            // The SDK of the highest one builds the lower ones too.
+            from if from.starts_with("TargetFramework") => {
+                let sdks = self.version.split(';').filter_map(framework_sdk);
+                sdks.max().map(|sdk| vec![Bound::AtLeast(sdk)])
+            }
+            _ => at_least(&self.version),
+        }]
     }
 
     /// The lowest version it allows, for the fix, and whether only that one will do (a
@@ -473,11 +531,12 @@ impl Wanted {
 /// What the repository in `folder` asks of `tool`'s version.
 pub fn wanted(folder: &Path, tool: Tool) -> Vec<Wanted> {
     let read = |name: &str| std::fs::read_to_string(folder.join(name)).ok();
+    let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
     let mut wanted = Vec::new();
     match tool {
         Tool::Node | Tool::Npm | Tool::Pnpm | Tool::Yarn => {
             let key = tool.program();
-            if let Some(range) = read("package.json").and_then(|text| engines(&text, key)) {
+            if let Some(range) = read("package.json").and_then(|text| engines(&json(&text)?, key)) {
                 wanted.push(Wanted::new(&format!("engines.{key}"), &range));
             }
             if tool == Tool::Node
@@ -495,12 +554,13 @@ pub fn wanted(folder: &Path, tool: Tool) -> Vec<Wanted> {
             }
         }
         Tool::Go => {
-            if let Some(version) = read("go.mod").and_then(|text| go_directive(&text)) {
+            if let Some(version) = read("go.mod").and_then(|text| go_directive(&text, "go ")) {
                 wanted.push(Wanted::new("go.mod", &version));
             }
         }
         Tool::Dotnet => {
-            if let Some((version, roll_forward)) = read("global.json").and_then(|t| global_sdk(&t))
+            if let Some((version, roll_forward)) =
+                read("global.json").and_then(|text| global_sdk(&json(&text)?))
             {
                 wanted.push(Wanted {
                     roll_forward,
@@ -514,15 +574,14 @@ pub fn wanted(folder: &Path, tool: Tool) -> Vec<Wanted> {
 }
 
 /// `engines.<key>` in a package.json.
-fn engines(package: &str, key: &str) -> Option<String> {
-    let package: serde_json::Value = serde_json::from_str(package).ok()?;
+pub(crate) fn engines(package: &serde_json::Value, key: &str) -> Option<String> {
     let range = package.get("engines")?.get(key)?.as_str()?.trim();
     (!range.is_empty()).then(|| range.to_owned())
 }
 
 /// The version a version file (.nvmrc, .python-version) names: its first line that isn't a
 /// comment.
-fn version_file(text: &str) -> Option<String> {
+pub(crate) fn version_file(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with('#'))
@@ -549,17 +608,16 @@ fn requires_python(pyproject: &str) -> Option<String> {
     None
 }
 
-/// go.mod's `go` line: the oldest Go that builds the module.
-fn go_directive(go_mod: &str) -> Option<String> {
+/// What follows `word` on a line of a go.mod: after `go `, the oldest Go that builds the module.
+pub(crate) fn go_directive(go_mod: &str, word: &str) -> Option<String> {
     go_mod.lines().map(str::trim).find_map(|line| {
-        let version = line.strip_prefix("go ")?.split("//").next()?.trim();
+        let version = line.strip_prefix(word)?.split("//").next()?.trim();
         (!version.is_empty()).then(|| version.to_owned())
     })
 }
 
 /// global.json's `sdk.version`, and its `rollForward`.
-fn global_sdk(global: &str) -> Option<(String, Option<String>)> {
-    let global: serde_json::Value = serde_json::from_str(global).ok()?;
+pub(crate) fn global_sdk(global: &serde_json::Value) -> Option<(String, Option<String>)> {
     let sdk = global.get("sdk")?;
     let version = sdk.get("version")?.as_str()?.trim().to_owned();
     let roll_forward = sdk
@@ -594,7 +652,8 @@ fn given_parts(version: &str) -> Option<Vec<u64>> {
         if digits.is_empty() {
             return None;
         }
-        given.push(digits.parse().ok()?);
+        // One that is too large for this is no version, and can be counted on from.
+        given.push(digits.parse::<u32>().ok()?.into());
         if digits.len() < part.len() {
             break;
         }
@@ -665,18 +724,17 @@ fn lowest(bounds: &[Bound]) -> [u64; 3] {
         .unwrap_or([0, 0, 0])
 }
 
-/// Whether `have` is in the npm (node-semver) range `range`: `>=18.17 <21`, `^20.10.0`,
-/// `~20.10`, `20.x`, `18 || >=20`, `18 - 20`. None when it can't read it.
-fn npm_range_allows(have: &[u64; 3], range: &str) -> Option<bool> {
-    let mut unreadable = false;
-    for alternative in range.split("||") {
-        match npm_comparators(alternative) {
-            Some(bounds) if bounds.iter().all(|b| b.allows(have)) => return Some(true),
-            Some(_) => {}
-            None => unreadable = true,
-        }
+/// Whether some version meets all of `bounds`.
+fn can_meet(bounds: &[Bound]) -> bool {
+    let mut version = lowest(bounds);
+    while let Some(unmet) = bounds.iter().find(|b| !b.allows(&version)) {
+        version = match *unmet {
+            Bound::Not([major, minor, patch]) => [major, minor, patch + 1],
+            Bound::Outside(_, to) => to,
+            _ => return false,
+        };
     }
-    (!unreadable).then_some(false)
+    true
 }
 
 /// The conditions of one alternative of an npm range.
@@ -760,18 +818,28 @@ fn pep440_bounds(spec: &str) -> Option<Vec<Bound>> {
     Some(bounds)
 }
 
-/// Whether the installed .NET SDK `have` serves global.json's `want` with its
-/// `roll_forward` policy (`latestPatch`: the same feature band, 8.0.1xx).
-fn sdk_allows(have: &[u64; 3], want: &[u64; 3], roll_forward: &str) -> bool {
-    let band = |v: &[u64; 3]| v[2] / 100;
-    let same_minor = have[0] == want[0] && have[1] == want[1];
-    match roll_forward.to_ascii_lowercase().as_str() {
-        "disable" => have == want,
-        "patch" | "latestpatch" => same_minor && band(have) == band(want) && have[2] >= want[2],
-        "feature" | "latestfeature" => same_minor && have[2] >= want[2],
-        "minor" | "latestminor" => have[0] == want[0] && have >= want,
-        _ => have >= want,
-    }
+/// The .NET SDKs that serve global.json's `want` with its `roll_forward` policy
+/// (`latestPatch`: the same feature band, 8.0.1xx).
+fn sdk_bounds(want: [u64; 3], roll_forward: &str) -> Vec<Bound> {
+    use Bound::*;
+    let [major, minor, patch] = want;
+    let below = match roll_forward.to_ascii_lowercase().as_str() {
+        "disable" => return vec![AtLeast(want), AtMost(want)],
+        "patch" | "latestpatch" => [major, minor, (patch / 100 + 1) * 100],
+        "feature" | "latestfeature" => [major, minor + 1, 0],
+        "minor" | "latestminor" => [major + 1, 0, 0],
+        _ => return vec![AtLeast(want)],
+    };
+    vec![AtLeast(want), Below(below)]
+}
+
+/// The first .NET SDK for a target framework (`net8.0`, `net8.0-windows`, `netcoreapp3.1`).
+/// None for .NET Framework (`net48`) and .NET Standard, which name no SDK.
+fn framework_sdk(framework: &str) -> Option<[u64; 3]> {
+    let version = framework.trim().strip_prefix("net")?;
+    let version = version.strip_prefix("coreapp").unwrap_or(version);
+    let version = version.split('-').next()?;
+    version.contains('.').then(|| parts(version))?
 }
 
 /// The version in what a tool said (`v18.17.0`, `Python 3.12.1`, `go version go1.22.1
@@ -829,6 +897,7 @@ fn run(program: &Path, args: &[&str], dir: &Path, path: &OsStr) -> Result<String
             .env("COREPACK_ENABLE_NETWORK", "0")
             .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
             .env("GOTOOLCHAIN", "local")
+            .env("RUSTUP_AUTO_INSTALL", "0")
             .env("UV_OFFLINE", "1")
             .env("UV_PYTHON_DOWNLOADS", "never")
             .env("DOTNET_NOLOGO", "1")
@@ -1139,6 +1208,133 @@ fn check_sdks(check: &mut ToolCheck, listed: &str) {
     }
 }
 
+/// The machine's own versions of its tools, as a PATH finds them. Each tool is asked once, when
+/// a folder first asks for it, and beside its program: in a repository's folder it could answer
+/// for that folder (rustup, Corepack) or run what is in it (Yarn's `yarnPath`).
+pub(crate) struct Machine<'a> {
+    path: &'a OsStr,
+    asked: BTreeMap<Tool, Own>,
+}
+
+enum Own {
+    Missing,
+    /// It is there, but its version can't be told; why.
+    Unknown(String),
+    /// More than one only of the .NET SDK.
+    Versions(Vec<String>),
+}
+
+impl<'a> Machine<'a> {
+    pub(crate) fn new(path: &'a OsStr) -> Self {
+        let asked = BTreeMap::new();
+        Self { path, asked }
+    }
+
+    fn own(&mut self, tool: Tool) -> &Own {
+        let path = self.path;
+        self.asked.entry(tool).or_insert_with(|| {
+            let names = match tool {
+                Tool::Python => vec!["python3", "python"],
+                _ => vec![tool.program()],
+            };
+            let mut own = Own::Missing;
+            for program in names.iter().filter_map(|name| find_program(path, name)) {
+                let dir = program.parent().unwrap_or(Path::new("."));
+                let said = match run(&program, tool.version_args(), dir, path) {
+                    Ok(said) => said,
+                    Err(why) => {
+                        own = Own::Unknown(why);
+                        continue;
+                    }
+                };
+                if tool == Tool::Dotnet {
+                    let sdks = said.lines().filter_map(|l| l.split_whitespace().next());
+                    let sdks: Vec<_> = sdks.filter(|v| parts(v).is_some()).collect();
+                    if sdks.is_empty() {
+                        return Own::Missing;
+                    }
+                    return Own::Versions(sdks.into_iter().map(str::to_owned).collect());
+                }
+                return match version_in(&said) {
+                    Some(version) => Own::Versions(vec![version]),
+                    None => Own::Unknown("it answers without a version".to_owned()),
+                };
+            }
+            own
+        })
+    }
+}
+
+/// Doctor's line on what a project folder asks of a tool, or on what wasn't read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ProjectLine {
+    /// Whether the machine's own version fits. None: it can't be told, or it is a note.
+    pub fits: Option<bool>,
+    /// `node <share>/<folder>`.
+    pub what: String,
+    pub detail: String,
+}
+
+/// A line for each tool each project folder of the folder shared as `share` asks for, as
+/// `found` has them, with the file that asks and whether `machine`'s own version fits; after it
+/// what disagrees in that folder, and last what wasn't read.
+pub(crate) fn project_lines(
+    share: &str,
+    found: &Toolsets,
+    machine: &mut Machine,
+) -> Vec<ProjectLine> {
+    let mut lines = Vec::new();
+    for project in &found.folders {
+        for (tool, choice) in &project.tools {
+            let what = match project.folder.as_str() {
+                "" => format!("{} {share}", tool.program()),
+                folder => format!("{} {share}/{folder}", tool.program()),
+            };
+            let (ask, name) = (&choice.ask, tool.name());
+            let (fits, own) = match machine.own(*tool) {
+                Own::Missing => {
+                    // .NET Framework's targets (`net48`) ask for no SDK.
+                    let needed = *tool != Tool::Dotnet || ask.fits("0").is_some();
+                    let fits = needed.then_some(false);
+                    (fits, format!("this machine has no {name} on PATH"))
+                }
+                Own::Unknown(why) => (
+                    None,
+                    format!("this machine's {name} doesn't say its version: {why}"),
+                ),
+                Own::Versions(all) => {
+                    let fit = |version: &&String| ask.fits(version) == Some(true);
+                    let newest = all.iter().filter(fit).max_by_key(|v| parts(v));
+                    let have = format!("this machine's {name} {}", all.join(", "));
+                    if let Some(version) = newest {
+                        (Some(true), format!("this machine's {name} {version} fits"))
+                    } else if !matches!(ask.said, Said::Version(_)) {
+                        (None, format!("this machine has {name} {}", all.join(", ")))
+                    } else if all.iter().any(|version| ask.fits(version).is_none()) {
+                        (None, format!("can't tell whether {have} fits"))
+                    } else {
+                        (Some(false), format!("{have} doesn't fit"))
+                    }
+                }
+            };
+            let detail = format!("{ask}; {own}");
+            lines.push(ProjectLine { fits, what, detail });
+            let notes = choice.notes(&project.folder).into_iter();
+            lines.extend(notes.map(|detail| ProjectLine {
+                fits: None,
+                what: String::new(),
+                detail,
+            }));
+        }
+    }
+    lines.extend(found.passed_over.iter().map(|passed| ProjectLine {
+        fits: None,
+        what: format!("versions {share}"),
+        detail: passed.to_string(),
+    }));
+    lines
+}
+
 /// What peers learn of the tools `share`'s checks need, as `path` finds them (see
 /// [`check_tools`]): each tool's version, what of the repository's it doesn't meet, its fix
 /// and the checks that will fail. Never paths.
@@ -1165,8 +1361,9 @@ pub(crate) fn told(check: ToolCheck) -> ShareTool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::toolsets::{PassedOver, Why, resolve};
 
     /// Writes a fake program in `dir` for each of `tools` that says its text whatever it is
     /// asked: a shell script, or a .cmd file on Windows.
@@ -1193,7 +1390,7 @@ mod tests {
     }
 
     /// A folder to use as PATH, with fake `tools`.
-    fn fake_path(tools: &[(&str, &str)]) -> tempfile::TempDir {
+    pub(crate) fn fake_path(tools: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         write_fakes(dir.path(), tools);
         dir
@@ -1344,10 +1541,17 @@ mod tests {
                 "{have} against {from} {version}"
             );
         }
-        assert!(sdk_allows(&[8, 0, 105], &[8, 0, 100], "latestPatch"));
-        assert!(!sdk_allows(&[8, 0, 204], &[8, 0, 100], "latestPatch"));
-        assert!(!sdk_allows(&[9, 0, 100], &[8, 0, 100], "latestMinor"));
-        assert!(sdk_allows(&[9, 0, 100], &[8, 0, 100], "latestMajor"));
+        let sdk_allows = |have: &str, roll_forward: &str| {
+            let wanted = Wanted {
+                roll_forward: Some(roll_forward.to_owned()),
+                ..Wanted::new("global.json", "8.0.100")
+            };
+            wanted.allows(have).unwrap()
+        };
+        assert!(sdk_allows("8.0.105", "latestPatch"));
+        assert!(!sdk_allows("8.0.204", "latestPatch"));
+        assert!(!sdk_allows("9.0.100", "latestMinor"));
+        assert!(sdk_allows("9.0.100", "latestMajor"));
     }
 
     #[test]
@@ -1518,6 +1722,114 @@ mod tests {
                 "pytest 8.3.1 in .venv"
             ]
         );
+    }
+
+    /// What can't be compared is neither a fit nor a misfit, any SDK that fits will do, a
+    /// folder below doesn't repeat a disagreement, and what wasn't read is said last.
+    #[test]
+    fn doctor_keeps_unknown_versions_unknown_and_says_what_it_didnt_read() {
+        let path = fake_path(&[
+            ("dotnet", "8.0.100 [/sdk]\n8.0.110 [/sdk]\n9.0.200 [/sdk]"),
+            ("node", "v20.11.1"),
+            ("pnpm", "9.1.0"),
+            ("python", "no number here"),
+            ("python3", "no number here"),
+        ]);
+        let app = repo(&[
+            (".nvmrc", "lts/iron"),
+            (".python-version", "3.12"),
+            ("global.json", r#"{"sdk": {"version": "8.0.100"}}"#),
+            ("go.mod", "module app\ngo 1.22\n"),
+            ("package.json", r#"{"packageManager": "pnpm"}"#),
+            (
+                "pyproject.toml",
+                "[project]\nrequires-python = \">=3.13\"\n",
+            ),
+        ]);
+        let below = app.path().join("docs");
+        std::fs::create_dir(&below).unwrap();
+        std::fs::write(below.join("requirements.txt"), "").unwrap();
+        std::fs::write(below.join("package.json"), "{").unwrap();
+        let mut found = resolve(app.path());
+        found.passed_over.push(PassedOver {
+            path: "z".into(),
+            why: Why::TooManyFolders,
+        });
+        let lines = project_lines("app", &found, &mut Machine::new(path.path().as_os_str()));
+        let said = |fits: Option<bool>, what: &str, detail: &str| ProjectLine {
+            fits,
+            what: what.to_owned(),
+            detail: detail.to_owned(),
+        };
+        let asked = |folder: &str| {
+            [
+                (
+                    None,
+                    "node",
+                    ".nvmrc says lts/iron; can't tell whether this machine's Node 20.11.1 fits",
+                ),
+                (
+                    None,
+                    "pnpm",
+                    "package.json (packageManager) is pnpm's; this machine has pnpm 9.1.0",
+                ),
+                (
+                    None,
+                    "python",
+                    ".python-version says 3.12; this machine's Python doesn't say its version: \
+                     it answers without a version",
+                ),
+                (
+                    Some(false),
+                    "go",
+                    "go.mod says 1.22; this machine has no Go on PATH",
+                ),
+                (
+                    Some(true),
+                    "dotnet",
+                    "global.json says 8.0.100; this machine's .NET SDK 8.0.110 fits",
+                ),
+            ]
+            .map(|(fits, tool, detail)| said(fits, &format!("{tool} app{folder}"), detail))
+        };
+        let mut want = Vec::from(asked(""));
+        want.insert(
+            3,
+            said(
+                None,
+                "",
+                ".python-version says 3.12, pyproject.toml (requires-python) says >=3.13; the \
+                 first counts",
+            ),
+        );
+        want.extend(asked("/docs"));
+        want.extend([
+            said(
+                None,
+                "versions app",
+                "docs/package.json can't be read: it isn't valid JSON",
+            ),
+            said(
+                None,
+                "versions app",
+                "over 200 project folders: z and those after it weren't looked at",
+            ),
+        ]);
+        assert_eq!(lines, want);
+
+        // Without an SDK, only what asks for one is missing it.
+        let none = tempfile::tempdir().unwrap();
+        for (target, fits) in [
+            ("net48", None),
+            ("$(Framework)", None),
+            ("net48;net8.0", Some(false)),
+        ] {
+            let text = format!("<TargetFrameworks>{target}</TargetFrameworks>");
+            let found = resolve(repo(&[("A.csproj", &text)]).path());
+            let lines = project_lines("app", &found, &mut Machine::new(none.path().as_os_str()));
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].fits, fits, "{target}");
+        }
     }
 
     #[test]

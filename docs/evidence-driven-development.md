@@ -492,6 +492,13 @@ review @alice:app verify=test Check the change:
   release it saw for each repository in `ci-rustc.json` and compares workers' folder versions
   with it and with numeric `rust-toolchain.toml` pins; the Peers list and `proofkin doctor`
   warn on a worker that is behind.
+- **Project tools aren't in the evidence yet.** A check's version of Node.js, Python, .NET or
+  another tool is still the worker's own. `src/toolsets.rs` reads what each project folder's
+  files ask for (the nearest file upward, for each tool on its own) and `proofkin doctor
+  --profile` shows it with its source and whether the machine meets it
+  ([project tools](commands.md#doctor-and-project-tools)). Nothing is installed, no range is
+  turned into a version, and no result records it. Recording a toolset in signed evidence is a
+  later part of [Versions per project](versions-per-project.md).
 - Every result **names the model** that did the work, as its provider says (Copilot: the
   models the session's usage events name; Claude: the Agent SDK's init message; Codex: the
   thread's model, else `model` at the top of the profile's own `config.toml`). The web UI

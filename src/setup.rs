@@ -1398,11 +1398,12 @@ fn rust_toolchains_ready(
 
 /// Prints the checks of the tools besides Rust's that `profile`'s shared folders' checks
 /// need (Node and its package managers, Python, Go, the .NET SDK, Java, make), as `path` (a
-/// PATH) finds them, each problem with its fix (#1154); returns whether all passed, with what
-/// peers learn of each folder's tools.
+/// PATH) finds them, each problem with its fix (#1154), through `say`; returns whether all
+/// passed, with what peers learn of each folder's tools.
 fn check_tools_ready(
     profile: &Profile,
     path: &std::ffi::OsStr,
+    mut say: impl FnMut(String),
 ) -> Result<(bool, BTreeMap<String, Vec<ShareTool>>)> {
     let shares = profile.shares()?;
     let (mut ready, mut checked) = (true, false);
@@ -1411,7 +1412,8 @@ fn check_tools_ready(
         let found = crate::check_tools::check_tools(&share.name, &share.path, &share.checks, path);
         for check in &found {
             checked = true;
-            ready &= report(check.ok(), &check.what, check.detail());
+            ready &= check.ok();
+            say(report_line(check.ok(), &check.what, &check.detail()));
         }
         told.insert(
             share.name.clone(),
@@ -1419,12 +1421,41 @@ fn check_tools_ready(
         );
     }
     if !checked {
-        println!(
+        say(format!(
             "  tools   {:<14} no shared folder's checks run Node, Python, Go, .NET, Java or make",
             profile.name
-        );
+        ));
     }
     Ok((ready, told))
+}
+
+/// Doctor's lines on the versions each project folder of `profile`'s shared folders asks for,
+/// and whether the machine's own, as `path` (a PATH) finds them, fit (see [`crate::toolsets`],
+/// issue #5035). They don't make the machine unready: no check may need them.
+fn project_version_lines(profile: &Profile, path: &std::ffi::OsStr) -> Result<Vec<String>> {
+    use crate::check_tools::{Machine, project_lines};
+    let mut machine = Machine::new(path);
+    let mut lines = Vec::new();
+    for share in &profile.shares()?.shares {
+        // As with the checks' tools: a folder that isn't there has nothing to say.
+        if !share.path.is_dir() {
+            continue;
+        }
+        let found = crate::toolsets::resolve(&share.path);
+        for line in project_lines(&share.name, &found, &mut machine) {
+            lines.push(match line.fits {
+                Some(fits) => report_line(fits, &line.what, &line.detail),
+                None => format!("       {:<22} {}", line.what, line.detail),
+            });
+        }
+    }
+    if lines.is_empty() {
+        lines.push(format!(
+            "  versions {:<13} no shared folder has a file that asks for one",
+            profile.name
+        ));
+    }
+    Ok(lines)
 }
 
 /// Keeps what Doctor found of the tools each of `profile`'s shared folders' checks need, for
@@ -1755,7 +1786,8 @@ async fn gh_account_lines(
 /// company-managed and its Dev Box (see [`machine_lines`]), says of `profile`, else of each
 /// profile, how its GitHub CLI accounts are read (see [`gh_account_lines`]), and checks its
 /// work folders for this OS (see [`work_folder_lines`]). It says of each tool a model's shell
-/// needs whether it answers in the sandbox (see [`crate::tool_check`]).
+/// needs whether it answers in the sandbox (see [`crate::tool_check`]), and of `profile`'s
+/// project folders which versions they ask for (see [`project_version_lines`]).
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let profile = match profile {
         Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
@@ -1973,9 +2005,17 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             profile.name
         );
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let (tools_ready, tools) = check_tools_ready(profile, &path)?;
+        let (tools_ready, tools) = check_tools_ready(profile, &path, |line| println!("{line}"))?;
         ready &= tools_ready;
         keep_tools(profile, toolchains, tools);
+        println!(
+            "  Versions the project folders of profile {} ask for, and whether this machine's \
+             own fit:",
+            profile.name
+        );
+        for line in project_version_lines(profile, &path)? {
+            println!("{line}");
+        }
         println!(
             "  Git hook setups of profile {}'s folders (steps' commits don't run them), and the \
              hook tools this machine lacks:",
@@ -3513,6 +3553,81 @@ rustfmt-x86_64-unknown-linux-gnu
             merge_without_ci: false,
             skill: None,
         }
+    }
+
+    #[test]
+    fn doctor_says_what_each_project_folder_asks_for_and_keeps_its_lines_on_the_checks_tools() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&home.path().join("profiles"), "p").unwrap();
+        profile.save().unwrap();
+        let tools = [("node", "v20.11.1"), ("npm", "10.2.4")];
+        let path = crate::check_tools::tests::fake_path(&tools);
+        let path = path.path().as_os_str();
+        let tools_lines = || {
+            let mut lines = Vec::new();
+            let (ready, _) = check_tools_ready(&profile, path, |line| lines.push(line)).unwrap();
+            (ready, lines)
+        };
+        assert_eq!(
+            tools_lines(),
+            (
+                true,
+                vec![
+                    "  tools   p              no shared folder's checks run Node, Python, Go, \
+                     .NET, Java or make"
+                        .to_owned()
+                ]
+            )
+        );
+        assert_eq!(
+            project_version_lines(&profile, path).unwrap(),
+            ["  versions p             no shared folder has a file that asks for one"]
+        );
+
+        let app = home.path().join("app");
+        for (folder, file, text) in [
+            (
+                "site",
+                "package.json",
+                r#"{"engines": {"node": ">=24 <25"}}"#,
+            ),
+            ("web", ".nvmrc", "20\n"),
+            ("web", "package.json", r#"{"engines": {"node": ">=22"}}"#),
+        ] {
+            std::fs::create_dir_all(app.join(folder)).unwrap();
+            std::fs::write(app.join(folder).join(file), text).unwrap();
+        }
+        let commands = [("lint", "pnpm lint"), ("test", "npm test")];
+        let shared = share(&app, &commands, false);
+        profile
+            .update_shares(|store| {
+                store.shares.push(shared);
+                Ok(())
+            })
+            .unwrap();
+        let (ready, lines) = tools_lines();
+        assert!(!ready);
+        assert_eq!(
+            lines,
+            [
+                "  OK   node app               Node 20.11.1",
+                "  OK   npm app                npm 10.2.4",
+                "  MISS pnpm app               pnpm isn't installed (not on PATH) and the lint \
+                 check needs it; fix: corepack enable pnpm (it comes with Node.js), or npm \
+                 install -g pnpm",
+            ]
+        );
+        assert_eq!(
+            project_version_lines(&profile, path).unwrap(),
+            [
+                "  MISS node app/site          site/package.json (engines.node) says >=24 <25; \
+                 this machine's Node 20.11.1 doesn't fit",
+                "  OK   node app/web           web/.nvmrc says 20; this machine's Node 20.11.1 \
+                 fits",
+                "                              web/.nvmrc says 20, web/package.json \
+                 (engines.node) says >=22; the first counts",
+            ]
+        );
     }
 
     #[test]
