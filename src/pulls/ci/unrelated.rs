@@ -586,6 +586,8 @@ struct Module {
     file: String,
     source: Source,
     children: Vec<usize>,
+    /// The module whose file has this one's text, by `include!`.
+    includer: Option<usize>,
     /// Something in it that can't be followed.
     unknown: Option<String>,
 }
@@ -637,6 +639,10 @@ impl<'a> Graph<'a> {
         let stem = file.strip_suffix(".rs").unwrap_or(&file);
         let home = if owner { folder(&file) } else { stem }.to_owned();
         let declared = source.declared.clone();
+        let includes = source.includes.clone();
+        if source.calls_elsewhere && !includes.is_empty() {
+            unknown.get_or_insert_with(|| format!("{file} {BY_COMPUTED_PATH}"));
+        }
         for inline in &source.inline {
             let path = [path.as_slice(), inline].concat();
             self.paths.entry((target, path)).or_default().push(index);
@@ -649,9 +655,31 @@ impl<'a> Graph<'a> {
             file: file.clone(),
             source,
             children: Vec::new(),
+            includer: None,
             unknown: None,
         });
         let mut children = Vec::new();
+        for (scope, included) in includes {
+            let included = resolved(folder(&file), &included);
+            let Some(included) = included.filter(|file| self.tree.files.contains(file)) else {
+                unknown.get_or_insert_with(|| format!("{file} {BY_INCLUDE}"));
+                continue;
+            };
+            let path = [path.as_slice(), &scope].concat();
+            if self.endless(&included, &path, &above) {
+                continue;
+            }
+            // Modules it declares are in its own folder.
+            let child = self.add(target, path, included, true, &above);
+            children.push(child);
+            let child = &mut self.modules[child];
+            child.includer = Some(index);
+            // What it calls can be a name that the other file imports.
+            if child.source.calls_elsewhere {
+                let file = &child.file;
+                (child.unknown).get_or_insert_with(|| format!("{file} {BY_COMPUTED_PATH}"));
+            }
+        }
         for module in declared {
             let name = &module.name;
             let home = resolved(&home, &module.scope.join("/")).unwrap_or_default();
@@ -676,11 +704,7 @@ impl<'a> Graph<'a> {
                 found = true;
                 let name = std::slice::from_ref(name);
                 let path = [path.as_slice(), &module.scope, name].concat();
-                // Only a `cfg` that is off lets a file that declares itself build.
-                if above.contains(&file) || path.len() > 32 || self.modules.len() >= MAX_MODULES {
-                    self.unknown.get_or_insert_with(|| {
-                        format!("the modules in {file} are too many, or in themselves")
-                    });
+                if self.endless(&file, &path, &above) {
                     continue;
                 }
                 children.push(self.add(target, path, file, owner, &above));
@@ -692,6 +716,19 @@ impl<'a> Graph<'a> {
         self.modules[index].children = children;
         self.modules[index].unknown = unknown;
         index
+    }
+
+    /// Whether `file`, at `path` in the files `above`, is in itself or one module too many, which
+    /// leaves what the package depends on unknown.
+    fn endless(&mut self, file: &String, path: &[String], above: &[String]) -> bool {
+        // Only a `cfg` that is off lets a file that declares itself build.
+        let endless = above.contains(file) || path.len() > 32 || self.modules.len() >= MAX_MODULES;
+        if endless {
+            self.unknown.get_or_insert_with(|| {
+                format!("the modules in {file} are too many, or in themselves")
+            });
+        }
+        endless
     }
 
     /// The modules whose file has the test of evidence target `target` named `name`, one for
@@ -803,6 +840,7 @@ impl<'a> Graph<'a> {
             let read = self.reads(module, changed, timed_out, index == own)?;
             unknown = unknown.or_else(|| module.unknown.clone()).or(read);
             next.extend(&module.children);
+            next.extend(module.includer);
             for (scope, path) in &source.paths {
                 next.extend(self.named(module, scope, path));
             }
@@ -1144,6 +1182,9 @@ struct Read {
 #[derive(Debug, Default)]
 struct Source {
     declared: Vec<Declared>,
+    /// Each Rust file it includes, by its path from this one's folder, with the inline module
+    /// that does.
+    includes: Vec<(Vec<String>, String)>,
     /// The path of each module it has the body of.
     inline: Vec<Vec<String>>,
     /// Each path it names, with the inline module that does.
@@ -1156,10 +1197,13 @@ struct Source {
     macros_used: BTreeSet<String>,
     reads: Vec<Read>,
     runs_binary: bool,
+    /// It calls a function named like one that reads files, which it neither has nor imports.
+    calls_elsewhere: bool,
     unknown: Option<&'static str>,
 }
 
 const BY_COMPUTED_PATH: &str = "reads files by computed paths";
+const BY_INCLUDE: &str = "includes another file's code";
 const BY_ANOTHER_NAME: &str = "gives what reads files or runs programs another name";
 const BY_A_PROGRAM: &str = "runs another program, which can read any file";
 
@@ -1265,7 +1309,7 @@ impl Source {
                         ("include" | "include_str" | "include_bytes" | "include_dir", _)
                             if code.is(at + 1, '!') =>
                         {
-                            at = source.include(&code, at);
+                            at = source.include(&code, at, scope());
                             continue;
                         }
                         ("file", _) if code.is(at + 1, '!') => {
@@ -1300,7 +1344,8 @@ impl Source {
             }
             at += 1;
         }
-        if globs && !called.is_subset(&source.functions) {
+        source.calls_elsewhere = !called.is_subset(&source.functions);
+        if globs && source.calls_elsewhere {
             source.unknown = Some(BY_COMPUTED_PATH);
         }
         source
@@ -1367,8 +1412,8 @@ impl Source {
         });
     }
 
-    /// Reads the `include…!(…)` at `at`; gives where it ends.
-    fn include(&mut self, code: &Code, at: usize) -> usize {
+    /// Reads the `include…!(…)` at `at`, in inline module `scope`; gives where it ends.
+    fn include(&mut self, code: &Code, at: usize, scope: Vec<String>) -> usize {
         let open = at + 2;
         let end = code.closing(open);
         let (mut path, mut from, mut whole) = (String::new(), From::File, true);
@@ -1403,7 +1448,11 @@ impl Source {
             }
         }
         if code.word(at) == Some("include") {
-            self.unknown = Some("includes another file's code");
+            if whole && matches!(from, From::File) && path.ends_with(".rs") {
+                self.includes.push((scope, path.clone()));
+            } else {
+                self.unknown = Some(BY_INCLUDE);
+            }
         } else if path.is_empty() {
             self.unknown = Some("embeds a file by a computed path");
         }
@@ -1415,6 +1464,14 @@ impl Source {
         });
         end
     }
+}
+
+/// The Rust files that `text`, the source in `file`, includes by `include!`: each one's path, from
+/// where `file`'s starts, with the path of the inline module that includes it.
+pub(crate) fn included_files(file: &str, text: &str) -> Vec<(Vec<String>, String)> {
+    (Source::of(text).includes.into_iter())
+        .filter_map(|(scope, path)| Some((scope, resolved(folder(file), &path)?)))
+        .collect()
 }
 
 /// `text`, a format's or a glob's too, up to the first thing filled in, and whether that is all
@@ -2340,6 +2397,7 @@ mod tests {
             ("a folder in a variable", "fn a() { path.read_dir(); }"),
             ("a computed embed", "const A: &str = include_str!($file);"),
             ("a module without a file", "mod gone;"),
+            ("an include without a file", "include!(\"gone.rs\");"),
             ("a script", "fn run() { node(\"ui/parts/one.js\"); }"),
             (
                 "a program's own files",
@@ -2388,6 +2446,71 @@ mod tests {
                 on(FAIL)
             );
             assert_eq!(on(TIMEOUT), unrelated("ui::page_loads", true), "{why}");
+        }
+    }
+
+    /// The files of a test target `ui` whose `page_loads` is in a file that `tests/ui.rs`
+    /// includes, and declares in a `mod` that is never built, for rustfmt.
+    const INCLUDED: [(&str, &str); 2] = [
+        (
+            "tests/ui.rs",
+            "mod common;\n#[cfg(false)]\n#[path = \"ui/pages.rs\"]\nmod pages;\n\
+             use app::page::Page;\ninclude!(\"ui/pages.rs\");\n#[test]\nfn page_saves() {}\n",
+        ),
+        (
+            "tests/ui/pages.rs",
+            "#[test]\nfn page_loads() { common::start(); Page; }\n",
+        ),
+    ];
+
+    #[test]
+    fn a_test_in_an_included_file_is_found_by_the_name_it_has_where_it_is_included() {
+        let on = |line, changed| {
+            let logs = [log(&[line, EXIT])];
+            decided(&logs, Some(&passed()), &[changed], &INCLUDED)
+        };
+        for (line, timed_out) in [(TIMEOUT, true), (FAIL, false)] {
+            let other = on(line, "docs/guide.md");
+            assert_eq!(other, unrelated("ui::page_loads", timed_out));
+            let own = Decision::Model(Why::OwnFileChanged {
+                test: "ui::page_loads".to_owned(),
+                file: "tests/ui/pages.rs".to_owned(),
+            });
+            assert_eq!(on(line, "tests/ui/pages.rs"), own);
+            // The file that includes it, and what only that one names.
+            for changed in ["tests/ui.rs", "tests/common/mod.rs", "src/page.rs"] {
+                assert_eq!(on(line, changed), depends("ui::page_loads", changed));
+            }
+        }
+        // In an inline module, the test's name has that module's.
+        let inline = [
+            ("tests/ui.rs", "mod web { include!(\"ui/pages.rs\"); }"),
+            INCLUDED[1],
+        ];
+        let line = "TIMEOUT [ 300.012s] (7/9) app::ui web::page_loads";
+        let main = main_ran(&[("ui::web::page_loads", "ok")]);
+        let logs = [log(&[line, EXIT])];
+        let decision = decided(&logs, Some(&main), &["docs/guide.md"], &inline);
+        assert_eq!(decision, unrelated("ui::web::page_loads", true));
+    }
+
+    #[test]
+    fn a_file_read_by_what_an_including_or_included_file_imports_goes_to_the_model() {
+        let import = "use std::fs::read_to_string;";
+        let read = "fn a() { read_to_string(guide()); }";
+        for (ui, pages) in [(import, read), (read, import)] {
+            let ui = format!("{ui}\ninclude!(\"ui/pages.rs\");\n");
+            let pages = format!("{pages}\n#[test]\nfn page_loads() {{}}\n");
+            let files = [
+                ("tests/ui.rs", ui.as_str()),
+                ("tests/ui/pages.rs", pages.as_str()),
+            ];
+            let logs = [log(&[FAIL, EXIT])];
+            let decision = decided(&logs, Some(&passed()), &["docs/guide.md"], &files);
+            assert!(
+                matches!(decision, Decision::Model(Why::DependencyUnknown { .. })),
+                "{decision:?}"
+            );
         }
     }
 

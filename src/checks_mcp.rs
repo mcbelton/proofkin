@@ -27,7 +27,7 @@ use tokio::io::{
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::changed_tests::{Builds, Outcome, Start, Target};
+use crate::changed_tests::{Builds, Outcome, Start, Target, target_of};
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::mcp::McpServer;
@@ -1496,19 +1496,14 @@ fn named_test(dir: &Path, item: &str) -> Result<Named, String> {
     let named = if item.ends_with(".test.cjs") || item.ends_with(".test.mjs") {
         Named::Node(item.to_owned())
     } else if item.ends_with(".rs") {
-        let target = match parts[1..] {
-            [file] => file.strip_suffix(".rs").unwrap_or(file),
-            [folder, ..] if dir.join("tests").join(folder).join("main.rs").is_file() => folder,
-            _ => "",
-        };
-        if target.is_empty() {
-            let why = "is in no test target: a target's file is tests/NAME.rs, or one in \
-                       tests/NAME/ beside its main.rs";
+        let Some((Target::Test(target), ..)) = target_of(dir, item) else {
+            let why = "is in no test target: a target's file is tests/NAME.rs, one in \
+                       tests/NAME/ beside its main.rs, or one that either includes by include!";
             return Err(why.to_owned());
-        }
+        };
         Named::Target {
             path: item.to_owned(),
-            target: target.to_owned(),
+            target,
         }
     } else {
         return Err("isn't a .test.cjs, .test.mjs or .rs file".to_owned());
@@ -4225,10 +4220,15 @@ pub(crate) mod tests {
             "tests/cli/main.rs",
             "tests/cli/args.rs",
             "tests/common/mod.rs",
+            "tests/ui/pages.rs",
             "src/lib.rs",
             "app.test.cjs",
         ];
         write_files(root, &files.map(|path| (path, "")));
+        // It includes a file that it also declares in a `mod` that is never built.
+        let ui = "#[cfg(false)]\n#[path = \"ui/pages.rs\"]\nmod pages;\n\
+                  include!(\"ui/pages.rs\");\n";
+        write_files(root, &[("tests/ui.rs", ui)]);
         let rust = |name: &str| Ok(Named::Rust(name.to_owned()));
         let node = |path: &str| Ok(Named::Node(path.to_owned()));
         let target = |path: &str, target: &str| {
@@ -4248,6 +4248,7 @@ pub(crate) mod tests {
             ("tests/api.rs", target("tests/api.rs", "api")),
             ("tests/cli/main.rs", target("tests/cli/main.rs", "cli")),
             ("tests/cli/args.rs", target("tests/cli/args.rs", "cli")),
+            ("tests/ui/pages.rs", target("tests/ui/pages.rs", "ui")),
         ] {
             assert_eq!(named_test(root, item), named, "{item}");
         }
