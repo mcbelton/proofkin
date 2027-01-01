@@ -1879,6 +1879,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         states.insert("build".to_owned(), done);
         assert_eq!(lacks(&claude, &states, &peers[0]), [false, true]);
