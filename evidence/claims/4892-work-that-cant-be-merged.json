@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "TASK-BRANCH-ELSEWHERE-4892",
+      "area": "worktree",
+      "claim": "When another worktree has a task's branch checked out, as it may once the task's model switched away from it, the task fails naming that worktree, before any branch or file changes (#4892): the other worktree's HEAD, index and files and the branch stay as they are. The task's unfinished work goes on a branch next to its own, with -left after its name.",
+      "tests": [
+        "lib::worktree::a_tasks_branch_checked_out_elsewhere_stays_as_it_is"
+      ]
+    },
+    {
+      "id": "FOLDED-NOTE-NAMES-NO-AUTHOR-4892",
+      "area": "worktree",
+      "claim": "A task's result says how many commits the runtime didn't make were folded into its one signed commit, without calling those of a branch the model switched to the model's own (#4892).",
+      "tests": [
+        "lib::worktree::commits_of_a_branch_switched_to_arent_called_the_models"
+      ]
+    },
+    {
+      "id": "TOPIC-TO-MERGE-4892",
+      "area": "worktree",
+      "claim": "When a rebase with --rebase-merges stopped after it replayed a topic and before it merged it, a finished or cancelled task's one commit has that topic's work too (#4892).",
+      "tests": [
+        "lib::worktree::a_topic_a_stopped_rebase_has_yet_to_merge_is_kept"
+      ]
+    },
+    {
+      "id": "WORK-THAT-CANT-BE-MERGED-4892",
+      "area": "worktree",
+      "claim": "When the model's commits that the files lack can't be merged into them with conflict markers, as a binary file both sides added, or can't be found, as a topic whose label is gone, the task fails with its branch where it was (#4892). Those commits are kept on a branch next to the task's, with -left after its name, which the error names, also once the rest is kept as unfinished work.",
+      "tests": [
+        "lib::worktree::commits_that_cant_be_taken_in_are_kept_next_to_the_tasks_branch"
+      ]
+    },
+    {
+      "id": "LEFT-BRANCH-HOUSEKEEPING-4892",
+      "area": "housekeeping",
+      "claim": "Housekeeping treats a branch named as a task's own with -left, or -left and a number, after it as a branch of that task: how the task ended says when it goes (#4892).",
+      "tests": [
+        "lib::housekeeping::a_branch_left_next_to_a_tasks_goes_as_the_tasks_own_does"
+      ]
+    }
+  ]
+}
