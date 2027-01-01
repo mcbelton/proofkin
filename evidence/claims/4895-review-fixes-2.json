@@ -1,0 +1,36 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-NO-SANDBOX-4895",
+      "area": "sandbox",
+      "claim": "On a host without a sandbox, neither a look that finds no PowerShell 7 nor one that couldn't be brought makes the worker refuse work, and the check is made again later (issue #4895).",
+      "tests": [
+        "lib::agent::tool_reports::a_host_without_a_sandbox_takes_work_when_no_powershell_7_is_found_or_brought"
+      ]
+    },
+    {
+      "id": "TOOLS-BRING-SELDOM-4895",
+      "area": "workspace",
+      "claim": "A tool that couldn't be brought because its folder can't be written is tried again while the worker runs, at the longest wait from the start, as each try may download its archive again (issue #4895).",
+      "tests": [
+        "lib::workers::tools::a_folder_that_cant_be_written_is_tried_again_at_the_longest_wait_from_the_start"
+      ]
+    },
+    {
+      "id": "SHELL-PULL-REFUSAL-QUOTA-4895",
+      "area": "sandbox",
+      "claim": "A pull request step refused for want of PowerShell 7 once its signed work is read doesn't count toward its requester's hourly quota, and a refused round of a step counted before leaves that step counted (issue #4895).",
+      "tests": [
+        "lib::agent::refusals::a_pull_request_step_refused_without_powershell_7_doesnt_count_toward_the_quota"
+      ]
+    },
+    {
+      "id": "SHELL-GONE-AFTER-TAKEN-4895",
+      "area": "plans",
+      "claim": "A worker whose PowerShell 7 goes after it took a step's task, before the model starts, refuses the task without another try and without counting it toward the quota, and the step moves to another squad member (issue #4895).",
+      "tests": [
+        "agents::a_step_whose_powershell_7_went_after_it_was_taken_moves_to_another_member"
+      ]
+    }
+  ]
+}

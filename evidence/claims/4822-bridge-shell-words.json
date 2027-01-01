@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "BRIDGE-SHELL-WORDS-4822",
+      "area": "security",
+      "claim": "The Node bridge judges Claude's shell commands by the same rule as the Rust policy judges Copilot's: every row of the two tables of commands that run and that are refused, for a host whose sandbox denies paths and for one whose sandbox doesn't, gets the table's verdict from the bridge's check, and a failure names the row. Where the bridge can't know what the rule needs, it refuses: a .. out of the temp folder, whose place Claude's sandbox may set, and on Windows the root folders of Git Bash, Claude's shell there. An installed bridge has every module its files import (issue #4822).",
+      "tests": [
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does",
+        "bridge::claude_tool_policy_confines_paths_and_tools",
+        "lib::setup::setup_installs_every_module_the_bridge_imports"
+      ]
+    }
+  ]
+}

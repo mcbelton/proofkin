@@ -12,7 +12,9 @@ folder the worker shares. Use your own names.
 - [What the messages mean](#what-the-messages-mean)
 - [Did it resume?](#did-it-resume)
 - [A worker that can't build](#a-worker-that-cant-build)
+- [A tool a model's shell needs is missing](#a-tool-a-models-shell-needs-is-missing)
 - [A test the sandbox blocked](#a-test-the-sandbox-blocked)
+- [A shell command that was refused](#a-shell-command-that-was-refused)
 - [A step or round without the checks tool](#a-step-or-round-without-the-checks-tool)
 - [A test that fails at its git clone in the sandbox](#a-test-that-fails-at-its-git-clone-in-the-sandbox)
 - [A worker short of disk space](#a-worker-short-of-disk-space)
@@ -78,7 +80,7 @@ On the terminal prompt and the command line:
 | `proofkin runs verify <id> --profile boss` | Checks every signature in a run |
 | `proofkin audit --profile boss` | The audit log |
 | `proofkin squad list --profile boss` | Squads and their members |
-| `proofkin doctor` | Sign-ins and tools on this machine; for each profile whether this machine is company-managed (and how it knows) and its Dev Box ([more](work-repositories.md#is-the-machine-company-managed)); where each profile's worktrees, clones and toolchain caches are for this OS, with what a bad place costs the checks ([A worker whose builds run slow](#a-worker-whose-builds-run-slow)); with `--profile`, whether GitHub lets the profile's account push to each linked repository, and what to do when it refuses ([A peer's GitHub warning](#a-peers-github-warning)), and each one's GitHub event subscription: listening since when, or why it looks instead, offering `gh extension install cli/gh-webhook` when gh lacks its webhook extension |
+| `proofkin doctor` | Sign-ins and tools on this machine; whether the tools a model's shell needs answer in its sandbox ([more](#a-tool-a-models-shell-needs-is-missing)); for each profile whether this machine is company-managed (and how it knows) and its Dev Box ([more](work-repositories.md#is-the-machine-company-managed)); where each profile's worktrees, clones and toolchain caches are for this OS, with what a bad place costs the checks ([A worker whose builds run slow](#a-worker-whose-builds-run-slow)); with `--profile`, whether GitHub lets the profile's account push to each linked repository, and what to do when it refuses ([A peer's GitHub warning](#a-peers-github-warning)), and each one's GitHub event subscription: listening since when, or why it looks instead, offering `gh extension install cli/gh-webhook` when gh lacks its webhook extension |
 | `proofkin worktrees --profile worker` | On the worker's machine: what its work keeps on disk (worktrees, build caches, task branches, model session logs), its footprint, its last cleanup with what that couldn't remove and why, and its housekeeping limits; `--clean --dry-run` lists what a cleanup would remove now, and `--clean` runs one ([Housekeeping](housekeeping.md#proofkin-worktrees)) |
 
 ## What the messages mean
@@ -568,6 +570,10 @@ Visual Studio developer prompt and the model's sandbox reads the folders they na
 Studio and Windows Kits; otherwise it says what is missing. The agent finds them when it
 starts: after installing or updating Visual Studio, restart the agent.
 
+**A tool that a model's shell doesn't have.** `proofkin doctor` lists the tools a model's
+shell needs, as they answer in its sandbox, with what helps for each that is missing
+([what each line means](#a-tool-a-models-shell-needs-is-missing)).
+
 **A build script that downloads.** A model's shell has no network and can't read the user's
 cache folder, so a crate whose build script downloads something fails there. Proofkin's own
 repository had one: `copilot-sdk`, whose build script downloads the Copilot runtime. Builds of
@@ -597,6 +603,71 @@ home holds Cargo's home or a credential folder, move it to a folder of its own a
 `RUSTUP_HOME` to it. Where Cargo's home is or lies in a credential folder, by its name or
 where it leads, move it out and set `CARGO_HOME` to its new folder. An agent sees these
 variables as they were when it started: restart it after setting them.
+
+## A tool a model's shell needs is missing
+
+([#4895](https://github.com/mcbelton/proofkin/issues/4895).) **Symptoms.** A worker's
+**Details** on **Peers** have a `MISS` line for a tool, or `proofkin doctor` prints one on its
+machine. Without PowerShell 7, a Windows worker's row says that it takes no Copilot step with a
+shell: a squad's step goes to another member, and waits if none has it, as does a step pinned to
+the worker. Read-only steps, and Claude's and Codex's, are still taken.
+
+**Diagnose.** On the worker's machine, as the user that runs the agent:
+
+```powershell
+proofkin doctor
+```
+
+It asks each tool for its version **in the model's sandbox**, which takes up to a minute or so:
+PowerShell 7 (Windows), Node.js, Git, Rust, and on Windows MSVC and the Windows SDK. Each gets
+one line, and a `MISS` ends with the command or the sentence that helps:
+
+| The line says | What it means | What helps |
+| --- | --- | --- |
+| `5.1.… is too old: it needs 7.4.0 or later` | The machine has no PowerShell 7 that will do, so its shell is Windows PowerShell. One from the Microsoft Store or installed for one user doesn't count: the sandbox can't start it, though it runs in your terminal. It needn't be removed. | `proofkin setup`, which downloads one, or the line's command, which installs one for all users. |
+| `not found` | No such program is on the shell's `PATH`. | For Node.js, `proofkin setup` downloads one. Proofkin doesn't bring Git or the Rust tools: install them as the line says. |
+| `it can't be started in the sandbox` | The machine has the tool, but where the sandbox can't run it: an install for one user, say. | Install it for all users. |
+| `16.20.2 is too old: it needs 18.0.0 or later` | The first one on `PATH` is too old. | Update it. |
+| `it didn't answer in 60 seconds and was stopped` | It hangs in the sandbox. | Try again when the machine is less busy, then install it again. |
+| `it said no version` | Another program of that name answered, or the tool failed. | Install the tool as the line says, or install it again. |
+| `it said its version but failed` | The tool starts but is broken. | Install it again. |
+| `it said its version, but not whether its command succeeded` | The Copilot CLI didn't say how the command ended, so the tool isn't known to work. While the machine has a PowerShell 7 that will do, the worker still takes steps with a shell. | Update the Copilot CLI. |
+| `7.8.0-rc.1 is a preview: it needs a release` | The shell is a preview of PowerShell, which never counts. | The line's command, which installs a release for all users. |
+| `a model's shell didn't start` | Nothing is known of the tool: the Copilot CLI is missing, failed or took too long. While the machine has a PowerShell 7 that will do, or when an earlier check found no sandbox, the worker still takes steps with a shell. It checks again after 5 minutes, then ever later, up to an hour. | `proofkin doctor` on that machine, which says why. |
+| `its command didn't run in the sandbox` | Nothing is known of the tool: the sandbox is what to mend. While the machine has a PowerShell 7 that will do, the worker still takes steps with a shell. | On Linux install Bubblewrap; elsewhere update the Copilot CLI. |
+| `the sandbox of a model's shell doesn't start` | The machine has no sandbox the Copilot CLI supports, so nothing is known of the tool. The worker takes such steps with or without a PowerShell 7, and they run without the shell tool. | The same. |
+
+For Rust, the MSVC tools and the Windows SDK, see also
+[a worker that can't build](#a-worker-that-cant-build).
+
+**Proofkin couldn't bring PowerShell 7 or Node.js.** The worker's line on **Peers** then also
+says why, and so do `proofkin setup` and the agent, in its terminal. The agent tries again while it
+runs when the reason may pass (no network, a broken, refused or blocked download, a busy folder):
+after 5 minutes, then ever later, up to an hour. When the disk is full or the folder can't be
+written, it tries once an hour. Else it tries at its next start; `proofkin setup` tries at once.
+
+| It says | What helps |
+| --- | --- |
+| `no network: could not reach …` | Get the machine online, or allow HTTPS to that address. |
+| `… blocks the download: allow …` | A proxy, a firewall or a security program stands in the way. Have its administrators allow `github.com`, which sends the download on to `*.githubusercontent.com`, and `nodejs.org`; or install the tool yourself. |
+| `wrong checksum: …` | The download isn't the file this release names, so it wasn't unpacked. Try again, or on another network. Never work around it: if it goes on, [say so](https://github.com/mcbelton/proofkin/issues). |
+| `the disk is full`, `its folder can't be written` | Free some space; check that you may write in `tools` beside the program, and that nothing else is in the place of the tool's folder there: a link, a file or a folder that Proofkin didn't make. |
+| `its program is gone from its folder: a security program may have removed it` | Remove that version's folder, have the security program allow it, and try again. |
+| `another Proofkin process kept its folder busy` | Try again. If it goes on, restart the process that hangs. |
+
+Nothing comes while [`bring_tools`](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools)
+is off, nor from `proofkin setup --no-tools`.
+
+**When it works again.** The worker finds a PowerShell 7 that came since within a minute, checks it
+in the sandbox and takes steps with a shell again, without a restart. After installing Git, Node.js
+or Rust, restart the agent: it keeps the `PATH` it started with. Then `proofkin doctor` and the
+worker's **Details** say `OK`. A one-step plan that runs a command and changes no files shows the
+rest.
+
+**A command that succeeded is reported as failed (exit code 1).** This came from Windows
+PowerShell 5.1: a program that writes to its error stream, as Cargo does for its progress, in
+a command with `2>&1`, ended with 1. PowerShell 7 doesn't do that: a failure there is a real one,
+with the program's own exit code.
 
 ## A test the sandbox blocked
 
@@ -654,6 +725,31 @@ tool](#a-step-or-round-without-the-checks-tool)).
 **Verify.** The tool's answer says how each named test went, or how a loop went. What the
 model learns from it is never evidence: the step passes or fails on the checks the runtime
 runs after the model, and only those are in its evidence.
+
+## A shell command that was refused
+
+**Symptoms.** A `full` task's model reports that Proofkin refused a shell command before it
+ran, and the message names a word of the command and why.
+
+**Cause.** The scan of a command's text stops a command that plainly names a place outside
+the workspace. A word is refused for its place only if something is there: a file or folder
+by that path exists outside the workspace, or its parent folder does and isn't the drive's
+root. A word that names nothing, such as `\r\n` in quotes, a PowerShell range or a regex, is
+not refused. What is always refused: the home folder and its variables, credential files,
+`.proofkin/profiles`, a full path that exists outside the workspace, `..` as an argument that
+leads out, and UNC and device paths. A refusal cancels the model's other calls sent with it
+([the rule](security-model.md#when-a-shell-command-is-refused)).
+
+**Fix.** Do what the refusal says:
+
+- name files in the workspace, with a relative path;
+- for a temp folder, use `$env:TEMP`, `$env:TMP`, `%TEMP%`, `%TMP%` or `$TMPDIR`: it is
+  `.proofkin-tmp` in the workspace, as when the command runs;
+- don't fetch a URL: the network is off in the sandbox.
+
+`..` counts from where the command is: after a `cd` to a folder the check can read, from that
+folder. Where the host's sandbox can't deny paths, or there is no sandbox, the stricter
+reading of written text and URLs stays.
 
 ## A step or round without the checks tool
 
@@ -2085,10 +2181,11 @@ Each peer in `GET /api/state` has:
 
 | Field | What it says |
 | --- | --- |
-| `load` | `running` and `queued` tasks, its task `slots`, how many of those are `yours`, `waiting` (tasks waiting on `github`, the `owner` or a `team`, which don't hold a slot), and `paused` |
+| `load` | `running` and `queued` tasks, its task `slots`, how many of those are `yours`, `waiting` (tasks waiting on `github`, the `owner` or a `team`, which don't hold a slot), `paused`, and `no_powershell` when its report says it takes no step with a shell: `missing`, `bringing` (Proofkin brings it one) or `other` |
 | `machine` | The machine's random `id` (never a host name), `tasks_running`, `checks_running` and `checks_waiting`, for every agent sharing that Proofkin home |
 | `check_costs` | What each check typically costs it, by folder: `millis`, and `peak_memory` and `cpu_millis` where its platform measured them (the median of its last 5 passing runs) |
 | `telemetry_note` | For a peer on an older release, what it leaves out and the release to upgrade to |
+| `tools` | The [tools its models' shell needs](#a-tool-a-models-shell-needs-is-missing), as its sandbox ran them: each one's `name`, whether it is `ok`, its `version`, whether Proofkin is `bringing` it or `brought` it, with its `size` in bytes, and `why` it is missing, why it couldn't be brought (`failed`) and what helps (`help`); `null` from an older peer, or one that doesn't share its machine's readings |
 | `housekeeping` | What its work keeps on disk (`footprint`: its worktrees, their build caches, its task branches and the model's session logs) and its `last_cleanup`, with when it measured them (`at`); `null` from an older peer, or one that doesn't share its machine's readings. The **Peers** list shows them under each peer's **Details** ([more](housekeeping.md#on-the-peers-list)) |
 | `device` | Whether its machine is company-managed, as its hello last told: `management` (`managed` or `personal`) and `source` (`found` on the machine, or `set` by its owner); `null` when it is unknown, as from an older peer. Work repositories and Microsoft 365 content go only to managed machines ([more](work-repositories.md)). The **Peers** list shows it under each peer's **Details** |
 | `devbox` | The Microsoft Dev Box its machine is, as its hello last told (`dev_center`, `project`, `name` and `source`); `null` when it told none, which another person's peer does unless it shares its machine's readings with you |
@@ -2450,6 +2547,7 @@ pull requests, workers that can't build, slow builds and plan check messages, st
 | Peers never connect (`+ name` doesn't appear) | Both sides must allowlist each other; check `peers list` on both. Check `warning: no relay reachable` at startup: the network must allow outbound HTTPS to `*.iroh.link` (or UDP), or to the profile's own relays ([Enterprise networks and GitHub policies](internet-p2p.md#enterprise-networks-and-github-policies)). On an isolated LAN use `--network local`. |
 | `does not accept tasks from <name> (not allowed to delegate)` | The worker's owner must allow you with `peers allow ... --delegate`. |
 | `reached its limit of N tasks per hour` | Your agent sent the worker more tasks in the last hour than its owner allows you ([the hourly limit](internet-p2p.md#hourly-limit)). Wait, or the worker's owner raises it with `peers allow ... --delegate --tasks-per-hour M`. A plan step refused this way doesn't fail: it waits for the worker's hour, or goes to a member with room ([members' hourly limits](plans.md#plan-hourly-limit)). |
+| `its model gets a shell, and <worker> has no PowerShell 7 that starts in the sandbox` | Do on that Windows machine what the message says, or wait while it says that Proofkin is bringing it there. The worker takes such tasks again once it has one, without a restart. Until then it takes only tasks whose model gets no shell, and squad steps go to other members ([where steps with a shell go](plans.md#plan-powershell), [what each reason means](#a-tool-a-models-shell-needs-is-missing)). |
 | `reached its cap of N tasks a day on <worker>'s accounts` | The worker's owner capped what your tasks may use of its accounts (tasks, tokens or premium requests, per day or month). Wait until the day or month the message names, or ask the owner to raise the cap (`proofkin peers caps <you> ...`). |
 | `GitHub's rate limit for <user>'s token is low` (or `ran out`) | The agent checks pull requests less often until the limit resets, then as before; nothing needs doing. If it happens often, fewer plans with pull requests at once, or another account for some of them, lower the calls ([GitHub's rate limits](accounts-and-profiles.md#github-rate-limits)). |
 | `the agent's runtime stalled: its heartbeat hasn't moved for 30 s of awake time, since 2026-12-04 15:20:37` | The agent ran none of its tasks for that long (30 s, sometimes a few more) since that local time, so its peers, plans and web UI got no answer from it ([#855](https://github.com/mcbelton/proofkin/issues/855)). Time in standby doesn't count. It says so once per stall, on its standard error: in its terminal, in `service.log` in the profile folder for a [sign-in service](internet-p2p.md#running-an-agent-unattended), or in `agent.log` in a digital worker's profile folder. Give it a few minutes to say it recovered (next row). If it doesn't, [get a stack](#getting-a-stack-from-a-hung-agent) before you restart it, since a restart loses where it's stuck. Then stop it: Ctrl+C may not work while it's stalled, so close its terminal, or choose **End task** on its `proofkin.exe` in Task Manager (a sign-in service starts it again, and so does the owner's agent that runs a digital worker, after 5 s). Report the stall with the stacks and the lines around the message. |

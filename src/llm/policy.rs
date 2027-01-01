@@ -3,11 +3,23 @@
 //! run code later (git hooks/config, editor tasks, agent settings).
 
 mod patterns;
+mod shell_places;
 mod shell_writes;
+pub mod tools;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+pub(super) use shell_places::sets_temp;
+use shell_places::{Places, Wildcards};
+use tools::{FoundTool, NODE, POWERSHELL, Search};
+
+/// Why a shell command that names the home folder is refused, and one that names a URL.
+const HOME_REFUSAL: &str = "shell commands may not reference the home folder: name files in the \
+                            workspace (your temp folder is .proofkin-tmp)";
+pub(super) const URL_REFUSAL: &str =
+    "shell commands may not access URLs: the network is off for tasks";
 
 /// Directory names whose contents are credentials or agent state. Proofkin's own profile folder
 /// isn't one of them: a repository's [`REPOSITORY_DIR`] has its name, so the profile is refused
@@ -234,17 +246,22 @@ impl RustToolchain {
     /// links followed: no grant relies on a sandbox letting a denial inside it win, or opens a
     /// credential where the sandbox can't deny paths.
     pub fn readable(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
-        self.readable_with(denied, Vec::new())
+        self.readable_with(denied, &BuildTools::default())
     }
 
-    /// Check the other build tools' grants too: one of their folders could lead to or
-    /// contain Cargo's home under a different name.
-    pub(super) fn readable_with(&self, denied: &[PathBuf], tools: Vec<PathBuf>) -> Vec<PathBuf> {
+    /// What every tool in the table ([`tools::TOOLS`]) has the sandbox read and run, this
+    /// toolchain's among them. The other tools' folders are checked in the same way: one could
+    /// lead to or contain Cargo's home under a different name.
+    pub(super) fn readable_with(&self, denied: &[PathBuf], tools: &BuildTools) -> Vec<PathBuf> {
+        self.granted(tools::folders(self, tools), denied)
+    }
+
+    /// What Rust's row of the table grants ([`Self::readable`]), before any path is refused.
+    fn own_paths(&self) -> Vec<PathBuf> {
         let mut paths = self.cargo_configs();
         paths.extend(self.cargo_sources());
         paths.extend(self.rustup_homes());
-        paths.extend(tools);
-        self.granted(paths, denied)
+        paths
     }
 
     /// Cargo's home as named, then the folder it leads to where it is a link ([`real_home`]).
@@ -305,7 +322,7 @@ impl RustToolchain {
     /// with its links followed ([`named_and_real`]), and a path in a toolchain home that is a
     /// link counts in both the home's paths ([`Self::linked_homes`]): so a path is kept by both
     /// paths or by neither, and none reaches Cargo's home or a credential store through a link.
-    fn granted(&self, mut paths: Vec<PathBuf>, denied: &[PathBuf]) -> Vec<PathBuf> {
+    pub(super) fn granted(&self, mut paths: Vec<PathBuf>, denied: &[PathBuf]) -> Vec<PathBuf> {
         let cargo_homes: Vec<PathBuf> = self
             .cargo_homes()
             .iter()
@@ -670,9 +687,6 @@ pub fn temp_folder(workspace: &Path) -> PathBuf {
     workspace.join(TEMP_DIR)
 }
 
-/// How Node.js's program is named in its folder.
-const NODE_PROGRAM: &str = if cfg!(windows) { "node.exe" } else { "node" };
-
 /// The variable of a developer prompt that names Visual C++'s folder.
 const VC_INSTALL_DIR: &str = "VCINSTALLDIR";
 
@@ -745,10 +759,11 @@ impl FoundLinker {
     }
 }
 
-/// What a model's shell runs besides the Rust toolchain to build and test a project on a
-/// Windows worker, whose sandbox grants only what it is told to: the MSVC linker and C
+/// What a model's shell runs besides the Rust toolchain on a Windows worker, whose sandbox
+/// grants only what it is told to: PowerShell 7, the shell itself, the MSVC linker and C
 /// compiler, with the MSVC environment a developer prompt has for them, the Windows SDK they
-/// use, and Node.js.
+/// use, and Node.js. The table of the tools ([`tools::TOOLS`]) says how each is found, what of
+/// it the sandbox grants and what goes on `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildTools {
     /// The MSVC linker found, if one was.
@@ -762,33 +777,55 @@ pub struct BuildTools {
     /// starts with ([`Self::developer_env`]): each of its variables (`PATH`, `LIB`, `INCLUDE`,
     /// `LIBPATH` and `VCINSTALLDIR`) that names a folder, with the folders it names in order.
     pub msvc_env: Vec<(&'static str, Vec<PathBuf>)>,
-    /// Node.js's own folder, where `node` is found on `PATH` (links followed).
-    pub node: Option<PathBuf>,
+    /// The PowerShell 7 the shell is, as [`POWERSHELL`] finds it.
+    pub powershell: Option<FoundTool>,
+    /// The Node.js the shell runs, as [`NODE`] finds it.
+    pub node: Option<FoundTool>,
 }
 
+/// How often a copy that can't be held, as an agent removes it, is looked for. Its folder goes at
+/// once, before what is in it.
+const HOLD_TRIES: usize = 5;
+const HOLD_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl BuildTools {
-    /// This machine's: on Windows, the linker and compiler the cc crate finds and the Node.js
-    /// on this process's `PATH`; elsewhere none, since the sandboxes there read system folders
-    /// anyway.
+    /// This machine's: on Windows, the linker and compiler the cc crate finds, and the
+    /// PowerShell 7 and Node.js the table finds; elsewhere none, since the sandboxes there read
+    /// system folders anyway.
     pub fn from_env() -> Self {
-        #[cfg(windows)]
-        let (found, path) = (FoundLinker::discover(), std::env::var_os("PATH"));
-        #[cfg(not(windows))]
-        let (found, path): (Option<FoundLinker>, Option<std::ffi::OsString>) = (None, None);
-        Self::locate(found, path.as_deref())
+        Self::locate(Self::linker_here(), Some(&Search::here()))
     }
 
-    /// The build tools of discovery `found` and of `PATH` `path`. What discovery doesn't give
-    /// comes from the toolset found: `PATH` has the tools' own folders first, `LIBPATH` the
+    fn linker_here() -> Option<FoundLinker> {
+        #[cfg(windows)]
+        return FoundLinker::discover();
+        #[cfg(not(windows))]
+        None
+    }
+
+    /// This machine's linker and compiler with the PowerShell 7 and Node.js of `shell`.
+    pub(super) fn with_shell_of(shell: &Self) -> Self {
+        Self {
+            powershell: shell.powershell.clone(),
+            node: shell.node.clone(),
+            ..Self::locate(Self::linker_here(), None)
+        }
+    }
+
+    /// The build tools of discovery `found` and, on Windows, those the table finds with
+    /// `search`. What discovery doesn't give comes from the toolset found: `PATH` has the tools'
+    /// own folders first, `LIBPATH` the
     /// toolset's library folders (those on `LIB` in Visual C++'s folder), and `VCINSTALLDIR` is
     /// Visual C++'s folder (the nearest one named `VC` that holds the linker). Of the folders
     /// the tools are in and these variables name, only those in Visual Studio or Windows Kits
     /// are kept for the sandbox (a folder that lies in one named `Microsoft Visual Studio…` or
     /// `Windows Kits`): the variables hold the rest of the machine's too. Each kept folder is
     /// an existing one at an absolute path in Unicode, which a sandbox policy can name.
-    pub fn locate(found: Option<FoundLinker>, path: Option<&OsStr>) -> Self {
+    pub fn locate(found: Option<FoundLinker>, search: Option<&Search>) -> Self {
+        let search = search.filter(|search| search.windows);
         let mut tools = Self {
-            node: path.and_then(node_folder),
+            powershell: search.and_then(|search| POWERSHELL.search(search)),
+            node: search.and_then(|search| NODE.search(search)),
             ..Self::default()
         };
         let Some(found) = found else {
@@ -844,19 +881,74 @@ impl BuildTools {
             .collect()
     }
 
-    /// What a sandboxed shell may read and run of these tools, never write: their folders and
-    /// Node.js's, except one that is, holds or lies in a `denied` path.
+    /// What a sandboxed shell may read and run of these tools, never write: their folders,
+    /// except one that is, holds or lies in a `denied` path, links followed.
     pub fn readable(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
-        self.msvc_folders
+        RustToolchain::default().readable_with(denied, self)
+    }
+
+    /// The folders the shell's `PATH` starts with, in the table's order: PowerShell 7's, then
+    /// that of a Node.js Proofkin brought. Only those among `granted`, what the sandbox may
+    /// read and run ([`RustToolchain::readable_with`]).
+    pub(super) fn first_on_path(&self, granted: &[PathBuf]) -> Vec<PathBuf> {
+        tools::TOOLS
             .iter()
-            .chain(&self.node)
-            .filter(|folder| {
-                !denied
-                    .iter()
-                    .any(|secret| is_within(secret, folder) || is_within(folder, secret))
-            })
+            .filter_map(|tool| (tool.first_on_path)(self))
+            .map(|found| &found.folder)
+            .filter(|folder| granted.contains(folder))
             .cloned()
             .collect()
+    }
+
+    /// The folders of the PowerShell 7 and Node.js the shell has.
+    pub(super) fn shell_folders(&self) -> Vec<PathBuf> {
+        let found = [&self.powershell, &self.node].into_iter().flatten();
+        found.map(|tool| tool.folder.clone()).collect()
+    }
+
+    /// [`Self::shell_folders`] of this machine now.
+    pub(super) fn shell_folders_now() -> Vec<PathBuf> {
+        Self::locate(None, Some(&Search::here())).shell_folders()
+    }
+
+    /// The tools `look` finds, with the copies Proofkin brought among them held for use: while
+    /// those are kept, no agent removes them. One that an agent is removing just now is looked
+    /// for again, for another to take its place, and is left out if none does. `look` may block:
+    /// it asks programs their version and searches for the linker.
+    pub(super) async fn held(
+        look: impl Fn() -> Self + Send + Sync + 'static,
+    ) -> anyhow::Result<(Self, Vec<crate::brought_tools::InUse>)> {
+        let look = Arc::new(look);
+        let mut tries = 1;
+        loop {
+            let look = look.clone();
+            let mut tools = tokio::task::spawn_blocking(move || look()).await?;
+            let (mut held, mut going) = (Vec::new(), false);
+            for (tool, found) in [
+                (&POWERSHELL, &mut tools.powershell),
+                (&NODE, &mut tools.node),
+            ] {
+                let Some(copy) = found.as_ref().filter(|copy| copy.brought) else {
+                    continue;
+                };
+                match tool.hold(copy) {
+                    Ok(Some(copy)) => held.push(copy),
+                    Ok(None) => {
+                        *found = None;
+                        going = true;
+                    }
+                    // Nothing says that it goes: it serves, as the machine's own does.
+                    Err(error) => {
+                        eprintln!("  copilot: {} can't be held for use: {error}", tool.name);
+                    }
+                }
+            }
+            if !going || tries == HOLD_TRIES {
+                return Ok((tools, held));
+            }
+            tries += 1;
+            tokio::time::sleep(HOLD_RETRY).await;
+        }
     }
 
     /// Whether a model step's shell can link Rust code, and so build and run its tests, in
@@ -886,10 +978,10 @@ impl BuildTools {
                 ),
             );
         }
-        let sdk = readable
+        let sdk = self
+            .msvc_folders
             .iter()
-            .filter(|folder| !self.node.as_ref().is_some_and(|node| node == *folder))
-            .any(|folder| in_folder_named(folder, |name| name == "windows kits"));
+            .any(|folder| tools::in_sdk(folder) && granted(folder));
         if !sdk {
             return (
                 false,
@@ -963,8 +1055,10 @@ impl BuildTools {
             }
         }
         let node = match &self.node {
-            Some(node) if granted(node) => format!("; Node.js in {}", node.display()),
-            _ => "; no Node.js found on PATH".to_owned(),
+            Some(node) if granted(&node.folder) => {
+                format!("; Node.js in {}", node.folder.display())
+            }
+            _ => "; no Node.js 18 or later found".to_owned(),
         };
         (
             true,
@@ -1044,17 +1138,6 @@ fn in_folder_named(folder: &Path, named: impl Fn(&str) -> bool) -> bool {
 /// Whether `folder` is an existing folder at an absolute path in Unicode.
 fn nameable_folder(folder: &Path) -> bool {
     folder.is_absolute() && folder.to_str().is_some() && folder.is_dir()
-}
-
-/// Node.js's own folder: where its program is, in the first folder on `path` that has it,
-/// links followed (a version manager's link to the version it uses).
-fn node_folder(path: &OsStr) -> Option<PathBuf> {
-    let program = std::env::split_paths(path)
-        .map(|dir| dir.join(NODE_PROGRAM))
-        .find(|program| program.is_file())?;
-    let real = without_verbatim(std::fs::canonicalize(program).ok()?);
-    let folder = real.parent()?;
-    (folder.parent().is_some() && nameable_folder(folder)).then(|| folder.to_path_buf())
 }
 
 /// `path` without the `\\?\` that canonicalizing gives a path on a Windows drive.
@@ -1182,6 +1265,9 @@ pub struct Workspace {
     /// between names ([`Self::with_changes`]).
     changes: Vec<String>,
     refusals: Option<WriteRefusals>,
+    /// Whether the sandbox its shell commands run in surely denies paths and the network
+    /// ([`Self::with_sandbox`]).
+    sandboxed: bool,
 }
 
 impl Workspace {
@@ -1206,7 +1292,21 @@ impl Workspace {
             profile,
             changes: Vec::new(),
             refusals: None,
+            sandboxed: false,
         })
+    }
+
+    /// This workspace, whose shell commands run in a sandbox that denies paths and the network
+    /// if `sandboxed`: a command may then hold a URL, which leads nowhere (#4822). Without this,
+    /// the check reads commands as where nothing else holds them.
+    pub(crate) fn with_sandbox(mut self, sandboxed: bool) -> Self {
+        self.sandboxed = sandboxed;
+        self
+    }
+
+    /// Whether the network is surely off for its shell commands ([`Self::with_sandbox`]).
+    pub(crate) fn sandboxed(&self) -> bool {
+        self.sandboxed
     }
 
     /// This workspace, whose reads may also be in `folders`: [`Self::check_read`] (and so
@@ -1263,6 +1363,9 @@ impl Workspace {
     /// the profile. The program is the one the shell runs for `path` as written, which follows
     /// a link before a `..` after it on Unix, so `bin/link/../x` is no `bin/x` there.
     fn is_program(&self, path: &str) -> bool {
+        if self.programs.is_empty() || !shell_places::stays_here(&self.root, path) {
+            return false;
+        }
         let in_programs = |path: &Path| {
             path.parent()
                 .is_some_and(|folder| self.programs.iter().any(|kept| same_folder(kept, folder)))
@@ -1440,54 +1543,65 @@ impl Workspace {
     /// refuses the write itself: a file the command only reads is never recorded.
     pub(crate) fn denied_command(&self, text: &str) {
         if self.refusals.is_some() {
-            for file in shell_writes::targets(text) {
+            let text = shell_writes::blanked(text, &self.only_written(text));
+            for file in shell_writes::targets(&text) {
                 self.check_write(&file);
             }
         }
     }
 
-    /// Why the shell command `text` is refused, or `None`. Best effort only: it
-    /// catches plain URLs, paths outside the workspace (and the folders reads may be in, its
-    /// session's own folder for long outputs among them, and the programs of
-    /// [`Self::with_programs`]), credential files named in the command, any
-    /// `.proofkin` folder but the workspace's
-    /// own ([`proofkin_word_refusal`]) and `profiles` beside one ([`profiles_word_refusal`]),
-    /// not obfuscated ones, so it is no sandbox. A word in a regex pattern ([`patterns::spans`])
-    /// isn't checked as a path, nor on Windows one that starts as only a regex does
-    /// ([`patterns::regex_word`], `\s+`), which Windows would read from the drive's root, while
-    /// nothing by its name is there ([`Self::names_nothing`]), nor a word of a quoted path with
-    /// spaces of a program or a saved output ([`Self::quoted_paths`]), nor the backslashes that escape a separator
-    /// in a quoted string ([`escapes_separator`]) of a search's regex
-    /// ([`patterns::likely_regexes`]): the search may read any other argument as a file, and
-    /// another command may run the string. Nor, on Windows, is a quoted line end
-    /// ([`patterns::quoted_line_end`]) that names nothing at the drive's root, a drive that isn't
-    /// there (Python's `as f:`), PowerShell's range operator ([`patterns::range_operator`]), or an
-    /// escape in a script handed to Python or Node ([`patterns::script_escape`]) that names
-    /// nothing there.
-    pub fn check_command(&self, text: &str) -> Option<String> {
-        let lower = text.to_lowercase();
-        if lower.contains("://") {
-            return Some("shell commands may not access URLs".into());
+    /// Where the shell command `text` has text it only writes ([`shell_writes::only_written`]).
+    /// None unless the sandbox denies paths ([`Self::with_sandbox`]): elsewhere only the check
+    /// stands between that text and a later command that runs it.
+    fn only_written(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        if self.sandboxed {
+            shell_writes::only_written(text, cfg!(windows))
+        } else {
+            Vec::new()
         }
+    }
+
+    /// Why the shell command `text` is refused, or `None`. Best effort only, not a sandbox: it
+    /// catches plain ways out, not obfuscated ones. Refused whether or not something is there:
+    /// the home folder and its variables, credential files, any `.proofkin` folder but the
+    /// workspace's own ([`proofkin_word_refusal`]), `profiles` beside one
+    /// ([`profiles_word_refusal`]), a `..` argument that leads out, and other machines. Any other
+    /// word is refused only for what is outside the workspace (and the folders reads may be in,
+    /// its session's own folder for long outputs among them, and the programs of
+    /// [`Self::with_programs`]) where it leads ([`shell_places::Places`], #4822). A word in a
+    /// regex pattern ([`patterns::spans`]) isn't checked as a path, nor one of a quoted path with
+    /// spaces of a program or a saved output ([`Self::quoted_paths`]). A URL is refused unless
+    /// the sandbox keeps the network off ([`Self::with_sandbox`]), and there text the command
+    /// only writes isn't read as its words ([`Self::only_written`]): it is checked for the home
+    /// folder, credential files, Proofkin's profiles and full paths to what is outside
+    /// ([`shell_places::Places::written`]).
+    pub fn check_command(&self, text: &str) -> Option<String> {
+        if !self.sandboxed && text.contains("://") {
+            return Some(URL_REFUSAL.into());
+        }
+        let text = &*shell_places::without_temp_braces(text);
+        let lower = text.to_lowercase();
         if let Some(why) = owners_command(&lower) {
             return Some(why.into());
         }
-        let separators = |c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c);
-        // Each word with where it starts in the text, a slice of it.
-        let spans: Vec<(usize, &str)> = text
-            .split(separators)
-            .filter(|t| !t.is_empty())
-            .map(|t| (t.as_ptr() as usize - text.as_ptr() as usize, t))
-            .collect();
+        let whole = text;
+        let written = self.only_written(whole);
+        let text = &*shell_writes::blanked(whole, &written);
+        let spans = command_words(text);
         let words: Vec<&str> = spans.iter().map(|&(_, t)| t).collect();
+        let places = Places::new(self, text);
+        let wildcards: Vec<Wildcards> = spans
+            .iter()
+            .map(|&(at, word)| places.wildcards(at, word))
+            .collect();
         // Every word as written, options and switches too: the shell may build what comes
         // before a `.proofkin` in it. Before the home folder's names, so that a command that
         // names both is refused for the profiles it may lead to.
         if let Some(why) = words
             .iter()
-            .copied()
-            .find_map(proofkin_word_refusal)
-            .or_else(|| profiles_word_refusal(&words))
+            .zip(&wildcards)
+            .find_map(|(word, wildcards)| proofkin_word_refusal(word, *wildcards))
+            .or_else(|| profiles_word_refusal(&words, &wildcards))
         {
             return Some(why);
         }
@@ -1509,35 +1623,42 @@ impl Workspace {
             "~/",
             "~\\",
         ];
-        if HOME_REFS.iter().any(|r| lower.contains(r)) {
-            return Some("shell commands may not reference the home folder".into());
+        let skipped = |text: &str| [patterns::spans(text), self.quoted_paths(text)].concat();
+        let no_paths = skipped(whole);
+        let home = command_words(whole)
+            .iter()
+            .any(|(at, word)| *word == "~" && !no_paths.iter().any(|span| span.contains(at)));
+        let skipped = skipped(text);
+        if home || HOME_REFS.iter().any(|r| lower.contains(r)) || places.goes_home(&skipped) {
+            return Some(HOME_REFUSAL.into());
         }
-        let regexes = patterns::spans(text);
-        let quoted = self.quoted_paths(text);
-        let likely = patterns::likely_regexes(text);
-        let mut strings = quoted_strings(text);
-        strings.retain(|s| {
-            likely
+        places.refusal(&spans, &skipped).or_else(|| {
+            written
                 .iter()
-                .any(|regex| regex.start <= s.start && s.end <= regex.end)
-        });
-        spans
-            .into_iter()
-            .filter(|(at, _)| !regexes.iter().any(|regex| regex.contains(at)))
-            .filter(|(at, _)| !quoted.iter().any(|path| path.contains(at)))
-            .filter(|&(at, t)| !escapes_separator(&strings, text, at, t))
-            .filter(|&(at, t)| !(cfg!(windows) && self.only_looks_like_a_path(text, at, t)))
-            .map(|(_, t)| t)
-            .filter(|t| !t.starts_with('-'))
-            .filter(|t| !(cfg!(windows) && (t.starts_with('/') || self.names_nothing(t))))
-            .filter(|t| !["/dev/null", "/dev/stdout", "/dev/stderr", "nul"].contains(t))
-            .find_map(|t| {
-                if t == "~" {
-                    Some("shell commands may not reference the home folder".into())
-                } else {
-                    self.check_shell_path(t)
-                }
-            })
+                .find_map(|span| Places::written(self, &whole[span.clone()]))
+        })
+    }
+
+    /// Why the shell command `text` is refused for one of `paths`, which the Copilot CLI lists as
+    /// those it may read or write, or `None`: as [`Self::check_command`] judges its words.
+    pub(crate) fn check_listed_paths(&self, text: &str, paths: &[String]) -> Option<String> {
+        if paths.is_empty() {
+            return None;
+        }
+        let text = &*shell_places::without_temp_braces(text);
+        let written = self.only_written(text);
+        let whole = text;
+        let text = &*shell_writes::blanked(whole, &written);
+        let words: Vec<&str> = command_words(text).iter().map(|&(_, t)| t).collect();
+        let places = Places::new(self, text);
+        paths.iter().find_map(|path| {
+            let path = &*shell_places::without_temp_braces(path);
+            let in_written = |span: &std::ops::Range<usize>| whole[span.clone()].contains(path);
+            if !path.is_empty() && !text.contains(path) && written.iter().any(in_written) {
+                return Places::written(self, path);
+            }
+            places.listed(path, &words)
+        })
     }
 
     /// Where in `text`, a shell command, a quoted word (`'…'` or `"…"`) names a program of
@@ -1572,26 +1693,6 @@ impl Workspace {
         found
     }
 
-    /// Whether `word`, at `at` in the shell command `text`, is one that Windows would read as a
-    /// path outside the workspace, but that can lead to nothing there (see
-    /// [`Self::check_command`]).
-    fn only_looks_like_a_path(&self, text: &str, at: usize, word: &str) -> bool {
-        let span = at..at + word.len();
-        let missing = |path: &Path| matches!(path.try_exists(), Ok(false));
-        patterns::range_operator(text, &span, &quoted_strings(text))
-            || (patterns::python_name(text, &span) && missing(Path::new(&format!("{word}\\"))))
-            || (patterns::quoted_line_end(text, &span) && missing(&self.root.join(word)))
-            || (patterns::script_escape(text, &span)
-                && (word.chars().all(|c| c == '\\') || missing(&self.root.join(word))))
-    }
-
-    /// Whether `word`, a word of a shell command, is a regex ([`patterns::regex_word`]) that
-    /// names nothing at the root of the workspace's drive, where Windows would read it from: so
-    /// that a command that reads it as a file (`rg -f '\s+'`, `gc '\s+'`) reads none.
-    fn names_nothing(&self, word: &str) -> bool {
-        patterns::regex_word(word) && matches!(self.root.join(word).try_exists(), Ok(false))
-    }
-
     /// `path` relative to the workspace, after resolving `..` and symlinks.
     pub(super) fn relative(&self, path: &str) -> Result<PathBuf, String> {
         self.locate(path).map(|(_, rel)| rel)
@@ -1609,6 +1710,14 @@ impl Workspace {
             .map_err(|_| outside())?;
         Ok((resolved, rel))
     }
+}
+
+/// The words of the shell command `text`, slices of it, each with where it starts.
+fn command_words(text: &str) -> Vec<(usize, &str)> {
+    text.split(|c: char| c.is_whitespace() || "'\"`;|&()<>,={}".contains(c))
+        .filter(|word| !word.is_empty())
+        .map(|word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
+        .collect()
 }
 
 /// Where `text`, a PowerShell command, surely has the inside of a quoted string (`'…'`, `"…"`).
@@ -1643,21 +1752,6 @@ fn quoted_strings(text: &str) -> Vec<std::ops::Range<usize>> {
         }
     }
     found
-}
-
-/// Whether `word`, at `at` in the shell command `text`, is only the backslashes before a `|`, a
-/// parenthesis or a brace in one of its quoted `strings`: what is left of a regex's escape
-/// (`'a\|\(b'`) where [`Workspace::check_command`] splits it, not the drive's root (#4456).
-fn escapes_separator(
-    strings: &[std::ops::Range<usize>],
-    text: &str,
-    at: usize,
-    word: &str,
-) -> bool {
-    let end = at + word.len();
-    word.chars().all(|c| c == '\\')
-        && text[end..].starts_with(['|', '(', ')', '{', '}'])
-        && strings.iter().any(|s| s.start <= at && end < s.end)
 }
 
 fn slash_path(rel: &Path) -> String {
@@ -1932,18 +2026,20 @@ fn only_quotes(lower: &str) -> bool {
 /// command that went to the home folder first (`cd`) would reach. Without regard to case, with
 /// either slash, wherever a name ends in `.proofkin`, as Windows reads a name ([`ends_name`]) or
 /// by its short name (`PROOFK~1`), and as a name with a wildcard that could match it
-/// ([`proofkin_names`]).
-fn proofkin_word_refusal(word: &str) -> Option<String> {
+/// ([`proofkin_names`]). Such a name counts only as `wildcards` says: where the folder it could
+/// match is there, or no one can tell ([`Places::wildcards`], #4822).
+fn proofkin_word_refusal(word: &str, wildcards: Wildcards) -> Option<String> {
     let lower = word.to_lowercase();
     let start = path_start(&lower);
-    let named = proofkin_names(&lower)
-        .into_iter()
-        .any(|(at, end, any_name)| {
-            let rest = &lower[end..];
-            let own =
-                any_name || (at == start && (rest.is_empty() || rest.starts_with(['/', '\\'])));
-            !own || leads_into_profiles(rest)
-        });
+    let named =
+        proofkin_names(&lower, wildcards.proofkin)
+            .into_iter()
+            .any(|(at, end, any_name)| {
+                let rest = &lower[end..];
+                let own =
+                    any_name || (at == start && (rest.is_empty() || rest.starts_with(['/', '\\'])));
+                !own || leads_into_profiles(rest, wildcards.profiles)
+            });
     (named || lower.contains(SHORT_REPOSITORY_DIR)).then(|| {
         format!(
             "{word} may lead to Proofkin's profiles: a shell command may name a .proofkin folder \
@@ -1959,25 +2055,27 @@ fn proofkin_word_refusal(word: &str) -> Option<String> {
 /// value too) while another names a `.proofkin` folder, the workspace's own too, or `None`: the
 /// command may go into that folder first (`cd .proofkin; type profiles\…`), the home folder's
 /// after a `cd` there, and no check of one word sees where the shell is. A name of only `*`s and
-/// dots doesn't count as naming one here ([`proofkin_names`]).
-fn profiles_word_refusal(words: &[&str]) -> Option<String> {
+/// dots doesn't count as naming one here ([`proofkin_names`]), and any with a wildcard only as
+/// `wildcards` says of its word ([`Places::wildcards`]).
+fn profiles_word_refusal(words: &[&str], wildcards: &[Wildcards]) -> Option<String> {
     let lower: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
     let folders: Vec<usize> = (0..lower.len())
         .filter(|&i| {
             lower[i].contains(SHORT_REPOSITORY_DIR)
-                || proofkin_names(&lower[i])
+                || proofkin_names(&lower[i], wildcards[i].proofkin)
                     .iter()
                     .any(|&(_, _, any_name)| !any_name)
         })
         .collect();
-    let profiles = |word: &str| {
-        leads_into_profiles(word)
+    let profiles = |j: usize| {
+        let (word, wild) = (&lower[j], wildcards[j].profiles);
+        leads_into_profiles(word, wild)
             || word
                 .match_indices(':')
-                .any(|(at, _)| leads_into_profiles(&word[at + 1..]))
+                .any(|(at, _)| leads_into_profiles(&word[at + 1..], wild))
     };
     let (j, i) = (0..lower.len())
-        .filter(|&j| profiles(&lower[j]))
+        .filter(|&j| profiles(j))
         .find_map(|j| folders.iter().find(|&&i| i != j).map(|&i| (j, i)))?;
     Some(format!(
         "{} may lead to Proofkin's profiles: a shell command that names a .proofkin folder ({}) \
@@ -2020,8 +2118,8 @@ fn is_revision(text: &str) -> bool {
 /// the folder's name starts and ends in `lower`, and whether the name is one of only `*`s and
 /// dots (`*`, `*.*`, `.*`). That one matches whole sets of names in any folder (`src/*`), so it
 /// counts only where its path goes on into `profiles`, and its end is that of its whole name,
-/// a stream after it too.
-fn proofkin_names(lower: &str) -> Vec<(usize, usize, bool)> {
+/// a stream after it too. A name with a wildcard counts only if `wild`.
+fn proofkin_names(lower: &str, wild: bool) -> Vec<(usize, usize, bool)> {
     let mut found = Vec::new();
     let mut at = 0;
     for name in lower.split(['/', '\\']) {
@@ -2031,7 +2129,7 @@ fn proofkin_names(lower: &str) -> Vec<(usize, usize, bool)> {
             if bare.ends_with(REPOSITORY_DIR) {
                 let end = part_at + bare.len();
                 found.push((end - REPOSITORY_DIR.len(), end, false));
-            } else if could_be(bare, REPOSITORY_DIR) {
+            } else if wild && could_be(bare, REPOSITORY_DIR) {
                 let any_name = bare.chars().all(|c| matches!(c, '*' | '.'));
                 let end = if any_name {
                     at + name.len()
@@ -2058,8 +2156,9 @@ fn ends_name(rest: &str) -> bool {
 
 /// Whether the path `rest`, from a `.proofkin` folder, leads into its `profiles` folder
 /// ([`PROFILES_DIR`]): its first name there, once `.` and `..` are resolved, as Windows reads a
-/// name ([`ends_name`]) or as a name with a wildcard that could match it (`p*`, `profile?`).
-fn leads_into_profiles(rest: &str) -> bool {
+/// name ([`ends_name`]) or, if `wild`, as a name with a wildcard that could match it (`p*`,
+/// `profile?`).
+fn leads_into_profiles(rest: &str, wild: bool) -> bool {
     let mut depth = 0usize;
     for name in rest.split(['/', '\\']) {
         match name {
@@ -2068,7 +2167,7 @@ fn leads_into_profiles(rest: &str) -> bool {
             ".." => depth -= 1,
             name if depth == 0
                 && (name.strip_prefix(PROFILES_DIR).is_some_and(ends_name)
-                    || could_be(name, PROFILES_DIR)) =>
+                    || (wild && could_be(name, PROFILES_DIR))) =>
             {
                 return true;
             }
@@ -2594,6 +2693,138 @@ pub(crate) mod tests {
         }
     }
 
+    /// A command of `tests/fixtures/shell_commands_run.json` or `shell_commands_refused.json`
+    /// (#4822).
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ShellRow {
+        /// What the row proves.
+        why: String,
+        /// The command, with `{base}` for the folder that holds the row's places, its workspace
+        /// `workspace` and the profile's `home` among them, `{rooted}` for that path without its
+        /// drive, `{letter}` for the drive's letter, `{absent}` for one no drive has, and
+        /// `{temp}` for the machine's temp folder.
+        command: String,
+        /// `powershell` (on Windows), `bash` (elsewhere) or `any`.
+        shell: String,
+        /// The files that are there, from `{base}`.
+        there: Vec<String>,
+        /// The folders there that are links, and what each leads to, from `{base}`.
+        #[serde(default)]
+        links: std::collections::BTreeMap<String, String>,
+        /// Whether the host's sandbox denies paths and the network: `sandboxed`, `unsandboxed`
+        /// or `any`.
+        host: String,
+        /// Part of the reason a refused command gets.
+        says: Option<String>,
+    }
+
+    impl ShellRow {
+        /// The row's command here, and what the check says of it on each kind of host it is for.
+        /// `None` if its shell isn't this system's.
+        fn checked(&self) -> Option<(String, Vec<Option<String>>)> {
+            let shell = if cfg!(windows) { "powershell" } else { "bash" };
+            let hosts: &[bool] = match self.host.as_str() {
+                "sandboxed" => &[true],
+                "unsandboxed" => &[false],
+                "any" => &[true, false],
+                host => panic!("{}: no host {host}", self.why),
+            };
+            match self.shell.as_str() {
+                "any" => {}
+                "powershell" | "bash" if self.shell == shell => {}
+                "powershell" | "bash" => return None,
+                other => panic!("{}: no shell {other}", self.why),
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(dir.path()).unwrap();
+            let base = crate::work_folders::plain(&base);
+            std::fs::create_dir(base.join("workspace")).unwrap();
+            let there: Vec<&str> = self.there.iter().map(String::as_str).collect();
+            write_files(&base, &there);
+            for (link, target) in &self.links {
+                link_dir(&base.join(target), &base.join(link));
+            }
+            let whole = base.to_str().unwrap();
+            let (letter, rooted) = match cfg!(windows) {
+                true => (whole[..1].to_lowercase(), &whole[2..]),
+                false => ("c".to_owned(), whole),
+            };
+            let absent = ('d'..='z')
+                .rev()
+                .find(|drive| !Path::new(&format!("{drive}:\\")).exists())
+                .expect("a letter without a drive");
+            let temp = std::env::temp_dir();
+            let command = self
+                .command
+                .replace("{base}", whole)
+                .replace("{rooted}", rooted)
+                .replace("{letter}", &letter)
+                .replace("{absent}", &absent.to_string())
+                .replace(
+                    "{temp}",
+                    temp.to_str().unwrap().trim_end_matches(['/', '\\']),
+                );
+            let profile = [base.join("home").join(".proofkin").join("profiles")];
+            let verdicts = hosts
+                .iter()
+                .map(|&sandboxed| {
+                    Workspace::with_profile(&base.join("workspace"), &profile)
+                        .unwrap()
+                        .with_sandbox(sandboxed)
+                        .check_command(&command)
+                })
+                .collect();
+            Some((command, verdicts))
+        }
+    }
+
+    /// The rows of a table of shell commands that `right` finds wrong, each with why it is there,
+    /// its command and what the check said.
+    fn wrong_rows(table: &str, right: fn(&ShellRow, Option<&str>) -> bool) -> String {
+        let rows: Vec<ShellRow> = serde_json::from_str(table).unwrap();
+        let mut wrong = String::new();
+        for row in &rows {
+            let Some((command, verdicts)) = row.checked() else {
+                continue;
+            };
+            for verdict in verdicts {
+                if !right(row, verdict.as_deref()) {
+                    wrong += &format!("{}:\n{command}\n=> {verdict:?}\n\n", row.why);
+                    eprintln!("WRONG {}:\n{command}\n=> {verdict:?}\n", row.why);
+                }
+            }
+        }
+        wrong
+    }
+
+    /// #4822: words that lead to nothing outside the workspace refuse no command: a script's line
+    /// ends and regexes, a range, a `..` from the folder a `cd` went into, the step's own temp
+    /// folder, and a URL where the sandbox keeps the network off.
+    #[test]
+    fn shell_commands_whose_words_lead_nowhere_outside_run() {
+        let wrong = wrong_rows(
+            include_str!("../../tests/fixtures/shell_commands_run.json"),
+            |_, why| why.is_none(),
+        );
+        assert!(wrong.is_empty(), "these should run:\n\n{wrong}");
+    }
+
+    /// #4822: the same words where they do lead outside, and what is refused whether or not
+    /// something is there: the home folder, credential files, Proofkin's profiles, a `..` that
+    /// leads out, another machine, a device, and a path whose lookup fails.
+    #[test]
+    fn shell_commands_whose_words_lead_outside_are_refused() {
+        let wrong = wrong_rows(
+            include_str!("../../tests/fixtures/shell_commands_refused.json"),
+            |row, why| {
+                let says = row.says.as_deref().expect("a refused row says why");
+                why.is_some_and(|why| why.contains(says))
+            },
+        );
+        assert!(wrong.is_empty(), "these should be refused:\n\n{wrong}");
+    }
+
     /// #3220: the pattern a search or a PowerShell operator takes isn't checked as a path, while
     /// the files the command reads still are, its pattern files too.
     #[test]
@@ -2650,35 +2881,51 @@ pub(crate) mod tests {
             r"grep -e '\bfoo\b' src/main.rs",
             r#"findstr /R "\.x\>" src\main.rs"#,
             r"echo \s+ \d+",
+            // No `\d` is at the drive's root, so nothing is in it.
+            r"type \d\Windows\win.ini",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
-        for bad in [
-            r"Get-Content \Windows\win.ini",
-            r"rg foo \Windows\win.ini",
-            r"Select-String -Pattern x -Path \Windows\win.ini",
-            r"rg -e x \Windows\win.ini",
-            r"rg --files \Windows",
-            r"grep -f \Windows\win.ini src",
-            r#"findstr /G:"\Windows\win.ini" src\main.rs"#,
-            r"Select-String -NotMatch x \Windows\win.ini",
-            r"type -match \Windows\win.ini",
-            r"rg `' \Windows\win.ini `'",
-            r"type \d\Windows\win.ini",
-            r"type \s+\..\Windows\win.ini",
-            r"gc >rg \Windows\win.ini",
-            r"cmd /c {rg 'x \Windows\win.ini '}",
-            r"$y = cmd /c type -split '\Windows\win.ini'",
-            "cat x,\nrg \\Windows\\win.ini",
-            // A wildcard may match a path from the root, a quoted name is a string, and past
-            // `--` `-Pattern` is no parameter's name.
-            r"Get-Content '\w*\win.ini'",
-            r"Get-Content @('rg', '\Windows\win.ini')",
-            r"Select-String -- -Pattern '\Windows\win.ini'",
-        ] {
-            let why = w.check_command(bad).unwrap_or_default();
-            assert!(why.contains("is outside the workspace"), "{bad}: {why}");
-        }
+        assert_outside(
+            &w,
+            &[
+                r"Get-Content \Windows\win.ini",
+                r"rg foo \Windows\win.ini",
+                r"Select-String -Pattern x -Path \Windows\win.ini",
+                r"rg -e x \Windows\win.ini",
+                r"rg --files \Windows",
+                r"grep -f \Windows\win.ini src",
+                r#"findstr /G:"\Windows\win.ini" src\main.rs"#,
+                r"Select-String -NotMatch x \Windows\win.ini",
+                r"type -match \Windows\win.ini",
+                r"rg `' \Windows\win.ini `'",
+                r"type \s+\..\Windows\win.ini",
+                r"gc >rg \Windows\win.ini",
+                r"cmd /c {rg 'x \Windows\win.ini '}",
+                r"$y = cmd /c type -split '\Windows\win.ini'",
+                "cat x,\nrg \\Windows\\win.ini",
+                // A wildcard may match a path from the root, a quoted name is a string, and past
+                // `--` `-Pattern` is no parameter's name.
+                r"Get-Content '\w*\win.ini'",
+                r"Get-Content @('rg', '\Windows\win.ini')",
+                r"Select-String -- -Pattern '\Windows\win.ini'",
+            ],
+        );
+    }
+
+    /// Checks that `w` refuses each of `commands` for a path outside the workspace, and names all
+    /// that it doesn't.
+    #[cfg(windows)]
+    fn assert_outside(w: &Workspace, commands: &[&str]) {
+        let wrong: Vec<_> = commands
+            .iter()
+            .map(|command| (command, w.check_command(command)))
+            .filter(|(_, why)| {
+                !why.as_deref()
+                    .is_some_and(|why| why.contains("is outside the workspace"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "these should be refused: {wrong:#?}");
     }
 
     /// #4456: the pattern of a git search isn't checked as a path from the drive's root, while its
@@ -2715,43 +2962,43 @@ pub(crate) mod tests {
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
-        for bad in [
-            r"git grep -e x -- \Windows\win.ini",
-            r"git grep x -- \Windows\win.ini",
-            r"git grep x \Windows\win.ini",
-            r"git grep -f \Windows\win.ini",
-            r"git -C \Windows grep x",
-            r"git log -G x -- \Windows\win.ini",
-            r"git diff --no-index -G x \Windows\win.ini src\main.rs",
-            r"git grep -e '\.x' \Windows\win.ini",
-            r"git grep -f'\Windows\win.ini' x",
-            r"git --git-dir=\Windows grep x",
-            r"git diff -O \Windows\win.ini -G x",
-            // Past `--end-of-options`, `-G` is a path, and past an operator of `git grep`'s no
-            // argument is the pattern.
-            r"git diff --no-index --end-of-options -G ..\..",
-            r"git diff --no-index --end-of-options -G \Windows\win.ini",
-            r"git grep '(' ..\..\x",
-            r"git grep --not ..\..\x",
-            r"git grep --end-of-options -e ..\..\x",
-            // What takes the option before a path for its value: `-S` after `-p`, `-S` once
-            // Windows PowerShell leaves out the empty argument, and `--shallow-file`.
-            r"git diff --no-index -pS -G \Windows\win.ini src\main.rs",
-            r"git diff --no-index -S '' -G \Windows\win.ini src\main.rs",
-            r"rg -e x -g '' -e \Windows\win.ini",
-            r"git --shallow-file log blame -S \Windows\win.ini src\main.rs",
-            r"git grep '\.x' src; Get-Content \Windows\win.ini",
-            r"git grep '\.x' src | Get-Content \Windows\win.ini",
-            r"Set-Alias git gc; git grep '\Windows\win.ini'",
-            r"Set-Alias -Name ('git') -Value Copy-Item; git grep '\outside.txt'",
-            r"Set-Alias -Name ('g' + 'it') -Value Copy-Item; git grep '\outside.txt'",
-            r"$function:git = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
-            r"${function:git} = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
-            r"$alias:git = 'gc'; git grep '\Windows\win.ini'",
-        ] {
-            let why = w.check_command(bad).unwrap_or_default();
-            assert!(why.contains("is outside the workspace"), "{bad}: {why}");
-        }
+        assert_outside(
+            &w,
+            &[
+                r"git grep -e x -- \Windows\win.ini",
+                r"git grep x -- \Windows\win.ini",
+                r"git grep x \Windows\win.ini",
+                r"git grep -f \Windows\win.ini",
+                r"git -C \Windows grep x",
+                r"git log -G x -- \Windows\win.ini",
+                r"git diff --no-index -G x \Windows\win.ini src\main.rs",
+                r"git grep -e '\.x' \Windows\win.ini",
+                r"git grep -f'\Windows\win.ini' x",
+                r"git --git-dir=\Windows grep x",
+                r"git diff -O \Windows\win.ini -G x",
+                // Past `--end-of-options`, `-G` is a path, and past an operator of `git grep`'s no
+                // argument is the pattern.
+                r"git diff --no-index --end-of-options -G ..\..",
+                r"git diff --no-index --end-of-options -G \Windows\win.ini",
+                r"git grep '(' ..\..\x",
+                r"git grep --not ..\..\x",
+                r"git grep --end-of-options -e ..\..\x",
+                // What takes the option before a path for its value: `-S` after `-p`, `-S` once
+                // Windows PowerShell leaves out the empty argument, and `--shallow-file`.
+                r"git diff --no-index -pS -G \Windows\win.ini src\main.rs",
+                r"git diff --no-index -S '' -G \Windows\win.ini src\main.rs",
+                r"rg -e x -g '' -e \Windows\win.ini",
+                r"git --shallow-file log blame -S \Windows\win.ini src\main.rs",
+                r"git grep '\.x' src; Get-Content \Windows\win.ini",
+                r"git grep '\.x' src | Get-Content \Windows\win.ini",
+                r"Set-Alias git gc; git grep '\Windows\win.ini'",
+                r"Set-Alias -Name ('git') -Value Copy-Item; git grep '\Windows\win.ini'",
+                r"Set-Alias -Name ('g' + 'it') -Value Copy-Item; git grep '\Windows\win.ini'",
+                r"$function:git = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
+                r"${function:git} = { Get-Content $args[1] }; git grep '\Windows\win.ini'",
+                r"$alias:git = 'gc'; git grep '\Windows\win.ini'",
+            ],
+        );
     }
 
     /// #4456: a backslash before a `|`, a parenthesis or a brace in the quoted regex of a search
@@ -2776,81 +3023,81 @@ pub(crate) mod tests {
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
-        for bad in [
-            r"Get-Content \Windows\win.ini",
-            r"Get-ChildItem \",
-            r"(Get-ChildItem \)",
-            r"Get-ChildItem \|Select-Object Name",
-            r"Get-ChildItem \ | Select-Object Name",
-            r"Get-ChildItem '\'",
-            r"Get-ChildItem '\'|Select-Object Name",
-            r"Get-ChildItem '\ |'",
-            r"Get-ChildItem '\,|'",
-            // Quotes that open no string, and a command in one.
-            r"echo `'; Get-ChildItem \|Select-Object Name; echo `'",
-            "# don't\nGet-ChildItem \\|Select-Object Name # '",
-            "# don't\necho 'a'; Get-ChildItem \\|Select-Object Name; echo 'b'",
-            r"<# ' #> Get-ChildItem \|Select-Object Name # '",
-            "echo \u{2018}a'; Get-ChildItem \\|Select-Object Name; echo 'b\u{2019}",
-            // Strings that run as commands.
-            r"cmd /c '(cd \)&type Windows\win.ini'",
-            r#"powershell.exe -Command "(Set-Location \); Get-Content Windows\win.ini""#,
-            r"& $env:ComSpec /c 'dir \|more'",
-            r"iex '(Set-Location \)'",
-            // Their runners named past a module or a folder of the workspace.
-            r"Microsoft.PowerShell.Utility\Invoke-Expression '(Set-Location \); gc Windows\win.ini'",
-            r"& .\tools\pwsh.exe -Command '(Set-Location \); Get-Content Windows\win.ini'",
-            r"tools/cmd.exe /c '(cd \)&type Windows\win.ini'",
-            r"& ([scriptblock]::Create('(Set-Location \)'))",
-            r#"& "$env:windir\System32\cmd.exe" /c '(cd \)&type Windows\win.ini'"#,
-            concat!(
-                r"& ([System.Management.Automation.ScriptBlock]::Create(",
-                r"'(Set-Location \); gc Windows\win.ini'))",
-            ),
-            r"$ExecutionContext.InvokeCommand.InvokeScript('(cd \); gc Windows\win.ini')",
-            r#"python -c "import os; os.system('(cd \\)&type Windows\\win.ini')""#,
-            r#"npx -c "(cd \)&type Windows\win.ini""#,
-            r"npx -c {rg x '&(cd \)&type Windows\win.ini'}",
-            r"function rg { npx -c $args[0] }; rg '(cd \)&type Windows\win.ini'",
-            // PowerShell drops an escape's backtick from a name, and opens no string at the quote
-            // after one.
-            r"i`ex '(Set-Location \); Get-Content Windows\win.ini'",
-            r"Set-Alias r`g iex; rg '(cd \); gc Windows\win.ini'",
-            r"i`ex $env:DEFINES; rg '(cd \); gc Windows\win.ini'",
-            r#"rg `" ; iex '(cd \); gc Windows\win.ini' ; rg `""#,
-            // What git runs: another subcommand's command, an option's, and a pager.
-            r"git submodule foreach '(cd \)&type Windows\win.ini'",
-            r"git -c diff.external='(cd \)&type Windows\win.ini' diff",
-            r"git grep -O'(cd \)&type Windows\win.ini' x",
-            r"git grep --open-files-in-pager='(cd \)&type Windows\win.ini' x",
-            concat!(
-                r#"$pager = '-O'; git grep "$pager powershell -NoProfile -Command "#,
-                r#"'(cd \); gc Windows\win.ini'" x"#,
-            ),
-            // The files a search reads, which `..` may lead anywhere on the drive.
-            r"rg . '\(x\..\Windows\win.ini'",
-            r"rg -f '\{x\..\Windows\win.ini' src",
-            r"grep x '\)x\..\Windows\win.ini'",
-            r"findstr x '\(x\..\Windows\win.ini'",
-            r"git grep x -- '\|x\..\Windows\win.ini'",
-            r"git log -- '\(x\..\Windows\win.ini'",
-            r"git diff --no-index x '\(x\..\Windows\win.ini'",
-            r"Select-String -Pattern x -Path '\(x\..\Windows\win.ini'",
-            r"Select-String x '\(x\..\Windows\win.ini'",
-            r"Select-String -Path: '\(x\..\Windows\win.ini' x",
-            r"Select-String '\(x\..\Windows\win.ini' -Pattern x",
-            "Select-String '\\(x\\..\\Windows\\win.ini' \u{2013}Pattern x",
-            "Select-String '\\(x\\..\\Windows\\win.ini',\n'y' -Pattern x",
-            // A pattern that what the shell expands may make a file.
-            r"rg '\(x\..\Windows\win.ini' $options",
-            r"Select-String '\(x\..\Windows\win.ini' @options",
-            r"Select-String '\(x\..\Windows\win.ini' (gci) -Pattern x",
-            r#"echo "$(Get-ChildItem \)""#,
-            r#"echo "$(echo "a"; Get-ChildItem \|Select-Object Name; echo "b")""#,
-        ] {
-            let why = w.check_command(bad).unwrap_or_default();
-            assert!(why.contains("is outside the workspace"), "{bad}: {why}");
-        }
+        assert_outside(
+            &w,
+            &[
+                r"Get-Content \Windows\win.ini",
+                r"Get-ChildItem \",
+                r"(Get-ChildItem \)",
+                r"Get-ChildItem \|Select-Object Name",
+                r"Get-ChildItem \ | Select-Object Name",
+                r"Get-ChildItem '\'",
+                r"Get-ChildItem '\'|Select-Object Name",
+                r"Get-ChildItem '\ |'",
+                r"Get-ChildItem '\,|'",
+                // Quotes that open no string, and a command in one.
+                r"echo `'; Get-ChildItem \|Select-Object Name; echo `'",
+                "# don't\nGet-ChildItem \\|Select-Object Name # '",
+                "# don't\necho 'a'; Get-ChildItem \\|Select-Object Name; echo 'b'",
+                r"<# ' #> Get-ChildItem \|Select-Object Name # '",
+                "echo \u{2018}a'; Get-ChildItem \\|Select-Object Name; echo 'b\u{2019}",
+                // Strings that run as commands.
+                r"cmd /c '(cd \)&type Windows\win.ini'",
+                r#"powershell.exe -Command "(Set-Location \); Get-Content Windows\win.ini""#,
+                r"& $env:ComSpec /c 'dir \|more'",
+                r"iex '(Set-Location \)'",
+                // Their runners named past a module or a folder of the workspace.
+                r"Microsoft.PowerShell.Utility\Invoke-Expression '(Set-Location \); gc Windows\win.ini'",
+                r"& .\tools\pwsh.exe -Command '(Set-Location \); Get-Content Windows\win.ini'",
+                r"tools/cmd.exe /c '(cd \)&type Windows\win.ini'",
+                r"& ([scriptblock]::Create('(Set-Location \)'))",
+                r#"& "$env:windir\System32\cmd.exe" /c '(cd \)&type Windows\win.ini'"#,
+                concat!(
+                    r"& ([System.Management.Automation.ScriptBlock]::Create(",
+                    r"'(Set-Location \); gc Windows\win.ini'))",
+                ),
+                r"$ExecutionContext.InvokeCommand.InvokeScript('(cd \); gc Windows\win.ini')",
+                r#"python -c "import os; os.system('(cd \\)&type Windows\\win.ini')""#,
+                r#"npx -c "(cd \)&type Windows\win.ini""#,
+                r"npx -c {rg x '&(cd \)&type Windows\win.ini'}",
+                r"function rg { npx -c $args[0] }; rg '(cd \)&type Windows\win.ini'",
+                // PowerShell drops an escape's backtick from a name, and opens no string at the quote
+                // after one.
+                r"i`ex '(Set-Location \); Get-Content Windows\win.ini'",
+                r"Set-Alias r`g iex; rg '(cd \); gc Windows\win.ini'",
+                r"i`ex $env:DEFINES; rg '(cd \); gc Windows\win.ini'",
+                r#"rg `" ; iex '(cd \); gc Windows\win.ini' ; rg `""#,
+                // What git runs: another subcommand's command, an option's, and a pager.
+                r"git submodule foreach '(cd \)&type Windows\win.ini'",
+                r"git -c diff.external='(cd \)&type Windows\win.ini' diff",
+                r"git grep -O'(cd \)&type Windows\win.ini' x",
+                r"git grep --open-files-in-pager='(cd \)&type Windows\win.ini' x",
+                concat!(
+                    r#"$pager = '-O'; git grep "$pager powershell -NoProfile -Command "#,
+                    r#"'(cd \); gc Windows\win.ini'" x"#,
+                ),
+                // The files a search reads, which `..` may lead anywhere on the drive.
+                r"rg . '\(x\..\Windows\win.ini'",
+                r"rg -f '\{x\..\Windows\win.ini' src",
+                r"grep x '\)x\..\Windows\win.ini'",
+                r"findstr x '\(x\..\Windows\win.ini'",
+                r"git grep x -- '\|x\..\Windows\win.ini'",
+                r"git log -- '\(x\..\Windows\win.ini'",
+                r"git diff --no-index x '\(x\..\Windows\win.ini'",
+                r"Select-String -Pattern x -Path '\(x\..\Windows\win.ini'",
+                r"Select-String x '\(x\..\Windows\win.ini'",
+                r"Select-String -Path: '\(x\..\Windows\win.ini' x",
+                r"Select-String '\(x\..\Windows\win.ini' -Pattern x",
+                "Select-String '\\(x\\..\\Windows\\win.ini' \u{2013}Pattern x",
+                "Select-String '\\(x\\..\\Windows\\win.ini',\n'y' -Pattern x",
+                // A pattern that what the shell expands may make a file.
+                r"rg '\(x\..\Windows\win.ini' $options",
+                r"Select-String '\(x\..\Windows\win.ini' @options",
+                r"Select-String '\(x\..\Windows\win.ini' (gci) -Pattern x",
+                r#"echo "$(Get-ChildItem \)""#,
+                r#"echo "$(echo "a"; Get-ChildItem \|Select-Object Name; echo "b")""#,
+            ],
+        );
     }
 
     /// #4822: words that the scan took for paths outside the workspace in 1 of 13 of the workers'
@@ -2882,70 +3129,68 @@ pub(crate) mod tests {
             r#"function s($f,$a,$b){ "== $f $a"; (gc $f)[($a-1)..($b-1)] }; "$s"; $s[($a)..($b)]"#,
             r#"echo '"'; $l[($a)..($b)]"#,
             r"(($a)..($b)) | ForEach-Object { $_ }",
+            // Nothing by these names is at the drive's root, whatever command takes them.
+            r"Get-Content \r\n",
+            r"Get-Content '\r\n\x.txt'",
+            r"Get-Content '\r\n",
+            r"Set-Content -Path:'\n' x",
+            r#"cmd /c dir /s /b "\t""#,
+            "@'\ntype \\nuse\n'@ | cmd",
+            "@'\nx\n'@ | python -; type \\nuse",
         ] {
             assert_eq!(w.check_command(ok), None, "{ok} should run");
         }
         let drive = format!("New-PSDrive {absent} FileSystem $env:windir; Get-ChildItem {absent}:");
         assert!(w.check_command(&drive).is_some(), "{drive}");
-        for bad in [
-            r"Get-Content \r\n",
-            r"Get-Content \n",
-            r"Get-Content '\n'",
-            r"Get-Content '\r\n\x.txt'",
-            r"Get-Content '\r\n",
-            r"Get-Content '\r\..\Windows\win.ini'",
-            r"Set-Content '\n' x",
-            r"mkdir '\t'",
-            r"Set-Content -Path:'\n' x",
-            r#"cmd /c dir /s /b "\t""#,
-            // `cmd` joins a quoted part to what follows it.
-            r#"cmd /c 'cd "\t"emp & cd'"#,
-            r#"cmd /c 'type ="\t"emp\secret.txt'"#,
-            r#"cmd /c 'type ="\t"'emp\secret.txt"#,
-            r#"cmd /c 'type ="\t".emp\secret.txt'"#,
-            r#"cmd /c 'cd ="\t"^emp & cd'"#,
-            r#"cmd /c 'dir =\r"esources"'"#,
-            // A script whose words may be paths: it names one there, or another program runs it.
-            "@'\nopen(r'\\Windows\\win.ini')\n'@ | python -",
-            "@'\nopen(r'\\n\\..\\Windows\\win.ini')\n'@ | python -",
-            "@'\nimport os; os.listdir('..')\n'@ | python -",
-            "@'\ntype \\nuse\n'@ | cmd",
-            "@'\ntype \\nuse\n'@ | iex",
-            "@'\nx\n'@ | python -; type \\nuse",
-            r"cd C:",
-            r"cd ..",
-            r"cd (Get-Location)..('')",
-            r"cd ($x)..($y)",
-            r"cd ('')..('')",
-            r"Get-ChildItem ('(')..('x')",
-            r"[IO.File]::ReadAllText(($x)../secret)",
-            r"$l[($a)..]; cd ..",
-            r"$l[($a)../($b)]",
-            // An argument of its own, where an expression could stand too.
-            r"cmd /c dir [($x)..($x)]",
-            r"cmd /c dir a[($x)..($x)]",
-            r"cmd /c dir a][($x)..($x)]",
-            r"cmd /c dir $l [($x)..($x)]",
-            r"cmd /c dir foo$l[($x)..($x)]",
-            r"cmd /c dir $l$l[($x)..($x)]",
-            r"cmd /c dir a=$l[($x)..($x)]",
-            r"cmd /c dir $l..x[($x)..($x)]",
-            r"cmd /c dir a$(1)[($x)..($x)]",
-            r#"iex "cmd /c dir $l[(1)..(1)]""#,
-            r#"echo "a"; iex "cmd /c dir $l[(1)..(1)]""#,
-            r#"echo '"'; iex "cmd /c dir $l[(1)..(1)]""#,
-            r#"echo "$(1)"; iex "cmd /c dir $l[(1)..(1)]""#,
-            r#"powershell -NoProfile -Command "cmd /c dir $l[(1)..(1)]""#,
-            r"cmd /c cd `;($x)..($x) '&' cd",
-            r"cmd /c cd `{($x)..($x) '&' cd",
-            r"cmd /c cd `(($x)..($x) '&' cd",
-            "cmd /c cd `\n($x)..($x) '&' type secret.txt",
-            "cmd /c dir .,\n($x)..($x)",
-            "cmd /c dir ., # note\n($x)..($x)",
-        ] {
-            let why = w.check_command(bad).unwrap_or_default();
-            assert!(why.contains("is outside the workspace"), "{bad}: {why}");
-        }
+        assert_outside(
+            &w,
+            &[
+                r"Get-Content '\r\..\Windows\win.ini'",
+                // `cmd` joins a quoted part to what follows it.
+                r#"cmd /c 'cd "\W"indows & cd'"#,
+                r#"cmd /c 'type ="\W"indows\win.ini'"#,
+                r#"cmd /c 'type ="\W"'indows\win.ini"#,
+                r#"cmd /c 'cd ="\W"^indows & cd'"#,
+                r#"cmd /c 'dir =\W"indows"'"#,
+                // A script whose words may be paths: it names one there, or another program runs it.
+                "@'\nopen(r'\\Windows\\win.ini')\n'@ | python -",
+                "@'\nopen(r'\\n\\..\\Windows\\win.ini')\n'@ | python -",
+                "@'\nimport os; os.listdir('..')\n'@ | python -",
+                "@'\ntype \\Windows\\win.ini\n'@ | cmd",
+                "@'\ntype \\Windows\\win.ini\n'@ | iex",
+                "@'\nx\n'@ | python -; type \\Windows\\win.ini",
+                r"cd C:",
+                r"cd ..",
+                r"cd (Get-Location)..('')",
+                r"cd ($x)..($y)",
+                r"cd ('')..('')",
+                r"Get-ChildItem ('(')..('x')",
+                r"[IO.File]::ReadAllText(($x)../secret)",
+                r"$l[($a)..]; cd ..",
+                r"$l[($a)../($b)]",
+                // An argument of its own, where an expression could stand too.
+                r"cmd /c dir [($x)..($x)]",
+                r"cmd /c dir a[($x)..($x)]",
+                r"cmd /c dir a][($x)..($x)]",
+                r"cmd /c dir $l [($x)..($x)]",
+                r"cmd /c dir foo$l[($x)..($x)]",
+                r"cmd /c dir $l$l[($x)..($x)]",
+                r"cmd /c dir a=$l[($x)..($x)]",
+                r"cmd /c dir $l..x[($x)..($x)]",
+                r"cmd /c dir a$(1)[($x)..($x)]",
+                r#"iex "cmd /c dir $l[(1)..(1)]""#,
+                r#"echo "a"; iex "cmd /c dir $l[(1)..(1)]""#,
+                r#"echo '"'; iex "cmd /c dir $l[(1)..(1)]""#,
+                r#"echo "$(1)"; iex "cmd /c dir $l[(1)..(1)]""#,
+                r#"powershell -NoProfile -Command "cmd /c dir $l[(1)..(1)]""#,
+                r"cmd /c cd `;($x)..($x) '&' cd",
+                r"cmd /c cd `{($x)..($x) '&' cd",
+                r"cmd /c cd `(($x)..($x) '&' cd",
+                "cmd /c cd `\n($x)..($x) '&' type secret.txt",
+                "cmd /c dir .,\n($x)..($x)",
+                "cmd /c dir ., # note\n($x)..($x)",
+            ],
+        );
     }
 
     /// #2426: a word of a shell command may name a `.proofkin` folder only as its first name,
@@ -3065,7 +3310,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(
                 w.check_command(home).as_deref(),
-                Some("shell commands may not reference the home folder"),
+                Some(HOME_REFUSAL),
                 "{home}"
             );
         }

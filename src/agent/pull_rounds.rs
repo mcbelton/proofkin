@@ -4908,11 +4908,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             .executor
             .as_deref()
             .context("this agent serves no model provider")?;
-        let providers = executor.providers();
-        let provider = signed
-            .provider
-            .filter(|p| providers.contains(p))
-            .or_else(|| providers.first().copied())
+        let provider = crate::pulls::rounds_run_on(signed.provider, &executor.providers())
             .context("this agent serves no model provider")?;
         let workspace = Workspace::new(&wt.path)?;
         let allow = match work {

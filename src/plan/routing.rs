@@ -11,7 +11,7 @@ use super::controls::{Moves, RunPauses, StepStopped};
 use super::forecast::HeavyWork;
 use super::placement::{
     Choice, FolderUse, FullMachine, NoFreeSlot, budget_full, choose_peer_with, folder_use,
-    maker_skipped_text, off_machine, origin_name, own_machine_why, round_folder_use,
+    maker_skipped_text, no_shell, off_machine, origin_name, own_machine_why, round_folder_use,
     signed_out_wait, waits_for_member,
 };
 use super::pull_requests::pr_branch_sources;
@@ -23,6 +23,7 @@ use super::{
 use crate::agent::{Agent, ApprovalSteps, Delivered, PeerGone, PeerInfo, PeerPaused, SendCheck};
 use crate::check_history::CheckHistory;
 use crate::llm::LlmTask;
+use crate::llm::policy::tools::NO_POWERSHELL;
 use crate::protocol::{Phase, Progress};
 
 #[cfg(doc)]
@@ -251,7 +252,8 @@ pub(super) fn round_blocked<'a>(
 }
 
 /// Why `member` can't start `step` now, or a round of pull request step `step`, if it can't
-/// (#1670, #1714): see [`start_refusal`]; it is another member of `full`, the machine whose task
+/// (#1670, #1714): see [`start_refusal`]; it has no PowerShell 7 for its model's shell (#4895,
+/// see [`no_shell`]); it is another member of `full`, the machine whose task
 /// budget has no free slot as the member the work waits on says, or its machine has none as
 /// another of `members` there last reported (#2266, see [`budget_full`]); or its folder for the
 /// step runs as many tasks as it may, `own` naming the boss's tasks in a member's folder.
@@ -263,6 +265,7 @@ fn start_blocker(
     own: impl Fn(&PeerInfo, &str) -> Vec<String>,
 ) -> Option<String> {
     start_refusal(member)
+        .or_else(|| no_shell(step, member).map(|_| format!("{} {NO_POWERSHELL}", member.name)))
         .or_else(|| full?.holds(member))
         .or_else(|| {
             let (running, budget) = budget_full(member, members.iter().copied())?;
@@ -1044,6 +1047,7 @@ fn squad_pick(
     step.mcp = task.mcp.clone();
     step.model = task.model.clone();
     step.effort = task.effort.clone();
+    step.read_only = task.read_only;
     // Which folders are work repositories' goes by the owner's work accounts too, as a plan
     // step's does (#2311).
     let ctx = RunContext {

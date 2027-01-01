@@ -89,6 +89,12 @@ const SETTINGS = [
     value: ({ installCiRust }) => settingsOnOff(installCiRust),
   },
   {
+    id: "bring-tools", section: "agent", name: "Tools for models' shell",
+    what: "On Windows, let Proofkin download its own copy of PowerShell 7 or Node.js when a model's shell needs one this machine lacks. On by default.",
+    words: "bring_tools powershell pwsh node nodejs download install shell windows machine worker 4895",
+    value: ({ bringTools }) => settingsOnOff(bringTools),
+  },
+  {
     id: "auto-limits", section: "agent", name: "Automatic limits",
     what: "The boss reviews its peers' machines hourly and under pressure and proposes limits with its evidence; when on, it applies a proposal within the peer owner's ranges itself. Off by default: the peer's owner applies it.",
     words: "plans capacity limits machine pressure proposal review boss automatic 1114",
@@ -493,6 +499,7 @@ function settingsSnapshot() {
     autoResume: read(() => autoResumeEnabled),
     workOff: read(() => workOffSetting.enabled()),
     installCiRust: read(() => installCiRustSetting.enabled()),
+    bringTools: read(() => bringToolsSetting.enabled()),
     autoLimits: read(() => autoLimitsSetting.enabled()),
     delegate: read(() => delegateSetting),
     delegateKnowledge: read(() => delegateKnowledgeSetting.enabled()),

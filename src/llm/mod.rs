@@ -882,6 +882,10 @@ pub struct SdkExecutor {
     /// Gives the credentials of another Copilot CLI and starts it; none in most tests'
     /// executors.
     copilot_source: Option<Arc<dyn CliSource>>,
+    /// Finds the folders of the PowerShell 7 and Node.js its models' shells need, before each
+    /// Copilot run: a CLI that started with others is replaced (#4895). None off Windows, whose
+    /// shells need neither.
+    shell_folders: Option<Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>>,
     bridge: Option<Shared<Bridge>>,
     accounts: Vec<(Provider, String)>,
     /// What starts another bridge; none in a test's executor.
@@ -946,23 +950,24 @@ impl<T> Shared<T> {
         Ok(next)
     }
 
-    /// The process for a new run once this one's sign-in failed, as `failed` says (#4476):
-    /// another one, if `start` gives one for it, tried once; else this one still.
-    async fn signed_in<Start>(
+    /// The process for a new run once this one no longer does, as `stale` says, because its
+    /// sign-in failed (#4476) or it lacks new tools (#4895): another one, if `start` gives one
+    /// for it, tried once; else this one still.
+    async fn renewed<Start>(
         &self,
-        failed: impl Fn(&T) -> bool,
+        stale: impl Fn(&T) -> bool,
         start: impl Fn(Arc<T>) -> Start,
     ) -> Result<Arc<T>>
     where
         Start: Future<Output = Result<Option<T>>>,
     {
         let current = self.get();
-        if !failed(&current) {
+        if !stale(&current) {
             return Ok(current);
         }
         let _replacing = self.replacing.lock().await;
         let current = self.get();
-        if !failed(&current) {
+        if !stale(&current) {
             return Ok(current);
         }
         let Some(next) = start(current.clone()).await? else {
@@ -1040,6 +1045,8 @@ impl SdkExecutor {
             models: std::sync::RwLock::new(profile.models()),
             copilot,
             copilot_source: Some(Arc::new(CurrentSignIn(profile.clone()))),
+            shell_folders: cfg!(windows)
+                .then(|| Arc::new(policy::BuildTools::shell_folders_now) as Arc<_>),
             bridge,
             accounts,
             config: Some(config),
@@ -1080,7 +1087,7 @@ impl SdkExecutor {
             Ok(Some(backend))
         };
         // Starting one is rare and its future large.
-        Box::pin(copilot.signed_in(CopilotBackend::is_signed_out, sign_in)).await?;
+        Box::pin(copilot.renewed(CopilotBackend::is_signed_out, sign_in)).await?;
         Ok(())
     }
 
@@ -1132,6 +1139,7 @@ impl SdkExecutor {
             models: std::sync::RwLock::new(crate::models::Models::new()),
             copilot: Some(Shared::new(copilot)),
             copilot_source: None,
+            shell_folders: None,
             bridge: None,
             accounts: Vec::new(),
             config: None,

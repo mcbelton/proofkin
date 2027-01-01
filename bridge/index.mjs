@@ -27,13 +27,18 @@
 //           (a bridge from before the question answers ok:false, "unknown provider")
 // stdout is reserved for protocol lines; all logging goes to stderr.
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { open, readFile, readdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { PRIVATE_OUTPUTS, REPOSITORY_DIR, inProfile, profileFolders, real, sensitive } from "./paths.mjs";
+import { spans } from "./shell_patterns.mjs";
+import { Places, withoutTempBraces } from "./shell_places.mjs";
+import { commandWords, profilesWordRefusal, proofkinWordRefusal } from "./shell_words.mjs";
+import { blanked, onlyWritten } from "./shell_writes.mjs";
 
 console.log = console.info = console.debug = (...args) => console.error(...args);
 
@@ -55,87 +60,14 @@ const CODEX_SANDBOX = {
 };
 
 // Same rules as src/llm/policy.rs.
-const SENSITIVE_DIRS = [".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".p2pagents", ".copilot"];
-const SENSITIVE_FILES = [
-  ".env", ".envrc", ".npmrc", ".yarnrc.yml", ".pypirc", ".netrc", "_netrc", ".pgpass",
-  ".git-credentials", ".htpasswd", "credentials", "credentials.json", "secrets.json",
-  "secrets.yaml", "secrets.yml", "secrets.toml",
-];
-const SENSITIVE_EXTENSIONS = ["pem", "key", "p12", "pfx", "jks", "keystore", "kdbx", "ppk", "gpg", "asc"];
 const PROTECTED_DIRS = [".git", ".vscode", ".idea", ".claude", ".codex", ".copilot", ".cursor"];
 const PROTECTED_FILES = [".mcp.json", ".gitmodules"];
-const TEMPLATE_SUFFIXES = [".example", ".sample", ".template", ".dist"];
-// A repository's folder for Proofkin's plan conventions and skills: readable, but a task changes
-// a file there only when its step names it.
-const REPOSITORY_DIR = ".proofkin";
-// What the short name Windows gives a `.proofkin` folder (PROOFK~1) starts with, in lowercase.
-const SHORT_REPOSITORY_DIR = "proofk~";
-// The folder of Proofkin's home that holds its profiles.
-const PROFILES_DIR = "profiles";
-
-/** Resolves symlinks on the existing part of `path`. */
-function real(path) {
-  const missing = [];
-  let current = path;
-  for (;;) {
-    try {
-      return resolve(realpathSync.native(current), ...missing.reverse());
-    } catch {
-      const parent = resolve(current, "..");
-      if (parent === current) return path;
-      missing.push(basename(current));
-      current = parent;
-    }
-  }
-}
-
-function sensitive(parts) {
-  const names = parts.map((p) => p.toLowerCase());
-  if (names.some((n) => SENSITIVE_DIRS.includes(n) || n.startsWith("id_rsa"))) return true;
-  const file = names.at(-1) ?? "";
-  if (SENSITIVE_FILES.includes(file)) return true;
-  if (file.startsWith(".env.") && !TEMPLATE_SUFFIXES.some((s) => file.endsWith(s))) return true;
-  if (["id_dsa", "id_ecdsa", "id_ed25519"].some((k) => file.startsWith(k))) return true;
-  return SENSITIVE_EXTENSIONS.includes(extname(file).slice(1));
-}
 
 function protectedPath(parts) {
   const names = parts.map((p) => p.toLowerCase());
   return names.some((n) => PROTECTED_DIRS.includes(n))
     || PROTECTED_FILES.includes(names.at(-1) ?? "")
     || (names[0] === ".github" && names[1] === "hooks");
-}
-
-/**
- * The folders of Proofkin's profiles, which hold their tokens and keys, refused by their own
- * paths (as profile_folders in src/llm/policy.rs): `~/.proofkin`, and `PROOFKIN_HOME` and the
- * profiles folder wherever they are.
- */
-function profileFolders() {
-  const current = join(homedir(), ".proofkin");
-  const legacy = join(homedir(), ".p2pagents");
-  const set = process.env.PROOFKIN_HOME || process.env.P2PAGENTS_HOME;
-  const root = resolve(set || (!existsSync(current) && existsSync(legacy) ? legacy : current));
-  return [current, root, join(root, "profiles")];
-}
-
-/** Whether `path` is `folder` or lies in it, regardless of case. */
-function within(path, folder) {
-  const rel = relative(folder.toLowerCase(), path.toLowerCase());
-  return !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
-}
-
-/**
- * Whether `target`, a resolved path in workspace `root`, is in one of Proofkin's profile folders
- * that the workspace itself isn't in (a worktree in a PROOFKIN_HOME of its own works on its files),
- * or among the long outputs of Copilot sessions.
- */
-function inProfile(root, target) {
-  if (target.toLowerCase().split(sep).includes(PRIVATE_OUTPUTS)) return true;
-  return profileFolders().some((folder) => {
-    const resolved = real(folder);
-    return within(target, resolved) && !within(root, resolved);
-  });
 }
 
 /**
@@ -207,217 +139,6 @@ const HOME_REFS = [
   "userprofile", "getfolderpath",
   "~/", "~\\",
 ];
-const NULL_DEVICES = ["/dev/null", "/dev/stdout", "/dev/stderr", "nul"];
-
-/**
- * Whether a name in a word of a shell command ends where `rest`, the rest of the word, starts, as
- * Windows reads the name: at the word's end or a slash, after any dots (which Windows drops), or
- * at a `:` that starts a stream of it (as ends_name in src/llm/policy.rs).
- */
-function endsName(rest) {
-  const after = rest.replace(/^\.+/, "");
-  return after === "" || /^[/\\:]/.test(after);
-}
-
-/**
- * The characters a `[` of a wildcard pattern allows, from `after` (the characters that follow
- * it), and how many of those its `]` ends after; null if no `]` closes it. A `]` right after the
- * `[` (or its `!` or `^`) is one of them (as bracket in src/llm/policy.rs).
- */
-function bracket(after) {
-  const not = after[0] === "!" || after[0] === "^";
-  const first = not ? 1 : 0;
-  const close = after.indexOf("]", first + 1);
-  if (close === -1) return null;
-  const listed = after.slice(first, close);
-  const ranges = [];
-  for (let k = 0; k < listed.length;) {
-    if (k + 2 < listed.length && listed[k + 1] === "-") {
-      ranges.push([listed[k], listed[k + 2]]);
-      k += 3;
-    } else {
-      ranges.push([listed[k], listed[k]]);
-      k += 1;
-    }
-  }
-  return { one: { ranges, not }, used: close + 1 };
-}
-
-/**
- * Whether the wildcard pattern `pattern` matches all of `name`: `*` any run of characters, `?`
- * any one, `[...]` one it lists (`a-z` a range; after `[!` or `[^`, one it doesn't); a `[` that
- * no `]` closes is itself. In time linear in each (as wildcard_matches in src/llm/policy.rs).
- */
-function wildcardMatches(pattern, name) {
-  const p = [...pattern];
-  const n = [...name];
-  // Whether the pattern so far matches the first j characters of the name, for each j.
-  const matched = new Array(n.length + 1).fill(false);
-  matched[0] = true;
-  const allows = (one, c) => one.ranges.some(([low, high]) => low <= c && c <= high) !== one.not;
-  for (let i = 0; i < p.length; i += 1) {
-    if (p[i] === "*") {
-      let any = false;
-      for (let j = 0; j < matched.length; j += 1) {
-        any ||= matched[j];
-        matched[j] = any;
-      }
-      continue;
-    }
-    let one;
-    if (p[i] === "?") {
-      one = { ranges: [], not: true };
-    } else if (p[i] === "[") {
-      const found = bracket(p.slice(i + 1));
-      one = found ? found.one : { ranges: [["[", "["]], not: false };
-      i += found ? found.used : 0;
-    } else {
-      one = { ranges: [[p[i], p[i]]], not: false };
-    }
-    let before = matched[0];
-    matched[0] = false;
-    for (let j = 1; j < matched.length; j += 1) {
-      const was = matched[j];
-      matched[j] = before && allows(one, n[j - 1]);
-      before = was;
-    }
-  }
-  return matched[n.length];
-}
-
-/**
- * Whether `pattern`, a name in a word of a shell command in lowercase, has a wildcard (`*`, `?`,
- * `[`) and could match the name `name`, as Windows reads the pattern's name: without a stream
- * after a `:` or dots at its end (as could_be in src/llm/policy.rs).
- */
-function couldBe(pattern, name) {
-  const bare = pattern.split(":")[0].replace(/\.+$/, "");
-  return /[*?[]/.test(bare) && wildcardMatches(bare, name);
-}
-
-/**
- * Whether the path `rest`, from a `.proofkin` folder, leads into its `profiles` folder once `.`
- * and `..` are resolved: its first name there as Windows reads a name, or a name with a wildcard
- * that could match it (as leads_into_profiles in src/llm/policy.rs).
- */
-function leadsIntoProfiles(rest) {
-  let depth = 0;
-  for (const name of rest.split(/[/\\]/)) {
-    if (name === "" || name === ".") continue;
-    if (name === "..") {
-      if (depth === 0) return false;
-      depth -= 1;
-    } else if (
-      depth === 0
-      && ((name.startsWith(PROFILES_DIR) && endsName(name.slice(PROFILES_DIR.length))) || couldBe(name, PROFILES_DIR))
-    ) {
-      return true;
-    } else {
-      depth += 1;
-    }
-  }
-  return false;
-}
-
-/**
- * Whether `text`, what comes before the first `:` of a word of a shell command, in lowercase,
- * reads as a Git revision (`head`, `origin/main`, `abc1234`, `head~1`), or is empty, as in the
- * index's `:<path>`: never a drive (`c:`), nor a path the shell builds or `..` leads out of (as
- * is_revision in src/llm/policy.rs).
- */
-function isRevision(text) {
-  return text === "" || (text.length > 1 && /^[a-z0-9][a-z0-9/._~^@-]*$/.test(text) && !text.includes(".."));
-}
-
-/**
- * Where the path of `lower`, a word of a shell command in lowercase, starts: after a leading `./`
- * or `.\`, or after a Git revision and its colon (`HEAD:`, `origin/main:`, or the index's `:`),
- * which names a file the repository holds; else at the word's start (as path_start in
- * src/llm/policy.rs).
- */
-function pathStart(lower) {
-  if (lower.startsWith("./") || lower.startsWith(".\\")) return 2;
-  const colon = lower.indexOf(":");
-  return colon !== -1 && isRevision(lower.slice(0, colon)) ? colon + 1 : 0;
-}
-
-/**
- * Where `lower`, a word of a shell command in lowercase, may name a `.proofkin` folder: for each
- * name in it, between slashes and colons, that is `.proofkin` or ends in it as Windows reads a
- * name, or has a wildcard and could match it, `[at, end, anyName]`: where the folder's name starts
- * and ends, and whether the name is one of only `*`s and dots (`*`, `*.*`), which matches whole
- * sets of names in any folder and so counts only where its path goes on into `profiles` (as
- * proofkin_names in src/llm/policy.rs).
- */
-function proofkinNames(lower) {
-  const found = [];
-  let at = 0;
-  for (const name of lower.split(/[/\\]/)) {
-    let partAt = at;
-    for (const part of name.split(":")) {
-      const bare = part.replace(/\.+$/, "");
-      if (bare.endsWith(REPOSITORY_DIR)) {
-        const end = partAt + bare.length;
-        found.push([end - REPOSITORY_DIR.length, end, false]);
-      } else if (couldBe(bare, REPOSITORY_DIR)) {
-        const anyName = /^[*.]+$/.test(bare);
-        found.push([partAt, anyName ? at + name.length : partAt + bare.length, anyName]);
-      }
-      partAt += part.length + 1;
-    }
-    at += name.length + 1;
-  }
-  return found;
-}
-
-/**
- * Why `word`, a word of a shell command, is refused for the `.proofkin` folder it names, or null
- * (as proofkin_word_refusal in src/llm/policy.rs). The shell may build the path before the folder
- * (`%HOMEDRIVE%%HOMEPATH%\.proofkin`), and so reach Proofkin's own, whose profiles hold their
- * tokens: a word may name one only as its path's first name (after `./`, `.\` or a Git revision's
- * colon too), the workspace's own top-level `.proofkin/`, and never lead into
- * `.proofkin/profiles`. In any case, with either slash, as Windows reads a name, by its short name
- * (PROOFK~1), and as a name with a wildcard that could match it.
- */
-function proofkinWordRefusal(word) {
-  const lower = word.toLowerCase();
-  const start = pathStart(lower);
-  const named = proofkinNames(lower).some(([at, end, anyName]) => {
-    const rest = lower.slice(end);
-    const own = anyName || (at === start && (rest === "" || /^[/\\]/.test(rest)));
-    return !own || leadsIntoProfiles(rest);
-  });
-  if (!named && !lower.includes(SHORT_REPOSITORY_DIR)) return null;
-  return `${word} may lead to Proofkin's profiles: a shell command may name a .proofkin folder `
-    + "only at the start of a path (or after a Git revision's colon, HEAD:.proofkin/x), as the "
-    + "workspace's own .proofkin/ (.proofkin/plan-conventions.md), and never .proofkin/profiles; "
-    + "a name with a wildcard (*, ?, [) counts as each it could match";
-}
-
-/**
- * Why a shell command of `words` is refused for a word that leads into `profiles` (on a drive or
- * as a switch's value too) while another names a `.proofkin` folder, the workspace's own too, or
- * null: the command may go into that folder first (`cd .proofkin; type profiles\...`), and no
- * check of one word sees where the shell is (as profiles_word_refusal in src/llm/policy.rs).
- */
-function profilesWordRefusal(words) {
-  const lower = words.map((word) => word.toLowerCase());
-  const folders = [];
-  lower.forEach((word, i) => {
-    if (word.includes(SHORT_REPOSITORY_DIR) || proofkinNames(word).some(([, , anyName]) => !anyName)) folders.push(i);
-  });
-  const profiles = (word) => leadsIntoProfiles(word)
-    || [...word.matchAll(/:/g)].some((m) => leadsIntoProfiles(word.slice(m.index + 1)));
-  for (let j = 0; j < lower.length; j += 1) {
-    if (!profiles(lower[j])) continue;
-    const i = folders.find((k) => k !== j);
-    if (i !== undefined) {
-      return `${words[j]} may lead to Proofkin's profiles: a shell command that names a .proofkin `
-        + `folder (${words[i]}) may go into it first, so no other word of it may lead into profiles`;
-    }
-  }
-  return null;
-}
 
 /** Whether no character in a command could start another one (one_command in src/llm/policy.rs). */
 const oneCommand = (command) => !/[;|&`$()<>\n\r]/.test(command);
@@ -481,30 +202,53 @@ function ownersCommand(lower) {
   return null;
 }
 
-/** Best-effort scan of a shell command (same rules as Workspace::check_command); not a sandbox. */
-export function commandRefusal(cwd, text) {
+/**
+ * Why the shell command `text` is refused in workspace `cwd`, or null: best effort, not a sandbox.
+ * The same rule as Workspace::check_command in src/llm/policy.rs, which the tables in
+ * tests/fixtures/shell_commands_*.json hold both to. `sandboxed`: whether the host's sandbox denies
+ * paths and keeps the network off; without it a URL is refused, and text the command only writes is
+ * read as its words. `powershell`: whether the shell is PowerShell, not a POSIX one.
+ */
+export function commandRefusal(
+  cwd, text, { sandboxed = false, powershell = process.platform === "win32" } = {},
+) {
   if (typeof text !== "string" || !text) return "missing command";
-  const lower = text.toLowerCase();
-  if (lower.includes("://")) return "shell commands may not access URLs";
+  if (!sandboxed && text.includes("://")) {
+    return "shell commands may not access URLs: the network is off for tasks";
+  }
+  const whole = withoutTempBraces(text);
+  const lower = whole.toLowerCase();
   const owners = ownersCommand(lower);
   if (owners) return owners;
-  const tokens = text.split(/[\s'"`;|&()<>,={}]+/).filter(Boolean);
+  const root = real(resolve(cwd));
+  const folders = profileFolders();
+  const written = sandboxed ? onlyWritten(whole, powershell) : [];
+  const read = blanked(whole, written);
+  const found = commandWords(read);
+  const places = new Places(root, read, powershell, folders);
+  const wildcards = found.map(([at, word]) => places.wildcards(at, word));
   // Every word as written, options and switches too: the shell may build what comes before a
   // `.proofkin` in it. Before the home folder's names, so that a command that names both is
   // refused for the profiles it may lead to.
-  for (const token of tokens) {
-    const reason = proofkinWordRefusal(token);
+  for (const [i, [, word]] of found.entries()) {
+    const reason = proofkinWordRefusal(word, wildcards[i]);
     if (reason) return reason;
   }
-  const profiles = profilesWordRefusal(tokens);
+  const profiles = profilesWordRefusal(found.map(([, word]) => word), wildcards);
   if (profiles) return profiles;
-  if (HOME_REFS.some((r) => lower.includes(r))) return "shell commands may not reference the home folder";
-  for (const token of tokens) {
-    if (token.startsWith("-") || NULL_DEVICES.includes(token)) continue;
-    if (process.platform === "win32" && token.startsWith("/")) continue;
-    if (token === "~") return "shell commands may not reference the home folder";
-    const reason = pathRefusal(cwd, token);
-    if (reason) return reason;
+  const patterns = spans(whole, powershell);
+  const home = commandWords(whole)
+    .some(([at, word]) => word === "~" && !patterns.some((it) => it.start <= at && at < it.end));
+  const skipped = spans(read, powershell);
+  if (home || HOME_REFS.some((r) => lower.includes(r)) || places.goesHome(skipped)) {
+    return "shell commands may not reference the home folder: name files in the workspace "
+      + "(your temp folder is .proofkin-tmp)";
+  }
+  const reason = places.refusal(found, skipped);
+  if (reason) return reason;
+  for (const { start, end } of written) {
+    const why = Places.written(root, whole.slice(start, end), powershell, folders).writtenRefusal();
+    if (why) return why;
   }
   return null;
 }
@@ -545,7 +289,8 @@ export function toolRefusal(cwd, access, tool, input = {}, mcp = {}, questionOnl
     case "NotebookEdit":
       return pathRefusal(cwd, input.notebook_path, true, changes);
     case "Bash":
-      return commandRefusal(cwd, input.command);
+      // Claude's Bash tool is a POSIX shell on Windows too (Git Bash).
+      return commandRefusal(cwd, input.command, { sandboxed: confines(claudeSandbox(access)), powershell: false });
     default:
       return null;
   }
@@ -556,9 +301,6 @@ const HOME_SECRETS = [
   ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".proofkin", ".p2pagents", ".copilot",
   ".config/gh", ".git-credentials", ".netrc", ".npmrc", ".pypirc",
 ];
-
-// The folder of Copilot sessions' long tool outputs, as in src/llm/policy.rs: no Claude session's.
-const PRIVATE_OUTPUTS = ".proofkin-outputs";
 
 /** How Claude names MCP servers and tools in `mcp__<server>__<tool>`. */
 const mcpName = (name) => String(name).replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -827,6 +569,12 @@ export function claudeSandbox(access) {
     network: { allowedDomains: [] },
     filesystem: { denyRead },
   };
+}
+
+/** Whether `sandbox` runs every command, denies it paths and keeps the network off. */
+function confines(sandbox) {
+  return Boolean(sandbox?.enabled && sandbox.failIfUnavailable && !sandbox.allowUnsandboxedCommands
+    && sandbox.network.allowedDomains.length === 0);
 }
 
 /** A reasoning effort as the Claude Agent SDK takes it (it has no "minimal"). */

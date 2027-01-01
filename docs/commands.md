@@ -36,7 +36,7 @@ In terminal 2, once `+ worker` appears:
 | `<text>` | Broadcast a chat message |
 | `/ask-standin <question>` | Ask your peers' [stand-ins](stand-in.md#stand-in) a question in chat; each peer whose chat allowlist has you answers back to you only (see **Peers and agents ask the stand-in**) |
 | `/ask <provider> [--model <name>] [--effort <level>] [--context max\|default] <prompt>` | Run a task locally (needs `--providers`), on that model, [reasoning effort](accounts-and-profiles.md#models) and [context window](accounts-and-profiles.md#models) if given |
-| `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] [--context max\|default] <prompt>` | Run a task on a peer that serves `<provider>` (first match, or the named peer), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](accounts-and-profiles.md#models) the peer allows (default: its default), `--effort` a reasoning effort it allows, and `--context` a context window (`max`, the default unless the peer's owner says otherwise: the largest the model offers on its provider; `default`: the provider's normal one; a window the peer doesn't allow runs on the largest it allows, and the result says so). `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down. `@#any` does the same over every peer on your allowlist, with no squad to create: `/delegate copilot@#any:repo fix the build` goes to the least busy connected peer that shares `repo` and runs Copilot |
+| `/delegate <provider>[@peer[:folder]] [--model <name>] [--effort <level>] [--context max\|default] <prompt>` | Run a task on a peer that serves `<provider>` (the named peer, or the first match, where one that can take the task goes before a paused one or, for a Copilot task with a shell, a Windows one [without PowerShell 7](lifecycle.md#a-windows-worker-and-its-shell)), in a folder it shares with you (default: its `data` folder); `--model` picks one of the [models](accounts-and-profiles.md#models) the peer allows (default: its default), `--effort` a reasoning effort it allows, and `--context` a context window (`max`, the default unless the peer's owner says otherwise: the largest the model offers on its provider; `default`: the provider's normal one; a window the peer doesn't allow runs on the largest it allows, and the result says so). `@#squad` gives it to the squad's least busy member that can run it, as a plan step on `#squad` would, and moves it to another member if that one turns it down. `@#any` does the same over every peer on your allowlist, with no squad to create: `/delegate copilot@#any:repo fix the build` goes to the least busy connected peer that shares `repo` and runs Copilot |
 | `/plan <file>` | Run a [plan](plans.md#squads-and-plans): steps on peers (`@name`) or squads (`#squad`, or the built-in `#any`), in dependency order |
 | `proofkin plans retro off --profile P` | Stop writing [planning lessons](plans.md#plans-learn-from-their-runs) for this profile; use `on` to turn them back on |
 | `proofkin plans delegate on\|off --profile P` | Let the boss's model answer your own plan sign-offs, or keep them for yourself (the default); a [project or repository can keep them with you](plans.md#keep-merges-and-sign-offs-with-the-owner) whatever this says |
@@ -492,6 +492,37 @@ the doctor and installs nothing. A CI fix installs
 CI's toolchain only on a worker whose owner turned on `proofkin machine install-ci-rust`.
 The Peers list shows the same warning on that worker's card.
 
+### Doctor and the tools a model's shell needs
+
+([#4895](https://github.com/mcbelton/proofkin/issues/4895).) `proofkin doctor`, and each worker
+that runs Copilot tasks when it starts, ask every tool for its version **in the model's
+sandbox**, not beside it, so a tool that starts in your terminal but not there shows up. Each
+tool gets one line: `OK` with its version, or `MISS` with why and the one command or sentence
+that helps. For example:
+
+```text
+  Tools a model's shell needs, as they answer in its sandbox:
+  OK   PowerShell 7           7.7.1 (brought by Proofkin, 256 MiB)
+  OK   Node.js                24.18.0
+  OK   Git                    2.56.1.windows.1
+  MISS Rust                   not found (only Rust work needs it): install Rust with rustup (https://rustup.rs)
+```
+
+- **The tools:** Node.js, Git and Rust, and on Windows also PowerShell 7, which is the shell
+  itself, and MSVC and the Windows SDK for Rust work. A line gives the size of a copy Proofkin
+  brought; any other is the machine's own. Python and the tools a repository names for its own
+  work aren't in these lines.
+- **The same report elsewhere.** A worker tells it to its boss: its **Details** on the Peers
+  page show it, and the boss goes by it when it places a step: a Windows worker without
+  PowerShell 7 isn't given a Copilot step with a shell
+  ([lifecycle](lifecycle.md#a-windows-worker-and-its-shell)).
+- **Doctor installs nothing.** `proofkin doctor` only checks; on Windows `proofkin setup` brings
+  PowerShell 7 and Node.js when they are missing, and `proofkin setup --no-tools` only says so.
+- **Ready.** On Windows a missing PowerShell 7 or Git counts against doctor's **Ready.**; Node.js
+  and the Rust tools don't, as only their own work needs them. On Linux and macOS, where nothing
+  is brought, the lines don't change that verdict.
+- **What each `MISS` means** and what helps: [troubleshooting](troubleshooting.md#a-tool-a-models-shell-needs-is-missing).
+
 ## Cancelling tasks
 
 `/cancel <n>` (or **Cancel** in the web UI) stops a task you started. For a delegated task
@@ -704,6 +735,7 @@ language's benchmark harness) and the service running, if the test calls one.
 | `proofkin ui tunnel status\|setup\|start\|stop\|check\|replace\|remove [--yes] --profile <NAME>` | none | Through the running agent, as **Settings** › **Remote access** does: set up a private Dev Tunnel to the web UI and allow its host, host it as a supervised child process, check it end to end, replace one whose port the relay wedged, or remove it (replace and remove need `--yes`) ([Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin ui health --port <PORT>` | | Check that the web UI on this computer's port answers (exit 0, or 1 with why), sending no token: the container image's health check |
 | `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests this profile's plans open and update, on any of its owner's own peers |
+| `--no-tools` | off | With `proofkin setup` on Windows: download neither PowerShell 7 nor Node.js, only say which this machine lacks ([install](install.md#the-tools-a-models-shell-needs-on-windows)). An agent's start goes by its [`bring_tools` setting](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools) |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|usage|caps|remove`,
 `proofkin invite`, `proofkin join`,
@@ -711,7 +743,8 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin plugin add|discover|list|show|update|enable|disable|remove`, `proofkin worker create|list|remove|memory`,
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume|stats`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|match|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
-`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons|deps|notify|merge-after-review`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release auto|pause|resume|notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [work-drive]`. `PROOFKIN_HOME` moves the profiles folder
+`proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons|deps|notify|merge-after-review`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release auto|pause|resume|notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [--registry <mirror>] [--no-tools]` (on Windows it first
+[downloads PowerShell 7 and Node.js](install.md#the-tools-a-models-shell-needs-on-windows) if the machine lacks them; `--no-tools` only says which are missing), `proofkin setup work-drive`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_WORK_DIR` moves the worktrees and
 clones of the profiles that set no [work folder](work-folder.md) of their own.
 `PROOFKIN_SCHEDULE_TICK_SECS` sets how

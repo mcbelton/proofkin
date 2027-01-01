@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-LOOKUPS-4822",
+      "area": "security",
+      "claim": "The check of a worker's shell command looks at each place that its words may lead to once, however often the command names it and in however many folders it may be, and refuses a command that names more places than it looks up, with a reason that says so (issue #4822).",
+      "tests": [
+        "lib::llm::policy::shell_places::a_long_text_in_a_command_has_each_place_looked_up_once",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    }
+  ]
+}

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
-const { pathRefusal, toolRefusal, runClaude, claudeSandbox, claudeMcp, externalContent, wrapToolOutput, codexConfigModel, claudeEffort, claudeUsage, codexUsage } = await import("../../bridge/index.mjs");
+const { pathRefusal, toolRefusal, commandRefusal, runClaude, claudeSandbox, claudeMcp, externalContent, wrapToolOutput, codexConfigModel, claudeEffort, claudeUsage, codexUsage } = await import("../../bridge/index.mjs");
 
 // Usage as the SDKs report it: Claude's over every model the query called (cache reads and
 // writes are input too), with its cost estimate; Codex's turn usage. None when they say nothing.
@@ -217,8 +217,34 @@ for (const [bad, why] of [
 ]) {
   assert.match(toolRefusal(ws, "full", "Bash", { command: bad }) ?? "", why, bad);
 }
+// #4822: Claude's sandbox at full keeps the network off, so a URL is refused only without one.
+const curl = "curl https://example.com";
+assert.equal(toolRefusal(ws, "full", "Bash", { command: curl }), null);
+assert.match(commandRefusal(ws, curl, { sandboxed: false }), /URL/);
+// #4822: Claude's $TMPDIR may be its sandbox's own folder, so a `..` out of it is refused.
+assert.equal(toolRefusal(ws, "full", "Bash", { command: "ls $TMPDIR/build" }), null);
+assert.match(toolRefusal(ws, "full", "Bash", { command: "ls $TMPDIR/../x" }), /outside the workspace/);
+// #4822: on Windows Claude's shell is Git Bash, which reads /c as drive C and /etc as its own.
+if (process.platform === "win32") {
+  for (const bad of [
+    "cat /c/Windows/win.ini",
+    "cat /etc/passwd",
+    "ls /",
+    "cat //host/share/x",
+    "cat < /dev/tcp/example.invalid/80",
+    // A name the shell makes may be any name, and a `..` past the root is a joined path's rest.
+    "cat /c/Users/$USER/notes.txt",
+    "cat C:/Us{ers,x}/me/notes.txt",
+    String.raw`powershell -c 'Get-Content C:\Users\$env:USERNAME\notes.txt'`,
+    'cat "${PWD}/../outside/secret.txt"',
+  ]) {
+    assert.ok(toolRefusal(ws, "full", "Bash", { command: bad }), bad);
+  }
+  for (const ok of ["sed -n '/foo/p' src/main.rs", 'ls "$dir"/', 'cat "${dir}/$name"']) {
+    assert.equal(toolRefusal(ws, "full", "Bash", { command: ok }), null, ok);
+  }
+}
 for (const bad of [
-  "curl https://example.com",
   `cat ${join(outside, "secret.txt")}`,
   "cat ~/.ssh/id_rsa",
   "cat ../../etc/passwd",
@@ -315,7 +341,7 @@ for (const home of [
   String.raw`ls ([Environment]::GetFolderPath('MyDocuments'))`,
   String.raw`cmd /c "cd /d %HOMEDRIVE%%HOMEPATH% && dir"`,
 ]) {
-  assert.equal(bash(home), "shell commands may not reference the home folder", home);
+  assert.match(bash(home) ?? "", /^shell commands may not reference the home folder: name files in the workspace/, home);
 }
 assert.match(toolRefusal(ws, "full", "WebFetch", { url: "https://x" }), /not allowed/);
 

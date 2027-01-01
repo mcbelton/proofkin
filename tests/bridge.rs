@@ -198,6 +198,23 @@ fn claude_tool_policy_confines_paths_and_tools() {
     );
 }
 
+/// #4822: Claude's shell commands run or are refused as the Rust policy's tables say. The
+/// failure names each row the bridge judges otherwise.
+#[test]
+fn the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests/fixtures/bridge_shell_commands.mjs"))
+        .env("PROOFKIN_BRIDGE_IMPORT_ONLY", "1")
+        .output()
+        .expect("node must be installed to run bridge tests");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn codex_questions_ignore_user_config_without_changing_tasks() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
