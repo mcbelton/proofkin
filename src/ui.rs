@@ -194,6 +194,7 @@ use repo_links::{
     keep_clones_current, link_repo, linked_clones, new_repo, open_pr, plan_clones, repo_branches,
     repo_fit, sync_repo, tell_kept_clones, unlink_repo, yes,
 };
+pub(crate) use running_ui::{approval_ask_in_running_ui, approval_confirm_in_running_ui};
 pub use running_ui::{
     approval_connections_in_running_ui, approvals_in_running_ui, backlog_plan_in_running_ui,
     backlog_status_in_running_ui, check_health, check_schedule_plan, deps_take_in_running_ui,
@@ -3509,6 +3510,11 @@ async fn start_inner(
         .route(
             "/api/approval-messages/leave-out",
             post(approval_messages::leave_out),
+        )
+        .route("/api/approval-messages/ask", post(approval_messages::ask))
+        .route(
+            "/api/approval-messages/ask/confirm",
+            post(approval_messages::confirm),
         )
         .route(
             "/api/approval-messages/connections",

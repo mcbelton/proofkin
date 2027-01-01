@@ -655,6 +655,13 @@ impl AzureRepos {
         crate::pulls::merge_rules::azure(branch, configs)
     }
 
+    /// The commit pull request `number` is at now, also when it is from a fork.
+    pub(crate) async fn head_of(&self, number: u64) -> Result<String> {
+        let pr = self.show(number).await?;
+        let head = source_commit(&pr).map(str::to_owned);
+        head.context("Azure DevOps didn't report the pull request's head commit")
+    }
+
     /// What a message that asks for an approval of pull request `number` says of it (#4783):
     /// its title, and who pushed last, whose own approval may not count.
     pub async fn approval_facts(&self, number: u64) -> Result<ApprovalFacts> {
@@ -4351,8 +4358,10 @@ mod tests {
     }
 
     /// #4783: before a message asks for it, the boss looks itself at an Azure Repos pull request
-    /// that a worker says waits only for a required reviewer's approval. One from another branch
-    /// or at another head, with a comment open, or that a reviewer rejected isn't asked for.
+    /// that a worker says waits only for a required reviewer's approval, or that the owner names
+    /// by its link, also from a fork. One from another branch or at another head, a draft, with
+    /// conflicts or a comment open, or that a reviewer rejected isn't asked for. Looking only
+    /// reads.
     #[tokio::test]
     async fn the_boss_looks_itself_at_an_azure_pull_request_before_a_message_asks_for_it() {
         use crate::pulls::approval_read::{Seen, Told, on_azure};
@@ -4379,7 +4388,7 @@ mod tests {
             let told = Told {
                 number: 7,
                 url: &url,
-                head,
+                head: Some(head),
                 branch: Some(branch),
                 pusher: None,
                 boss_merges: true,
@@ -4399,6 +4408,36 @@ mod tests {
         let people: Vec<_> = needed.people.iter().map(|p| p.shown.as_deref()).collect();
         assert_eq!(people, [Some("Quinn")]);
         assert!(needed.boss_merges);
+
+        // The owner may name one by its link alone: the boss looks at the commit it is at now,
+        // also of one from a fork, whose status has no head.
+        for fork in [Value::Null, json!({ "name": "refs/heads/cart" })] {
+            fake.change(|state| state["prs"][0]["forkSource"] = fork);
+            let told = Told {
+                number: 7,
+                url: &url,
+                head: None,
+                branch: None,
+                pusher: None,
+                boss_merges: false,
+            };
+            let Seen::Needed(named) = on_azure(&azure, told).await.unwrap() else {
+                panic!("only an approval is missing");
+            };
+            assert_eq!((&named.head, &named.people), (&head, &needed.people));
+        }
+        // A draft and one with conflicts say so: whose approval either still needs isn't read.
+        for (key, value, why) in [
+            ("isDraft", json!(true), "it is a draft"),
+            ("mergeStatus", json!("conflicts"), "it has merge conflicts"),
+        ] {
+            fake.change(|state| {
+                state["prs"][0] = active_pull_request(&head);
+                state["prs"][0][key] = value;
+            });
+            assert_eq!(more(look(BRANCH, &head).await), why);
+        }
+        fake.change(|state| state["prs"] = json!([pr]));
 
         let other = more(look("p2p/boss/2", &head).await);
         assert!(other.contains("isn't the one its step opened"), "{other}");
@@ -4421,6 +4460,12 @@ mod tests {
         assert_eq!(look(BRANCH, &head).await, Seen::Approved);
         fake.change(|state| state["prs"][0]["status"] = json!("abandoned"));
         assert_eq!(look(BRANCH, &head).await, Seen::Closed);
+
+        let reads = ["show", "list", "GET"].map(|read| json!(read));
+        for call in fake.lines("calls.jsonl") {
+            let args = call["args"].as_array().unwrap();
+            assert!(args.iter().any(|arg| reads.contains(arg)), "{call}");
+        }
     }
 
     /// Issue #2496: the boss completes an Azure Repos pull request with a merge type its

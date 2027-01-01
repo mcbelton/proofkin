@@ -5,7 +5,9 @@
 // the channel (chosen or typed), mention the whole channel, a preview, and a test to the owner
 // alone. The API is src/ui/approval_messages.rs. Names from Teams, the preview and the agent's
 // words are shown as text, never as markup. A pull request step's card says what became of its
-// own message in one line (approvalCardNode), with Not this one while it waits.
+// own message in one line (approvalCardNode), with Not this one while it waits. Ask for
+// approval…, here and in the More… menu of that card, sends one message for any open pull
+// requests, shown first (openApprovalAsk).
 "use strict";
 
 /// `info` is the last list read, kept while a later read fails with `error`. By repository:
@@ -51,6 +53,9 @@ function renderApprovalMessages() {
   if (deferUntilSettings(renderApprovalMessages)) return;
   const box = $("#approval-messages");
   const { info, error } = approvalMessages;
+  // Only the owner at this machine can ask.
+  const ask = $("#approval-ask-open")?.closest(".approval-ask-open");
+  if (ask) ask.hidden = info?.can_change === false;
   if (info && typeof settingsHistoryWatch === "function") {
     settingsHistoryWatch("approval_messages.", info.repos.map((r) => [r.repo, r.on, r.channel, r.mention_channel,
       Object.values(r.origins).map((origin) => origin?.source)]));
@@ -248,14 +253,21 @@ function approvalCards() {
 /// The open pull request of running step `t` as the API names it, or null.
 function approvalPullOf(t) {
   if (t.status !== "running" || !t.pull_request || t.plan == null || t.for_peer) return null;
+  const pull = approvalPullNamed(t);
+  return pull && { repo: pull.repo, number: pull.number };
+}
+
+/// Step `t`'s pull request: its repository as the API names it, its number and its link, or null.
+function approvalPullNamed(t) {
   const pull = t.progress?.pull ?? t.pull ?? t.card?.continuing_pull;
   const url = pull?.url ?? "";
   const github = /^https:\/\/([^/?#]+)\/([^/?#]+\/[^/?#]+)\/pull\/\d+/.exec(url);
   const azure = /^https:\/\/([^/?#]+)\/([^/?#]+\/[^/?#]+)\/_git\/([^/?#]+)\/pullrequest\/\d+/.exec(url);
-  const [, host, slug, name] = github ?? azure ?? [];
+  const [page, host, slug, name] = github ?? azure ?? [];
   if (!host || !pull.number) return null;
   try {
-    return { repo: `${host.toLowerCase()}/${decodeURIComponent(name ? `${slug}/${name}` : slug)}`, number: pull.number };
+    // A worker reports the address: only the pull request's own page of it counts.
+    return { repo: `${host.toLowerCase()}/${decodeURIComponent(name ? `${slug}/${name}` : slug)}`, number: pull.number, url: page };
   } catch {
     return null;
   }
@@ -809,4 +821,251 @@ onDialogReady("#approval-messages-dialog", () => {
     approvalMessages.dialog = null;
     approvalFocus(open.row.repo, "edit");
   });
+});
+
+// ---------- Ask for approval… ----------
+// One message for open pull requests named by their links: looked up first, which sends
+// nothing, then sent once as shown. When it would be another one by then, nothing is sent and
+// the new one shows.
+
+/// The menu of step `t`'s card while its pull request can be asked for, else null.
+function approvalAskMenu(t) {
+  if (typeof menuButton !== "function" || t.plan == null || t.for_peer || !t.pull_request || t.status === "done") return null;
+  const pull = approvalPullNamed(t);
+  if (!pull) return null;
+  const id = `step-more-${t.id}`;
+  return menuButton({
+    id, label: "More…", ariaLabel: `More… for pull request #${pull.number}`,
+    items: [{
+      text: "Ask for approval…", hint: "In the repository's Teams channel. You see the message first.",
+      onclick: () => openApprovalAsk({
+        link: pull.url, back: () => document.getElementById(id) ?? document.getElementById(`task-${t.id}`),
+      }),
+    }],
+  });
+}
+
+/// The open dialog: `shown`, the preview it can send; `asks`, which counts the lookups so that
+/// an answer for earlier links is dropped; `looking`, which stops the one that runs; and
+/// `back()`, what has the focus once it closes. Null while it is closed.
+function approvalAsking(next) {
+  if (next !== undefined) approvalAsking.open = next;
+  return approvalAsking.open ?? null;
+}
+
+/// Opens it with `link` filled in and looked up, or empty.
+function openApprovalAsk({ link = "", back }) {
+  const dialog = prepareDialog("#approval-ask-dialog");
+  if (dialog.open) return;
+  const open = approvalAsking({ shown: null, asks: 0, looking: null, back });
+  const field = $("#approval-ask-links");
+  field.value = link;
+  field.readOnly = false;
+  approvalAskClear(open);
+  dialog.showModal();
+  if (link) {
+    $("#approval-ask-show").focus();
+    approvalAskLook(open);
+  } else field.focus();
+}
+
+/// Back to the first step, as what is shown isn't about the links any more.
+function approvalAskClear(open) {
+  open.asks += 1;
+  open.looking?.abort();
+  open.looking = null;
+  approvalAskDraw(open, null);
+  approvalAskSay("");
+  $("#approval-ask-error").textContent = "";
+  $("#approval-ask-links").removeAttribute("aria-invalid");
+  fieldProblem($("#approval-ask-links"), "");
+  $("#approval-ask-show").textContent = "Show the message";
+  $("#approval-ask-show").hidden = false;
+  $("#approval-ask-cancel").textContent = "Cancel";
+}
+
+function approvalAskSay(text, warns = false, link = null) {
+  const said = $("#approval-ask-said");
+  said.className = `small approval-ask-said${warns ? " warn-text" : ""}`;
+  said.replaceChildren(...(text ? [el("span", { text })] : []),
+    ...(/^https:\/\//.test(link ?? "") ? [externalLink(link, "Open in Teams", "Open in Teams: the message")] : []));
+}
+
+/// Shows `preview`, with Send only when there is a message, or takes it away with none.
+function approvalAskDraw(open, preview) {
+  open.shown = preview?.id ? preview : null;
+  $("#approval-ask-shown").hidden = !preview;
+  $("#approval-ask-send").hidden = !open.shown;
+  $("#approval-ask-show").hidden = Boolean(open.shown);
+  $("#approval-ask-shown-h").textContent = open.shown ? "What it will send" : "Nothing to send yet";
+  $("#approval-ask-parts").replaceChildren(...(preview ? approvalAskParts(preview) : []));
+}
+
+/// What `preview` says, all of it as text: where it goes, what to know first, whom it asks, and
+/// the message.
+function approvalAskParts(preview) {
+  const pullLink = (pull) => (/^https:\/\//.test(pull.url ?? "")
+    ? externalLink(pull.url, `#${pull.number}`, `Pull request #${pull.number}`) : el("span", { text: `#${pull.number}` }));
+  const list = (title, rows) => (rows.length ? [
+    el("h4", { text: title }),
+    el("ul", { class: "setting-origins small", role: "list", "aria-label": title }, rows.map((row) => el("li", {}, row))),
+  ] : []);
+  const ready = Boolean(preview.id);
+  const mentions = preview.mentions_channel ? "It mentions the whole channel." : "It doesn't mention the whole channel.";
+  return [
+    el("p", {
+      class: "small",
+      text: ready ? `In ${preview.to}, as ${preview.posts_as}, once. ${mentions}`
+        : `None of these pull requests of ${preview.repo} can be asked for now.`,
+    }),
+    ...preview.warnings.map((text) => el("p", { class: "warn-text small", text: `Warning: ${text}` })),
+    ...list(ready ? "Not ready, so left out" : "Not ready", preview.not_ready.map((pull) => [pullLink(pull), el("span", { text: pull.why })])),
+    ...list("Asked before", preview.earlier.map((message) => [
+      el("span", { text: `${message.at_ms ? `${stamp(message.at_ms)}, ` : ""}${(message.pulls ?? []).map((n) => `#${n}`).join(", ")}: ${message.text}` }),
+      /^https:\/\//.test(message.link ?? "") ? externalLink(message.link, "Open in Teams", "Open in Teams: the earlier message") : null,
+    ])),
+    ...list("Who it asks", preview.pulls.map((pull) => [
+      pullLink(pull), el("span", { text: pull.people.length ? pull.people.join(", ") : "nobody by name" }),
+    ])),
+    ...(ready ? [
+      el("h4", { text: "The message" }),
+      el("div", { class: "message-preview", role: "group", "aria-label": "The message", text: preview.text }),
+    ] : []),
+  ];
+}
+
+/// Looks the links up and shows the message they would make. It sends nothing.
+async function approvalAskLook(open) {
+  const button = $("#approval-ask-show");
+  const field = $("#approval-ask-links");
+  if (buttonBusy(button) || open.shown) return;
+  approvalAskClear(open);
+  const links = () => field.value.split(/\s+/).filter(Boolean);
+  if (!formReady($("#approval-ask-form"), () => (links().length ? [] : [{ field, text: "give the link of an open pull request" }]))) return;
+  const ask = open.asks;
+  const looking = open.looking = new AbortController();
+  const current = () => approvalAsking() === open && ask === open.asks;
+  approvalAskSay("Looking at the pull requests. Nothing is sent.");
+  let preview = null;
+  let error = null;
+  try {
+    preview = await busyButton(button, "Looking…", () => api("/api/approval-messages/ask", {
+      method: "POST", body: JSON.stringify({ links: links() }), signal: looking.signal,
+    }));
+  } catch (err) {
+    error = err;
+  }
+  if (!current()) return;
+  open.looking = null;
+  approvalAskSay("");
+  const stayed = focusLost() || document.activeElement === button;
+  if (error) {
+    approvalAskRefused(error);
+    return;
+  }
+  approvalAskDraw(open, preview);
+  if (!preview.id) button.textContent = "Look again";
+  if (stayed) $("#approval-ask-shown-h").focus();
+}
+
+/// Shows the agent's refusal `err`, at the links when it is about them.
+function approvalAskRefused(err) {
+  showRequestError($("#approval-ask-error"), err);
+  if (err.body?.field !== "links") return;
+  $("#approval-ask-links").setAttribute("aria-invalid", "true");
+  $("#approval-ask-links").focus();
+}
+
+/// Sends the message shown, once. However that ends, the same one isn't sent again from here:
+/// without an answer that says how it ended, it may have been sent.
+async function approvalAskSend() {
+  const open = approvalAsking();
+  const button = $("#approval-ask-send");
+  if (!open?.shown || buttonBusy(button)) return;
+  const { id, to } = open.shown;
+  const field = $("#approval-ask-links");
+  const isOpen = () => approvalAsking() === open;
+  $("#approval-ask-error").textContent = "";
+  approvalAskSay("");
+  // An edit would hide what is being sent.
+  field.readOnly = true;
+  let reply = null;
+  let error = null;
+  let unsure = null;
+  try {
+    reply = await busyButton(button, "Sending…", () => api("/api/approval-messages/ask/confirm", {
+      method: "POST", body: JSON.stringify({ id }), bodyLimit: 15_000,
+    }));
+    if (!reply?.state) unsure = "Proofkin's answer was cut short.";
+  } catch (err) {
+    if (err.unanswered || err.late || err.status >= 500) unsure = err.message.replace(/\.?$/, ".");
+    else error = err;
+  }
+  if (unsure) {
+    reply = {
+      state: "may-have-been-sent",
+      text: `${unsure} It isn't known whether the message was sent: look in ${to} before you ask again.`,
+    };
+  }
+  if (isOpen()) {
+    field.readOnly = false;
+    approvalAskEnded(open, reply, error);
+  } else {
+    toast(error?.message ?? reply.text, reply?.state === "sent" ? "" : "error");
+  }
+  approvalCardsRead();
+  await loadApprovalMessages();
+}
+
+/// Shows how sending ended: the new preview when it changed, else what became of the message.
+function approvalAskEnded(open, reply, error) {
+  const show = $("#approval-ask-show");
+  if (reply?.state === "changed") {
+    approvalAskDraw(open, reply.preview);
+    approvalAskSay(reply.text, true);
+    if (!open.shown) show.textContent = "Look again";
+    // Away from Send, so that Enter pressed again doesn't send what wasn't looked at.
+    $("#approval-ask-shown-h").focus();
+    return;
+  }
+  approvalAskDraw(open, null);
+  if (error || reply.state === "cant-send") {
+    show.textContent = "Look again";
+    if (error) approvalAskRefused(error);
+    else approvalAskSay(reply.text, true);
+    if (error?.body?.field !== "links") show.focus();
+    return;
+  }
+  // Another send needs the links changed, or the dialog opened again.
+  approvalAskSay(reply.text, reply.state !== "sent", reply.link);
+  show.hidden = true;
+  $("#approval-ask-cancel").textContent = "Close";
+  $("#approval-ask-cancel").focus();
+}
+
+onDialogReady("#approval-ask-dialog", () => {
+  $("#approval-ask-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const open = approvalAsking();
+    // Once the message shows, only its button sends it, never Enter in the form.
+    if (open && !$("#approval-ask-show").hidden) approvalAskLook(open);
+  });
+  $("#approval-ask-links").addEventListener("input", () => {
+    const open = approvalAsking();
+    if (open) approvalAskClear(open);
+  });
+  $("#approval-ask-send").addEventListener("click", approvalAskSend);
+  $("#approval-ask-cancel").addEventListener("click", () => $("#approval-ask-dialog").close());
+  $("#approval-ask-dialog").addEventListener("close", () => {
+    const open = approvalAsking();
+    if (!open) return;
+    open.looking?.abort();
+    approvalAsking(null);
+    open.back()?.focus({ preventScroll: true });
+  });
+});
+
+whenSettingsReady(() => {
+  const button = $("#approval-ask-open");
+  button.addEventListener("click", () => openApprovalAsk({ back: () => $("#approval-ask-open") }));
 });

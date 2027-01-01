@@ -1,8 +1,9 @@
-//! The boss's own look at a pull request that a step reported to wait only for someone else's
-//! approval (#4783): what a worker reports is untrusted, and minutes pass before a message asks
-//! for the approval. It decides as the step does ([`super::approval_need`]), from what the
-//! boss's account for the pull request's host reads. A worker's word stands only where the boss
-//! has no such account: one it has but can't use now is an error.
+//! The boss's own look at a pull request that waits only for someone else's approval (#4783), as
+//! a step reported it or as the owner asks for it: what a worker reports is untrusted, and
+//! minutes pass before a message asks for the approval. It decides as the step does
+//! ([`super::approval_need`]), from what the boss's account for the pull request's host reads,
+//! and changes nothing there. A worker's word stands only where the boss has no such account:
+//! one it has but can't use now is an error.
 
 use anyhow::{Context, Result, bail};
 
@@ -17,13 +18,14 @@ use crate::protocol::Waiting;
 use crate::repo_account::{RepoAccounts, RepoHost, RepoRef};
 use crate::repo_settings::same_repo;
 use crate::tracker::GhApi;
+use crate::workiq::notice::clean_to;
 
-/// The pull request a step reported, as the boss looks for it.
+/// The pull request a step reported, or the owner asks for, as the boss looks for it.
 pub(crate) struct Told<'a> {
     pub number: u64,
     pub url: &'a str,
-    /// The commit that needs the approval.
-    pub head: &'a str,
+    /// The commit that needs the approval, or none for the one it is at now.
+    pub head: Option<&'a str>,
     /// The branch the step opens it from, when the boss knows it.
     pub branch: Option<&'a str>,
     /// Who pushed the head by its step's report, which knows it also when GitHub links the
@@ -70,28 +72,68 @@ fn standing(status: Status, told: &Told) -> At {
             told.number
         )));
     }
-    if (status.head.as_ref()).is_some_and(|at| at.commit == told.head) {
+    let at = |head: &str| (status.head.as_ref()).is_some_and(|at| at.commit == head);
+    if told.head.is_none_or(at) {
         At::Open(Box::new(status))
     } else {
         At::Known(Seen::NotNow)
     }
 }
 
-/// What else than the approval `look` finds missing, when anything is.
+/// The most characters of each thing a pull request waits for, which its host names.
+const WAIT_CHARS: usize = 120;
+/// The most of them named.
+const MAX_WAITS: usize = 5;
+
+/// What the host names of `waits`, each on one line and cut.
+fn named<S: AsRef<str>>(waits: &[S]) -> String {
+    let shown = waits.iter().take(MAX_WAITS);
+    let mut named: Vec<String> = shown
+        .map(|why| clean_to(why.as_ref(), WAIT_CHARS))
+        .collect();
+    if waits.len() > MAX_WAITS {
+        named.push(format!("and {} more", waits.len() - MAX_WAITS));
+    }
+    named.join("; ")
+}
+
+/// All else than the approval that `look` finds missing, when anything is.
 fn more(look: &Look) -> Option<Seen> {
     if look.waits_for_approval_alone() {
         return None;
     }
-    let why = if look.now.is_draft {
-        "it is a draft"
-    } else if !look.comments_resolved {
-        "a review comment on it is open"
-    } else {
-        "something else keeps it from merging too"
-    };
-    Some(Seen::More(why.to_owned()))
+    let mut why: Vec<String> = Vec::new();
+    if look.now.is_draft {
+        why.push(DRAFT.to_owned());
+    }
+    if !look.comments_resolved {
+        why.push("a review comment on it is open".to_owned());
+    }
+    let unmet = look.unmet_checks();
+    if !unmet.is_empty() {
+        why.push(not_passed(&unmet));
+    }
+    let waits = look.other_waits();
+    if !waits.is_empty() && !look.now.is_draft {
+        let waits = named(&waits);
+        why.push(format!(
+            "something else keeps it from merging too ({waits})"
+        ));
+    } else if why.is_empty() {
+        why.push("a check of it was cancelled or didn't start".to_owned());
+    }
+    Some(Seen::More(why.join(", and ")))
 }
 
+/// That the checks `unmet` haven't passed, naming those that are known.
+fn not_passed(unmet: &[String]) -> String {
+    if unmet.is_empty() {
+        return NOT_PASSED.to_owned();
+    }
+    format!("{NOT_PASSED} ({})", named(unmet))
+}
+
+const DRAFT: &str = "it is a draft";
 const NOT_PASSED: &str = "not all its required checks passed";
 const NO_ONE: &str = "no one has to approve it now, or a reviewer asks for changes";
 
@@ -123,13 +165,14 @@ fn kept_azure(profile: &Profile, repo: &RepoRef) -> Result<Option<RepoRef>> {
     Ok(repos.find(|kept| same_repo(kept, repo)))
 }
 
-/// What a message says of the pull request `told` beside what its host has, as `now` it stands.
-fn about(told: &Told, now: &Status, checks_required: bool) -> ApprovalNeeded {
+/// What a message says of the pull request `told` beside what its host has, as `now` it stands
+/// at `head`.
+fn about(told: &Told, head: &str, now: &Status, checks_required: bool) -> ApprovalNeeded {
     let described = now.description.as_ref().map(|d| d.text.clone());
     ApprovalNeeded {
         number: told.number,
         url: told.url.to_owned(),
-        head: told.head.to_owned(),
+        head: head.to_owned(),
         description: described.unwrap_or_default(),
         pusher: told.pusher.map(str::to_owned),
         boss_merges: told.boss_merges,
@@ -139,7 +182,7 @@ fn about(told: &Told, now: &Status, checks_required: bool) -> ApprovalNeeded {
 }
 
 async fn on_github(creds: &GithubCredentials, slug: &str, told: Told<'_>) -> Result<Seen> {
-    let (number, head) = (told.number, told.head);
+    let number = told.number;
     let reply = creds.pull_request_state(slug, number).await?;
     let pr = &reply.data["repository"]["pullRequest"];
     let Some(state) = pr["state"].as_str() else {
@@ -159,6 +202,8 @@ async fn on_github(creds: &GithubCredentials, slug: &str, told: Told<'_>) -> Res
         creds.read_whole_rollup(slug, number, &mut pr).await?;
     }
     let pr = &pr;
+    let head = (told.head.or(pr["headRefOid"].as_str()))
+        .context("GitHub didn't report the pull request's head commit")?;
     let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
     let runs = checks["contexts"]["nodes"].as_array();
     let jobs = match runs.filter(|runs| runs.iter().any(crate::github::jobs::cancelled_run)) {
@@ -178,7 +223,8 @@ async fn on_github(creds: &GithubCredentials, slug: &str, told: Told<'_>) -> Res
         .base
         .clone()
         .context("GitHub didn't report the base branch")?;
-    let id = now.head.as_ref().map(|head| head.id.clone());
+    // One from a fork has no head of its own in the status.
+    let id = pr["id"].as_str().unwrap_or_default();
     let hub = GhApi::new(creds.clone());
     let rules = merge_rules::read_branch(&hub, slug, &base).await;
     let policy = approvals::policy_of(&hub, slug, number, &base, rules.clone()).await?;
@@ -191,7 +237,7 @@ async fn on_github(creds: &GithubCredentials, slug: &str, told: Told<'_>) -> Res
     let Some(need) = approval_need::need(&policy, &given, &approvals, head, pusher) else {
         return Ok(Seen::More(NO_ONE.to_owned()));
     };
-    let threads = reviews::read_threads(slug, creds, &id.unwrap_or_default(), false, true).await?;
+    let threads = reviews::read_threads(slug, creds, id, false, true).await?;
     let rules = MergeRules {
         branch: base.clone(),
         rules,
@@ -233,11 +279,11 @@ async fn on_github(creds: &GithubCredentials, slug: &str, told: Told<'_>) -> Res
         false => None,
     };
     let Some(checks_required) = look.checks_met(workflows) else {
-        return Ok(Seen::More(NOT_PASSED.to_owned()));
+        return Ok(Seen::More(not_passed(&look.unmet_checks())));
     };
     let owners_on = need.wants_owners().then_some(base.as_str());
     let facts = approval_need::read_facts(&hub, slug, number, owners_on).await?;
-    let about = about(&told, &now, checks_required);
+    let about = about(&told, head, &now, checks_required);
     Ok(Seen::Needed(Box::new(need.needed(&facts, about))))
 }
 
@@ -253,6 +299,9 @@ pub(crate) async fn on_azure(azure: &AzureRepos, told: Told<'_>) -> Result<Seen>
         return Ok(match now.merge_state.as_deref() {
             Some("CLEAN") => Seen::Approved,
             _ if now.approved => Seen::Approved,
+            // Which approval either still needs isn't read.
+            _ if now.is_draft => Seen::More(DRAFT.to_owned()),
+            Some("DIRTY") => Seen::More("it has merge conflicts".to_owned()),
             _ => Seen::More(NO_ONE.to_owned()),
         });
     };
@@ -281,10 +330,15 @@ pub(crate) async fn on_azure(azure: &AzureRepos, told: Told<'_>) -> Result<Seen>
         return Ok(more);
     }
     let Some(checks_required) = look.checks_met(None) else {
-        return Ok(Seen::More(NOT_PASSED.to_owned()));
+        return Ok(Seen::More(not_passed(&look.unmet_checks())));
     };
     let facts = azure.approval_facts(number).await?;
-    let about = about(&told, &now, checks_required);
+    let head = match told.head.or(now.head.as_ref().map(|at| at.commit.as_str())) {
+        Some(head) => head.to_owned(),
+        // One from a fork has no head of its own in the status.
+        None => azure.head_of(number).await?,
+    };
+    let about = about(&told, &head, &now, checks_required);
     Ok(Seen::Needed(Box::new(need.needed(&facts, about))))
 }
 

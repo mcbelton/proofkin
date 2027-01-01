@@ -274,9 +274,9 @@ examples:
         profile: ProfileArg,
     },
     /// Messages in Teams that ask a pull request's code owners for their approval: turn them on
-    /// or off for a repository or each of a project's, change or reset one value, or mail
-    /// yourself a test. With none of these, show what is set, where each value comes from, what
-    /// limits it and the last messages.
+    /// or off for a repository or each of a project's, change or reset one value, mail yourself
+    /// a test, or ask for the approval of pull requests you name. With none of these, show what
+    /// is set, where each value comes from, what limits it and the last messages.
     #[command(after_help = "\
 They are off by default and need a Teams channel. While they are on, a plan's pull request
 steps ask there once only someone else's approval is missing (tell=off on a step: not for
@@ -293,9 +293,12 @@ With --project, on, set, off and reset change each of its repositories or, on an
 One that isn't connected and has no settings stops on and set; the others leave it out and
 say so.
 
-Only you can change them or send a test: never a model's step, a peer, an MCP tool or a
-digital worker. on, set and reset need a terminal; off and test don't. Exits with 1 when
-messages are on but can't be sent, or the test wasn't sent.
+ask shows the message for any open pull requests of one repository, and sends it with --send
+once you type yes, also while the automatic ones are off: see proofkin repo notify ask --help.
+
+Only you can change them, send a test or send a message with ask: never a model's step, a
+peer, an MCP tool or a digital worker. on, set, reset and ask --send need a terminal; off and
+test don't. Exits with 1 when messages are on but can't be sent, or the test wasn't sent.
 
 examples:
   proofkin repo notify --repo shop --profile alice
@@ -303,7 +306,8 @@ examples:
   proofkin repo notify set --repo shop --mention-channel on --profile alice
   proofkin repo notify reset mention-channel --repo shop --profile alice
   proofkin repo notify off --project checkout --profile alice
-  proofkin repo notify test --repo shop --json --profile alice")]
+  proofkin repo notify test --repo shop --json --profile alice
+  proofkin repo notify ask https://github.com/acme/shop/pull/7 --send --profile alice")]
     Notify(Box<NotifyArgs>),
 }
 

@@ -172,8 +172,8 @@ function withoutNamed(lower) {
 
 /** Why a command (in lower case) is refused that only the profile's owner may run, or null: one that
  * allows releases of a protected repository or sets or clears a release's notes (#4742), changes
- * or tests the messages to code owners, or posts in a Teams channel to check it (#4783), as
- * owners_command in src/llm/policy.rs finds it. */
+ * or tests the messages to code owners, sends one (`ask --send`), or posts in a Teams channel to
+ * check it (#4783), as owners_command in src/llm/policy.rs finds it. */
 function ownersCommand(lower) {
   // One search or one commit only names a command in its words (only_quotes there).
   const quotes = /^\s*(?:(?:rg|grep)(?:\.exe)?|git(?:\.exe)?\s+commit)\s/.test(lower);
@@ -191,6 +191,10 @@ function ownersCommand(lower) {
   const editsNotes = words.some((word, i) => word === "notes" && /^(?:set|clear)$/.test(words[i + 1]));
   if (word("release") && editsNotes) {
     return "only a boss's owner may set or clear a release's notes, not a model";
+  }
+  const sends = words.some((one) => one.startsWith("--send"));
+  if (word("repo") && word("notify") && word("ask") && sends) {
+    return "only the profile's owner may ask for an approval in Teams, not a model";
   }
   if (word("repo") && word("notify")
     && split(unquoted(withoutNamed(lower))).some((one) => NOTIFY_ACTIONS.includes(one))) {

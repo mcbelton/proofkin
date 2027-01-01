@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::Status;
 use super::approvals::{Approvals, Hub, Owner, Policy, PullReviews, Reviewer};
-use super::merge_rules::{HeadCheck, MergeRules};
+use super::merge_rules::{CheckState, HeadCheck, MergeRules};
 use crate::approval_messages::message;
 use crate::protocol::Waiting;
 
@@ -483,17 +483,52 @@ impl Look<'_> {
     /// Whether everything but the approval and the checks is there: it is no draft, no review
     /// comment is open, and each thing the step waits for is the approval.
     pub(crate) fn waits_for_approval_alone(&self) -> bool {
+        !self.now.is_draft
+            && !self.ci_stopped
+            && self.comments_resolved
+            && self.other_waits().is_empty()
+    }
+
+    /// What it waits for beside the approval, the checks, its comments and being a draft.
+    pub(crate) fn other_waits(&self) -> Vec<&str> {
         let missing = self.approvals.map(Approvals::missing).unwrap_or_default();
         let approval = |why: &String| {
             missing.contains(why)
                 || own_check(why)
                 || (self.now.policies_unmet.iter()).any(|p| p.approval && p.rule.text == *why)
         };
-        !self.now.is_draft
-            && !self.ci_stopped
-            && self.comments_resolved
-            && matches!(self.merge_wait, None | Some(super::BLOCKED_WAIT))
-            && self.waiting.iter().all(|(why, _)| approval(why))
+        let merge = self.merge_wait.filter(|why| *why != super::BLOCKED_WAIT);
+        let waiting = self.waiting.iter().filter(|(why, _)| !approval(why));
+        merge
+            .into_iter()
+            .chain(waiting.map(|(why, _)| why.as_str()))
+            .collect()
+    }
+
+    /// The required checks that haven't passed, each in words, as far as the head's are listed;
+    /// all of its checks count while the base branch's rules can't be read.
+    pub(crate) fn unmet_checks(&self) -> Vec<String> {
+        let Some(head) = self.head_checks() else {
+            return Vec::new();
+        };
+        if let Some(rules) = self.rules.filter(|rules| readable(rules)) {
+            let unmet = rules.checks_unmet(Some(head)).into_iter();
+            return unmet
+                .map(|rule| rule.text)
+                .filter(|text| !own_check(text))
+                .collect();
+        }
+        (head.iter())
+            .filter(|check| check.name != super::STATUS_CONTEXT)
+            .filter_map(|check| {
+                let name = check.name.replace('`', "'");
+                match check.state {
+                    CheckState::Passed => None,
+                    CheckState::Pending => Some(format!("check `{name}` is still running")),
+                    CheckState::Failed => Some(format!("check `{name}` failed")),
+                }
+            })
+            .collect()
     }
 
     /// Whether the base branch requires checks, and the head's aren't all listed.
@@ -698,7 +733,6 @@ fn mostly(files: &[(String, u64)]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::protocol::Progress;
-    use crate::pulls::merge_rules::CheckState;
     use crate::repo_fit::{CheckSource, RequiredCheck};
 
     /// #4783: only the approval may be missing. A draft, an open review comment, CI that

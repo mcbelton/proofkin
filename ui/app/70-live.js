@@ -1375,7 +1375,7 @@ function init() {
     "#factory-new-dialog", "#factory-find-dialog", "#factory-agent-dialog", "#factory-catalog-dialog", "#develop-factory-dialog", "#result-dialog", "#standin-dialog", "#standin-setup-dialog",
     "#standin-gap-dialog", "#standin-grade-dialog", "#graph-dialog", "#plans-dialog", "#move-dialog", "#docs-dialog", "#idea-new-dialog", "#idea-dialog",
     "#image-view-dialog", "#cancel-plan-dialog", "#lessons-repair-dialog", "#lessons-repair-confirm-dialog", "#owner-merge-dialog",
-    "#mark-handled-dialog", "#reply-address-dialog", "#activity-dialog", "#settings-history-dialog", "#approval-messages-dialog", "#worker-view-dialog"]) guardDialog($(id));
+    "#mark-handled-dialog", "#reply-address-dialog", "#activity-dialog", "#settings-history-dialog", "#approval-messages-dialog", "#approval-ask-dialog", "#worker-view-dialog"]) guardDialog($(id));
   initDevelop();
   wireComposerFrame();
   initPlanEditorPage();

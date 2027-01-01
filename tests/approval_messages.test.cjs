@@ -4,7 +4,7 @@
 // tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs), the settings history's
 // (ui/settings-history.js) and an API that records each request and answers as the agent would.
 //
-//   node tests/approval_messages.test.cjs <rows|dialog|confirms|history|live|test-message|channel-check|card>
+//   node tests/approval_messages.test.cjs <rows|dialog|confirms|history|live|test-message|channel-check|card|ask|ask-ends|ask-menu>
 //
 // rows:          each repository shows its state, where each value comes from and what limits it;
 //   the card says it loads, that a read failed (keeping its rows, with Try again), that there is no
@@ -28,15 +28,22 @@
 // card:          a pull request step's card says in one line what became of its message, as text,
 //   and nothing while messages are off; it is read again as the step reports something else or a
 //   message is sent; and Not this one asks first, says that it runs, and shows a refusal.
+// ask:           Ask for approval… shows what isn't ready, whom it asks and the exact message, as
+//   text, and sends nothing by that; a refusal keeps the links, and an answer for earlier links is
+//   dropped.
+// ask-ends:      only Send sends, once; a message that changed shows again and isn't sent; and sent,
+//   can't send, may have been sent, no answer and a refusal each say so.
+// ask-menu:      the card of a pull request step that isn't done has it in its More… menu, with its
+//   link filled in, and the focus goes back there.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { Element, Node, document, $, fire, mount, mountSettings, newEvent } = require("./fake-page.cjs");
+const { Element, Node, document, $, fire, installPopovers, mount, mountSettings, newEvent } = require("./fake-page.cjs");
 const { loadApp, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["rows", "dialog", "confirms", "history", "live", "test-message", "channel-check", "card"];
+const PARTS = ["rows", "dialog", "confirms", "history", "live", "test-message", "channel-check", "card", "ask", "ask-ends", "ask-menu"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: approval_messages.test.cjs <${PARTS.join("|")}>`);
 
@@ -51,7 +58,7 @@ Element.prototype.reset = function reset() {
   }
 };
 
-const DIALOGS = ["approval-messages-dialog", "workiq-channel-dialog", "settings-history-dialog", "confirm-dialog"];
+const DIALOGS = ["approval-messages-dialog", "approval-ask-dialog", "workiq-channel-dialog", "settings-history-dialog", "confirm-dialog"];
 mountSettings(index);
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
@@ -1068,7 +1075,244 @@ async function cardCases() {
   }
 }
 
+// ---------- ask, ask-ends and ask-menu ----------
+const ASK = "POST /api/approval-messages/ask";
+const CONFIRM = "POST /api/approval-messages/ask/confirm";
+const LINK = "https://github.com/acme/web/pull/7";
+const asked = (more = {}) => ({
+  id: "p1", repo: WEB, to: "Payments/Releases", posts_as: "ada@acme.example", mentions_channel: false,
+  html: "<p>Please approve</p>", text: "Please approve <b>#7</b>", pulls: [{ number: 7, url: LINK, people: ["Ana <i>Silva</i>", "Ben"] }],
+  not_ready: [], earlier: [], warnings: [], ...more,
+});
+const notReady = { number: 8, url: "javascript:alert(1)", why: "its <b>checks</b> still run" };
+const askOpener = () => $("#approval-ask-open");
+const askSaid = () => words($("#approval-ask-said"));
+const askError = () => words($("#approval-ask-error"));
+async function askShow() {
+  // Pressing it gives it the focus, as in the browser.
+  if (!$("#approval-ask-show").hidden) $("#approval-ask-show").focus();
+  fire($("#approval-ask-form"), "submit");
+  await tick();
+}
+async function askSend() {
+  fire($("#approval-ask-send"), "click");
+  await tick();
+}
+async function askOpened(links = LINK) {
+  await fire(askOpener(), "click");
+  await type("approval-ask-links", links);
+  await askShow();
+}
+
+async function askCases() {
+  await show(repository(WEB));
+  await fire(askOpener(), "click");
+  assert.equal(document.activeElement, $("#approval-ask-links"));
+  assert.ok($("#approval-ask-shown").hidden && $("#approval-ask-send").hidden);
+  await askShow();
+  assert.equal(problem("approval-ask-links"), "Pull requests: give the link of an open pull request");
+  assert.deepEqual(sent(), []);
+
+  // A refusal about the links shows in the agent's words, with what was typed kept.
+  await type("approval-ask-links", "nonsense");
+  answers.set(ASK, refuse("that isn't a link", { body: { error: "that isn't a link", field: "links" } }));
+  await askShow();
+  assert.equal(askError(), "that isn't a link");
+  assert.equal($("#approval-ask-links").value, "nonsense");
+  assert.equal($("#approval-ask-links").getAttribute("aria-invalid"), "true");
+  assert.equal(document.activeElement, $("#approval-ask-links"));
+
+  // While it looks it says so; an answer for links changed since is dropped.
+  const slow = later();
+  answers.set(ASK, slow.answer);
+  await type("approval-ask-links", LINK);
+  assert.equal(askError(), "");
+  await askShow();
+  assert.equal(words($("#approval-ask-show")), "Looking…");
+  assert.match(askSaid(), /Nothing is sent/);
+  await type("approval-ask-links", `${LINK}\n\n https://github.com/acme/web/pull/8 `);
+  slow.give(asked());
+  await tick();
+  assert.ok($("#approval-ask-shown").hidden);
+  assert.equal(askSaid(), "");
+
+  // The preview: each link once sent, and everything in it as text.
+  requests.length = 0;
+  const teams = "https://teams.microsoft.com/l/message/1";
+  answers.set(ASK, asked({
+    not_ready: [notReady], warnings: ["people outside can read it"], mentions_channel: true,
+    earlier: [{ state: "sent", text: "Sent: asked Ana.", at_ms: 1, pulls: [7], link: teams }],
+  }));
+  await askShow();
+  assert.deepEqual(sent().map((r) => [r.at, r.body]), [[ASK, { links: [LINK, "https://github.com/acme/web/pull/8"] }]]);
+  const parts = $("#approval-ask-parts");
+  const text = words(parts);
+  assert.match(text, /^In Payments\/Releases, as ada@acme\.example, once\. It mentions the whole channel\. Warning: people outside can read it/);
+  assert.match(text, /Not ready, so left out #8 its <b>checks<\/b> still run/);
+  assert.match(text, /Asked before .+#7: Sent: asked Ana\. Open in Teams/);
+  assert.match(text, /Who it asks #7 Ana <i>Silva<\/i>, Ben/);
+  assert.equal(parts.querySelector(".message-preview").textContent, "Please approve <b>#7</b>");
+  assert.equal(parts.querySelectorAll("b, i").length, 0);
+  assert.deepEqual(parts.querySelectorAll("a").map((a) => a.getAttribute("href")), [teams, LINK], "only https is a link");
+  assert.equal(document.activeElement, $("#approval-ask-shown-h"));
+  assert.ok(!$("#approval-ask-send").hidden && $("#approval-ask-show").hidden);
+  // Enter in the form sends nothing, and other links take the message away.
+  await askShow();
+  assert.equal(sent().length, 1);
+  await type("approval-ask-links", LINK);
+  assert.ok($("#approval-ask-send").hidden && $("#approval-ask-shown").hidden);
+
+  // Nothing ready: why, and no Send.
+  answers.set(ASK, asked({ id: null, html: null, text: null, pulls: [], not_ready: [notReady] }));
+  await askShow();
+  assert.equal(words($("#approval-ask-shown-h")), "Nothing to send yet");
+  assert.match(words(parts), /Not ready #8 its <b>checks<\/b> still run$/);
+  assert.ok($("#approval-ask-send").hidden);
+  assert.equal(words($("#approval-ask-show")), "Look again");
+
+  // Looked up, it closes at once; typed and not looked up, it asks first.
+  await fire($("#approval-ask-cancel"), "click");
+  assert.ok(!$("#approval-ask-dialog").open && !$("#confirm-dialog").open);
+  assert.equal(document.activeElement, askOpener());
+  await fire(askOpener(), "click");
+  assert.equal($("#approval-ask-links").value, "");
+  await type("approval-ask-links", LINK);
+  await fire($("#approval-ask-cancel"), "click");
+  assert.equal((await confirmed(true)).title, "Discard your changes?");
+
+  // Who can't change the messages here can't ask either.
+  answers.set("GET /api/approval-messages", list([repository(WEB)], { can_change: false, why_not: "Not here." }));
+  await sandbox.loadApprovalMessages();
+  assert.ok(askOpener().closest("[hidden]"));
+}
+
+async function askEndsCases() {
+  await show(repository(WEB));
+  answers.set(ASK, asked());
+  await askOpened();
+  assert.deepEqual(sent(CONFIRM), []);
+
+  // Changed since: nothing was sent, the new message shows, and Send sends that one.
+  answers.set(CONFIRM, { state: "changed", text: "Nothing was sent: it changed.", preview: asked({ id: "p2", text: "Another message" }) });
+  await askSend();
+  assert.equal(askSaid(), "Nothing was sent: it changed.");
+  assert.match($("#approval-ask-said").className, /warn-text/);
+  assert.equal($("#approval-ask-parts").querySelector(".message-preview").textContent, "Another message");
+  assert.equal(document.activeElement, $("#approval-ask-shown-h"), "Enter again doesn't send it");
+
+  // Sent once, however often it is pressed.
+  const sending = later();
+  answers.set(CONFIRM, sending.answer);
+  await askSend();
+  assert.equal(words($("#approval-ask-send")), "Sending…");
+  assert.ok($("#approval-ask-links").readOnly);
+  await askSend();
+  assert.deepEqual(sent(CONFIRM).map((r) => r.body), [{ id: "p1" }, { id: "p2" }]);
+  const reads = sent("GET /api/approval-messages").length;
+  sending.give({ state: "sent", text: "Sent: asked Ana.", link: "https://teams.microsoft.com/l/message/1" });
+  await tick();
+  assert.equal(askSaid(), "Sent: asked Ana. Open in Teams");
+  assert.doesNotMatch($("#approval-ask-said").className, /warn-text/);
+  assert.ok($("#approval-ask-send").hidden && $("#approval-ask-show").hidden && !$("#approval-ask-links").readOnly);
+  assert.equal(words($("#approval-ask-cancel")), "Close");
+  assert.equal(document.activeElement, $("#approval-ask-cancel"));
+  assert.equal(sent("GET /api/approval-messages").length, reads + 1, "the last messages are read again");
+
+  // It may have been sent, as the agent says or as no answer says how it ended: no second send is
+  // offered.
+  const unknown = "It isn't known whether the message was sent: look in Payments/Releases before you ask again.";
+  for (const [answer, says] of [
+    [{ state: "may-have-been-sent", text: "May have been sent: look first." }, "May have been sent: look first."],
+    [refuse("No answer came.", { unanswered: true }), `No answer came. ${unknown}`],
+    [refuse("a task failed", { status: 500 }), `a task failed. ${unknown}`],
+    [{}, `Proofkin's answer was cut short. ${unknown}`],
+  ]) {
+    await type("approval-ask-links", LINK);
+    assert.equal(words($("#approval-ask-cancel")), "Cancel");
+    await askShow();
+    answers.set(CONFIRM, answer);
+    await askSend();
+    assert.equal(askSaid(), says);
+    assert.match($("#approval-ask-said").className, /warn-text/);
+    assert.ok($("#approval-ask-send").hidden && $("#approval-ask-show").hidden);
+  }
+
+  // Nothing was sent: why, and Look again.
+  await type("approval-ask-links", LINK);
+  await askShow();
+  answers.set(CONFIRM, { state: "cant-send", text: "Can't send: no channel." });
+  await askSend();
+  assert.equal(askSaid(), "Can't send: no channel.");
+  assert.equal(document.activeElement, $("#approval-ask-show"));
+  assert.equal(words($("#approval-ask-show")), "Look again");
+  await askShow();
+  answers.set(CONFIRM, refuse("nothing was sent: ask again"));
+  await askSend();
+  assert.equal(askError(), "nothing was sent: ask again");
+  assert.ok($("#approval-ask-send").hidden && !$("#approval-ask-show").hidden);
+
+  // None of them can be asked for any more: why, and no Send.
+  await askShow();
+  const none = asked({ id: null, html: null, text: null, pulls: [], not_ready: [notReady] });
+  answers.set(CONFIRM, { state: "changed", text: "Nothing was sent: none is left.", preview: none });
+  await askSend();
+  assert.equal(askSaid(), "Nothing was sent: none is left.");
+  assert.equal(askError(), "");
+  assert.equal(words($("#approval-ask-shown-h")), "Nothing to send yet");
+  assert.match(words($("#approval-ask-parts")), /Not ready #8 its <b>checks<\/b> still run$/);
+  assert.ok($("#approval-ask-send").hidden);
+  assert.equal(words($("#approval-ask-show")), "Look again");
+
+  // Closed while it sends, a toast says how it ended.
+  await askShow();
+  const last = later();
+  answers.set(CONFIRM, last.answer);
+  await askSend();
+  $("#approval-ask-dialog").close();
+  last.give({ state: "sent", text: "Sent late." });
+  await tick();
+  assert.equal(toasts.at(-1).text, "Sent late.");
+}
+
+async function askMenuCases() {
+  installPopovers();
+  run(fs.readFileSync(path.join(ui, "menu.js"), "utf8"), "menu.js");
+  sandbox.requestAnimationFrame = () => {};
+  Object.assign(sandbox, { innerWidth: 1000, innerHeight: 800 });
+  const page = document.createElement("div");
+  document.body.append(page);
+  const step = (more = {}) => ({ id: 70, plan: 3, pull_request: true, status: "running", pull: { number: 7, url: LINK }, ...more });
+  for (const other of [{ status: "done" }, { for_peer: "ann" }, { pull_request: false }, { plan: null }, { pull: null },
+    { pull: { number: 7, url: "http://github.com/acme/web/pull/7" } }]) {
+    assert.equal(sandbox.approvalAskMenu(step(other)), null);
+  }
+  assert.ok(sandbox.approvalAskMenu(step({ status: "failed" })), "its pull request may still be open");
+  // A worker reports the address: only the pull request's own page is filled in.
+  const reported = { number: 7, url: `${LINK}/files https://github.com/acme/web/pull/8` };
+  assert.equal(sandbox.approvalPullNamed(step({ pull: reported })).url, LINK);
+
+  page.append(sandbox.approvalAskMenu(step()));
+  const more = $("#step-more-70");
+  assert.equal(words(more), "More…");
+  assert.equal(more.getAttribute("aria-label"), "More… for pull request #7");
+  $("#step-more-70-menu").showPopover();
+  const item = page.querySelector(".menu-item");
+  assert.match(words(item), /^Ask for approval… .*You see the message first\.$/);
+  await show(repository(WEB));
+  requests.length = 0;
+  answers.set(ASK, asked());
+  await fire(item, "click");
+  await tick();
+  assert.equal($("#approval-ask-links").value, LINK);
+  assert.deepEqual(sent().map((r) => [r.at, r.body]), [[ASK, { links: [LINK] }]], "looked up, and not sent");
+  assert.equal(document.activeElement, $("#approval-ask-shown-h"));
+  await fire($("#approval-ask-cancel"), "click");
+  assert.ok(!$("#approval-ask-dialog").open);
+  assert.equal(document.activeElement, more);
+}
+
 const CASES = {
+  ask: askCases, "ask-ends": askEndsCases, "ask-menu": askMenuCases,
   rows: rowsCases, dialog: dialogCases, confirms: confirmsCases, history: historyCases, live: liveCases,
   "test-message": testMessageCases, "channel-check": channelCheckCases, card: cardCases,
 };

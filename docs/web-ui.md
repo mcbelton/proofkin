@@ -508,9 +508,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - **Ask code owners for approval**, at `#settings/merging/approval-messages`: for each
   repository, whether a Teams channel gets [messages to code owners](work-iq.md#messages-to-code-owners),
   which channel, where each value comes from, and the last messages, with when one was last sent
-  or why it can't be. A pull request step's card in Tasks says
-  [what became of its message](pull-request-steps.md#the-steps-card). (API:
-  `/api/approval-messages`.)
+  or why it can't be. **Ask for approval…** over the rows
+  [asks for open pull requests you name](work-iq.md#ask-for-approval-of-any-open-pull-request),
+  once you saw the message. A pull request step's card in Tasks says
+  [what became of its message](pull-request-steps.md#the-steps-card), and has **Ask for
+  approval…** in its **More…** menu. (API: `/api/approval-messages`.)
 - **Tracker**: link the repository (and project board) your plan runs are tracked on, by
   default for the repositories on its host that have no tracker of their own (**Repository
   trackers**, beside it, maps a repository to another; see
@@ -2848,7 +2850,8 @@ and of a repository's row, the dialog's title and buttons staying in view, the c
 before messages turn on or mention the whole channel, the warning about a channel people outside
 the organization can read, and setting a repository up with the keyboard alone. They also check
 the line on a pull request step's card that says what became of its message, by state, and its
-**Not this one** with the keyboard alone. The step, the repositories, the teams and what Work IQ
+**Not this one** with the keyboard alone, and **Ask for approval…**, from Settings and from that
+card's menu, in each state of its dialog. The step, the repositories, the teams and what Work IQ
 answers come from routes of the check's own
 ([e2e/ux/approval-messages.mjs](../e2e/ux/approval-messages.mjs)), so nothing is posted or
 mailed.

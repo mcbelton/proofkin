@@ -1078,8 +1078,8 @@ and so is the Lead pane's **About**. So is **New from an idea**
 buttons stay at the bottom while only its section cards scroll. A repository's **Inbox
 settings** ([docs/inbox.md](inbox.md#a-repositorys-inbox-settings)) pins its title and its
 footer the same way, so **Save changes** stays in view at 1366 × 768 and on a phone while only
-its fields scroll. **Ask code owners for approval**'s dialog
-([docs/work-iq.md](work-iq.md#messages-to-code-owners)) does the same. The Inbox's handler
+its fields scroll. **Ask code owners for approval**'s dialog and its **Ask for approval…**
+([docs/work-iq.md](work-iq.md#messages-to-code-owners)) do the same. The Inbox's handler
 dialog ([docs/inbox.md](inbox.md#handlers)) keeps its
 title, one-line intro and buttons in view the same way, and says what is wrong under each field.
 So does the digital worker dialog, **New worker** and **Edit…**

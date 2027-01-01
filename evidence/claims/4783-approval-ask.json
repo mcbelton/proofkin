@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-ASK-4783",
+      "area": "integrations",
+      "claim": "The owner can ask for the approval of open pull requests by their links, also of ones no plan opened, from a fork too, and while the repository's messages to code owners are off. The boss reads them itself where its account can, at the commit each is at now, and shows the exact message, its channel and the people it names, without sending or logging anything. A title with a link, a mention or markup, as anyone can write on one from a fork, arrives as text. Confirming that preview posts exactly the HTML it showed, once, also when it is confirmed twice at the same time; one shown over an hour ago isn't sent. When a pull request has another head or text, is approved or merged, was asked for meanwhile, or the mention of the whole channel was changed by then, nothing is posted and the message is shown as it is now, or that none of its pull requests can be asked for any more. On the fake GitHub, asking and confirming only read the pull request, and so does the boss's look on the fake Azure Repos. Tested with the Work IQ, GitHub and Azure Repos fakes only.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::ask::what_the_owner_was_shown_is_posted_once_and_only_when_confirmed",
+        "lib::plan::pull_requests::approval_tests::ask::a_pull_request_that_changed_since_it_was_shown_is_shown_again_instead_of_sent",
+        "lib::plan::pull_requests::approval_tests::ask::an_earlier_message_for_the_same_pull_request_is_named_before_asking_again",
+        "lib::plan::pull_requests::approval_tests::ask::a_message_shown_over_an_hour_ago_isnt_sent",
+        "lib::azure_repos::the_boss_looks_itself_at_an_azure_pull_request_before_a_message_asks_for_it",
+        "pull_reviews::the_owner_asks_for_a_pull_request_no_plan_opened_and_github_is_only_read",
+        "pull_reviews::the_owner_is_told_what_a_pull_request_still_needs_and_nothing_is_sent"
+      ]
+    },
+    {
+      "id": "APPROVAL-ASK-REFUSALS-4783",
+      "area": "integrations",
+      "claim": "A message the owner asks for leaves out each pull request that isn't ready and says why: an open review comment, a required check that failed, one that is merged or closed, a draft or one with conflicts on Azure Repos, one the boss can't read and no step reports, and one the owner left out with Not this one. When none is ready there is no message to confirm. A link that isn't a pull request's page, links of two repositories, more than 10 pull requests, a repository without a channel and a profile without a Work IQ account are refused in words that say what to change. A link on another host is another repository's: without a channel of its own, nothing of it is read. Only the owner in a page at this machine asks or confirms: a request without the page's access token, a page opened through another address and a digital worker are refused.",
+      "tests": [
+        "lib::pulls::retry::a_pull_requests_link_is_read_from_any_of_its_pages_and_nothing_else_is",
+        "lib::plan::pull_requests::approval_tests::ask::pull_requests_that_arent_ready_are_left_out_and_say_why",
+        "lib::plan::pull_requests::approval_tests::ask::what_cant_be_asked_for_is_refused_saying_what_to_change",
+        "lib::azure_repos::the_boss_looks_itself_at_an_azure_pull_request_before_a_message_asks_for_it",
+        "pull_reviews::the_owner_asks_for_a_pull_request_no_plan_opened_and_github_is_only_read",
+        "pull_reviews::the_owner_is_told_what_a_pull_request_still_needs_and_nothing_is_sent",
+        "ui::ask_for_approval_answers_the_owners_page_with_the_field_to_correct_or_the_preview",
+        "ui::messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_this_machine"
+      ]
+    },
+    {
+      "id": "APPROVAL-ASK-SAME-RECORD-4783",
+      "area": "integrations",
+      "claim": "Messages the owner asks for are in the same log as those of pull request steps. An earlier one for the same pull request that was posted, or may have been, is named before another goes; one for a pull request that isn't ready any more doesn't keep the others from being asked for. They count toward the repository's 20 messages a day, which stops them too, also one shown before the last of the day went. One that Work IQ never answered is told as maybe sent, and neither confirming again nor the boss's own messages, once they are on, send it again at that head; one that certainly wasn't posted says that it isn't tried again. When the log can't be written, the owner is told whether nothing was sent or the message may have been.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::ask::an_earlier_message_for_the_same_pull_request_is_named_before_asking_again",
+        "lib::plan::pull_requests::approval_tests::ask::one_asked_for_before_that_isnt_ready_now_doesnt_stop_the_others",
+        "lib::plan::pull_requests::approval_tests::ask::the_daily_limit_holds_for_the_owners_messages_too",
+        "lib::plan::pull_requests::approval_tests::ask::a_message_that_may_have_been_sent_isnt_sent_again",
+        "lib::approval_messages::outbox::the_owners_message_says_whether_it_was_sent_when_the_log_cant_be_written"
+      ]
+    }
+  ]
+}

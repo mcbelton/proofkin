@@ -76,6 +76,7 @@ account, `proofkin auth logout workiq --profile me` removes it. What each connec
 | A live check that Proofkin's writes work, on your own mail, Teams chat and status message only | `proofkin workiq check-writes --account <you> --mail --chat <id> --status` | [Testing](#testing) |
 | A check that Proofkin can post in a Teams channel you choose | **Check a channel…** on the Work IQ card, or `proofkin workiq check-writes --account <you> --channel "<team>/<channel>"` | [Checking a Teams channel](#checking-a-teams-channel) |
 | The Teams channel for messages that ask a repository's code owners for approval, sent by a pull request step | `proofkin repo notify on --repo R --channel "<team>/<channel>"` | [Messages to code owners](#messages-to-code-owners) |
+| Asking code owners to approve open pull requests you name, also ones Proofkin didn't open, once you confirm the text | `proofkin repo notify ask URL --send`, or **Ask for approval…** | [Ask for approval](#ask-for-approval-of-any-open-pull-request) |
 
 What keeps your work data yours (who gets what, and the checks on every send) is in
 [4. Data boundary](#4-data-boundary).
@@ -1417,6 +1418,9 @@ proofkin repo notify reset mention-channel --repo shop --profile me
 proofkin repo notify off --project store --profile me    # each of the project's repositories
 ```
 
+`proofkin repo notify ask` instead [asks for pull requests you
+name](#ask-for-approval-of-any-open-pull-request).
+
 - **What asks first.** `on` shows where and as whom messages are posted, what they say and who
   sees them, warns when people outside your organization can read the channel, or may, and saves
   only once you type `yes`. While messages are on, `set` asks the same before they go to another
@@ -1473,6 +1477,8 @@ The page uses these requests:
 | `POST /api/approval-messages/test` | Mails the made-up message to you only, with these values, without saving them. |
 | `GET /api/approval-messages/pull?repo=HOST/SLUG&number=N` | Says what became of the message for one pull request: its `state` (`none`, `waiting`, `sending`, `sent`, `cant-send`, `may-have-been-sent`, `left-out` or `unreported`, when its worker's release doesn't report it) and that in words (`text`), and what is known of `at_ms`, `to`, `people`, `link`, `why` and `fix`. |
 | `POST /api/approval-messages/leave-out` | Leaves the pull request `{"repo", "number"}` out of every later message, and answers its new state. Only the owner at this machine may. |
+| `POST /api/approval-messages/ask` | Shows the message that would ask for the pull requests in `links` ([below](#ask-for-approval-of-any-open-pull-request)), without sending it. Only the owner at this machine may. |
+| `POST /api/approval-messages/ask/confirm` | Sends exactly the message that the preview `{"id"}` showed, once. Only the owner at this machine may. |
 | `GET /api/approval-messages/teams` | Lists the teams your account is a member of. |
 | `GET /api/approval-messages/teams/{id}/channels` | Lists that team's channels. |
 | `GET /api/approval-messages/connections` | Lists the repositories your folders, digital workers and connected peers have, for `proofkin repo notify`. |
@@ -1532,12 +1538,84 @@ went.
   message was posted, it may have been: the card says so, and to look in the channel before asking
   again, and the boss doesn't post it again by itself.
 
-Only you can change these settings, leave a pull request out or send a test, with the command or
-in a page open at this machine, where you can also list your teams: a page opened through another
-address and a digital worker get 403. No peer request or MCP tool of Proofkin's leads to them, the
-only plan option is `tell=off`, which can only stop a message, a file in a
-repository is never read for them, and a model's step doesn't have the page's access token.
-Changes are kept in the [settings history](web-ui.md#settings-history).
+Only you can change these settings, leave a pull request out, send a test or
+[ask for an approval](#ask-for-approval-of-any-open-pull-request), with the command or in a page
+open at this machine, where you can also list your teams: a page opened through another address
+and a digital worker get 403. No peer request or MCP tool of Proofkin's leads to them, the only
+plan option is `tell=off`, which can only stop a message, a file in a repository is never read for
+them, and a model's step doesn't have the page's access token. Changes are kept in the
+[settings history](web-ui.md#settings-history).
+
+#### Ask for approval of any open pull request
+
+You can also ask for the approval of up to 10 open pull requests of one repository that you name,
+also ones that Proofkin didn't open, such as one from a fork, and also while the repository's own
+messages are off. The repository needs a channel in its settings. **Ask for approval…** is in two
+places:
+
+- in **Settings › Merging › Ask code owners for approval**, where you type or paste the links, one
+  on each line;
+- in the **More…** menu of a pull request step's card, until the step is done. It fills in that
+  pull request's link and looks it up at once.
+
+**Show the message** looks the pull requests up and sends nothing. The dialog then shows where the
+message goes and as whom, what to know of the channel, the pull requests that aren't ready and why,
+earlier messages for the same ones, whom it asks, and the exact text. **Send the message** sends
+just that, once. If anything in it changed by then, nothing is sent: the dialog shows the message
+as it is now, and you press **Send the message** again. When it *may* have been sent, as no answer
+came, look in the channel first: the dialog doesn't offer to send it again.
+
+`proofkin repo notify ask` does the same on the command line:
+
+```powershell
+proofkin repo notify ask https://github.com/acme/shop/pull/7 --profile me         # only shows it
+proofkin repo notify ask https://github.com/acme/shop/pull/7 --send --profile me  # asks, then sends
+```
+
+- **What it shows.** Which of the pull requests aren't ready and why, the channel, the people the
+  message asks, its exact text, earlier messages for them, and any warnings. Without `--send`,
+  that is all.
+- **With `--send`** it shows the same, asks you to type `yes`, and posts exactly that. When
+  something changed while you read it, it posts nothing and shows the message as it is now: run it
+  again to send that one.
+- **Through your running agent.** While the profile runs with `--ui`, that agent reads and posts,
+  as it also knows your peers' repositories. Otherwise the command does it itself. When the agent
+  was asked to send and its answer is lost, the command says that the message may have been sent:
+  look in the channel before asking again.
+- **JSON and exit code.** `--json` prints what the API answers below: the preview or, once you
+  agreed, how it ended. The question goes to stderr. The exit code is 1 when none of the pull
+  requests is ready, when the message wasn't sent or may not have been, and when the command is
+  refused.
+- **Who may.** `--send` needs a terminal and is refused in a model's step, its checks included,
+  and for a digital worker. A model's step may only show the message.
+
+The dialog and the command use the API. `POST /api/approval-messages/ask` takes
+`{"links": [...]}`, the addresses of the pull requests. The boss reads each one as it does before
+a pull request step's message ([what must be missing
+alone](pull-request-steps.md#when-a-message-is-sent)), and posts nothing. It answers:
+
+- `html` and `text`, the exact message, and `to`, `posts_as` and `mentions_channel`: where and as
+  whom it would be posted. The channel is the one in the repository's settings; without one, the
+  `error` says to choose one, and nothing is read.
+- `pulls`, those it asks for, each with the `people` it names, and `not_ready`, those it leaves
+  out, each with `why`: a required check that didn't pass, an open comment, a draft, one that isn't
+  open, one the boss can't read, or one you left out with **Not this one**.
+- `earlier`, the messages that asked for any of them before and were posted or may have been, and
+  `warnings`, such as that people outside your organization can read the channel.
+- `id`, which names this message for an hour, until it is sent or Proofkin restarts. It is `null`
+  when none of the pull requests is ready, as there is no message then.
+
+`POST /api/approval-messages/ask/confirm` takes `{"id"}`, looks again, and posts exactly what was
+shown, in one call that is never made again. It answers how that ended: `state` (`sent`,
+`cant-send` or `may-have-been-sent`) and `text`. When the message would be another one by then (a
+pull request has a new commit, isn't ready any more or was asked for meanwhile, or the channel or
+the account changed), it posts nothing and answers `"state": "changed"` with a new `preview`.
+
+It is posted as a pull request step's message is, through the same audited client and with the
+same purpose and budget, and a refusal by the tenant's policy is told in the same words. These
+messages are in the same log as the others, count toward the same 20 a day for a repository, and
+keep the boss from asking by itself for the same commit again. One that wasn't posted isn't tried
+again by itself. The pull requests are only read: nothing follows, fixes or merges them.
 
 ## Design notes
 

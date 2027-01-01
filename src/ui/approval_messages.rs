@@ -1,8 +1,8 @@
 //! The web UI's API for the messages that ask code owners for their approval (#4783): each
 //! repository's settings with what limits them, their changes, a preview, a test message to the
 //! owner alone, and the account's teams and channels to choose from; and what a pull request's
-//! card says of its message, with the owner's Not this one. The rules and their words are
-//! [`crate::approval_messages`]'s.
+//! card says of its message, with the owner's Not this one; and the owner's Ask for approval of
+//! pull requests they name. The rules and their words are [`crate::approval_messages`]'s.
 //!
 //! What changes or sends something, or reads the owner's Teams, is only for the owner in a page
 //! open at this machine: a page opened through another address and a digital worker are
@@ -18,11 +18,11 @@ use serde_json::{Value, json};
 
 use super::{ApiError, AppState, Shared, bad_request, internal, is_local_request};
 use crate::approval_messages as messages;
-use crate::approval_messages::NotAgreed;
 use crate::approval_messages::desk::{Desk, Last};
 use crate::approval_messages::settings::{
     ApprovalMessages, Change, Connections, Listed, WorkIq, owners_only,
 };
+use crate::approval_messages::{NotAgreed, ask};
 use crate::inbox::repos::{ChannelRef, Invalid};
 use crate::profile::Profile;
 use crate::repo_account::{AzureRepo, RepoHost, RepoRef};
@@ -33,9 +33,9 @@ use crate::tracker::parse_named_repository;
 use crate::workiq::client::Client;
 use crate::workiq::context::client_for_profile;
 
-const NOT_HERE: &str = "Only the owner at this machine may change messages to code owners, leave a \
-                        pull request out of them or send a test: open Proofkin on the machine it \
-                        runs on.";
+const NOT_HERE: &str = "Only the owner at this machine may change messages to code owners, ask for \
+                        an approval, leave a pull request out of them or send a test: open \
+                        Proofkin on the machine it runs on.";
 
 /// A repository and the values the page has for it: one left out stays as it is saved, and
 /// null is its default.
@@ -271,6 +271,55 @@ pub(super) async fn leave_out(
     let desk = Desk::of(&s.info.profile);
     desk.leave_out(&repo, pull.number).map_err(refused)?;
     desk.card(&repo, pull.number).map(Json).map_err(failed)
+}
+
+/// The pull requests the owner asks for, by their links.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Links {
+    links: Vec<String>,
+}
+
+/// `POST /api/approval-messages/ask {links}`: the message that would ask for the approval of
+/// these open pull requests, and what of them isn't ready (see [`ask::Preview`]). It sends
+/// nothing: [`confirm`] does.
+pub(super) async fn ask(State(s): State<AppState>, req: Request) -> Result<Json<Value>, ApiError> {
+    let (profile, body) = from_the_owner_here::<Links>(&s, req).await?;
+    let preview = ask::preview(&profile, s.agent.peers(), &body.links)
+        .await
+        .map_err(refused)?;
+    Ok(Json(json!(preview)))
+}
+
+/// The preview the owner confirms.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Shown {
+    id: String,
+}
+
+/// `POST /api/approval-messages/ask/confirm {id}`: posts exactly the message that [`ask`] showed
+/// with that `id`, once. Answers how it ended, as a card says it, or `{state: "changed", text,
+/// preview}` when nothing was sent because the message would be another one now.
+pub(super) async fn confirm(
+    State(s): State<AppState>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let (profile, Shown { id }) = from_the_owner_here::<Shown>(&s, req).await?;
+    // Its own task, as in [`test`].
+    let state = s.clone();
+    let sending = tokio::spawn(async move {
+        let confirmed = ask::confirm(&profile, state.agent.peers(), &id).await;
+        let (level, line) = match &confirmed {
+            Ok(confirmed) if confirmed.sent() => ("info", confirmed.line().to_owned()),
+            Ok(confirmed) => ("warn", confirmed.line().to_owned()),
+            Err(error) => ("warn", format!("{error:#}")),
+        };
+        state.system(level, one_line(&format!("Ask for approval: {line}")));
+        confirmed
+    });
+    let confirmed = sending.await.map_err(internal)?.map_err(refused)?;
+    Ok(Json(confirmed.to_json()))
 }
 
 /// A client for the owner's own Work IQ account, only for the owner at this machine.

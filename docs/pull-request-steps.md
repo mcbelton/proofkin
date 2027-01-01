@@ -2141,7 +2141,9 @@ delays the step.
   A message can then go out while that is missing too; the approval it asks for is still needed.
   With `approvers=none` nothing is sent.
 - **Only where you turned it on, and only for a pull request a `pr` step follows.** One that
-  Proofkin didn't open isn't told about.
+  Proofkin didn't open isn't told about, unless you
+  [ask for it yourself](work-iq.md#ask-for-approval-of-any-open-pull-request): you then see the
+  message first, and it goes only once you confirm it.
 - **The boss looks again itself.** Just before a message goes, the boss reads each pull request
   in it with its own account for that host: that it is the one from the step's branch, and that
   still only the approval is missing. The message says what the boss read, not what the step
@@ -2179,7 +2181,7 @@ says what to add.
   listed in its order.
 - **A new head** that needs approval again sends one only once its checks pass, and at most every
   4 hours for a pull request.
-- **At most 20 messages a day for a repository.**
+- **At most 20 messages a day for a repository**, with those you asked for yourself.
 - **An approval, a merge or a close** before the message is sent cancels it. An approval that is
   given and then dismissed or reset is needed anew, at the same head too. One the boss finds at
   an older head doesn't cancel what a newer one needs.
@@ -2253,7 +2255,7 @@ The `pr` step's card has one line about it:
 
 | State | What it says |
 |---|---|
-| Not on | Nothing |
+| Not on | Nothing, but **Ask for approval…** is in the card's menu ([below](#ask-for-approval)) |
 | Waiting to send | "Waiting to send: it asks for approval in Shop/Reviews. It goes out at 10:42 or later.", with **Not this one** |
 | Being sent | "The message is being sent." |
 | Sent | "Sent: asked ana-silva and ben-okafor for approval in Shop/Reviews. (10:42)", with **Open in Teams** |
@@ -2269,3 +2271,28 @@ line is only about the message: the step goes on and finishes as it would withou
 The card says nothing while messages are off. A repository's last 5 messages, and when one was
 last sent, are in its row in Settings; `proofkin repo notify --repo R` lists them too
 ([Work IQ](work-iq.md#messages-to-code-owners)).
+
+### Ask for approval…
+
+You can also ask for an approval yourself, for up to 10 open pull requests of one repository in one
+message: also for ones Proofkin didn't open, for one that was asked for before, and while the
+repository's messages are off. The repository needs a channel
+([settings](#asking-code-owners-for-approval-4783)).
+
+- **Where it is.** In the **More…** menu of a `pr` step's card until the step is done, with its
+  pull request's link filled in; in **Settings › Merging › Ask code owners for approval**; and as
+  `proofkin repo notify ask URL [URL…]`, which sends only with `--send`
+  ([Commands](commands.md#commands)).
+- **It shows the message first.** The boss reads each pull request itself, as it does
+  [before a step's message](#when-a-message-is-sent), and shows the exact text, the channel and the
+  people it names. One that isn't ready is left out, and it says why, such as a failed check or an
+  open comment. What only a step knows isn't looked at: that a fix round runs, or that a peer that
+  approves hasn't had its turn.
+- **It sends exactly that, and only once you confirm.** When the message would be another one by
+  then, as a pull request has a new commit, it sends nothing and shows it as it is now.
+- **It only asks.** Nothing follows, fixes or merges the pull request, or changes anything on it.
+- **Only you, at this machine, can send.** A plan, a model's step, a peer or an MCP tool can't
+  ([Trust](trust.md#asking-code-owners-in-a-teams-channel)).
+
+The dialog, the command and the API are described in
+[Work IQ](work-iq.md#ask-for-approval-of-any-open-pull-request).

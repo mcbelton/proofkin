@@ -1,0 +1,26 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-ASK-CLI-4783",
+      "area": "integrations",
+      "claim": "proofkin repo notify ask shows which of the named pull requests aren't ready and why, the exact message, its channel and the people it asks, and posts nothing without --send. With --send it shows the same, asks the owner, and posts exactly that once they agree: nothing when they decline, and nothing when the pull request changed while they read it, which it then shows. It does so through the profile's running web UI or without one, and its JSON is the web UI's API's. It exits with 1 when no pull request is ready. When the web UI was asked to send and its answer is lost or doesn't say how it ended, the message is told as maybe sent. Tested with the Work IQ and GitHub fakes, and with the owner's answer given by the test: no test types it at a real terminal.",
+      "tests": [
+        "pull_reviews::repo_notify_ask_prints_the_message_and_what_isnt_ready_and_posts_nothing",
+        "pull_reviews::repo_notify_ask_sends_exactly_what_the_owner_saw_once_they_agree",
+        "ui::repo_notify_ask_shows_the_apis_answer_and_sends_only_for_the_owner_at_a_terminal",
+        "lib::ui::running_ui::a_confirmed_message_whose_answer_is_lost_may_have_been_sent",
+        "bin::repo_notify::repo_notify_ask_takes_links_and_send_and_no_setting"
+      ]
+    },
+    {
+      "id": "APPROVAL-ASK-CLI-OWNER-4783",
+      "area": "integrations",
+      "claim": "proofkin repo notify ask --send is refused where Proofkin marks a process as a model's, for a digital worker and without a terminal, as in a check, a repository's hook or an MCP server, before Work IQ is asked anything. A model's shell command that names it, with the mark removed or in a terminal it made, is refused before it runs; without --send, one that only shows the message isn't. These are guards: code that runs as the owner outside a sandbox isn't stopped by them.",
+      "tests": [
+        "ui::repo_notify_ask_shows_the_apis_answer_and_sends_only_for_the_owner_at_a_terminal",
+        "lib::llm::policy::a_models_shell_cant_run_what_only_the_owner_may_about_messages_to_code_owners",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    }
+  ]
+}

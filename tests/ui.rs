@@ -35509,6 +35509,8 @@ async fn the_channel_check_api_posts_what_it_showed_once_and_only_for_the_owner_
 const APPROVAL_MESSAGES: &str = "/api/approval-messages";
 const APPROVAL_MESSAGES_TEST: &str = "/api/approval-messages/test";
 const APPROVAL_MESSAGES_LEAVE_OUT: &str = "/api/approval-messages/leave-out";
+const APPROVAL_MESSAGES_ASK: &str = "/api/approval-messages/ask";
+const APPROVAL_MESSAGES_CONFIRM: &str = "/api/approval-messages/ask/confirm";
 const WEB: &str = "github.com/acme/web";
 
 /// The page of `owner`, signed in to the fake Work IQ, whose folder web takes pull request
@@ -35742,6 +35744,12 @@ async fn messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_thi
             APPROVAL_MESSAGES_LEAVE_OUT,
             json!({ "repo": WEB, "number": 7 }),
         ),
+        (
+            "POST",
+            APPROVAL_MESSAGES_ASK,
+            json!({ "links": ["https://github.com/acme/web/pull/7"] }),
+        ),
+        ("POST", APPROVAL_MESSAGES_CONFIRM, json!({ "id": "any" })),
     ];
     let preview = "/api/approval-messages/preview";
     let card = "/api/approval-messages/pull?repo=github.com/acme/web&number=7";
@@ -35858,6 +35866,54 @@ async fn a_pull_requests_card_gives_its_messages_state_and_takes_not_this_one() 
         json!([{ "number": 7, "url": "https://github.com/acme/web/pull/7" }])
     );
     assert!(!page.asked_work_iq());
+    page.agent.shutdown().await;
+}
+
+/// #4783: Ask for approval answers a page at this machine: the field to correct for a link that
+/// is no pull request's and for a repository without a channel, and what isn't ready of one the
+/// boss can't read, without a message to confirm. An unknown message sends nothing.
+#[tokio::test]
+async fn ask_for_approval_answers_the_owners_page_with_the_field_to_correct_or_the_preview() {
+    let page = ApprovalMessagesPage::new().await;
+    let ask = async |link: &str| {
+        let body = json!({ "links": [link] });
+        page.call("POST", APPROVAL_MESSAGES_ASK, body).await
+    };
+    let pull = "https://github.com/acme/web/pull/7";
+    for (link, field, why) in [
+        (WEB, "links", "isn't a pull request's link"),
+        (pull, "channel", "no Teams channel is set"),
+    ] {
+        let refused = ask(link).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        let refused = refused.json();
+        assert_eq!(refused["field"], field, "{refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(why),
+            "{refused}"
+        );
+    }
+
+    let general = json!({ "channel": teams_channel("Payments", "General") });
+    let set = page.set(general).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let shown = ask(pull).await;
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    let shown = shown.json();
+    assert_eq!(
+        (&shown["id"], &shown["to"], &shown["not_ready"][0]["number"]),
+        (&Value::Null, &json!("Payments/General"), &json!(7)),
+        "{shown}"
+    );
+    let unknown = json!({ "id": "unknown" });
+    let refused = page.call("POST", APPROVAL_MESSAGES_CONFIRM, unknown).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(
+        refused.body.contains("nothing was sent"),
+        "{}",
+        refused.body
+    );
+    assert!(page.writes().is_empty());
     page.agent.shutdown().await;
 }
 
@@ -36733,6 +36789,60 @@ async fn repo_notify_changes_and_tests_nothing_for_a_model_or_a_digital_worker()
     assert!(shown.stdout.contains("Off: nothing is sent"));
     assert_eq!(page.saved(), [None, None]);
     assert!(!page.asked_work_iq());
+    page.agent.shutdown().await;
+}
+
+/// `proofkin repo notify ask` (#4783) shows what the running web UI's API answers, also in a
+/// model's step, and exits with 1 when no pull request is ready. With `--send` it is refused in
+/// a model's step, for a digital worker and without a terminal, before anything is read.
+#[tokio::test]
+async fn repo_notify_ask_shows_the_apis_answer_and_sends_only_for_the_owner_at_a_terminal() {
+    let page = ApprovalMessagesPage::new().await;
+    let home = page.home.path();
+    let mut worker = Profile::open_in(&home.join("profiles"), "helper").unwrap();
+    worker.config.owner = Some("owner".into());
+    worker.config.workiq_from_owner = true;
+    worker.save().unwrap();
+    let pull = "https://github.com/acme/web/pull/7";
+    let send = ["ask", pull, "--send"];
+    repo_notify(home, "owner", true, &send)
+        .await
+        .refused("a model's step can't change messages to code owners");
+    repo_notify(home, "helper", false, &send)
+        .await
+        .refused("is a digital worker of 'owner'");
+    repo_notify(home, "owner", false, &send)
+        .await
+        .refused("nothing was sent: there is no terminal");
+    assert!(!page.asked_work_iq());
+    repo_notify(home, "helper", false, &["ask", pull])
+        .await
+        .refused("is a digital worker of 'owner'");
+    repo_notify(home, "owner", false, &["ask", pull])
+        .await
+        .refused("no Teams channel is set");
+
+    let general = json!({ "channel": teams_channel("Payments", "General") });
+    let set = page.set(general).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let body = json!({ "links": [pull] });
+    let answer = page.call("POST", APPROVAL_MESSAGES_ASK, body).await.json();
+    let why = answer["not_ready"][0]["why"].as_str().unwrap();
+    for model in [false, true] {
+        let shown = repo_notify(home, "owner", model, &["ask", pull, "--json"]).await;
+        assert_eq!(shown.code, Some(1), "{}", shown.stderr);
+        assert_eq!(shown.json(), answer);
+    }
+    let shown = repo_notify(home, "owner", false, &["ask", pull]).await;
+    assert_eq!(shown.code, Some(1), "{}", shown.stderr);
+    let line = format!("  #7 ({pull}): {why}");
+    assert!(shown.stdout.lines().any(|l| l == line), "{}", shown.stdout);
+    assert!(
+        shown.stdout.contains("Nothing was sent: there is no pull"),
+        "{}",
+        shown.stdout
+    );
+    assert!(page.writes().is_empty());
     page.agent.shutdown().await;
 }
 
@@ -52466,6 +52576,31 @@ fn the_workiq_card_checks_a_channel_only_after_showing_what_it_posts() {
 #[test]
 fn approval_messages_card_says_what_became_of_a_pull_requests_message() {
     approval_messages_case("card");
+}
+
+/// Issue #4783: Ask for approval… in Settings looks the links up and shows, as text, what isn't
+/// ready and why, what asked before, whom it asks and the exact message, and sends nothing by
+/// that. A refusal keeps the links, an answer for links changed since is dropped, and who can't
+/// change the messages here isn't offered it.
+#[test]
+fn ask_for_approval_shows_the_message_and_what_isnt_ready_and_sends_nothing() {
+    approval_messages_case("ask");
+}
+
+/// Issue #4783: only Send sends the message shown, once. One that changed shows again instead,
+/// with the focus away from Send; and sent, can't send, may have been sent, no answer, a refusal
+/// and an answer after the dialog closed are each said, with no second send where it is unsure.
+#[test]
+fn ask_for_approval_sends_once_what_was_shown_and_says_how_it_ended() {
+    approval_messages_case("ask-ends");
+}
+
+/// Issue #4783: the card of the boss's own pull request step that isn't done has Ask for
+/// approval… in its More… menu. It looks that pull request up, sends nothing, and gives the
+/// focus back to the menu's button.
+#[test]
+fn a_pull_request_steps_card_asks_for_its_approval_from_its_menu() {
+    approval_messages_case("ask-menu");
 }
 
 /// Runs one part of the cases of the page's busy buttons, incomplete forms, inline Undo and
