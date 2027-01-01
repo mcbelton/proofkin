@@ -1786,6 +1786,10 @@ pub struct ToolReport {
     /// the machine has this one says nothing then. Kept on the machine itself, not sent.
     #[serde(skip)]
     pub no_sandbox: bool,
+    /// The check got no answer of it in the sandbox, whether or not the machine has one. Kept on
+    /// the machine itself, not sent.
+    #[serde(skip)]
+    pub no_answer: bool,
 }
 
 /// `a`, `a and b`, `a, b and c`.

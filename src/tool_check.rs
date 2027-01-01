@@ -215,6 +215,7 @@ fn report(tool: &Tool, judged: Result<String, Why>, outside: Outside) -> ToolRep
         size: outside.brought,
         unchecked: no_sandbox || outside.found && no_answer,
         no_sandbox,
+        no_answer,
         help: why.as_ref().map(|why| why.help(tool).to_owned()),
         why: why.map(|why| why.text()),
         ..ToolReport::default()
@@ -492,6 +493,7 @@ mod tests {
             Some("a model's shell didn't start")
         );
         assert!(no_shell.help.unwrap().contains("proofkin doctor"));
+        assert!(no_shell.no_answer && !no_shell.no_sandbox);
         assert!(!refuses_work(Why::no_shell(&error()), true));
         assert!(refuses_work(Why::no_shell(&error()), false));
     }

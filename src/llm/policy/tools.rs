@@ -621,7 +621,7 @@ fn node_behind(script: &Path) -> Option<PathBuf> {
 const MAX_ANSWER: u64 = 64 * 1024;
 
 /// What `program` prints with `args`, if it succeeds. None when it hasn't ended within `limit`
-/// with its output closed, which a process it started may hold open: all of them end then.
+/// with its output closed, which a process it started may hold open. All of them end either way.
 fn answer(program: &Path, args: &[&str], limit: Duration) -> Option<String> {
     let asked = async {
         let mut command = tokio::process::Command::new(program);
@@ -633,9 +633,8 @@ fn answer(program: &Path, args: &[&str], limit: Duration) -> Option<String> {
         let mut tree = Tree::spawn(&mut command).ok()?;
         let mut out = tree.child().stdout.take()?.take(MAX_ANSWER);
         let mut said = Vec::new();
-        // Before it is waited for: on Unix what it started can be ended only until then.
         out.read_to_end(&mut said).await.ok()?;
-        let ended = tree.child().wait().await.ok()?;
+        let ended = tree.wait().await.ok()?;
         let said = String::from_utf8_lossy(&said).into_owned();
         ended.success().then_some(said)
     };
@@ -1059,6 +1058,24 @@ pub(crate) mod tests {
         let said = answer(&program, &["--version"], Duration::from_secs(1));
         assert_eq!(said, None);
         std::thread::sleep(Duration::from_secs(7));
+        assert!(!dir.path().join("late").exists(), "what it started ran on");
+    }
+
+    /// As that script may with an updater whose output goes elsewhere. On Windows the job ends it.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_program_that_said_its_version_left_running_ends_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("node");
+        let starts = "#!/bin/sh\necho v22.1.0\n\
+                      (sleep 3; echo late >\"${0%/*}/late\") >/dev/null 2>&1 &\n";
+        std::fs::write(&program, starts).unwrap();
+        let runs = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&program, runs).unwrap();
+        let said = answer(&program, &["--version"], VERSION_LIMIT);
+        assert_eq!(said.as_deref().map(str::trim), Some("v22.1.0"));
+        std::thread::sleep(Duration::from_secs(6));
         assert!(!dir.path().join("late").exists(), "what it started ran on");
     }
 

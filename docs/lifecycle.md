@@ -976,7 +976,8 @@ and the model is told so. Linux and macOS don't change.
   that will do serves until the new one is there: its row stays **OK** and says that a newer
   version is being brought, or why it couldn't be. A download that failed for a reason that may
   pass, such as no network, is tried again while the worker runs, at most an hour apart. So is
-  one for which the disk was full or the folder couldn't be written, once an hour.
+  one for which the disk was full or the folder couldn't be written, once an hour. If another
+  agent of the machine brought it meanwhile, that try finds it there and the failure goes.
 - **Each start checks the tools from the inside.** The worker asks each tool for its version
   in the model's sandbox and tells its boss the result, a line a tool: `OK`, or `MISS` with why
   and what helps. `proofkin doctor` shows the same lines

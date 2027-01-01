@@ -50,26 +50,29 @@ async fn keep(
 ) {
     let start = Instant::now();
     // The tools still to bring: when each is tried, and how long it waits if that fails.
-    let mut due: Vec<_> = machine.tools().map(|tool| (tool, start, first)).collect();
+    // And whether it failed before.
+    let mut due: Vec<_> = (machine.tools())
+        .map(|tool| (tool, start, first, false))
+        .collect();
     loop {
         let mut left = Vec::new();
-        for (tool, at, wait) in due {
+        for (tool, at, wait, failed) in due {
             if at > Instant::now() {
-                left.push((tool, at, wait));
+                left.push((tool, at, wait, failed));
                 continue;
             }
-            match provide_tool(machine, profile, tool, &tell).await {
+            match provide_tool(machine, profile, tool, failed, &tell).await {
                 Some(Again::Soon) => {
-                    left.push((tool, Instant::now() + wait, longest.min(wait * 2)));
+                    left.push((tool, Instant::now() + wait, longest.min(wait * 2), true));
                 }
-                Some(Again::Seldom) => left.push((tool, Instant::now() + longest, wait)),
+                Some(Again::Seldom) => left.push((tool, Instant::now() + longest, wait, true)),
                 None => {}
             }
         }
         due = left;
         let older_left = remove_older(machine).await;
         let remove = older_left.then(|| Instant::now() + REMOVE_AGAIN);
-        let Some(next) = due.iter().map(|(_, at, _)| *at).chain(remove).min() else {
+        let Some(next) = due.iter().map(|(_, at, ..)| *at).chain(remove).min() else {
             return;
         };
         tokio::time::sleep_until(next).await;
@@ -77,12 +80,14 @@ async fn keep(
 }
 
 /// Brings `tool` if `machine` lacks it, unless `profile` has that turned off now, and `tell`s
-/// that it is on its way, then that it is there, not checked yet, or why it couldn't come.
-/// Returns how soon to try again, if that can help.
+/// that it is on its way, then that it is there, not checked yet, or why it couldn't come. One
+/// that `failed` before and is there by now, as when another agent brought it, is told too, so
+/// that it is checked and the failure goes. Returns how soon to try again, if that can help.
 async fn provide_tool(
     machine: &Machine,
     profile: &Profile,
     (tool, brought): (&'static Tool, &'static Brought),
+    failed: bool,
     tell: impl Fn(ToolReport),
 ) -> Option<Again> {
     let line = ToolReport {
@@ -104,10 +109,9 @@ async fn provide_tool(
         eprintln!("{text}");
     }
     match state {
-        State::Here {
-            size, new: true, ..
-        } => {
+        State::Here { found, size, new } if new || failed => {
             tell(ToolReport {
+                version: Some(found.version.map(|number| number.to_string()).join(".")),
                 brought: true,
                 size,
                 ..on_its_way
@@ -129,7 +133,7 @@ async fn provide_tool(
 #[cfg(test)]
 pub(crate) async fn provide(machine: &Machine, profile: &Profile, tell: impl Fn(ToolReport)) {
     for tool in machine.tools() {
-        provide_tool(machine, profile, tool, &tell).await;
+        provide_tool(machine, profile, tool, false, &tell).await;
     }
 }
 
@@ -270,6 +274,34 @@ mod tests {
         assert_eq!([starts, again], [&on_its_way(&NODE, None); 2]);
         assert_eq!(*there, on_its_way(&NODE, Some(4)));
         assert_eq!(fixture.server.asked(), 3, "PowerShell 7 came at the first");
+    }
+
+    /// The next try finds the copy another agent of the machine brought meanwhile: it is told as
+    /// there, which has it checked and clears the failure.
+    #[tokio::test]
+    async fn a_tool_that_failed_and_another_agent_brought_is_told_as_there_at_the_next_try() {
+        let fixture = Fixture::new(false).await;
+        let worker = Worker::new();
+        let machine = Arc::new(fixture.machine(true));
+        let told = RefCell::new(Vec::new());
+        let tell = |tool: ToolReport| {
+            if tool.failed.is_some() {
+                let folder = fixture.fake.bring(&NODE);
+                std::fs::write(folder.join("node.exe"), "node").unwrap();
+            }
+            told.borrow_mut().push(tool);
+        };
+        let waits = [Duration::from_millis(1); 2];
+        keep(&machine, &worker.profile, waits, tell).await;
+        let mut told = told.into_inner();
+        told.retain(|tool| tool.name == NODE.name);
+        let [starts, failed, there] = &told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!(*starts, on_its_way(&NODE, None));
+        assert!(failed.failed.is_some(), "{failed:?}");
+        assert_eq!(*there, on_its_way(&NODE, Some(4)));
+        assert_eq!(fixture.server.asked(), 2, "nothing is downloaded again");
     }
 
     /// A folder that can't be written, as while a virus scanner holds it, is tried again too, but

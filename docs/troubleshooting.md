@@ -632,7 +632,7 @@ one line, and a `MISS` ends with the command or the sentence that helps:
 | `it said its version but failed` | The tool starts but is broken. | Install it again. |
 | `it said its version, but not whether its command succeeded` | The Copilot CLI didn't say how the command ended, so the tool isn't known to work. While the machine has a PowerShell 7 that will do, the worker still takes steps with a shell. | Update the Copilot CLI. |
 | `7.8.0-rc.1 is a preview: it needs a release` | The shell is a preview of PowerShell, which never counts. | The line's command, which installs a release for all users. |
-| `a model's shell didn't start` | Nothing is known of the tool: the Copilot CLI is missing, failed or took too long. While the machine has a PowerShell 7 that will do, the worker still takes steps with a shell. | `proofkin doctor` on that machine, which says why. |
+| `a model's shell didn't start` | Nothing is known of the tool: the Copilot CLI is missing, failed or took too long. While the machine has a PowerShell 7 that will do, or when an earlier check found no sandbox, the worker still takes steps with a shell. It checks again after 5 minutes, then ever later, up to an hour. | `proofkin doctor` on that machine, which says why. |
 | `its command didn't run in the sandbox` | Nothing is known of the tool: the sandbox is what to mend. While the machine has a PowerShell 7 that will do, the worker still takes steps with a shell. | On Linux install Bubblewrap; elsewhere update the Copilot CLI. |
 | `the sandbox of a model's shell doesn't start` | The machine has no sandbox the Copilot CLI supports, so nothing is known of the tool. The worker takes such steps with or without a PowerShell 7, and they run without the shell tool. | The same. |
 

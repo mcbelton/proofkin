@@ -17,9 +17,9 @@ use crate::llm::policy::tools::{POWERSHELL, TOOLS, no_powershell};
 use crate::protocol::ToolReport;
 use crate::tool_check::ToolCheck;
 
-/// How long after a check that didn't find in the sandbox the PowerShell 7 the machine has, or
-/// found no sandbox, it is made again: what kept it from starting, such as a busy machine, may
-/// have passed. It waits twice as long each time, up to the second.
+/// How long after a check that didn't find in the sandbox the PowerShell 7 the machine has, found
+/// no sandbox or got no answer, it is made again: what kept it from starting, such as a busy
+/// machine, may have passed. It waits twice as long each time, up to the second.
 const CHECK_AGAIN: [Duration; 2] = [Duration::from_secs(5 * 60), Duration::from_secs(60 * 60)];
 
 /// What an agent knows of the tools its models' shells need.
@@ -77,11 +77,25 @@ impl KnownTools {
     }
 
     /// Whether the machine has a PowerShell 7 that the last check didn't find in the sandbox, or
-    /// that check found no sandbox, which an update of the Copilot CLI may bring.
+    /// that check got no answer or found no sandbox, which an update of the Copilot CLI may bring.
     fn in_doubt(&self) -> bool {
         let mut checked = self.checked.iter().flatten();
         let has = self.has(POWERSHELL.name);
-        checked.any(|tool| tool.name == POWERSHELL.name && !tool.ok && (has || tool.no_sandbox))
+        let doubt = |tool: &ToolReport| !tool.ok && (has || tool.no_sandbox || tool.no_answer);
+        checked.any(|tool| tool.name == POWERSHELL.name && doubt(tool))
+    }
+
+    /// Takes in what a check found. One that got no answer of any tool doesn't say that the host
+    /// has a sandbox, so an earlier check that found none still holds.
+    fn take_check(&mut self, mut reports: Vec<ToolReport>) {
+        let had_no_sandbox = self.checked.iter().flatten().any(|tool| tool.no_sandbox);
+        if had_no_sandbox && reports.iter().all(|tool| tool.no_answer) {
+            for tool in &mut reports {
+                tool.no_sandbox = true;
+                tool.unchecked = true;
+            }
+        }
+        self.checked = Some(reports);
     }
 }
 
@@ -163,7 +177,7 @@ impl Inner {
         };
         let reports = tools.check().await;
         self.know_tools(|known| {
-            known.checked = Some(reports);
+            known.take_check(reports);
             let seen = |tool: &ToolReport| tool.brought && there.contains(&tool.name);
             known.brought.retain(|tool| !seen(tool));
         });
@@ -352,6 +366,36 @@ pub(crate) mod tests {
         worker.note_brought(there);
         told(&boss, &worker, &[seven, git]).await;
         assert!(!no_shell(&boss, &worker));
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Another agent of the machine may bring what this one couldn't. With an OK PowerShell 7 no
+    /// other check is due, so the word that the tool is there has it made.
+    #[tokio::test]
+    async fn a_tool_that_failed_and_then_is_there_is_checked_and_its_failure_goes() {
+        let seven = powershell(Some("7.7.1"));
+        let none = vec![seven.clone(), line("Node.js", None)];
+        let tools = FakeTools::new(none, vec![seven.clone()]);
+        let (boss, worker) = connected(tools.clone(), tools.probe()).await;
+        let failed = ToolReport {
+            failed: Some("no network".into()),
+            ..line("Node.js", None)
+        };
+        worker.note_brought(failed.clone());
+        told(&boss, &worker, &[seven.clone(), failed]).await;
+
+        let node = ToolReport {
+            brought: true,
+            ..line("Node.js", Some("26.15.1"))
+        };
+        tools.are(vec![seven.clone(), node.clone()], vec![seven.clone()]);
+        worker.note_brought(ToolReport {
+            bringing: true,
+            brought: true,
+            ..line("Node.js", None)
+        });
+        told(&boss, &worker, &[seven, node]).await;
         boss.shutdown().await;
         worker.shutdown().await;
     }
@@ -589,6 +633,59 @@ pub(crate) mod tests {
         assert!(!report[0].ok && report[0].failed.is_some(), "{report:?}");
         assert_eq!(no_powershell(Some(&report)), None);
         assert!(known.in_doubt(), "it is checked again later");
+    }
+
+    /// What checks say of PowerShell 7 on a host without one: that there is no sandbox, and
+    /// nothing, as no shell started.
+    fn no_sandbox_and_no_answer() -> [ToolReport; 2] {
+        let no_answer = ToolReport {
+            no_answer: true,
+            why: Some("a model's shell didn't start".into()),
+            help: Some("run `proofkin doctor` on it: it says why".into()),
+            ..powershell(None)
+        };
+        let no_sandbox = ToolReport {
+            unchecked: true,
+            no_sandbox: true,
+            why: Some("the sandbox of a model's shell doesn't start".into()),
+            ..no_answer.clone()
+        };
+        [no_sandbox, no_answer]
+    }
+
+    /// Checks the tools of a worker on a host without a PowerShell 7 once for each of `checks`:
+    /// whether it refuses a Copilot task with a shell after each. Each leaves another check due.
+    async fn refuses_after(checks: &[&ToolReport]) -> Vec<bool> {
+        use crate::llm::{Access, LlmTask, Provider};
+
+        let mut config = local_peer("worker");
+        config.shell_tools = Some(Arc::new(|| Some(vec![powershell(None)])));
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+        let edit = LlmTask::new(Provider::Copilot, "edit");
+        let mut refuses = Vec::new();
+        for check in checks {
+            let tools = FakeTools::new(vec![(*check).clone()], Vec::new());
+            worker.inner.check_tools(&*tools).await;
+            refuses.push(worker.inner.shell_refusal(&edit, Access::Full).is_some());
+            let in_doubt = worker.inner.slots.lock().unwrap().tools.in_doubt();
+            assert!(in_doubt, "it is checked again after {check:?}");
+        }
+        worker.shutdown().await;
+        refuses
+    }
+
+    #[tokio::test]
+    async fn a_host_without_a_sandbox_still_takes_work_after_checks_that_get_no_answer() {
+        let [no_sandbox, no_answer] = no_sandbox_and_no_answer();
+        let checks = [&no_sandbox, &no_answer, &no_answer, &no_sandbox];
+        assert_eq!(refuses_after(&checks).await, [false; 4]);
+    }
+
+    #[tokio::test]
+    async fn a_first_check_that_gets_no_answer_is_made_again_and_no_sandbox_then_takes_work() {
+        let [no_sandbox, no_answer] = no_sandbox_and_no_answer();
+        let checks = [&no_answer, &no_sandbox];
+        assert_eq!(refuses_after(&checks).await, [true, false]);
     }
 
     /// A worker of another person's tells its boss no more of its tools than that PowerShell 7

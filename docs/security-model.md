@@ -1274,10 +1274,10 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   MSVC discovery) and grants read-only, which lets the shell read and run but never write:
   the linker's own folder and the folders on the `LIB` and `PATH` it runs with that lie in
   Visual Studio (a folder named `Microsoft Visual Studio…`) or Windows Kits, nothing else
-  of that `LIB` and `PATH`; and Node.js's own folder, where the first `node` on `PATH` (its
+  of that `LIB` and `PATH`; and Node.js's own folder, that of the first `node` on `PATH` (its
   link followed, or, for a version manager's `node.cmd`, the one that script says it runs, and no
-  relative folder searched) says it is version 18 or later. A folder that
-  is, holds or lies in a credential folder or file above isn't granted, so those stay denied. On
+  relative folder searched). A folder that is, holds or lies in a credential folder or file above
+  isn't granted, so those stay denied. On
   Linux and macOS, whose sandboxes read system folders anyway, nothing is added.
 - **PowerShell 7 for the shell, read and run only** (Copilot on Windows, issue #4895):
   Windows PowerShell 5.1 takes a program that writes to its error stream under `2>&1` for a
@@ -1301,7 +1301,8 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   takes tasks that only read and those in folders without full access. A check that got no answer
   from the sandbox (the shell didn't start, a command ran beside the sandbox, or it hung) doesn't
   count as no PowerShell 7 while the machine has one that will do. A host without a sandbox gives
-  its models no shell, so it refuses nothing for want of one. A run with a shell is refused too if
+  its models no shell, so it refuses nothing for want of one, also after a later check that got no
+  answer. Such a check is made again while the worker runs. A run with a shell is refused too if
   PowerShell 7 went after its task was taken: before its model starts the first time, the task goes
   back to the boss as refused, which uses no attempt and doesn't count toward the hourly quota.
   Once there is one, and its sandbox starts it, the
