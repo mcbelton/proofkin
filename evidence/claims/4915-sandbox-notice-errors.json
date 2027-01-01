@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "SANDBOX-NOTICE-ERRORS-4915",
+      "area": "sandbox",
+      "claim": "A command's own error keeps its place and its reason beside the Copilot runtime's text. Output right after a text with an unknown end is kept. An error is read after pytest's mark or a log's time, and a denied path also when it is relative or git itself was denied it. What git passes on from a server is no block. The word bind in a URL makes no socket, and a Python bind to a privileged port that is denied permission is no block. A Python network error names the host that its call has, and a proxy that an error names goes before the URL's host (issue #4915).",
+      "tests": [
+        "lib::llm::sandbox_notice::output_right_after_a_text_with_an_unknown_end_is_kept_and_read",
+        "lib::llm::sandbox_notice::an_error_that_pytest_shows_is_read_with_the_call_before_it",
+        "lib::llm::sandbox_notice::a_blocked_relative_path_is_named_but_no_program_that_may_still_run",
+        "lib::llm::sandbox_notice::a_path_that_git_itself_was_denied_is_named_and_one_of_its_servers_is_not",
+        "lib::llm::sandbox_notice::a_network_error_that_git_passes_on_from_a_server_is_no_block_and_names_no_host",
+        "lib::llm::sandbox_notice::an_error_after_a_logs_time_is_read_and_a_searchs_hit_after_one_is_not",
+        "lib::llm::sandbox_notice::a_url_with_the_word_bind_is_no_socket_here",
+        "lib::llm::sandbox_notice::a_python_bind_to_a_privileged_port_is_no_block",
+        "lib::llm::sandbox_notice::a_python_network_error_names_the_host_that_only_its_call_has",
+        "lib::llm::sandbox_notice::a_proxy_that_an_error_names_goes_before_the_host_of_the_url"
+      ]
+    }
+  ]
+}

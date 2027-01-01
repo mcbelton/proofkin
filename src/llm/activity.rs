@@ -320,10 +320,10 @@ impl ActivityReporter {
     }
 
     /// Logs a command of the model's that failed, and why, in its attempt's log, if it keeps
-    /// one.
-    pub(crate) fn log_failed_command(&self, text: &str, failure: Failure) {
+    /// one: `noticed` if the runtime's sandbox text was already taken out of it.
+    pub(crate) fn log_failed_command(&self, text: &str, failure: Failure, noticed: bool) {
         if let Some(log) = &self.log {
-            log.failed_command(text, failure);
+            log.failed_command(text, failure, noticed);
         }
     }
 

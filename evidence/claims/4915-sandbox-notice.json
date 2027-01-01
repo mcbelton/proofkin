@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "SANDBOX-NOTICE-TEXT-4915",
+      "area": "sandbox",
+      "claim": "The text that the Copilot runtime adds to a failed command's output when it guesses that the sandbox blocked it is recognized by its first words where they start a line, whatever follows them, and taken out, to its known last words or else only its first line, with the rest of the output kept, the exit code among it. A command that succeeded, or that prints the words inside a line, is left as it is (issue #4915).",
+      "tests": [
+        "lib::llm::sandbox_notice::the_text_is_found_by_its_first_words_whatever_follows_them",
+        "lib::llm::sandbox_notice::a_command_that_succeeded_or_only_prints_the_words_in_a_line_is_left_as_it_is"
+      ]
+    },
+    {
+      "id": "SANDBOX-NOTICE-REASON-4915",
+      "area": "sandbox",
+      "claim": "What the sandbox blocked is read from the command's own output, in the errors of Windows, Linux and macOS: the network with the host if it is named, a socket on this computer, or a path. A git diff, a failed test that says no more, a refused connection to this computer, a server's access denied answer, a Windows program that can't be replaced as it may still run, source text that a compiler or a failed assertion shows, and an error that names no path give no reason (issue #4915).",
+      "tests": [
+        "lib::llm::sandbox_notice::a_build_script_that_downloads_has_no_network_and_its_model_is_told_to_read_that_error",
+        "lib::llm::sandbox_notice::a_test_that_opens_a_socket_here_was_blocked_and_its_model_is_told_of_run_check",
+        "lib::llm::sandbox_notice::a_git_diff_was_not_blocked_and_its_model_is_told_to_go_on",
+        "lib::llm::sandbox_notice::a_failed_test_that_says_no_more_was_not_blocked_and_its_model_is_told_to_go_on",
+        "lib::llm::sandbox_notice::a_blocked_host_is_named_as_windows_linux_and_macos_say_it",
+        "lib::llm::sandbox_notice::a_blocked_path_is_named_as_windows_linux_and_macos_say_it",
+        "lib::llm::sandbox_notice::a_blocked_socket_here_is_told_as_windows_linux_and_macos_say_it",
+        "lib::llm::sandbox_notice::a_refusal_a_servers_answer_or_an_error_in_doubt_is_no_block"
+      ]
+    },
+    {
+      "id": "SANDBOX-NOTICE-NOTE-4915",
+      "area": "sandbox",
+      "claim": "A Copilot model whose shell runs in the sandbox is told once, at the start of its session, that the runtime adds this text to commands that failed for other reasons too and to read the command's own error first. It is told that a test that needs a socket runs with run_check only where its session has that tool. A session without a shell isn't told, and a resumed one isn't told again (issue #4915).",
+      "tests": [
+        "lib::llm::copilot::renewal::a_session_with_a_shell_is_told_once_what_the_runtimes_sandbox_text_is_worth",
+        "lib::llm::copilot::only_a_task_whose_shell_gets_the_temp_folder_is_told_not_to_delete_it"
+      ]
+    }
+  ]
+}
