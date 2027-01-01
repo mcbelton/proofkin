@@ -606,7 +606,10 @@ review @alice:app verify=test Check the change:
   A task that stops another way (it is cancelled, or its agent stops) also keeps what the
   model changed before its work was committed: it is
   committed to the task's branch as "… (unfinished)", without build and tool caches. Commits
-  the model made by itself are folded into that one.
+  the model made by itself are folded into that one. Finished or not, a task's work goes on
+  its own branch, also when the model switched to another one, which stays where the model left
+  it. A merge, cherry-pick or rebase the model left under way is ended with its files kept as
+  they are, conflict markers included.
 - **Checks while it works**: a step's model (Copilot or Claude) can run the step's checks
   itself while it works, with the `run_check` tool its worker gives it (MCP server
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will
