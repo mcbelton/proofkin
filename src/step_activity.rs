@@ -21,6 +21,8 @@ use std::time::Duration;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::llm::sandbox_notice::{self, Blocked};
+
 /// The most lines an attempt's log keeps: the oldest go first, counted in
 /// [`RoundLog::left_out`].
 pub const MAX_LINES: usize = 200;
@@ -28,6 +30,9 @@ pub const MAX_LINES: usize = 200;
 pub const LATEST: usize = 3;
 /// The most characters a line keeps.
 const MAX_TEXT: usize = 160;
+/// The most characters of them that what the sandbox blocked takes: the rest say which command
+/// failed, and how.
+const MAX_REASON: usize = 100;
 /// The most bytes each text of a [`Failure`] keeps.
 const MAX_FAILURE_TEXT: usize = 4 * 1024;
 /// The most lines of its output a failed command keeps.
@@ -64,6 +69,59 @@ pub enum EventKind {
     Other,
 }
 
+/// The kind of thing the sandbox blocked of a failed command (#4915).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedKind {
+    /// The network.
+    Network,
+    /// A socket on the member's own computer.
+    Socket,
+    /// A file or folder.
+    Path,
+    /// A kind a newer member reports.
+    #[serde(other)]
+    Other,
+}
+
+/// What a failed command's line says was `blocked`, with its kind.
+fn blocked_words(blocked: &Blocked) -> (BlockedKind, String) {
+    match blocked {
+        Blocked::Network(host) => {
+            let host = host.as_ref().map(|host| format!(": couldn't reach {host}"));
+            (
+                BlockedKind::Network,
+                format!("The sandbox has no network{}", host.unwrap_or_default()),
+            )
+        }
+        Blocked::Socket => (
+            BlockedKind::Socket,
+            "The sandbox blocks sockets on this computer".to_owned(),
+        ),
+        Blocked::Path(path) => (
+            BlockedKind::Path,
+            format!("The sandbox blocks this path: {path}"),
+        ),
+    }
+}
+
+/// The line `text` of a failed command with `reason` after it. What doesn't fit is cut from the
+/// command, so that the line still says how it ended.
+fn with_reason(text: &str, reason: &str) -> String {
+    let (text, reason) = (clean(text, MAX_TEXT), clean(reason, MAX_REASON));
+    let over = (text.chars().count() + 2 + reason.chars().count()).saturating_sub(MAX_TEXT);
+    if over == 0 {
+        return format!("{text}. {reason}");
+    }
+    let (command, how) = match text.rfind("`: ") {
+        Some(at) => text.split_at(at),
+        None => (text.as_str(), ""),
+    };
+    let kept = command.chars().count().saturating_sub(over + 1);
+    let command: String = command.chars().take(kept).collect();
+    format!("{command}…{how}. {reason}")
+}
+
 /// Why a command failed (#4447). A line of anything else has none of it, nor has one of an
 /// older member, or one whose newer ones fill [`MAX_FAILURES`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,17 +141,45 @@ pub struct Failure {
 }
 
 impl Failure {
-    /// It redacted and within its limits.
-    fn cleaned(self) -> Self {
+    /// It redacted, without the Copilot runtime's sandbox text and within its limits; and what
+    /// the sandbox blocked, if it had that text, or had it before (`noticed`), and says so
+    /// itself. That is read once it is redacted, and before it is cut (#4915).
+    fn cleaned(self, noticed: bool) -> (Self, Option<Blocked>) {
         let exit_code = self.exit_code.filter(|code| *code != 0);
         let error = self.error.filter(|_| exit_code.is_none());
         let output = self.output.filter(|_| exit_code.is_some());
-        Self {
-            command: self.command.and_then(|text| kept_start(&text)),
+        let mut blocked = None;
+        let mut own = |text: String| {
+            let text = readable(&text);
+            match sandbox_notice::recognize(&text, true, exit_code) {
+                Some(found) => {
+                    blocked = found.blocked;
+                    found.output
+                }
+                None => {
+                    if noticed {
+                        blocked = sandbox_notice::blocked(&text, exit_code);
+                    }
+                    text
+                }
+            }
+        };
+        let (error, output) = (error.map(&mut own), output.map(&mut own));
+        let failure = Self {
+            command: self.command.and_then(|text| kept_start(&readable(&text))),
             error: error.and_then(|text| kept_start(&text)),
             exit_code,
             output: output.and_then(|text| kept_end(&text)),
-        }
+        };
+        (failure, blocked)
+    }
+
+    /// Whether it still has the runtime's text, as one that an older release kept can.
+    fn has_notice(&self) -> bool {
+        [&self.error, &self.output]
+            .into_iter()
+            .flatten()
+            .any(|text| sandbox_notice::recognize(text, true, None).is_some())
     }
 
     /// How many bytes its texts take.
@@ -140,18 +226,15 @@ fn readable(text: &str) -> String {
     crate::redact::redact(&text).0
 }
 
-/// The start of `text` that a [`Failure`] keeps, cut only once redacted; none of a blank one.
+/// The start of [`readable`] `text` that a [`Failure`] keeps; none of a blank one.
 fn kept_start(text: &str) -> Option<String> {
-    let text = readable(text);
     let text = text.trim();
     let kept = &text[..text.floor_char_boundary(MAX_FAILURE_TEXT)];
     (!kept.is_empty()).then(|| kept.to_owned())
 }
 
-/// The last lines of output `text` that a [`Failure`] keeps, cut only once redacted; none of a
-/// blank one.
+/// The last lines of [`readable`] output `text` that a [`Failure`] keeps; none of a blank one.
 fn kept_end(text: &str) -> Option<String> {
-    let text = readable(text);
     let text = text.trim_end();
     let lines = text
         .rmatch_indices('\n')
@@ -179,9 +262,26 @@ pub struct LogLine {
     /// another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// What the sandbox blocked, for a failed command whose own output says so where the
+    /// Copilot runtime guessed it: `text` has it in words. It stays when `failure` is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<BlockedKind>,
     /// Why it failed, for a command that did: its fields sit on the line itself.
     #[serde(flatten)]
     pub failure: Failure,
+}
+
+impl LogLine {
+    /// Keeps why its command failed (see [`Failure::cleaned`]), and says what was blocked.
+    fn explain(&mut self, failure: Failure, noticed: bool) {
+        let (failure, blocked) = failure.cleaned(noticed);
+        self.failure = failure;
+        if let Some(blocked) = blocked {
+            let (kind, words) = blocked_words(&blocked);
+            self.blocked = Some(kind);
+            self.text = with_reason(&self.text, &words);
+        }
+    }
 }
 
 /// One attempt's log: of a step, or of a pull request step's round.
@@ -243,10 +343,6 @@ impl RoundLog {
 
     /// Adds a line for an event of `kind` that happened now, ended `ok` if it can fail.
     pub fn push(&mut self, kind: EventKind, ok: Option<bool>, text: &str) {
-        self.add(kind, ok, text, Failure::default());
-    }
-
-    fn add(&mut self, kind: EventKind, ok: Option<bool>, text: &str, failure: Failure) {
         self.lines.push(LogLine {
             at_ms: crate::check_history::now_ms(),
             kind,
@@ -254,8 +350,19 @@ impl RoundLog {
             text: clean(text, MAX_TEXT),
             toolchain: None,
             head: None,
-            failure: failure.cleaned(),
+            blocked: None,
+            failure: Failure::default(),
         });
+        self.trim();
+    }
+
+    /// Adds a line for a command that failed now, and why: `noticed` if the Copilot runtime's
+    /// sandbox text was already taken out of it.
+    fn add_failed(&mut self, text: &str, failure: Failure, noticed: bool) {
+        self.push(EventKind::Command, Some(false), text);
+        if let Some(line) = self.lines.last_mut() {
+            line.explain(failure, noticed);
+        }
         self.trim();
     }
 
@@ -265,7 +372,9 @@ impl RoundLog {
         for line in &mut self.lines {
             let failure = std::mem::take(&mut line.failure);
             if line.kind == EventKind::Command && line.ok == Some(false) {
-                line.failure = failure.cleaned();
+                line.explain(failure, false);
+            } else {
+                line.blocked = None;
             }
         }
         self.trim();
@@ -318,8 +427,44 @@ impl RoundLog {
         self.left_out + self.lines.len() as u64
     }
 
-    /// What it did, in a line: "4 edits, 3 commands (1 failed), 2 checks (all passed),
-    /// committed; 12 earlier lines left out".
+    /// Why its `failed` commands failed, as counts after their number: ": 1 missing permission,
+    /// 2 ordinary failures". A missing permission comes first, as its owner can give it. Empty
+    /// when the sandbox blocked none of them, as in a log without kinds (#4915).
+    fn failed_reasons(&self, failed: usize) -> String {
+        let blocked = |kind: BlockedKind| {
+            let failed = |l: &&LogLine| l.kind == EventKind::Command && l.ok == Some(false);
+            let lines = self.lines.iter().filter(failed);
+            lines.filter(|l| l.blocked == Some(kind)).count()
+        };
+        let mut reasons = vec![
+            (
+                blocked(BlockedKind::Path),
+                "missing permission",
+                "missing permissions",
+            ),
+            (blocked(BlockedKind::Network), "no network", "no network"),
+            (
+                blocked(BlockedKind::Socket),
+                "blocked socket",
+                "blocked sockets",
+            ),
+            (blocked(BlockedKind::Other), "other block", "other blocks"),
+        ];
+        let known: usize = reasons.iter().map(|(n, ..)| n).sum();
+        if known == 0 {
+            return String::new();
+        }
+        reasons.push((failed - known, "ordinary failure", "ordinary failures"));
+        let counts: Vec<String> = reasons
+            .into_iter()
+            .filter(|(n, ..)| *n > 0)
+            .map(|(n, one, many)| format!("{n} {}", if n == 1 { one } else { many }))
+            .collect();
+        format!(": {}", counts.join(", "))
+    }
+
+    /// What it did, in a line: "4 edits, 3 commands (2 failed: 1 missing permission, 1 ordinary
+    /// failure), 2 checks (all passed), committed; 12 earlier lines left out".
     pub fn summary(&self) -> String {
         let count = |kind: EventKind| self.lines.iter().filter(move |l| l.kind == kind);
         let mut parts = Vec::new();
@@ -331,7 +476,11 @@ impl RoundLog {
             let failed = count(kind).filter(|l| l.ok == Some(false)).count();
             let mut part = format!("{n} {}", if n == 1 { one } else { many });
             if failed > 0 && kind != EventKind::Tool {
-                part += &format!(" ({failed} failed)");
+                let reasons = match kind {
+                    EventKind::Command => self.failed_reasons(failed),
+                    _ => String::new(),
+                };
+                part += &format!(" ({failed} failed{reasons})");
             } else if count(kind).any(|l| l.ok == Some(true)) && kind == EventKind::Check {
                 part += if n == 1 { " (passed)" } else { " (all passed)" };
             }
@@ -413,10 +562,10 @@ impl AttemptLog {
         self.0.lock().unwrap().push(kind, ok, text);
     }
 
-    /// Logs that a command failed now, as `text` says, and why (#4447).
-    pub(crate) fn failed_command(&self, text: &str, failure: Failure) {
-        let mut log = self.0.lock().unwrap();
-        log.add(EventKind::Command, Some(false), text, failure);
+    /// Logs that a command failed now, as `text` says, and why (#4447): `noticed` if the Copilot
+    /// runtime's sandbox text was already taken out of it (#4915).
+    pub(crate) fn failed_command(&self, text: &str, failure: Failure, noticed: bool) {
+        self.0.lock().unwrap().add_failed(text, failure, noticed);
     }
 
     /// Logs that the machine slept, for `total` since the attempt's first start (#4360).
@@ -479,7 +628,15 @@ impl ActivityFile {
     pub fn load(runs_dir: &Path, run: &str) -> Option<Self> {
         crate::profile::validate_name(run).ok()?;
         let bytes = std::fs::read(Self::path(runs_dir, run)).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let mut file: Self = serde_json::from_slice(&bytes).ok()?;
+        let rounds = file.steps.values_mut().flat_map(|step| &mut step.rounds);
+        for line in rounds.flat_map(|kept| &mut kept.log.lines) {
+            if line.failure.has_notice() {
+                let failure = std::mem::take(&mut line.failure);
+                line.explain(failure, false);
+            }
+        }
+        Some(file)
     }
 }
 
@@ -820,7 +977,7 @@ mod tests {
 
     fn failed(failure: Failure) -> RoundLog {
         let mut log = RoundLog::new(None, Some(1));
-        log.add(EventKind::Command, Some(false), "ran `x`: failed", failure);
+        log.add_failed("ran `x`: failed", failure, false);
         log
     }
 
@@ -905,7 +1062,7 @@ mod tests {
         let full = || refused("c".repeat(MAX_FAILURE_TEXT), "e".repeat(MAX_FAILURE_TEXT));
         let mut log = RoundLog::new(None, Some(1));
         for _ in 0..6 {
-            log.add(EventKind::Command, Some(false), "ran `x`: failed", full());
+            log.add_failed("ran `x`: failed", full(), false);
         }
         let check = |log: &RoundLog| {
             let sizes: Vec<usize> = log.lines.iter().map(|l| l.failure.size()).collect();
@@ -968,6 +1125,150 @@ mod tests {
         log.lines[0].kind = EventKind::Tool;
         log.cap();
         assert_eq!(log.lines[0].failure, Failure::default());
+    }
+
+    fn told_as_blocked(own: &str) -> String {
+        format!("{own}\n{}: ask your admin.", sandbox_notice::FIRST_WORDS)
+    }
+
+    /// Issue #4915: a line of an older member, or of an older record, that still has the Copilot
+    /// runtime's text shows without it and with the reason, once; its kind stays when what its
+    /// command printed is dropped.
+    #[test]
+    fn an_older_line_with_the_runtimes_text_shows_its_reason_and_keeps_its_kind() {
+        let runs = tempfile::tempdir().unwrap();
+        let mut older = failed(Failure::default());
+        older.lines[0].failure = ran(told_as_blocked("cat: /etc/x: Permission denied"));
+        let check = |line: &LogLine| {
+            assert_eq!(
+                line.text,
+                "ran `x`: failed. The sandbox blocks this path: /etc/x"
+            );
+            assert_eq!(line.blocked, Some(BlockedKind::Path));
+        };
+        let file = ActivityFile {
+            run: "run-1".into(),
+            steps: BTreeMap::from([(
+                "build".into(),
+                StepLog {
+                    rounds: vec![KeptRound {
+                        peer: None,
+                        log: older.clone(),
+                    }],
+                    ..StepLog::default()
+                },
+            )]),
+        };
+        let path = ActivityFile::path(runs.path(), "run-1");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let view = RunActivity::open(runs.path(), "run-1", None).view("build");
+        let mut step = StepLog::default();
+        step.saw(Some("worker"), older);
+        for line in [&view.unwrap().latest[0], &step.rounds[0].log.lines[0]] {
+            check(line);
+            let output = line.failure.output.as_deref();
+            assert_eq!(output, Some("cat: /etc/x: Permission denied"));
+        }
+
+        let mut log = step.rounds.remove(0).log;
+        for _ in 0..5 {
+            let text = || "e".repeat(MAX_FAILURE_TEXT);
+            log.add_failed("ran `y`: failed", refused(text(), text()), false);
+        }
+        log.cap();
+        assert_eq!(log.lines[0].failure, Failure::default());
+        check(&log.lines[0]);
+    }
+
+    /// Issue #4915: a host or path of an output is redacted and cut as the rest of the line, which
+    /// still says how its command ended; a kind a newer member reports reads as another one.
+    #[test]
+    fn a_blocked_path_is_redacted_and_cut_and_a_newer_kind_still_reads() {
+        let secret = format!("ghp_{}", "a1B2".repeat(10));
+        let row = |own: &str, text: &str| {
+            let mut log = RoundLog::new(None, Some(1));
+            log.add_failed(text, ran(told_as_blocked(own)), false);
+            log.lines.remove(0)
+        };
+        let line = row(
+            &format!("cat: /x/{secret}: Permission denied"),
+            "ran `x`: failed",
+        );
+        let kept = serde_json::to_string(&line).unwrap();
+        assert!(!kept.contains("a1B2"), "{kept}");
+        assert!(line.text.contains("this path: /x/[REDACTED"), "{kept}");
+
+        let long = format!("cat: /{}: Permission denied", "é".repeat(300));
+        let text = format!("ran `{}`: failed (exit code 1)", "c".repeat(100));
+        let line = row(&long, &text).text;
+        assert_eq!(line.chars().count(), MAX_TEXT);
+        assert!(
+            line.contains("c…`: failed (exit code 1). The sandbox blocks this path: /é"),
+            "{line}"
+        );
+        assert!(line.ends_with("é…"), "{line}");
+
+        let newer = serde_json::json!({
+            "at_ms": 7, "kind": "command", "ok": false, "text": "ran `x`: failed",
+            "blocked": "clipboard",
+        });
+        let read: LogLine = serde_json::from_value(newer).unwrap();
+        assert_eq!(read.blocked, Some(BlockedKind::Other));
+    }
+
+    /// Issue #4915: an attempt's count of failed commands tells their reasons apart, a missing
+    /// permission first, whatever order they failed in. An older record's line without a kind
+    /// counts as an ordinary failure, and a log with no other failures reads as before.
+    #[test]
+    fn an_attempts_failed_commands_are_counted_by_reason_with_a_missing_permission_first() {
+        let older = || -> LogLine {
+            serde_json::from_value(serde_json::json!({
+                "at_ms": 7, "kind": "command", "ok": false, "text": "ran `x`: failed",
+            }))
+            .unwrap()
+        };
+        let shown = |log: &RoundLog| {
+            let mut step = StepLog::default();
+            step.saw(Some("worker"), log.clone());
+            step.view().rounds.remove(0).summary
+        };
+        let mut log = RoundLog::new(None, Some(1));
+        log.lines.push(older());
+        assert_eq!(shown(&log), "1 command (1 failed)");
+
+        log.push(EventKind::Command, Some(true), "ran `y`: ok");
+        for own in [
+            "error: test failed",
+            "listen EACCES: permission denied 127.0.0.1:8080",
+            "curl: (6) Could not resolve host: example.com",
+            "cat: /etc/x: Permission denied",
+        ] {
+            log.add_failed("ran `x`: failed", ran(told_as_blocked(own)), false);
+        }
+        let kinds: Vec<_> = log.lines.iter().map(|line| line.blocked).collect();
+        assert_eq!(
+            kinds,
+            [
+                None,
+                None,
+                None,
+                Some(BlockedKind::Socket),
+                Some(BlockedKind::Network),
+                Some(BlockedKind::Path),
+            ]
+        );
+        assert_eq!(
+            shown(&log),
+            "6 commands (5 failed: 1 missing permission, 1 no network, 1 blocked socket, \
+             2 ordinary failures)"
+        );
+
+        // A kind that a newer member reports is no ordinary failure.
+        let mut newer = older();
+        newer.blocked = Some(BlockedKind::Other);
+        log.lines = vec![newer];
+        assert_eq!(shown(&log), "1 command (1 failed: 1 other block)");
     }
 
     /// Issue #2783: a log its run couldn't write is written once the same log comes again.

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SANDBOX-NOTICE-COUNTS-4915",
+      "area": "plans",
+      "claim": "The one-line summary of an attempt in a step's Activity counts its failed commands by the kind kept with each: a missing permission (a blocked path) first, then no network, a blocked socket, a kind only a newer member knows, and ordinary failures. Which commands count as failed is as before: a line of an older record without a kind counts as an ordinary failure, and when all are ordinary the summary says only how many failed (issue #4915).",
+      "tests": [
+        "lib::step_activity::an_attempts_failed_commands_are_counted_by_reason_with_a_missing_permission_first"
+      ]
+    }
+  ]
+}

@@ -3588,6 +3588,15 @@ A request with none of these parameters to the Inbox, the stand-in log or queue,
   older failed line then shows only its text, as a line from an older peer does. The state's
   summaries leave all of this out: the dialog reads it with the task. The whole output stays in
   the session log on the peer's machine, and the dialog doesn't read it.
+  Where the Copilot runtime guessed that its sandbox blocked the command, its text is left out
+  ([#4915](https://github.com/mcbelton/proofkin/issues/4915)). If the command's own output
+  says what was blocked, the line does too: *The sandbox has no network: couldn't reach
+  example.com*, *The sandbox blocks sockets on this computer*, or *The sandbox blocks this
+  path:* and the path. Otherwise it says only that the command failed.
+  Each attempt's one-line summary in the dialog counts its failed commands by these reasons, a
+  missing permission (a blocked path) first: *6 commands (5 failed: 1 missing permission, 1 no
+  network, 1 blocked socket, 2 ordinary failures)*. A failed line without a reason, as an older
+  record's, counts as an ordinary failure. If all are ordinary, it says only how many failed.
 - **`counts.needs_you` counts what needs you, Inbox requests included.** The Tasks pane's
   head shows it while the pane is collapsed. Inbox change events carry the new Inbox count
   so the page doesn't have to read the list. A request waiting for both an answer and an

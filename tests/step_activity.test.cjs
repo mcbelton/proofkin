@@ -406,6 +406,20 @@ async function failedCommandCases() {
   assert.deepEqual(texts(only({ exit_code: 1 }).querySelectorAll("p")), ["Exit code 1"]);
   assert.deepEqual(texts(only({ error: "no shell" }).querySelectorAll("p")), ["Error"]);
 
+  // What the sandbox blocked (#4915) is in the row's own words, on the card and in the dialog,
+  // and its output is only the command's: the Copilot runtime's text is in neither.
+  const unreached = line(1, "ran `curl x`: failed (exit code 6). The sandbox has no network: couldn't reach example.com", {
+    ok: false, command: "curl x", exit_code: 6, blocked: "network",
+    output: "curl: (6) Could not resolve host: example.com",
+  });
+  const activity = { latest: [unreached], rounds: [] };
+  const onCard = sandbox.taskNode(step({ status: "running", card: { activity } })).querySelector(".step-log-latest");
+  assert.equal(onCard.querySelector(".activity-text").textContent, unreached.text);
+  const inDialog = sandbox.activityRoundNode({ attempt: 1, lines: [unreached] }, true);
+  assert.equal(inDialog.querySelector(".activity-line summary").textContent, unreached.text);
+  assert.deepEqual(texts(inDialog.querySelectorAll("pre")), [unreached.command, unreached.output]);
+  for (const node of [onCard, inDialog]) assert.doesNotMatch(node.textContent, /sandbox is active/);
+
   // The keyboard opens and closes it.
   await press(fold(3000).querySelector("summary"), "Enter");
   assert.ok(fold(3000).open);

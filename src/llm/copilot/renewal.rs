@@ -395,7 +395,9 @@ mod tests {
     use crate::llm::copilot::fake_cli::{FAILS_AT_LENGTH, FakeCli, GitHub, HOLDS, SEES, SEES_TOO};
     use crate::llm::policy::tools::FoundTool;
     use crate::llm::policy::{PRIVATE_OUTPUTS, temp_folder};
+    use crate::llm::sandbox_notice::FIRST_WORDS;
     use crate::llm::{Access, Executor};
+    use crate::mcp::McpServer;
 
     const HOST: &str = "github.com";
     const LOGIN: &str = "octo";
@@ -763,6 +765,43 @@ mod tests {
         assert_eq!(ran.unwrap(), "done");
         assert_eq!(agent.github.opened(&agent.token()), ["session.create"]);
         assert_eq!(agent.github.asked().len(), 1);
+    }
+
+    /// Issue #4915: once per session, as one that is resumed has it already. Only a session with
+    /// a shell gets it, and only one with the checks' server is told of `run_check`.
+    #[tokio::test]
+    async fn a_session_with_a_shell_is_told_once_what_the_runtimes_sandbox_text_is_worth() {
+        let told = |prompt: &str| prompt.matches(FIRST_WORDS).count();
+        for (access, checks, lost, notes) in [
+            (Access::Full, true, false, [1, 0]),
+            (Access::Full, false, true, [1, 1]),
+            (Access::WorkspaceWrite, true, false, [0, 0]),
+        ] {
+            let agent = Agent::new(Some(HOUR), true).await;
+            let task = LlmTask::new(Provider::Copilot, format!("mend the roof {HOLDS}"));
+            let mut ctx = TaskContext::new(access, agent.folder());
+            if checks {
+                let server = McpServer::remote("http://127.0.0.1:1234/mcp", false);
+                let name = crate::checks_mcp::SERVER.to_owned();
+                ctx.mcp.insert(name, server);
+            }
+            let renew = async {
+                until(|| agent.github.asked().len() == 1).await;
+                if lost {
+                    agent.github.lose_sessions();
+                }
+                agent.expire();
+                agent.github.let_go();
+            };
+            let (ran, ()) = tokio::join!(agent.executor.execute(&task, &ctx), renew);
+            assert_eq!(ran.unwrap().output, "done");
+            let asked = agent.github.asked();
+            let counts: Vec<_> = asked.iter().map(|asked| told(&asked.prompt)).collect();
+            assert_eq!(counts, notes, "{access}");
+            assert_eq!(asked[0].session == asked[1].session, !lost, "{access}");
+            let of_tool = asked[0].prompt.contains("runs with `run_check`");
+            assert_eq!(of_tool, access == Access::Full && checks, "{access}");
+        }
     }
 
     /// Issue #4836: a step's session saves long outputs in the same private folder when it is
