@@ -154,6 +154,7 @@ async function offerCases() {
   assert.ok($("#resume-loading").hidden);
   assert.equal($("#resume-failed").querySelector("legend").textContent, "Step close failed");
   assert.equal($("#resume-queue-step"), null, "one failed step: no step to pick");
+  assert.equal($("#resume-queue-over"), null, "no work of it to start over without");
   const radios = $("#resume-failed").querySelectorAll('input[type="radio"]');
   assert.deepEqual(radios.map((r) => [r.value, r.checked]), [["again", true], ["send_back", false]]);
   assert.equal(document.activeElement, radios[0], "the first choice has the focus");
@@ -199,6 +200,37 @@ async function offerCases() {
   assert.deepEqual($("#resume-failed").querySelectorAll('input[type="radio"]'), []);
   assert.ok($("#resume-queue-time"));
   assert.deepEqual(await queue(), { steps: { close: { how: "again", timeout: "150m" } } });
+
+  // A step with work its timeout cut short (#4837) goes on from it, unless it is to start over.
+  const openKept = async (more = {}) => {
+    plan(retry("offer", { now: true, kept: true, ...more }));
+    await fire(buttons().find((b) => b.textContent === "Try again when the run stops"), "click");
+    return $("#resume-queue-over");
+  };
+  const tick = (input) => {
+    input.checked = true;
+    return fire(input, "change");
+  };
+  const again = { steps: { close: { how: "again", timeout: "150m" } } };
+  let over = await openKept();
+  assert.equal(over.checked, false);
+  assert.ok(over.getAttribute("aria-label").startsWith(over.closest("label").textContent));
+  assert.match($(`#${over.getAttribute("aria-describedby")}`).textContent, /^Otherwise it goes on from the work/);
+  assert.deepEqual(await queue(), again);
+  for (const more of [{}, { send_back: undefined }]) {
+    await tick(await openKept(more));
+    assert.deepEqual(await queue(), { ...again, start_over: ["close"] });
+  }
+  // Its work sent back, it does it anew: that choice waits for Run it again.
+  over = await openKept();
+  await tick(over);
+  await tick($("#resume-failed").querySelector('input[value="send_back"]'));
+  assert.ok(over.disabled);
+  assert.deepEqual(await queue(), { steps: { close: { how: "send_back" } } });
+  // Resumed from it, a step whose checks failed since has it still, though it can't be tried
+  // again now.
+  await tick(await openKept({ now: undefined, time_factor: 1, timeout_secs: undefined, send_back: undefined }));
+  assert.deepEqual(await queue(), { steps: { close: { how: "again" } }, start_over: ["close"] });
 
   // The agent refuses: its words show in the dialog, which stays open with the choices made.
   plan(retry("offer"));

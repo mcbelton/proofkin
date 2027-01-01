@@ -53,6 +53,7 @@ In terminal 2, once `+ worker` appears:
 | `proofkin plans cancel-ci-on-conflict on\|off --profile P` | Cancel a plan pull request's queued and running CI while it [conflicts with its base](pull-request-steps.md) (`on`, the default), or leave it running (`off`) |
 | `proofkin plans keep-awake plugged-in --profile P` | [Keep the machine awake](plans.md#keeping-the-machine-awake) during work only when plugged in (the default); use `always` or `off` to change this |
 | `proofkin plan pause\|resume <plan> [--step S] --profile P` | [Pause or resume](plans.md#plan-pause) a plan running in the profile's web UI, or one of its steps |
+| `proofkin runs resume <id> [--start-over STEP]… --profile P` | [Resume a run](plans.md#run-resume) that stopped. A step whose timeout cut its work short goes on from the newest of that work and says so (*Goes on from 87 edits kept on belton-devbox if belton-devbox takes it*); `--start-over STEP` runs that step from nothing instead, and may be given more than once |
 | `proofkin checks run <peer>:<folder> <check>… [--branch B] --profile P` | [Run a folder's checks now](#running-checks-on-demand) on its peer, on its default branch or a pull request's branch; the output shows as it comes and the result is kept as an evidence run. Exits 1 if a check fails |
 | `proofkin plan move <plan> <step> @peer\|#squad --profile P` | [Move a step that hasn't started](plans.md#plan-move) of a plan running in the profile's web UI to another peer or squad |
 | `proofkin project create <name> --repo REPOSITORY [--repo REPOSITORY…] [--order REPOSITORY,…] [--tracker TRACKER] [--merge owner\|default] [--delegate off\|default] --profile P` | Link an app's repositories in a [project](plans.md#projects-an-app-of-several-repositories), in the order their changes land; a plan with `project: <name>` is tracked in its tracker and its pull requests merge in that order. A repository is `owner/repo` (on any host), `host/owner/repo` or an Azure Repos URL; the tracker is `owner/repo`, `host/owner/repo` or `ado:<organization>/<project>`. `--merge owner` and `--delegate off` [keep its merges and sign-offs with its owner](plans.md#keep-merges-and-sign-offs-with-the-owner), and `default` goes back to the boss's setting; replacing a project without them keeps what it had. `proofkin project list` lists them, with that setting, `proofkin project remove <name>` removes one |
@@ -152,7 +153,8 @@ Choose the profile with `--profile NAME`. Each list says when it has nothing to 
 An agent started with `--serve` records every task a peer asks it to run, accepted or
 refused, in the profile's `audit.jsonl`: peer name and key, provider (or `team` for a
 [team step](plans.md#team-steps-handing-work-down-a-level)), the access the task got, outcome
-(`done`, `failed`, `cancelled`, `refused`), duration, any error, and what the task is part
+(`done`, `failed`, `cancelled`, `refused`), whether its step's timeout cancelled it, duration,
+any error, and what the task is part
 of on the peer's side (a step of one of its runs, or one of its tasks). The prompt is **not**
 stored, only its SHA-256 and length. The log also keeps what the work used, as its provider
 reported it: tokens (input, the cached part, output), Copilot

@@ -2093,6 +2093,9 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
     const log = stepLogNode(t);
     if (log) node.append(log);
   }
+  // The unfinished work a resumed step goes on from, or why it starts over (#4837).
+  const kept = t.card?.kept_work ? resumeKeptText(t.card.kept_work) : null;
+  if (kept) node.append(el("p", { class: "task-meta step-kept", text: kept }));
   // A fan-in: how it goes on once it ran out of time, and what its merge left to resolve (#3830).
   const escalation = stepEscalationText(t);
   if (escalation) {

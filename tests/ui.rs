@@ -634,6 +634,8 @@ impl ReleasePeer {
             output: "done".into(),
             evidence: evidence.map(Box::new),
             patch: None,
+            patch_too_large: false,
+            patch_undone: false,
             refused: false,
             stopped: None,
             model: None,
@@ -9331,6 +9333,8 @@ async fn a_late_result_of_the_attempt_a_restart_stopped_changes_nothing() {
         output: output.into(),
         evidence: None,
         patch: None,
+        patch_too_large: false,
+        patch_undone: false,
         refused: false,
         stopped: None,
         model: None,
@@ -12166,6 +12170,13 @@ fn pausing_and_resuming_from_tasks_name_the_tasks_page() {
 #[test]
 fn a_failed_steps_card_says_why_as_plain_text() {
     plan_card_case("failed");
+}
+
+/// Issue #4837: the card of a resumed step says what unfinished work it goes on from, or why it
+/// starts over, as plain text even when it holds HTML, and nothing for a step without any.
+#[test]
+fn a_resumed_steps_card_says_what_kept_work_it_goes_on_from() {
+    plan_card_case("kept");
 }
 
 /// Issue #4825: a plan's card draws one line from each step to each that waits for it, of a
@@ -16433,6 +16444,11 @@ async fn try_again_now_refuses_a_failed_check_and_an_ended_run() {
 
     run.back.store(true, Ordering::SeqCst);
     saved_resume_run(&run.page, 1).await;
+    // Its record says whose unfinished work a resume may go on from (#4837).
+    let record = proofkin::runs::RunRecord::load(&run.profile.runs_dir(), &run.id).unwrap();
+    let cut = &record.retries.cut["slow"];
+    assert_eq!((cut.peer.as_str(), cut.edits), ("worker", 1));
+    assert!(cut.task_id.is_some() && record.peer_ids.contains_key("worker"));
     let ended = run.retry_now(&run.id, "slow").await;
     assert_eq!(ended.status, 409, "{}", ended.body);
     let ended = ended.json();
@@ -34537,6 +34553,8 @@ async fn a_peers_tool_summary_shows_live_in_the_asking_chat_and_goes_with_its_tu
         output: "the model's run stopped".into(),
         evidence: None,
         patch: None,
+        patch_too_large: false,
+        patch_undone: false,
         refused: false,
         stopped: None,
         model: None,

@@ -561,7 +561,9 @@ fn preview_part(s: &Shared, id: &str, part: &str, elapsed: Duration, counts: Cou
     timing::record(&s.info.profile, part, elapsed, counts);
 }
 
-/// Only the saved work and choices that don't need a placement check.
+/// Only the saved work and choices that don't need a placement check. Each step whose timeout
+/// cut work short says what it would go on from if the resume started now (`kept_work`, #4837),
+/// and which steps' work it builds on (`apply`).
 pub(super) async fn resume_preview(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -573,9 +575,23 @@ pub(super) async fn resume_preview(
             crate::run_ledger::RunLedger::load_timed(&dir, id, &|part| laps.lap(part))
         });
         let laps = Laps::new(s, id);
-        let skills = s.profile_now().skills();
+        let profile = s.profile_now();
+        let skills = profile.skills();
         laps.lap("profile and skills");
-        let summary = resumed.preview_summary(ledger.as_ref(), &skills);
+        let mut summary = resumed.preview_summary(ledger.as_ref(), &skills);
+        let squads = s.squads.lock().unwrap().clone();
+        let kept_work = resumed.kept_work(&s.agent, &profile, &squads);
+        for row in summary["steps"].as_array_mut().into_iter().flatten() {
+            if let Some(kept) = row["step"].as_str().and_then(|step| kept_work.get(step)) {
+                // Work sent back in the dialog may have a step this one builds on run again.
+                let steps = &resumed.plan.steps;
+                let step = steps.iter().find(|step| row["step"] == step.id.as_str());
+                if let Some(step) = step.filter(|step| !step.apply.is_empty()) {
+                    row["apply"] = json!(step.apply);
+                }
+                row["kept_work"] = json!(kept);
+            }
+        }
         laps.lap("summary");
         summary
     })

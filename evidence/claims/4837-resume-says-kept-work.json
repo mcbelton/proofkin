@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "RESUME-SAYS-KEPT-WORK-4837",
+      "area": "plans",
+      "claim": "A resume says what each step with kept work goes on from (issue #4837), as the resume code decides it. GET /api/runs/{id}/resume-preview gives it before the run is resumed, as kept_work on the step's row, and the step's card has the same once it is: edits, member, how and reason. The card keeps it once the step ended, and drops it when the step is tried again now or was skipped. proofkin runs resume prints a line for each such step: the edits and the member it goes on from, that they are handed on as a patch when they are, or why it starts over. A step without kept work has none of these. The Resume… dialog and the card show it as plain text; for a step sent to another place, the dialog says only that it goes on from that work if it can.",
+      "tests": [
+        "lib::ui::plan_runs::a_resumes_preview_and_cards_say_what_each_step_goes_on_from",
+        "lib::ui::plan_runs::a_card_drops_what_its_step_went_on_from_once_that_no_longer_holds",
+        "bin::runs::runs_resume_says_what_each_step_with_kept_work_goes_on_from",
+        "ui::a_resumed_steps_card_says_what_kept_work_it_goes_on_from",
+        "ui::the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on"
+      ]
+    },
+    {
+      "id": "RESUME-ASKS-START-OVER-4837",
+      "area": "plans",
+      "claim": "The web UI's API and the command line both take the steps that start over without their kept work (issue #4837). start_over in POST /api/runs/{id}/resume, or in a resume queued while the run goes on, has only the steps it names start over. proofkin runs resume takes --start-over once for each step, passes all of them to the same resume code, and refuses one the resume doesn't run again by name. In the dialog, each step that goes on from kept work has its own Start over instead, off until chosen.",
+      "tests": [
+        "lib::ui::plan_runs::a_resumes_preview_and_cards_say_what_each_step_goes_on_from",
+        "lib::ui::plan_runs::a_queued_resume_starts_over_the_step_it_names",
+        "bin::runs::runs_resume_start_over_names_one_step_each_time_and_refuses_an_unknown_one",
+        "ui::the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on"
+      ]
+    }
+  ]
+}

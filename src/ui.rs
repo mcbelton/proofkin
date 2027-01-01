@@ -4529,6 +4529,8 @@ pub struct GoingPlan {
     pub finished: std::collections::BTreeMap<String, StepState>,
     /// Its running steps, each with the open pull request it follows, if any.
     pub running: std::collections::BTreeMap<String, Option<crate::pulls::retry::PullRef>>,
+    /// What its steps' timeouts cut short, and the steps tried again from it.
+    pub retries: crate::plan::Retries,
 }
 
 /// The plan runs going on now that `dir` keeps (see
@@ -4556,6 +4558,7 @@ pub fn plans_going(dir: &std::path::Path) -> Vec<GoingPlan> {
                 .into_iter()
                 .map(|(step, (_, progress))| (step, progress.pull))
                 .collect(),
+            retries: kept.retries,
         })
         .collect();
     going.sort_by(|a, b| b.run_id.cmp(&a.run_id));
@@ -5426,6 +5429,7 @@ mod tests {
             task_id: Some(7),
             edits: 3,
             files: vec!["src/lib.rs".into()],
+            ..CutWork::default()
         };
         retries.cut("a", work);
         let plan = Plan::parse(text).unwrap();

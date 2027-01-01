@@ -1,0 +1,102 @@
+{
+  "claims": [
+    {
+      "id": "KEPT-WORK-SAME-INPUT-4837",
+      "area": "plans",
+      "claim": "A step goes on from its kept work only while the work of the steps it applies is the version that kept work was built on (issue #4837). Once one of them has another version, as after a fix round, the step is given neither the patch nor the branch: it starts over on the new version, and its note says which step was done again. So a fix round after a resumed review gives the review the new version.",
+      "tests": [
+        "lib::plan::retry_now::kept_work_isnt_gone_on_from_once_the_work_it_builds_on_was_done_again",
+        "agents::a_fix_round_after_a_resumed_review_gives_the_review_the_new_version"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-AFTER-RESTART-4837",
+      "area": "plans",
+      "claim": "When the boss restarts while a step runs, and the step's timeout then stops it before its new attempt reported an edit, the patch its member hands on is still kept (issue #4837). It is compared with what the saved task started from, so a patch with nothing but that is still no work.",
+      "tests": [
+        "lib::resume::kept_work::work_done_before_the_boss_restarted_is_kept_at_the_timeout"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-NOT-REPLACED-4837",
+      "area": "plans",
+      "claim": "A small edit doesn't replace the kept work of an earlier attempt (issue #4837). The member that kept a step's work is given its patch too, when the boss has one it can take, so the newer work has the earlier in it. Where the step was only told of the earlier branch, the newer work is kept beside it: the next attempt is told of both, and the worker is told that both branches are still needed.",
+      "tests": [
+        "lib::resume::kept_work::a_step_resumed_on_the_member_that_kept_its_work_is_given_its_patch",
+        "lib::plan::retry_now::work_an_attempt_was_only_told_of_is_kept_beside_what_it_left",
+        "lib::branch_needs::unfinished_work_newer_work_may_lack_is_still_needed"
+      ]
+    },
+    {
+      "id": "START-OVER-OFFERED-4837",
+      "area": "plans",
+      "claim": "Start over instead is offered for every failed step with kept work when its resume is queued, also one whose checks failed after it went on from that work (issue #4837). For a step whose member is only away, the resume dialog says that it goes on from its work if that member is back in time, and offers the choice.",
+      "tests": [
+        "lib::resume::retries::a_step_whose_checks_failed_cant_be_tried_again_now",
+        "lib::resume::kept_work::a_step_whose_member_is_back_as_it_starts_goes_on_from_its_branch",
+        "ui::a_failed_step_says_how_it_goes_on_while_its_run_goes_on_and_leaves_needs_you",
+        "ui::the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-TOO-LARGE-4837",
+      "area": "plans",
+      "claim": "When the patch of a stopped attempt is over the size limit, the attempt still counts as work of its own, also when it started from an earlier attempt's work and reported no edits (issue #4837): the run keeps its task, so its branch, and says why there is no patch.",
+      "tests": [
+        "lib::resume::kept_work::work_done_before_the_boss_restarted_is_kept_at_the_timeout",
+        "lib::plan::left_work::unfinished_work_that_is_only_what_the_task_started_from_is_none"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-REJOINED-REFUSAL-4837",
+      "area": "plans",
+      "claim": "When a task taken up again after a restart of the boss says that it couldn't take the patch it was given, the run records that the step started over before it can take in the task's result (issue #4837).",
+      "tests": [
+        "lib::plan::routing::a_rejoined_task_says_that_it_started_over_before_its_result"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-FAILED-ROLLBACK-4837",
+      "area": "agents",
+      "claim": "When a patch of kept work doesn't apply and the files it changed can't be put back, the task fails before its model starts, and nothing of that folder is committed on its branch (issue #4837).",
+      "tests": [
+        "lib::worktree::a_whole_patch_that_cant_be_undone_fails_and_leaves_nothing_on_the_branch"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-NOT-UTF8-4837",
+      "area": "agents",
+      "claim": "Kept work whose patch isn't UTF-8 text, such as a new Latin-1 file, isn't handed on with its bytes changed (issue #4837): it stays on its branch, and there is no patch of it.",
+      "tests": [
+        "lib::worktree::a_kept_commit_whose_patch_isnt_utf8_isnt_handed_on"
+      ]
+    },
+    {
+      "id": "TRY-AGAIN-NOW-NONE-KEPT-4837",
+      "area": "plans",
+      "claim": "Try again now isn't offered for a step whose member kept none of its edits when no earlier attempt left kept work (issue #4837).",
+      "tests": [
+        "lib::resume::retries::a_step_whose_checks_failed_cant_be_tried_again_now"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-EVERY-BRANCH-TOLD-4837",
+      "area": "plans",
+      "claim": "A stopped attempt that only committed the earlier work it was given again is kept on record too, so its worker is told that its branch is no longer needed (issue #4837).",
+      "tests": [
+        "lib::plan::retry_now::work_an_attempt_was_only_told_of_is_kept_beside_what_it_left",
+        "lib::branch_needs::unfinished_work_is_no_longer_needed_once_newer_kept_work_replaced_it",
+        "lib::resume::kept_work::work_done_before_the_boss_restarted_is_kept_at_the_timeout"
+      ]
+    },
+    {
+      "id": "RESUME-DIALOG-SENT-BACK-4837",
+      "area": "ui",
+      "claim": "While Send its work back is chosen in the resume dialog, every step with kept work that this has start over says so and why, also another step that applies work done again, and its Start over instead is held (issue #4837). The resume preview gives such a step's apply for it.",
+      "tests": [
+        "lib::ui::plan_runs::a_resumes_preview_says_whose_work_a_step_with_kept_work_builds_on",
+        "ui::the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on"
+      ]
+    }
+  ]
+}

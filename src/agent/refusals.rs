@@ -431,6 +431,7 @@ mod tests {
             sessions: None,
             step,
             in_quota: None,
+            left: Arc::default(),
         }
     }
 
