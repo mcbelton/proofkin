@@ -611,8 +611,12 @@ review @alice:app verify=test Check the change:
   it. A merge, cherry-pick or rebase the model left under way is ended with its files kept as
   they are, conflict markers included. Work those files lack is merged into them first, before
   the checks run: commits the model switched away from, commits a stopped rebase has yet to
-  replay, and changes git put aside (`--autostash`). Changes put aside that conflict are also
-  kept in the repository's stash list.
+  replay or merge, and changes git put aside (`--autostash`). Changes put aside that conflict
+  are also kept in the repository's stash list. When such commits can't be merged with conflict
+  markers, as a binary file both sides added, the task fails and keeps them on a branch next to
+  its own, with `-left` after its name, which the error names. It also fails when another
+  worktree has the task's branch checked out: that branch stays as it is, and the unfinished
+  work goes on the `-left` one.
 - **Checks while it works**: a step's model (Copilot or Claude) can run the step's checks
   itself while it works, with the `run_check` tool its worker gives it (MCP server
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will

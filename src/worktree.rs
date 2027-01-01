@@ -487,6 +487,10 @@ pub(crate) fn is_build_tree(name: &str) -> bool {
 /// [`Worktree::keep_unfinished`]).
 pub(crate) const UNFINISHED: &str = " (unfinished)";
 
+/// How the name of a branch ends that keeps, next to a task's own, work of its model that
+/// couldn't go on that one (see [`left_branch`]).
+pub(crate) const LEFT: &str = "-left";
+
 /// Where a peer's build trees cleared before a slot's next task wait for housekeeping to remove
 /// them, in its caches folder (`<folder>/<peer>/.cache/.trash`).
 pub(crate) const TRASH_DIR: &str = ".trash";
@@ -1841,9 +1845,12 @@ impl Worktree {
         let (path, hooks) = (self.path.clone(), self.hooks.clone());
         let branch = self.own_branch().map(str::to_owned);
         let own = self.head.lock().unwrap().clone();
-        self.blocking(move || back_on_branch(&path, &hooks, branch.as_deref(), &own))
-            .await
-            .context("putting HEAD back on the task's branch")?;
+        self.blocking(move || {
+            ensure_free(&path, &hooks, branch.as_deref())?;
+            back_on_branch(&path, &hooks, branch.as_deref(), &own)
+        })
+        .await
+        .context("putting HEAD back on the task's branch")?;
         // Update from the staged snapshot so untracked caches stay in place. Move the branch
         // and real index, not the merged files, to the new base; checks see the result unstaged.
         index
@@ -3183,13 +3190,18 @@ impl Worktree {
 
     /// Takes in the work of the task's model that its files lack (see [`missing_work`]), so that
     /// what is checked is what [`Worktree::commit`] commits; it folds the model's commits then.
-    /// Files that don't merge keep conflict markers. Without such work, nothing changes.
+    /// Files that don't merge keep conflict markers; it fails when they can't. Without such work,
+    /// nothing changes.
     pub(crate) async fn recover_work(&self) -> Result<()> {
         let (path, hooks) = (self.path.clone(), self.hooks.clone());
         let branch = self.own_branch().map(str::to_owned);
         let own = self.head.lock().unwrap().clone();
         let missing = self
-            .blocking(move || missing_work(&path, &hooks, branch.as_deref(), &own))
+            .blocking(move || {
+                ensure_free(&path, &hooks, branch.as_deref())?;
+                let missing = missing_work(&path, &hooks, branch.as_deref(), &own);
+                or_keep_left(&path, &hooks, branch.as_deref(), &own, missing)
+            })
             .await?;
         if !missing.is_empty() {
             let folded = self.fold_model_commits().await?;
@@ -3203,7 +3215,9 @@ impl Worktree {
     /// runtime left it, the task's branch goes back there with `git reset --soft`, wherever the
     /// model left `HEAD` (see [`back_on_branch`]), once the files have all of the model's work
     /// (see [`take_in_missing`]). Only git says so, never the model; the runtime's own commits
-    /// stay. How many commits it undid.
+    /// stay. It fails, with the branch and the files as they were, when they can't have it all,
+    /// or another worktree has the branch checked out. How many commits it undid, those of a
+    /// branch the model switched to among them.
     async fn fold_model_commits(&self) -> Result<usize> {
         let own = self.head.lock().unwrap().clone();
         let at_head = ["rev-parse", "--verify", "HEAD^{commit}"];
@@ -3222,6 +3236,7 @@ impl Worktree {
         let branch = self.own_branch().map(str::to_owned);
         let taken_in = self
             .blocking(move || {
+                ensure_free(&path, &hooks, branch.as_deref())?;
                 let taken_in = take_in_missing(&path, &hooks, branch.as_deref(), &own)?;
                 back_on_branch(&path, &hooks, branch.as_deref(), &own)?;
                 reset_branch(&path, &hooks, &own)?;
@@ -3237,19 +3252,22 @@ impl Worktree {
         (!self.detached).then_some(self.branch.as_str())
     }
 
-    /// What a task's result says when its model ran git commit by itself, and the last
-    /// [`Worktree::commit`] folded those commits into its one signed commit; None otherwise.
+    /// What a task's result says when the last [`Worktree::commit`] folded commits the runtime
+    /// didn't make into its one signed commit; None otherwise. Git doesn't say whether the model
+    /// made them or they came with a branch it switched to, so neither does this.
     pub fn folded_note(&self) -> Option<String> {
         match self.folded.load(Ordering::SeqCst) {
             0 => None,
             1 => Some(
-                "The model committed by itself, though told not to: its commit was folded into \
-                 the task's one signed commit."
+                "1 commit that the runtime didn't make was folded into the task's one signed \
+                 commit: the model's own, though it was told not to commit, or one of a branch \
+                 it switched to or merged."
                     .to_owned(),
             ),
             n => Some(format!(
-                "The model committed by itself, though told not to: its {n} commits were folded \
-                 into the task's one signed commit."
+                "{n} commits that the runtime didn't make were folded into the task's one signed \
+                 commit: the model's own, though it was told not to commit, or those of a branch \
+                 it switched to or merged."
             )),
         }
     }
@@ -3258,7 +3276,8 @@ impl Worktree {
     /// [`Worktree::keep_unfinished`]); the commit, None if nothing was left. Commits the model
     /// made by itself are folded into it, so the caches and temp files they hold aren't in the
     /// branch's history either. It is on the task's branch, wherever the model left `HEAD` (see
-    /// [`back_on_branch`]), with the model's work the files lack (see [`take_in_missing`]). When
+    /// [`back_on_branch`]), with the model's work the files lack (see [`take_in_missing`]); on one
+    /// next to it (see [`left_branch`]) when another worktree has the task's checked out. When
     /// the worktree holds a model step's work that [`refused_changes`] refuses, it fails
     /// instead, commits nothing and takes the commits the model made by itself off the branch.
     /// It blocks.
@@ -3271,7 +3290,15 @@ impl Worktree {
                 self.path.display()
             );
         }
-        back_on_branch(&self.path, &self.hooks, self.own_branch(), &own)?;
+        let mut branch = self.own_branch().map(str::to_owned);
+        if let Some(task) = &branch
+            && let Err(taken) = ensure_free(&self.path, &self.hooks, Some(task))
+        {
+            let left = left_branch(&self.path, &self.hooks, task, None)?;
+            eprintln!("the unfinished work goes on branch {left}: {taken:#}");
+            branch = Some(left);
+        }
+        back_on_branch(&self.path, &self.hooks, branch.as_deref(), &own)?;
         unstage_caches(&self.path, &self.hooks, None, &own)?;
         if let Some(named) = &self.step_changes {
             let raw = git_blocking(
@@ -3379,6 +3406,110 @@ fn copy_keeping_mtime(from: &Path, to: &Path) -> std::io::Result<()> {
     copy.set_modified(modified)
 }
 
+/// Fails when a worktree of the repository other than `worktree` has `branch` checked out: a
+/// commit or reset on it here would move that one's `HEAD` away from its index and files. Git
+/// checks this when it switches branches, but not for `git symbolic-ref`. It blocks.
+fn ensure_free(worktree: &Path, hooks: &Path, branch: Option<&str>) -> Result<()> {
+    let Some(branch) = branch else {
+        return Ok(());
+    };
+    let on_it = format!("branch refs/heads/{branch}");
+    let here = worktree
+        .canonicalize()
+        .with_context(|| format!("resolving {}", worktree.display()))?;
+    let listing = git_blocking(worktree, hooks, &["worktree", "list", "--porcelain", "-z"])?;
+    for entry in listing.split("\0\0") {
+        let mut fields = entry.split('\0');
+        let Some(path) = fields
+            .next()
+            .and_then(|field| field.strip_prefix("worktree "))
+        else {
+            continue;
+        };
+        let (mut has_it, mut gone) = (false, false);
+        for field in fields {
+            has_it |= field == on_it;
+            gone |= field.starts_with("prunable");
+        }
+        if has_it && !gone && !Path::new(path).canonicalize().is_ok_and(|at| at == here) {
+            bail!("the task's branch {branch} is checked out in another worktree, {path}");
+        }
+    }
+    Ok(())
+}
+
+/// A name for a branch next to `branch`, a task's own: `<branch>-left`, or that with `-2`,
+/// `-3`… after it, the first that no branch has, or one at `commit` already. Housekeeping knows
+/// it as a branch of that task. It blocks.
+fn left_branch(
+    worktree: &Path,
+    hooks: &Path,
+    branch: &str,
+    commit: Option<&str>,
+) -> Result<String> {
+    let mut name = format!("{branch}{LEFT}");
+    let mut n = 1;
+    while let Some(at) = commit_at(worktree, hooks, &format!("refs/heads/{name}"))? {
+        if Some(at.as_str()) == commit {
+            break;
+        }
+        n += 1;
+        name = format!("{branch}{LEFT}-{n}");
+    }
+    Ok(name)
+}
+
+/// Keeps the commits since `own` on `branch`, the task's own, and those a rebase under way
+/// started from, on branches next to it (see [`left_branch`]): their names. It blocks.
+fn keep_left(worktree: &Path, hooks: &Path, branch: &str, own: &str) -> Result<Vec<String>> {
+    let mut tips = Vec::new();
+    if let Some(state) = rebase_state(worktree, hooks)?
+        && let Ok(rebased) = fs::read_to_string(state.join("orig-head"))
+    {
+        tips.extend(commit_at(worktree, hooks, rebased.trim())?);
+    }
+    let own_ref = format!("refs/heads/{branch}");
+    if git_asked(worktree, hooks, &["symbolic-ref", "-q", &own_ref])?.is_none() {
+        tips.extend(commit_at(worktree, hooks, &own_ref)?);
+    }
+    let mut args = vec!["merge-base", "--independent", own];
+    args.extend(tips.iter().map(String::as_str));
+    let mut kept = Vec::new();
+    for tip in git_blocking(worktree, hooks, &args)?.lines() {
+        if tip == own {
+            continue;
+        }
+        let name = left_branch(worktree, hooks, branch, Some(tip))?;
+        let reference = format!("refs/heads/{name}");
+        git_blocking(worktree, hooks, &["update-ref", &reference, tip])?;
+        kept.push(name);
+    }
+    Ok(kept)
+}
+
+/// `made`, unless it failed to read or take in the model's work that the files lack: then that
+/// work is kept (see [`keep_left`]), and the error says where. It blocks.
+fn or_keep_left<T>(
+    worktree: &Path,
+    hooks: &Path,
+    branch: Option<&str>,
+    own: &str,
+    made: Result<T>,
+) -> Result<T> {
+    let (Err(error), Some(branch)) = (&made, branch) else {
+        return made;
+    };
+    let why = match keep_left(worktree, hooks, branch, own) {
+        Ok(kept) if kept.is_empty() => return made,
+        Ok(kept) => format!(
+            "the files lack commits of the model's, which are kept on branch {}",
+            kept.join(" and ")
+        ),
+        Err(left) => format!("the files lack commits of the model's, not kept ({left:#})"),
+    };
+    Err(anyhow::anyhow!("{why}: {error:#}"))
+}
+
 /// Puts `HEAD` of `worktree` back on `branch`, its task's own, wherever the task's model left
 /// it, and stages the files as they are, so that a soft reset there can follow: git refuses one
 /// during a merge, and while the index has unmerged paths. No branch moves: one the model
@@ -3471,8 +3602,8 @@ impl Missing {
 
 /// The work of its task's model that the files in `worktree` lack: the commits on `branch`, the
 /// task's own, since `own` that `HEAD` doesn't have, when the model switched away from them;
-/// those a rebase under way has yet to replay; and the changes it hadn't committed when a merge
-/// or rebase under way put them aside. It blocks.
+/// those a rebase under way has yet to replay, or has replayed and has yet to merge; and the
+/// changes it hadn't committed when a merge or rebase under way put them aside. It blocks.
 fn missing_work(worktree: &Path, hooks: &Path, branch: Option<&str>, own: &str) -> Result<Missing> {
     let count = |from: &str, to: &str| -> Result<usize> {
         let range = format!("{from}..{to}");
@@ -3494,6 +3625,8 @@ fn missing_work(worktree: &Path, hooks: &Path, branch: Option<&str>, own: &str) 
         };
         rebased = read("orig-head")?;
         if let Some(todo) = read("git-rebase-todo")? {
+            // First, as the commits still to replay may build on them.
+            (missing.changes, missing.commits) = replayed_apart(worktree, hooks, &todo)?;
             for commit in picks_to_do(&todo) {
                 let change = (format!("{commit}^"), commit.to_owned());
                 missing.changes.push(change);
@@ -3554,6 +3687,78 @@ fn missing_work(worktree: &Path, hooks: &Path, branch: Option<&str>, own: &str) 
     Ok(missing)
 }
 
+/// The commits a rebase with `--rebase-merges` replayed on a side that `HEAD` of `worktree`
+/// doesn't have, and that its `git-rebase-todo`, `todo`, has yet to go back to or merge: the
+/// change each side makes, and how many commits they are. It blocks.
+fn replayed_apart(
+    worktree: &Path,
+    hooks: &Path,
+    todo: &str,
+) -> Result<(Vec<(String, String)>, usize)> {
+    let labels = labels_to_do(todo);
+    if labels.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let head = commit_at(worktree, hooks, "HEAD")?.context("the rebase has no commit yet")?;
+    let mut sides = Vec::new();
+    for label in labels {
+        // As git reads one: a commit it didn't replay has no label.
+        let side = match commit_at(worktree, hooks, &format!("refs/rewritten/{label}"))? {
+            Some(side) => Some(side),
+            None => commit_at(worktree, hooks, label)?,
+        };
+        sides.push(side.with_context(|| {
+            format!("the rebase under way has yet to merge {label}, which isn't there")
+        })?);
+    }
+    let mut args = vec!["merge-base", "--independent", &head];
+    args.extend(sides.iter().map(String::as_str));
+    let listed = git_blocking(worktree, hooks, &args)?;
+    let sides: Vec<&str> = listed.lines().filter(|side| *side != head).collect();
+    if sides.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut changes = Vec::new();
+    for side in &sides {
+        let from = git_asked(worktree, hooks, &["merge-base", &head, side])?
+            .with_context(|| format!("the rebase's commit {side} shares no history with HEAD"))?;
+        changes.push((from, (*side).to_owned()));
+    }
+    let without = format!("^{head}");
+    let mut args = vec!["rev-list", "--count", &without];
+    args.extend(&sides);
+    let commits = git_blocking(worktree, hooks, &args)?;
+    let commits = commits.trim().parse().context("counting the commits")?;
+    Ok((changes, commits))
+}
+
+/// The labels a rebase's `git-rebase-todo` has yet to go back to (`reset`) or merge (`merge`),
+/// but those it has yet to make: their commits are in `HEAD` or still to replay.
+fn labels_to_do(todo: &str) -> Vec<&str> {
+    let (mut to_make, mut labels) = (Vec::new(), Vec::new());
+    for line in todo.lines() {
+        let mut words = line.split_whitespace().take_while(|word| *word != "#");
+        let named: Vec<&str> = match words.next() {
+            Some("label" | "l") => {
+                to_make.extend(words.next());
+                continue;
+            }
+            // `[new root]` is no label.
+            Some("reset" | "t") => words.take(1).filter(|label| *label != "[new").collect(),
+            Some("merge" | "m") => {
+                let words: Vec<&str> = words.collect();
+                match words.as_slice() {
+                    ["-C" | "-c", _, merged @ ..] => merged.to_vec(),
+                    _ => words,
+                }
+            }
+            _ => continue,
+        };
+        labels.extend(named.into_iter().filter(|label| !to_make.contains(label)));
+    }
+    labels
+}
+
 /// The commits a rebase has yet to replay, as its `git-rebase-todo` lists them.
 fn picks_to_do(todo: &str) -> impl Iterator<Item = &str> {
     const PICKS: [&str; 10] = [
@@ -3571,18 +3776,35 @@ fn picks_to_do(todo: &str) -> impl Iterator<Item = &str> {
 
 /// Makes the changes of [`missing_work`] in the files of `worktree`, as git merges them: files
 /// that conflict keep conflict markers. Changes git put aside that conflict go in the
-/// repository's stash list too. How many of the model's commits it took in. It blocks.
+/// repository's stash list too. When git can't merge them all so, as binary files that conflict,
+/// no file changes: it keeps the model's commits (see [`keep_left`]) and fails. How many of the
+/// model's commits it took in. It blocks.
 fn take_in_missing(
     worktree: &Path,
     hooks: &Path,
     branch: Option<&str>,
     own: &str,
 ) -> Result<usize> {
-    let missing = missing_work(worktree, hooks, branch, own)?;
+    let taken_in = missing_work(worktree, hooks, branch, own)
+        .and_then(|missing| take_in(worktree, hooks, &missing));
+    or_keep_left(worktree, hooks, branch, own, taken_in)
+}
+
+/// Makes the changes of `missing` in the files of `worktree` for [`take_in_missing`], all of
+/// them or, when it fails to merge one, none. It blocks.
+fn take_in(worktree: &Path, hooks: &Path, missing: &Missing) -> Result<usize> {
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    git_blocking(worktree, hooks, &["add", "-A"])?;
+    let before = git_blocking(worktree, hooks, &["write-tree"])?;
+    let before = before.trim();
+    let mut tree = before.to_owned();
     for (from, to) in &missing.changes {
-        let merged = take_in(worktree, hooks, from, to)
+        let (merged, conflicts) = merge_change(worktree, hooks, &tree, from, to)
             .with_context(|| format!("taking in the model's work up to its commit {to}"))?;
-        if !merged {
+        tree = merged;
+        if conflicts {
             eprintln!(
                 "the model's work up to its commit {to} conflicts with the files in {}, which \
                  keep conflict markers",
@@ -3590,10 +3812,18 @@ fn take_in_missing(
             );
         }
     }
-    for (stash, file) in &missing.autostashes {
-        let merged = take_in(worktree, hooks, &format!("{stash}^"), stash)
+    let mut conflicting = Vec::new();
+    for (stash, _) in &missing.autostashes {
+        let (merged, conflicts) = merge_change(worktree, hooks, &tree, &format!("{stash}^"), stash)
             .with_context(|| format!("taking in the changes git put aside as {stash}"))?;
-        if !merged {
+        tree = merged;
+        if conflicts {
+            conflicting.push(stash);
+        }
+    }
+    git_blocking(worktree, hooks, &["read-tree", "-m", "-u", before, &tree])?;
+    for (stash, file) in &missing.autostashes {
+        if conflicting.contains(&stash) {
             let message = "Changes of a task's model that git put aside (autostash)";
             let store = ["stash", "store", "-q", "-m", message, stash];
             git_blocking(worktree, hooks, &store)?;
@@ -3616,12 +3846,16 @@ fn take_in_missing(
     Ok(missing.commits)
 }
 
-/// Makes the change from commit `from` to commit `to` in the files of `worktree` too, with a
-/// three-way merge, and stages them all. Whether it merged without conflicts. It blocks.
-fn take_in(worktree: &Path, hooks: &Path, from: &str, to: &str) -> Result<bool> {
-    git_blocking(worktree, hooks, &["add", "-A"])?;
-    let before = git_blocking(worktree, hooks, &["write-tree"])?;
-    let before = before.trim();
+/// Makes the change from commit `from` to commit `to` in `tree` too, with a three-way merge:
+/// the merged tree, and whether files in it have conflict markers. It fails when some conflict
+/// that can't have them: the tree has only one side of those. It blocks.
+fn merge_change(
+    worktree: &Path,
+    hooks: &Path,
+    tree: &str,
+    from: &str,
+    to: &str,
+) -> Result<(String, bool)> {
     // A commit on no branch, so that git merges the files from `from` on.
     let files = [
         "-c",
@@ -3629,21 +3863,14 @@ fn take_in(worktree: &Path, hooks: &Path, from: &str, to: &str) -> Result<bool> 
         "-c",
         "user.email=proofkin@localhost",
         "commit-tree",
-        before,
+        tree,
         "-p",
         from,
         "-m",
         "The files in the worktree",
     ];
     let files = git_blocking(worktree, hooks, &files)?;
-    let args = [
-        "merge-tree",
-        "--write-tree",
-        "--name-only",
-        "-z",
-        files.trim(),
-        to,
-    ];
+    let args = ["merge-tree", "--write-tree", "-z", files.trim(), to];
     let out = git_command(worktree, hooks, &args)
         .output()
         .context("running git")?;
@@ -3655,9 +3882,42 @@ fn take_in(worktree: &Path, hooks: &Path, from: &str, to: &str) -> Result<bool> 
     } else {
         git_output(&args, Ok(out))?
     };
+    if conflicts {
+        let unmarked = unmarked_conflicts(&merged);
+        if !unmarked.is_empty() {
+            bail!(
+                "it conflicts with the files there in {}, which can't have conflict markers",
+                conflicts_named(&unmarked)
+            );
+        }
+    }
     let tree = merged.split('\0').next().unwrap_or_default().trim();
-    git_blocking(worktree, hooks, &["read-tree", "-m", "-u", before, tree])?;
-    Ok(!conflicts)
+    Ok((tree.to_owned(), conflicts))
+}
+
+/// The files `git merge-tree -z` reports, in `merged`, as conflicting but without conflict
+/// markers for both sides: binary files, links, and files one side deleted or renamed.
+fn unmarked_conflicts(merged: &str) -> Vec<String> {
+    let mut unmarked = std::collections::BTreeSet::new();
+    let mut fields = merged.split('\0').skip(1);
+    // `<mode> <object> <stage>\t<path>` for each side of each file, then an empty field.
+    for entry in fields.by_ref().take_while(|entry| !entry.is_empty()) {
+        if let Some((side, path)) = entry.split_once('\t')
+            && !side.starts_with("100")
+        {
+            unmarked.insert(path.to_owned());
+        }
+    }
+    // Messages: how many paths, the paths, what kind it is, and its words.
+    while let Some(count) = fields.next().and_then(|count| count.trim().parse().ok()) {
+        let paths: Vec<&str> = fields.by_ref().take(count).collect();
+        let kind = fields.next().unwrap_or_default();
+        fields.next();
+        if kind.starts_with("CONFLICT") && kind != "CONFLICT (contents)" {
+            unmarked.extend(paths.into_iter().map(str::to_owned));
+        }
+    }
+    unmarked.into_iter().collect()
 }
 
 /// Ends the merge, cherry-pick or rebase under way in `worktree`, if any, keeping its index and
@@ -6350,8 +6610,8 @@ pub(crate) mod tests {
             Some(sha256_hex(patch.as_bytes()).as_str())
         );
         let note = wt.folded_note().unwrap();
-        assert!(note.contains("committed by itself"), "{note}");
-        assert!(note.contains("its commit was folded into"), "{note}");
+        assert!(note.starts_with("1 commit that the runtime"), "{note}");
+        assert!(note.contains("was folded into"), "{note}");
 
         // The runtime's own commit is never folded: only the model's next one is.
         std::fs::write(wt.path.join("b.txt"), "later\n").unwrap();
@@ -6395,7 +6655,8 @@ pub(crate) mod tests {
             assert!(patch.contains(added), "{added}: {patch}");
         }
         let note = wt.folded_note().unwrap();
-        assert!(note.contains("its 2 commits were folded into"), "{note}");
+        assert!(note.starts_with("2 commits that the runtime"), "{note}");
+        assert!(note.contains("were folded into"), "{note}");
         let status = git(&wt.path, &wt.hooks, &["status", "--porcelain"])
             .await
             .unwrap();
@@ -7106,7 +7367,7 @@ pub(crate) mod tests {
     }
 
     /// #4892: work the files lack is in them before the task's checks run, its conflicts found
-    /// as any others are, and the task's result still says that the model committed by itself.
+    /// as any others are, and the task's result still says that commits were folded.
     #[tokio::test]
     async fn recovered_work_is_in_the_files_the_checks_see() {
         let repo = repo_with_a_release().await;
@@ -7136,6 +7397,191 @@ pub(crate) mod tests {
             assert_eq!(marked, expected, "{left_by:?}");
             wt.commit("Task work").await.unwrap();
             assert!(wt.folded_note().is_some(), "{left_by:?}");
+        }
+    }
+
+    /// #4892: when another worktree has the task's branch checked out, as it may once the model
+    /// switched away from it, nothing moves that branch: the task fails, naming that worktree,
+    /// which stays clean, and its unfinished work goes on a branch next to the task's.
+    #[tokio::test]
+    async fn a_tasks_branch_checked_out_elsewhere_stays_as_it_is() {
+        let repo = repo_with_a_release().await;
+        let root = tempfile::tempdir().unwrap();
+        let mut wt = Worktree::create(repo.path(), root.path(), TASK_4892)
+            .await
+            .unwrap();
+        wt.keep_unfinished("Half done (unfinished)".into());
+        let hooks = wt.hooks.clone();
+        let base = wt.base.clone();
+        model_commits_files(&wt, &[("committed.txt", "committed\n")]).await;
+        let switch = ["switch", "-q", "release"];
+        git(&wt.path, &hooks, &switch).await.unwrap();
+        write_file(&wt.path, "work.txt", "work\n");
+        let other = root.path().join("other");
+        let add = ["worktree", "add", "-q", other.to_str().unwrap(), TASK_4892];
+        git(repo.path(), &hooks, &add).await.unwrap();
+        let state = async || {
+            let status = git(&other, &hooks, &["status", "--porcelain"]).await;
+            (Worktree::head_of(&other).await.unwrap(), status.unwrap())
+        };
+        let before = state().await;
+        assert_eq!((before.0.0.as_str(), before.1.as_str()), (TASK_4892, ""));
+        let branches = other_branches(repo.path()).await;
+
+        for error in [
+            wt.recover_work().await.unwrap_err(),
+            wt.move_to(base.clone()).await.map(drop).unwrap_err(),
+            wt.commit("Task work").await.map(drop).unwrap_err(),
+        ] {
+            let said = format!("{error:#}");
+            assert!(said.contains("checked out in another worktree"), "{said}");
+        }
+        let (on, _) = Worktree::head_of(&wt.path).await.unwrap();
+        assert_eq!(on, "release");
+        assert!(!wt.path.join("committed.txt").exists());
+        assert_eq!(state().await, before);
+
+        drop(wt);
+
+        assert_eq!(state().await, before);
+        assert_eq!(other_branches(repo.path()).await, branches);
+        let left = format!("{TASK_4892}-left");
+        let log = ["log", "-1", "--format=%P %s", &left];
+        let log = git(repo.path(), &hooks, &log).await.unwrap();
+        assert_eq!(log.trim(), format!("{base} Half done (unfinished)"));
+        for (path, text) in [("committed.txt", "committed\n"), ("work.txt", "work\n")] {
+            let show = ["show", &format!("{left}:{path}")];
+            assert_eq!(git(repo.path(), &hooks, &show).await.unwrap(), text);
+        }
+    }
+
+    /// #4892: a commit that came with a branch the model switched to isn't said to be the
+    /// model's.
+    #[tokio::test]
+    async fn commits_of_a_branch_switched_to_arent_called_the_models() {
+        let repo = repo_with_a_release().await;
+        let root = tempfile::tempdir().unwrap();
+        let wt = Worktree::create(repo.path(), root.path(), TASK_4892)
+            .await
+            .unwrap();
+        let switch = ["switch", "-q", "release"];
+        git(&wt.path, &wt.hooks, &switch).await.unwrap();
+        write_file(&wt.path, "work.txt", "work\n");
+
+        wt.commit("Task work").await.unwrap();
+
+        let note = wt.folded_note().unwrap();
+        assert!(note.starts_with("1 commit that the runtime"), "{note}");
+        assert!(note.contains("or one of a branch it switched to"), "{note}");
+    }
+
+    /// Has the model's rebase of a merged topic, with `--rebase-merges`, stop on a conflict in
+    /// a.txt once the topic is replayed and before it is merged.
+    async fn stop_before_a_merge(wt: &Worktree) {
+        let topic = ["switch", "-q", "-c", "topic"];
+        git(&wt.path, &wt.hooks, &topic).await.unwrap();
+        model_commits_files(wt, &[("topic.txt", "topic\n")]).await;
+        let back = ["switch", "-q", TASK_4892];
+        git(&wt.path, &wt.hooks, &back).await.unwrap();
+        let first = [("a.txt", "one\nmine\n"), ("committed.txt", "committed\n")];
+        model_commits_files(wt, &first).await;
+        let merge = ["merge", "-q", "--no-ff", "-m", "Merge topic", "topic"];
+        model_runs(wt, &merge).await.unwrap();
+        let merged = ["branch", "-q", "-D", "topic"];
+        git(&wt.path, &wt.hooks, &merged).await.unwrap();
+        let rebase = ["rebase", "--rebase-merges", "release"];
+        model_runs(wt, &rebase).await.unwrap_err();
+        let todo = git_state(&wt.path, &wt.hooks, "rebase-merge/git-rebase-todo");
+        let todo = fs::read_to_string(todo.unwrap().unwrap()).unwrap();
+        assert!(todo.starts_with("merge -C"), "{todo}");
+        assert!(!wt.path.join("topic.txt").exists());
+        write_file(&wt.path, "uncommitted.txt", "uncommitted\n");
+    }
+
+    /// #4892: a rebase with `--rebase-merges` that stopped between going back to the mainline
+    /// and merging a topic it replayed has that topic's work in the task's one commit too.
+    #[tokio::test]
+    async fn a_topic_a_stopped_rebase_has_yet_to_merge_is_kept() {
+        for cancelled in [false, true] {
+            let repo = repo_with_a_release().await;
+            let root = tempfile::tempdir().unwrap();
+            let wt = Worktree::create(repo.path(), root.path(), TASK_4892)
+                .await
+                .unwrap();
+            let base = wt.base.clone();
+            stop_before_a_merge(&wt).await;
+            let before = other_branches(repo.path()).await;
+
+            let subject = end_task(wt, cancelled).await;
+
+            assert_eq!(other_branches(repo.path()).await, before);
+            assert_one_commit(repo.path(), &base, subject).await;
+            assert_kept_with_the_conflict(repo.path()).await;
+            let topic = on_the_tasks_branch(repo.path(), "topic.txt").await;
+            assert_eq!(topic, "topic\n");
+        }
+    }
+
+    /// #4892: when the model's commits can't be taken into the files, as a binary file both
+    /// sides added or a topic a rebase can't merge any more, the task fails with its branch
+    /// where it was. The commits are on a branch next to the task's, which the error names,
+    /// also once the rest is kept as unfinished work.
+    #[tokio::test]
+    async fn commits_that_cant_be_taken_in_are_kept_next_to_the_tasks_branch() {
+        for (path, of_the_task) in [("image.bin", "\0task"), ("topic.txt", "topic\n")] {
+            let repo = repo_with_a_release().await;
+            let hooks = repo.path().join("hooks");
+            let root = tempfile::tempdir().unwrap();
+            let mut wt = Worktree::create(repo.path(), root.path(), TASK_4892)
+                .await
+                .unwrap();
+            wt.keep_unfinished("Half done (unfinished)".into());
+            let base = wt.base.clone();
+            if path == "image.bin" {
+                model_commits_files(&wt, &[(path, of_the_task)]).await;
+                let switch = ["switch", "-q", "release"];
+                git(&wt.path, &wt.hooks, &switch).await.unwrap();
+                write_file(&wt.path, path, "\0release");
+            } else {
+                stop_before_a_merge(&wt).await;
+                // Git names the label after the merge's subject; deleting one that isn't there
+                // succeeds too.
+                let label = "refs/rewritten/Merge-topic";
+                let there = ["rev-parse", "--verify", label];
+                git(&wt.path, &wt.hooks, &there).await.unwrap();
+                let delete = ["update-ref", "-d", label];
+                git(&wt.path, &wt.hooks, &delete).await.unwrap();
+            }
+            let at = async |rev: &str| {
+                let args = ["rev-parse", "--verify", rev];
+                git(repo.path(), &hooks, &args).await
+            };
+            let tip = at(TASK_4892).await.unwrap();
+            let left = format!("{TASK_4892}-left");
+
+            for error in [
+                wt.recover_work().await.unwrap_err(),
+                wt.commit("Task work").await.map(drop).unwrap_err(),
+            ] {
+                let said = format!("{error:#}");
+                let why = path.trim_end_matches(".txt");
+                assert!(said.contains(&left) && said.contains(why), "{said}");
+            }
+            assert_eq!(at(TASK_4892).await.unwrap(), tip);
+            assert_eq!(at(&left).await.unwrap(), tip);
+
+            drop(wt);
+
+            assert_one_commit(repo.path(), &base, "Half done (unfinished)").await;
+            if path == "image.bin" {
+                let kept = on_the_tasks_branch(repo.path(), path).await;
+                assert_eq!(kept, "\0release");
+            }
+            assert_eq!(at(&left).await.unwrap(), tip);
+            at(&format!("{left}-2")).await.unwrap_err();
+            let show = ["show", &format!("{left}:{path}")];
+            let kept = git(repo.path(), &hooks, &show).await.unwrap();
+            assert_eq!(kept, of_the_task);
         }
     }
 

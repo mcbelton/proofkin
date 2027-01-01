@@ -86,8 +86,9 @@ A pass removes four kinds of things, each by one of [the four limits](#the-four-
 ### Task branches
 
 A pass looks at the local `p2p/` branches of each folder the agent shares with worktrees (a
-repository shared as more than one folder, once). The first of these rules that fits a branch
-decides:
+repository shared as more than one folder, once). A branch with `-left` after a task's branch
+name keeps work that couldn't go on that one, and counts as the same task's. The first of these
+rules that fits a branch decides:
 
 1. A task works on it (a worktree has it checked out): it stays.
 2. A running pull request step follows it, or the result of a plan step that waits for its
