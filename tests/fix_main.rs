@@ -866,6 +866,69 @@ fn a_fix_still_waits_for_a_releases_issue() {
     });
 }
 
+/// Looks while GitHub refuses the next two reads of what `fake`'s draft, [`HELD`], waits for:
+/// each refusal costs one draft and holds the next for 30 minutes, the feed says why once, and
+/// the plan starts once GitHub answers.
+async fn drafts_once_per_refused_read(gh: &Path, profile: &Profile, fake: &FakeBoss) {
+    let (drafts, started) = (fake.drafts().len(), fake.started().len());
+    change_state(gh, |state| {
+        state["open_pulls"] = json!([4925, 4926, 5001]);
+        state["wait_fails"] = json!(2);
+    });
+    for refused in 1..=2 {
+        for _ in 0..5 {
+            fix_main::look(profile, fake).await.unwrap();
+        }
+        assert_eq!(fake.drafts().len(), drafts + refused, "{:?}", fake.feed());
+        assert_eq!(fake.started().len(), started);
+        assert_eq!(state(gh)["wait_fails"], 2 - refused);
+        let why = "acme/app#7: couldn't read what its plan waits for: ";
+        let said = fake.feed().iter().filter(|l| l.contains(why)).count();
+        assert_eq!(said, 1, "{:?}", fake.feed());
+
+        let mut kept = State::load(profile).unwrap();
+        let issues = &mut kept.repos.get_mut("acme/app").unwrap().issues;
+        let problem = issues.get_mut(&7).unwrap().problem.as_mut().unwrap();
+        problem.at_ms -= 30 * 60 * 1000;
+        fs::write(State::path(profile), serde_json::to_vec(&kept).unwrap()).unwrap();
+    }
+    look_again(profile, fake).await;
+    assert_eq!(fake.started().len(), started + 1, "{:?}", fake.feed());
+}
+
+/// Issue #4938: while GitHub refuses to say what a fix's draft waits for, no look has the plan
+/// drafted again before the boss's next try.
+#[test]
+fn a_fix_is_not_drafted_at_every_look_while_github_refuses_what_it_waits_for() {
+    with_fake_gh(
+        "a_fix_is_not_drafted_at_every_look_while_github_refuses_what_it_waits_for",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            seed(gh, json!([ci_issue()]), json!({ "conclusion": "failure" }));
+            let worker = member("worker", "worker-machine", "app");
+            let fake = drafting(HELD, false, vec![worker]);
+            drafts_once_per_refused_read(gh, &profile, &fake).await;
+        },
+    );
+}
+
+/// Issue #4938: nor is the plan of a revert its owner approved.
+#[test]
+fn a_revert_is_not_drafted_at_every_look_while_github_refuses_what_it_waits_for() {
+    with_fake_gh(
+        "a_revert_is_not_drafted_at_every_look_while_github_refuses_what_it_waits_for",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let (profile, mut fake) = overdue_fix(home.path(), gh).await;
+            fake.draft = Some(HELD.into());
+            fake.finding("run-41", Finding::read("`Broke main: #41`"), false);
+            *fake.answer.lock().unwrap() = Some(true);
+            drafts_once_per_refused_read(gh, &profile, &fake).await;
+        },
+    );
+}
+
 /// Issue #4938: the pull requests the fix doesn't wait for are held until it has merged: only
 /// the one that closes the issue may merge before them.
 #[test]

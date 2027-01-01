@@ -193,6 +193,10 @@ pub struct Ask {
     /// for a request in the owner's Inbox (see [`FromInbox`]).
     #[serde(skip)]
     pub inbox: Option<FromInbox>,
+    /// Set by Fix main first only, never read from a request (#4938): it leaves some of the
+    /// draft's waits out before it starts the plan (see [`Request::fix_main`]).
+    #[serde(skip)]
+    pub fix_main: bool,
 }
 
 /// A plan an Inbox handler asks for (#2384), for a request someone sent the owner: the goal is
@@ -410,6 +414,7 @@ impl Ask {
             open_issues: Vec::new(),
             for_schedule: self.for_schedule,
             inbox: self.inbox.clone(),
+            fix_main: self.fix_main,
             placed: None,
         }
     }
@@ -459,6 +464,11 @@ pub struct Request {
     pub for_schedule: bool,
     /// The plan is for a request in the owner's Inbox (#2384, see [`FromInbox`]).
     pub inbox: Option<FromInbox>,
+    /// The plan is Fix main first's, which leaves the waits for other work out of it before it
+    /// starts it (#4938, see [`crate::fix_main::unheld`]): a draft with errors gets the problems
+    /// it has without them, so one that only they refuse is no failed draft. Which numbers are
+    /// pull requests isn't known here, so each counts as one; the start checks the plan again.
+    pub fix_main: bool,
     /// Which issue `issue` is, on its host, and where the plan may be tracked (#4430).
     pub placed: Option<Placement>,
 }
@@ -2192,6 +2202,55 @@ pub(crate) async fn write(
     let plan = with_label_priority(plan, request);
     let plan = kept_private(plan, request, available).await;
     let (parsed, untracked) = Plan::parse_with_untracked(&plan);
+    // The proven factory agents its model steps could act as (#3048).
+    let agents = match (parsed.as_ref(), &available.profile) {
+        (Ok(plan), Some(profile)) => {
+            let store = crate::factory::store::FactoryStore::of(profile);
+            crate::plan::agent_picks::recommend(
+                plan,
+                &crate::plan::agent_picks::candidates_of(profile, &store),
+                &available.peers,
+                &crate::plan::agent_picks::Declines::of(&store),
+            )
+            .with_releases(&profile.skills())
+        }
+        _ => Default::default(),
+    };
+    let mut problems = problems_of(&plan, request, available, scheduled).await;
+    if request.fix_main && problems.iter().any(|p| p.error) {
+        let unheld = crate::fix_main::unheld(&plan, |_| true);
+        if !unheld.left_out.is_empty() && Plan::parse(&unheld.text).is_ok() {
+            problems = problems_of(&unheld.text, request, available, scheduled).await;
+        }
+    }
+    problems.extend(tried.cut_off.map(|late| late.warning()));
+    Ok(Drafted {
+        offers: offered_in(&plan, &request.offers),
+        problems,
+        plan,
+        untracked,
+        provider,
+        model: tried.model,
+        effort: tried.effort,
+        tries: tried.tries,
+        goal_sha256: crate::evidence::sha256_hex(request.goal.trim().as_bytes()),
+        goal_chars: request.goal.trim().chars().count(),
+        images: Vec::new(),
+        questions,
+        for_schedule: request.for_schedule,
+        agents,
+    })
+}
+
+/// The problems of drafted plan `plan`, as the plan check and what `request` asks of its draft
+/// find them. `scheduled`: it is for a schedule (see [`scheduled`]).
+async fn problems_of(
+    plan: &str,
+    request: &Request,
+    available: &Available,
+    scheduled: bool,
+) -> Vec<Problem> {
+    let parsed = Plan::parse(plan);
     let checked: Vec<Problem> = match (parsed.as_ref(), &available.profile) {
         (Ok(plan), Some(profile))
             if request.placed.is_some()
@@ -2214,20 +2273,6 @@ pub(crate) async fn write(
             tracker::guard_problems(profile, plan, &available.peers, &available.squads).await,
         );
     }
-    // The proven factory agents its model steps could act as (#3048).
-    let agents = match (parsed.as_ref(), &available.profile) {
-        (Ok(plan), Some(profile)) => {
-            let store = crate::factory::store::FactoryStore::of(profile);
-            crate::plan::agent_picks::recommend(
-                plan,
-                &crate::plan::agent_picks::candidates_of(profile, &store),
-                &available.peers,
-                &crate::plan::agent_picks::Declines::of(&store),
-            )
-            .with_releases(&profile.skills())
-        }
-        _ => Default::default(),
-    };
     if let Some(change) = &request.change {
         // The owner's words may have been read wrong, so what the plan lost to that still shows.
         let previous = kept_parts::previous_plan(&change.plan, request.for_schedule);
@@ -2235,34 +2280,34 @@ pub(crate) async fn write(
         let compare = |revised: &Plan| dropped_parts(&previous, revised, &asked);
         warning.extend(match &parsed {
             Ok(revised) => compare(revised),
-            Err(_) => compare(&Plan::parse_lines(&plan).0),
+            Err(_) => compare(&Plan::parse_lines(plan).0),
         });
     }
     let mut problems = with_offers(
         available.problems(parsed),
-        &plan,
+        plan,
         &request.offers,
         &available.knowledge,
     );
     Problem::add_new(&mut problems, checked);
     problems.extend(warning);
     if let Some(placed) = &request.placed {
-        problems.extend(placed.unnamed(&plan, available));
+        problems.extend(placed.unnamed(plan, available));
     }
-    problems.extend(available.with_conventions(without_header(&plan), request).1);
-    problems.extend(available.missing_docs(&plan, request));
+    problems.extend(available.with_conventions(without_header(plan), request).1);
+    problems.extend(available.missing_docs(plan, request));
     problems.extend(available.clones.problems());
     if let Some(change) = &request.change {
-        problems.extend(decisions::dropped(&change.plan, &plan));
+        problems.extend(decisions::dropped(&change.plan, plan));
     }
     if scheduled {
-        let read = Plan::parse_lines(&plan).0;
+        let read = Plan::parse_lines(plan).0;
         problems.extend(crate::plan::unjudged_schedule(&read));
         if !request.for_schedule {
             problems.push(scheduled::notice());
         }
     }
-    if !scheduled && !tidy::has_claims(&plan) {
+    if !scheduled && !tidy::has_claims(plan) {
         problems.push(Problem {
             step: None,
             claim: None,
@@ -2274,23 +2319,7 @@ pub(crate) async fn write(
             fixes: Vec::new(),
         });
     }
-    problems.extend(tried.cut_off.map(|late| late.warning()));
-    Ok(Drafted {
-        offers: offered_in(&plan, &request.offers),
-        problems,
-        plan,
-        untracked,
-        provider,
-        model: tried.model,
-        effort: tried.effort,
-        tries: tried.tries,
-        goal_sha256: crate::evidence::sha256_hex(request.goal.trim().as_bytes()),
-        goal_chars: request.goal.trim().chars().count(),
-        images: Vec::new(),
-        questions,
-        for_schedule: request.for_schedule,
-        agents,
-    })
+    problems
 }
 
 /// `plan`, drafted for the issue of `request`, untracked when that issue's repository is private
@@ -6698,6 +6727,50 @@ mod tests {
         Request {
             project: f.available.projects.get("shop").cloned(),
             ..goal("Keep empty lines")
+        }
+    }
+
+    /// Issue #4938: a draft of Fix main first's that only the waits it leaves out refuse has no
+    /// error, and keeps its text, from which the boss leaves them out. One with another mistake
+    /// has that, also when it is the request's, as not naming the issue it is for, which no
+    /// other check finds. Any other draft has the error of its wait.
+    #[tokio::test]
+    async fn a_fix_main_draft_refused_only_for_its_waits_has_no_error() {
+        let (f, _) = two_repos();
+        let errors = async |plan: &str, fix_main: bool| {
+            let ask = Ask {
+                goal: Some("Fix main".into()),
+                fix_main,
+                ..Ask::default()
+            };
+            let request = Request {
+                placed: Some(Placement::of_work("acme/app", 7)),
+                ..ask.request(None)
+            };
+            let model = Scripted::new(&vec![fenced(plan); 4]);
+            let out = write(&model, default_model(), &request, &f.available, &|_| {})
+                .await
+                .unwrap();
+            let waits = |text: &str| text.contains("wait: overlapping");
+            assert_eq!(waits(&out.plan), waits(plan), "{}", out.plan);
+            let errors = out.problems.into_iter().filter(|p| p.error);
+            errors.map(|p| p.message).collect::<Vec<_>>()
+        };
+        let named = GOOD.replace("@alice:app", "@alice:app issue=acme/app#7");
+        let none: [String; 0] = [];
+        assert_eq!(errors(&named, true).await, none);
+        let waits = format!("wait: overlapping\n{named}");
+        assert_eq!(errors(&waits, true).await, none);
+        assert_ne!(errors(&waits, false).await, none);
+
+        let unnamed = errors(&format!("wait: overlapping\n{GOOD}"), true).await;
+        assert_eq!(unnamed.len(), 1, "{unnamed:?}");
+        assert!(unnamed[0].contains("doesn't name the issue"), "{unnamed:?}");
+        for broken in [
+            format!("wait: release\n{waits}"),
+            waits.replace("after fix", "after fnid"),
+        ] {
+            assert_ne!(errors(&broken, true).await, none, "{broken}");
         }
     }
 

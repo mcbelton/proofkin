@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-DRAFTS-AS-STARTED",
+      "area": "fix main first",
+      "claim": "Issue #4938: A draft of Fix main first's that only the waits it leaves out refuse is no failed draft, while one with any other mistake, such as not naming the issue it is for, still is. What is left out is named even when the plan's description is as long as one may be, and no word of a step's task is taken for an option.",
+      "tests": [
+        "lib::fix_main::placing::a_title_keeps_the_words_that_look_like_an_option",
+        "lib::fix_main::placing::the_longest_description_still_says_what_was_left_out",
+        "lib::plan_draft::a_fix_main_draft_refused_only_for_its_waits_has_no_error"
+      ]
+    }
+  ]
+}

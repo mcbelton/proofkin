@@ -59,31 +59,13 @@ fn fix_progress(plan: &Plan, ids: &HashMap<String, u64>, tasks: &[TaskView]) -> 
     Progress { find, shipping }
 }
 
-/// `problems`, those of drafted plan `text`, or, when some refuse it, those left of it without the
-/// waits Fix main first leaves out before it starts it (#4938, see [`fix_main::unheld`]): a draft
-/// that only they refuse is no failed draft. Which numbers are pull requests isn't known here, so
-/// each counts as one; the start checks the plan again.
-async fn problems_as_started(
-    s: &AppState,
-    text: &str,
-    problems: Vec<crate::plan::Problem>,
-) -> Vec<crate::plan::Problem> {
-    if !problems.iter().any(|problem| problem.error) {
-        return problems;
-    }
-    let unheld = fix_main::unheld(text, |_| true);
-    match Plan::parse(&unheld.text) {
-        Ok(plan) if !unheld.left_out.is_empty() => {
-            let check = ops::PlanCheck::live(s);
-            check.problems(&unheld.text, &plan, false).await
-        }
-        _ => problems,
-    }
-}
-
 #[async_trait::async_trait]
 impl Boss for Hands {
     async fn draft(&self, ask: crate::plan_draft::Ask) -> Result<String> {
+        let ask = crate::plan_draft::Ask {
+            fix_main: true,
+            ..ask
+        };
         let drafted = draft_plan(&self.s, ask, fix_main::BY, false)
             .await
             .map_err(|(_, Json(body))| {
@@ -92,8 +74,8 @@ impl Boss for Hands {
                     body["error"].as_str().unwrap_or("drafting the plan failed")
                 )
             })?;
-        let problems = problems_as_started(&self.s, &drafted.plan, drafted.problems).await;
-        let errors: Vec<String> = problems
+        let errors: Vec<String> = drafted
+            .problems
             .iter()
             .filter(|p| p.error)
             .map(|p| match &p.step {
@@ -427,56 +409,6 @@ mod tests {
             .await
             .unwrap();
         (agent, server)
-    }
-
-    /// Issue #4938: a draft the plan check refuses only for what Fix main first leaves out of it,
-    /// a wait for a plan this agent doesn't know or for overlapping work, is no failed draft. One
-    /// it refuses for anything else still is.
-    #[tokio::test]
-    async fn a_draft_refused_only_for_its_waits_is_not_refused() {
-        let root = tempfile::tempdir().unwrap();
-        let profile = Profile::open_in(root.path(), "boss").unwrap();
-        let (agent, server) = served(&profile, root.path()).await;
-        let s = server.shared.clone();
-        let errors = async |text: &str| {
-            let checked = ops::plan_check(&s, text).await;
-            let drafted: Vec<crate::plan::Problem> = checked["problems"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|problem| crate::plan::Problem {
-                    step: None,
-                    claim: None,
-                    code: None,
-                    error: problem["error"] == true,
-                    info: false,
-                    details: Vec::new(),
-                    message: problem["message"].as_str().unwrap().to_owned(),
-                    fixes: Vec::new(),
-                })
-                .collect();
-            let refused = drafted.iter().any(|problem| problem.error);
-            let left = problems_as_started(&s, text, drafted).await;
-            (refused, left.iter().any(|problem| problem.error))
-        };
-        let step = "ok approve @me Is main fixed?";
-        for waits in ["wait: plan 5353\n", "wait: overlapping\n"] {
-            assert_eq!(
-                errors(&format!("{waits}{step}")).await,
-                (true, false),
-                "{waits}"
-            );
-        }
-        for broken in [
-            format!("wait: plan 5353\nwait: release\n{step}"),
-            format!("wait: release\n{step}"),
-            format!("wait: plan 5353\n{step}\nfix after fnid @me:app Fix it"),
-        ] {
-            assert_eq!(errors(&broken).await, (true, true), "{broken}");
-        }
-        assert_eq!(errors(step).await, (false, false));
-        agent.shutdown().await;
-        server.stopped().await.unwrap();
     }
 
     /// Issue #2435: a worker, whose allowlist lets its boss delegate to it, isn't a boss for

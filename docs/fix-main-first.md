@@ -282,7 +282,8 @@ With no wait left, the plan starts with `wait: off`, so it doesn't wait at its s
 otherwise does. Their pull requests may conflict (see *Merging and conflicts* below).
 
 The plan's description, on its card, and the boss's comment on the issue both say what was left
-out: *Fix main first starts this plan without waiting for plan 5353 and pull request #4925.*
+out: *Fix main first starts this plan without waiting for plan 5353 and pull request #4925.* A
+description too long to take that as well is cut at its end, where it then says `…`.
 
 Anything else the plan waits for stays. To have a fix wait for a release, it waits for the
 release's issue (`wait: #4800`): `wait:` takes an issue, a pull request or a plan, and has no form
@@ -364,8 +365,9 @@ follows that one instead. And for a real break it reads main again: if main has 
 issue closes, and if a run now tries a [merged fix](#a-plans-merge-and-the-run-after-it), the
 issue waits for it; the drafted plan doesn't start either way.
 
-If a draft or a start fails (no model signed in, a plan that doesn't check out), the feed says
-why once, and the boss tries again 30 minutes later.
+If a draft or a start fails (no model signed in, a plan that doesn't check out), or GitHub can't
+say whether what the draft waits for is a pull request, the feed says why once, and the boss tries
+again 30 minutes later.
 
 ### A plan's merge, and the run after it
 

@@ -1930,9 +1930,9 @@ impl Intake<'_> {
     /// still holds the issue (see [`Intake::still_holds`]), it still asks for one (see
     /// [`Intake::gone`]), no other plan works on it (see [`Intake::other_plan`]) and, for a real
     /// one, no run tries a merged fix (see [`merged_fix`]) and main still fails, each read again
-    /// right before the start; a draft or start that fails is said once, and tried again
-    /// [`RETRY_MS`] later, but a failed read of the issue or of who holds it fails the look, and
-    /// the next one tries again.
+    /// right before the start; a draft, a read of what it waits for (see [`Intake::unheld`]) or a
+    /// start that fails is said once, and tried again [`RETRY_MS`] later, but a failed read of the
+    /// issue or of who holds it fails the look, and the next one tries again.
     async fn plan(&mut self, repo: &str, number: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -1959,7 +1959,12 @@ impl Intake<'_> {
         };
         let (text, left_out) = match self.boss.draft(ask).await {
             Ok(text) => {
-                let (text, left_out) = self.unheld(repo, &text).await?;
+                let (text, left_out) = match self.unheld(repo, &text).await {
+                    Ok(unheld) => unheld,
+                    Err(e) => {
+                        return self.failed(repo, number, "read what its plan waits for", &e);
+                    }
+                };
                 let text = self.placed(repo, number, diagnosis_unapplied(&text));
                 (crate::plan::with_priority(&text, priority), left_out)
             }
@@ -2062,7 +2067,8 @@ impl Intake<'_> {
     /// Drafted plan `text` for an issue of `repo` as it starts, waiting for no plan, pull request
     /// or overlapping work (#4938, see [`placing::unheld`]), and what to add to the comment that
     /// says it started: what was left out, if anything. GitHub says which of the numbers it waits
-    /// for are pull requests: a failed read fails the look, and the next one tries again.
+    /// for are pull requests: a failed read counts as a failed draft (see [`Intake::failed`]), so
+    /// that no look drafts the plan again while GitHub refuses it.
     async fn unheld(&self, repo: &str, text: &str) -> Result<(String, String)> {
         let named = placing::waited_for(text);
         let mut pulls = Vec::new();

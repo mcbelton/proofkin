@@ -15,9 +15,9 @@ use crate::agent::PeerInfo;
 use crate::check_history::CheckHistory;
 use crate::plan::conventions::Linked;
 use crate::plan::{
-    NamedIssue, Pin, Plan, Recipients, SquadStore, Step, Target, Wait, ancestors, choose_peer,
-    continuation_after, off_machine, pr_branch_sources, preflight, pull_request_refusal, squad_of,
-    step_text_at, with_agent,
+    MAX_ABOUT, NamedIssue, Pin, Plan, Recipients, SquadStore, Step, Target, Wait, ancestors,
+    choose_peer, continuation_after, off_machine, pr_branch_sources, preflight,
+    pull_request_refusal, squad_of, step_text_at, with_agent,
 };
 use crate::profile::Profile;
 use crate::skills::Skills;
@@ -65,6 +65,8 @@ impl std::fmt::Display for LeftOut {
 pub(crate) struct Unheld {
     pub(crate) text: String,
     pub(crate) left_out: Vec<LeftOut>,
+    /// Whose the bare numbers it still waits for are (see [`Unheld::name_in`]).
+    bare: Option<String>,
 }
 
 /// Drafted plan `text` without what would hold the fix behind other work (#4938): its `wait:`
@@ -118,7 +120,11 @@ pub(crate) fn unheld(text: &str, mut is_pull: impl FnMut(&NamedIssue) -> bool) -
     } else {
         joined(&out, text)
     };
-    Unheld { text, left_out }
+    Unheld {
+        text,
+        left_out,
+        bare: None,
+    }
 }
 
 /// The issues and pull requests drafted plan `text` waits for, which only GitHub tells apart.
@@ -136,7 +142,8 @@ pub(super) fn waited_for(text: &str) -> Vec<NamedIssue> {
 impl Unheld {
     /// The plan as Fix main first starts it: with no wait left, it says `wait: off`, as the plan
     /// conventions would make even an urgent plan wait for overlapping work at its start (#2577);
-    /// and its description, which its card shows, names what was left out.
+    /// and its description, which its card shows, names what was left out, cut at its end when
+    /// it is too long for both.
     pub(crate) fn starting(&self) -> String {
         let (plan, errors) = Plan::parse_lines(&self.text);
         let text = if errors.is_empty() && plan.waits.is_empty() && !plan.wait_off {
@@ -147,25 +154,24 @@ impl Unheld {
         let Some(note) = self.note() else {
             return text;
         };
-        let noted = described(&text, &note);
-        // A description with no room for it stays as drafted.
+        let noted = described(&with_room_for(&text, &note), &note);
+        // One whose description can't take it even so stays as drafted.
         if Plan::parse_lines(&noted).1.len() > errors.len() {
             return text;
         }
         noted
     }
 
-    /// Names the pull requests written as bare numbers, left out, as `repo`'s: the issue and the
-    /// card that name them are another repository's.
+    /// Names what was written as a bare number, left out or still waited for, as `repo`'s: the
+    /// issue and the card that name them are another repository's. The plan's own lines stay, as
+    /// they are read in its tracker.
     pub(super) fn name_in(&mut self, repo: &str) {
         for left in &mut self.left_out {
-            if let LeftOut::Pull(pull @ NamedIssue::Local(_)) = left {
-                *pull = NamedIssue::Qualified {
-                    repo: repo.to_owned(),
-                    number: pull.number(),
-                };
+            if let LeftOut::Pull(pull) = left {
+                *pull = qualified(pull, repo);
             }
         }
+        self.bare = Some(repo.to_owned());
     }
 
     /// What the plan's card and its issue say was left out: none when nothing was.
@@ -181,11 +187,28 @@ impl Unheld {
         );
         let kept = Plan::parse_lines(&self.text).0.waits;
         if !kept.is_empty() {
-            let kept: Vec<String> = kept.iter().map(ToString::to_string).collect();
+            let kept: Vec<String> = kept
+                .iter()
+                .map(|wait| match (wait, &self.bare) {
+                    (Wait::Issue(issue), Some(repo)) => qualified(issue, repo).to_string(),
+                    _ => wait.to_string(),
+                })
+                .collect();
             let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
             note += &format!(" It still waits for {}.", listed(&kept));
         }
         Some(note)
+    }
+}
+
+/// `issue`, as `repo`'s when it is a bare number.
+fn qualified(issue: &NamedIssue, repo: &str) -> NamedIssue {
+    match issue {
+        NamedIssue::Local(number) => NamedIssue::Qualified {
+            repo: repo.to_owned(),
+            number: *number,
+        },
+        NamedIssue::Qualified { .. } | NamedIssue::Hosted { .. } => issue.clone(),
     }
 }
 
@@ -201,15 +224,16 @@ fn held_by(entry: &str, is_pull: &mut dyn FnMut(&NamedIssue) -> bool) -> Option<
     if entry.eq_ignore_ascii_case("overlapping") {
         return Some(LeftOut::Overlapping);
     }
-    let number = entry
-        .get(..4)
-        .filter(|word| word.eq_ignore_ascii_case("plan"))
-        .map(|_| entry[4..].trim_start_matches(['-', '_', ':', '#']));
-    let wait = match number {
-        Some(number) => Wait::parse(&format!("plan {number}")),
-        None => Wait::parse(entry),
-    };
-    match wait.ok()? {
+    // As it is first: the owner of `planet/app#4925` only starts as a plan does.
+    let wait = Wait::parse(entry).ok().or_else(|| {
+        let word = entry.get(..4)?;
+        if !word.eq_ignore_ascii_case("plan") {
+            return None;
+        }
+        let number = entry[4..].trim_start_matches(['-', '_', ':', '#']);
+        Wait::parse(&format!("plan {number}")).ok()
+    });
+    match wait? {
         Wait::Plan(plan) => Some(LeftOut::Plan(plan)),
         Wait::Issue(issue) => is_pull(&issue).then_some(LeftOut::Pull(issue)),
     }
@@ -236,7 +260,8 @@ fn wait_lines(line: &str, rest: &str, leaves_out: &mut dyn FnMut(&str) -> bool) 
 
 /// Step line `line` without the entries of its `after` that `leaves_out` takes, none of them one
 /// of the plan's own `steps`, nor in its `apply=`, which takes only steps of its `after`. With
-/// none left, either goes.
+/// none left, either goes. On a line that doesn't read as a step, where its options end isn't
+/// known, so each `apply=` stays and the plan is refused with its words as drafted.
 fn own_steps_only(
     line: &str,
     steps: &BTreeSet<&str>,
@@ -269,7 +294,8 @@ fn own_steps_only(
         }
     };
     let mut changes = vec![(*after, list + entries.len(), without("after ", entries))];
-    let task = step_text_at(line).unwrap_or(line.len());
+    // With a word after it, so a line whose task is all on the lines under it has an end too.
+    let task = step_text_at(&format!("{line} x")).unwrap_or(0);
     for (at, word) in options.iter().take_while(|(at, _)| *at < task) {
         if let Some(applied) = word.strip_prefix("apply=") {
             changes.push((*at, at + word.len(), without("apply=", applied)));
@@ -688,6 +714,21 @@ fn described(text: &str, note: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
     let indent = |line: &str| line[..line.len() - line.trim_start().len()].to_owned();
+    let Some((n, next)) = about_lines(&lines) else {
+        return headed(text, &format!("about: {note}"));
+    };
+    let under = lines[n + 1..next]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| indent(line))
+        .min_by_key(String::len);
+    let pad = under.unwrap_or_else(|| format!("{}  ", indent(lines[n])));
+    out.splice(next..next, [String::new(), format!("{pad}{note}")]);
+    joined(&out, text)
+}
+
+/// Where the description (`about:`) of the plan of `lines` starts, and the line after it.
+fn about_lines(lines: &[&str]) -> Option<(usize, usize)> {
     let mut n = 0;
     while n < lines.len() {
         let line = lines[n].trim();
@@ -695,20 +736,43 @@ fn described(text: &str, note: &str) -> String {
             n += 1;
             continue;
         }
-        let next = continuation_after(&lines, n).1;
+        let next = continuation_after(lines, n).1;
         if line.starts_with("about:") {
-            let under = lines[n + 1..next]
-                .iter()
-                .filter(|line| !line.trim().is_empty())
-                .map(|line| indent(line))
-                .min_by_key(String::len);
-            let pad = under.unwrap_or_else(|| format!("{}  ", indent(lines[n])));
-            out.splice(next..next, [String::new(), format!("{pad}{note}")]);
-            return joined(&out, text);
+            return Some((n, next));
         }
         n = next;
     }
-    headed(text, &format!("about: {note}"))
+    None
+}
+
+/// Plan `text` with the end of its description cut, and `…` there, when [`described`] would take
+/// it over the longest one with `note`.
+fn with_room_for(text: &str, note: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let about = Plan::parse_lines(text).0.about;
+    let (Some(about), Some((n, next))) = (about, about_lines(&lines)) else {
+        return text.to_owned();
+    };
+    // The note goes under an empty line.
+    let room = MAX_ABOUT.saturating_sub(note.chars().count() + 2);
+    if about.chars().count() <= room {
+        return text.to_owned();
+    }
+    let cut: String = about.chars().take(room.saturating_sub(1)).collect();
+    let cut = format!("{}…", cut.trim_end());
+    let pad = &lines[n][..lines[n].len() - lines[n].trim_start().len()];
+    let mut written = cut.lines();
+    let mut about = vec![format!(
+        "{pad}about: {}",
+        written.next().unwrap_or_default()
+    )];
+    about.extend(written.map(|line| match line {
+        "" => String::new(),
+        line => format!("{pad}  {line}"),
+    }));
+    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    out.splice(n..next, about);
+    joined(&out, text)
 }
 
 /// Plan `text` with header line `header` after its first comment lines.
@@ -778,6 +842,17 @@ mod tests {
                 "pull request acme/app#5001",
             ),
             (after("overlapping"), fix.clone(), "overlapping work"),
+            // An owner whose name starts as a plan's does.
+            (
+                format!("wait: planet/app#4925\n{step}"),
+                step.into(),
+                "pull request planet/app#4925",
+            ),
+            (
+                after("planet/app#4925"),
+                fix.clone(),
+                "pull request planet/app#4925",
+            ),
             // Lists of both.
             (
                 after("plan-5353,find,#4925"),
@@ -855,6 +930,60 @@ mod tests {
         }
     }
 
+    /// On a line the parser doesn't take as a step, here a pull request step with `apply=`, what
+    /// looks like an option may be its title's: each stays, and the plan is refused. On one it
+    /// takes, the title's stays and the option's goes, also with its task on the lines under it.
+    #[test]
+    fn a_title_keeps_the_words_that_look_like_an_option() {
+        let plan = |ship: &str| format!("fix @w:app Fix it\n{ship}");
+        for (drafted, kept, parses) in [
+            (
+                "ship after fix,#4925 pr @w:app apply=#4925 Title apply=#4925",
+                "ship after fix pr @w:app apply=#4925 Title apply=#4925",
+                false,
+            ),
+            (
+                "ship after fix,#4925 @w:app apply=fix,#4925 Title apply=#4925",
+                "ship after fix @w:app apply=fix Title apply=#4925",
+                true,
+            ),
+            (
+                "ship after fix,#4925 @w:app apply=fix,#4925\n  Title apply=#4925",
+                "ship after fix @w:app apply=fix\n  Title apply=#4925",
+                true,
+            ),
+        ] {
+            let unheld = unheld(&plan(drafted), is_pull);
+            assert_eq!(unheld.text, plan(kept));
+            assert_eq!(Plan::parse(&unheld.text).is_ok(), parses, "{kept}");
+        }
+    }
+
+    /// A description as long as one may be is cut at its end, so the card still names what was
+    /// left out; one with just enough room stays whole.
+    #[test]
+    fn the_longest_description_still_says_what_was_left_out() {
+        let note = "Fix main first starts this plan without waiting for plan 5353.";
+        let room = MAX_ABOUT - note.chars().count() - 2;
+        for (chars, whole) in [(MAX_ABOUT, false), (room + 1, false), (room, true)] {
+            let words = "x".repeat(chars - "Why é.\n\n".chars().count());
+            let drafted =
+                format!("// Drafted\nabout: Why é.\n\n  {words}\nwait: plan 5353\na @w:app x\n");
+            let about = Plan::parse_lines(&drafted).0.about.unwrap();
+            assert_eq!(about.chars().count(), chars);
+            let text = unheld(&drafted, is_pull).starting();
+            let plan = Plan::parse(&text).unwrap();
+            let said = plan.about.unwrap();
+            let before = said.strip_suffix(&format!("\n\n{note}")).unwrap();
+            assert!(before.starts_with("Why é.\n\nxx"), "{before}");
+            assert_eq!(before == about, whole, "{chars}");
+            assert_eq!(before.ends_with('…'), !whole, "{chars}");
+            assert_eq!(plan.steps.len(), 1);
+            assert!(plan.wait_off);
+            assert_eq!(unheld(&text, is_pull).starting(), text, "once");
+        }
+    }
+
     /// A plan with no wait left starts with `wait: off`, so the conventions add it none; one with
     /// a wait left keeps that. Its description names what was left out, in the words the issue's
     /// comment has, after what it said.
@@ -881,13 +1010,16 @@ mod tests {
         assert_eq!(plan.waits, [Wait::parse("#4800").unwrap()]);
 
         // Tracked in another repository than the issue's, a bare number is that one's.
-        let mut elsewhere = unheld("wait: #4925\na @w:app x\n", is_pull);
+        let drafted = "wait: #4925\nwait: #4800\nwait: acme/app#7\na @w:app x\n";
+        let mut elsewhere = unheld(drafted, is_pull);
         elsewhere.name_in("acme/plans");
-        let note = elsewhere.note().unwrap();
-        assert!(
-            note.ends_with("for pull request acme/plans#4925."),
-            "{note}"
-        );
+        let said = "Fix main first starts this plan without waiting for pull request \
+                    acme/plans#4925. It still waits for acme/plans#4800 and acme/app#7.";
+        assert_eq!(elsewhere.note().as_deref(), Some(said));
+        let plan = Plan::parse(&elsewhere.starting()).unwrap();
+        assert_eq!(plan.about.as_deref(), Some(said));
+        // Its line stays, as the plan's tracker is where it is read.
+        assert_eq!(plan.waits[0], Wait::parse("#4800").unwrap());
 
         let (plan, note) = starting("a @w:app x\n");
         assert_eq!((plan.about, note), (None, None));
