@@ -50,7 +50,8 @@ assert.doesNotMatch(text($("#peer-list")), /restarts on its own/);
 
 renderMe();
 assert.match(text($("#facts")), /proofkin service install --profile boss -- --ui/);
-// Each word of the command with a hyphen, the profile's name too, is whole on one line (#1676).
+// Each word of the command with a hyphen, the profile's name and the bare -- too, is whole on one
+// line (#1676).
 assert.deepEqual(whole($("#facts")), ["--profile", "--", "--ui"]);
 state.me.profile = "work-laptop";
 renderMe();
