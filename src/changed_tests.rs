@@ -39,6 +39,7 @@ use crate::check_history::{BinaryRun, BinaryTime, CheckTime, TestRun, TestTimes,
 use crate::check_slots::CheckSlots;
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
+use crate::pulls::ci::included_files;
 use crate::spec::CHANGED;
 
 /// The first release whose workers run the `changed` check: a plan check refuses it on
@@ -344,8 +345,8 @@ fn programs<'a>(dir: &Path, binaries: &Binaries<'a>, times: &TestTimes) -> Vec<P
 }
 
 /// Whether the program of `package` with the root file `root` (a path in the step's folder
-/// `dir`) holds the test `name`: in that file, or in the file of one of its modules. `read`
-/// keeps the names of the tests in each file it reads.
+/// `dir`) holds the test `name`: in that file, in the file of one of its modules, or in one that
+/// such a file includes by `include!`. `read` keeps the names of the tests in each file it reads.
 fn holds(
     dir: &Path,
     package: &str,
@@ -355,9 +356,20 @@ fn holds(
 ) -> bool {
     let mut has = |file: String, test: &str| {
         let tests = read.entry(file).or_insert_with_key(|file| {
-            let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-            let tests = test_functions(&text.replace('\r', ""));
-            tests.into_iter().map(|(name, _)| name).collect()
+            let text_of = |file: &str| {
+                let text = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+                text.replace('\r', "")
+            };
+            let text = text_of(file);
+            let mut tests: BTreeSet<String> = (test_functions(&text).into_iter())
+                .map(|(name, _)| name)
+                .collect();
+            for (scope, included) in included_files(file, &text) {
+                for (name, _) in test_functions(&text_of(&included)) {
+                    tests.insert([scope.as_slice(), &[name]].concat().join("::"));
+                }
+            }
+            tests
         });
         tests.contains(test)
     };
@@ -940,9 +952,20 @@ fn package_of(dir: &Path, file: &str) -> Option<(String, String)> {
 }
 
 /// The target whose tests a package's file at `rel` holds, the module path of the file in it,
-/// and whether it is an integration test's; none for a file of no target the check knows.
-fn target_of(package: &Path, rel: &str) -> Option<(Target, String, bool)> {
+/// and whether it is an integration test's; none for a file of no target the check knows. A file
+/// in a folder of `tests/` that an integration test's root file includes by `include!` is that
+/// test's, whatever `mod` names it too.
+pub(crate) fn target_of(package: &Path, rel: &str) -> Option<(Target, String, bool)> {
     let parts: Vec<&str> = rel.split('/').collect();
+    let included = |name: &str| {
+        let scope = included_at(package, name, rel)?;
+        Some((Target::Test(name.to_owned()), scope, true))
+    };
+    if let ["tests", name, _, ..] = parts[..]
+        && let Some(found) = included(name)
+    {
+        return Some(found);
+    }
     let unit = |target, rest: &[&str]| Some((target, module_path(rest), false));
     match parts.as_slice() {
         ["src", "lib.rs"] => unit(Target::Lib, &[]),
@@ -965,8 +988,34 @@ fn target_of(package: &Path, rel: &str) -> Option<(Target, String, bool)> {
         {
             Some((Target::Test((*name).to_owned()), module_path(rest), true))
         }
+        // One that the root file of a test named otherwise than its folder may include.
+        ["tests", _, _, ..] => {
+            let entries = std::fs::read_dir(package.join("tests")).ok()?;
+            let names: BTreeSet<String> = (entries.flatten())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .map(|name| name.strip_suffix(".rs").unwrap_or(&name).to_owned())
+                .filter(|name| !name.starts_with('-'))
+                .collect();
+            names.iter().find_map(|name| included(name))
+        }
         _ => None,
     }
+}
+
+/// The module path at which integration test `name` of `package` has the file at `rel`, if its
+/// root file includes that by `include!`: empty for one included outside any inline module.
+fn included_at(package: &Path, name: &str, rel: &str) -> Option<String> {
+    let roots = [format!("tests/{name}.rs"), format!("tests/{name}/main.rs")];
+    roots.iter().find_map(|root| {
+        let text = std::fs::read_to_string(package.join(root)).ok()?;
+        // Reading all of a large file's code takes long, and most include nothing.
+        if !text.contains("include!") || !text.contains(rel.rsplit('/').next()?) {
+            return None;
+        }
+        let mut included = included_files(root, &text).into_iter();
+        let (scope, _) = included.find(|(_, file)| file == rel)?;
+        Some(scope.join("::"))
+    })
 }
 
 /// The module path of a file at `rest` under its target's root folder: `a::b` for `a/b.rs`
@@ -2769,6 +2818,76 @@ mod more;
         );
     }
 
+    /// The tests of a file that an integration test's root includes are that target's, by the
+    /// names they have where it is included; those of a file beside it that it doesn't aren't.
+    #[test]
+    fn the_changed_check_picks_the_tests_of_a_file_its_target_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tests/cli")).unwrap();
+        let ui = "#[cfg(false)]\n#[path = \"ui/pages.rs\"]\nmod pages;\n\
+                  include!(\"ui/pages.rs\");\nmod web { include!(\"ui/web.rs\"); }\n\
+                  // include!(\"ui/other.rs\");\n";
+        for (file, text) in [
+            ("Cargo.toml", ""),
+            ("tests/ui.rs", ui),
+            ("tests/cli/main.rs", "mod args;\ninclude!(\"runs.rs\");\n"),
+            ("tests/web.rs", "include!(\"parts/forms.rs\");\n"),
+        ] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        let before = "#[test]\nfn kept() {}\n#[test]\nfn edited() { one(); }\n";
+        let changes = [
+            "tests/ui/pages.rs",
+            "tests/ui/web.rs",
+            "tests/ui/other.rs",
+            "tests/cli/runs.rs",
+            "tests/cli/args.rs",
+            "tests/parts/forms.rs",
+        ]
+        .map(|path| FileChange {
+            path: path.to_owned(),
+            before: Some(before.to_owned()),
+            after: Some(before.replace("one", "two")),
+        });
+        let selection = select(dir.path(), &changes);
+        let selected: Vec<(&Target, &str)> = (selection.tests.iter())
+            .map(|test| (&test.unit.target, test.name.as_str()))
+            .collect();
+        let [ui, cli, web] = ["ui", "cli", "web"].map(|name| Target::Test(name.into()));
+        assert_eq!(
+            selected,
+            [
+                (&ui, "edited"),
+                (&ui, "web::edited"),
+                (&cli, "edited"),
+                (&cli, "args::edited"),
+                (&web, "edited"),
+            ]
+        );
+        assert_eq!(selection.unmapped, ["tests/ui/other.rs"]);
+    }
+
+    /// The program of a root file holds the tests of the files that one includes, by the names
+    /// they have there, and not by those of a `mod` that is never built.
+    #[test]
+    fn a_program_holds_the_tests_of_the_files_its_root_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("core/tests/ui")).unwrap();
+        let ui = "#[cfg(false)]\n#[path = \"ui/pages.rs\"]\nmod pages;\n\
+                  include!(\"ui/pages.rs\");\nmod web { include!(\"ui/web.rs\"); }\n";
+        for (file, text) in [
+            ("ui.rs", ui),
+            ("ui/pages.rs", "#[test]\nfn loads() {}\n"),
+            ("ui/web.rs", "#[test]\nfn saves() {}\n"),
+        ] {
+            std::fs::write(dir.path().join("core/tests").join(file), text).unwrap();
+        }
+        let mut read = BTreeMap::new();
+        let mut held = |name| holds(dir.path(), "core", "core/tests/ui.rs", name, &mut read);
+        assert!(held("loads") && held("web::saves"));
+        assert!(!held("pages::loads") && !held("saves"));
+    }
+
     #[test]
     fn the_changed_check_reads_each_tests_outcome_even_from_output_cut_before_its_line() {
         let output = concat!(
@@ -3491,6 +3610,32 @@ mod more;
             !both.passed && both.output.contains("Failed: `new_api_works`."),
             "{both:?}"
         );
+    }
+
+    /// An edited test in a file that its target's root includes runs, by the name it has there,
+    /// and fails the check when it fails.
+    #[tokio::test]
+    async fn the_changed_check_runs_an_edited_test_of_an_included_file() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        package_at(dir);
+        std::fs::create_dir_all(dir.join("tests/ui")).unwrap();
+        let ui = "#[cfg(false)]\n#[path = \"ui/pages.rs\"]\nmod pages;\n\
+                  use sample::add;\ninclude!(\"ui/pages.rs\");\n";
+        let pages = "#[test]\nfn page_adds() {\n    assert_eq!(add(1, 2), 3);\n}\n";
+        std::fs::write(dir.join("tests/ui.rs"), ui).unwrap();
+        std::fs::write(dir.join("tests/ui/pages.rs"), pages).unwrap();
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "pages"]);
+        let base = git_in(dir, &["rev-parse", "HEAD"]);
+
+        let edited = pages.replace("2), 3)", "2), 4)");
+        std::fs::write(dir.join("tests/ui/pages.rs"), edited).unwrap();
+        let failing = run_changed(dir, &base, root.path()).await;
+        let output = &failing.output;
+        assert!(!failing.passed, "{output}");
+        assert!(output.contains("Failed: `page_adds`."), "{output}");
+        assert!(output.contains("test page_adds ... FAILED"), "{output}");
     }
 
     /// Issue #1319: a test that fails with the change and on the commit the step started from

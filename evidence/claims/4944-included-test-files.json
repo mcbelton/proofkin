@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "INCLUDED-TEST-FILES-4944",
+      "area": "pull-requests",
+      "claim": "A test in a Rust file that its target's source includes by `include!` with a literal path (issue #4944) belongs to that target, by the name it has where the file is included: with no module of its own, or with the inline module that includes it. The `changed` check runs such a test when a change adds or edits it in a folder of `tests/`, where `tests/NAME.rs` or `tests/NAME/main.rs` includes its file, and the test tool takes that file's path and runs target `NAME`. Proofkin finds the test's file when it decides whether its CI failure looks unrelated to a change, and takes it to depend on the file that includes it and on what that one depends on. A file read by a name that one of the two files may import for the other can't be worked out, so a failure other than a timeout goes to the model.",
+      "tests": [
+        "lib::changed_tests::the_changed_check_picks_the_tests_of_a_file_its_target_includes",
+        "lib::changed_tests::the_changed_check_runs_an_edited_test_of_an_included_file",
+        "lib::changed_tests::a_program_holds_the_tests_of_the_files_its_root_includes",
+        "lib::checks_mcp::named_tests_with_shell_characters_spaces_or_paths_outside_tests_are_refused",
+        "lib::pulls::ci::unrelated::a_test_in_an_included_file_is_found_by_the_name_it_has_where_it_is_included",
+        "lib::pulls::ci::unrelated::a_file_read_by_what_an_including_or_included_file_imports_goes_to_the_model"
+      ]
+    }
+  ]
+}
