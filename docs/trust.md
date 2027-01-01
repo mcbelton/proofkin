@@ -1097,13 +1097,26 @@ happens on the pull request's host, and nothing here changes who may approve.
   the boss (owner-only), from which nothing is removed, as from the audit log. The Work IQ audit
   line of the call keeps only the SHA-256 and length of the query, as for any Work IQ call, with
   the purpose `approval-message`.
+- **Asking for a pull request by its link** is for the owner at this machine too, in the web UI or
+  with `proofkin repo notify ask --send`
+  ([Ask for approval](work-iq.md#ask-for-approval-of-any-open-pull-request)), also for one that
+  Proofkin didn't open and while the repository's messages are off. The boss shows the exact
+  message, its channel and the people it names, and posts it only once the owner confirms that
+  one: when anything in it would be different by then, it posts nothing and shows it anew.
+  `--send` asks for that in a terminal, and is refused as `on` is for a model's step, a check, a
+  hook, an MCP server and a digital worker, under the same limits as the guards above. Without
+  `--send` it only shows the message, which a model's step may do too. A link counts only as the
+  `https` page of a pull request, and where its repository has no channel, nothing is read. A
+  message shown is kept in memory only, for an hour, and sent at most once. Everything above holds
+  for it, *never twice* and the daily limit included, but it isn't tried again by itself. The
+  pull requests are only read.
 - **Leaving a pull request out** (*Not this one*) is for the owner at this machine too. A plan's
   author can only turn the message off for a step, with `tell=off`.
 - **The test message goes to the owner only**, never to the channel. The channel check
   (`proofkin workiq check-writes --channel`) is the one post the owner's own command makes in a
-  real channel; besides the boss's message from a pull request step, no plan step, test or
-  worker posts in one. All of them go through the audited Work IQ client and count against its
-  budgets.
+  real channel; besides the boss's message from a pull request step and the ones the owner asks
+  for, no plan step, test or worker posts in one. All of them go through the audited Work IQ
+  client and count against its budgets.
 - **The tenant's policy still applies.** Work IQ's policy allows no changes by default; a
   refusal is a decision, and is told as such. One of a channel check or of a message stops the
   messages in that channel until a check posts there. While the file that keeps these refusals

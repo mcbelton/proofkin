@@ -7,15 +7,18 @@
 //! is followed. What a step reports is a worker's word: the boss reads the pull request itself
 //! just before a message asks for it ([`approval_read`]), when it has an account for its host, and
 //! asks for nothing it finds otherwise, such as one from another branch than the step's.
+//!
+//! The owner's Ask for approval ([`super::ask`]) looks at pull requests and posts through the same
+//! desk, so that both have one log, one turn to send, and one way to read a pull request.
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use chrono::{Local, TimeZone};
 use serde_json::{Value, json};
@@ -23,17 +26,19 @@ use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use super::ask::Previews;
 use super::message::{MAX_PEOPLE, Message, PullRequest, Rendered, listing};
 use super::outbox::{Asked, Draft, Outbox, Outcome, Over, Report, Sender, State, Still};
 use super::settings::{
-    ApprovalMessages, Connections, Effective, Limit, Place, RepoMessages, WorkIq,
+    ApprovalMessages, Connections, Effective, Limit, Place, RepoMessages, Setting, WorkIq,
 };
 use crate::agent::PeerInfo;
-use crate::inbox::repos::ChannelRef;
-use crate::profile::Profile;
+use crate::inbox::repos::{ChannelRef, Invalid};
+use crate::profile::{Profile, WorkIqAccount};
 use crate::pulls::approval_need::ApprovalNeeded;
 use crate::pulls::approval_read::{self, Seen, Told};
 use crate::pulls::approvals::said as said_of;
+use crate::pulls::retry::PullRef;
 use crate::repo_account::RepoRef;
 use crate::repo_settings::same_repo;
 use crate::workiq::account::CLI_USER;
@@ -46,6 +51,8 @@ use crate::workiq::write_check::Answer;
 const PACE: Duration = Duration::from_secs(30);
 /// How many of a repository's last messages are shown.
 const LAST: usize = 5;
+/// How long a look at a pull request the owner asks for may take.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What a step says of its pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +110,9 @@ struct Inner {
 /// See the module's documentation.
 pub struct Desk {
     profile: Profile,
-    outbox: Outbox,
+    pub(super) outbox: Outbox,
+    /// What the owner was shown of messages they may send.
+    pub(super) previews: Previews,
     pace: Duration,
     inner: Mutex<Inner>,
     /// The peers that were connected when a step last reported.
@@ -126,6 +135,7 @@ impl Desk {
     fn new(profile: &Profile, clock: Arc<dyn Clock>, pace: Duration) -> Arc<Self> {
         Arc::new(Self {
             outbox: Outbox::new(&profile.dir, clock),
+            previews: Previews::default(),
             profile: profile.clone(),
             pace,
             inner: Mutex::default(),
@@ -388,7 +398,7 @@ impl Desk {
 
     /// How many more pull requests of their plans wait for those of `repo` in `pulls`, when any
     /// does.
-    fn holding_up(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Option<usize> {
+    pub(super) fn holding_up(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Option<usize> {
         let inner = lock(&self.inner);
         let asked: Vec<&Followed> = (inner.followed.iter())
             .filter(|known| {
@@ -404,6 +414,110 @@ impl Desk {
         held.retain(|step| !asked.iter().any(|known| known.by == **step));
         Some(held.len()).filter(|&held| held > 0)
     }
+
+    /// What the settings say of a message about `repo` that the owner asks for, whether its
+    /// messages are on or not, or why none can be sent now.
+    pub(super) fn chosen(&self, repo: &RepoRef) -> Result<Chosen> {
+        let setup = self.setup()?;
+        let (settings, _) = setup.of(repo);
+        let channel = setup.channel_by_hand(repo)?;
+        Ok(Chosen {
+            repo: settings.repo.clone(),
+            asked_by: asked_by(&setup.profile)?,
+            channel,
+            mention_channel: settings.mention_channel(),
+            workiq: setup.workiq,
+            profile: setup.profile,
+        })
+    }
+
+    /// What the boss finds of `pull`, of `repo`, for a message the owner asks for: its head and
+    /// its facts when it waits only for an approval, else what isn't ready, in words. Where the
+    /// boss has no account that reads it, the word of a step that follows it now counts, as for
+    /// the queue's messages.
+    pub(super) async fn look(
+        &self,
+        repo: &RepoRef,
+        pull: &PullRef,
+    ) -> Result<(String, PullRequest), String> {
+        let followed = self.followed(repo, pull.number);
+        let (needed, builds_on) = match followed.as_ref().map(|known| &known.said) {
+            Some(Said::Needed {
+                needed, builds_on, ..
+            }) => (Some(needed), *builds_on),
+            _ => (None, None),
+        };
+        let told = Told {
+            number: pull.number,
+            url: &pull.url,
+            head: None,
+            branch: followed.as_ref().and_then(|known| known.branch.as_deref()),
+            pusher: needed.and_then(|needed| needed.pusher.as_deref()),
+            boss_merges: needed.is_some_and(|needed| needed.boss_merges),
+        };
+        let found = |seen: &ApprovalNeeded| {
+            let mut facts = PullRequest {
+                builds_on,
+                ..seen.message()
+            };
+            // Only a step that follows it says who merges it.
+            facts.after_approval = facts.after_approval.filter(|_| needed.is_some());
+            (seen.head.clone(), facts)
+        };
+        let here = followed.as_ref().is_some_and(|known| !known.away);
+        let looking = approval_read::look(&self.profile, repo, told);
+        let seen = tokio::time::timeout(LOOK_TIMEOUT, looking)
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("looking at it took too long")));
+        match seen {
+            Ok(Seen::Needed(seen)) => Ok(found(&seen)),
+            Ok(Seen::NoAccount(why)) => match needed.filter(|_| here) {
+                Some(needed) => Ok(found(needed)),
+                None => Err(format!("the boss can't read it: {why}")),
+            },
+            Ok(Seen::NotNow) => Err("it changed while the boss looked at it".to_owned()),
+            Ok(Seen::More(why)) => Err(why),
+            Ok(Seen::Approved) => Err("it has the approval it needs".to_owned()),
+            Ok(Seen::Merged) => Err("it is merged, not open".to_owned()),
+            Ok(Seen::Closed) => Err("it is closed, not open".to_owned()),
+            Err(error) => Err(format!("the boss couldn't read it: {}", said_of(&error))),
+        }
+    }
+
+    /// A message, as [`message_json`] says it, with its `pulls`' numbers.
+    pub(super) fn shown(&self, asked: &Asked) -> Value {
+        let last = Last {
+            messages: Vec::new(),
+            sending: self.outbox.sending(),
+        };
+        let mut shown = last.shown(asked);
+        shown["pulls"] = asked.pulls.iter().map(|pull| pull.number).collect();
+        shown
+    }
+}
+
+/// See [`Desk::chosen`].
+pub(super) struct Chosen {
+    pub profile: Profile,
+    /// The repository, as its settings write it.
+    pub repo: RepoRef,
+    /// The channel as it is saved: it may have no IDs yet while messages are off.
+    pub channel: ChannelRef,
+    pub mention_channel: bool,
+    pub asked_by: String,
+    pub workiq: WorkIq,
+}
+
+/// Who asks for a message, for the last check of the settings before its post.
+#[derive(Clone, Copy)]
+pub(super) enum By<'a> {
+    Queue,
+    /// The owner, with the channel as it was saved when they looked at the message, and the
+    /// account it was to be posted as, with its holder's folder.
+    Owner {
+        channel: &'a ChannelRef,
+        account: &'a (PathBuf, WorkIqAccount),
+    },
 }
 
 /// The profile's settings, where its repositories are and what Work IQ lets it send, as they are
@@ -450,6 +564,27 @@ impl Setup {
             return Err(limit.describe());
         }
         (settings.channel().cloned()).ok_or_else(|| Limit::NoChannel.describe())
+    }
+
+    /// The channel the owner's own message about `repo` goes to, whether its messages are on or
+    /// not, or why none can be sent now.
+    fn channel_by_hand(&self, repo: &RepoRef) -> Result<ChannelRef> {
+        let (settings, effective) = self.of(repo);
+        let Some(channel) = settings.channel() else {
+            return Err(anyhow!(Invalid {
+                field: Setting::Channel.name(),
+                why: format!(
+                    "{} for {repo}, so nothing can be sent: choose one in its settings of messages \
+                     to code owners (or `proofkin repo notify set --repo {repo} --channel \
+                     TEAM/CHANNEL`). Its automatic messages can stay off",
+                    Limit::NoChannel.describe()
+                ),
+            }));
+        };
+        if let Some(limit) = effective.limits.first() {
+            bail!("nothing can be sent for {repo} now: {}", limit.describe());
+        }
+        Ok(channel.clone())
     }
 }
 
@@ -507,7 +642,7 @@ impl Sender for Desk {
         let told = Told {
             number,
             url: &needed.url,
-            head: &needed.head,
+            head: Some(&needed.head),
             branch: branch.as_deref(),
             pusher: needed.pusher.as_deref(),
             boss_merges: needed.boss_merges,
@@ -553,6 +688,20 @@ impl Sender for Desk {
     }
 
     async fn send(&self, repo: &RepoRef, to: &ChannelRef, message: &Rendered) -> Answer {
+        self.post(repo, to, message, By::Queue).await
+    }
+}
+
+impl Desk {
+    /// Posts `message`, of `repo`, in the channel `to`, in one call that is never made again,
+    /// unless the account or the settings changed since it was made.
+    pub(super) async fn post(
+        &self,
+        repo: &RepoRef,
+        to: &ChannelRef,
+        message: &Rendered,
+        by: By<'_>,
+    ) -> Answer {
         let connect = || {
             let profile = self.profile.reload()?;
             let (holder, account) = profile.workiq_account()?;
@@ -567,31 +716,48 @@ impl Sender for Desk {
                 };
             }
         };
-        // The client posts as the account it was made for, whatever the owner chose since.
+        // The client posts as the account it was made for, whatever the owner chose since: that
+        // must be the account used now, and the one the owner was shown.
+        let posts_as = |dir: &Path, other: &WorkIqAccount| {
+            dir == holder.dir
+                && (&other.connection, &other.upn, &other.tenant_id)
+                    == (&account.connection, &account.upn, &account.tenant_id)
+        };
         let same_account = |setup: &Setup| {
             let (now_holder, now) = setup.profile.workiq_account()?;
-            anyhow::Ok(
-                now_holder.dir == holder.dir
-                    && (&now.connection, &now.upn, &now.tenant_id)
-                        == (&account.connection, &account.upn, &account.tenant_id),
-            )
+            let as_shown = match by {
+                By::Queue => true,
+                By::Owner { account: shown, .. } => posts_as(&shown.0, &shown.1),
+            };
+            anyhow::Ok(as_shown && posts_as(&now_holder.dir, &now))
         };
         let still = || {
             let now = (self.setup())
                 .map_err(|error| said_of(&error))
                 .and_then(|setup| {
-                    let channel = setup.channel(repo)?;
+                    let (channel, kept) = match by {
+                        By::Queue => {
+                            let now = setup.channel(repo)?;
+                            let ids = (&now.team_id, &now.channel_id);
+                            let kept = ids == (&to.team_id, &to.channel_id);
+                            (now, kept)
+                        }
+                        By::Owner { channel: saved, .. } => {
+                            let now = setup.channel_by_hand(repo);
+                            let now = now.map_err(|error| said_of(&error))?;
+                            let kept = now == *saved;
+                            (now, kept)
+                        }
+                    };
                     let same = same_account(&setup).map_err(|error| said_of(&error))?;
-                    Ok((channel, setup.of(repo).0.mention_channel(), same))
+                    Ok((channel, kept, setup.of(repo).0.mention_channel(), same))
                 });
             let (why, fix) = match now {
-                Ok((_, _, false)) => (
+                Ok((.., false)) => (
                     "the Work IQ account was changed before the post".to_owned(),
                     "wait for the next try, which posts with the account used then",
                 ),
-                Ok((now, mentions, true))
-                    if (&now.team_id, &now.channel_id) == (&to.team_id, &to.channel_id) =>
-                {
+                Ok((_, true, mentions, true)) => {
                     if mentions == message.mentions_channel() {
                         return Ok(());
                     }
@@ -601,7 +767,7 @@ impl Sender for Desk {
                         "wait for the next try, which goes by the setting then",
                     )
                 }
-                Ok((now, _, true)) => (
+                Ok((now, false, _, true)) => (
                     format!(
                         "the channel was changed to {} before the post",
                         now.describe()
@@ -612,6 +778,12 @@ impl Sender for Desk {
                     why,
                     "check this repository's settings of messages to code owners",
                 ),
+            };
+            let fix = match by {
+                By::Owner { .. } if fix.starts_with("wait for the next try") => {
+                    "ask again, which shows the message as it would be sent then"
+                }
+                _ => fix,
             };
             Err(Answer::NotSent {
                 why,
@@ -651,9 +823,14 @@ fn message_json(asked: &Asked, people: &[String]) -> Value {
         Outcome::NotSent { why, fix } => json!({
             "state": "cant-send",
             "text": format!(
-                "Can't send: {}. To change that: {}. It is tried again in an hour.",
+                "Can't send: {}. To change that: {}. {}",
                 stop(why),
-                stop(fix)
+                stop(fix),
+                if asked.by_hand {
+                    "It isn't tried again: ask again then."
+                } else {
+                    "It is tried again in an hour."
+                }
             ),
             "why": why,
             "fix": fix,
@@ -675,6 +852,14 @@ fn message_json(asked: &Asked, people: &[String]) -> Value {
 
 /// What is known of a message without an outcome.
 const NO_ANSWER: &str = "Teams didn't answer, or Proofkin stopped before it did";
+
+/// When a message was sent (Unix milliseconds), as the command line shows it.
+pub(super) fn day_and_time(at_ms: i64) -> String {
+    match Local.timestamp_millis_opt(at_ms).single() {
+        Some(at) => at.format("%Y-%m-%d %H:%M").to_string(),
+        None => at_ms.to_string(),
+    }
+}
 
 /// The last messages of a profile's repositories, for its settings.
 #[derive(Default)]
@@ -749,10 +934,7 @@ impl Last {
     pub fn describe(&self, repo: &RepoRef) -> String {
         let mut text = String::new();
         for asked in self.of(repo) {
-            let at = match Local.timestamp_millis_opt(asked.at_ms).single() {
-                Some(at) => at.format("%Y-%m-%d %H:%M").to_string(),
-                None => asked.at_ms.to_string(),
-            };
+            let at = day_and_time(asked.at_ms);
             let pulls: Vec<String> = (asked.pulls.iter())
                 .map(|pull| format!("#{}", pull.number))
                 .collect();

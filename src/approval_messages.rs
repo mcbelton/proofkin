@@ -5,6 +5,8 @@
 //! - [`message`]: what one says, as a Teams channel message and as plain text.
 //! - [`outbox`]: when one goes out, through a sender it is given, and what is kept of it.
 //! - [`desk`]: what a boss's pull request steps report, queued and sent beside them.
+//! - [`ask`]: the owner's Ask for approval of any open pull request, which sends what they were
+//!   shown once they confirm it, and [`command`], the same for `proofkin repo notify ask`.
 //!
 //! Here are the owner's actions on them, so that every place that offers one has the same rules
 //! and words: a change of the settings ([`change`]), which checks the channel before messages
@@ -12,8 +14,11 @@
 //! ([`NotAgreed`]); its two halves ([`prepare`], then [`Prepared::save`]) for a place that asks
 //! the owner in between or changes several repositories at once, its restore from the settings
 //! history ([`restore`]), a [`preview`], and a test message to the owner alone ([`send_test`]).
-//! Nothing but [`desk`] posts in a channel.
+//! Nothing but [`desk`] posts in a channel: what its queue sends, and what the owner confirmed
+//! in [`ask`].
 
+pub mod ask;
+pub mod command;
 pub mod desk;
 pub mod message;
 pub mod outbox;
@@ -204,7 +209,7 @@ async fn prepare_from(
         let (found, warning) = match known {
             Some((_, checked)) => checked.clone(),
             None => {
-                let checked = check_channel(profile, &channel)
+                let checked = check_channel(profile, &channel, "messages can't be on in")
                     .await
                     .map_err(|e| named(&plan.after.repo, e))?;
                 asked.push((channel, checked.clone()));
@@ -357,10 +362,11 @@ pub fn channel_of(text: &str) -> ChannelRef {
 
 /// Checks that `profile`'s Work IQ account may post in `channel`, as far as can be told without
 /// posting. Gives the channel with its names and IDs, and a warning when people outside the
-/// organization can read it, or may.
+/// organization can read it, or may. A refusal says what can't be done there as `cant`.
 async fn check_channel(
     profile: &Profile,
     channel: &ChannelRef,
+    cant: &str,
 ) -> Result<(ChannelRef, Option<String>)> {
     let (_, account) = profile.workiq_account()?;
     let client = client_for_profile(profile)?;
@@ -368,7 +374,7 @@ async fn check_channel(
     let refused = |e: anyhow::Error| {
         anyhow!(Invalid {
             field: Setting::Channel.name(),
-            why: format!("messages can't be on in {shown}: {e:#}"),
+            why: format!("{cant} {shown}: {e:#}"),
         })
     };
     let found = channels::find(&client, &path_of(channel))
@@ -491,14 +497,19 @@ fn mentioned(settings: &RepoMessages) -> Option<message::Channel> {
     settings
         .channel()
         .filter(|_| settings.mention_channel())
-        .map(|channel| message::Channel {
-            id: channel.channel_id.clone().unwrap_or_default(),
-            name: if channel.channel.is_empty() {
-                channel.describe()
-            } else {
-                channel.channel.clone()
-            },
-        })
+        .map(mention_of)
+}
+
+/// `channel` as a message mentions it.
+fn mention_of(channel: &ChannelRef) -> message::Channel {
+    message::Channel {
+        id: channel.channel_id.clone().unwrap_or_default(),
+        name: if channel.channel.is_empty() {
+            channel.describe()
+        } else {
+            channel.channel.clone()
+        },
+    }
 }
 
 /// How a test message ended.

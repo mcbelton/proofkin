@@ -10,7 +10,8 @@ const threads = [
   { id: "T2", path: "src/lib.rs", line: null, url: `${pull.url}#discussion_r2`, why: "A comment followed the reply.", comment: "C2" },
 ];
 // Beside what the wait asks for: the owner can still hold the merge before answering (#3976).
-const holds = ["Pause step", "Hold merge"];
+const holds = ["Pause step", "Hold merge", "More…",
+  "Ask for approval…In the repository's Teams channel. You see the message first."];
 const mark = { action: "mark_handled", what: "Reply and resolve the threads you handled." };
 const actions = [
   mark,

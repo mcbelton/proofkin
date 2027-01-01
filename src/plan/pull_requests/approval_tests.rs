@@ -27,6 +27,8 @@ use crate::pulls::retry::PullRef;
 use crate::repo_account::RepoRef;
 use crate::workiq::audit::{self, Clock};
 
+mod ask;
+
 const PACE: Duration = Duration::from_millis(20);
 /// One pull request, opened by the step `ship`.
 const PLAN: &str = "impl @dev:web Write it\nship after impl pr @dev:web Ship it";

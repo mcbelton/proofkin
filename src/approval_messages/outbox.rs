@@ -19,6 +19,11 @@
 //!   refusal is a decision: that head isn't asked for again while the same channel is chosen,
 //!   or, when the tenant's policy refused it, while that refusal is on record. A policy's
 //!   refusal that couldn't be put on record counts as any other.
+//! - **The owner may ask at any time** ([`Outbox::send_by_hand`], for [`super::ask`]), also within
+//!   those 4 hours and for a head that was asked for. All else here holds for that message too: it
+//!   is saved before the call, counts as one of the day's, and keeps the queue from asking for the
+//!   same head again, also when it wasn't posted or was refused, whatever is changed after that:
+//!   only the owner asks again then.
 //! - **What is left out stays out**: an approval, a merge or a close drops a pull request that
 //!   isn't sent yet, as does the owner ([`Outbox::leave_out`]). A message on its way can't be
 //!   taken back. One that lacks a detail waits until its step reports other facts, or an hour.
@@ -33,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -142,7 +147,8 @@ pub enum Outcome {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         policy: bool,
     },
-    /// It wasn't posted, for a reason that passes or that the owner changes: it is tried again.
+    /// It wasn't posted, for a reason that passes or that the owner changes: it is tried again,
+    /// unless the owner sent it with Ask for approval.
     NotSent { why: String, fix: String },
     /// No clear answer, and why; none when Proofkin stopped before it had one.
     MayHaveBeenSent { why: Option<String> },
@@ -193,6 +199,9 @@ pub struct Asked {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
     pub pulls: Vec<AskedPull>,
+    /// The owner sent it with Ask for approval, not the queue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hand: bool,
     /// The log has it on a line of its own, once it is known.
     #[serde(skip)]
     pub outcome: Outcome,
@@ -235,6 +244,8 @@ impl Asked {
     /// desk reports nothing while a policy's refusal is on record, so one never counts here.
     fn settles(&self, to: &ChannelRef) -> bool {
         match &self.outcome {
+            // Only the owner asks again after theirs, also once what refused it is gone.
+            Outcome::NotSent { .. } | Outcome::Refused { .. } if self.by_hand => true,
             Outcome::NotSent { .. } => false,
             Outcome::Refused { policy, .. } => !policy && self.went_to(to),
             Outcome::Sent { .. } | Outcome::MayHaveBeenSent { .. } => true,
@@ -247,6 +258,36 @@ impl Asked {
             _ => self.to == to.describe(),
         }
     }
+}
+
+/// What the log has of the pull requests the owner asks for, before a message of their own.
+#[derive(Debug, Default)]
+pub(super) struct Before {
+    /// Those the owner left out.
+    pub left_out: Vec<u64>,
+    /// The messages in the channel, or that may be, that asked for any of them, oldest first.
+    pub messages: Vec<Asked>,
+    /// Whether the repository has all of today's messages.
+    pub full: bool,
+}
+
+impl Before {
+    /// The IDs of its messages.
+    pub fn ids(&self) -> Vec<String> {
+        self.messages.iter().map(|asked| asked.id.clone()).collect()
+    }
+}
+
+/// A message the owner looked at and sends with Ask for approval.
+pub(super) struct ByHand<'a> {
+    pub repo: &'a RepoRef,
+    pub to: &'a ChannelRef,
+    pub rendered: &'a Rendered,
+    /// The head of each of its pull requests, by its number.
+    pub heads: &'a [(u64, String)],
+    /// The IDs of the earlier messages that the owner was shown, also those that asked only for
+    /// pull requests this one leaves out.
+    pub before: &'a [String],
 }
 
 /// What the outbox has of a pull request, for its card.
@@ -364,6 +405,21 @@ impl Log {
         self.messages
             .iter()
             .filter_map(move |asked| Some((asked, asked.pull(repo, number)?)))
+    }
+
+    /// See [`Before`].
+    fn before(&self, repo: &RepoRef, numbers: &[u64], now: DateTime<Local>) -> Before {
+        let asked_any = |asked: &&Asked| {
+            let mut numbers = numbers.iter();
+            asked.may_be_posted() && numbers.any(|number| asked.pull(repo, *number).is_some())
+        };
+        let mut left_out = numbers.to_vec();
+        left_out.retain(|number| self.left_out(repo, *number).is_some());
+        Before {
+            left_out,
+            messages: self.messages.iter().filter(asked_any).cloned().collect(),
+            full: self.full_until(repo, now).is_some(),
+        }
     }
 
     /// Whether no message may ask for `waiting`: it is left out, or a message that
@@ -511,6 +567,11 @@ pub struct Outbox {
     turn: tokio::sync::Mutex<()>,
     /// The ID of the message being sent.
     in_flight: Mutex<Option<String>>,
+}
+
+/// The turn to send, one message after the other.
+pub(super) struct Turn<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
 }
 
 /// A message on its way: on disk, and nowhere sent yet.
@@ -742,21 +803,112 @@ impl Outbox {
                     break;
                 };
                 let call = sender.send(repo, &reserved.to, &reserved.rendered);
-                let answer = tokio::time::timeout(SEND_TIMEOUT, call)
-                    .await
-                    .unwrap_or_else(|_| Answer::NoAnswer {
-                        why: format!("no answer came in {} minutes", SEND_TIMEOUT.as_secs() / 60),
-                    });
-                let outcome = Outcome::from(answer);
-                self.append(&Line::Ended {
-                    id: reserved.asked.id.clone(),
-                    outcome: outcome.clone(),
-                })?;
-                reserved.asked.outcome = outcome;
+                self.ends(&mut reserved.asked, call).await?;
                 sent.push(reserved.asked);
             }
         }
         Ok(sent)
+    }
+
+    /// Makes the `call` that posts `asked`, which is saved as about to be sent, and saves how it
+    /// ended.
+    async fn ends(&self, asked: &mut Asked, call: impl Future<Output = Answer>) -> Result<()> {
+        let answer = tokio::time::timeout(SEND_TIMEOUT, call)
+            .await
+            .unwrap_or_else(|_| Answer::NoAnswer {
+                why: format!("no answer came in {} minutes", SEND_TIMEOUT.as_secs() / 60),
+            });
+        let outcome = Outcome::from(answer);
+        self.append(&Line::Ended {
+            id: asked.id.clone(),
+            outcome: outcome.clone(),
+        })?;
+        asked.outcome = outcome;
+        Ok(())
+    }
+
+    /// Waits until no other message is being sent, and keeps others from it until it is dropped.
+    pub(super) async fn turn(&self) -> Turn<'_> {
+        Turn {
+            _guard: self.turn.lock().await,
+        }
+    }
+
+    /// What the log has of pull requests `numbers` of `repo` now.
+    pub(super) fn before(&self, repo: &RepoRef, numbers: &[u64]) -> Result<Before> {
+        Ok(Log::read(&self.path)?.before(repo, numbers, self.clock.now()))
+    }
+
+    /// Sends `message`, which the owner confirmed, with `call`, and gives how it ended. None,
+    /// without making the call, when it can't be [reserved](Outbox::reserve_by_hand) as the owner
+    /// was shown it. On an error, nothing was sent. When how it ended can't be saved, it may have
+    /// been sent, as the log says then too.
+    pub(super) async fn send_by_hand(
+        &self,
+        _turn: &Turn<'_>,
+        message: ByHand<'_>,
+        call: impl Future<Output = Answer>,
+    ) -> Result<Option<Asked>> {
+        let reserved = self.reserve_by_hand(message);
+        let Some((mut asked, _in_flight)) = reserved.context("nothing was sent")? else {
+            return Ok(None);
+        };
+        if let Err(error) = self.ends(&mut asked, call).await {
+            let why = format!("how the message ended can't be saved: {error:#}");
+            asked.outcome = Outcome::MayHaveBeenSent {
+                why: Some(clean_to(&why, WHY_CHARS)),
+            };
+        }
+        Ok(Some(asked))
+    }
+
+    /// Saves that `message` is about to be sent, and drops what waits of its pull requests. None
+    /// when the log has a message for one of them that the owner wasn't shown, one of them is
+    /// left out, or the day's messages are used up. All of it is under the log's lock, as the
+    /// queue's messages are (see [`Outbox::reserve`]).
+    fn reserve_by_hand(&self, message: ByHand<'_>) -> Result<Option<(Asked, InFlight<'_>)>> {
+        let ByHand {
+            repo,
+            to,
+            rendered,
+            heads,
+            before,
+        } = message;
+        let mut pulls = Vec::with_capacity(rendered.pulls.len());
+        for pull in &rendered.pulls {
+            let head = heads.iter().find(|(number, _)| *number == pull.number);
+            let (_, head) = head.with_context(|| format!("#{} has no head", pull.number))?;
+            pulls.push(AskedPull {
+                number: pull.number,
+                url: pull.url.clone(),
+                head: head.clone(),
+                people: pull.people.clone(),
+                over: None,
+            });
+        }
+        let now = self.clock.now();
+        let _lock = FileLock::acquire(&self.path)?;
+        let mut queue = lock(&self.queue);
+        let numbers: Vec<u64> = pulls.iter().map(|pull| pull.number).collect();
+        let known = Log::read(&self.path)?.before(repo, &numbers, now);
+        let unseen = known.ids().iter().any(|id| !before.contains(id));
+        if known.full || !known.left_out.is_empty() || unseen {
+            return Ok(None);
+        }
+        let asked = Asked {
+            id: crate::shelves::new_id(),
+            at_ms: now.timestamp_millis(),
+            repo: repo.clone(),
+            to: to.describe(),
+            channel_id: to.channel_id.clone(),
+            pulls,
+            by_hand: true,
+            outcome: Outcome::default(),
+        };
+        append_line(&self.path, &Line::Sending(asked.clone()))?;
+        queue.retain(|waiting| asked.pull(&waiting.repo, waiting.pull.number).is_none());
+        let in_flight = InFlight::of(&self.in_flight, &asked.id);
+        Ok(Some((asked, in_flight)))
     }
 
     /// The pull requests of `repo`'s next message, if one is due and can be sent now, which
@@ -914,6 +1066,7 @@ impl Outbox {
             to: to.describe(),
             channel_id: to.channel_id.clone(),
             pulls: pulls.collect(),
+            by_hand: false,
             outcome: Outcome::default(),
         };
         append_line(&self.path, &Line::Sending(asked.clone()))?;
@@ -937,7 +1090,7 @@ impl Outbox {
         append_line(&self.path, line)
     }
 
-    fn now_ms(&self) -> i64 {
+    pub(super) fn now_ms(&self) -> i64 {
         self.clock.now().timestamp_millis()
     }
 }
@@ -1396,6 +1549,147 @@ mod tests {
         let teams = Fake::default();
         assert_eq!(boss.send(&teams).await, 1);
         assert_eq!(teams.asked(), [[1]]);
+    }
+
+    /// A message the owner confirmed says whether it was sent when the log can't be written: it
+    /// wasn't when that it is about to be sent can't be saved, and may have been when how it
+    /// ended can't.
+    #[tokio::test]
+    async fn the_owners_message_says_whether_it_was_sent_when_the_log_cant_be_written() {
+        for posts in [false, true] {
+            let boss = Boss::new();
+            let log = boss.dir.path().join(FILE);
+            if !posts {
+                std::fs::create_dir(&log).unwrap();
+            }
+            let (repo, to) = (shop(), channel("Reviews"));
+            let rendered = render(&sample()).unwrap();
+            let message = ByHand {
+                repo: &repo,
+                to: &to,
+                rendered: &rendered,
+                heads: &[(101, "a".to_owned()), (102, "b".to_owned())],
+                before: &[],
+            };
+            let mut posted = false;
+            let call = async {
+                posted = true;
+                std::fs::remove_file(&log).unwrap();
+                std::fs::create_dir(&log).unwrap();
+                Answer::Posted {
+                    message_id: None,
+                    link: None,
+                }
+            };
+            let turn = boss.outbox.turn().await;
+            let sent = boss.outbox.send_by_hand(&turn, message, call).await;
+            assert_eq!(posted, posts);
+            if !posts {
+                let error = format!("{:#}", sent.unwrap_err());
+                assert!(error.starts_with("nothing was sent: "), "{error}");
+                continue;
+            }
+            let outcome = sent.unwrap().unwrap().outcome;
+            let Outcome::MayHaveBeenSent { why: Some(why) } = outcome else {
+                panic!("{outcome:?}");
+            };
+            let said = "how the message ended can't be saved: ";
+            assert!(why.starts_with(said), "{why}");
+        }
+    }
+
+    /// One the owner sent that certainly wasn't posted isn't tried again by the queue, as they
+    /// were told. They may ask again, and the queue asks for a new head.
+    #[tokio::test]
+    async fn the_owners_message_that_wasnt_posted_is_only_sent_again_by_the_owner() {
+        let boss = Boss::new();
+        let teams = Fake::default();
+        let (repo, to) = (shop(), channel("Reviews"));
+        let rendered = render(&sample()).unwrap();
+        let by_hand = async |answer: Answer| {
+            let message = ByHand {
+                repo: &repo,
+                to: &to,
+                rendered: &rendered,
+                heads: &[(101, "a".to_owned()), (102, "b".to_owned())],
+                before: &[],
+            };
+            let turn = boss.outbox.turn().await;
+            let call = async { answer };
+            let sent = boss.outbox.send_by_hand(&turn, message, call).await;
+            sent.unwrap().unwrap().outcome
+        };
+        let busy = Answer::NotSent {
+            why: "Work IQ has too many requests".into(),
+            fix: "wait".into(),
+        };
+        assert!(matches!(by_hand(busy).await, Outcome::NotSent { .. }));
+        for _ in 0..2 {
+            boss.report(101, "a");
+            boss.wait(65);
+            assert_eq!(boss.send(&teams).await, 0);
+        }
+        assert!(matches!(boss.outcome(101), Outcome::NotSent { .. }));
+
+        let posted = Answer::Posted {
+            message_id: None,
+            link: None,
+        };
+        assert!(matches!(by_hand(posted).await, Outcome::Sent { .. }));
+        boss.report(101, "c");
+        boss.wait(4 * 60 + 5);
+        assert_eq!(boss.send(&teams).await, 1);
+        assert_eq!(teams.asked(), [[101]]);
+    }
+
+    /// One the owner sent that was refused isn't asked for again by the queue once its cause is
+    /// gone, as the queue's own are: a policy's refusal that is off the record, so that its step
+    /// is reported again, or another channel. A new head is asked for.
+    #[tokio::test]
+    async fn the_owners_refused_message_is_only_sent_again_by_the_owner() {
+        for policy in [false, true] {
+            let boss = Boss::new();
+            let teams = Fake::default();
+            let (repo, to) = (shop(), channel("Reviews"));
+            let rendered = render(&sample()).unwrap();
+            let message = ByHand {
+                repo: &repo,
+                to: &to,
+                rendered: &rendered,
+                heads: &[(101, "a".to_owned()), (102, "b".to_owned())],
+                before: &[],
+            };
+            let call = async {
+                Answer::Refused {
+                    why: "no".into(),
+                    who: "you".into(),
+                    fix: "allow it".into(),
+                    policy,
+                }
+            };
+            let turn = boss.outbox.turn().await;
+            let sent = boss.outbox.send_by_hand(&turn, message, call).await;
+            let outcome = sent.unwrap().unwrap().outcome;
+            assert!(matches!(outcome, Outcome::Refused { .. }), "{outcome:?}");
+            drop(turn);
+
+            let mut fixed = report(&shop(), 101, "a");
+            if !policy {
+                fixed.to = channel("Approvals");
+            }
+            for _ in 0..2 {
+                boss.outbox.report(fixed.clone()).unwrap();
+                boss.wait(65);
+                assert_eq!(boss.send(&teams).await, 0, "{policy}");
+            }
+            assert!(matches!(boss.outcome(101), Outcome::Refused { .. }));
+
+            fixed.head = "c".into();
+            boss.outbox.report(fixed).unwrap();
+            boss.wait(5);
+            assert_eq!(boss.send(&teams).await, 1, "{policy}");
+            assert_eq!(teams.asked(), [[101]]);
+        }
     }
 
     #[tokio::test(start_paused = true)]
