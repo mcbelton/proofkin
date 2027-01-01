@@ -153,8 +153,10 @@ pub(super) fn approval_text(prompt: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
-    use crate::plan::Plan;
+    use crate::plan::{Plan, StepState};
 
     #[test]
     fn an_approvals_text_has_no_external_content_wrappers() {
@@ -313,10 +315,42 @@ mod tests {
         format!("Wrote {id}.\n\n---\nIt has two parts.\n\n---\n**Model** `m` (copilot)\n{summary}")
     }
 
+    /// Step `id` of `plan` done with its work `patch`, built on what `states` has now.
+    fn ran(plan: &Plan, states: &mut BTreeMap<String, StepState>, id: &str, patch: &str) {
+        let step = plan.steps.iter().find(|s| s.id == id).unwrap();
+        let (_, _, from) = crate::plan::fan_in::applied_work(plan, step, states, |_| None).unwrap();
+        let state = StepState::Done {
+            peer: "w".into(),
+            output: result(id),
+            evidence: None,
+            verified: true,
+            patch: Some(patch.into()),
+            model: None,
+            note: None,
+            pull: None,
+            built_on: Some(from),
+            repo: None,
+            handed_on_by: Vec::new(),
+        };
+        states.insert(id.to_owned(), state);
+    }
+
     /// The whole prompt of the last step of `plan`, whose other steps are done.
     fn prompt_of_last(plan: &str) -> String {
+        prompt_of_last_after(plan, &[])
+    }
+
+    /// As [`prompt_of_last`], once the steps `again` were done again, in that order.
+    fn prompt_of_last_after(plan: &str, again: &[&str]) -> String {
         let plan = Plan::parse(plan).unwrap();
-        let step = plan.steps.last().unwrap();
+        let (step, earlier) = plan.steps.split_last().unwrap();
+        let mut states = BTreeMap::new();
+        for done in earlier {
+            ran(&plan, &mut states, &done.id, &format!("{} V1", done.id));
+        }
+        for id in again {
+            ran(&plan, &mut states, id, &format!("{id} V2"));
+        }
         let results: Vec<String> = step.after.iter().map(|id| result(id)).collect();
         let deps: Vec<Earlier> = (step.after.iter().zip(&results))
             .map(|(id, output)| Earlier {
@@ -324,7 +358,7 @@ mod tests {
                 peer: "w",
                 task: "Write it",
                 output,
-                applied: crate::plan::fan_in::holds(&plan, step, id),
+                applied: crate::plan::fan_in::holds(&states, step, id),
             })
             .collect();
         step_prompt(step, &deps)
@@ -394,5 +428,36 @@ mod tests {
         has_results(&mixed, &["notes"], true);
         let said = format!("\nThe work of steps `ground`, `core` {ORIGINALS}\n");
         assert!(mixed.contains(&said), "{mixed}");
+    }
+
+    /// Issue #5016: work that applied work was built on is in the folder only in the version it
+    /// was built on. Once a sign-off has it done again, its result keeps its commit and branch,
+    /// unless the step applies it too, or applies work built on the new version.
+    #[test]
+    fn a_result_done_again_since_applied_work_was_built_on_it_keeps_its_commit_and_branch() {
+        let plan = |apply: &str| {
+            format!(
+                "core @w:app Write it\ndocs after core @w:app apply=core Write it\n\
+                 ok after core approve @me Is it right?\n\
+                 next after core,docs,ok @w:app apply={apply} Go on"
+            )
+        };
+        let docs = format!("\nThe work of step `docs` {ORIGINALS}\n");
+        let both = format!("\nThe work of steps `core`, `docs` {ORIGINALS}\n");
+
+        let first = prompt_of_last(&plan("docs"));
+        has_results(&first, &["core", "docs"], false);
+        assert!(first.contains(&both), "{first}");
+
+        let reworked = prompt_of_last_after(&plan("docs"), &["core"]);
+        has_results(&reworked, &["core"], true);
+        has_results(&reworked, &["docs"], false);
+        assert!(reworked.contains(&docs), "{reworked}");
+
+        for (apply, again) in [("docs,core", &["core"][..]), ("docs", &["core", "docs"])] {
+            let prompt = prompt_of_last_after(&plan(apply), again);
+            has_results(&prompt, &["core", "docs"], false);
+            assert!(prompt.contains(&both), "{prompt}");
+        }
     }
 }

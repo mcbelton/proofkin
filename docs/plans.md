@@ -522,7 +522,9 @@ report after api,tests @helper Write a one-paragraph status report
     is the work it was built on. Proofkin brings it there as a patch, so nothing has to look up
     the original commits and branches, which are on other machines. The prompt says so, and
     these results leave out the lines that name their commit and branch. The run's report and
-    its signed evidence keep them.
+    its signed evidence keep them. If a step was done again after the applied work was built
+    on it (a sign-off asked for changes, say), the folder has its earlier version, so its
+    result still names its commit and branch.
 - If a step fails, the steps that depend on it are **skipped**; independent steps still run.
   Unknown steps, duplicate ids and dependency cycles are rejected before anything runs.
 - A delegated task uses the peer's allowlist, folder grants, hourly limit, access level

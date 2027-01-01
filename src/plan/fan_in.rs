@@ -63,10 +63,27 @@ fn work_in(plan: &Plan, id: &str) -> Vec<String> {
     found
 }
 
-/// Whether the folder of `step`'s model has the work of step `id` in it: `step` applies it, or
-/// applies work that was built on it ([`work_in`]).
-pub(super) fn holds(plan: &Plan, step: &Step, id: &str) -> bool {
-    step.runs_model() && id != step.id && work_in(plan, &step.id).iter().any(|work| work == id)
+/// Whether the folder of `step`'s model has the work of step `id` in it, as `states` has that
+/// work now: `step` applies it, or applies work that was built on this version of it (see
+/// [`BuiltOn`]). Work built on an earlier version, from before a sign-off's rework, or with no
+/// record of what it was built on, doesn't count.
+pub(super) fn holds(states: &BTreeMap<String, StepState>, step: &Step, id: &str) -> bool {
+    if !step.runs_model() {
+        return false;
+    }
+    if step.apply.iter().any(|applied| applied == id) {
+        return true;
+    }
+    let Some(StepState::Done {
+        patch: Some(patch), ..
+    }) = states.get(id)
+    else {
+        return false;
+    };
+    let now = version(patch);
+    (step.apply.iter())
+        .filter_map(|applied| states.get(applied)?.built_on()?.get(id))
+        .any(|made_on| *made_on == now)
 }
 
 /// What the boss kept of the work of an earlier run's step that a step starts from
