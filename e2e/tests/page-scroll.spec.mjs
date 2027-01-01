@@ -67,10 +67,12 @@ async function serveRunningQuestion(page) {
 test.describe("on a wide window", () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
-  test("the page never scrolls behind a long Tasks pane, by the wheel, a key or a jump to a section", async ({ signedIn: page }) => {
+  test("the page never scrolls behind a long Tasks pane, by the wheel, a key or a jump to a section", async ({ signedIn: page, agent }) => {
     await servePages(page);
     const pane = page.locator("#tasks-pane");
-    // The runs are read as their section comes into view (#3182).
+    // The runs are read as their section comes into view (#3182). Until the tasks above it are
+    // drawn it is in view already, and they would push it out again after the scroll.
+    await expect(page.locator(`#plan-graph-btn-${agent.plans.running}`)).toBeVisible();
     await page.locator("#runs-h").scrollIntoViewIfNeeded();
     await expect(page.locator("#runs-count")).toHaveText(`20 of ${PAGED.runs}`);
     await expect(page.locator("#audit-panel")).toBeVisible();

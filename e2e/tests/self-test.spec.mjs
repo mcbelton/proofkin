@@ -844,6 +844,19 @@ test.describe("The Stand-in dialog's layout", () => {
     expect(failures[0].measurement).toMatch(/^not beside the place's name, though its [\d.]+ px row has room \([\d.]+ px\): /);
   });
 
+  test("a chat the polls read keeps its name whole beside or above when, on a phone too", async ({ page }) => {
+    await page.setContent(`<!doctype html><html lang="en"><head><title>UX self-test</title></head><body>
+      <ul class="standin-read-lines" id="reads"><li class="standin-read-line"><span class="standin-grow">Design review</span>
+      <span class="muted small">Group chat, read Yesterday, 11:31 PM</span></li></ul></body></html>`);
+    await page.addStyleTag({ path: APP_CSS });
+    // The name had too little room only where the time nearly filled the row.
+    for (let width = 160; width <= 320; width += 20) {
+      await page.locator("#reads").evaluate((list, px) => { list.style.width = `${px}px`; }, width);
+      const { failures } = await uxFailures(page, { root: "#reads" });
+      expect(only(failures, "word-break"), `${width} px wide`).toEqual([]);
+    }
+  });
+
   test("leaves a place's row alone beside its name where it has room, and wrapped under it on a phone", async ({ page }) => {
     expect(await standin(page, 800, place(wraps))).toEqual([]);
     expect(await standin(page, 300, place(wraps))).toEqual([]);
