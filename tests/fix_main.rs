@@ -771,6 +771,124 @@ async fn started_with(gh: &Path, draft: &str, work_off: bool, others: Vec<PeerIn
     started[0].clone()
 }
 
+/// A drafted plan that waits for other work in every way a draft can write: #4925, #4926 and
+/// #5001 are open pull requests.
+const HELD: &str = "// Drafted by copilot (planner-1): issue acme/app#7
+about: Fix main.
+wait: plan 5353
+wait: #4925
+wait: acme/app#5001
+wait: overlapping
+find after plan-5354 #devs:app Find which merge broke main. Change no files.
+fix after find,#4926 #devs:app issue=acme/app#7 Fix it
+  after plan 5353, which wait: #4925 names
+ship after fix pr #devs:app
+";
+/// What the plan's card and issue #7 say of [`HELD`]'s waits.
+const NOT_WAITED_FOR: &str = "Fix main first starts this plan without waiting for plan 5353, pull \
+                              request #4925, pull request acme/app#5001, overlapping work, plan \
+                              5354 and pull request #4926.";
+
+/// [`drafting`] `draft` for issue 7, a real break, with [`HELD`]'s pull requests open and release
+/// issue #4800 too: the boss after the looks that start the plan.
+async fn starts_held(gh: &Path, profile: &Profile, draft: &str) -> FakeBoss {
+    let release = json!({
+        "number": 4800, "title": "Release 1.2.4", "author": "alice", "labels": [], "body": "",
+    });
+    seed(
+        gh,
+        json!([ci_issue(), release]),
+        json!({ "conclusion": "failure" }),
+    );
+    change_state(gh, |state| state["open_pulls"] = json!([4925, 4926, 5001]));
+    let fake = drafting(
+        draft,
+        false,
+        vec![member("worker", "worker-machine", "app")],
+    );
+    look_again(profile, &fake).await;
+    look_again(profile, &fake).await;
+    assert_eq!(fake.started().len(), 1, "{:?}", fake.feed());
+    fake
+}
+
+/// Issue #4938: the plan of a real break starts while every plan and pull request its draft
+/// waits for is still going on, with its own steps in order and their text as drafted. Its card
+/// and the issue name what was left out in the same words, and its drafter was told the rule.
+#[test]
+fn a_fix_starts_without_the_plans_and_pull_requests_its_draft_waits_for() {
+    with_fake_gh(
+        "a_fix_starts_without_the_plans_and_pull_requests_its_draft_waits_for",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let fake = starts_held(gh, &profile, HELD).await;
+            let text = fake.started()[0].clone();
+            let plan = Plan::parse(&text).unwrap();
+            assert!(plan.waits.is_empty() && plan.wait_off, "{text}");
+            let after: Vec<_> = plan.steps.iter().map(|s| s.after.join(",")).collect();
+            assert_eq!(after, ["", "find", "fix"], "{text}");
+            assert!(
+                text.contains("\n  after plan 5353, which wait: #4925 names\n"),
+                "{text}"
+            );
+            let about = plan.about.unwrap();
+            assert_eq!(about, format!("Fix main.\n\n{NOT_WAITED_FOR}"));
+            let said = comments(gh, 7);
+            let started: Vec<_> = said
+                .iter()
+                .filter(|c| c.starts_with("The boss started plan 41 "))
+                .collect();
+            assert_eq!(started.len(), 1, "{said:?}");
+            assert!(started[0].ends_with(NOT_WAITED_FOR), "{started:?}");
+            let (goal, _) = fake.drafts()[0].clone();
+            assert!(goal.contains("write no wait: line"), "{goal}");
+        },
+    );
+}
+
+/// Issue #4938: a wait for a release's issue is no wait for other work: the fix keeps it, and
+/// its card and the issue say so beside what was left out.
+#[test]
+fn a_fix_still_waits_for_a_releases_issue() {
+    with_fake_gh("a_fix_still_waits_for_a_releases_issue", async |gh| {
+        let home = tempfile::tempdir().unwrap();
+        let profile = boss(home.path());
+        let draft = HELD.replace("wait: plan 5353\n", "wait: plan 5353\nwait: #4800\n");
+        let fake = starts_held(gh, &profile, &draft).await;
+        let plan = Plan::parse(&fake.started()[0]).unwrap();
+        let waits: Vec<_> = plan.waits.iter().map(ToString::to_string).collect();
+        assert_eq!(waits, ["#4800"]);
+        assert!(!plan.wait_off);
+        let words = format!("{NOT_WAITED_FOR} It still waits for #4800.");
+        assert!(plan.about.unwrap().ends_with(&words));
+        assert!(comments(gh, 7).iter().any(|c| c.ends_with(&words)));
+    });
+}
+
+/// Issue #4938: the pull requests the fix doesn't wait for are held until it has merged: only
+/// the one that closes the issue may merge before them.
+#[test]
+fn a_fix_merges_before_the_pull_requests_its_draft_waited_for() {
+    with_fake_gh(
+        "a_fix_merges_before_the_pull_requests_its_draft_waited_for",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = boss(home.path());
+            let fake = starts_held(gh, &profile, HELD).await;
+            assert_eq!(holding(&profile, "acme/app", &[]), Some(7), "#4925");
+            let other = ["acme/app#9".to_owned()];
+            assert_eq!(holding(&profile, "acme/app", &other), Some(7), "#5001");
+            let fix = ["acme/app#7".to_owned()];
+            assert_eq!(holding(&profile, "acme/app", &fix), None);
+
+            change_state(gh, |state| state["issues"][0]["state"] = json!("closed"));
+            look_again(&profile, &fake).await;
+            assert_eq!(holding(&profile, "acme/app", &[]), None);
+        },
+    );
+}
+
 /// Who runs each step of plan `text`, as `step target`.
 fn targets(text: &str) -> Vec<String> {
     let plan = Plan::parse(text).unwrap();
@@ -1062,6 +1180,34 @@ fn with_work_kept_off_an_approved_reverts_steps_go_to_members_on_other_machines(
                 ["find #devs", "fix #devs", "review #devs", "ship #devs"],
                 "{text}"
             );
+        },
+    );
+}
+
+/// Issue #4938: the plan of a revert its owner approved waits for no other work either, and its
+/// card and the issue say what was left out.
+#[test]
+fn an_approved_revert_starts_without_the_work_its_draft_waits_for() {
+    with_fake_gh(
+        "an_approved_revert_starts_without_the_work_its_draft_waits_for",
+        async |gh| {
+            let home = tempfile::tempdir().unwrap();
+            let (profile, mut fake) = overdue_fix(home.path(), gh).await;
+            change_state(gh, |state| state["open_pulls"] = json!([4925, 4926, 5001]));
+            fake.draft = Some(HELD.into());
+            fake.finding("run-41", Finding::read("`Broke main: #41`"), false);
+            *fake.answer.lock().unwrap() = Some(true);
+            for _ in 0..3 {
+                look_again(&profile, &fake).await;
+            }
+            assert_eq!(fake.started().len(), 2, "{:?}", fake.feed());
+            let plan = Plan::parse(&fake.started()[1]).unwrap();
+            assert!(plan.waits.is_empty() && plan.wait_off);
+            assert!(plan.about.unwrap().ends_with(NOT_WAITED_FOR));
+            let said = comments(gh, 7);
+            let of_revert = |c: &&String| c.starts_with("The owner approved reverting #41: ");
+            let started = said.iter().find(of_revert).expect("the comment");
+            assert!(started.ends_with(NOT_WAITED_FOR), "{started}");
         },
     );
 }

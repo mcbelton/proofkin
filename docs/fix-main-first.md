@@ -265,6 +265,55 @@ agent's queue is full, and loses its `or #squad`, where it would wait for good. 
 `pin=own` stays on its peer, and the description says that too. While work is on, the plan
 starts with its steps where the draft put them.
 
+## What the plan doesn't wait for
+
+Issue [#4938](https://github.com/mcbelton/proofkin/issues/4938). While main fails, every other
+plan and pull request waits for main, so the plan that fixes it waits for none of them. Right
+after the plan is drafted (a revert's too), the boss leaves out of it, whatever its drafter wrote
+or the repository's plan conventions added:
+
+- `wait: plan 5353`, and `wait: #4925` or `wait: owner/repo#4925` when that number is a pull
+  request, open or not;
+- `wait: overlapping`;
+- the same named in a step's `after` (`after find,#4925` becomes `after find`).
+
+With no wait left, the plan starts with `wait: off`, so it doesn't wait at its start either for
+[overlapping work](plan-conventions.md#a-plan-that-waits-for-nothing), which an urgent plan
+otherwise does. Their pull requests may conflict (see *Merging and conflicts* below).
+
+The plan's description, on its card, and the boss's comment on the issue both say what was left
+out: *Fix main first starts this plan without waiting for plan 5353 and pull request #4925.*
+
+Anything else the plan waits for stays. To have a fix wait for a release, it waits for the
+release's issue (`wait: #4800`): `wait:` takes an issue, a pull request or a plan, and has no form
+of its own for a release. The card and the comment then add *It still waits for #4800.* Such a
+plan can't say `wait: off` as well, but once that issue closes it starts all the same: the boss
+makes no plan that Fix main first started wait for overlapping work. The order of the plan's own
+steps and the text of its steps stay too, and plans that Fix main first didn't start keep their
+waits.
+
+**Merging and conflicts.** For a real break, the plan's pull request merges before the others: it
+closes the issue, so it passes [the merge hold](#the-merge-hold), which keeps the others until main
+is fixed. A person's urgent issue that links no failed run on main holds no merge, so its fix takes
+its turn in the merge queue like any other. What merges before the fix, the pull request step's
+conflict round takes care of: it brings the branch up to date with main and settles the conflicts.
+
+**Example.** A draft for a break in `ux` begins:
+
+```text
+wait: #4925
+wait: #4800
+fix @alice:app verify=test Make ux pass again
+```
+
+`wait: #4925` is an open pull request that fails `ux` for the very break the plan fixes, so it
+is left out, and the card and the issue's comment say so. `wait: #4800` is the release's issue
+the fix waits for, so it stays.
+
+**Ordinary plans.** Nothing here applies to a plan you or a lead starts, a drafted plan for
+another issue, or a plan that Fix main first [follows](#a-plan-that-already-works-on-the-issue-3851):
+they keep every `wait:` line they have.
+
 ## One plan per break
 
 An issue is taken once and gets one plan. A new failure of the same workflow is a comment on its
@@ -529,6 +578,7 @@ proofkin plans fix-main-first on --revert-after 60 --profile boss
   #7*. Its steps' `plan_run.p0_issue` gives its repository, number, page and what the triage
   found (`real`, `flaky`, or `urgent` for a person's issue that links no failed run on main,
   whose link says *labeled P0 by a person* rather than *main is failing*).
+  Its description names [what it doesn't wait for](#what-the-plan-doesnt-wait-for).
 - **Settings › GitHub and the tracker › Fix main first** turns it on or off (see [The
   setting](#the-setting)).
 

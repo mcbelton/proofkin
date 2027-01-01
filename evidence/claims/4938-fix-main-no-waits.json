@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-NO-WAITS",
+      "area": "fix main first",
+      "claim": "Issue #4938: A plan Fix main first starts, an approved revert's too, waits for no other plan, pull request or overlapping work, whatever its draft says: the boss leaves those waits out before it starts the plan, in wait: lines and in a step's after, so the plan starts while that work goes on, and the plan's card and the issue's comment name what was left out. Its other waits, such as one for a release's issue, its steps' order and their text stay, and once those waits are over it still waits for no overlapping work. An ordinary plan keeps its waits.",
+      "tests": [
+        "fix_main::a_fix_starts_without_the_plans_and_pull_requests_its_draft_waits_for",
+        "fix_main::a_fix_still_waits_for_a_releases_issue",
+        "fix_main::an_approved_revert_starts_without_the_work_its_draft_waits_for",
+        "lib::fix_main::every_goal_says_what_the_plan_does_not_wait_for_and_fits_the_drafter",
+        "lib::fix_main::placing::a_plan_starts_saying_what_it_does_not_wait_for",
+        "lib::fix_main::placing::an_unknown_step_in_after_is_not_taken_for_other_work",
+        "lib::fix_main::placing::only_waits_for_plans_pull_requests_and_overlapping_work_are_left_out",
+        "lib::ui::fix_main::a_draft_refused_only_for_its_waits_is_not_refused",
+        "lib::ui::plan_runs::a_fix_main_first_plan_starts_beside_the_work_an_ordinary_plan_waits_for",
+        "lib::ui::plan_runs::a_fix_main_first_plan_waits_for_no_overlap_once_the_wait_it_kept_is_over"
+      ]
+    },
+    {
+      "id": "FIX-MAIN-MERGES-FIRST",
+      "area": "fix main first",
+      "claim": "Issue #4938: While a real break's issue is open, the pull requests its fix doesn't wait for are held, and only the fix's own may merge; they may merge once the issue closes.",
+      "tests": [
+        "fix_main::a_fix_merges_before_the_pull_requests_its_draft_waited_for"
+      ]
+    }
+  ]
+}
