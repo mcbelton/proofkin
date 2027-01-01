@@ -37,6 +37,8 @@ use crate::tracker::Api;
 use retry::PullRef;
 use reviews::DeclineAnswer;
 
+pub mod approval_need;
+pub(crate) mod approval_read;
 pub mod approvals;
 pub mod body;
 pub(crate) mod ci;
@@ -1398,6 +1400,11 @@ pub struct Status {
     /// On Azure Repos, what each blocking branch policy that holds the merge still needs
     /// (#2496): the step names them rather than "Azure DevOps' branch policies to pass".
     pub policies_unmet: Vec<merge_rules::UnmetPolicy>,
+    /// On Azure Repos, the approval those policies still need, if they need one (#4783).
+    pub approval: Option<Box<approval_need::ApprovalNeed>>,
+    /// On Azure Repos, a blocking reviewer policy applies to the pull request, and it has every
+    /// approval such policies need (#4783).
+    pub approved: bool,
     /// The description the pull request has (#4643); none when its host didn't say.
     pub description: Option<body::Current>,
 }
@@ -2173,6 +2180,41 @@ pub trait PullRequests: Send + Sync {
         bail!("this agent doesn't read pull request reviews")
     }
 
+    /// What a message that asks for an approval of pull request `number` says of it beside what
+    /// the step knows (#4783); with a base branch in `owners_on`, also the code owners that
+    /// branch gives its changed files.
+    async fn approval_facts(
+        &self,
+        _share: &str,
+        _number: u64,
+        _owners_on: Option<&str>,
+    ) -> Result<approval_need::ApprovalFacts> {
+        Ok(approval_need::ApprovalFacts::default())
+    }
+
+    /// Every check of pull request `number`'s head `head` by name, for one whose
+    /// [`Status::head_checks`] doesn't list them all (#4783).
+    async fn every_check(
+        &self,
+        _share: &str,
+        _number: u64,
+        _head: &str,
+    ) -> Result<Vec<merge_rules::HeadCheck>> {
+        bail!("this agent doesn't list all checks of a pull request's head")
+    }
+
+    /// Which of `environments`, that the base branch requires a deployment to, commit `head` of
+    /// folder `share`'s repository wasn't deployed to successfully, in words (#4783); none when
+    /// it was to each.
+    async fn deployment_missing(
+        &self,
+        _share: &str,
+        _head: &str,
+        _environments: &[String],
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// The effective merge rules of base branch `base` of folder `share`'s repository, kept a
     /// few minutes (#2496, see [`merge_rules::MergeRules`]); none when this agent doesn't read
     /// them, and the step then leaves them to GitHub's merge state.
@@ -2836,66 +2878,16 @@ impl PullRequests for ProfilePulls {
                 |e| e.message.clone(),
             )
         })?;
-        let head = (|| {
-            if pr["isCrossRepository"].as_bool() != Some(false) {
-                return None;
-            }
-            Some(PullHead {
-                id: pr["id"].as_str()?.to_owned(),
-                branch: pr["headRefName"].as_str()?.to_owned(),
-                commit: pr["headRefOid"].as_str()?.to_owned(),
-            })
-        })();
-        let conflict = (|| {
-            let head = head.as_ref()?;
-            if pr["mergeable"].as_str() != Some("CONFLICTING") {
-                return None;
-            }
-            Some(Conflict {
-                id: head.id.clone(),
-                base: pr["baseRefName"].as_str()?.to_owned(),
-                base_commit: pr["baseRefOid"].as_str()?.to_owned(),
-                branch: head.branch.clone(),
-                head_commit: head.commit.clone(),
-            })
-        })();
-        let draft = pr["isDraft"].as_bool();
-        let merge_state = draft.and(pr["mergeStateStatus"].as_str());
-        // GitHub normally reports DRAFT, not CLEAN, while the draft flag is set.
-        // It can report the actual merge state only after the draft is promoted.
-        let commit = &pr["commits"]["nodes"][0]["commit"];
-        let checks = &commit["statusCheckRollup"];
+        let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
         let head_commit = pr["headRefOid"].as_str().unwrap_or_default();
         // A cancelled check run counts by whether another run of its job replaced it (#1717).
         let jobs = self.head_jobs(&repo, &creds, head_commit, checks).await;
-        let mut status = Status {
-            state: state.to_owned(),
-            conflict,
-            head,
-            head_author: commit["author"]["user"]["login"]
-                .as_str()
-                .or_else(|| commit["committer"]["user"]["login"].as_str())
-                .or_else(|| commit["author"]["name"].as_str())
-                .filter(|_| commit["oid"].as_str() == Some(head_commit))
-                .map(crate::runs::one_line),
-            base: pr["baseRefName"].as_str().map(str::to_owned),
-            base_commit: pr["baseRef"]["target"]["oid"].as_str().map(str::to_owned),
-            merge_state: merge_state.map(str::to_owned),
-            is_draft: draft == Some(true),
-            ci_started: ci_started(pr),
-            description: pr["body"].as_str().map(|text| body::Current {
-                host: body::Host::Github,
-                text: text.to_owned(),
-            }),
-            ..Default::default()
-        };
-        status.read_checks(checks, jobs.as_ref(), head_commit);
-        status.head_checks = head_checks(checks);
-        status.draft_mergeable = merge_state == Some("DRAFT")
-            && pr["mergeable"].as_str() == Some("MERGEABLE")
-            && !status.checks_pending_or_failed
-            && reply.errors.is_empty();
-        Ok(status)
+        Ok(github_status(
+            pr,
+            state,
+            jobs.as_ref(),
+            reply.errors.is_empty(),
+        ))
     }
 
     async fn update_description(
@@ -3266,6 +3258,46 @@ impl PullRequests for ProfilePulls {
     async fn approval_reviews(&self, share: &str, number: u64) -> Result<approvals::PullReviews> {
         let (repo, creds) = self.linked(share).await?;
         approvals::read_reviews(&crate::tracker::GhApi::new(creds), &repo.slug, number).await
+    }
+
+    /// On Azure Repos, its policies name who must approve, not a code owners file.
+    async fn approval_facts(
+        &self,
+        share: &str,
+        number: u64,
+        owners_on: Option<&str>,
+    ) -> Result<approval_need::ApprovalFacts> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.approval_facts(number).await;
+        }
+        let (repo, creds) = self.linked(share).await?;
+        let api = crate::tracker::GhApi::new(creds);
+        approval_need::read_facts(&api, &repo.slug, number, owners_on).await
+    }
+
+    async fn every_check(
+        &self,
+        share: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Vec<merge_rules::HeadCheck>> {
+        let (repo, creds) = self.linked(share).await?;
+        creds.every_check(&repo.slug, number, head).await
+    }
+
+    /// On Azure Repos, none: a branch policy that needs one is unmet by itself.
+    async fn deployment_missing(
+        &self,
+        share: &str,
+        head: &str,
+        environments: &[String],
+    ) -> Result<Option<String>> {
+        if environments.is_empty() || self.on_azure(share) {
+            return Ok(None);
+        }
+        let (repo, creds) = self.linked(share).await?;
+        let api = crate::tracker::GhApi::new(creds);
+        approval_need::deployment_missing(&api, &repo.slug, head, environments).await
     }
 
     /// On Azure Repos, the branch's blocking policies (see [`AzureRepos::merge_rules`]).
@@ -3971,6 +4003,75 @@ impl MergeHost for GithubCredentials {
     async fn delete_batch_branch(&self, slug: &str, branch: &str) -> Result<()> {
         GithubCredentials::delete_batch_branch(self, slug, branch).await
     }
+}
+
+/// How GitHub pull request `pr` in `state` stands, as [`GithubCredentials::pull_request_state`]
+/// read it (`whole`: without an error), with the `jobs` of its head's check runs once one was
+/// cancelled.
+pub(crate) fn github_status(
+    pr: &serde_json::Value,
+    state: &str,
+    jobs: Option<&HeadJobs>,
+    whole: bool,
+) -> Status {
+    let head = (|| {
+        if pr["isCrossRepository"].as_bool() != Some(false) {
+            return None;
+        }
+        Some(PullHead {
+            id: pr["id"].as_str()?.to_owned(),
+            branch: pr["headRefName"].as_str()?.to_owned(),
+            commit: pr["headRefOid"].as_str()?.to_owned(),
+        })
+    })();
+    let conflict = (|| {
+        let head = head.as_ref()?;
+        if pr["mergeable"].as_str() != Some("CONFLICTING") {
+            return None;
+        }
+        Some(Conflict {
+            id: head.id.clone(),
+            base: pr["baseRefName"].as_str()?.to_owned(),
+            base_commit: pr["baseRefOid"].as_str()?.to_owned(),
+            branch: head.branch.clone(),
+            head_commit: head.commit.clone(),
+        })
+    })();
+    let draft = pr["isDraft"].as_bool();
+    let merge_state = draft.and(pr["mergeStateStatus"].as_str());
+    // GitHub normally reports DRAFT, not CLEAN, while the draft flag is set.
+    // It can report the actual merge state only after the draft is promoted.
+    let commit = &pr["commits"]["nodes"][0]["commit"];
+    let checks = &commit["statusCheckRollup"];
+    let head_commit = pr["headRefOid"].as_str().unwrap_or_default();
+    let mut status = Status {
+        state: state.to_owned(),
+        conflict,
+        head,
+        head_author: commit["author"]["user"]["login"]
+            .as_str()
+            .or_else(|| commit["committer"]["user"]["login"].as_str())
+            .or_else(|| commit["author"]["name"].as_str())
+            .filter(|_| commit["oid"].as_str() == Some(head_commit))
+            .map(crate::runs::one_line),
+        base: pr["baseRefName"].as_str().map(str::to_owned),
+        base_commit: pr["baseRef"]["target"]["oid"].as_str().map(str::to_owned),
+        merge_state: merge_state.map(str::to_owned),
+        is_draft: draft == Some(true),
+        ci_started: ci_started(pr),
+        description: pr["body"].as_str().map(|text| body::Current {
+            host: body::Host::Github,
+            text: text.to_owned(),
+        }),
+        ..Default::default()
+    };
+    status.read_checks(checks, jobs, head_commit);
+    status.head_checks = head_checks(checks);
+    status.draft_mergeable = merge_state == Some("DRAFT")
+        && pr["mergeable"].as_str() == Some("MERGEABLE")
+        && !status.checks_pending_or_failed
+        && whole;
+    status
 }
 
 /// Where the boss merges the pull requests of repository `slug` on `host`, picked by the host:

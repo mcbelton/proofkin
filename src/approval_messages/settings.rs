@@ -24,6 +24,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::outbox;
 use crate::agent::PeerInfo;
 use crate::github::RepoStore;
 use crate::inbox::repos::{ChannelRef, Invalid};
@@ -36,7 +37,7 @@ use crate::settings_history::{self, Values};
 use crate::shares::ShareInfo;
 use crate::store::FileLock;
 use crate::workiq::audit::Audit;
-use crate::workiq::channel_refusals;
+use crate::workiq::channel_refusals::{self, Refusal};
 
 /// The settings' file in the profile's folder.
 pub const FILE: &str = "approval-messages.json";
@@ -650,16 +651,20 @@ pub struct WorkIq {
     /// Why it has no Work IQ account to send with, if it has none.
     pub no_account: Option<String>,
     pub policy: Policy,
-    /// The IDs of the channels where the policy refused the account's last check, whatever
+    /// The channels where the policy refused the account's last check or message, whatever
     /// `policy` says.
-    pub refused: Vec<String>,
+    pub refused: Vec<Refusal>,
+    /// Why `refused` can't be read, if it can't: any channel may be one of them.
+    pub unread: Option<String>,
+    /// The IDs of the channels where the last message to code owners was posted.
+    pub posted: Vec<String>,
     pub budgets: Vec<Budget>,
 }
 
 impl WorkIq {
     /// What it lets `profile` send now, in the run `run` if one is given. Of the tenant's
-    /// policy, only the channels it refused are known. Outside a run, only the day's budget
-    /// counts the calls.
+    /// policy, only the channels it refused and those a message was posted in are known. Outside
+    /// a run, only the day's budget counts the calls.
     pub fn of(profile: &Profile, run: Option<&str>) -> Self {
         let audit = Audit::for_profile(profile);
         let used = audit.usage(run);
@@ -675,24 +680,52 @@ impl WorkIq {
         }
         let (no_account, refused) = match profile.workiq_account() {
             Ok((holder, account)) => (None, channel_refusals::of(&holder, &account)),
-            Err(e) => (Some(format!("{e:#}")), Vec::new()),
+            Err(e) => (Some(format!("{e:#}")), Ok(Vec::new())),
+        };
+        let (refused, unread) = match refused {
+            Ok(refused) => (refused, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
         };
         Self {
             no_account,
             policy: Policy::NotKnown,
             refused,
+            unread,
+            posted: outbox::posted_in(&profile.dir),
             budgets,
         }
     }
 
+    fn refusal_in(&self, channel: Option<&ChannelRef>) -> Option<&Refusal> {
+        let id = channel?.channel_id.as_ref()?;
+        self.refused
+            .iter()
+            .find(|refusal| refusal.channel_id == *id)
+    }
+
     /// What is known of the tenant's policy for messages in `channel`.
-    fn policy_in(&self, channel: Option<&ChannelRef>) -> Policy {
+    pub(super) fn policy_in(&self, channel: Option<&ChannelRef>) -> Policy {
         let id = channel.and_then(|channel| channel.channel_id.as_ref());
-        if id.is_some_and(|id| self.refused.contains(id)) {
+        if self.refusal_in(channel).is_some() {
             Policy::Denied
+        } else if id.is_some_and(|id| self.posted.contains(id)) {
+            Policy::Allowed
         } else {
             self.policy
         }
+    }
+
+    /// What stops messages in `channel` when the policy refused the last one there, or may have.
+    pub(super) fn denied_in(&self, channel: Option<&ChannelRef>) -> Option<Limit> {
+        if let Some(why) = &self.unread {
+            return Some(Limit::RefusalsUnread(why.clone()));
+        }
+        (self.policy_in(channel) == Policy::Denied).then(|| {
+            let refusal = self.refusal_in(channel);
+            let words = refusal.map(|refusal| (refusal.why.clone(), refusal.fix.clone()));
+            let (why, fix) = words.unwrap_or_default();
+            Limit::Policy { why, fix }
+        })
     }
 
     /// The budget with the fewest calls left.
@@ -704,10 +737,20 @@ impl WorkIq {
 /// Something that stops a repository's messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Limit {
-    NotConnected { offline: Vec<String> },
+    NotConnected {
+        offline: Vec<String>,
+    },
     NoChannel,
     NoAccount(String),
-    Policy,
+    /// Work IQ refused the last message in the channel as the tenant's policy does: why and what
+    /// changes that, in its answer's words when they are known. The channel's own settings can be
+    /// the reason too.
+    Policy {
+        why: String,
+        fix: String,
+    },
+    /// Whether the policy refused the last message in the channel can't be read, and why.
+    RefusalsUnread(String),
     Budget(Budget),
 }
 
@@ -718,12 +761,29 @@ impl Limit {
             Self::NotConnected { offline } => not_connected(offline),
             Self::NoChannel => "no Teams channel is set".to_owned(),
             Self::NoAccount(why) => why.clone(),
-            Self::Policy => "the tenant's Work IQ policy doesn't allow messages in Teams \
-                             channels: an admin can change it in the Microsoft 365 admin center \
-                             (Agents, Tools, Work IQ MCP); it takes up to 24 hours to apply. \
-                             Then check the channel again (`proofkin workiq check-writes \
-                             --channel`): its refusal holds until a check posts there"
-                .to_owned(),
+            Self::Policy { why, fix } => {
+                let refused = if why.is_empty() {
+                    "the tenant's Work IQ policy doesn't allow messages in Teams channels: an \
+                     admin can change it in the Microsoft 365 admin center (Agents, Tools, Work \
+                     IQ MCP); it takes up to 24 hours to apply"
+                        .to_owned()
+                } else {
+                    let stop = |text: &str| text.trim_end_matches('.').to_owned();
+                    format!(
+                        "Work IQ refused the last message in this channel: {}. To change that: {}",
+                        stop(why),
+                        stop(fix)
+                    )
+                };
+                format!(
+                    "{refused}. Then check the channel again (`proofkin workiq check-writes \
+                     --channel`): its refusal holds until a check posts there"
+                )
+            }
+            Self::RefusalsUnread(why) => format!(
+                "whether Work IQ's policy refused the last message in this channel can't be \
+                 read: {why}"
+            ),
             Self::Budget(budget) => budget.describe(),
         }
     }
@@ -764,10 +824,7 @@ impl Effective {
             limits.push(Limit::NoChannel);
         }
         limits.extend(workiq.no_account.clone().map(Limit::NoAccount));
-        let policy = workiq.policy_in(settings.channel());
-        if policy == Policy::Denied {
-            limits.push(Limit::Policy);
-        }
+        limits.extend(workiq.denied_in(settings.channel()));
         let tightest = workiq.tightest();
         limits.extend(
             tightest
@@ -784,7 +841,7 @@ impl Effective {
                 if let Some(budget) = tightest {
                     shown.push_str(&format!(": {}", budget.describe()));
                 }
-                if policy == Policy::NotKnown {
+                if workiq.policy_in(channel) == Policy::NotKnown {
                     shown.push_str(
                         "; whether the tenant's Work IQ policy allows it isn't known until the \
                          first message",
@@ -870,6 +927,8 @@ mod tests {
             no_account: None,
             policy,
             refused: Vec::new(),
+            unread: None,
+            posted: Vec::new(),
             budgets: vec![budget(Per::Day, 200, day), budget(Per::Run, 25, run)],
         }
     }
@@ -1189,6 +1248,70 @@ mod tests {
             ..workiq(Policy::Allowed, 9, 9)
         };
         assert!(!of(&no_account).sends);
+    }
+
+    /// A refusal is told in the words the answer gave, such as those of the channel's own
+    /// settings, and only for its channel. Where the last message was posted, it isn't said that
+    /// the first will tell.
+    #[test]
+    fn a_channels_last_answer_says_what_is_known_of_the_policy_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = |id: &str, channel: &str, outcome: Value| {
+            let sending = json!({
+                "event": "sending", "id": id, "at_ms": 1, "to": "Web/Reviews",
+                "channel_id": channel, "pulls": [],
+                "repo": { "host": "github.com", "slug": "acme/web" },
+            });
+            let ended = json!({ "event": "ended", "id": id, "outcome": outcome });
+            format!("{sending}\n{ended}\n")
+        };
+        let sent = || json!({ "result": "sent", "link": null });
+        let refused = json!({ "result": "refused", "why": "no", "who": "you", "fix": "ask" });
+        let unclear = json!({ "result": "may_have_been_sent", "why": null });
+        let log = [
+            asked("1", "19:posted", sent()),
+            asked("2", "19:posted", unclear),
+            asked("3", "19:refused", sent()),
+            asked("4", "19:refused", refused),
+        ];
+        std::fs::write(dir.path().join(outbox::FILE), log.concat()).unwrap();
+        let refusal = json!({
+            "upn": "ada@contoso.example", "tenant_id": "t", "channel_id": "19:moderated",
+            "why": "Only moderators may post here.", "fix": "ask a team owner",
+        });
+        let workiq = WorkIq {
+            refused: vec![serde_json::from_value(refusal).unwrap()],
+            posted: outbox::posted_in(dir.path()),
+            ..workiq(Policy::NotKnown, 9, 9)
+        };
+        let place = Place::Connected { agents: Vec::new() };
+        let shown = |id: &str| {
+            let mut settings = RepoMessages::new(repo("github.com", "acme/web"));
+            let to = ChannelRef {
+                channel_id: Some(id.into()),
+                ..channel("Web", "Reviews")
+            };
+            let change = Change {
+                channel: Some(Some(to)),
+                ..turn_on("Web")
+            };
+            settings.apply(change).unwrap();
+            Effective::of(&settings, &place, &workiq).shown
+        };
+        let moderated = shown("19:moderated");
+        assert!(
+            moderated.contains("Only moderators may post here. To change that: ask a team owner."),
+            "{moderated}"
+        );
+        assert!(!moderated.contains("tenant"), "{moderated}");
+        for (id, known) in [
+            ("19:posted", true),
+            ("19:refused", false),
+            ("19:new", false),
+        ] {
+            let shown = shown(id);
+            assert_eq!(!shown.contains("isn't known until"), known, "{id}: {shown}");
+        }
     }
 
     #[test]

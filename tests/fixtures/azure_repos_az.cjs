@@ -1007,6 +1007,11 @@ function invoke() {
   if (resource === "pullRequestThreads" && method === "GET" && !route.threadId) {
     return { count: threads.length, value: threads };
   }
+  // Its pushes (#4783): `state.iterations`, by pull request.
+  if (resource === "pullRequestIterations" && method === "GET") {
+    const value = (state.iterations || {})[String(pr.pullRequestId)] || [];
+    return { count: value.length, value };
+  }
   if (resource === "pullRequestCommits" && method === "GET") {
     // Its `commits`, newest first, each message cut at 100 characters, as Azure DevOps cuts a
     // long one.

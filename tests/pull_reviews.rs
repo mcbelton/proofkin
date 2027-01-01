@@ -34,8 +34,9 @@ use proofkin::protocol::{
     ActivityCheck, ActivityCheckStatus, Ci, HeldReview, Origin, OwnerMerge, Phase, Progress,
     PullAction, PullRetryState, RepairOrigin, Waiting,
 };
+use proofkin::pulls::approval_need::ApprovalFacts;
 use proofkin::pulls::approvals::{
-    LatestReview, OwnedPaths, Owner, Policy, PullReviews, Reviewer as ApprovalReviewer,
+    LatestReview, OwnedPaths, Owner, PeopleAsk, Policy, PullReviews, Reviewer as ApprovalReviewer,
 };
 use proofkin::pulls::peer_approve::{ApproveMode, ApprovePolicy, PeerApprovalState};
 use proofkin::pulls::peer_review::{
@@ -906,6 +907,33 @@ impl PullRequests for FastPulls {
 
     async fn approval_reviews(&self, _share: &str, _number: u64) -> Result<PullReviews> {
         Ok(self.4.reviews.lock().unwrap().clone())
+    }
+
+    async fn approval_facts(
+        &self,
+        share: &str,
+        number: u64,
+        owners_on: Option<&str>,
+    ) -> Result<ApprovalFacts> {
+        self.0.approval_facts(share, number, owners_on).await
+    }
+
+    async fn every_check(
+        &self,
+        share: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Vec<proofkin::pulls::merge_rules::HeadCheck>> {
+        self.0.every_check(share, number, head).await
+    }
+
+    async fn deployment_missing(
+        &self,
+        share: &str,
+        head: &str,
+        environments: &[String],
+    ) -> Result<Option<String>> {
+        self.0.deployment_missing(share, head, environments).await
     }
 
     async fn merge_rules(
@@ -11039,6 +11067,635 @@ fn a_pull_request_step_asks_code_owners_names_the_missing_approval_and_is_ready_
             assert_eq!(approvals.paths[0].approved_by.as_deref(), Some("alice"));
             assert_eq!(*f.approvals.asked.lock().unwrap(), ["alice"]);
             f.shutdown().await;
+        },
+    );
+}
+
+/// #4783: a pull request step reports to its boss when only a code owner's approval is
+/// missing, with whose and what a message about it says, and takes it back once a review
+/// comment is open and once it is approved. With `approvers=none`, and while the peers that
+/// approve still have their turn, it reports none. While a deployment the base branch requires
+/// is missing too, it says so instead.
+#[test]
+fn a_pull_request_step_reports_when_only_a_code_owners_approval_is_missing() {
+    with_fake_gh(
+        "a_pull_request_step_reports_when_only_a_code_owners_approval_is_missing",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, vec![]).await;
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            let owner = |login: &str| Owner {
+                reviewer: ApprovalReviewer::User(login.into()),
+                members: None,
+            };
+            *f.approvals.policy.lock().unwrap() = Some(Policy {
+                required: 1,
+                code_owners: true,
+                owned: vec![OwnedPaths {
+                    pattern: "src/".into(),
+                    owners: vec![owner("worker"), owner("alice")],
+                }],
+                ..Policy::default()
+            });
+            *f.approvals.reviews.lock().unwrap() = PullReviews {
+                decision: Some("REVIEW_REQUIRED".into()),
+                author: Some("worker".into()),
+                viewer: Some("worker".into()),
+                ..PullReviews::default()
+            };
+            let needed = |p: &Progress| p.approval.as_ref().and_then(|a| a.needed.clone());
+            f.state["rules"] = json!([needs_staging()]);
+            f.state["deployments"] = json!(["staging"]);
+
+            for people in [PeopleAsk::Never, PeopleAsk::AfterPeers] {
+                f.state["state"] = json!("OPEN");
+                f.save();
+                let mut task = f.pull_task();
+                task.pull_request.as_mut().unwrap().people = people;
+                let run = f.send(task);
+                f.wait_polls(4).await;
+                let progress = f.finish(run, false).await;
+                assert!(progress.iter().any(|p| p.approval.is_some()));
+                assert!(
+                    progress.iter().all(|p| needed(p).is_none()),
+                    "{people:?}: {progress:?}"
+                );
+            }
+
+            f.seen.lock().unwrap().clear();
+            f.state["state"] = json!("OPEN");
+            f.state["deployments"] = json!([]);
+            f.save();
+            let run = f.start();
+            let latest = |f: &Fixture| f.seen.lock().unwrap().last().and_then(needed);
+            let unread = |f: &Fixture| {
+                let seen = f.seen.lock().unwrap();
+                let report = seen.last().and_then(|p| p.approval.clone());
+                report.and_then(|report| report.unread)
+            };
+            wait_for("the report of the missing deployment", || {
+                unread(&f).is_some_and(|why| why.contains("deployment to `staging`"))
+            })
+            .await;
+            assert!(latest(&f).is_none());
+            f.state["deployments"] = json!(["staging"]);
+            f.save();
+            wait_for("the report of the missing approval", || {
+                latest(&f).is_some()
+            })
+            .await;
+            let need = latest(&f).unwrap();
+            assert_eq!((need.number, need.head.clone()), (7, f.head()));
+            assert_eq!(need.title, "Plan step");
+            assert_eq!(
+                (need.approvals, need.folders),
+                (Some(1), vec!["src/".into()])
+            );
+            let people: Vec<&str> = need.people.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(people, ["alice"], "never its author");
+            assert_eq!(need.fixes[0].number, 12);
+            assert_eq!(need.size.unwrap().mostly.as_deref(), Some("src/"));
+            assert!(!need.checks_required && !need.boss_merges);
+
+            f.state["threads"] = json!([thread("open", "writer", "User")]);
+            f.save();
+            wait_for("an open review comment to take it back", || {
+                latest(&f).is_none()
+            })
+            .await;
+            f.state["threads"][0]["isResolved"] = json!(true);
+            f.save();
+            wait_for("the report once it is resolved", || latest(&f).is_some()).await;
+
+            {
+                let mut reviews = f.approvals.reviews.lock().unwrap();
+                reviews.decision = Some("APPROVED".into());
+                reviews.reviews = vec![LatestReview {
+                    login: "alice".into(),
+                    state: "APPROVED".into(),
+                    commit: Some(need.head),
+                }];
+            }
+            f.state["mergeStateStatus"] = json!("CLEAN");
+            f.save();
+            wait_for("the approval to take it back", || latest(&f).is_none()).await;
+            let progress = f.finish(run, true).await;
+            assert!(progress.iter().all(|p| !p.approval_unreported()));
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The rule that the check `e2e` must pass on a pull request's head.
+fn needs_e2e() -> Value {
+    json!({"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "e2e"}]}})
+}
+
+/// Check runs called `names` that passed.
+fn passed_checks(names: &[&str]) -> Value {
+    let passed = |name: &&str| {
+        json!({"name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+            "isRequired": *name == "e2e"})
+    };
+    names.iter().map(passed).collect()
+}
+
+/// #4783: GitHub lists only the first of a head's many checks, and counts them as passed while
+/// a required one never started. The step reads them all before it says that only the approval
+/// is missing.
+#[test]
+fn a_step_reads_all_of_many_checks_before_it_says_only_the_approval_is_missing() {
+    with_fake_gh(
+        "a_step_reads_all_of_many_checks_before_it_says_only_the_approval_is_missing",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, vec![]).await;
+            *f.approvals.policy.lock().unwrap() = Some(Policy {
+                required: 1,
+                code_owners: true,
+                owned: vec![OwnedPaths {
+                    pattern: "src/".into(),
+                    owners: vec![Owner {
+                        reviewer: ApprovalReviewer::User("alice".into()),
+                        members: None,
+                    }],
+                }],
+                ..Policy::default()
+            });
+            *f.approvals.reviews.lock().unwrap() = PullReviews {
+                decision: Some("REVIEW_REQUIRED".into()),
+                author: Some("worker".into()),
+                viewer: Some("worker".into()),
+                ..PullReviews::default()
+            };
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            f.state["rules"] = json!([needs_e2e()]);
+            f.state["checkHead"] = json!(f.head());
+            f.state["checksPage"] = json!(2);
+            f.state["checks"] = passed_checks(&["lint", "unit", "docs"]);
+            let run = f.start();
+            let needed = |p: &Progress| p.approval.as_ref().and_then(|a| a.needed.clone());
+            // Two looks, of two pages each.
+            wait_for("the step to read the other checks", || {
+                f.calls("PullRequestRollupPage").len() >= 4
+            })
+            .await;
+            f.wait_polls(2).await;
+            let seen = f.seen.lock().unwrap().clone();
+            assert!(seen.iter().all(|p| needed(p).is_none()), "{seen:?}");
+
+            f.state["checks"] = passed_checks(&["lint", "unit", "docs", "e2e"]);
+            f.save();
+            let latest = || f.seen.lock().unwrap().last().and_then(needed);
+            wait_for("the report once it passed", || latest().is_some()).await;
+            assert!(latest().unwrap().checks_required);
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A clock that runs ahead by the minutes it was told, for the messages to code owners.
+#[derive(Default)]
+struct AheadClock(AtomicU64);
+
+impl proofkin::workiq::audit::Clock for AheadClock {
+    fn now(&self) -> chrono::DateTime<chrono::Local> {
+        let ahead = i64::try_from(self.0.load(Ordering::SeqCst)).unwrap();
+        chrono::Local::now() + chrono::Duration::minutes(ahead)
+    }
+}
+
+/// A plan whose pull request #7 waits only for alice's approval, and its boss, signed in to
+/// GitHub and to a fake Work IQ, with messages to code owners on for acme/app.
+struct AsksInTeams {
+    fixture: Fixture,
+    run: MergePlan,
+    /// The fake Work IQ's folder.
+    workiq: tempfile::TempDir,
+    desk: Arc<proofkin::approval_messages::desk::Desk>,
+    clock: Arc<AheadClock>,
+}
+
+impl AsksInTeams {
+    async fn start(gh: &Path) -> Self {
+        Self::running(gh, |f, profile| f.queue_plan(profile, "Ship it")).await
+    }
+
+    /// As [`AsksInTeams::start`], of the plan that `run` runs for the boss's profile.
+    async fn running(gh: &Path, run: impl FnOnce(&Fixture, &Profile) -> MergePlan) -> Self {
+        use proofkin::approval_messages::desk::Desk;
+        use proofkin::approval_messages::settings::ApprovalMessages;
+        use proofkin::profile::{WorkIqAccount, WorkIqConnection};
+
+        let mut f = Fixture::new(gh, Mode::Off, vec![]).await;
+        *f.approvals.policy.lock().unwrap() = Some(Policy {
+            required: 1,
+            code_owners: true,
+            owned: vec![OwnedPaths {
+                pattern: "src/".into(),
+                owners: vec![Owner {
+                    reviewer: ApprovalReviewer::User("alice".into()),
+                    members: None,
+                }],
+            }],
+            ..Policy::default()
+        });
+        *f.approvals.reviews.lock().unwrap() = PullReviews {
+            decision: Some("REVIEW_REQUIRED".into()),
+            author: Some("worker".into()),
+            viewer: Some("worker".into()),
+            ..PullReviews::default()
+        };
+        f.state["rules"] = json!([{"type": "pull_request", "parameters": {
+            "required_approving_review_count": 1, "require_code_owner_review": true}}]);
+        f.state["codeOwners"] = json!("src/ @alice\n");
+        f.state["bossReviews"] = json!({"decision": "REVIEW_REQUIRED"});
+        f.state["title"] = json!("As the worker says");
+        f.state["bossTitle"] = json!("As the boss reads it");
+
+        let mut profile = f.queue_profile(PlanMergeQueue::Strict);
+        f.state["mergeStateStatus"] = json!("BLOCKED");
+        f.save();
+        let workiq = tempfile::tempdir().unwrap();
+        profile.config.workiq = Some(WorkIqAccount {
+            connection: WorkIqConnection::Cli {
+                account: Some("ada@contoso.example".into()),
+                program: Some(fake_workiq(workiq.path())),
+            },
+            upn: "ada@contoso.example".into(),
+            display_name: "Ada Example".into(),
+            tenant_id: "tenant".into(),
+            added: 0,
+        });
+        profile.save().unwrap();
+        let on = json!({ "repos": [{
+            "host": "github.com", "slug": "acme/app", "on": true,
+            "channel": {
+                "team": "Payments", "team_id": "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f",
+                "channel": "General", "channel_id": "19:paygeneral@thread.tacv2",
+            },
+        }] });
+        fs::write(ApprovalMessages::path(&profile), on.to_string()).unwrap();
+        let clock = Arc::new(AheadClock::default());
+        let desk = Desk::for_tests(&profile, clock.clone(), Duration::from_millis(50));
+        let run = run(&f, &profile);
+        Self {
+            fixture: f,
+            run,
+            workiq,
+            desk,
+            clock,
+        }
+    }
+
+    fn card(&self) -> Value {
+        let repo = RepoRef {
+            host: "github.com".into(),
+            slug: "acme/app".into(),
+        };
+        self.desk.card(&repo, 7).unwrap()
+    }
+
+    async fn shows(&self, state: &str) {
+        let shows = || self.card()["state"] == state || self.run.task.is_finished();
+        wait_for(state, shows).await;
+        let card = self.card();
+        assert_eq!(card["state"], state, "{card}");
+    }
+
+    /// Waits until its card says that no message can be sent, for a reason with `why` in it.
+    async fn stops(&self, why: &str) {
+        let stops = |card: Value| {
+            card["state"] == "cant-send" && card["text"].as_str().unwrap().contains(why)
+        };
+        wait_for(why, || stops(self.card()) || self.run.task.is_finished()).await;
+        let card = self.card();
+        assert!(stops(card.clone()), "{card}");
+    }
+
+    /// Has the boss use the GitHub account `user` from now on.
+    fn signs_in(&self, user: &str) {
+        let profiles = self.fixture.profile.dir.parent().unwrap();
+        let mut boss = Profile::open_in(profiles, "boss").unwrap();
+        boss.config.github = Some(GithubAuth::Gh {
+            user: user.into(),
+            host: "github.com".into(),
+        });
+        boss.save().unwrap();
+    }
+
+    /// Lets the time pass in which the boss collects pull requests for one message.
+    fn collected(&self) {
+        self.clock.0.fetch_add(5, Ordering::SeqCst);
+    }
+
+    /// The boss's log of its messages.
+    fn log(&self) -> PathBuf {
+        let boss = self.fixture.profile.dir.with_file_name("boss");
+        boss.join(proofkin::approval_messages::outbox::FILE)
+    }
+
+    /// The text of each message Work IQ was asked to post.
+    fn posts(&self) -> Vec<String> {
+        fs::read_to_string(self.workiq.path().join("writes.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let post: Value = serde_json::from_str(line).unwrap();
+                let body = &post["arguments"]["jsonBody"]["body"];
+                body["content"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// The owner merges #7 on GitHub, and the step is done.
+    async fn merges(mut self) {
+        self.fixture.state["state"] = json!("MERGED");
+        self.fixture.save();
+        assert!(matches!(self.run.finish().await, StepState::Done { .. }));
+        self.fixture.shutdown().await;
+    }
+}
+
+/// The fake Work IQ CLI, its state in `dir`.
+fn fake_workiq(dir: &Path) -> PathBuf {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/workiq_cli_mcp.py"
+    );
+    let state = dir.display();
+    if cfg!(windows) {
+        let path = dir.join("workiq.cmd");
+        let text = format!("@python \"{script}\" \"{state}\" owner %*\r\n");
+        fs::write(&path, text).unwrap();
+        return path;
+    }
+    let path = dir.join("workiq");
+    let text = format!("#!/bin/sh\nexec python3 '{script}' '{state}' owner \"$@\"\n");
+    fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+/// #4783: once a plan's step reports that only a code owner's approval is missing, its boss
+/// asks for it in the repository's Teams channel, from what it reads itself just before, not
+/// from what the worker said.
+#[test]
+fn a_boss_asks_a_code_owner_in_teams_from_what_it_reads_itself() {
+    with_fake_gh(
+        "a_boss_asks_a_code_owner_in_teams_from_what_it_reads_itself",
+        async |gh| {
+            let boss = AsksInTeams::start(gh).await;
+            boss.shows("waiting").await;
+            assert!(boss.posts().is_empty());
+            boss.collected();
+            boss.shows("sent").await;
+            let posts = boss.posts();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert!(posts[0].contains("As the boss reads it"), "{posts:?}");
+            assert!(!posts[0].contains("As the worker says"), "{posts:?}");
+            assert!(posts[0].contains("alice"), "{posts:?}");
+            assert!(
+                posts[0].contains("https://github.com/acme/app/pull/7"),
+                "{posts:?}"
+            );
+            boss.merges().await;
+        },
+    );
+}
+
+/// #4783: when GitHub links the head's commit to no account, the boss still leaves out the code
+/// owner whose account pushed it, as the step reports.
+#[test]
+fn a_boss_never_asks_the_code_owner_who_pushed_the_head_as_its_step_reports() {
+    with_fake_gh(
+        "a_boss_never_asks_the_code_owner_who_pushed_the_head_as_its_step_reports",
+        async |gh| {
+            let mut boss = AsksInTeams::start(gh).await;
+            boss.fixture.state["codeOwners"] = json!("src/ @alice @carol\n");
+            boss.fixture.save();
+            // The step's own account pushed the head.
+            let reviews = &boss.fixture.approvals.reviews;
+            reviews.lock().unwrap().viewer = Some("carol".into());
+            boss.fixture.wait_polls(3).await;
+            boss.shows("waiting").await;
+            boss.collected();
+            boss.shows("sent").await;
+            let posts = boss.posts();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert!(posts[0].contains("As the boss reads it"), "{posts:?}");
+            assert!(posts[0].contains("alice"), "{posts:?}");
+            assert!(!posts[0].contains("carol"), "{posts:?}");
+            boss.merges().await;
+        },
+    );
+}
+
+/// #4783: an approval the boss sees just before sending, which its worker didn't report yet,
+/// cancels the message.
+#[test]
+fn an_approval_only_the_boss_saw_cancels_the_message_to_code_owners() {
+    with_fake_gh(
+        "an_approval_only_the_boss_saw_cancels_the_message_to_code_owners",
+        async |gh| {
+            let mut boss = AsksInTeams::start(gh).await;
+            boss.shows("waiting").await;
+            boss.fixture.state["bossReviews"] = json!({"decision": "APPROVED",
+                "reviews": [{"login": "alice", "state": "APPROVED"}]});
+            boss.fixture.save();
+            let due = boss.card()["at_ms"].as_i64().unwrap();
+            boss.collected();
+            // While its worker still reports the approval as missing, it waits anew.
+            wait_for("the due message to be cancelled", || {
+                let card = boss.card();
+                card["state"] == "waiting" && card["at_ms"].as_i64().unwrap() > due
+            })
+            .await;
+            assert!(boss.posts().is_empty());
+            boss.merges().await;
+        },
+    );
+}
+
+/// #4783: while the boss has a GitHub account, its worker's word is never enough: a pull request
+/// that is from another branch than the step's, has a review comment open or can't be read now
+/// isn't asked for, and its card says why. One message goes once the boss finds that only the
+/// approval is missing.
+#[test]
+fn a_boss_with_an_account_never_asks_on_its_workers_word_alone() {
+    with_fake_gh(
+        "a_boss_with_an_account_never_asks_on_its_workers_word_alone",
+        async |gh| {
+            let mut boss = AsksInTeams::start(gh).await;
+            boss.shows("waiting").await;
+            boss.fixture.state["bossBranch"] = json!("someone-elses");
+            boss.fixture.save();
+            boss.collected();
+            boss.stops("isn't the one its step opened from the branch")
+                .await;
+
+            boss.fixture.state["bossBranch"] = Value::Null;
+            boss.fixture.state["bossThreads"] = json!([thread("open", "writer", "User")]);
+            boss.fixture.save();
+            boss.collected();
+            boss.stops("a review comment on it is open").await;
+
+            boss.fixture.state["bossThreads"] = json!([]);
+            boss.fixture.save();
+            boss.signs_in("signed-out");
+            boss.collected();
+            boss.stops("can't use its GitHub account").await;
+            assert!(boss.posts().is_empty());
+
+            boss.signs_in("boss");
+            boss.collected();
+            boss.shows("sent").await;
+            assert_eq!(boss.posts().len(), 1);
+            boss.merges().await;
+        },
+    );
+}
+
+/// The rule that a pull request's head must be deployed to `staging`.
+fn needs_staging() -> Value {
+    json!({"type": "required_deployments", "parameters": {
+        "required_deployment_environments": ["staging"]}})
+}
+
+/// #4783: GitHub's blocked merge doesn't say that a required deployment is missing beside the
+/// approval, which its worker may not know yet. The boss asks for the approval only once the
+/// head is deployed, and the card says why until then.
+#[test]
+fn a_boss_asks_for_no_approval_while_a_required_deployment_is_missing() {
+    with_fake_gh(
+        "a_boss_asks_for_no_approval_while_a_required_deployment_is_missing",
+        async |gh| {
+            let mut boss = AsksInTeams::start(gh).await;
+            boss.shows("waiting").await;
+            let rules = boss.fixture.state["rules"].as_array_mut().unwrap();
+            rules.push(needs_staging());
+            boss.fixture.save();
+            boss.collected();
+            boss.stops("needs a successful deployment to `staging`")
+                .await;
+            assert!(boss.posts().is_empty());
+
+            boss.fixture.state["deployments"] = json!(["staging"]);
+            boss.fixture.save();
+            boss.collected();
+            boss.shows("sent").await;
+            assert_eq!(boss.posts().len(), 1);
+            boss.merges().await;
+        },
+    );
+}
+
+/// #4783: the boss, too, reads all of a head's many checks before it asks: a required one that
+/// never started isn't among them, and its worker may not know yet that it is required.
+#[test]
+fn a_boss_asks_for_no_approval_while_one_of_many_checks_is_missing() {
+    with_fake_gh(
+        "a_boss_asks_for_no_approval_while_one_of_many_checks_is_missing",
+        async |gh| {
+            let mut boss = AsksInTeams::start(gh).await;
+            boss.shows("waiting").await;
+            let rules = boss.fixture.state["rules"].as_array_mut().unwrap();
+            rules.push(needs_e2e());
+            boss.fixture.state["checksPage"] = json!(2);
+            boss.fixture.state["bossChecks"] = passed_checks(&["lint", "unit", "docs"]);
+            boss.fixture.save();
+            boss.collected();
+            boss.stops("not all its required checks passed").await;
+            assert!(boss.posts().is_empty());
+
+            boss.fixture.state["bossChecks"] = passed_checks(&["lint", "unit", "docs", "e2e"]);
+            boss.fixture.save();
+            boss.collected();
+            boss.shows("sent").await;
+            assert_eq!(boss.posts().len(), 1);
+            boss.merges().await;
+        },
+    );
+}
+
+/// #4783: a repository that only a worker's folder is connected to may be one the boss's GitHub
+/// account can't see: the message then says what the step reported, with its pull request's link.
+#[test]
+fn a_boss_that_cant_see_the_repository_asks_from_the_steps_facts() {
+    with_fake_gh(
+        "a_boss_that_cant_see_the_repository_asks_from_the_steps_facts",
+        async |gh| {
+            let mut boss = AsksInTeams::start(gh).await;
+            boss.fixture.state["bossBlind"] = json!(true);
+            boss.fixture.save();
+            boss.shows("waiting").await;
+            boss.collected();
+            boss.shows("sent").await;
+            let posts = boss.posts();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert!(posts[0].contains("As the worker says"), "{posts:?}");
+            assert!(
+                posts[0].contains("https://github.com/acme/app/pull/7"),
+                "{posts:?}"
+            );
+            boss.merges().await;
+        },
+    );
+}
+
+/// #4783: a pull request the boss only watches for merging, as its worker is gone when its run
+/// is resumed, isn't asked for: its card says so and what to do, not that nothing is asked.
+#[test]
+fn a_pull_request_the_boss_watches_alone_says_why_no_message_asks_for_it() {
+    with_fake_gh(
+        "a_pull_request_the_boss_watches_alone_says_why_no_message_asks_for_it",
+        async |gh| {
+            let boss = AsksInTeams::running(gh, |f, profile| {
+                let mut ctx = RunContext {
+                    owner_profile: Some(profile.clone()),
+                    run_id: Some("boss-merge-test".into()),
+                    ..RunContext::default()
+                };
+                let pull = serde_json::from_value(f.open_pull(true)).unwrap();
+                ctx.resume.pulls.insert("ship".into(), pull);
+                let ship = "ship after impl pr @worker:app comments=off ci=off Ship it";
+                f.run_merge_plan(&["track: off", "impl @worker:app Signed work", ship], ctx)
+            })
+            .await;
+            boss.stops("the boss only watches it for merging").await;
+            boss.collected();
+            boss.stops("resume it on a peer that can take it over")
+                .await;
+            assert!(boss.posts().is_empty());
+            boss.merges().await;
+        },
+    );
+}
+
+/// #4783: while Work IQ never answers the message, the step goes on: it follows its pull
+/// request and is done once that is merged.
+#[test]
+fn a_work_iq_that_never_answers_doesnt_delay_the_pull_request_step() {
+    with_fake_gh(
+        "a_work_iq_that_never_answers_doesnt_delay_the_pull_request_step",
+        async |gh| {
+            let boss = AsksInTeams::start(gh).await;
+            let hang = boss.workiq.path().join("hang");
+            fs::write(&hang, "").unwrap();
+            boss.shows("waiting").await;
+            boss.collected();
+            boss.shows("sending").await;
+            wait_for("Work IQ to get the message", || !boss.posts().is_empty()).await;
+            boss.fixture.wait_polls(3).await;
+            boss.shows("sending").await;
+            let log = fs::read_to_string(boss.log()).unwrap();
+            assert!(!log.contains("\"ended\""), "{log}");
+            // The fake answers once its folder is gone, which is after the step is done.
+            boss.merges().await;
         },
     );
 }

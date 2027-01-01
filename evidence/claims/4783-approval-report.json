@@ -1,0 +1,22 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-ONLY-MISSING",
+      "area": "pull-requests",
+      "claim": "A pull request step finds out when someone else's approval is all that keeps its pull request from merging, and reports it to its boss with the facts a message that asks for it needs. The base branch's policy decides: a number of approvals, a code owner's, or one by someone other than the last pusher on GitHub, and the reviewer policies on Azure Repos; when GitHub's policy can't be read, its decision REVIEW_REQUIRED does. A draft, a required check that hasn't passed, an open review comment, CI that stopped or another wait means that more is missing. It names the people whose approval still counts, and the folders, but never the author, the last pusher, a bot or someone who approved this head; a team is named, not its members. It takes the report back once more is missing or the approval is there. With approvers=none, and before the peers that approve had their turn, it reports none. The boss can tell an older worker, which doesn't report, from one that found nothing. The step itself sends nothing to anyone.",
+      "tests": [
+        "lib::pulls::approvals::a_missing_number_of_approvals_names_the_changed_files_code_owners",
+        "lib::pulls::approvals::a_missing_code_owners_approval_names_the_folder_and_the_owners_who_count",
+        "lib::pulls::approvals::a_missing_approval_of_the_last_push_can_come_from_who_approved_an_earlier_head",
+        "lib::pulls::approvals::without_a_readable_policy_only_githubs_review_required_needs_an_approval",
+        "lib::pulls::approval_need::nothing_but_the_approval_may_be_missing",
+        "lib::pulls::approval_need::without_readable_rules_ci_must_have_passed_or_not_exist",
+        "lib::pulls::approval_need::issues_a_step_closes_name_their_repository_only_when_it_is_another",
+        "lib::pulls::approval_need::a_worker_that_doesnt_report_the_approval_is_told_apart",
+        "lib::azure_repos::azures_reviewer_policies_say_whose_approval_is_missing",
+        "pull_reviews::a_pull_request_step_reports_when_only_a_code_owners_approval_is_missing",
+        "azure_repos::on_azure_repos_a_step_reports_when_only_a_required_reviewers_approval_is_missing"
+      ]
+    }
+  ]
+}

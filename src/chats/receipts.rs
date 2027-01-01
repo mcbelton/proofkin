@@ -109,7 +109,7 @@ pub fn append(path: &Path, receipt: &Receipt) -> Result<()> {
 }
 
 /// Appends `value`'s line to the append-only JSON lines file at `path`, as [`append`] does.
-pub(super) fn append_line<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn append_line<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
     let mut options = std::fs::OpenOptions::new();
@@ -145,7 +145,7 @@ pub fn read(path: &Path) -> Result<Vec<Receipt>> {
 }
 
 /// Reads the append-only JSON lines file at `path`, oldest first, as [`read`] does.
-pub(super) fn read_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+pub(crate) fn read_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

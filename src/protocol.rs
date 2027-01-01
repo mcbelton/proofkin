@@ -2228,6 +2228,12 @@ pub struct Progress {
     /// boss asks those peers for. Older agents don't say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix_checks: Vec<crate::pulls::peer_review::FixCheck>,
+    /// For a pull request step: whether someone else's approval is all that is missing, whose,
+    /// and what a message that asks for it says of the pull request (#4783), as of its last
+    /// look. Each progress says so once the pull request is open; older agents don't (see
+    /// [`Progress::approval_unreported`]). Boxed, as `usual`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Box<crate::pulls::approval_need::ApprovalReport>>,
 }
 
 /// How a pull request step's round found its model provider's sign-in (see
@@ -2555,6 +2561,12 @@ impl Progress {
             text: text.into(),
             ..Self::default()
         }
+    }
+
+    /// Whether this is an open pull request step's at an agent too old to say that only
+    /// someone else's approval is missing (#4783): nothing is known of it then.
+    pub fn approval_unreported(&self) -> bool {
+        self.pull.is_some() && self.approval.is_none()
     }
 
     /// The failed sign-in that a pull request step's round waits at its peer for (#4476). None

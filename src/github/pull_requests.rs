@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::pulls::body::{Current, HeadChecks, Host, Update};
-use crate::pulls::merge_rules::{self, MergeRules};
+use crate::pulls::merge_rules::{self, HeadCheck, MergeRules};
 use crate::pulls::{MayMerge, MergeWrite, PullBase, approvals};
 
 fn pull_base(pr: &serde_json::Value) -> Result<PullBase> {
@@ -229,6 +229,24 @@ impl GithubCredentials {
             .context("the pull request's checks aren't listed")?;
         *contexts = serde_json::json!({ "pageInfo": { "hasNextPage": false }, "nodes": nodes });
         Ok(())
+    }
+
+    /// Every check of pull request `number`'s head `head` by name, however many it has (#4783).
+    /// Fails when the head moved.
+    pub(crate) async fn every_check(
+        &self,
+        slug: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Vec<HeadCheck>> {
+        let mut data = reviews::confirmed(self.pull_request_state(slug, number).await?)?;
+        let pr = &mut data["repository"]["pullRequest"];
+        if pr["headRefOid"].as_str() != Some(head) {
+            bail!("the pull request's head changed while its checks were read");
+        }
+        self.read_whole_rollup(slug, number, pr).await?;
+        crate::pulls::head_checks(&pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"])
+            .context("GitHub didn't list the head's checks")
     }
 
     /// Fills in `head` in Proofkin's part of the description of pull request `number` (#4643),

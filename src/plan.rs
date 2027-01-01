@@ -82,7 +82,7 @@ mod absences;
 pub mod agent_picks;
 mod answers;
 mod away;
-mod boss_hub;
+pub(crate) mod boss_hub;
 mod checking;
 mod controls;
 pub mod conventions;
@@ -497,6 +497,11 @@ pub struct Step {
     /// Leave failed required checks for people to fix (`ci=off`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ci_off: bool,
+    /// Don't tell code owners that this pull request needs their approval (`tell=off`, #4783),
+    /// whatever the owner set for its repository (see [`crate::approval_messages`]). The boss
+    /// reads it: a plan can only turn the message off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tell_off: bool,
     /// Open the pull request as a draft (`draft=on`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub draft: bool,

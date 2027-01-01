@@ -802,6 +802,33 @@ const STEP_OPTIONS: &[&str] = &[
     "access", "expect",
 ];
 
+/// Who decides on the messages that ask code owners for approval (#4783), for the refusals of
+/// `tell=` and [`sets_message`].
+const OWNER_SETS_MESSAGE: &str = "only the owner sets whether and where code owners are asked for approval, who is named and what it says (proofkin repo notify, or Settings › Merging)";
+
+/// Whether `key` would set a channel, a person or text for the message that asks code owners
+/// for approval (#4783). No step takes such an option: before a pull request step's title it is
+/// refused, so that it isn't read as the title's first word.
+fn sets_message(key: &str) -> bool {
+    key.starts_with("tell-")
+        || matches!(
+            key,
+            "channel"
+                | "teams-channel"
+                | "mention"
+                | "mentions"
+                | "mention-channel"
+                | "mail"
+                | "notify"
+                | "remind"
+                | "person"
+                | "people"
+                | "recipients"
+                | "message"
+                | "text"
+        )
+}
+
 /// How plan text is written, for a model that writes a plan (see [`crate::plan_draft`]):
 /// every kind of line and step, and every option, [`Plan::parse`] takes. A test fails when
 /// the parser takes one this doesn't name.
@@ -993,7 +1020,7 @@ makes. An explicit `changes=N` on your own sign-off (`approve @me`) also lets yo
 read-only `@workiq` steps revised. `delegate=off` keeps this sign-off for you. Sign-offs \
 for Microsoft 365 changes always wait for you. A sign-off has no folder, `verify=`, `apply=`, `base=`, \
 `save=`, `workiq=`, `agent=`, `model=`, `effort=`, `context=max|default`, `os=` or `expect=`, and isn't for a squad.
-- `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [approvers=auto|ask|people|none] [labels=a,b] [update=off] [comments=off] [ci=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
+- `id after x pr @peer:folder [reviewers=me,peer,#squad,login] [approvers=auto|ask|people|none] [labels=a,b] [update=off] [comments=off] [ci=off] [tell=off] [draft=on] [merge=owner|hold] [delegate=off] [title]`: opens a pull request \
 with the work before it in that folder that isn't already covered by an earlier pull request \
 step it waits for. The peer that holds the clone opens it (the folder must take pull request \
 steps), and the step succeeds only once the pull request merges. With `pr #squad:folder`, \
@@ -1013,6 +1040,9 @@ with those the plan conventions of its folder's repository give (`pr_labels:`), 
 workflow that runs on a label runs before the merge; on Azure Repos they are its tags. `comments=off` leaves \
 review threads to people, and `ci=off` leaves failed checks to people. \
 `update=off` leaves conflicts with the base for people to resolve. \
+`tell=off`, its only value, keeps the boss from telling code owners in Teams that this pull \
+request needs their approval; only the owner turns those messages on and sets their channel, \
+people and text, never a plan. \
 `draft=on` opens a draft that the step marks ready for review once checks and reviews allow it. \
 `merge=owner` leaves the merge to the owner even when the boss is set to merge automatically. \
 `merge=hold` starts with its merge held: the step keeps the pull request ready, and the boss \
@@ -1361,6 +1391,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
     let mut approvers = None;
     let (mut update_off, mut comments_off, mut draft) = (false, false, false);
     let mut ci_off = false;
+    let mut tell_off = false;
     let mut merge_owner = false;
     let mut merge_hold = false;
     let mut delegate_off = false;
@@ -1399,6 +1430,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         | "update"
                         | "comments"
                         | "ci"
+                        | "tell"
                         | "draft"
                         | "merge"
                         | "approvers"
@@ -1618,6 +1650,19 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                             _ => ci_off = true,
                         }
                     }
+                    "tell" => {
+                        if !pr {
+                            bail!(
+                                "tell= is for pull request steps (name after steps pr @peer:folder or #squad:folder), and only takes 'off': {OWNER_SETS_MESSAGE}"
+                            );
+                        }
+                        if value != "off" {
+                            bail!(
+                                "tell= only takes 'off' (no message to code owners about this pull request), got {value:?}: {OWNER_SETS_MESSAGE}"
+                            );
+                        }
+                        tell_off = true;
+                    }
                     "draft" => {
                         if !pr {
                             bail!(
@@ -1665,6 +1710,9 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
                         }
                         base = Some(value.to_owned());
                     }
+                    _ if pr && sets_message(key) => bail!(
+                        "a pull request step takes no {key}=: {OWNER_SETS_MESSAGE}; a plan can only turn the message off, with tell=off"
+                    ),
                     _ => break,
                 }
                 words.next();
@@ -1917,6 +1965,7 @@ fn parse_step(line: &str, continuation: &str) -> Result<Step> {
         update_off,
         comments_off,
         ci_off,
+        tell_off,
         draft,
         labels: labels.unwrap_or_default(),
         merge_owner,
@@ -3094,6 +3143,85 @@ p after a pr @bob:app {option}"
             let error = Plan::parse(&format!("{step} ci=off Do it")).unwrap_err();
             assert!(format!("{error:#}").contains("ci= is for pull request steps"));
         }
+    }
+
+    /// Issue #4783: `tell=off` is kept on the pull request step, in its saved form too.
+    #[test]
+    fn a_pull_request_step_keeps_tell_off_for_the_boss() {
+        let step = |option: &str| {
+            Plan::parse(&format!("a @bob:app Do it\np after a pr @bob:app {option}"))
+                .unwrap()
+                .steps
+                .remove(1)
+        };
+        let told = step("Ship it");
+        assert!(!told.tell_off);
+        assert!(serde_json::to_value(&told).unwrap()["tell_off"].is_null());
+        let off = step("comments=off tell=off Ship it");
+        assert!(off.tell_off);
+        assert_eq!(off.prompt, "Ship it");
+        let wire = serde_json::to_value(&off).unwrap();
+        assert_eq!(wire["tell_off"], true);
+        assert!(serde_json::from_value::<Step>(wire).unwrap().tell_off);
+    }
+
+    /// Issue #4783: a plan can't turn the message to code owners on, or say where it goes, whom
+    /// it names or what it says: the refusal says that only the owner does.
+    #[test]
+    fn a_plan_can_only_turn_the_message_to_code_owners_off() {
+        let refused = |text: &str, why: &str| {
+            let error = format!("{:#}", Plan::parse(text).unwrap_err());
+            assert!(error.contains(why), "{text}: {error}");
+            assert!(error.contains("only the owner sets"), "{text}: {error}");
+        };
+        for value in ["on", "OFF", "", "Shop/Reviews", "@ana", "off,on"] {
+            refused(
+                &format!("a @bob:app Do it\np after a pr @bob:app tell={value} Ship it"),
+                "tell= only takes 'off'",
+            );
+        }
+        for step in [
+            "a @bob:app",
+            "a team @bob:app",
+            "a approve @bob",
+            "a @workiq",
+        ] {
+            refused(
+                &format!("{step} tell=off Do it"),
+                "tell= is for pull request steps",
+            );
+        }
+        for option in [
+            "channel=Shop/Reviews",
+            "tell-channel=Shop/Reviews",
+            "mention-channel=on",
+            "mention=ana",
+            "people=ana,ben",
+            "mail=ana@example.com",
+            "message=Approve",
+            "text=Approve",
+        ] {
+            let key = option.split_once('=').unwrap().0;
+            refused(
+                &format!("a @bob:app Do it\np after a pr @bob:app tell=off {option} Ship it"),
+                &format!("a pull request step takes no {key}="),
+            );
+        }
+        let twice = Plan::parse("a @bob:app Do it\np after a pr @bob:app tell=off tell=off");
+        assert!(
+            twice
+                .unwrap_err()
+                .to_string()
+                .contains("tell= is given twice")
+        );
+        // Another step's words, and a title's after its first, may still have them.
+        let plan = Plan::parse(
+            "a @bob:app channel=beta is the default: test it\n\
+             p after a pr @bob:app Take channel=beta in the settings",
+        )
+        .unwrap();
+        assert!(plan.steps[0].prompt.starts_with("channel=beta"));
+        assert_eq!(plan.steps[1].prompt, "Take channel=beta in the settings");
     }
 
     #[test]

@@ -1,0 +1,95 @@
+{
+  "claims": [
+    {
+      "id": "approval-messages-nothing-posted-is-tried-again",
+      "area": "integrations",
+      "claim": "A Work IQ that starts and then doesn't answer within 2 minutes got no message to code owners: the card says that it can't be reached, and the message is tried again an hour later. Messages turned off, another channel chosen, or the mention of the whole channel turned off or on, while Work IQ starts stop the message on its way; unless messages are off, it goes an hour later as set then. Tested with the Work IQ fakes.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::a_work_iq_that_hangs_at_its_start_got_no_message_and_is_tried_again",
+        "lib::plan::pull_requests::approval_tests::a_setting_changed_while_work_iq_starts_stops_the_message_on_its_way"
+      ]
+    },
+    {
+      "id": "approval-messages-a-refusal-ends-with-its-cause",
+      "area": "integrations",
+      "claim": "A head whose message to code owners was refused is asked for again, an hour after the refusal at the earliest, once its cause is gone: another channel is chosen, or, when the tenant's policy refused it, a check posts in the channel. Until then it isn't. The settings say a refusal in the words Work IQ gave, for its channel alone, and don't say that the policy isn't known where the last message was refused or posted. Tested with the Work IQ fakes.",
+      "tests": [
+        "lib::approval_messages::outbox::a_refused_head_is_asked_for_again_once_the_owner_fixed_the_cause",
+        "lib::plan::pull_requests::approval_tests::a_head_the_policy_refused_is_asked_for_again_once_a_check_posts",
+        "lib::approval_messages::settings::a_channels_last_answer_says_what_is_known_of_the_policy_there",
+        "bin::repo_notify::a_refused_channel_check_makes_the_command_exit_with_1_until_one_posts"
+      ]
+    },
+    {
+      "id": "approval-messages-settings-show-without-the-log",
+      "area": "integrations",
+      "claim": "While the log of the messages sent to code owners can't be read, the web UI's list and proofkin repo notify still show each repository's settings, without its last messages, and say why.",
+      "tests": [
+        "ui::an_unreadable_log_of_sent_messages_hides_only_the_last_messages",
+        "ui::approval_messages_rows_show_their_state_origins_and_limits_and_reset_at_once",
+        "bin::repo_notify::an_unreadable_log_of_sent_messages_still_shows_the_settings"
+      ]
+    },
+    {
+      "id": "approval-messages-never-ask-the-reported-pusher",
+      "area": "integrations",
+      "claim": "A message to code owners doesn't name the account that pushed the head as the pull request step reports it, also when the boss reads the pull request itself and GitHub links the head's commit to no account. Tested with a fake GitHub.",
+      "tests": [
+        "pull_reviews::a_boss_never_asks_the_code_owner_who_pushed_the_head_as_its_step_reports"
+      ]
+    },
+    {
+      "id": "approval-messages-one-left-out-too-late-says-how-it-ended",
+      "area": "integrations",
+      "claim": "A pull request that the owner leaves out while its message to code owners is being sent shows how that message ended, not that nothing asks for it, and no later message asks for it.",
+      "tests": [
+        "lib::approval_messages::outbox::one_left_out_while_its_message_is_sent_shows_how_that_ends"
+      ]
+    },
+    {
+      "id": "approval-messages-an-old-heads-approval-leaves-the-new-one",
+      "area": "integrations",
+      "claim": "When the boss finds, just before a message to code owners, that a pull request's older head is approved, and its step has reported a newer head meanwhile, the newer head still waits for its message.",
+      "tests": [
+        "lib::approval_messages::outbox::an_approval_found_at_an_old_head_leaves_the_new_one_waiting"
+      ]
+    },
+    {
+      "id": "approval-messages-a-missing-deployment-is-said",
+      "area": "integrations",
+      "claim": "While a deployment that the base branch's rules require has no success on the pull request's head, or GitHub doesn't list the head's deployments, neither the pull request step nor the boss takes the approval for all that is missing: no message asks code owners for it, and the card names the environment. It is asked for once the head is deployed. Of a deployment's statuses from the same second, the one GitHub lists first counts. Tested with a fake GitHub.",
+      "tests": [
+        "lib::pulls::approval_need::a_required_deployment_is_missing_until_its_newest_one_succeeded",
+        "pull_reviews::a_pull_request_step_reports_when_only_a_code_owners_approval_is_missing",
+        "pull_reviews::a_boss_asks_for_no_approval_while_a_required_deployment_is_missing"
+      ]
+    },
+    {
+      "id": "approval-messages-read-all-of-many-checks",
+      "area": "integrations",
+      "claim": "On a head with more checks than GitHub lists at once, the pull request step and the boss each read them all before they take the approval for all that is missing: while a required check never started, no message asks code owners for it, though GitHub counts the head's checks as passed. It is asked for once that check passed. Tested with a fake GitHub.",
+      "tests": [
+        "lib::pulls::approval_need::a_required_check_counts_as_passed_only_once_every_check_is_listed",
+        "pull_reviews::a_step_reads_all_of_many_checks_before_it_says_only_the_approval_is_missing",
+        "pull_reviews::a_boss_asks_for_no_approval_while_one_of_many_checks_is_missing"
+      ]
+    },
+    {
+      "id": "approval-messages-need-a-connected-repository",
+      "area": "integrations",
+      "claim": "Once no connected peer has a folder of a repository any more, no message to code owners goes for it, also when its worker goes away while Work IQ starts: the card says why, and it is tried again. One that another connected peer has a folder of still goes. Tested with the Work IQ fakes.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::a_repository_no_peer_has_any_more_stops_the_message_on_its_way"
+      ]
+    },
+    {
+      "id": "approval-messages-azure-approval-reset-is-a-new-need",
+      "area": "integrations",
+      "claim": "A pull request step on Azure Repos reports when the blocking reviewer policies have the approvals they need, also while another policy holds the pull request, and not on a branch without one. An approval reset after that is asked for again, at the same commit too.",
+      "tests": [
+        "lib::azure_repos::azures_reviewer_policies_say_whose_approval_is_missing",
+        "lib::plan::pull_requests::approval_tests::an_approval_azure_repos_reset_is_asked_for_again"
+      ]
+    }
+  ]
+}

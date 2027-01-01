@@ -1242,6 +1242,12 @@ const page = (nodes, size = 2, after = variables.after) => {
     hasNextPage: end < nodes.length, endCursor: end < nodes.length ? String(end) : null,
   } };
 };
+// A page of a head's checks as its rollup lists them: 100, or `state.checksPage` (#4783).
+const rollupPage = (checks, after) => page(checks.map((check) =>
+  check.context === undefined
+    ? { name: check.name, status: check.status, conclusion: check.conclusion,
+      completedAt: check.completedAt, detailsUrl: check.detailsUrl, checkSuite: check.checkSuite }
+    : { context: check.context, state: check.state }), state.checksPage ?? 100, after);
 // Read each loose ref afresh, without starting Git on every poll. Git handles packed refs.
 function branchTip(branch) {
   const ref = path.join(state.origin, "refs", "heads", branch);
@@ -1375,6 +1381,13 @@ switch (op) {
     // Which job each check run runs (#1717).
     assert.ok(query.includes("conclusion completedAt detailsUrl"));
     assert.ok(query.includes("checkSuite { status app { slug } }"));
+    // With `state.bossBlind`, the boss's account can't see the repository (#4783).
+    if (boss && state.bossBlind) {
+      record({ op: "BossSawNoRepository", variables });
+      console.log(JSON.stringify({ data: { repository: null }, errors: [{ type: "NOT_FOUND",
+        path: ["repository"], message: "Could not resolve to a Repository with the name 'acme/app'." }] }));
+      break;
+    }
     // With `state.headMovesBeforeReread`, someone pushes `to` once the worker read the head
     // `from` and acted on it, right before it reads the pull request again (#3959).
     const moves = state.headMovesBeforeReread;
@@ -1398,11 +1411,7 @@ switch (op) {
     const rollup = (state.checkHead === current ? state.ciRollup : state.draftChecks)
       ?? (state.honorProofkinStatus ? proofkin?.state : undefined)
       ?? (givenChecks(current) ? undefined : ciState(current)) ?? (checks.length ? "SUCCESS" : undefined);
-    const contexts = { pageInfo: { hasNextPage: false }, nodes: checks.map((check) =>
-      check.context === undefined
-        ? { name: check.name, status: check.status, conclusion: check.conclusion,
-          completedAt: check.completedAt, detailsUrl: check.detailsUrl, checkSuite: check.checkSuite }
-        : { context: check.context, state: check.state }) };
+    const contexts = rollupPage(checks, null);
     const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"
       ? "UNSTABLE" : state.mergeStateStatus;
     const oid = (boss && state.bossHead) || current;
@@ -1429,7 +1438,8 @@ switch (op) {
       commits: { nodes: [{ commit: { oid,
         author: { name: "Other Contributor", user: state.headAuthor ? user(state.headAuthor) : null },
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
-      headRefName: state.branch, headRefOid: oid,
+      // With `state.bossBranch`, the boss reads that #7 is from that branch (#4783).
+      headRefName: (boss && state.bossBranch) || state.branch, headRefOid: oid,
       isCrossRepository: false } } });
     // With `state.headMovesAfterRead`, someone pushes `to` right after the worker reads the
     // head `from`, so its next fetch finds a newer head than GitHub just named (#3959).
@@ -1438,6 +1448,16 @@ switch (op) {
         state.headMovesAfterRead.to, oid]);
       record({ op: "HeadMovedAfterRead", variables: state.headMovesAfterRead });
     }
+    break;
+  }
+  // All checks of #7's head, page by page, when its state lists only the first (#4783).
+  case "PullRequestRollupPage": {
+    assert.ok(query.includes("contexts(first: 100, after: $after)"));
+    assert.equal(variables.number, 7);
+    const current = visibleHead();
+    const oid = (boss && state.bossHead) || current;
+    data({ repository: { pullRequest: { headRefOid: oid, commits: { nodes: [{ commit: { oid,
+      statusCheckRollup: { contexts: rollupPage(checksFor(current), variables.after) } } }] } } } });
     break;
   }
   // The commit a pull request the boss merged left main at (#3115).
@@ -1672,6 +1692,31 @@ switch (op) {
       reviewRequests: { nodes: [] } } } });
     break;
   }
+  // What a message that asks for #7's approval says of it (#4783). With `state.bossTitle`, the
+  // boss reads that title, as when it changed since the worker looked.
+  case "PullRequestFacts":
+    assert.equal(variables.number, 7);
+    data({ repository: { pullRequest: { title: (boss && state.bossTitle) || (state.title ?? "Plan step"), additions: 3,
+      deletions: 1, changedFiles: 1,
+      closingIssuesReferences: { nodes: [{ number: 12, repository: { nameWithOwner: "acme/app" } }] },
+      files: { nodes: [{ path: "src/cart.rs", additions: 3, deletions: 1 }],
+        pageInfo: { hasNextPage: false } } } } });
+    break;
+  // The deployments of #7's head (#4783): `state.deployments`, one successful to each environment.
+  case "HeadDeployments":
+    assert.equal(variables.head, head());
+    data({ repository: { object: { deployments: { nodes: (state.deployments ?? []).map((environment) => ({
+      environment, statuses: { nodes: [{ state: "SUCCESS", createdAt: "2026-07-01T10:00:00Z" }] } })) } } } });
+    break;
+  // The base branch's owners file: `state.codeOwners`.
+  case "CodeOwners":
+    data({ repository: { github: state.codeOwners ? { text: state.codeOwners } : null, root: null, docs: null } });
+    break;
+  case "PullRequestFiles":
+    assert.equal(variables.number, 7);
+    data({ repository: { pullRequest: { files: { nodes: [{ path: "src/cart.rs" }],
+      pageInfo: { hasNextPage: false } } } } });
+    break;
   // The boss adds #7 to GitHub's merge queue (#2496), which merges it once the test sets
   // `state.queueMerges`.
   case "EnqueuePullRequest":
