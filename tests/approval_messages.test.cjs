@@ -1230,13 +1230,19 @@ async function askEndsCases() {
   assert.equal(sent("GET /api/approval-messages").length, reads + 1, "the last messages are read again");
 
   // It may have been sent, as the agent says or as no answer says how it ended: no second send is
-  // offered.
+  // offered, nor one of a new message that can't be shown whole.
   const unknown = "It isn't known whether the message was sent: look in Payments/Releases before you ask again.";
+  const changed = (preview) => ({ state: "changed", text: "Nothing was sent: it changed.", preview });
+  const incomplete = [
+    {}, { state: "sent" }, { state: "later", text: "Later." }, changed(undefined), changed({ id: "p2" }),
+    changed(asked({ id: "p2", text: null })), changed(asked({ id: "p2", not_ready: [null] })),
+    changed(asked({ id: "p2", mentions_channel: undefined })), { ...changed(asked({ id: "p2" })), text: undefined },
+  ];
   for (const [answer, says] of [
     [{ state: "may-have-been-sent", text: "May have been sent: look first." }, "May have been sent: look first."],
     [refuse("No answer came.", { unanswered: true }), `No answer came. ${unknown}`],
     [refuse("a task failed", { status: 500 }), `a task failed. ${unknown}`],
-    [{}, `Proofkin's answer was cut short. ${unknown}`],
+    ...incomplete.map((answer) => [answer, `Proofkin's answer was cut short. ${unknown}`]),
   ]) {
     await type("approval-ask-links", LINK);
     assert.equal(words($("#approval-ask-cancel")), "Cancel");
@@ -1245,7 +1251,7 @@ async function askEndsCases() {
     await askSend();
     assert.equal(askSaid(), says);
     assert.match($("#approval-ask-said").className, /warn-text/);
-    assert.ok($("#approval-ask-send").hidden && $("#approval-ask-show").hidden);
+    assert.ok($("#approval-ask-send").hidden && $("#approval-ask-show").hidden && $("#approval-ask-shown").hidden);
   }
 
   // Nothing was sent: why, and Look again.

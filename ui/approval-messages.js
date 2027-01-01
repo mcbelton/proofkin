@@ -937,8 +937,17 @@ function approvalAskParts(preview) {
 /// Whether `preview` has all that approvalAskParts shows: an answer cut short reads as {}.
 function approvalAskWhole(preview) {
   const lists = [preview?.warnings, preview?.not_ready, preview?.earlier, preview?.pulls];
-  return lists.every(Array.isArray) && preview.pulls.every((pull) => Array.isArray(pull?.people))
-    && (!preview.id || [preview.to, preview.posts_as, preview.text].every((said) => typeof said === "string"));
+  return lists.every((rows) => Array.isArray(rows) && rows.every(Boolean))
+    && preview.pulls.every((pull) => Array.isArray(pull.people))
+    && (!preview.id || (typeof preview.mentions_channel === "boolean"
+      && [preview.to, preview.posts_as, preview.text].every((said) => typeof said === "string")));
+}
+
+/// Whether `reply` says how sending ended, in words, with all of the new preview when it changed.
+function approvalAskAnswered(reply) {
+  if (typeof reply?.text !== "string") return false;
+  return reply.state === "changed" ? approvalAskWhole(reply.preview)
+    : ["sent", "cant-send", "may-have-been-sent"].includes(reply.state);
 }
 
 /// Looks the links up and shows the message they would make. It sends nothing.
@@ -1004,7 +1013,7 @@ async function approvalAskSend() {
     reply = await busyButton(button, "Sending…", () => api("/api/approval-messages/ask/confirm", {
       method: "POST", body: JSON.stringify({ id }), bodyLimit: 15_000,
     }));
-    if (!reply?.state) unsure = "Proofkin's answer was cut short.";
+    if (!approvalAskAnswered(reply)) unsure = "Proofkin's answer was cut short.";
   } catch (err) {
     if (err.unanswered || err.late || err.status >= 500) unsure = err.message.replace(/\.?$/, ".");
     else error = err;
