@@ -1732,5 +1732,205 @@
     "there": ["outside/x", "workspace/ui/app.js"],
     "host": "any",
     "says": "is outside the workspace"
+  },
+  {
+    "why": "slashes that echo prints, which a later command takes as the last argument",
+    "command": "echo '///'; ls $_",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "slashes that echo prints in an if whose output another command takes",
+    "command": "if true; then :; echo '///'; fi | xargs ls",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "slashes that echo prints in a loop whose output goes to a file that a later command reads",
+    "command": "for i in a; do :; echo '///'; done > saved.txt; xargs ls < saved.txt",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable whose plain text an assignment over two lines replaces",
+    "command": "ui=ui; u\\\ni=.; cat $ui/../secret.txt",
+    "shell": "bash",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable whose plain text arithmetic replaces",
+    "command": "d=ui/deep; (( d = 0 )); cat $d/../../secret.txt",
+    "shell": "bash",
+    "there": ["secret.txt", "workspace/ui/deep/a.js", "workspace/0/a.js"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable whose plain text arithmetic in an argument replaces",
+    "command": "d=ui/deep; echo $((d = 1)); cat $d/../../secret.txt",
+    "shell": "bash",
+    "there": ["secret.txt", "workspace/ui/deep/a.js", "workspace/1/a.js"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that printf -v may empty",
+    "command": "if [ -d a ]; then d=a; else d=b; fi; printf -v d ''; cat $d{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that mapfile may empty",
+    "command": "if [ -d a ]; then d=a; else d=b; fi; mapfile d < /dev/null; cat $d{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that Set-Variable may empty",
+    "command": "if ($x) { $d = 'a' } else { $d = 'b' }; Set-Variable d ''; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that New-Variable may empty by its alias",
+    "command": "if ($x) { $d = 'a' } else { $d = 'b' }; nv -Name d -Value '' -Force; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that a command's output may leave empty",
+    "command": "if ($x) { $d = 'a' } else { $d = 'b' }; Write-Output -OutVariable d; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that a command's output may leave empty, by the option's alias",
+    "command": "if ($x) { $d = 'a' } else { $d = 'b' }; Write-Output -ov d; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that is set where a test finds it and a - empty, which never is",
+    "command": "[ -n \"$d-\" ] || d=src; cat $d{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that a switch's break leaves without a value",
+    "command": "switch ('x') { x { break; $d = 'src' } default { $d = 'src' } }; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that a continue in a switch's if may leave without a value",
+    "command": "switch ('x') { x { if ($y) { continue }; $d = 'src' } default { $d = 'src' } }; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd and a group in the background with another one in it",
+    "command": "cd ui; { () & x; } & cat ../secret.txt",
+    "shell": "bash",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a \\ after a variable that a command lists",
+    "command": "ls ($x + '\\')",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a \\ after a variable among the arguments of a command, not a method's",
+    "command": "ls a.Replace($x + '\\','')",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "an escaped \\ after a variable that a command lists",
+    "command": "ls ([regex]::Escape($x + '\\'))",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. between groups with an index that is an argument",
+    "command": "cd ($r[0])..($r[1])",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that a pipe hands to a command",
+    "command": "'..' | Get-ChildItem",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a quoted .. that a command lists",
+    "command": "ls '..'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that a pipe hands on from PowerShell's block",
+    "command": "1 | ForEach-Object { '..' } | Get-ChildItem",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that a variable takes from PowerShell's block",
+    "command": "$x = 1 | ForEach-Object { $_; '..' }; Get-ChildItem $x",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that a command takes from PowerShell's block in parentheses",
+    "command": "Get-ChildItem (1 | ForEach-Object { $_; '..' })",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
   }
 ]

@@ -502,8 +502,11 @@ fn in_expression(text: &str, mut end: usize) -> bool {
 
 /// Whether the quoted `\` or `\\` at `span` in the PowerShell command `text` is what another text is
 /// only searched, split or trimmed by, or has replaced: `$x -replace '\\', '/'`, `$x.Split('\')`. Not
-/// where a command takes it: `rg x -replace '\'` and `ls a.Split('\')` look in the drive's root.
-fn takes_apart(text: &str, span: &Range<usize>) -> bool {
+/// where a command takes it: `rg x -replace '\'` and `ls a.Split('\')` look in the drive's root. What a
+/// method takes may have other values before it (`$x.Replace($root + '\', '')`), and an operator's text
+/// may be escaped (`$x -replace [regex]::Escape('\')`).
+fn takes_apart<'a>(text: &'a str, span: &Range<usize>) -> bool {
+    const ESCAPE: &str = "[regex]::escape";
     const METHODS: &[&str] = &[
         "contains",
         "endswith",
@@ -522,25 +525,43 @@ fn takes_apart(text: &str, span: &Range<usize>) -> bool {
             .strip_suffix(quote)
             .filter(|_| after.starts_with(quote))
     });
-    let Some(before) = quoted.map(|it| it.trim_end_matches([' ', '\t'])) else {
+    let trimmed = |it: &'a str| it.trim_end_matches([' ', '\t']);
+    let Some(mut before) = quoted.map(trimmed) else {
         return false;
     };
-    let call = before.strip_suffix('(');
-    let name = call.unwrap_or(before);
-    let Some(from) = name.rfind(|c: char| !c.is_ascii_alphanumeric()) else {
-        return false;
+    // Where the last name of a text starts, with the `.`, `-` or `:` before it.
+    let last = |it: &str| it.rfind(|c: char| !c.is_ascii_alphanumeric());
+    let operates = |it: &str| {
+        last(it).is_some_and(|from| {
+            patterns::OPERATORS.contains(&it[from..].to_lowercase().as_str())
+                && in_expression(text, from)
+        })
     };
-    let name = name[from..].to_lowercase();
-    match (call, name.strip_prefix('.')) {
-        (Some(_), Some(method)) => {
-            // Among a command's arguments, only a variable and what is in parentheses have methods.
-            let value = &text[value_from(text, from)..from];
-            METHODS.contains(&method)
-                && (value.starts_with(['$', '(', '@']) || in_expression(text, from))
+    let added = before.ends_with('+');
+    while let Some(values) = before.strip_suffix('+').map(trimmed) {
+        let from = value_from(text, values.len());
+        if !values[from..].starts_with(['$', '\'', '"', '(', '[']) {
+            return false;
         }
-        (None, _) => patterns::OPERATORS.contains(&name.as_str()) && in_expression(text, from),
-        _ => false,
+        before = trimmed(&values[..from]);
     }
+    let Some(call) = before.strip_suffix('(') else {
+        return !added && operates(before);
+    };
+    let split = call.len().checked_sub(ESCAPE.len());
+    if let Some((before, name)) = split.and_then(|at| call.split_at_checked(at))
+        && name.eq_ignore_ascii_case(ESCAPE)
+    {
+        return operates(trimmed(before));
+    }
+    last(call).is_some_and(|from| {
+        // Among a command's arguments, only a variable and what is in parentheses have methods.
+        let value = &text[value_from(text, from)..from];
+        let name = call[from..].to_lowercase();
+        name.strip_prefix('.')
+            .is_some_and(|method| METHODS.contains(&method))
+            && (value.starts_with(['$', '(', '@']) || in_expression(text, from))
+    })
 }
 
 /// Whether the `/` or `//` at `span` in `text`, code in a string or a script, divides two values
@@ -629,6 +650,26 @@ fn separates(text: &str, span: &Range<usize>) -> bool {
             || AFTER.is_match(after))
 }
 
+/// Whether arithmetic in the POSIX shell command `text` may set the variable `name`:
+/// `(( x = 0 ))`, `$((x++))`.
+fn calculates(text: &str, name: &str) -> bool {
+    // Where a shell may read arithmetic: also `$[x++]`, `${a[x++]}` and `[[ x++ -eq 0 ]]`.
+    static ARITHMETIC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\(\(|\$\[|\[\[|\$\{|\w\[").expect("valid regex"));
+    ARITHMETIC.is_match(text) && {
+        let name = regex::escape(name);
+        let sets = Regex::new(&format!(
+            concat!(
+                r"(?:^|[^\w$]){name}(?:\[[^\]]*\])?",
+                r"(?:\s*(?:\+\+|--|(?:[-+*/%&^|]|<<|>>)=)|\s+=(?:[^=]|$))",
+                r"|(?:\+\+|--)\s*{name}\b",
+            ),
+            name = name
+        ));
+        sets.expect("valid regex").is_match(text)
+    }
+}
+
 /// The text that the shell command `text`, PowerShell's (`ps`) or a POSIX shell's, gives the
 /// variable `name`, if it does so once, as it is written there, and nothing else in the command
 /// may change it. Whether that runs before a word is for [`Scan`].
@@ -661,6 +702,15 @@ fn literal_value<'t>(text: &'t str, name: &str, ps: bool) -> Option<&'t str> {
     });
     let changes = if ps { &PS_CHANGES } else { &CHANGES };
     if changes.is_match(text) || text.contains(patterns::CURLY_QUOTES) {
+        return None;
+    }
+    // A line that goes on in the next one may part a name from what sets it, or cut it in two.
+    let goes_on = if ps {
+        ["`\n", "`\r\n"]
+    } else {
+        ["\\\n", "\\\r\n"]
+    };
+    if goes_on.iter().any(|it| text.contains(it)) || (!ps && calculates(text, name)) {
         return None;
     }
     let escaped = regex::escape(name);
@@ -755,6 +805,27 @@ fn emptied(
     };
     let name = regex::escape(name);
     if regex(format!(r"\b{unsets}{name}\b")).is_match(text) {
+        return true;
+    }
+    // What a command that is given the variable's name sets it to may be empty.
+    let gives = match ps {
+        true => format!(
+            concat!(
+                r"\b(?:set-variable|new-variable|sv|nv|set)[ \t](?:[^;\n]*[^\w${{])?{name}\b",
+                r"|-(?:(?:out|error|warning|information|pipeline|session)v\w*|[oewip]v)",
+                r#"[ \t:]+['"]?\+?{name}\b"#,
+            ),
+            name = name
+        ),
+        false => format!(
+            concat!(
+                r#"\bprintf[ \t]+-v[ \t]*['"]?{name}\b"#,
+                r"|\b(?:mapfile|readarray)\b[^;\n]*[^\w${{]{name}\b",
+            ),
+            name = name
+        ),
+    };
+    if regex(gives).is_match(text) {
         return true;
     }
     // Not with what closes the block or the list that it is in: `param($x = $y)`.
@@ -1106,6 +1177,25 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// Whether PowerShell's `break` or `continue` is here, first in its statement.
+    fn leaves(&mut self) -> bool {
+        static LEAVES: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)^(?:break|continue)\b").expect("valid regex"));
+        let (text, i) = (self.command.text, self.i);
+        let here = self.here();
+        let from = here.from.max(here.statement.after);
+        text[from..i].trim().is_empty() && LEAVES.is_match(&text[i..])
+    }
+
+    /// Ends the branch that PowerShell's `break` or `continue` here leaves: no later one in it sets
+    /// the variable.
+    fn leave(&mut self) {
+        let set = self.set();
+        for block in self.blocks.iter_mut().filter(|it| it.kind == Kind::Switch) {
+            block.branches.all &= set;
+        }
+    }
+
     /// Starts another branch of the block: what the one before it set may not be.
     fn branch(&mut self) {
         let here = self.here();
@@ -1200,7 +1290,7 @@ impl<'a> Scan<'a> {
     fn tests(&mut self, separator: &str) -> bool {
         static TEST: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
-                r#"^(\[\[?|test)[ \t]+-([nz])[ \t]+("?)\$\{?(\w+)(?::?-)?\}?("?)(?:[ \t]+\]\]?)?$"#,
+                r#"^(\[\[?|test)[ \t]+-([nz])[ \t]+("?)\$(?:(\w+)|\{(\w+)(?::?-)?\})("?)(?:[ \t]+\]\]?)?$"#,
             )
             .expect("valid regex")
         });
@@ -1213,8 +1303,9 @@ impl<'a> Scan<'a> {
         let found = TEST.captures(self.command.text[from..self.i].trim());
         found.is_some_and(|found| {
             // Without its quotes `[ -n $x ]` holds where the variable has no value.
-            let whole = &found[1] == "[[" || (!found[3].is_empty() && !found[5].is_empty());
-            !self.command.ps && whole && &found[2] == test && found[4] == self.name
+            let whole = &found[1] == "[[" || (!found[3].is_empty() && !found[6].is_empty());
+            let name = found.get(4).or(found.get(5)).map(|it| it.as_str());
+            !self.command.ps && whole && &found[2] == test && name == Some(self.name.as_str())
         })
     }
 
@@ -1334,6 +1425,9 @@ impl<'a> Scan<'a> {
                 self.i += if string { 3 } else { 1 + usize::from(document) };
             }
             _ if ps => {
+                if matches!(c, 'b' | 'B' | 'c' | 'C') && self.leaves() {
+                    self.leave();
+                }
                 let sets = c == '$' && self.sets();
                 let now = &mut self.here().statement;
                 now.sets |= sets;
@@ -1969,6 +2063,8 @@ pub(super) struct Places<'a> {
     literal: Vec<Range<usize>>,
     /// Where it likely has a search's regex.
     regexes: Vec<Range<usize>>,
+    /// Where a PowerShell command has a `..` that it only shows ([`patterns::shown`]).
+    shown: Vec<Range<usize>>,
     /// Where a POSIX shell's command has what it only prints ([`patterns::printed`]).
     printed: Vec<Range<usize>>,
     /// Where it has the folders that a `mkdir` makes ([`patterns::made_folders`]).
@@ -2113,6 +2209,10 @@ impl<'a> Places<'a> {
             root: plain(&workspace.root),
             folders: Folders::Unknown(Vec::new()),
             held: held(text, &strings),
+            shown: match cfg!(windows) && !runs_text {
+                true => patterns::shown(text, &strings),
+                false => Vec::new(),
+            },
             bodies,
             strings,
             literal,
@@ -2163,6 +2263,7 @@ impl<'a> Places<'a> {
             strings: Vec::new(),
             literal: std::iter::once(0..text.len()).collect(),
             regexes: Vec::new(),
+            shown: Vec::new(),
             printed: Vec::new(),
             made: Vec::new(),
             runs_text: false,
@@ -3003,6 +3104,7 @@ impl<'a> Places<'a> {
         let skips = |span: &Range<usize>| {
             skipped
                 .iter()
+                .chain(&self.shown)
                 .any(|s| s.start < span.end && span.start < s.end)
         };
         spans
@@ -3257,7 +3359,7 @@ impl<'a> Places<'a> {
             return Some(self.outside(word));
         }
         let Some(starts) = self.starts(at, used, path) else {
-            return Some(self.outside(word));
+            return self.too_many().or_else(|| Some(self.outside(word)));
         };
         let from_here = in_temp || matches!(start(path).0, Start::Here | Start::DriveFolder(_));
         let climbs = (from_here && path.split(slash).any(|name| name == ".."))
@@ -3500,8 +3602,10 @@ mod tests {
             std::fs::create_dir(dir.path().join(folder)).unwrap();
         }
         let workspace = Workspace::new(dir.path()).unwrap();
-        let command =
-            |script: &str| format!("cd $dir; ls src, ui; @'\n{script}'@ | Set-Content a.txt; .\\b");
+        let command = |script: &str| match cfg!(windows) {
+            true => format!("cd $dir; ls src, ui; @'\n{script}'@ | Set-Content a.txt; .\\b"),
+            false => format!("cd $dir; ls src ui; cat > a.txt <<'EOF'\n{script}EOF\n./b"),
+        };
         let count = |text: &str| lookups(&workspace, text);
         // A name below a folder that is there needs a look of its own.
         let few = count(&command(&script("src/../", 100)));
@@ -3598,6 +3702,11 @@ mod tests {
             ("d=src/$(x); mkdir $d/bin", false),
             (r"$d = $env:TEMP; mkdir $d\bin", true),
             (r#"$d = "a$(x)"; mkdir $d\bin"#, true),
+            // What only reads it, or sets another.
+            ("d=a; mapfile -t x < $d/y; mkdir $d/bin", false),
+            ("d=a; printf -v x '%s' $d; mkdir $d/bin", false),
+            (r"$d = 'a'; Set-Variable x $d; mkdir $d\bin", true),
+            (r"$d = 'a'; rg -v d; mkdir $d\bin", true),
         ] {
             assert!(!empty(text, ps), "{text}");
         }
@@ -3634,6 +3743,17 @@ mod tests {
             (r"$d = 'a'; clv *; mkdir $d\bin", true),
             (r"$d = 'a'; rv d; mkdir $d\bin", true),
             (r"$d = 'a'; Remove-Item variable:d; mkdir $d\bin", true),
+            // What a command that is given its name sets it to may be nothing.
+            ("d=a; printf -v d ''; mkdir $d/bin", false),
+            ("d=a; printf -v 'd' ''; mkdir $d/bin", false),
+            ("d=a; mapfile -t d < x; mkdir $d/bin", false),
+            ("d=a; readarray d < x; mkdir $d/bin", false),
+            (r"$d = 'a'; Set-Variable d ''; mkdir $d\bin", true),
+            (r"$d = 'a'; sv -Name d -Value ''; mkdir $d\bin", true),
+            (r"$d = 'a'; New-Variable d '' -Force; mkdir $d\bin", true),
+            (r"$d = 'a'; nv 'd' '' -Force; mkdir $d\bin", true),
+            (r"$d = 'a'; x -OutVariable d; mkdir $d\bin", true),
+            (r"$d = 'a'; x -ov:d; mkdir $d\bin", true),
         ] {
             assert!(empty(text, ps), "{text}");
         }
@@ -3664,6 +3784,7 @@ mod tests {
             ("case $x in a) d=a;; *) d=b;; esac; ls $d/bin", false),
             (r#"[ -n "$d" ] || d=$(mktemp -d); ls $d/bin"#, false),
             (r#"[ -z "$d" ] && d=a; ls $d/bin"#, false),
+            (r#"[ -n "${d:-}" ] || d=a; ls $d/bin"#, false),
             ("[[ -n $d ]] || d=a; ls $d/bin", false),
             ("for ((d=0; d<3; d++)); do ls $d/bin; done", false),
             (r"if ($x) { $d = 'a' } else { $d = 'b' }; gc $d\src", true),
@@ -3680,6 +3801,10 @@ mod tests {
                 true,
             ),
             (r"for ($d=0; $d -lt 3; $d++) { gc $d\src }", true),
+            (
+                r"switch ('x') { x { $d = 'a'; break } default { $d = 'b' } }; gc $d\src",
+                true,
+            ),
             (r"param($d = 'a'); gc $d\src", true),
         ] {
             assert!(gives(text, ps, false), "{text}");
@@ -3692,6 +3817,20 @@ mod tests {
             ("case $x in a) d=a;; b) d=b;; esac; ls $d/bin", false),
             ("[ -n $d ] || d=a; ls $d/bin", false),
             (r#"[ -n "$e" ] || d=a; ls $d/bin"#, false),
+            (r#"[ -n "$d-" ] || d=a; ls $d/bin"#, false),
+            (r#"[ -n "$d:-" ] || d=a; ls $d/bin"#, false),
+            (
+                r"switch ('x') { x { break; $d = 'a' } default { $d = 'b' } }; gc $d\src",
+                true,
+            ),
+            (
+                r"switch ('x') { x { if ($y) { continue } $d = 'a' } default { $d = 'b' } }; gc $d\src",
+                true,
+            ),
+            (
+                r"switch ('x') { x { if ($y) { } break; $d = 'a' } default { $d = 'b' } }; gc $d\src",
+                true,
+            ),
             (r#"[ -n "$d" ] && d=a; ls $d/bin"#, false),
             ("a || d=a; ls $d/bin", false),
             ("cd a && d=a; ls $d/bin", false),
@@ -3741,6 +3880,10 @@ mod tests {
             r"node x.js $x.Replace('\','/')",
             r"Write-Host (gc a.txt).Split('\')",
             r"$y = 'a/b'.Split('\')",
+            r"$x.Replace((Get-Location).Path + '\','')",
+            r"$x.Split($a + 'b' + '\')",
+            r"$x -replace [regex]::Escape((Get-Location).Path + '\'), ''",
+            r"$x -split [Regex]::Escape('\')",
         ] {
             assert!(apart(text), "{text}");
         }
@@ -3755,6 +3898,12 @@ mod tests {
             r"ls a.Split('\')",
             r"ls 'a'.Split('\')",
             r"ls $x.Replace('a','\')",
+            r"ls ($x + '\')",
+            r"ls a.Replace($x + '\','')",
+            r"ls $x.Replace('a', $y + '\')",
+            r"$x.Insert(0, $y + '\')",
+            r"ls ([regex]::Escape($x + '\'))",
+            r"rg x -replace [regex]::Escape('\')",
         ] {
             assert!(!apart(text), "{text}");
         }
@@ -3852,6 +4001,10 @@ mod tests {
             ("$UI = \"my ui\"\nnode $ui\\..\\x.js", true, "my ui"),
             ("ui=ui; node $ui/../x.js", false, "ui"),
             ("ui='a/b' && node $ui/../x.js", false, "a/b"),
+            // An option of its name, and arithmetic that only reads it.
+            ("ui=ui; x --ui; node $ui/../x.js", false, "ui"),
+            ("ui=ui; (( $ui == 1 )); node $ui/../x.js", false, "ui"),
+            ("ui=ui; (( ui <= 1 )); node $ui/../x.js", false, "ui"),
         ] {
             assert_eq!(literal_value(text, "ui", ps), Some(value), "{text}");
         }
@@ -3876,6 +4029,14 @@ mod tests {
             ("ui=ui\"$x\"; node $ui/../x.js", false),
             ("ui=$(x); node $ui/../x.js", false),
             ("ui=ui node $ui/../x.js", false),
+            ("ui=ui; u\\\ni=.; node $ui/../x.js", false),
+            ("$ui='ui'; $ui `\n= '.'; node $ui\\..\\x.js", true),
+            ("ui=ui; (( ui = 0 )); node $ui/../x.js", false),
+            ("ui=ui; ((ui++)); node $ui/../x.js", false),
+            ("ui=ui; (( -- ui )); node $ui/../x.js", false),
+            ("ui=ui; x $((ui *= 2)); node $ui/../x.js", false),
+            ("ui=ui; x $[ui <<= 2]; node $ui/../x.js", false),
+            ("ui=ui; x ${a[ui++]}; node $ui/../x.js", false),
         ] {
             assert_eq!(literal_value(text, "ui", ps), None, "{text}");
         }

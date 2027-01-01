@@ -813,5 +813,47 @@
     "shell": "any",
     "there": ["workspace/README.md", "workspace/ui/app.js"],
     "host": "any"
+  },
+  {
+    "why": "a folder's path with a \\ after it that PowerShell takes off each file's",
+    "command": "Get-ChildItem src\\workiq -Recurse -File | ForEach-Object { '{0} {1}' -f $_.FullName.Replace((Get-Location).Path + '\\',''), $_.Length }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a variable with a \\ after it that PowerShell takes off a path",
+    "command": "Get-ChildItem src | ForEach-Object { $_.FullName.Replace($root + '\\', '') }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "an escaped path with a \\ after it that PowerShell takes off another",
+    "command": "Get-ChildItem src | ForEach-Object { $_.FullName -replace [regex]::Escape((Get-Location).Path + '\\'), '' }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "PowerShell's range operator between groups with an index",
+    "command": "foreach ($r in @(@(1,2),@(3,4))) { $f[($r[0]-1)..($r[1]-1)] }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a pattern with the marks of a merge conflict",
+    "command": "grep -n \"^<<<<<<<\\|^=======\\|^>>>>>>>\" docs/commands.md",
+    "shell": "any",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a .. that PowerShell's block only shows",
+    "command": "1 | ForEach-Object { $_; '..' }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
   }
 ]

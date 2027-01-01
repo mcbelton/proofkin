@@ -7,7 +7,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 
-use super::patterns::CURLY_QUOTES;
+use super::patterns::{CURLY_QUOTES, LAST};
 use super::shell_places::{CHANGERS, in_temp};
 
 /// The commands that print their arguments.
@@ -326,14 +326,16 @@ fn tokens(text: &str) -> Vec<Token> {
 /// Where the shell command `text`, PowerShell's or a POSIX shell's, has text that it only puts in
 /// a file or prints: what a quoted string, a here-string or a here-document holds. None unless
 /// every command in `text` is one known to run nothing, as any other may run what was written,
-/// and none where this can't surely read `text` as its shell does.
+/// and none where this can't surely read `text` as its shell does, or where a POSIX shell's next
+/// command may take what was printed (`echo 'x'; ls $_`).
 pub(super) fn only_written(text: &str, powershell: bool) -> Vec<Range<usize>> {
     let surely = || {
         let mut found = Vec::new();
         for pipeline in Reader::read(text, powershell)? {
             found.extend(texts(&pipeline, powershell)?);
         }
-        Some(found)
+        let taken = !powershell && LAST.is_match(&blanked(text, &found));
+        (!taken).then_some(found)
     };
     surely().unwrap_or_default()
 }
@@ -978,6 +980,11 @@ mod tests {
                 &["a"],
             ),
             (false, "cat > x.js <<'EOF'\na\nEOF\n", &["a\n"]),
+            (
+                false,
+                "cat > x.pl <<'EOF'\nprint $_;\nEOF\n",
+                &["print $_;\n"],
+            ),
             (false, "cat <<-EOF | tee x y\n\ta $b\n\tEOF", &["\ta $b\n"]),
             (
                 false,
@@ -1064,6 +1071,8 @@ mod tests {
             (false, "X='a' ls"),
             (false, "ls() { sh; }; echo 'a' > x"),
             (false, "echo 'a' > $X"),
+            (false, "echo 'a'; ls $_"),
+            (false, "echo 'a'; ls \"${_}\""),
             (false, "echo 'a' > x; sed -i 1d x"),
             (false, "echo 'a' > x; rg --pre ./x b"),
             (false, "echo 'a' > bare/config; cd bare; git status"),

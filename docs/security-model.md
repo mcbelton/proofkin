@@ -1495,9 +1495,13 @@ The rest follows these rules:
   or a splat may turn into a file.
 - **A lone `\` is the drive's root**, and refused, but not in a script, nor in quotes where it
   escapes a `|`, `(`, `)`, `{` or `}` (#4456) and no shell runs the text. Nor where a PowerShell
-  expression takes a text apart by it (`$x -replace '\\','/'`, `$x.Split('\')`), which a command's
-  argument isn't (`rg x -replace '\'`). In a POSIX shell, `/` and `///` are the root, but for what
-  `echo` or `printf` only prints (`echo '///'`).
+  expression takes a text apart by it (`$x -replace '\\','/'`, `$x.Split('\')`,
+  `$x.Replace($root + '\', '')`), which a command's argument isn't (`rg x -replace '\'`). In a
+  POSIX shell, `/` and `///` are the root, but for what `echo` or `printf` only prints
+  (`echo '///'`).
+- **A quoted `..` that PowerShell only shows isn't a path**: one that is a whole statement, at the
+  command's top or in a `ForEach-Object` block (`1 | % { $_; '..' }`), unless a pipe, a variable, a
+  file or a value in parentheses may hand it to a command (`1 | % { '..' } | ls`).
 - **A URL is refused only where the sandbox isn't known to keep the network off.** Elsewhere
   the command runs, and gets the sandbox's own error.
 

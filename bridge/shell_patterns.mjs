@@ -158,12 +158,53 @@ export function likelyRegexes(text, ps) {
 }
 
 /**
+ * Where `text`, a PowerShell command, surely has the inside of a quoted string. It stops at the first
+ * it can't be sure of, as every quote after it may then open or close another string (as
+ * quoted_strings in src/llm/policy.rs).
+ */
+export function quotedStrings(text) {
+  const found = [];
+  if (CURLY_QUOTES.test(text) || ["<#", "--%", "${"].some((s) => text.includes(s))) return found;
+  let open = null;
+  let quote = null;
+  for (let at = 0; at < text.length; at += 1) {
+    const c = text[at];
+    if (quote === null) {
+      if (c === "`") break;
+      if (c === "'" || c === '"') [open, quote] = [at + 1, c];
+    } else if (c === quote) {
+      found.push({ start: open, end: at });
+      quote = null;
+    } else if (c === "\n" || c === "\r" || (quote === '"' && (c === "`" || text.startsWith("$(", at)))) {
+      break;
+    }
+  }
+  return found;
+}
+
+/**
+ * Whether the shell command `text` may have a here-document: a `<<` that isn't surely in quotes
+ * (`grep '^<<<<<<<' x`).
+ */
+function readsLines(text, ps) {
+  if (!text.includes("<<")) return false;
+  // A POSIX shell's escaped quotes may open and close other strings than these.
+  const strings = !ps && /\\['"]/.test(text) ? [] : quotedStrings(text);
+  let outside = 0;
+  for (const { start, end } of strings) {
+    if (text.slice(outside, start).includes("<<")) return true;
+    outside = end;
+  }
+  return text.slice(outside).includes("<<");
+}
+
+/**
  * The parts of the shell command `text`, and whether `git` surely runs git in them. Null if a
  * search may run something else, or the command has a here-document, whose lines are what a command
  * reads, not commands of their own.
  */
 function commands(text, ps) {
-  if (text.includes("<<")) return null;
+  if (readsLines(text, ps)) return null;
   const segments = split(text, ps);
   const runsGit = (segment) => !segment.opaque && invoked(segment, text) === "git";
   const gitIsGit = !redefines(segments, namesGit, runsGit, ps);
@@ -191,8 +232,8 @@ export function rangeOperator(text, span, strings) {
     if (c === ")") depth += 1;
     else if (c === "(") depth -= 1;
     else if (depth === 0) return false;
-    // Only names, numbers and arithmetic: a quote may hold a parenthesis of its own.
-    else if (!/[A-Za-z0-9$_.+\-*/ ]/.test(c)) return false;
+    // Only names, numbers, indexes and arithmetic: a quote may hold a parenthesis of its own.
+    else if (!/[A-Za-z0-9$_.+\-*/[\] ]/.test(c)) return false;
     if (depth === 0) {
       group = at;
       break;
@@ -216,6 +257,72 @@ export function rangeOperator(text, span, strings) {
     && (around === undefined || isBlank(around) || "({;|".includes(around));
   // A group in a bare word (`a$(1)[...]`) is no value of its own.
   return variable || (indexed.endsWith(")") && !before.includes("$("));
+}
+
+/**
+ * Where the PowerShell command `text` has a quoted `..` that is a statement of its own and that it surely only
+ * shows: at its top or in a `ForEach-Object` block there, whose output nothing takes
+ * (`1 | % { $_; '..' }`). Not where a pipe, an assignment, a redirection or a value in parentheses may hand it
+ * on (`1 | % { '..' } | ls`, `$x = 1 | % { '..' }`), nor in any other block, nor where the command may make
+ * `ForEach-Object` something else. `strings`: its quoted ones.
+ */
+export function shown(text, strings) {
+  const dots = strings.filter((s) => text.slice(s.start, s.end) === "..");
+  if (dots.length === 0) return [];
+  // The command without what its quotes hold.
+  let bare = "";
+  let from = 0;
+  for (const { start, end } of strings) {
+    bare += text.slice(from, start - 1) + "_".repeat(end - start + 2);
+    from = end + 1;
+  }
+  bare += text.slice(from);
+  const names = (word) => word.split(/[\\/:]/).some((name) => has(["%", "foreach-object", "out-default"], name));
+  if (/['"`#]/.test(bare) || /psdefaultparametervalues/i.test(text)
+    || redefines(split(text, true), names, () => false, true)) {
+    return [];
+  }
+  const goesNowhere = (end) => {
+    let at = end;
+    while (at < bare.length && isBlank(bare[at])) at += 1;
+    return at === bare.length || ";}".includes(bare[at]);
+  };
+  const before = (end) => {
+    let at = end;
+    while (at > 0 && isBlank(bare[at - 1])) at -= 1;
+    return at;
+  };
+  const inEach = (end) => {
+    const to = before(end);
+    const name = ["%", "foreach-object"].find((it) => bare.slice(Math.max(0, to - it.length), to).toLowerCase() === it);
+    return name !== undefined && bare[before(to - name.length) - 1] === "|";
+  };
+  const found = [];
+  // What is open, the command itself first: how many were found before it, whether only `shows` what it
+  // puts out, and whether the statement so far assigns something.
+  const open = [{ opener: null, first: 0, shows: true, assigns: false }];
+  let next = 0;
+  for (let at = 0; at < bare.length; at += 1) {
+    const c = bare[at];
+    const inner = open.at(-1);
+    if (at === dots[next]?.start - 1) {
+      const last = before(at);
+      if ((last === 0 || ";{".includes(bare[last - 1])) && goesNowhere(dots[next].end + 1)) found.push(dots[next]);
+      next += 1;
+    } else if (c === ";") {
+      inner.assigns = false;
+    } else if (c === "=") {
+      inner.assigns = true;
+    } else if ("({[".includes(c)) {
+      open.push({ opener: c, first: found.length, shows: c === "{" && !inner.assigns && inEach(at), assigns: false });
+    } else if (")}]".includes(c)) {
+      open.pop();
+      if (inner.opener !== { ")": "(", "}": "{", "]": "[" }[c]) return [];
+      if (!(inner.shows && goesNowhere(at + 1))) found.length = inner.first;
+    }
+  }
+  if (open.length > 1) found.length = open[1].first;
+  return found;
 }
 
 /**
@@ -413,8 +520,10 @@ export function plainCommands(text, ps, keeps) {
     else if (")}".includes(segment.opener ?? " ")) depth -= 1;
     const outside = compounds.length === 0;
     if (inBackground(segments, i, ps)) {
-      found.length = depth <= 0 && outside ? list : part;
+      // A `&` in a group may have taken some of this list already.
+      found.length = Math.min(found.length, depth <= 0 && outside ? list : part);
       part = Math.min(part, found.length);
+      list = Math.min(list, found.length);
     } else if (depth === 0 && outside && joint(segments, i) === "start") {
       list = found.length;
     }
@@ -450,20 +559,23 @@ export function plainCommands(text, ps, keeps) {
 
 // What may make a command another one.
 export const DEFINES = /\b(?:alias|function|eval|source|enable)\b|\(\s*\)|(?:^|[;\n&|({])\s*\.\s/;
+// The last argument of the command before it, in a POSIX shell: `$_`, `${_}`.
+export const LAST = /\$\{?_(?!\w)/;
 
 /**
  * Where the POSIX shell command `text` has the arguments that a command at its top only prints, and that no
- * other command is handed: `echo '///'`, but not `echo '///' | xargs ls`, `x=$(echo '///')` or
- * `printf -v x '///'`. Nor what it writes in a file that a command after it may read, or where `echo` may be a
- * command of its own or `exec` may send what it prints to a file. `prints(name)`: whether a command prints its
- * arguments.
+ * other command is handed: `echo '///'`, but not `echo '///' | xargs ls`, `x=$(echo '///')`,
+ * `printf -v x '///'` or `echo '///'; ls $_`. Nor in an `if`, a loop or a `case`, whose output may go on as a
+ * whole, nor what it writes in a file that a command after it may read, or where `echo` may be a command of its
+ * own or `exec` may send what it prints to a file. `prints(name)`: whether a command prints its arguments.
  */
 export function printed(text, prints) {
   const limit = readUpTo(text);
   const read = text.slice(0, limit);
-  if (DEFINES.test(read) || /\bexec\b[^;]*[<>]/.test(read)) return [];
+  if (DEFINES.test(read) || LAST.test(text) || /\bexec\b[^;]*[<>]/.test(read)) return [];
   const segments = split(text, false);
   const found = [];
+  const compounds = [];
   let depth = 0;
   for (const [i, segment] of segments.entries()) {
     if ("({".includes(segment.opener ?? " ")) depth += 1;
@@ -472,6 +584,7 @@ export function printed(text, prints) {
     const last = segment.args.at(-1);
     if (!last) continue;
     if (last.span.end > limit || segment.args.some((arg) => arg.unsure)) break;
+    compound(segment, text, depth, compounds);
     const name = invoked(segment, text);
     if (name === null || !prints(name)) continue;
     // Where its output goes is past its redirections: `echo x 2>/dev/null | y`.
@@ -485,7 +598,7 @@ export function printed(text, prints) {
     const sets = name === "printf" && args[0]?.text.startsWith("-");
     const starts = ["start", "and", "or"].includes(joint(segments, i));
     const handsOn = sets || readLater || !ends(segments, end);
-    if (depth === 0 && starts && !segment.opaque && !handsOn) {
+    if (depth === 0 && compounds.length === 0 && starts && !segment.opaque && !handsOn) {
       found.push(...args.map((arg) => arg.span));
     }
   }
@@ -498,7 +611,7 @@ export function printed(text, prints) {
  */
 export function madeFolders(text) {
   const limit = readUpTo(text);
-  if (DEFINES.test(text.slice(0, limit)) || /\$\{?_(?!\w)/.test(text)) return [];
+  if (DEFINES.test(text.slice(0, limit)) || LAST.test(text)) return [];
   const segments = split(text, false);
   const found = [];
   let depth = 0;

@@ -391,11 +391,33 @@ pub(super) fn likely_regexes(text: &str) -> Vec<Range<usize>> {
     regexes
 }
 
+/// Whether the shell command `text` may have a here-document: a `<<` that isn't surely in quotes
+/// (`grep '^<<<<<<<' x`).
+fn reads_lines(text: &str) -> bool {
+    if !text.contains("<<") {
+        return false;
+    }
+    // A POSIX shell's escaped quotes may open and close other strings than these.
+    let escapes_quotes = !cfg!(windows) && (text.contains("\\'") || text.contains("\\\""));
+    let strings = match escapes_quotes {
+        true => Vec::new(),
+        false => super::quoted_strings(text),
+    };
+    let mut outside = 0;
+    for string in strings {
+        if text[outside..string.start].contains("<<") {
+            return true;
+        }
+        outside = string.end;
+    }
+    text[outside..].contains("<<")
+}
+
 /// The parts of the shell command `text`, and whether `git` surely runs git in them. `None` if
 /// one of [`SEARCHES`] may run something else ([`redefines`]), or the command has a
 /// here-document, whose lines are what a command reads, not commands of their own.
 fn commands(text: &str) -> Option<(Vec<Segment>, bool)> {
-    if text.contains("<<") {
+    if reads_lines(text) {
         return None;
     }
     let segments = segments(text);
@@ -432,8 +454,9 @@ pub(super) fn range_operator(
             ')' => depth += 1,
             '(' => depth -= 1,
             _ if depth == 0 => return false,
-            // Only names, numbers and arithmetic: a quote may hold a parenthesis of its own.
-            _ if c.is_ascii_alphanumeric() || "$_.+-*/ ".contains(c) => {}
+            // Only names, numbers, indexes and arithmetic: a quote may hold a parenthesis of its
+            // own.
+            _ if c.is_ascii_alphanumeric() || "$_.+-*/[] ".contains(c) => {}
             _ => return false,
         }
         if depth == 0 {
@@ -470,6 +493,114 @@ pub(super) fn range_operator(
     }) && around.is_none_or(|c| c.is_whitespace() || "({;|".contains(c));
     // A group in a bare word (`a$(1)[...]`) is no value of its own.
     variable || (indexed.ends_with(')') && !before.contains("$("))
+}
+
+/// Where the PowerShell command `text` has a quoted `..` that is a statement of its own and that it
+/// surely only shows: at its top or in a `ForEach-Object` block there, whose output nothing takes
+/// (`1 | % { $_; '..' }`). Not where a pipe, an assignment, a redirection or a value in parentheses
+/// may hand it on (`1 | % { '..' } | ls`, `$x = 1 | % { '..' }`), nor in any other block, nor where
+/// the command may make `ForEach-Object` something else. `strings`: its quoted ones.
+pub(super) fn shown(text: &str, strings: &[Range<usize>]) -> Vec<Range<usize>> {
+    /// What is open: the command itself, a block, parentheses or an index.
+    struct Open {
+        opener: Option<char>,
+        /// How many were found before it.
+        first: usize,
+        /// Whether the command only shows what it puts out.
+        shows: bool,
+        /// Whether its statement so far assigns something.
+        assigns: bool,
+    }
+    const EACH: &[&str] = &["%", "foreach-object"];
+    let dots = strings.iter().filter(|it| &text[(*it).clone()] == "..");
+    let mut dots = dots.peekable();
+    if dots.peek().is_none() {
+        return Vec::new();
+    }
+    // The command without what its quotes hold.
+    let mut bare = String::with_capacity(text.len());
+    for string in strings {
+        bare.push_str(&text[bare.len()..string.start - 1]);
+        bare.extend(std::iter::repeat_n('_', string.len() + 2));
+    }
+    bare.push_str(&text[bare.len()..]);
+    let names = |word: &str| {
+        word.split(['\\', '/', ':'])
+            .any(|name| EACH.contains(&name) || name == "out-default")
+    };
+    if bare.contains(['\'', '"', '`', '#'])
+        || text.to_lowercase().contains("psdefaultparametervalues")
+        || redefines(&segments(text), names, |_| false)
+    {
+        return Vec::new();
+    }
+    let goes_nowhere = |end: usize| {
+        let next = bare[end..].trim_start().chars().next();
+        matches!(next, None | Some(';' | '}'))
+    };
+    let in_each = |end: usize| {
+        let before = bare[..end].trim_end();
+        EACH.iter().any(|name| {
+            let (start, named) = before
+                .len()
+                .checked_sub(name.len())
+                .and_then(|at| before.split_at_checked(at))
+                .unwrap_or_default();
+            named.eq_ignore_ascii_case(name) && start.trim_end().ends_with('|')
+        })
+    };
+    let mut found = Vec::new();
+    let mut open = vec![Open {
+        opener: None,
+        first: 0,
+        shows: true,
+        assigns: false,
+    }];
+    for (at, c) in bare.char_indices() {
+        let Some(inner) = open.last_mut() else {
+            return Vec::new();
+        };
+        if let Some(string) = dots.next_if(|it| it.start - 1 == at) {
+            let before = bare[..at].trim_end();
+            let starts = before.is_empty() || before.ends_with([';', '{']);
+            if starts && goes_nowhere(string.end + 1) {
+                found.push(string.clone());
+            }
+            continue;
+        }
+        match c {
+            ';' => inner.assigns = false,
+            '=' => inner.assigns = true,
+            '(' | '{' | '[' => {
+                let shows = c == '{' && !inner.assigns && in_each(at);
+                open.push(Open {
+                    opener: Some(c),
+                    first: found.len(),
+                    shows,
+                    assigns: false,
+                });
+            }
+            ')' | '}' | ']' => {
+                let pair = match c {
+                    ')' => '(',
+                    '}' => '{',
+                    _ => '[',
+                };
+                if inner.opener != Some(pair) {
+                    return Vec::new();
+                }
+                if !(inner.shows && goes_nowhere(at + 1)) {
+                    found.truncate(inner.first);
+                }
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    if let Some(unclosed) = open.get(1) {
+        found.truncate(unclosed.first);
+    }
+    found
 }
 
 /// A command at the top of a shell command that surely runs, and in the shell itself.
@@ -754,9 +885,11 @@ pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
         let outside = compounds.is_empty();
         if in_background(&segments, i) {
             let from = if depth <= 0 && outside { list } else { part };
+            // A `&` in a group may have taken some of this list already.
             found.truncate(from);
             chained.truncate(from);
-            part = part.min(from);
+            part = part.min(found.len());
+            list = list.min(found.len());
         } else if depth == 0 && outside && joint(&segments, i) == Joint::Start {
             list = found.len();
         }
@@ -810,12 +943,14 @@ pub(super) static DEFINES: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
+/// The last argument of the command before it, in a POSIX shell: `$_`, `${_}`.
+pub(super) static LAST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\{?_(?:\W|$)").expect("valid regex"));
+
 /// Where the POSIX shell command `text` has the arguments of a `mkdir` at its top, which makes
 /// folders and reads nothing. None where `mkdir` may be a command of its own, or another may take its
 /// last argument (`$_`).
 pub(super) fn made_folders(text: &str) -> Vec<Range<usize>> {
-    static LAST: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\$\{?_(?:\W|$)").expect("valid regex"));
     let limit = read_up_to(text);
     if DEFINES.is_match(&text[..limit]) || LAST.is_match(text) {
         return Vec::new();
@@ -846,18 +981,20 @@ pub(super) fn made_folders(text: &str) -> Vec<Range<usize>> {
 
 /// Where the POSIX shell command `text` has the arguments that a command at its top only prints, and
 /// that no other command is handed: `echo '///'`, but not `echo '///' | xargs ls`,
-/// `x=$(echo '///')` or `printf -v x '///'`. Nor what it writes in a file that a command after it may
-/// read, or where `echo` may be a command of its own or `exec` may send what it prints to a file.
+/// `x=$(echo '///')`, `printf -v x '///'` or `echo '///'; ls $_`. Nor in an `if`, a loop or a `case`,
+/// whose output may go on as a whole, nor what it writes in a file that a command after it may read,
+/// or where `echo` may be a command of its own or `exec` may send what it prints to a file.
 pub(super) fn printed(text: &str) -> Vec<Range<usize>> {
     static EXEC: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bexec\b[^;]*[<>]").expect("valid regex"));
     let limit = read_up_to(text);
     let read = &text[..limit];
-    if DEFINES.is_match(read) || EXEC.is_match(read) {
+    if DEFINES.is_match(read) || LAST.is_match(text) || EXEC.is_match(read) {
         return Vec::new();
     }
     let segments = segments(text);
     let mut found = Vec::new();
+    let mut compounds = Vec::new();
     let mut depth = 0;
     for (i, segment) in segments.iter().enumerate() {
         match segment.opener {
@@ -871,6 +1008,7 @@ pub(super) fn printed(text: &str) -> Vec<Range<usize>> {
         if last.span.end > limit || segment.args.iter().any(|arg| arg.unsure) {
             break;
         }
+        compound(segment, text, depth, &mut compounds);
         let Some(name) = invoked(segment, text).filter(|it| super::shell_writes::prints(it)) else {
             continue;
         };
@@ -892,7 +1030,8 @@ pub(super) fn printed(text: &str) -> Vec<Range<usize>> {
         let sets = name == "printf" && args.first().is_some_and(|arg| arg.text.starts_with('-'));
         let starts = matches!(joint(&segments, i), Joint::Start | Joint::And | Joint::Or);
         let hands_on = sets || read_later || !ends(&segments, end);
-        if depth == 0 && starts && !segment.opaque && !hands_on {
+        let top = depth == 0 && compounds.is_empty();
+        if top && starts && !segment.opaque && !hands_on {
             found.extend(args.iter().map(|arg| arg.span.clone()));
         }
     }
@@ -1671,6 +1810,8 @@ mod tests {
             "echo '//' 2>&1; ls",
             "echo '//' >&2; ls",
             "docker exec x; echo '//'",
+            "if true; then ls; fi; echo '//'",
+            "echo '//'; ls $_x",
         ] {
             assert!(only_printed(text), "{text}");
         }
@@ -1694,6 +1835,11 @@ mod tests {
             "exec 3>a.txt; echo '//' >&3; xargs ls < a.txt",
             "exec > a.txt; echo '//'; xargs ls < a.txt",
             "echo() { ls $1; }; echo '//'",
+            "echo '//'; ls $_",
+            "echo '//'; ls ${_}",
+            "if true; then :; echo '//'; fi | xargs ls",
+            "if true; then :; echo '//'; fi > a.txt; xargs ls < a.txt",
+            "for i in a; do :; echo '//'; done | xargs ls",
             "alias echo=ls; echo '//'",
             "echo a; ls '//'",
             "# echo '//'",
@@ -1738,6 +1884,8 @@ mod tests {
             ("cd a && (x); y", vec!["cd a"]),
             ("cd a && (x & y); z", vec!["cd a"]),
             ("cd a; (x) & y", vec!["cd a"]),
+            ("cd a; { (x) & y; } & z", vec!["cd a"]),
+            ("cd a; { () & x; } & y", vec![]),
             ("cd a && x \"$(z)\"; w & y", vec!["cd a"]),
             ("cd a && x # b & c\ny", vec!["cd a"]),
         ] {
@@ -1887,6 +2035,62 @@ mod tests {
             (r"$function:x = 'y'; git grep '\.x'", vec![r"'\.x'"]),
         ] {
             assert_eq!(patterns(command), expected, "{command}");
+        }
+    }
+
+    /// #4926: a search's pattern may hold a `<<`, as a merge conflict's first line does, and a
+    /// here-document still has none.
+    #[test]
+    fn a_pattern_with_the_marks_of_a_merge_conflict_opens_no_here_document() {
+        let marks = r#"grep -n "^<<<<<<<\|^=======\|^>>>>>>>" docs/commands.md"#;
+        assert_eq!(patterns(marks), [r#""^<<<<<<<\|^=======\|^>>>>>>>""#]);
+        for command in [
+            "cat <<E; grep '<<\\|x' a\nE",
+            "grep '<<\\|x' a <<E\nE",
+            "grep '<<\\|x\n' a",
+        ] {
+            assert_eq!(patterns(command), Vec::<&str>::new(), "{command}");
+        }
+    }
+
+    /// #4926: a quoted `..` is only shown where it is a statement whose output nothing takes.
+    #[test]
+    fn a_quoted_dotdot_is_only_shown_where_nothing_takes_its_statements_output() {
+        let only_shown = |text: &str| !shown(text, &super::super::quoted_strings(text)).is_empty();
+        for text in [
+            "1 | ForEach-Object { $_; '..' }",
+            "1 | % {\n  '..'\n}",
+            "1 | % { 2 | % { \"..\" }; 3 }; ls src",
+            "$y = 1; 1 | % { '..'; $_ }",
+            "$x; '..'",
+        ] {
+            assert!(only_shown(text), "{text}");
+        }
+        for text in [
+            "ls '..'",
+            "ls 'a;' '..'",
+            "ls `; '..'",
+            "'..' | ls",
+            "'..'\n| ls",
+            "1 | % { '..' } | ls",
+            "1 | % { '..' }\n| ls",
+            "1 | % { $_; ls '..' }",
+            "1 | % { '..' } > a.txt; ls (gc a.txt)",
+            "1 | % { '..' } -ov x; ls $x",
+            "$x = 1 | % { '..' }; ls $x",
+            "$x = 1 | % { 2 | % { '..' } }; ls $x",
+            "$x = 1 # ;\n| % { '..' }; ls $x",
+            "ls (1 | % { '..' })",
+            "ls $(1; '..')",
+            "1 | ls -Path { '..' }",
+            "& { 1; '..' } | ls",
+            "function f { 1; '..' }; ls (f)",
+            "Set-Alias % ls -Force; 1 | % { '..' }",
+            "function ForEach-Object { ls $args }; 1 | ForEach-Object { '..' }",
+            "$PSDefaultParameterValues['%:OutVariable']='x'; 1 | % { '..' }; ls $x",
+            "1 | % { '..'",
+        ] {
+            assert!(!only_shown(text), "{text}");
         }
     }
 

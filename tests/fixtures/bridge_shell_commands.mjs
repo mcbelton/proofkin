@@ -118,16 +118,19 @@ const counts = PASSES.map(({ name, shell }) => {
 // lists, and a name that needs a look of its own gets one, up to a limit.
 const plainWord = (n) => `(word${n}) { word${n} }\n`;
 const climbingWord = (n) => `src/../word${n}\n`;
-for (const [words, line, wanted] of [
-  [1_000, plainWord, null], [20_000, plainWord, null], [20_000, climbingWord, "names too many places"],
-]) {
-  const script = Array.from({ length: words }, (_, n) => line(n)).join("");
-  const body = WINDOWS ? `@'\n${script}'@ | Set-Content a.txt` : `cat > a.txt <<'EOF'\n${script}EOF\n`;
-  const [{ reason }] = verdicts({
-    why: "a long text", command: `cd $dir; ls src ui; ${body}`, there: ["workspace/src/a", "workspace/ui/a"],
-    host: "unsandboxed",
-  }, WINDOWS ? "powershell" : "bash");
-  assert.ok(wanted ? reason?.includes(wanted) : reason === null, `a text of ${words} words: ${reason}`);
+for (const { name, shell } of PASSES) {
+  for (const [words, line, wanted] of [
+    [1_000, plainWord, null], [20_000, plainWord, null], [20_000, climbingWord, "names too many places"],
+  ]) {
+    const script = Array.from({ length: words }, (_, n) => line(n)).join("");
+    const body = shell === "powershell" ? `@'\n${script}'@ | Set-Content a.txt` : `cat > a.txt <<'EOF'\n${script}EOF\n`;
+    const [{ reason }] = verdicts({
+      why: "a long text", command: `cd $dir; ls src ui; ${body}`, there: ["workspace/src/a", "workspace/ui/a"],
+      host: "unsandboxed",
+    }, shell);
+    const passed = wanted ? reason?.includes(wanted) : reason === null;
+    if (!passed) failed.push(`${name}: a text of ${words} words: ${reason}`);
+  }
 }
 if (failed.length > 0) {
   console.error(`${failed.length} row(s) of the shell tables fail in the bridge:\n${failed.join("\n")}`);
