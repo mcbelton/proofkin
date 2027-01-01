@@ -2038,9 +2038,9 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
 .inbox-channel-said:empty { display: none; }
 /* Inbox settings (#2564): its title and intro stay at the top, and its error and buttons at the
    bottom, on any window height; only the fields between them scroll, as New from an idea's. */
-:is(#inbox-repo-dialog, #approval-messages-dialog) { overflow: hidden; }
-:is(#inbox-repo-dialog, #approval-messages-dialog)[open] { display: flex; flex-direction: column; }
-:is(#inbox-repo-form, #approval-messages-form) { flex: 1 1 auto; min-height: 0; padding: 0; gap: 0; }
+:is(#inbox-repo-dialog, #approval-messages-dialog, #approval-ask-dialog) { overflow: hidden; }
+:is(#inbox-repo-dialog, #approval-messages-dialog, #approval-ask-dialog)[open] { display: flex; flex-direction: column; }
+:is(#inbox-repo-form, #approval-messages-form, #approval-ask-form) { flex: 1 1 auto; min-height: 0; padding: 0; gap: 0; }
 .inbox-repo-head {
   flex: none; display: flex; flex-direction: column; gap: 6px;
   padding: 20px 20px 12px; border-bottom: 1px solid var(--border);
@@ -2051,8 +2051,8 @@ fieldset.field legend { padding: 0; margin-bottom: 6px; font-weight: 600; font-s
   display: flex; flex-direction: column; gap: 12px;
   scroll-padding-top: 16px; scroll-padding-bottom: 48px;
 }
-:is(#inbox-repo-form, #approval-messages-form) > .inbox-repo-foot { flex: none; position: static; padding: 10px 20px 16px; }
-#inbox-repo-error, #approval-messages-error { flex: 1 1 16rem; }
+:is(#inbox-repo-form, #approval-messages-form, #approval-ask-form) > .inbox-repo-foot { flex: none; position: static; padding: 10px 20px 16px; }
+#inbox-repo-error, #approval-messages-error, #approval-ask-error { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
 /* What the handlers did with a request (#2188), under its own buttons: its follows, then the
    runs, each proposal a card as Chat's actions are, its left edge in the colour of where it
    stands; a practice draft's grade, a change's edit and a follow's extension open under it. */
@@ -2956,8 +2956,19 @@ textarea.pc-input::selection { color: transparent; background: color-mix(in srgb
 .approval-list-said { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .approval-list-said:empty, .workiq-channel-said:empty, #approval-messages-test-said:empty { display: none; }
 .approval-preview, .approval-test, .workiq-channel-shown { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
-.workiq-channel-shown[hidden] { display: none; }
-:is(.approval-preview, .approval-test, .workiq-channel-shown) :is(h3, p) { margin: 0; max-width: 100%; overflow-wrap: anywhere; }
+:is(.workiq-channel-shown, .approval-ask-shown)[hidden] { display: none; }
+:is(.approval-preview, .approval-test, .workiq-channel-shown) :is(h3, h4, p) { margin: 0; max-width: 100%; overflow-wrap: anywhere; }
+/* Ask for approval… (#4783): its opener over the repositories' rows, and in its dialog what
+   isn't ready and what asked before come before the message, each pull request on its line. */
+.approval-ask-open { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 8px 0; }
+.approval-ask-open[hidden] { display: none; }
+.approval-ask-open p, .approval-ask-said { margin: 0; overflow-wrap: anywhere; }
+.approval-ask-said:empty { display: none; }
+.approval-ask-said a { margin-left: 8px; }
+.approval-ask-parts { display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; }
+.approval-ask-parts h4 { margin-top: 6px; font-size: 13px; }
+.approval-ask-parts li > * { min-width: 0; overflow-wrap: anywhere; }
+#approval-ask-links { resize: vertical; }
 .message-preview {
   align-self: stretch; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere;
   background: var(--surface-2); border-radius: var(--radius-sm);

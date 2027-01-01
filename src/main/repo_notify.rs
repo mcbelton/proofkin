@@ -1,9 +1,10 @@
 //! `proofkin repo notify`: a repository's messages in Teams that ask its code owners for their
 //! approval (#4783). The rules and their words are [`proofkin::approval_messages`]'s, as in
 //! the web UI's API: here are only the command's arguments, whom it takes them from, and the
-//! question before messages are on.
+//! question before messages are on or one is sent.
 
 use anyhow::ensure;
+use proofkin::approval_messages::command;
 use proofkin::approval_messages::desk::Last;
 use proofkin::approval_messages::settings::{
     ApprovalMessages, Change, Connections, Listed, Place, Setting, WorkIq, owners_only,
@@ -19,7 +20,14 @@ use super::*;
 
 /// The arguments of `proofkin repo notify`.
 #[derive(ClapArgs)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    disable_help_subcommand = true
+)]
 pub(super) struct NotifyArgs {
+    #[command(subcommand)]
+    command: Option<NotifyCommand>,
     /// on, set, off, reset or test; without it, shows what is set and the last messages.
     #[arg(value_enum)]
     setting: Option<NotifySetting>,
@@ -41,6 +49,47 @@ pub(super) struct NotifyArgs {
     /// Each of this project's repositories instead (proofkin project list).
     #[arg(long, value_name = "NAME")]
     project: Option<String>,
+    /// Print it as JSON, in the web UI's words.
+    #[arg(long)]
+    json: bool,
+    /// Agent profile (identity) to sign in.
+    // Not ProfileArg, whose name must be there also when `ask` has the profile.
+    #[arg(long, required = true)]
+    profile: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum NotifyCommand {
+    /// Show the message that asks for the approval of open pull requests, also ones Proofkin
+    /// didn't open, and with --send, send it once you said yes.
+    #[command(after_help = "\
+It shows which of the pull requests aren't ready and why, whom the message asks, the channel
+and the exact text. One that isn't ready is left out. The channel is the one in the
+repository's settings; its automatic messages can stay off. The pull requests are only read.
+
+With --send it shows the same, asks you in the terminal and, once you type yes, posts exactly
+that, once. When anything in it changed meanwhile, it posts nothing and shows the message as it
+is now. Only you can send: never a model's step, a peer, an MCP tool or a digital worker.
+
+While the profile runs with --ui, that agent does it: it knows its peers' repositories too.
+--json prints what the web UI's API answers; with --send, the question stays on stderr. Exits
+with 1 when none of the pull requests is ready, or the message wasn't sent or may not have been.
+
+examples:
+  proofkin repo notify ask https://github.com/acme/shop/pull/7 --profile alice
+  proofkin repo notify ask https://github.com/acme/shop/pull/7 --send --profile alice")]
+    Ask(AskArgs),
+}
+
+/// The arguments of `proofkin repo notify ask`.
+#[derive(ClapArgs)]
+struct AskArgs {
+    /// The addresses of open pull requests, all of one repository: 10 at most.
+    #[arg(required = true, value_name = "URL")]
+    links: Vec<String>,
+    /// Send the message it shows, once you typed yes.
+    #[arg(long)]
+    send: bool,
     /// Print it as JSON, in the web UI's words.
     #[arg(long)]
     json: bool,
@@ -161,14 +210,31 @@ struct Answer {
     ok: bool,
 }
 
-pub(super) async fn run_notify(args: NotifyArgs) -> Result<()> {
+impl Answer {
+    /// Prints it, and ends the process with 1 unless it is ok.
+    fn give(&self) {
+        for note in &self.notes {
+            eprintln!("note: {note}");
+        }
+        println!("{}", self.text.trim_end());
+        if !self.ok {
+            std::process::exit(1);
+        }
+    }
+}
+
+pub(super) async fn run_notify(mut args: NotifyArgs) -> Result<()> {
+    if let Some(NotifyCommand::Ask(args)) = args.command.take() {
+        return run_ask(args).await;
+    }
     let action = args.action()?;
-    let profile = Profile::open(&args.profile.name)?;
+    let profile = args.profile.as_deref().context("name your --profile")?;
+    let profile = Profile::open(profile)?;
     if action != Action::Show {
         only_the_owner(&profile)?;
     }
     if args.needs_a_terminal() {
-        at_a_terminal()?;
+        at_a_terminal(CANT_CHANGE)?;
     }
     let running = proofkin::ui::approval_connections_in_running_ui(&profile).await?;
     let peers_known = running.is_some();
@@ -186,45 +252,68 @@ pub(super) async fn run_notify(args: NotifyArgs) -> Result<()> {
             profile.name
         );
     }
-    let answer = notify(&args, action, &profile, &connections, chosen?, &mut ask).await?;
-    for note in &answer.notes {
-        eprintln!("note: {note}");
-    }
-    println!("{}", answer.text.trim_end());
-    if !answer.ok {
-        std::process::exit(1);
-    }
+    let mut agree = |question: &str| ask(&format!("{question}Is that right?"), CANT_CHANGE);
+    let chosen = chosen?;
+    let answer = notify(&args, action, &profile, &connections, chosen, &mut agree).await?;
+    answer.give();
     Ok(())
 }
 
-/// Refuses what changes the settings or sends a test to anyone but the owner: to what a model
-/// runs, a peer's task and an MCP server of its among them, and to a digital worker.
+/// `proofkin repo notify ask`: only `--send` is the owner's alone, as the rest sends nothing.
+async fn run_ask(args: AskArgs) -> Result<()> {
+    let profile = Profile::open(&args.profile.name)?;
+    if args.send {
+        only_the_owner(&profile)?;
+        at_a_terminal(CANT_SEND)?;
+    }
+    let mut agree = |shown: &str| ask(&format!("{shown}\nSend exactly this?"), CANT_SEND);
+    let said = command::run(&profile, &args.links, args.send, &mut agree).await?;
+    let text = match args.json {
+        true => serde_json::to_string_pretty(&said.json)?,
+        false => said.text,
+    };
+    let answer = Answer {
+        text,
+        notes: Vec::new(),
+        ok: said.ok,
+    };
+    answer.give();
+    Ok(())
+}
+
+/// Refuses what changes the settings or sends a message or a test to anyone but the owner: to
+/// what a model runs, a peer's task and an MCP server of its among them, and to a digital worker.
 fn only_the_owner(profile: &Profile) -> Result<()> {
     ensure!(
         !proofkin::profile::run_by_a_model(),
-        "nothing was changed or sent: a model's step can't change messages to code owners or \
-         test them; only you may: run it yourself, in a terminal"
+        "nothing was changed or sent: a model's step can't change messages to code owners, test \
+         them or send one; only you may: run it yourself, in a terminal"
     );
     owners_only(profile)
 }
 
-/// Refuses to turn messages on or to change a value where the owner can't be asked: a check, a
-/// repository's hook and an MCP server have no terminal, and a model could unset the variable
-/// [`only_the_owner`] reads.
-fn at_a_terminal() -> Result<()> {
+const CANT_CHANGE: &str = "nothing was changed: there is no terminal to ask you on, and only you \
+                           may turn on or change messages to code owners: run it yourself, in a \
+                           terminal, or use Settings in the web UI (off works without a terminal)";
+const CANT_SEND: &str = "nothing was sent: there is no terminal to ask you on, and only you may \
+                         send a message to code owners: run it yourself, in a terminal (without \
+                         --send, it shows the message)";
+
+/// Refuses with `cant` to send a message, to turn messages on or to change a value where the
+/// owner can't be asked: a check, a repository's hook and an MCP server have no terminal, and a
+/// model could unset the variable [`only_the_owner`] reads.
+fn at_a_terminal(cant: &'static str) -> Result<()> {
     ensure!(
         std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
-        "nothing was changed: there is no terminal to ask you on, and only you may turn on or \
-         change messages to code owners: run it yourself, in a terminal, or use Settings in the \
-         web UI (off works without a terminal)"
+        cant
     );
     Ok(())
 }
 
 /// Asks the owner `question` on stderr, so that JSON stays alone on stdout.
-fn ask(question: &str) -> Result<bool> {
-    at_a_terminal()?;
-    eprint!("{question}Is that right? Type yes to agree: ");
+fn ask(question: &str, cant: &'static str) -> Result<bool> {
+    at_a_terminal(cant)?;
+    eprint!("{question} Type yes to agree: ");
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(answer.trim().eq_ignore_ascii_case("yes"))
@@ -544,6 +633,34 @@ mod tests {
         ] {
             assert!(args(wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    /// #4783: `ask` takes the links of pull requests and no setting, and the settings none of
+    /// its values, so that `--send` is never taken for a change of them.
+    #[test]
+    fn repo_notify_ask_takes_links_and_send_and_no_setting() {
+        let link = "https://github.com/acme/web/pull/7";
+        let asked = args(&["ask", link, link, "--send", "--json"]).unwrap();
+        let Some(NotifyCommand::Ask(asked)) = asked.command else {
+            panic!("it isn't ask");
+        };
+        assert_eq!(asked.links, [link, link]);
+        assert!(asked.send && asked.json);
+        assert_eq!(asked.profile.name, "ada");
+        let shown = args(&["ask", link]).unwrap();
+        assert!(matches!(shown.command, Some(NotifyCommand::Ask(shown)) if !shown.send));
+        for wrong in [
+            &["ask"][..],
+            &["ask", "--send"],
+            &["ask", link, "--repo", "acme/web"],
+            &["ask", link, "--channel", "A/B"],
+            &["--repo", "acme/web", "--send"],
+            &["on", "--repo", "acme/web", "--send"],
+        ] {
+            assert!(args(wrong).is_err(), "{wrong:?}");
+        }
+        let bare = ["proofkin", "repo", "notify", "--repo", "acme/web"];
+        assert!(Cli::try_parse_from(bare).is_err(), "it needs a --profile");
     }
 
     /// #4783: on says what is sent, where and as whom, and saves only after a yes. While

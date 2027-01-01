@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-ASK-DIALOG-4783",
+      "area": "integrations",
+      "claim": "Ask for approval… opens from Settings' Ask code owners for approval, where links are typed or pasted, and from the More… menu of a pull request step's card, with that pull request's link filled in and looked up. It shows what isn't ready and why, earlier messages for the same pull requests, whom it asks and the exact message, all as text, and sends nothing until Send the message is pressed; then it sends that message once. If it changed by then, the dialog shows the new message and waits for another press, or says that none of its pull requests can be asked for any more. Loading, nothing ready, a refusal, sent, can't send and may have been sent (also when no answer came, or one that doesn't say how it ended) are each said, and no second send is offered when it may have been sent. Tested on a fake page with a fake of the agent's API.",
+      "tests": [
+        "ui::ask_for_approval_shows_the_message_and_what_isnt_ready_and_sends_nothing",
+        "ui::ask_for_approval_sends_once_what_was_shown_and_says_how_it_ended",
+        "ui::a_pull_request_steps_card_asks_for_its_approval_from_its_menu"
+      ]
+    }
+  ]
+}

@@ -1502,6 +1502,10 @@
             <div class="card-head"><h3 id="setting-approval-messages-h">Ask code owners for approval</h3></div>
             <div class="setting-about"></div>
             <p class="muted small">Once only someone else's approval is missing, a plan's pull request step asks for it in the channel. Send a test to yourself first. To see whether your organization lets Proofkin post in a channel, use Check a channel… on the Work IQ card.</p>
+            <div class="approval-ask-open">
+              <button type="button" class="btn small" id="approval-ask-open" data-icon="send" aria-describedby="approval-ask-open-hint">Ask for approval…</button>
+              <p class="muted small" id="approval-ask-open-hint">For any open pull requests, by their links, also while messages are off. You see the message before it is sent.</p>
+            </div>
             <div class="approval-messages" id="approval-messages"><p class="muted small">Loading…</p></div>
           </section>
           <section class="card setting" aria-labelledby="setting-release-auto-h" data-setting="release-auto">
@@ -4121,6 +4125,37 @@
         <div class="dialog-actions">
           <button type="button" class="btn" id="approval-messages-cancel">Cancel</button>
           <button type="submit" class="btn primary" id="approval-messages-save" data-icon="save">Save changes</button>
+        </div>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="approval-ask-dialog" aria-labelledby="approval-ask-h">
+  <template>
+    <form id="approval-ask-form" novalidate>
+      <div class="inbox-repo-head">
+        <h2 id="approval-ask-h">Ask for approval</h2>
+        <p class="muted small">Asks in the repository's Teams channel for the approval that open pull requests still need. You see the message first, and nothing is sent until you press Send the message.</p>
+      </div>
+      <div class="inbox-repo-body" id="approval-ask-body">
+        <div class="field">
+          <label for="approval-ask-links">Pull requests</label>
+          <textarea id="approval-ask-links" rows="3" spellcheck="false" autocomplete="off" placeholder="e.g. https://github.com/owner/repo/pull/123…" aria-describedby="approval-ask-links-hint"></textarea>
+          <span class="muted small" id="approval-ask-links-hint">The links of up to 10 open pull requests of one repository, one on each line. Proofkin needn't have opened them.</span>
+        </div>
+        <p class="small approval-ask-said" id="approval-ask-said" role="status"></p>
+        <section class="approval-preview approval-ask-shown" id="approval-ask-shown" aria-labelledby="approval-ask-shown-h" hidden>
+          <h3 id="approval-ask-shown-h" tabindex="-1">What it will send</h3>
+          <div class="approval-ask-parts" id="approval-ask-parts"></div>
+        </section>
+      </div>
+      <div class="form-footer inbox-repo-foot">
+        <p class="form-error" id="approval-ask-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" id="approval-ask-cancel">Cancel</button>
+          <button type="submit" class="btn primary" id="approval-ask-show" data-icon="search">Show the message</button>
+          <button type="button" class="btn primary" id="approval-ask-send" data-icon="send" hidden>Send the message</button>
         </div>
       </div>
     </form>

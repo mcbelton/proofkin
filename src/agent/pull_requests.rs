@@ -4665,8 +4665,10 @@ impl Inner {
             asks: self.pull_asks(id, task_id),
         };
         let mut reviewing: Vec<_> = pending.iter().map(|t| (*t).clone()).collect();
-        let result = self
-            .address_pull_reviews(
+        // On the heap, or the round would be part of this future and of each that holds it: the
+        // merge before its push overflowed a worker thread's stack in a debug build.
+        let result = on_heap(|| {
+            self.address_pull_reviews(
                 &watch,
                 id,
                 task_id,
@@ -4682,7 +4684,8 @@ impl Inner {
                 retry,
                 statuses,
             )
-            .await;
+        })
+        .await;
         let mut tried: Vec<_> = reviewing.iter().collect();
         let mut change_note = String::new();
         let mut push_failed = None;
@@ -5625,6 +5628,38 @@ mod tests {
     use crate::plan::{Plan, StepState};
     use crate::pulls::{MergedPullRequest, PullRequestCheck};
     use crate::runs::RunRecord;
+
+    /// The most bytes [`Inner::poll_pull_reviews`]' future may take. It took 9,304 while it held
+    /// [`Inner::address_pull_reviews`]' (8,376), and 2,576 now that that is on the heap, in a
+    /// debug build on Windows.
+    const REVIEW_POLL_FUTURE_LIMIT: usize = 3072;
+
+    /// The size of the future `make` would make, which it never does.
+    fn future_size<F: Future>(_make: impl FnOnce() -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    /// An argument of a call that is never made.
+    fn arg<T>() -> T {
+        unreachable!()
+    }
+
+    /// The future of a look at the review comments holds only a pointer to their round's, so
+    /// neither it nor those that hold it take the round's size on a worker thread's stack
+    /// (2 MiB), deep below which the round merges its base and runs checks (as in #2973).
+    #[test]
+    fn a_review_polls_future_stays_under_its_size_limit() {
+        #[rustfmt::skip]
+        let size = future_size(|| Inner::poll_pull_reviews(
+            arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(),
+            arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(), arg(),
+        ));
+        assert!(
+            size <= REVIEW_POLL_FUTURE_LIMIT,
+            "poll_pull_reviews' future takes {size} bytes, over its limit of \
+             {REVIEW_POLL_FUTURE_LIMIT}: keep the round it awaits on the heap"
+        );
+    }
 
     fn spent_ci_fixes() -> MaintenanceRounds {
         let mut rounds = MaintenanceRounds::default();

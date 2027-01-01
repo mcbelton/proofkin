@@ -2252,11 +2252,14 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
   // A step moves to another peer or squad (#1050); a running one stops on its peer first, and
   // a pull request step takes its pull request over there (#1309).
   const moveOffer = !needs && planGoing && typeof stepMovable === "function" && stepMovable(t);
-  if (pauseOffer || holdOffer || moveOffer) {
+  // More… of its open pull request: Ask for approval… (ui/approval-messages.js, #4783).
+  const more = typeof approvalAskMenu === "function" ? approvalAskMenu(t) : null;
+  if (pauseOffer || holdOffer || moveOffer || more) {
     node.append(el("div", { class: "task-actions" },
       pauseOffer ? pauseButton(t.plan, t.step, pauseOffer) : null,
       holdOffer ? pauseButton(t.plan, t.step, holdOffer) : null,
       moveOffer ? moveStepButton(t) : null,
+      more,
       // Last, so that no other button moves as it comes and goes (#4360).
       moveOffer ? restartAttemptNodes(t) : null));
   }

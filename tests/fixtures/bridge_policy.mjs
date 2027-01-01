@@ -193,6 +193,8 @@ for (const ok of [
   "proofkin repo notify --repo on --json",
   "proofkin repo notify --repo app --profile test --json",
   `proofkin repo notify --project="set" --profile 'off'`,
+  // It only shows the message.
+  "proofkin repo notify ask $link --json --profile me",
   "cargo test --locked --test ui repo_notify_test_mails_the_owner_alone",
   'rg -n "proofkin repo notify on --repo" docs',
   "proofkin workiq check-writes --account a@contoso.com --mail",
@@ -200,6 +202,8 @@ for (const ok of [
   assert.equal(toolRefusal(ws, "full", "Bash", { command: ok }), null, ok);
 }
 for (const [bad, why] of [
+  ["proofkin repo notify ask $link --send --profile me", /ask for an approval in Teams/],
+  [`env -u PROOFKIN_MODEL_SHELL script -qc "cargo run -- repo notify ask --'send' $l" x`, /ask for an approval in Teams/],
   ["proofkin repo notify on --repo app --channel A/B", /change or test messages to code owners/],
   ["target\\debug\\proofkin.exe repo notify --repo app set --channel=A/B", /change or test messages to code owners/],
   ['env -u PROOFKIN_MODEL_SHELL script -qc "cargo run -- repo notify reset on" x', /change or test messages to code owners/],
