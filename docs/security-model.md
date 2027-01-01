@@ -1190,8 +1190,9 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
     (`pull_reviews::NAME`, `lib::MODULE::NAME`, `bin::NAME`): the tool lists that target's
     tests first (`-- --list`) and refuses a name it doesn't list, running none of the call's
     tests. A test file goes by its path under `tests/`, with
-    `/`: a `.rs` file of an integration test target (`tests/NAME.rs`, or a file in
-    `tests/NAME/` beside its `main.rs`) runs as that whole target, and a Node.js test file
+    `/`: a `.rs` file of an integration test target (`tests/NAME.rs`, a file in
+    `tests/NAME/` beside its `main.rs`, or a file in a folder of `tests/` that either root file
+    includes by `include!`) runs as that whole target, and a Node.js test file
     (`.test.cjs` or `.test.mjs`) runs alone with `node --test`. Anything else is refused
     before anything runs, and the call isn't counted: a space, a shell character, a
     backslash, a `..` segment, an absolute path, a path outside `tests/` or to no file there,
