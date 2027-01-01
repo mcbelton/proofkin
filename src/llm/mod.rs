@@ -8,6 +8,7 @@ pub mod copilot;
 pub mod images;
 pub mod mcp_calls;
 pub mod policy;
+pub mod sandbox_notice;
 pub mod timing;
 
 use std::collections::BTreeMap;

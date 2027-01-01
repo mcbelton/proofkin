@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "SANDBOX-NOTICE-REASON-REVIEW-4915",
+      "area": "sandbox",
+      "claim": "What the sandbox blocked is read from the right lines of a failed command's output, with the right host. An error that names a host gives it also when it is an IPv6 address without brackets, a name without a dot, or one that ends as a source file does. An error after a git diff is read, but not the diff itself, a commit's message, or the source that a Python traceback shows. A shell's permission denied for a script, or with exit code 126, is no blocked path, as the file may only lack the permission to run (issue #4915).",
+      "tests": [
+        "lib::llm::sandbox_notice::an_ipv6_address_without_brackets_is_named_without_its_port",
+        "lib::llm::sandbox_notice::a_host_that_an_error_names_needs_no_dot_and_may_end_as_a_source_file_does",
+        "lib::llm::sandbox_notice::an_error_after_a_diff_is_read_and_none_in_the_diff_or_a_commits_message_is",
+        "lib::llm::sandbox_notice::the_source_that_a_python_traceback_shows_is_no_error_but_says_what_was_called",
+        "lib::llm::sandbox_notice::a_script_that_may_only_lack_the_permission_to_run_is_no_blocked_path"
+      ]
+    }
+  ]
+}
