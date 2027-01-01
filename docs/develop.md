@@ -423,6 +423,9 @@ Workflow for a change:
    A live check that needs something not everyone has is listed as
    `{"check": "<name>", "needs": "<VARIABLE>"}`: it counts only while that variable is set,
    as `PROOFKIN_LIVE_WORKIQ` is for the Work IQ checks of `scripts/live_workiq.py`.
+   For a change to `ui/`, run `node scripts/page-tests.mjs`
+   ([scripts/page-tests.mjs](../scripts/page-tests.mjs)) too: every test of the page that needs
+   nothing but node, in about two minutes and without a build.
 3. Implement until `.\scripts\p2p.ps1 evidence` passes. Run with `-Live` before a release.
 4. Document it. A feature's long description goes in a page of its own in `docs/` (like
    [docs/stand-in.md](stand-in.md)), linked from the README with a sentence or two,

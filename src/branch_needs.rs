@@ -1,8 +1,9 @@
 //! What a boss's runs still need of the branches their steps' tasks left at its workers
-//! (#4182): the boss's word on each done step's task, which it works out from its saved runs
-//! and the runs going on now (see [`words`]) and tells the task's worker, and the word as the
-//! worker keeps it in its profile across restarts (see [`keep`] and [`Kept`]). The worker never
-//! asks GitHub: the boss says what it already knows of its pull requests.
+//! (#4182): the boss's word on each done step's task, and on each task a timeout cut short
+//! whose unfinished work a resume may go on from (#4837). It works them out from its saved runs
+//! and the runs going on now (see [`words`]) and tells the task's worker, which keeps the word
+//! in its profile across restarts (see [`keep`] and [`Kept`]). The worker never asks GitHub: the
+//! boss says what it already knows of its pull requests.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -14,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::AuditLog;
 use crate::evidence::{Evidence, EvidenceKind};
-use crate::plan::StepState;
+use crate::plan::retry_now::CutWork;
+use crate::plan::{Plan, Retries, StepState};
 use crate::profile::Profile;
 use crate::runs::RunRecord;
 use crate::runs::index::IndexedRun;
@@ -27,7 +29,7 @@ const MAX_ID: usize = 200;
 /// The most pull requests a word names: the last to merge.
 const MAX_PULLS: usize = 50;
 
-/// A boss's word on the branch that one done step's task left at the worker that ran it.
+/// A boss's word on the branch that one step's task left at the worker that ran it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchNeed {
     /// The step's task, by the id the boss gave it.
@@ -36,7 +38,8 @@ pub struct BranchNeed {
     pub run: String,
     pub step: String,
     /// When the task ended, in Unix seconds, as the worker signed it: it tells two tasks apart
-    /// should the boss's ids ever start again.
+    /// should the boss's ids ever start again. 0 for a task a timeout cut short, which the
+    /// worker signs nothing of (see [`BranchNeed::of_cut_work`]).
     #[serde(default)]
     pub ended: u64,
     pub need: Need,
@@ -73,6 +76,12 @@ pub enum Need {
     /// Still: the run ended without its pull requests all merged, or without one, or none of
     /// them shipped the step's work.
     NotMerged,
+    /// No longer: the step whose task a timeout cut short passed since, in the word's run.
+    StepPassed,
+    /// No longer: a later attempt of the step was cut short too, and its worker kept that work.
+    Replaced,
+    /// No longer: the run the timeout ended can't be resumed any more.
+    NotResumable,
     /// A reason only a newer release knows: still needed.
     #[serde(other)]
     Unknown,
@@ -88,7 +97,23 @@ pub struct MergedPull {
 impl BranchNeed {
     /// Whether the boss's runs still need the branch.
     pub fn needed(&self) -> bool {
-        !matches!(self.need, Need::Merged { .. } | Need::Superseded { .. })
+        !matches!(
+            self.need,
+            Need::Merged { .. }
+                | Need::Superseded { .. }
+                | Need::StepPassed
+                | Need::Replaced
+                | Need::NotResumable
+        )
+    }
+
+    /// Whether it is on a task a timeout cut short (#4837), whose end the boss doesn't know.
+    pub(crate) fn of_cut_work(&self) -> bool {
+        self.ended == 0
+            && !matches!(
+                self.need,
+                Need::Merged { .. } | Need::Superseded { .. } | Need::NotMerged
+            )
     }
 
     /// Whether a worker may keep it, as a peer sent it.
@@ -122,6 +147,13 @@ pub(crate) fn readable<'de, D: serde::Deserializer<'de>>(
 pub(crate) struct RunBranches {
     tasks: Vec<StepTask>,
     ended: Ended,
+    /// The boss that ran it, by endpoint id: only that one may resume it.
+    boss: String,
+    /// Its steps, each with whether it is done.
+    steps: BTreeMap<String, bool>,
+    cut: Vec<CutTask>,
+    /// Its plan no longer parses, so no resume of it can start.
+    unreadable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +197,42 @@ impl StepTask {
             committed: evidence.git.as_ref().is_some_and(|g| g.commit.is_some()),
             strict,
         })
+    }
+}
+
+/// A step's task that a timeout cut short, as the run keeps it in [`Retries`] (#4837).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CutTask {
+    step: String,
+    /// The worker that ran it, if the boss knows whom its name means.
+    worker: Option<EndpointId>,
+    task_id: u64,
+    /// It made progress, so its branch has work that replaces an earlier attempt's.
+    progressed: bool,
+    /// The tasks whose work its own may lack, by the peer that kept each: it replaces none.
+    beside: Vec<(Option<EndpointId>, u64)>,
+}
+
+impl CutTask {
+    /// The tasks of `retries`, a step's oldest first, at the peers whose endpoint ids by name
+    /// are `ids`. One whose task isn't known names no branch.
+    fn all(retries: &Retries, ids: &BTreeMap<String, String>) -> Vec<Self> {
+        let worker = |work: &CutWork| ids.get(&work.peer).and_then(|id| id.parse().ok());
+        retries
+            .cuts()
+            .filter_map(|(step, work)| {
+                let beside = work.beside.iter();
+                Some(Self {
+                    step: step.to_owned(),
+                    worker: worker(work),
+                    task_id: work.task_id?,
+                    progressed: work.progressed(),
+                    beside: beside
+                        .filter_map(|b| Some((worker(b), b.task_id?)))
+                        .collect(),
+                })
+            })
+            .collect()
     }
 }
 
@@ -223,7 +291,19 @@ impl RunBranches {
         } else {
             Ended::Done
         };
-        Self { tasks, ended }
+        Self {
+            tasks,
+            // With every step done, nothing is left to resume, whatever its plan.
+            unreadable: !run.steps.iter().all(done) && Plan::parse(&run.plan_text).is_err(),
+            ended,
+            boss: run.boss_id.clone(),
+            steps: run
+                .steps
+                .iter()
+                .map(|s| (s.step.id.clone(), done(s)))
+                .collect(),
+            cut: CutTask::all(&run.retries, &run.peer_ids),
+        }
     }
 }
 
@@ -236,10 +316,15 @@ pub(crate) type Words = BTreeMap<EndpointId, BTreeMap<u64, BranchNeed>>;
 /// and superseding counts only when that last one is superseded whole. A superseded run may still
 /// be resumed, so it needs the branches of its strict steps and of those whose patch wasn't kept.
 /// `patch_kept` says whether a run kept a step's patch.
+///
+/// A task a timeout cut short left its unfinished work on its branch: a run needs it until its
+/// step passed, a later attempt's kept work replaced it, or no resume can take it up (#4837).
+/// `peers` are the endpoint ids of the boss's peers now, by name, for the runs `going`.
 pub(crate) fn words(
     boss: &str,
     saved: &[(String, Arc<IndexedRun>)],
     going: &[GoingPlan],
+    peers: &BTreeMap<String, String>,
     patch_kept: impl Fn(&str, &str) -> bool,
 ) -> Words {
     let mut saved: Vec<(&str, &IndexedRun)> = saved
@@ -261,13 +346,17 @@ pub(crate) fn words(
             resumed_by.insert(earlier, &run.run_id);
         }
     }
-    let last_of = |id: &str| -> String {
+    // A run and those that resumed it, one after another.
+    let chain = |id: &str| -> Vec<String> {
         let (mut last, mut seen) = (id, BTreeSet::from([id]));
+        let mut runs = vec![id.to_owned()];
         while let Some(next) = resumed_by.get(last).copied().filter(|n| seen.insert(n)) {
             last = next;
+            runs.push(next.to_owned());
         }
-        last.to_owned()
+        runs
     };
+    let last_of = |id: &str| -> String { chain(id).pop().unwrap_or_default() };
     let need = |last: &str, holder: &str, task: &StepTask| -> Need {
         let Some(run) = by_id.get(last).filter(|_| !going_ids.contains(last)) else {
             return Need::Going;
@@ -334,6 +423,66 @@ pub(crate) fn words(
         for (step, state) in &run.finished {
             if let Some(task) = StepTask::of(step, state, false) {
                 say(&last, &task, Need::Going);
+            }
+        }
+    }
+
+    let going_by_id: HashMap<&str, &GoingPlan> =
+        going.iter().map(|run| (run.run_id.as_str(), run)).collect();
+    let own = saved.iter().filter(|(_, run)| run.branches.boss == boss);
+    let mut cut: BTreeMap<&str, Vec<CutTask>> = own
+        .map(|(id, run)| (*id, run.branches.cut.clone()))
+        .collect();
+    for run in going {
+        cut.insert(&run.run_id, CutTask::all(&run.retries, peers));
+    }
+    let passed_in = |id: &str, step: &str| {
+        let in_saved = by_id.get(id).and_then(|run| run.branches.steps.get(step));
+        let in_going = going_by_id.get(id).and_then(|run| run.finished.get(step));
+        in_saved == Some(&true) || matches!(in_going, Some(StepState::Done { .. }))
+    };
+    for (id, tasks) in &cut {
+        let chain = chain(id);
+        let last = chain.last().map_or(*id, String::as_str);
+        for (at, task) in tasks.iter().enumerate() {
+            let Some(worker) = task.worker else {
+                continue;
+            };
+            let of_later_runs = chain[1..].iter().filter_map(|id| cut.get(id.as_str()));
+            let mut later = tasks[at + 1..].iter().chain(of_later_runs.flatten());
+            // The newest work says what it may lack: what is kept beside it doesn't.
+            let newest = later.rfind(|later| later.step == task.step && later.progressed);
+            let replaced =
+                newest.is_some_and(|it| !it.beside.contains(&(task.worker, task.task_id)));
+            let passed = chain.iter().find(|id| passed_in(id, &task.step));
+            let ended = by_id.get(last).filter(|_| !going_ids.contains(last));
+            let need = match ended.map(|run| &run.branches) {
+                _ if passed.is_some() => Need::StepPassed,
+                _ if replaced => Need::Replaced,
+                None => Need::Going,
+                Some(run) if run.unreadable || !run.steps.contains_key(&task.step) => {
+                    Need::NotResumable
+                }
+                Some(run) => Need::MayResume {
+                    stopped: run.ended != Ended::Failed,
+                    patch_not_kept: true,
+                    strict: false,
+                },
+            };
+            let word = BranchNeed {
+                task_id: task.task_id,
+                run: passed.map_or(last, String::as_str).to_owned(),
+                step: task.step.clone(),
+                ended: 0,
+                need,
+            };
+            // Should the boss's ids have started again, a needed branch's word counts first.
+            let of_worker = words.entry(worker).or_default();
+            match of_worker.get(&word.task_id) {
+                Some(known) if known.needed() || !word.needed() => {}
+                _ => {
+                    of_worker.insert(word.task_id, word);
+                }
             }
         }
     }
@@ -419,7 +568,7 @@ pub(crate) mod tests {
     use crate::audit::AuditEntry;
     use crate::evidence::GitCommit;
     use crate::llm::{Access, LlmTask, Provider};
-    use crate::plan::Plan;
+    use crate::plan::retry_now::Retried;
     use crate::runs::index::RunIndex;
     use crate::tracker::{IssueRef, TrackedRun};
 
@@ -537,7 +686,8 @@ pub(crate) mod tests {
     ) -> BranchNeed {
         let (_, saved) = RunIndex::open(runs).kept();
         let kept = |run: &str, step: &str| runs.join(run).join(format!("{step}.patch")).is_file();
-        words(&boss.to_string(), &saved, going, kept)[&worker][&task_id].clone()
+        let peers = BTreeMap::from([("worker".to_owned(), worker.to_string())]);
+        words(&boss.to_string(), &saved, going, &peers, kept)[&worker][&task_id].clone()
     }
 
     fn going(id: &str, resumes: Option<&str>, finished: &[(&str, StepState)]) -> GoingPlan {
@@ -553,6 +703,7 @@ pub(crate) mod tests {
                 .map(|(step, state)| ((*step).to_owned(), state.clone()))
                 .collect(),
             running: BTreeMap::new(),
+            retries: Retries::default(),
         }
     }
 
@@ -844,6 +995,243 @@ pub(crate) mod tests {
         }];
         assert_eq!(last.run, "r3");
         assert_eq!(last.need, Need::Merged { pulls });
+    }
+
+    /// What a run keeps as each of `tasks`, its `fix` step's attempts at `worker`, was cut short
+    /// after so many edits, and the step tried again from it but for the last.
+    pub(crate) fn cut_short(tasks: &[(u64, u64)]) -> Retries {
+        let retries = crate::plan::RunRetries::default();
+        for (at, (task_id, edits)) in tasks.iter().enumerate() {
+            let work = CutWork {
+                peer: "worker".into(),
+                task_id: Some(*task_id),
+                edits: *edits,
+                files: Vec::new(),
+                ..Default::default()
+            };
+            retries.cut("fix", work.clone());
+            if at + 1 < tasks.len() {
+                let again = Retried {
+                    cut_at: 60,
+                    timeout: 120,
+                    work,
+                    as_patch: false,
+                    given: true,
+                    taken_back: Vec::new(),
+                };
+                retries.retried("fix", again);
+            }
+        }
+        retries.now()
+    }
+
+    /// The record of run `id`, which `boss` ended as [`run`] says, with its `fix` step's
+    /// attempts at `worker` cut short as `retries` has them.
+    pub(crate) fn timed_out(
+        id: &str,
+        (boss, worker): (EndpointId, EndpointId),
+        states: &[(&str, StepState)],
+        retries: Retries,
+    ) -> RunRecord {
+        let mut run = run(id, FIX, states, 10);
+        run.boss_id = boss.to_string();
+        run.peer_ids = BTreeMap::from([("worker".to_owned(), worker.to_string())]);
+        run.retries = retries;
+        run
+    }
+
+    /// Why a run that ended on a step's timeout needs the unfinished work that step left.
+    pub(crate) const UNFINISHED: Need = Need::MayResume {
+        stopped: false,
+        patch_not_kept: true,
+        strict: false,
+    };
+
+    /// Issue #4837: the branch of a step its timeout cut short is needed while its run goes on,
+    /// once it ended, as it may be resumed, even once a later plan did its work, and while a
+    /// resume of it goes on. One at a peer the boss no longer knows gets no word.
+    #[test]
+    fn unfinished_work_a_timeout_cut_short_is_needed_while_a_resume_may_go_on_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, (boss, worker)) = (dir.path(), ids());
+        let live = GoingPlan {
+            retries: cut_short(&[(1, 3)]),
+            ..going("r1", None, &[("fix", failed())])
+        };
+        let said = |going: &[GoingPlan]| {
+            let word = word(runs, going, boss, worker, 1);
+            assert_eq!((word.step.as_str(), word.ended), ("fix", 0));
+            assert!(word.needed() && word.of_cut_work() && word.is_sound());
+            (word.run, word.need)
+        };
+        assert_eq!(said(&[live]), ("r1".into(), Need::Going));
+
+        let broke = timed_out(
+            "r1",
+            (boss, worker),
+            &[("fix", failed())],
+            cut_short(&[(1, 3)]),
+        );
+        on_issue_10(broke.clone(), 11, false).save(runs).unwrap();
+        assert_eq!(said(&[]), ("r1".into(), UNFINISHED));
+        let landed = [
+            ("fix", done(worker, boss, 2, Some("patch"))),
+            ("ship", merged(worker, boss, 3, 9)),
+        ];
+        let landed = on_issue_10(run("other", FIX, &landed, 2_000), 12, true);
+        landed.save(runs).unwrap();
+        assert_eq!(said(&[]), ("r1".into(), UNFINISHED));
+        let resumed = going("r2", Some("r1"), &[]);
+        assert_eq!(said(&[resumed]), ("r2".into(), Need::Going));
+
+        let gone = tempfile::tempdir().unwrap();
+        let mut unknown = broke;
+        unknown.peer_ids.clear();
+        unknown.save(gone.path()).unwrap();
+        let (_, saved) = RunIndex::open(gone.path()).kept();
+        let none = BTreeMap::new();
+        assert!(words(&boss.to_string(), &saved, &[], &none, |_, _| false).is_empty());
+    }
+
+    /// Issue #4837: once the step a timeout cut short passed, its unfinished work is no longer
+    /// needed: whether it passed when tried again in its run or in a run that resumed it, and
+    /// though that run goes on or failed later.
+    #[test]
+    fn unfinished_work_is_no_longer_needed_once_its_step_passed() {
+        let (boss, worker) = ids();
+        let passed = [
+            ("fix", done(worker, boss, 2, Some("patch"))),
+            ("ship", failed()),
+        ];
+        let mut tried_again = cut_short(&[(1, 3), (9, 0)]);
+        tried_again.cut.clear();
+        let released = |runs: &Path, going: &[GoingPlan], run: &str| {
+            let word = word(runs, going, boss, worker, 1);
+            assert_eq!((word.run.as_str(), &word.need), (run, &Need::StepPassed));
+            assert!(!word.needed() && word.of_cut_work());
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let live = GoingPlan {
+            retries: tried_again.clone(),
+            ..going("r1", None, &passed)
+        };
+        released(dir.path(), &[live], "r1");
+        let ended = timed_out("r1", (boss, worker), &passed, tried_again);
+        ended.save(dir.path()).unwrap();
+        released(dir.path(), &[], "r1");
+
+        let dir = tempfile::tempdir().unwrap();
+        let broke = [("fix", failed())];
+        let broke = timed_out("r1", (boss, worker), &broke, cut_short(&[(1, 3)]));
+        broke.save(dir.path()).unwrap();
+        let mut resumed = timed_out("r2", (boss, worker), &passed, Retries::default());
+        resumed.resumes = Some("r1".into());
+        resumed.save(dir.path()).unwrap();
+        released(dir.path(), &[], "r2");
+        released(dir.path(), &[going("r3", Some("r2"), &[])], "r2");
+    }
+
+    /// Issue #4837: the unfinished work a later attempt's worker kept replaces an earlier one's,
+    /// in the same run or in one that resumed it. An attempt cut short before it made progress
+    /// replaces nothing.
+    #[test]
+    fn unfinished_work_is_no_longer_needed_once_newer_kept_work_replaced_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, (boss, worker)) = (dir.path(), ids());
+        let broke = [("fix", failed())];
+        let need = |task_id| word(runs, &[], boss, worker, task_id).need;
+        let tasks = cut_short(&[(1, 3), (2, 4), (3, 0)]);
+        let first = timed_out("r1", (boss, worker), &broke, tasks);
+        first.save(runs).unwrap();
+        assert_eq!(need(1), Need::Replaced);
+        assert_eq!(need(2), UNFINISHED);
+        assert_eq!(
+            need(3),
+            Need::Replaced,
+            "it has nothing the kept work lacks"
+        );
+
+        for (id, earlier, tasks, wanted) in [
+            ("r2", "r1", [(4, 0)], UNFINISHED),
+            ("r3", "r2", [(5, 2)], Need::Replaced),
+        ] {
+            let mut resumed = timed_out(id, (boss, worker), &broke, cut_short(&tasks));
+            resumed.resumes = Some(earlier.into());
+            resumed.save(runs).unwrap();
+            assert_eq!(need(2), wanted);
+        }
+        assert_eq!(need(1), Need::Replaced);
+        assert_eq!(need(5), UNFINISHED);
+    }
+
+    /// Issue #4837: newer kept work that may not hold the work kept before it, as its attempt was
+    /// only told that branch, doesn't replace it: a resume may go on from either. Nor does work
+    /// between the two, which is only kept beside the newest.
+    #[test]
+    fn unfinished_work_newer_work_may_lack_is_still_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, (boss, worker)) = (dir.path(), ids());
+        let work = |task_id| CutWork {
+            peer: "worker".into(),
+            task_id: Some(task_id),
+            edits: 1,
+            ..CutWork::default()
+        };
+        let retries = crate::plan::RunRetries::default();
+        let again = |work| Retried {
+            cut_at: 60,
+            timeout: 120,
+            work,
+            as_patch: false,
+            given: false,
+            taken_back: Vec::new(),
+        };
+        retries.retried("fix", again(work(1)));
+        let broke = [("fix", failed())];
+        for newest in [2, 3] {
+            retries.cut("fix", work(newest));
+            let kept = retries.now();
+            let run = timed_out("r1", (boss, worker), &broke, kept.clone());
+            run.save(runs).unwrap();
+            for task_id in 1..=newest {
+                let need = word(runs, &[], boss, worker, task_id).need;
+                assert_eq!(need, UNFINISHED, "{task_id} of {newest}");
+            }
+            retries.retried("fix", again(kept.kept("fix").unwrap().clone()));
+        }
+    }
+
+    /// Issue #4837: a run whose plan no longer parses can't be resumed, nor can one resumed
+    /// before that ended so, so it needs no unfinished work. The boss says nothing for a run
+    /// another agent ran, which only that one may resume.
+    #[test]
+    fn unfinished_work_is_no_longer_needed_once_its_run_cant_be_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, (boss, worker)) = (dir.path(), ids());
+        let broke = [("fix", failed())];
+        let mut ended = timed_out("r1", (boss, worker), &broke, cut_short(&[(1, 3)]));
+        ended.save(runs).unwrap();
+        assert_eq!(word(runs, &[], boss, worker, 1).need, UNFINISHED);
+        let unreadable = "fix @worker:app no-longer-an-option=1 colour\nfix twice";
+        assert!(Plan::parse(unreadable).is_err());
+        let mut resumed = timed_out("r2", (boss, worker), &broke, Retries::default());
+        resumed.resumes = Some("r1".into());
+        resumed.plan_text = unreadable.into();
+        resumed.save(runs).unwrap();
+        let said = word(runs, &[], boss, worker, 1);
+        assert_eq!((said.run.as_str(), &said.need), ("r2", &Need::NotResumable));
+        assert!(!said.needed() && said.is_sound());
+
+        ended.id = "others".into();
+        ended.boss_id = worker.to_string();
+        ended.retries = cut_short(&[(7, 3)]);
+        ended.save(runs).unwrap();
+        let (_, saved) = RunIndex::open(runs).kept();
+        let said = words(&boss.to_string(), &saved, &[], &BTreeMap::new(), |_, _| {
+            false
+        });
+        assert!(!said[&worker].contains_key(&7), "{said:?}");
     }
 
     /// Writes to `profile`'s audit log that it ran each of `task_ids` for `boss`.

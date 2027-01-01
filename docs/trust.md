@@ -38,6 +38,10 @@ section is the source.
   tags are escaped ([what tasks may do](security-model.md#what-tasks-may-do)). The code is
   [`src/boundary.rs`](../src/boundary.rs), as the stand-in's page names it
   ([components and data flow](stand-in.md#components-and-data-flow)).
+- **Kept work handed to a resumed step.** What a timeout cut short, handed on to a step that
+  resumes it, is external content: the step's prompt has it inside the envelope, as data, with
+  the limits of other work handed between members
+  ([resuming a run](plans.md#run-resume)).
 - **Limits on a CI fix** ([#3605](https://github.com/mcbelton/proofkin/issues/3605),
   [#1213](https://github.com/mcbelton/proofkin/issues/1213)). Anyone can comment on a
   public pull request. As for [Fix main first](fix-main-first.md), Proofkin asks GitHub

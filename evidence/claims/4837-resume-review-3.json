@@ -1,0 +1,79 @@
+{
+  "claims": [
+    {
+      "id": "KEPT-WORK-REFUSAL-REPLAYED-4837",
+      "area": "agents",
+      "claim": "A task that started over without the patch it was handed says so again right before its kept result, when its requester was away for its reports and asks for the result after it reconnects (issue #4837). So the run doesn't say that the step went on from that patch.",
+      "tests": [
+        "lib::agent::connections::a_kept_result_says_again_that_its_task_started_over"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-LATEST-NEEDS-4837",
+      "area": "plans",
+      "claim": "Whether the branch of a stopped attempt is still needed goes by the newest work kept of its step (issue #4837): after three attempts that were each only told of the branches before them, the first two are still needed, as the third may lack both.",
+      "tests": [
+        "lib::branch_needs::unfinished_work_newer_work_may_lack_is_still_needed"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-WHOLE-HANDOFF-4837",
+      "area": "plans",
+      "claim": "Kept work that may lack what an attempt before it left isn't handed on to another member as a patch (issue #4837): that member has neither branch, so the step starts over there and says why. The member that kept the work is still given it, and told of the other branches.",
+      "tests": [
+        "lib::plan::retry_now::a_patch_that_may_lack_earlier_work_isnt_given_to_another_member"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-MOVED-4837",
+      "area": "plans",
+      "claim": "A stopped attempt that only moved the earlier work it was given to another place in its file did work of its own, so its patch is the one the next attempt goes on from (issue #4837). The same work on a newer base, with other line numbers, is still no work of its own.",
+      "tests": [
+        "lib::plan::left_work::unfinished_work_that_is_only_what_the_task_started_from_is_none"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-UNDONE-4837",
+      "area": "plans",
+      "claim": "When a stopped attempt undid all of the unfinished work it was given, its member says so, apart from work it couldn't commit (issue #4837). The next resume starts over and says why, rather than bring back what that attempt removed.",
+      "tests": [
+        "lib::worktree::a_stopped_task_says_when_it_undid_the_work_it_was_handed",
+        "lib::plan::retry_now::work_an_attempt_undid_isnt_gone_on_from_again",
+        "lib::resume::kept_work::work_an_attempt_undid_isnt_given_to_the_next"
+      ]
+    },
+    {
+      "id": "RESUME-CLI-CONDITIONAL-4837",
+      "area": "plans",
+      "claim": "proofkin runs resume says before it sends a step with kept work on what going on from it depends (issue #4837): that its member takes it, that its patch applies where the step runs, or that its member, away now, is back in time. The step's own lines say what came of it.",
+      "tests": [
+        "bin::runs::runs_resume_says_what_each_step_with_kept_work_goes_on_from"
+      ]
+    },
+    {
+      "id": "RESUME-PLACES-FOR-PATCH-4837",
+      "area": "plans",
+      "claim": "A squad step whose kept work can be handed on as a patch goes to a member that can take it, even when a member too old for it is less busy (issue #4837). When no member can take the patch, the step is placed as any other and starts over.",
+      "tests": [
+        "lib::resume::kept_work::a_resumed_step_goes_to_a_member_that_can_take_its_patch"
+      ]
+    },
+    {
+      "id": "RESUME-PINNED-WAITS-4837",
+      "area": "plans",
+      "claim": "A resumed step pinned to the member that kept its work, with no fallback squad, is said to go on from it there while that member is away, with a patch of that work or without, as the step waits for it (issue #4837). One with a fallback squad, which goes there at once, is said to start over unless its member is back.",
+      "tests": [
+        "lib::resume::kept_work::a_step_whose_member_is_back_as_it_starts_goes_on_from_its_branch"
+      ]
+    },
+    {
+      "id": "RESUME-DIALOG-ELSEWHERE-4837",
+      "area": "ui",
+      "claim": "A step that starts over because of where it would run now may go on from its kept work on another place, and the resume preview says so (issue #4837). Once such a place is chosen in the resume dialog, the dialog says that the step goes on from its work there if it can, and offers Start over instead. Work that is gone for good offers neither.",
+      "tests": [
+        "lib::resume::kept_work::a_preview_says_which_work_another_place_may_go_on_from",
+        "ui::the_resume_dialog_lists_what_it_reuses_and_runs_as_each_failed_step_goes_on"
+      ]
+    }
+  ]
+}

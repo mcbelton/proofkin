@@ -858,6 +858,7 @@ impl Housekeeping {
         }
         let audit = self.audit.as_deref();
         let entries = audit.map_or(Ok(Vec::new()), |path| AuditLog::read(path, usize::MAX));
+        let unread = entries.is_err();
         let entries = entries.unwrap_or_else(|error| {
             plan.notes.push(format!(
                 "couldn't read the audit log, so no branch goes for how its task ended: \
@@ -879,6 +880,7 @@ impl Housekeeping {
         }
         let tasks = Tasks {
             entries,
+            unread,
             said,
             superseded: &in_use.superseded,
         };
@@ -1210,6 +1212,7 @@ impl Housekeeping {
                 unfinished: branch.unfinished,
                 committed: branch.committed,
                 ending: tasks.ending(&folder.name, name),
+                unread: tasks.unread,
             };
             let (goes, why) = match facts.verdict(self.policy.branches, now) {
                 Verdict::Keep(why) => (false, why),
@@ -1434,6 +1437,8 @@ struct Facts<'a> {
     committed: SystemTime,
     /// How the task that made it ended, if the audit log says.
     ending: Option<Ending<'a>>,
+    /// The audit log couldn't be read.
+    unread: bool,
 }
 
 impl Facts<'_> {
@@ -1470,7 +1475,7 @@ impl Facts<'_> {
             );
         }
         match self.ending {
-            Some(ending) if ending.left_work() => done_verdict(&ending, keep, now),
+            Some(ending) if ending.left_work() => said_verdict(&ending, keep, now),
             Some(ending) if age(ending.at) >= keep => Verdict::Delete(format!(
                 "its task {} {} ago; such branches are kept {}",
                 ending.words(),
@@ -1483,6 +1488,9 @@ impl Facts<'_> {
                 ago(age(ending.at)),
                 in_days(keep)
             )),
+            None if self.unread => Verdict::Keep(
+                "the audit log can't be read, so nothing says how its task ended".to_owned(),
+            ),
             None if self.unfinished => Verdict::Delete(format!(
                 "it holds unfinished work from {} ago; such branches are kept {}",
                 ago(age(self.committed)),
@@ -1493,19 +1501,39 @@ impl Facts<'_> {
     }
 }
 
-/// Whether the branch of a done task that ended as `ending` goes at `now`, by what its boss said
-/// of it: once its run no longer needs it, `keep` after the merge or the supersession that says
-/// so. A superseded run may be resumed, so that word counts only while its boss is connected and
-/// has said it again since it connected.
-fn done_verdict(ending: &Ending<'_>, keep: Duration, now: SystemTime) -> Verdict {
+/// Whether the branch of a task that ended as `ending`, done or cut short, goes at `now`, by
+/// what its boss said of it: once its run no longer needs it, `keep` after the merge or the
+/// supersession that says so, or after a task cut short ended. A superseded run may be resumed,
+/// so that word counts only while its boss is connected and has said it again since it connected.
+fn said_verdict(ending: &Ending<'_>, keep: Duration, now: SystemTime) -> Verdict {
     let Some(BranchNeed { run, need, .. }) = ending.said else {
         return Verdict::Keep(
-            "its task's work is done and not merged, and its boss hasn't said its run no longer \
-             needs it"
-                .to_owned(),
+            if ending.outcome == Outcome::Done {
+                "its task's work is done and not merged, and its boss hasn't said its run no \
+                 longer needs it"
+            } else {
+                "its step's timeout stopped it, and its boss hasn't said its run no longer needs \
+                 its unfinished work"
+            }
+            .to_owned(),
         );
     };
+    let released = |why: String| {
+        let age = now.duration_since(ending.at).unwrap_or_default();
+        let (since, limit) = (ago(age), in_days(keep));
+        let ended = format!("{why}, and its task ended {since} ago");
+        if age < keep {
+            Verdict::Keep(format!("{ended}, kept {limit}"))
+        } else {
+            Verdict::Delete(format!("{ended}; such branches are kept {limit}"))
+        }
+    };
     let (landed, at) = match need {
+        Need::StepPassed => return released(format!("its step passed since in run {run}")),
+        Need::Replaced => {
+            return released("a later attempt's unfinished work replaced it".to_owned());
+        }
+        Need::NotResumable => return released(format!("run {run} can't be resumed any more")),
         Need::Merged { pulls } => {
             let numbers: Vec<String> = pulls.iter().map(|p| format!("#{}", p.number)).collect();
             let s = if pulls.len() == 1 { "" } else { "s" };
@@ -1571,6 +1599,10 @@ struct Ending<'a> {
     at: SystemTime,
     /// A later task did the same plan step again.
     superseded: bool,
+    /// It was a plan step of a run, and no later task finished that step in that run.
+    step_left: bool,
+    /// Its boss stopped it as its step reached its timeout.
+    timed_out: bool,
     /// Its boss, by endpoint id.
     boss: &'a str,
     /// What its boss last said its runs need of the branch.
@@ -1580,9 +1612,16 @@ struct Ending<'a> {
 }
 
 impl Ending<'_> {
-    /// Whether the task left work its plan's run may still use, so its boss's word decides.
+    /// Whether the task left work its plan's run may still use, so its boss's word decides. Of
+    /// the stopped ones, that is a step its timeout cut short: a resume may go on from it, which
+    /// only its boss knows (#4837).
     fn left_work(&self) -> bool {
-        self.outcome == Outcome::Done && !self.superseded
+        self.said.is_some_and(BranchNeed::of_cut_work)
+            || match self.outcome {
+                Outcome::Done => !self.superseded,
+                Outcome::Cancelled => self.step_left && self.timed_out,
+                Outcome::Failed | Outcome::Refused => false,
+            }
     }
 
     /// What became of the task, in words: "failed", "was stopped".
@@ -1603,6 +1642,8 @@ impl Ending<'_> {
 /// their bosses said of their branches.
 struct Tasks<'a> {
     entries: Vec<AuditEntry>,
+    /// The audit log couldn't be read, so how a task ended isn't known.
+    unread: bool,
     said: Kept,
     /// See [`InUse::superseded`].
     superseded: &'a BTreeMap<String, BTreeSet<u64>>,
@@ -1627,29 +1668,40 @@ impl Tasks<'_> {
             })
             .max_by_key(|entry| entry.ts_ms)?;
         // Only a step of a run names one step: "step fix" alone may be any plan's.
-        let superseded = entry
-            .origin
-            .as_deref()
-            .filter(|origin| origin.starts_with("step ") && origin.contains(" of run "))
-            .is_some_and(|origin| {
-                self.entries.iter().any(|later| {
-                    later.peer == entry.peer
-                        && later.origin.as_deref() == Some(origin)
-                        && later.ts_ms > entry.ts_ms
-                        && later.outcome != Outcome::Refused
-                })
-            });
+        let step = entry.origin.as_deref().and_then(step_of);
+        let later = || {
+            self.entries.iter().filter(|later| {
+                step.is_some()
+                    && later.peer == entry.peer
+                    && later.origin == entry.origin
+                    && later.ts_ms > entry.ts_ms
+            })
+        };
+        let superseded = later().any(|later| later.outcome != Outcome::Refused);
+        let step_left = step.is_some() && !later().any(|later| later.outcome == Outcome::Done);
         // A word on another task of the same id, should the boss's ids have started again, says
         // nothing of this one: the end it names must be within this task's time.
         let ran = entry.ts_ms / 1000..=(entry.ts_ms + entry.duration_ms) / 1000 + 1;
         let said = self
             .said
             .of(&entry.peer_id, entry.task_id)
-            .filter(|word| ran.contains(&word.ended));
+            .filter(|word| ran.contains(&word.ended))
+            .or_else(|| self.of_cut_work(entry))
+            .or_else(|| {
+                // An attempt the boss gave more time to has no word of its own: what frees a
+                // later attempt's branch frees its too.
+                later()
+                    .filter(|_| entry.outcome == Outcome::Cancelled)
+                    .filter(|later| later.peer_id == entry.peer_id)
+                    .filter_map(|later| self.of_cut_work(later))
+                    .find(|word| !word.needed())
+            });
         Some(Ending {
             outcome: entry.outcome,
             at: UNIX_EPOCH + Duration::from_millis(entry.ts_ms + entry.duration_ms),
             superseded,
+            step_left,
+            timed_out: entry.timed_out,
             boss: &entry.peer_id,
             said,
             said_again: self
@@ -1658,6 +1710,27 @@ impl Tasks<'_> {
                 .is_some_and(|tasks| tasks.contains(&entry.task_id)),
         })
     }
+
+    /// What the boss of `entry`'s task said of it as one a timeout cut short. That word names no
+    /// end, so it must be on the same step, and may free the branch only when that boss gave no
+    /// other task this id.
+    fn of_cut_work(&self, entry: &AuditEntry) -> Option<&BranchNeed> {
+        let step = entry.origin.as_deref().and_then(step_of)?;
+        let word = self.said.of(&entry.peer_id, entry.task_id)?;
+        let only = || {
+            let same = |other: &&AuditEntry| {
+                other.peer_id == entry.peer_id && other.task_id == entry.task_id
+            };
+            self.entries.iter().filter(same).count() == 1
+        };
+        (word.of_cut_work() && word.step == step && (word.needed() || only())).then_some(word)
+    }
+}
+
+/// The plan step an audited task's origin names, if it is one of a run ("step fix of run r1").
+fn step_of(origin: &str) -> Option<&str> {
+    let (step, _run) = origin.strip_prefix("step ")?.split_once(" of run ")?;
+    Some(step)
 }
 
 /// The requester, task id and start (Unix seconds) a task branch's name gives:
@@ -1993,6 +2066,18 @@ pub(crate) mod tests {
         outcome: Outcome,
         origin: Option<&str>,
     ) {
+        audited_as(peer, audit, (task, made), outcome, false, origin);
+    }
+
+    /// As [`audited_from`], stopped by its step's timeout if `timed_out`.
+    fn audited_as(
+        peer: iroh::EndpointId,
+        audit: &Path,
+        (task, made): (u64, u64),
+        outcome: Outcome,
+        timed_out: bool,
+        origin: Option<&str>,
+    ) {
         let asked = crate::llm::LlmTask::new(crate::llm::Provider::Copilot, "do it");
         let mut entry = AuditEntry::new(
             "boss",
@@ -2006,6 +2091,7 @@ pub(crate) mod tests {
         entry.ts_ms = (made - 5) * 1000;
         entry.duration_ms = 60_000;
         entry.outcome = outcome;
+        entry.timed_out = timed_out;
         entry.share = "app".into();
         entry.origin = origin.map(str::to_owned);
         AuditLog::new(audit.to_owned()).record(&entry);
@@ -2537,6 +2623,180 @@ pub(crate) mod tests {
         let record = steps.keeper.run(&steps.in_use());
         assert_eq!(record.removed.len(), 1, "{record:?}");
         assert!(!steps.has(&branch));
+    }
+
+    /// Records that step `step` of run r1, which boss gave as its task `task`, ended with
+    /// `outcome` `days` days ago, by its timeout if that is `Cancelled`, and leaves its
+    /// unfinished work on the branch it returns.
+    fn unfinished_step(
+        steps: &DoneSteps,
+        (task, step): (u64, &str),
+        days: u64,
+        outcome: Outcome,
+    ) -> String {
+        let timed_out = outcome == Outcome::Cancelled;
+        stopped_step(steps, (task, step), days, outcome, timed_out)
+    }
+
+    fn stopped_step(
+        steps: &DoneSteps,
+        (task, step): (u64, &str),
+        days: u64,
+        outcome: Outcome,
+        timed_out: bool,
+    ) -> String {
+        let (audit, made) = (steps.profile.audit_path(), steps.days_ago(days));
+        let origin = format!("step {step} of run r1");
+        let origin = Some(origin.as_str());
+        audited_as(steps.boss, &audit, (task, made), outcome, timed_out, origin);
+        let name = format!("p2p/boss/{task}-{made}");
+        task_branch(steps.repo.path(), &name, "Fix the form (unfinished)");
+        name
+    }
+
+    const NOTHING_SAID: &str = "its step's timeout stopped it, and its boss hasn't said its run \
+                                no longer needs its unfinished work";
+
+    /// Issue #4837: a step its worker or its owner stopped, not its timeout, left nothing a
+    /// resume goes on from. Its boss says nothing of it, so its branch goes by the limit, such as
+    /// one an upgrade stopped here and another worker did since.
+    #[tokio::test]
+    async fn a_step_stopped_by_no_timeout_leaves_a_branch_that_goes_by_the_limit() {
+        let mut steps = DoneSteps::new().await;
+        let branch = stopped_step(&steps, (1, "s1"), 30, Outcome::Cancelled, false);
+        steps.stays(
+            &branch,
+            "it holds unfinished work from 0 minutes ago, kept 14 days",
+        );
+        steps.keeper.policy.branches = Duration::ZERO;
+        let record = steps.keeper.run(&steps.in_use());
+        assert_eq!(record.removed.len(), 1, "{record:?}");
+        assert!(!steps.has(&branch));
+    }
+
+    /// Issue #4837: the branch a timed-out step left stays past the limit while its boss says a
+    /// resume may need it, and while the worker can't learn whether one does: its boss said
+    /// nothing, spoke of another step's task of the same id, or gave two tasks that id, or the
+    /// audit log can't be read. A stopped task that was no step of a run goes as before.
+    #[tokio::test]
+    async fn a_stopped_steps_unfinished_work_stays_unless_its_boss_said_no_resume_needs_it() {
+        let mut steps = DoneSteps::new().await;
+        let branch = unfinished_step(&steps, (1, "s1"), 30, Outcome::Cancelled);
+        steps.stays(
+            &branch,
+            "it holds unfinished work from 0 minutes ago, kept 14 days",
+        );
+        steps.keeper.policy.branches = Duration::ZERO;
+        steps.stays(&branch, NOTHING_SAID);
+        let may_resume = Need::MayResume {
+            stopped: false,
+            patch_not_kept: true,
+            strict: false,
+        };
+        for (need, why) in [
+            (Need::Going, "run r1 hasn't ended"),
+            (
+                may_resume,
+                "run r1 failed and may be resumed, and it didn't keep this step's patch",
+            ),
+            (
+                Need::Unknown,
+                "its boss says run r1 needs it, for a reason only a newer release knows",
+            ),
+        ] {
+            steps.say_of(1, 0, need);
+            steps.stays(&branch, why);
+        }
+
+        let other_step = unfinished_step(&steps, (2, "elsewhere"), 30, Outcome::Cancelled);
+        let reused = unfinished_step(&steps, (3, "s3"), 30, Outcome::Cancelled);
+        let again = unfinished_step(&steps, (3, "s3"), 20, Outcome::Failed);
+        for task in [2, 3] {
+            steps.say_of(task, 0, Need::StepPassed);
+        }
+        steps.stays(&other_step, NOTHING_SAID);
+        steps.stays(&reused, NOTHING_SAID);
+        steps.git(&["branch", "-D", &again]).unwrap();
+        let no_step = format!("p2p/boss/4-{}", steps.made());
+        task_branch(steps.repo.path(), &no_step, "Try it (unfinished)");
+        let (audit, made) = (steps.profile.audit_path(), steps.made());
+        let origin = Some("task #4");
+        audited_from(steps.boss, &audit, 4, made, Outcome::Cancelled, origin);
+        let record = steps.keeper.run(&steps.in_use());
+        assert_eq!(record.removed.len(), 1, "{record:?}");
+        assert!(!steps.has(&no_step));
+
+        fs::remove_file(&audit).unwrap();
+        fs::create_dir(&audit).unwrap();
+        let plan = steps.keeper.plan(&steps.in_use(), steps.now);
+        assert_eq!(plan.items().count(), 0, "{plan:?}");
+        for branch in [&branch, &other_step, &reused] {
+            assert!(steps.has(branch), "{branch} stays");
+        }
+    }
+
+    /// Issue #4837: a timed-out step's branch goes the limit after its task ended once its boss
+    /// says its step passed, newer kept work replaced it, or its run can't be resumed. A word
+    /// come since the pass planned that, which says a resume needs it, keeps it.
+    #[tokio::test]
+    async fn a_timed_out_steps_branch_goes_once_its_boss_said_no_resume_needs_it() {
+        for (need, why) in [
+            (Need::StepPassed, "its step passed since in run r1"),
+            (
+                Need::Replaced,
+                "a later attempt's unfinished work replaced it",
+            ),
+            (Need::NotResumable, "run r1 can't be resumed any more"),
+        ] {
+            let mut steps = DoneSteps::new().await;
+            let branch = unfinished_step(&steps, (1, "s1"), 1, Outcome::Cancelled);
+            steps.say_of(1, 0, need.clone());
+            // Its commit, made now, is past the limit 15 days from now.
+            let now = steps.now;
+            steps.now = now + Duration::from_secs(15 * DAY);
+            let ended = format!("{why}, and its task ended 15 days ago");
+            steps.goes(&branch, &format!("{ended}; such branches are kept 14 days"));
+            steps.now = now;
+
+            steps.keeper.policy.branches = Duration::ZERO;
+            let word = BranchNeed {
+                ended: 0,
+                ..steps.word(1, need.clone())
+            };
+            let planned = InUse {
+                said: vec![(steps.boss.to_string(), word)],
+                ..steps.in_use()
+            };
+            steps.say_of(1, 0, Need::Going);
+            assert!(steps.verdict(&planned, &branch).0);
+            assert!(steps.keeper.run(&planned).removed.is_empty());
+            assert!(steps.has(&branch), "a newer word needs it");
+
+            steps.say_of(1, 0, need);
+            let record = steps.keeper.run(&steps.in_use());
+            assert_eq!(record.removed.len(), 1, "{record:?}");
+            assert!(!steps.has(&branch));
+        }
+    }
+
+    /// Issue #4837: an attempt its boss gave more time to has no word of its own. Its branch
+    /// stays while a later attempt of the step in its run was stopped too, and goes once what
+    /// the boss says of that one frees it, or once a later attempt finished the step.
+    #[tokio::test]
+    async fn an_earlier_attempts_unfinished_work_goes_by_the_later_attempt_of_its_step() {
+        let mut steps = DoneSteps::new().await;
+        steps.keeper.policy.branches = Duration::ZERO;
+        let earlier = unfinished_step(&steps, (1, "s2"), 30, Outcome::Cancelled);
+        unfinished_step(&steps, (2, "s2"), 29, Outcome::Cancelled);
+        steps.say_of(2, 0, Need::Going);
+        steps.stays(&earlier, NOTHING_SAID);
+        steps.say_of(2, 0, Need::StepPassed);
+        assert!(steps.verdict(&steps.in_use(), &earlier).0);
+
+        let redone = unfinished_step(&steps, (3, "s4"), 30, Outcome::Cancelled);
+        steps.stays(&redone, NOTHING_SAID);
+        unfinished_step(&steps, (4, "s4"), 29, Outcome::Done);
+        assert!(steps.verdict(&steps.in_use(), &redone).0);
     }
 
     /// Issue #4182: a superseded run may be resumed while its boss is away from the worker, so

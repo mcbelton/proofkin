@@ -11,13 +11,14 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::approvals::ApprovalAsk;
+use super::delegation::LeftWork;
 use super::devbox_wakes::Hold;
 use super::tasks::clean_stop_reason;
 use super::{
-    DISCONNECT_GRACE, Delivered, Departure, Event, HELLO_WAIT, HOLD_ALERTS_FOR, Inner, Outage,
-    PauseSource, PeerHandle, PeerLoad, PullAsks, REPAIR_WAIT, RecentResult, SETTLE_WAIT, Served,
-    ServedTask, TaskKey, TaskStop, is_plan_step, is_repair, lead, peer_control, peer_reviews,
-    peer_upgrade, refusals, stopped_on_purpose,
+    DISCONNECT_GRACE, Delivered, Departure, Event, HELLO_WAIT, HOLD_ALERTS_FOR, HandedOn, Inner,
+    Outage, PauseSource, PeerHandle, PeerLoad, PullAsks, REPAIR_WAIT, RecentResult, SETTLE_WAIT,
+    Served, ServedTask, TaskKey, TaskStop, is_plan_step, is_repair, lead, peer_control,
+    peer_reviews, peer_upgrade, refusals, stopped_on_purpose,
 };
 use crate::check_slots::machine_id;
 use crate::evidence::sha256_hex;
@@ -662,6 +663,19 @@ impl Inner {
         task_id: u64,
         result: Result<Delivered, String>,
     ) {
+        let left = |patch| LeftWork::answered(patch, false);
+        self.complete_or_take_left(peer, task_id, result, left);
+    }
+
+    /// [`Inner::complete_pending`], from a peer whose answer to a stop hands on the work `left`
+    /// makes of its patch (#4837).
+    fn complete_or_take_left(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        result: Result<Delivered, String>,
+        left: impl FnOnce(Option<String>) -> LeftWork,
+    ) {
         let mut pending = self.pending.lock().unwrap();
         // Only the peer the task was sent to may answer it.
         if pending.get(&task_id).is_some_and(|p| &p.peer == peer)
@@ -672,8 +686,10 @@ impl Inner {
             return;
         }
         drop(pending);
-        // The answer to a task this agent told to stop says that it has (#2620).
-        self.stop_answered(peer, task_id);
+        // The answer to a task this agent told to stop says that it has (#2620), and hands on the
+        // work it kept (#4837).
+        let patch = result.ok().and_then(|delivered| delivered.patch);
+        self.stop_answered(peer, task_id, left(patch));
     }
 
     /// What `peer` says of task `task_id`, which this agent gave it: for the task's
@@ -996,7 +1012,9 @@ impl Inner {
             && result.is_recent(self.step_retention)
         {
             result.awaiting_replay = None;
-            return Err(handle.send_written(result.message.clone()));
+            let refusal = result.refusal.iter();
+            let msgs: Vec<Message> = refusal.chain([&result.message]).cloned().collect();
+            return Err(handle.send_written(&msgs));
         }
         if self.paused.load(Ordering::Relaxed) {
             let why = format!("{} is {}", self.name, PauseSource::Owner.reason());
@@ -1021,6 +1039,7 @@ impl Inner {
                 checks_tool: None,
                 opening_warning: None,
                 conflicts: None,
+                patch_refused: None,
                 log: None,
                 reporter: Default::default(),
                 time_left: None,
@@ -1032,6 +1051,7 @@ impl Inner {
     fn finish_serving(&self, key: TaskKey, task: LlmTask, result: Message) {
         let mut served = self.served.lock().unwrap();
         let running = served.running.remove(&key).expect("reserved task");
+        let refusal = running.refusal(key.1);
         served
             .recent
             .retain(|_, result| result.is_recent(self.step_retention));
@@ -1040,6 +1060,7 @@ impl Inner {
             RecentResult {
                 task,
                 message: result,
+                refusal,
                 at: tokio::time::Instant::now(),
                 plan_step: running.plan_step,
                 repair: running.repair,
@@ -1058,14 +1079,20 @@ impl Inner {
     /// has been written and flushed to `peer`'s connection, or that connection has closed and
     /// `peer` didn't connect again soon: the task holds this agent busy until then (#3219).
     async fn answer_served(&self, peer: EndpointId, key: TaskKey, task: LlmTask, msg: Message) {
+        let refusal = {
+            let served = self.served.lock().unwrap();
+            let running = served.running.get(&key);
+            running.and_then(|running| running.refusal(key.1))
+        };
+        let msgs: Vec<Message> = refusal.into_iter().chain([msg.clone()]).collect();
         let written = {
             // Queue the real result before another thread sees this task as finished and
             // closes the connection (e.g. on standby).
             let peers = self.peers.lock().unwrap();
             let written = peers
                 .get(&peer)
-                .and_then(|handle| Some((handle.conn_id, handle.send_written(msg.clone())?)));
-            self.finish_serving(key, task, msg.clone());
+                .and_then(|handle| Some((handle.conn_id, handle.send_written(&msgs)?)));
+            self.finish_serving(key, task, msg);
             written
         };
         self.forget_rank(&key);
@@ -1079,7 +1106,7 @@ impl Inner {
                 // A connection that closed first doesn't take it to its requester, a reconnect
                 // that comes soon does: the result isn't only in this agent's memory meanwhile,
                 // for a restart to lose.
-                None => match self.deliver_written(peer, msg.clone(), closed).await {
+                None => match self.deliver_written(peer, &msgs, closed).await {
                     Some(written) => written,
                     None => return,
                 },
@@ -1637,6 +1664,13 @@ impl Inner {
                     .running
                     .get(&(*peer, task_id))
                     .and_then(|task| task.conflicts);
+            }
+            // And that it starts over without the work it was handed (#4837).
+            if progress.patch_refused.is_none() {
+                progress.patch_refused = served
+                    .running
+                    .get(&(*peer, task_id))
+                    .and_then(|task| task.patch_refused.clone());
             }
             // And the activity log of its attempt or round, as it is now (#2783).
             if progress.log.is_none() {
@@ -2283,6 +2317,8 @@ async fn run_connection(
                             output: peer_upgrade::UPGRADING.into(),
                             evidence: None,
                             patch: None,
+                            patch_too_large: false,
+                            patch_undone: false,
                             refused: true,
                             stopped: Some(peer_upgrade::UPGRADING.into()),
                             model: None,
@@ -2394,6 +2430,8 @@ async fn run_connection(
                             ),
                             evidence: None,
                             patch: None,
+                            patch_too_large: false,
+                            patch_undone: false,
                             refused: true,
                             stopped: None,
                             model: None,
@@ -2408,7 +2446,13 @@ async fn run_connection(
                         let _ = tx.send(msg);
                     }
                 }
-                Message::TaskCancel { task_id } => {
+                message @ (Message::TaskTimedOut { task_id } | Message::TaskCancel { task_id }) => {
+                    // A timeout's `TaskCancel` comes after it, and finds the task stopping.
+                    let why = if matches!(message, Message::TaskTimedOut { .. }) {
+                        TaskStop::TimedOut
+                    } else {
+                        TaskStop::Requested
+                    };
                     inner.withdraw_approval(&peer_id, task_id);
                     let key = (peer_id, task_id);
                     let mut served = inner.served.lock().unwrap();
@@ -2418,7 +2462,7 @@ async fn run_connection(
                         asks.hand_on_round();
                     }
                     if let Some(task) = served.running.get_mut(&key) {
-                        task.stop(TaskStop::Requested);
+                        task.stop(why);
                     }
                 }
                 // Its requester's kept runs still wait for these steps (#1991), and it for
@@ -2510,6 +2554,8 @@ async fn run_connection(
                     output,
                     evidence,
                     patch,
+                    patch_too_large,
+                    patch_undone,
                     refused,
                     stopped,
                     model,
@@ -2586,7 +2632,7 @@ async fn run_connection(
                             .then(|| inner.sign_in_answered(peer_id, &name, task_id, &answer))
                             .flatten()
                     });
-                    inner.complete_pending(
+                    inner.complete_or_take_left(
                         &peer_id,
                         task_id,
                         Ok(Delivered {
@@ -2617,6 +2663,10 @@ async fn run_connection(
                                 .collect(),
                             answer,
                         }),
+                        |patch| match patch_undone {
+                            true => LeftWork::Undone,
+                            false => LeftWork::answered(patch, patch_too_large),
+                        },
                     );
                     inner.upgrade_steps_changed(peer_id);
                 }
@@ -2958,10 +3008,12 @@ impl PeerHandle {
         let _ = self.tx.send(Message::TaskProgress { task_id, progress });
     }
 
-    /// Queues `msg` for this connection, with a wait that ends once it has been written and
-    /// flushed, or the connection has closed (#3219); none if the connection is gone.
-    pub(super) fn send_written(&self, msg: Message) -> Option<oneshot::Receiver<()>> {
-        self.tx.send(msg).ok()?;
+    /// Queues `msgs` for this connection, in order, with a wait that ends once they have been
+    /// written and flushed, or the connection has closed (#3219); none if the connection is gone.
+    pub(super) fn send_written(&self, msgs: &[Message]) -> Option<oneshot::Receiver<()>> {
+        for msg in msgs {
+            self.tx.send(msg.clone()).ok()?;
+        }
         let (done, written) = oneshot::channel();
         // A writer that is gone drops `done`, which ends the wait.
         let _ = self.written.send(done);
@@ -3005,6 +3057,8 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         output,
         evidence: None,
         patch: None,
+        patch_too_large: false,
+        patch_undone: false,
         refused: true,
         stopped: None,
         model: None,
@@ -3032,7 +3086,7 @@ impl Inner {
         result: Result<Served>,
         refused: bool,
         machine_stop: Option<String>,
-        moved: Option<crate::pulls::MovedRound>,
+        handed: Option<HandedOn>,
     ) -> Message {
         let quota = self.answer_quota(peer, result.as_ref().err());
         match result {
@@ -3042,6 +3096,8 @@ impl Inner {
                 output: served.output,
                 evidence: Some(Box::new(served.evidence)),
                 patch: served.patch,
+                patch_too_large: false,
+                patch_undone: false,
                 refused: false,
                 stopped: served.stopped,
                 model: served.model,
@@ -3064,12 +3120,29 @@ impl Inner {
                 let answer = e
                     .downcast_ref::<super::tasks::GaveUp>()
                     .and_then(|gave_up| gave_up.answer(&output));
+                // A round in progress its requester stopped to move the step goes with it
+                // (#1600), and so does the work another stopped step keeps (#4837).
+                let (moved, left) = match handed {
+                    Some(HandedOn::Round(moved)) => (Some(moved), LeftWork::None),
+                    Some(HandedOn::Work(left)) => (None, left),
+                    None => (None, LeftWork::None),
+                };
+                let patch_too_large = left == LeftWork::TooLarge;
+                let patch_undone = left == LeftWork::Undone;
+                let patch = match left {
+                    LeftWork::Patch(patch) => Some(patch),
+                    // An empty patch says so; earlier releases take it for none.
+                    LeftWork::Nothing | LeftWork::Undone => Some(String::new()),
+                    LeftWork::None | LeftWork::TooLarge => None,
+                };
                 Message::TaskResult {
                     task_id,
                     ok: false,
                     output,
                     evidence: None,
-                    patch: None,
+                    patch,
+                    patch_too_large,
+                    patch_undone,
                     refused: refused || model_refused.is_some(),
                     stopped: machine_stop.or_else(|| {
                         e.downcast_ref::<crate::github::PushRefused>()
@@ -3077,8 +3150,6 @@ impl Inner {
                     }),
                     model: None,
                     usage: None,
-                    // A round in progress its requester stopped to move the step goes with it
-                    // (#1600).
                     round: moved.map(Box::new),
                     model_refused,
                     failed_sign_ins: None,
@@ -4578,6 +4649,8 @@ pub(super) mod tests {
                     output: "cached answer".into(),
                     evidence: None,
                     patch: None,
+                    patch_too_large: false,
+                    patch_undone: false,
                     refused: false,
                     stopped: None,
                     model: None,
@@ -4614,6 +4687,34 @@ pub(super) mod tests {
                 .begin_serving(2, (peer, 2), &task, Some(&origin))
                 .is_some()
         );
+    }
+
+    /// Issue #4837: a task that started over without the work it was handed says so with its
+    /// result, also when its requester was away for each report before and asks for it again.
+    #[tokio::test]
+    async fn a_kept_result_says_again_that_its_task_started_over() {
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let peer = SecretKey::generate().public();
+        let (_, mut answers) = register_task_peer(&worker, peer, 1);
+        let task = LlmTask::new(Provider::Copilot, "go on");
+        let key = (peer, 7);
+        let _stop = inner.begin_serving(1, key, &task, None).unwrap();
+        let why = "it conflicts with the repository";
+        let refuse = |served: &mut ServedTask| served.patch_refused = Some(why.into());
+        refuse(inner.served.lock().unwrap().running.get_mut(&key).unwrap());
+        inner.unregister(peer, 1).unwrap();
+        assert!(answers.try_recv().is_err());
+
+        inner.finish_serving(key, task.clone(), refused_task(7, "ended".into()));
+        let (_, mut answers) = register_task_peer(&worker, peer, 2);
+        assert!(inner.begin_serving(2, key, &task, None).is_none());
+        let Message::TaskProgress { task_id, progress } = answers.try_recv().unwrap() else {
+            panic!("the report comes before the result");
+        };
+        assert_eq!((task_id, progress.patch_refused.as_deref()), (7, Some(why)));
+        let result = answers.try_recv().unwrap();
+        assert!(matches!(result, Message::TaskResult { task_id: 7, .. }));
     }
 
     /// #1614: housekeeping keeps what this agent's running and resumable work uses: the model
@@ -4691,6 +4792,8 @@ pub(super) mod tests {
                 output: "done".into(),
                 evidence: Some(Box::new(evidence)),
                 patch: None,
+                patch_too_large: false,
+                patch_undone: false,
                 refused: false,
                 stopped: None,
                 model: None,

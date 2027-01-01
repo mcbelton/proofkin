@@ -777,6 +777,8 @@ impl Agent {
                 output,
                 evidence: Some(Box::new(evidence)),
                 patch: None,
+                patch_too_large: false,
+                patch_undone: false,
                 refused: false,
                 stopped: None,
                 model: None,
@@ -982,6 +984,7 @@ impl Inner {
             peer: me,
             task_id,
             armed: true,
+            timed_out: Arc::default(),
         };
         let result = rx.await;
         guard.armed = false;

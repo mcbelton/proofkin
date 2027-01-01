@@ -2030,6 +2030,8 @@ impl StepPeer {
             output: output.into(),
             evidence: None,
             patch: None,
+            patch_too_large: false,
+            patch_undone: false,
             refused: !ok,
             stopped: stopped.map(Into::into),
             model: None,
@@ -2052,6 +2054,8 @@ impl StepPeer {
             output: output.into(),
             evidence: Some(Box::new(record)),
             patch: None,
+            patch_too_large: false,
+            patch_undone: false,
             refused: false,
             stopped: None,
             model: None,
@@ -3025,7 +3029,7 @@ fn ready_to_ship_on(
     };
     let ask = Ask {
         steps: [("ship".to_owned(), again)].into(),
-        note: None,
+        ..Ask::default()
     };
     proofkin::resume::start_with(boss, profile, squads, id, &ask).expect("it resumes")
 }

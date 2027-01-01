@@ -86,6 +86,29 @@ pub fn push_progress(agent: EndpointId, progress: Progress) -> usize {
     sender.map_or(0, |sender| sender.send(progress).unwrap_or(0))
 }
 
+/// The tasks each agent sent the stand-ins, in the order they came (see [`sent`]).
+#[cfg(test)]
+static SENT: LazyLock<Mutex<HashMap<EndpointId, Vec<Sent>>>> = LazyLock::new(Default::default);
+
+/// A plan step's task as a stand-in got it.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct Sent {
+    pub step: String,
+    /// The stand-in it was sent to.
+    pub peer: String,
+    pub prompt: String,
+    pub taken_up: Option<Box<crate::llm::TakenUp>>,
+}
+
+/// What agent `agent` sent the stand-ins for plan step `step`, in the order it came.
+#[cfg(test)]
+pub(crate) fn sent(agent: EndpointId, step: &str) -> Vec<Sent> {
+    let sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    let tasks = sent.get(&agent).into_iter().flatten();
+    tasks.filter(|task| task.step == step).cloned().collect()
+}
+
 /// The stand-in peers a file lists.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TestPeers {
@@ -112,6 +135,10 @@ pub struct TestPeer {
     /// What it answers each plan step with, by the step's name.
     #[serde(default)]
     pub steps: BTreeMap<String, StepAnswer>,
+    /// The fields of the `task_result` it answers a cancelled task with, besides its task's id
+    /// (`ok` and `output` by default false and "cancelled").
+    #[serde(default)]
+    pub cancelled: Map<String, Value>,
 }
 
 fn online() -> bool {
@@ -280,16 +307,7 @@ impl TestPeer {
     fn answer(&self, task_id: u64, step: Option<&str>) -> Result<Vec<Message>> {
         let progress = |progress: &Value| json!({ "type": "task_progress", "task_id": task_id, "progress": progress });
         let answers = match step.and_then(|step| self.steps.get(step)) {
-            Some(StepAnswer::Result(fields)) => {
-                let mut result = Map::from_iter([
-                    ("ok".to_owned(), json!(true)),
-                    ("output".to_owned(), json!("done")),
-                ]);
-                result.extend(fields.clone());
-                result.insert("type".into(), json!("task_result"));
-                result.insert("task_id".into(), json!(task_id));
-                vec![Value::Object(result)]
-            }
+            Some(StepAnswer::Result(fields)) => vec![result(task_id, true, "done", fields)],
             Some(StepAnswer::Progress(Value::Array(each))) => each.iter().map(progress).collect(),
             Some(StepAnswer::Progress(one)) => vec![progress(one)],
             None => vec![progress(
@@ -335,6 +353,8 @@ impl TestPeer {
                 }
                 line = lines.next_line() => {
                     let Some(line) = line? else { return Ok(()) };
+                    #[cfg(test)]
+                    self.keep_sent(conn.remote_id(), &line);
                     for answer in self.reply(&line)? {
                         track(&mut running, &answer);
                         write_message(&mut writer, &answer).await?;
@@ -353,6 +373,22 @@ impl TestPeer {
         }
     }
 
+    /// Keeps the plan step's task `agent` sent it as `line`, if that is one (see [`sent`]).
+    #[cfg(test)]
+    fn keep_sent(&self, agent: EndpointId, line: &str) {
+        if let Ok(Message::TaskRequest { task, origin, .. }) = serde_json::from_str(line)
+            && let Some(step) = origin.and_then(|origin| origin.step)
+        {
+            let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+            sent.entry(agent).or_default().push(Sent {
+                step,
+                peer: self.name.clone(),
+                prompt: task.prompt,
+                taken_up: task.taken_up,
+            });
+        }
+    }
+
     /// What it answers the agent's message `line` with, if anything: a task's answer, and a
     /// cancelled task's end.
     fn reply(&self, line: &str) -> Result<Vec<Message>> {
@@ -363,26 +399,26 @@ impl TestPeer {
                 let step = origin.as_ref().and_then(|o| o.step.as_deref());
                 self.answer(task_id, step)?
             }
-            Ok(Message::TaskCancel { task_id, .. }) => vec![Message::TaskResult {
-                task_id,
-                ok: false,
-                output: "cancelled".into(),
-                evidence: None,
-                patch: None,
-                refused: false,
-                stopped: None,
-                model: None,
-                usage: None,
-                round: None,
-                model_refused: None,
-                failed_sign_ins: None,
-                quota: None,
-                timing: None,
-                answer: None,
-            }],
+            Ok(Message::TaskCancel { task_id, .. }) => {
+                let answer = result(task_id, false, "cancelled", &self.cancelled);
+                let answer = serde_json::from_value(answer);
+                vec![answer.with_context(|| format!("test peer {}'s cancelled", self.name))?]
+            }
             _ => Vec::new(),
         })
     }
+}
+
+/// The `task_result` of task `task_id`: `ok` and `output`, unless `fields` have others.
+fn result(task_id: u64, ok: bool, output: &str, fields: &Map<String, Value>) -> Value {
+    let mut result = Map::from_iter([
+        ("ok".to_owned(), json!(ok)),
+        ("output".to_owned(), json!(output)),
+    ]);
+    result.extend(fields.clone());
+    result.insert("type".into(), json!("task_result"));
+    result.insert("task_id".into(), json!(task_id));
+    Value::Object(result)
 }
 
 /// Keeps `running` the tasks a stand-in's answers leave running: progress starts or keeps one,

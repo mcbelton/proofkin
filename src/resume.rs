@@ -10,6 +10,9 @@
 //! back with its result: the model steps that made that work ([`send_back_to`]) are done
 //! again first, each from its own earlier work and told what the failed step found, as a
 //! sign-off's Ask for changes does (see [`Rework`]), then it runs again with the new work.
+//!
+//! A step its timeout cut short goes on from the work it left, on the member that kept it, as
+//! one tried again now does (see `kept_work`, #4837).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -46,6 +49,7 @@ use crate::workiq::notice::Notifier;
 
 pub mod automatic;
 pub(crate) mod kept;
+mod kept_work;
 pub mod queued;
 pub mod retries;
 
@@ -88,6 +92,9 @@ pub struct Ask {
     pub steps: BTreeMap<String, GoOn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The steps that start over, without the work their timeout cut short (#4837).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub start_over: Vec<String>,
 }
 
 impl Ask {
@@ -144,7 +151,11 @@ impl Ask {
                 }
             }
         }
-        Ok(Self { steps, note })
+        Ok(Self {
+            steps,
+            note,
+            start_over: Vec::new(),
+        })
     }
 
     /// The note, checked.
@@ -435,7 +446,10 @@ impl Automatic {
                 Some((record.step.id.clone(), again))
             })
             .collect();
-        Ask { steps, note: None }
+        Ask {
+            steps,
+            ..Ask::default()
+        }
     }
 
     pub(crate) fn delay(&self) -> Duration {
@@ -595,6 +609,8 @@ pub struct Resumed {
     /// check says (see [`plan::Resume::held_branches`]).
     held_branches: BTreeSet<String>,
     requested_pulls: BTreeSet<String>,
+    /// The steps the owner has start over, whatever work of them was kept (see [`Ask`]).
+    start_over: BTreeSet<String>,
 }
 
 struct PreviewStep<'a> {
@@ -1224,6 +1240,9 @@ fn prepare_with(
         .collect();
     running.extend(redo.keys().cloned());
     with_steps_after(&plan, &mut running);
+    if let Some(step) = ask.start_over.iter().find(|step| !running.contains(*step)) {
+        bail!("step {step} can't start over: it isn't a step this resume of run {id} runs again");
+    }
     pulls.retain(|step, _| plan::ancestors(&plan, step).is_disjoint(&running));
     // A pull request step that runs, whose branch a reused step made and this run kept as a
     // patch, ships from that work on another member while the member holding it is away
@@ -1341,6 +1360,7 @@ fn prepare_with(
         kept_branches,
         held_branches: BTreeSet::new(),
         requested_pulls,
+        start_over: ask.start_over.iter().cloned().collect(),
     })
 }
 
@@ -2333,6 +2353,8 @@ pub struct ReadyResume {
     pub pauses: plan::RunPauses,
     /// The holds it carries over from the run it resumes (#2454), which its start audits.
     pub carried: CarriedHolds,
+    /// It starts with the work its steps go on from (see `kept_work`).
+    pub retries: plan::RunRetries,
     _hold: ResumeHold,
 }
 
@@ -2405,6 +2427,19 @@ pub(crate) fn ready_with(
         });
         plan::check_resume_members(&ready, &peers, &squads, &automatic.avoid)?;
     }
+    let check = |plan: &Plan| {
+        plan::preflight_resumed_untimed(
+            plan,
+            &peers,
+            &squads,
+            &kb,
+            &skills,
+            &recipients,
+            &resumed.finished,
+        )
+    };
+    let runs = profile.runs_dir();
+    let retries = resumed.goes_on_from(agent, &peers, &squads, &runs, automatic.as_ref(), check);
     let running = resumed.running_plan();
     let work = plan::work_context(profile, &running)?;
     let notices = plan::notices(profile, &running);
@@ -2433,6 +2468,7 @@ pub(crate) fn ready_with(
         retrier: None,
         pauses: plan::RunPauses::new(carried.paused.clone()),
         carried,
+        retries: plan::RunRetries::new(retries),
         _hold: hold,
     })
 }
@@ -2662,6 +2698,7 @@ impl ReadyResume {
             resume,
             cancellation,
             pauses: self.pauses.clone(),
+            retries: self.retries.clone(),
             notices: self.notices.clone(),
             retro: crate::retro::Trace::new(&self.ready),
             // It goes on from the ledger of the run it resumes (#2267).
@@ -2718,6 +2755,9 @@ impl ReadyResume {
         resumed.mark(&mut run);
         run.automatic_resume = self.automatic;
         run.holds = Some(plan::RunHolds::of(&ctx.pauses.now()));
+        let snapshot = ctx.retries.now();
+        run.keep_retries(&snapshot);
+        run.retries = snapshot;
         if let Some(t) = tracking {
             let known = t.tracked.problems.len();
             let tracked = plan::on_heap(|| t.finish(&run)).await;

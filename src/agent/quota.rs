@@ -265,6 +265,7 @@ mod tests {
             sessions: None,
             step,
             in_quota: None,
+            left: std::sync::Arc::default(),
         }
     }
 

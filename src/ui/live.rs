@@ -1207,6 +1207,7 @@ mod tests {
                 next_timeout_secs: None,
                 automatic_n: None,
                 automatic_of: None,
+                kept: false,
                 now: false,
             });
             check_with(&[make.clone(), ship.clone()], false, why);
