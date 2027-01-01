@@ -784,7 +784,18 @@ for one linked repository on one boss, as
   Inbox's actions use the account a repository is connected with
   ([the stand-in's rules for every action](inbox.md#the-stand-ins-rules-for-every-action)),
   and a peer's GitHub account counts only once the peer proves it
-  ([proven GitHub accounts](internet-p2p.md#proven-github-accounts)). The Inbox also reads each
+  ([proven GitHub accounts](internet-p2p.md#proven-github-accounts)). The one exception is a
+  review: the owner's own worker, which is a digital worker the boss runs or a peer the owner
+  marked as their own, is asked to review with one of the owner's own accounts with no signing
+  key, since the boss takes that account as the worker's. That is safe because only the boss's
+  own records make a peer the owner's own: the boss's list of the workers it runs and the
+  marks the owner set, never anything the peer sends, so a peer can't claim the owner's account
+  for itself, and another person's peer still has to prove its account. Nothing else widens:
+  approvals still need a proven account. Each such review says which agent wrote it, in a line
+  of its body, because the account is the owner's, and with the author's account it is posted
+  only as a `COMMENT`, never an approval
+  ([reviews with the author's account](pull-request-steps.md#reviews-with-the-authors-account)).
+  The Inbox also reads each
   waiting or new request's pull request, issue or work item, read-only, with the account of the
   repository it belongs to, in one batched query per repository and account and at most once an
   hour per request, to move a request done elsewhere out of Waits for you; it asks no model

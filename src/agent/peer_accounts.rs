@@ -13,11 +13,13 @@ use iroh::EndpointId;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Agent, Event, Inner};
-use crate::account_proof::{self, AccountLookup, AccountProof, AccountStatus, Checked, Expected};
+use crate::account_proof::{
+    self, AccountLookup, AccountProof, AccountStatus, Checked, Expected, OwnersRecords,
+};
 use crate::audit::{PeerAccountEvent, PeerAccountRecord};
 use crate::protocol::Message;
 use crate::pulls::peer_review::now_ms;
-use crate::repo_account::kept_github_accounts;
+use crate::repo_account::{RepoAccount, kept_github_accounts};
 use crate::trust::{GithubAccount, ProvenAccount, TrustStore};
 
 /// How long a peer has to answer a challenge.
@@ -193,6 +195,36 @@ impl Inner {
         let trust = self.trust.lock().unwrap();
         hosts.extend(trust.own_accounts.iter().map(|own| own.host.clone()));
         hosts
+    }
+
+    /// What this agent's records say is its owner's, for [`account_proof::review_account`]: the
+    /// account their profile signs in with, those `proofkin peers mine` lists on `trust`, the
+    /// ones gh signed in that they connected repositories to, and the digital workers they run.
+    /// A digital worker runs none: its owner's other agents aren't its own. What can't be read
+    /// counts as nobody's.
+    pub(super) fn owners_records(&self, trust: &TrustStore) -> OwnersRecords {
+        let own = self.own();
+        let mut accounts = trust.own_accounts.clone();
+        accounts.extend(own.account.map(|account| GithubAccount {
+            host: account.host,
+            login: account.login,
+        }));
+        let profile = self.accounts.as_ref().and_then(|a| a.profile.as_ref());
+        let connected = profile.and_then(|profile| kept_github_accounts(profile).ok());
+        for kept in connected.unwrap_or_default() {
+            // Whose a token is isn't known.
+            if let RepoAccount::GhAuth { user } = kept.account {
+                accounts.push(GithubAccount {
+                    host: kept.repo.host,
+                    login: user,
+                });
+            }
+        }
+        let workers = match self.owner_id {
+            Some(_) => Vec::new(),
+            None => own.peers,
+        };
+        OwnersRecords { accounts, workers }
     }
 
     /// Asks `peer`, on its connection `conn_id`, to prove its GitHub account, unless this
@@ -427,6 +459,9 @@ impl Inner {
             }
             self.refresh_catalog();
         }
+        if !records.is_empty() {
+            self.answer_reviews(&peer);
+        }
         text
     }
 
@@ -552,9 +587,9 @@ mod tests {
     use crate::audit::{AuditLog, AuditRecord};
     use crate::llm::Access;
     use crate::profile::Profile;
-    use crate::repo_account::{Connected, RepoAccount, RepoAccounts, RepoRef};
+    use crate::repo_account::{Connected, RepoAccounts, RepoRef};
     use crate::shares::{DATA_SHARE, ShareStore};
-    use crate::trust::TrustedPeer;
+    use crate::trust::{Own, ProvenGithub, TrustedPeer};
 
     /// GitHub, as the boss's agent asks it about carol's account.
     struct Github {
@@ -640,10 +675,29 @@ mod tests {
         *github.status.lock().unwrap() = status;
     }
 
+    /// Carol reviews pull requests with the account she proves.
+    struct Reviews;
+
+    #[async_trait]
+    impl crate::pulls::peer_review::PeerReviewer for Reviews {
+        fn account(&self) -> Option<(String, String)> {
+            Some(("github.com".into(), "carol-gh".into()))
+        }
+
+        async fn review(
+            &self,
+            _: &crate::pulls::peer_review::ResolvedOffer,
+            _: &crate::pulls::peer_review::ReviewAsk,
+        ) -> crate::pulls::peer_review::ReviewAnswer {
+            unreachable!("no review is asked here")
+        }
+    }
+
     /// Carol proves her account when she connects. When GitHub reports it suspended, or no
     /// longer finds it, the boss's agent pauses her: her allowlist entry keeps no grants and
     /// she sees no shared folders, the feed warns and the audit log says why, until she
-    /// proves it again. The daily check of a peer that isn't connected pauses it too.
+    /// proves it again. She hears each time whether her reviews are used (#4770). The daily
+    /// check of a peer that isn't connected pauses it too.
     #[tokio::test]
     async fn a_suspended_or_missing_account_pauses_the_peer_and_stops_its_shares() {
         let dir = tempfile::tempdir().unwrap();
@@ -688,8 +742,20 @@ mod tests {
             })),
             ..AccountChecks::default()
         });
+        carol.shares = ShareStore::with_data(dir.path().join("carol"));
+        carol
+            .shares
+            .set_reviews("acme/app", true, &["boss".to_owned()], None, None)
+            .unwrap();
+        carol.reviewer = Some(Arc::new(Reviews));
         let (boss, mut feed) = Agent::bind(boss).await.unwrap();
         let (carol, _carol_events) = Agent::bind(carol).await.unwrap();
+        // What the boss told her is missing for her reviews: nothing, once it uses them.
+        let missing = |carol: &Agent| -> Option<String> {
+            let peers = carol.inner.peers.lock().unwrap();
+            let said = peers.get(&boss_id)?.review_standings.as_ref()?.first()?;
+            Some(said.missing.clone())
+        };
         let boss_shares = |carol: &Agent| -> Option<Vec<String>> {
             let boss = carol.peers().into_iter().find(|p| p.id == boss_id)?;
             Some(boss.shares.into_iter().map(|s| s.name).collect())
@@ -714,6 +780,10 @@ mod tests {
             boss_shares(&carol) == Some(vec![DATA_SHARE.into()])
         })
         .await;
+        until("the boss to use carol's reviews", || {
+            missing(&carol).as_deref() == Some("")
+        })
+        .await;
 
         // GitHub reports her account suspended.
         set(&github, AccountStatus::Suspended);
@@ -730,6 +800,11 @@ mod tests {
         }
         until("carol's shares to stop", || {
             boss_shares(&carol) == Some(Vec::new())
+        })
+        .await;
+        let held = format!("you are paused until you prove your GitHub account again: {reason}");
+        until("carol to hear why her reviews aren't used", || {
+            missing(&carol).is_some_and(|said| said.starts_with(&held))
         })
         .await;
         let paused_by = |reason: &str| {
@@ -759,6 +834,10 @@ mod tests {
         assert!(!boss.trusted().is_held(&carol_id));
         until("carol's shared folder again", || {
             boss_shares(&carol) == Some(vec![DATA_SHARE.into()])
+        })
+        .await;
+        until("the boss to use carol's reviews again", || {
+            missing(&carol).as_deref() == Some("")
         })
         .await;
 
@@ -870,6 +949,70 @@ mod tests {
             "carol proved GitHub account ghe.acme.example/carol-gh again and got its grants back"
         );
         assert!(boss.trusted().reviews_as(&carol_id, GHES, "carol-gh"));
+    }
+
+    /// The owner's accounts are the one their profile signs in with, those they listed and those
+    /// gh signed in for a connected repository, not a token's. The digital workers they run are
+    /// theirs, but a digital worker's fellow agents aren't its own.
+    #[tokio::test]
+    async fn the_owners_records_name_their_accounts_and_the_workers_they_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&dir.path().join("profiles"), "boss").unwrap();
+        let connect = |host: &str, account| Connected {
+            repo: RepoRef {
+                host: host.into(),
+                slug: "acme/app".into(),
+            },
+            account,
+        };
+        let user = "octo-corp".to_owned();
+        let connected = RepoAccounts {
+            accounts: vec![
+                connect("corp.ghe.com", RepoAccount::GhAuth { user }),
+                connect("other.ghe.com", RepoAccount::GithubToken),
+            ],
+        };
+        std::fs::create_dir_all(&profile.dir).unwrap();
+        std::fs::write(
+            RepoAccounts::path(&profile.dir),
+            serde_json::to_string(&connected).unwrap(),
+        )
+        .unwrap();
+        let worker = SecretKey::generate().public();
+        let records = async |owner_id| {
+            let mut boss = peer("boss", SecretKey::generate());
+            boss.owner_id = owner_id;
+            boss.own = Own {
+                account: Some(ProvenGithub {
+                    login: "octocat".into(),
+                    host: "github.com".into(),
+                }),
+                peers: vec![worker],
+            };
+            let listed = GithubAccount::parse("octo-home").unwrap();
+            boss.trust.own_accounts.push(listed);
+            boss.accounts = Some(AccountChecks {
+                profile: Some(profile.clone()),
+                ..AccountChecks::default()
+            });
+            let (boss, _events) = Agent::bind(boss).await.unwrap();
+            let records = boss.inner.owners_records(&boss.trusted());
+            boss.shutdown().await;
+            records
+        };
+        let owners = records(None).await;
+        let accounts: Vec<String> = owners.accounts.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            accounts,
+            [
+                "github.com/octo-home",
+                "github.com/octocat",
+                "corp.ghe.com/octo-corp"
+            ]
+        );
+        assert_eq!(owners.workers, [worker]);
+        let owner = SecretKey::generate().public();
+        assert_eq!(records(Some(owner)).await.workers, []);
     }
 
     /// What a check comes to on the allowlist: a peer that never proved an account and sends

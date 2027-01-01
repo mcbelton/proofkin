@@ -920,6 +920,7 @@ impl World {
                     host: Some(self.repo.host.clone()),
                     slug: self.repo.slug.clone(),
                 }),
+                handed_on_by: Vec::new(),
             },
         );
         let mut said = Vec::new();

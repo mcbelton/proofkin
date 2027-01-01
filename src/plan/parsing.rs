@@ -3376,6 +3376,7 @@ p after a pr @bob:app {option}"
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let states: BTreeMap<String, StepState> = [
             ("a", done("bob")),

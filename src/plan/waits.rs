@@ -2491,6 +2491,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 
@@ -3593,6 +3594,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let real = step_changed_files(&ended(evidence.clone())).unwrap();
         assert_eq!(

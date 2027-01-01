@@ -1,0 +1,133 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-WORKERS-KEPT-4770",
+      "area": "pull-requests",
+      "claim": "The boss keeps the agents that did the work of a pull request with its records of the reviews, by endpoint ID, and only ever adds to them: those of the step and the steps before it, and those of an earlier run whose work it starts from. So after the step moved to another worker, and after the boss restarted, a review by one of them still doesn't open a merge that waits for a worker's review.",
+      "tests": [
+        "lib::plan::peer_reviews::an_agent_that_did_the_work_stays_its_worker_after_a_move_and_a_restart",
+        "lib::plan::peer_reviews::the_agents_of_the_earlier_runs_it_starts_from_did_work_of_it"
+      ]
+    },
+    {
+      "id": "REVIEW-BY-AN-OLD-VERSION-4770",
+      "area": "pull-requests",
+      "claim": "A review by a peer whose version doesn't say whether it read the whole diff is posted but doesn't open a merge that waits for a worker's review. The merge waits up to the limit, and the card says that the peer's version is too old for its review to count.",
+      "tests": [
+        "lib::plan::review_wait::a_review_of_a_part_or_by_the_works_own_agent_doesnt_open_the_merge",
+        "lib::plan::peer_reviews::the_card_says_that_a_reviewers_version_is_too_old_to_count"
+      ]
+    },
+    {
+      "id": "REVIEW-WAIT-ENDS-FOR-A-CLEAN-UPDATE-4770",
+      "area": "pull-requests",
+      "claim": "Once the boss went on without a worker's review of a head at the limit, a head that only merges the base branch into it waits for none either, whether the step's agent or GitHub made that merge, so the strict merge queue doesn't go round without end. A head with anything else in it waits again, and a change requested of the new head without a review thread still holds it.",
+      "tests": [
+        "lib::plan::review_wait::a_head_that_only_merged_the_base_in_takes_over_that_the_boss_went_on",
+        "lib::plan::merges::the_hosts_update_of_a_head_the_boss_went_on_with_starts_no_new_wait",
+        "lib::github::pull_requests::the_updated_head_is_only_a_merge_on_the_head_it_was_asked_at",
+        "pull_reviews::a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_place"
+      ]
+    },
+    {
+      "id": "REVIEW-HOLD-NEEDS-A-PERSON-4770",
+      "area": "pull-requests",
+      "claim": "A merge held for a change a worker requested without a review thread waits for a person: its step shows under what needs you and in the notification, until it has a new head or the hold ends.",
+      "tests": [
+        "lib::plan::merges::a_merge_held_for_a_change_without_a_thread_needs_a_person",
+        "lib::plan::review_wait::a_change_requested_without_a_thread_holds_the_merge_also_past_the_limit"
+      ]
+    },
+    {
+      "id": "REVIEW-SEARCH-COUNTS-USABLE-OFFERS-4770",
+      "area": "pull-requests",
+      "claim": "While the only reviewer it can ask did the work, the boss looks for another one again only when a peer it can ask offers reviews, not for an offer it can't use, such as that of a paused peer.",
+      "tests": [
+        "lib::plan::peer_reviews::an_offer_the_boss_cant_use_starts_no_search_for_another_reviewer"
+      ]
+    },
+    {
+      "id": "REVIEW-OF-A-REPLACED-HEAD-4770",
+      "area": "pull-requests",
+      "claim": "A peer reviews only what changed since the head it reviewed last when the new head is built on that one. Otherwise, as after a force push, it reads the pull request's whole diff.",
+      "tests": [
+        "lib::pulls::peer_review::a_head_not_built_on_the_reviewed_one_is_reviewed_whole",
+        "pull_reviews::a_later_head_is_reviewed_for_what_changed_since_the_reviewed_one"
+      ]
+    },
+    {
+      "id": "REVIEW-COMMENT-LISTS-FINDINGS-4770",
+      "area": "pull-requests",
+      "claim": "A peer's review that only comments lists the findings that name no line of the diff in its own text, so none is lost.",
+      "tests": [
+        "lib::pulls::peer_review::a_comment_lists_its_findings_without_a_line_in_its_body"
+      ]
+    },
+    {
+      "id": "REVIEW-POSTED-ONCE-4770",
+      "area": "pull-requests",
+      "claim": "When GitHub's answer to a peer's review is lost, the peer finds that very review by its own hidden mark and posts no second one. It takes no other review for it.",
+      "tests": [
+        "lib::pulls::peer_review::a_review_whose_answer_was_lost_isnt_posted_twice"
+      ]
+    },
+    {
+      "id": "REVIEW-WAIT-OUT-OF-THE-QUEUES-4770",
+      "area": "pull-requests",
+      "claim": "A batch of the merge queue merges no pull request that waits for a worker's review, also when its owner turns the wait on while the batch merges. One that has to wait while it is in GitHub's own merge queue is taken out of it.",
+      "tests": [
+        "lib::plan::merges::a_batch_merges_no_member_that_waits_for_a_workers_review",
+        "lib::plan::merges::a_pull_request_that_waits_for_a_review_leaves_githubs_merge_queue"
+      ]
+    },
+    {
+      "id": "REVIEW-WAIT-OF-A-RETURNED-HEAD-4770",
+      "area": "pull-requests",
+      "claim": "A head that comes back after another one waits anew for a worker's review, and late word of an earlier head changes only that head's wait.",
+      "tests": [
+        "lib::pulls::review_records::a_head_that_comes_back_waits_anew_and_a_late_word_of_an_old_one_changes_no_other"
+      ]
+    },
+    {
+      "id": "REVIEW-RECORDS-THAT-HOLD-KEPT-4770",
+      "area": "pull-requests",
+      "claim": "The boss keeps a review that may hold a merge until its pull request merges, however many other reviews it keeps, up to 2,000 of them. It also keeps the reviews it asked for, after a restart too, until their answer comes, as their threads hold the merge as well.",
+      "tests": [
+        "lib::pulls::review_records::a_review_with_findings_is_kept_until_its_pull_request_merges",
+        "lib::pulls::review_records::a_review_asked_for_is_known_until_its_answer_also_after_a_restart"
+      ]
+    },
+    {
+      "id": "REVIEW-HEAD-READ-AGAIN-4770",
+      "area": "pull-requests",
+      "claim": "When the boss can't read a pull request's head to ask for a review of it, it ends no reviewer's check of that head.",
+      "tests": [
+        "lib::plan::peer_reviews::a_head_the_boss_couldnt_read_ends_no_check_of_it"
+      ]
+    },
+    {
+      "id": "REVIEW-THREADS-OF-A-RECORDED-REVIEWER-4770",
+      "area": "pull-requests",
+      "claim": "A step's rounds act on the threads of a review the boss recorded, whatever its account may do in the repository, and on no other threads of accounts that can't write to it.",
+      "tests": [
+        "lib::pulls::reviews::rounds_act_on_a_recorded_review_by_an_account_that_cant_write_and_on_no_other"
+      ]
+    },
+    {
+      "id": "REVIEW-PEERS-NAMED-IN-ANY-CASE-4770",
+      "area": "pull-requests",
+      "claim": "`proofkin share reviews` finds the peers it names in any case, as the offer itself does, and asks each once whether it can use the reviews.",
+      "tests": [
+        "lib::trust::peers_are_found_by_name_in_any_case_and_each_once"
+      ]
+    },
+    {
+      "id": "REVIEW-WAIT-CHANGE-NAMES-WHO-MADE-IT-4770",
+      "area": "pull-requests",
+      "claim": "When someone signed in to the web UI from elsewhere changes whether a repository's merges wait for a worker's review, the audit log names that account, not the agent's owner.",
+      "tests": [
+        "ui::release_auto_route_allows_a_protected_repository_only_from_the_owners_own_session"
+      ]
+    }
+  ]
+}

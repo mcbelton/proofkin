@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::holder_waits::{Holder, Presence, holder_of, presence};
 use super::m365::{m365_refusal, result_labels, sent_labels};
 use super::routing::fresh_recipients;
-use super::{Plan, RunContext, SquadStore, Step, StepState, Target};
+use super::{Maker, Plan, RunContext, SquadStore, Step, StepState, Target};
 use crate::agent::{Agent, PeerInfo};
 
 /// A branch made again from kept work: for which pull request step, the member that holds it
@@ -87,6 +87,14 @@ impl Remakes {
     pub(super) fn work(&self, id: &str) -> Option<(String, String)> {
         let remake = self.0.get(id)?;
         Some((remake.patch.clone(), remake.note()))
+    }
+
+    /// The agents that did the kept work step `id` is made again from, while it is.
+    pub(super) fn makers(&self, id: &str) -> Vec<Maker> {
+        self.0
+            .get(id)
+            .map(|remake| remake.before.makers())
+            .unwrap_or_default()
     }
 
     /// What the result of step `id` says, while it is made again.
@@ -281,6 +289,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 

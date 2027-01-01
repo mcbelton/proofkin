@@ -34,9 +34,10 @@
     {
       "id": "PEER-REVIEW-REREVIEW-1127",
       "area": "pull-requests",
-      "claim": "After a pull request step's review round pushes, the boss asks the same reviewer peer to review the new head, once per round and within the rounds' limit.",
+      "claim": "After a pull request step's review round pushes, the boss asks the same reviewer peer to review the new head, once per round and within the rounds' limit. Only a head that a merge or the check of a fix waits for is asked about past it (issue #4770).",
       "tests": [
-        "lib::plan::peer_reviews::rereview_after_a_rounds_push_once_per_round"
+        "lib::plan::peer_reviews::rereview_after_a_rounds_push_once_per_round",
+        "lib::plan::peer_reviews::a_head_that_needs_a_review_is_asked_about_past_the_rounds_limit"
       ]
     },
     {

@@ -870,17 +870,19 @@ fn for_any_release(record: &mut RunRecord) {
     for s in &mut record.steps {
         s.step.expect = None;
         match &mut s.state {
-            // The pull request a step ended with (#2468), what its work was made on (#2480), and
-            // the repository it worked in (#4643).
+            // The pull request a step ended with (#2468), what its work was made on (#2480), the
+            // repository it worked in (#4643), and whose kept work it went on from (#4770).
             StepState::Done {
                 pull,
                 built_on,
                 repo,
+                handed_on_by,
                 ..
             } => {
                 *pull = None;
                 *built_on = None;
                 *repo = None;
+                handed_on_by.clear();
             }
             // What a step its own answer failed was sent back (#4569): it still fails the run.
             state => state.without_judged(),
@@ -968,6 +970,10 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: vec![crate::plan::Maker {
+                    peer: "carol".into(),
+                    id: None,
+                }],
             };
             let mut failed = StepState::failed(Some("bob".into()), "Not done: no access".into())
                 .judged_on(judged.map(Into::into));
@@ -979,6 +985,7 @@ mod tests {
             for_any_release(&mut record);
             let json = serde_json::to_string(&record).unwrap();
             assert!(!json.contains("\"judged\""), "{json}");
+            assert!(!json.contains("\"handed_on_by\""), "{json}");
             serde_json::from_str::<RunRecord>(&json).unwrap()
         };
         for note in [None, Some("tried on two peers")] {

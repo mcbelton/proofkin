@@ -1369,7 +1369,7 @@ function init() {
   for (const id of ["#add-dialog", "#invite-dialog", "#squad-dialog", "#project-dialog", "#schedule-dialog", "#run-dialog", "#run-stats-dialog", "#playbook-dialog",
     "#github-dialog", "#repo-dialog", "#repo-new-dialog", "#repo-connect-dialog", "#repo-skill-dialog", "#repo-lessons-dialog", "#inbox-repo-dialog", "#inbox-handler-dialog", "#inbox-assigned-dialog", "#inbox-snooze-dialog", "#pr-dialog", "#tools-dialog", "#confirm-dialog", "#worker-dialog",
     "#share-tasks-dialog", "#peer-name-dialog", "#checks-detect-dialog",
-    "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
+    "#monitor-dialog", "#team-dialog", "#tracker-dialog", "#board-add-dialog", "#repo-account-dialog", "#repo-tracker-dialog", "#repo-review-dialog", "#tracker-items-dialog", "#gh-flow-dialog", "#models-dialog",
     "#backlog-dialog", "#backlog-settings-dialog", "#backlog-item-dialog",
     "#branch-dialog", "#pull-dialog", "#resume-dialog", "#workiq-dialog", "#workiq-budget-dialog", "#workiq-channel-dialog", "#kb-new-dialog", "#kb-edit-dialog", "#kb-import-dialog",
     "#peer-limits-dialog", "#capacity-apply-dialog", "#peer-caps-dialog", "#checks-run-dialog", "#chat-memory-model-dialog", "#chat-memory-chars-dialog",

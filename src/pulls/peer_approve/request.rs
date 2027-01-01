@@ -134,6 +134,7 @@ impl ApproveAsk {
             number: self.number,
             base: self.base.clone(),
             head: Some(self.head.clone()),
+            since: None,
             paths: self.paths.clone(),
             owners: self.owners.clone(),
             evidence: (!evidence.is_empty()).then(|| evidence.join("\n")),

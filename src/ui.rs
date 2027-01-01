@@ -1551,7 +1551,8 @@ impl Shared {
         let check_runs = self.agent.check_run_peers();
         let repo_links = self.agent.repo_link_peers();
         let upgrade_waits = self.agent.upgrade_waits();
-        let reviewing = self.agent.review_peers();
+        let judged = self.agent.judged_offers();
+        let reviewing = judged.usable();
         // What each peer's work keeps on disk and its last cleanup (#1614).
         let housekeeping = self.agent.peer_housekeeping();
         // The tools each peer's models' shell needs, as its sandbox starts them (#4895).
@@ -1712,6 +1713,8 @@ impl Shared {
                 });
                 // The providers whose sign-in failed there (#4476).
                 peer["sign_in_warnings"] = json!(peers::sign_in_warnings(p));
+                // Whether it can review what it offers to, or the step that is missing (#4770).
+                peer["review_offers"] = json!(peers::review_offers(&judged, &p.id));
                 // The tools its models' shell needs, a line each: whether it is OK, its version,
                 // whether Proofkin brought it with its size, is bringing it or couldn't, why it
                 // is missing and what helps (#4895). None from older agents, and only PowerShell 7
@@ -3388,6 +3391,10 @@ async fn start_inner(
             "/api/repos/{name}/release-auto",
             get(repo_settings::release_auto).put(repo_settings::change_release_auto),
         )
+        .route(
+            "/api/repos/{name}/merge-after-review",
+            get(repo_settings::merge_after_review).put(repo_settings::change_merge_after_review),
+        )
         .route("/api/repos/{name}/release", get(release_flow::get))
         .route("/api/repos/{name}/release/pause", post(release_flow::pause))
         .route(
@@ -4981,6 +4988,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 

@@ -1,9 +1,9 @@
 //! PR review maintenance against fake gh and a real local git remote.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write as _;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,6 +20,7 @@ use proofkin::audit::{AuditLog, AuditRecord, MergeHoldEvent, OwnerMergeEvent};
 use proofkin::device::Management;
 use proofkin::evidence::{CheckResult, Evidence, EvidenceKind};
 use proofkin::fix_main;
+use proofkin::gh_auth::GhCli;
 use proofkin::github::{ActionsStatus, CiNotStarted, GithubCredentials, JobRerun, Repo, RepoStore};
 use proofkin::llm::ActivityReporter;
 use proofkin::owner_keeps::{DelegateKept, KeepsChange, MergeKept};
@@ -39,7 +40,8 @@ use proofkin::pulls::approvals::{
 };
 use proofkin::pulls::peer_approve::{ApproveMode, ApprovePolicy, PeerApprovalState};
 use proofkin::pulls::peer_review::{
-    PeerReviewState, PeerReviewer, ResolvedOffer, ReviewAnswer, ReviewAsk, ReviewHub, ReviewOutcome,
+    PeerReviewLine, PeerReviewState, PeerReviewer, ProfileReviewer, ResolvedOffer, ReviewAnswer,
+    ReviewAsk, ReviewHub, ReviewOutcome,
 };
 use proofkin::pulls::retry::PullRef;
 use proofkin::pulls::{
@@ -52,8 +54,8 @@ use proofkin::repo_access::{
     Check as RepoCheck, Checks, Own, Permissions, RepoAccess, RepoPermission,
 };
 use proofkin::repo_account::{Connected, RepoAccount, RepoAccounts, RepoRef};
-use proofkin::repo_lessons::{Cited, Kind, Lesson, MAX_LESSON, Thread, line_of};
-use proofkin::repo_settings::{RepoKeeps, change_keeps};
+use proofkin::repo_lessons::{By, Cited, Kind, Lesson, MAX_LESSON, Thread, line_of};
+use proofkin::repo_settings::{MergeAfterReviewChange, RepoKeeps, change_keeps};
 use proofkin::runs::{self, RunRecord};
 use proofkin::trust::{GithubAccount, ProvenGithub};
 use proofkin::ui::{self, UiInfo};
@@ -530,6 +532,7 @@ impl Executor for Reviewer {
                 Mode::Replies if ids.iter().any(|id| id == "breaks") => "broken",
                 Mode::FailingCheck => "broken",
                 Mode::Markers => "<<<<<<< HEAD",
+                Mode::Replies if data.contains("Not fixed yet") => "valid work, now complete",
                 Mode::Replies if ids.iter().any(|id| id == "second") => "valid second review",
                 Mode::Replies if ids.iter().any(|id| id == "third") => "valid third review",
                 Mode::HonorRedo => "valid accepted review change",
@@ -1925,6 +1928,10 @@ if "%~1"=="auth" (
     echo boss-token
   ) else if "%~4"=="boss-corp" (
     echo corp-token
+  ) else if "%~4"=="writer" (
+    echo writer-token
+  ) else if "%~4"=="Worker" (
+    echo authors-token
   ) else if "%~4"=="signed-out" (
     echo no oauth token found 1>&2
     exit /b 1
@@ -1947,6 +1954,8 @@ if [ "$1" = auth ]; then
   case "$4" in
     boss) echo boss-token ;;
     boss-corp) echo corp-token ;;
+    writer) echo writer-token ;;
+    Worker) echo authors-token ;;
     signed-out) echo no oauth token found >&2; exit 1 ;;
     *) if [ -f '{token}' ]; then cat '{token}'; else echo fake-token; fi ;;
   esac
@@ -2429,6 +2438,7 @@ impl Fixture {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 
@@ -2520,6 +2530,7 @@ fn no_claims_runs_report_passing_merged_pr_checks_or_warn() {
                         pull: None,
                         built_on: None,
                         repo: None,
+                        handed_on_by: Vec::new(),
                     },
                 )]);
                 let mut earlier = RunRecord::new(
@@ -5944,11 +5955,18 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 f.calls("BossUpdateBranch").is_empty(),
                 "its agent merged main in"
             );
-            // Its round is told as an update the merge queue asked for, not a conflict (#2805).
+            // Its round is told as an update the merge queue asked for, not a conflict (#2805),
+            // and as one that pushed only the merge (#4770).
+            let merged = proofkin::retro::OnlyMerged {
+                from: f.signed.clone(),
+                to: head.clone(),
+            };
             wait_for("the update round's report", || {
                 run.updates.lock().unwrap().iter().any(|p| {
                     p.pull_round.as_ref().is_some_and(|round| {
-                        round.kind == proofkin::retro::RoundKind::Update && round.pushed
+                        round.kind == proofkin::retro::RoundKind::Update
+                            && round.pushed
+                            && round.only_merged.as_deref() == Some(&merged)
                     })
                 })
             })
@@ -7375,6 +7393,7 @@ fn the_owners_resume_keeps_a_merge_hold_until_released_from_the_new_runs_card() 
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             )]);
             let mut earlier = RunRecord::new(
@@ -7549,6 +7568,7 @@ fn a_hold_released_in_a_resumed_run_stays_released_when_it_is_resumed_again() {
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             )]);
             let mut earlier = RunRecord::new(
@@ -29738,6 +29758,8 @@ struct CorpPulls {
     /// The step's branch and the commit it opened #7 at.
     tip: Mutex<(String, String)>,
     closed: AtomicBool,
+    /// The account that opened #7; unset: `worker`.
+    author: OnceLock<String>,
 }
 
 #[async_trait]
@@ -29815,10 +29837,11 @@ impl PullRequests for CorpPulls {
     }
 
     async fn approval_reviews(&self, _share: &str, _number: u64) -> Result<PullReviews> {
+        let author = self.author.get().map_or("worker", String::as_str);
         Ok(PullReviews {
             decision: Some("REVIEW_REQUIRED".into()),
-            author: Some("worker".into()),
-            viewer: Some("worker".into()),
+            author: Some(author.into()),
+            viewer: Some(author.into()),
             ..PullReviews::default()
         })
     }
@@ -29836,6 +29859,24 @@ impl PullRequests for CorpPulls {
 #[derive(Default)]
 struct CorpReviewer {
     asks: Mutex<Vec<ReviewAsk>>,
+    /// What posts them, as her agent does; none: she only answers.
+    posts: Option<ProfileReviewer>,
+}
+
+/// A model whose review of any pull request requests changes, with a finding.
+struct RequestsChanges;
+
+#[async_trait]
+impl Executor for RequestsChanges {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _task: &LlmTask, _ctx: &TaskContext) -> Result<Ran> {
+        let review = json!({"event": "request_changes", "body": "The text is wrong.",
+            "findings": [{"path": "README.md", "line": 1, "body": "Say what it does."}]});
+        Ok(Ran::new(review.to_string(), Some("fake-model".into())))
+    }
 }
 
 /// #7 on [`CORP`] as ada's account reads it, for the first of her approval's conditions; her
@@ -29867,8 +29908,11 @@ impl PeerReviewer for CorpReviewer {
         Some((CORP.into(), "ada-corp".into()))
     }
 
-    async fn review(&self, _offer: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {
+    async fn review(&self, offer: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {
         self.asks.lock().unwrap().push(ask.clone());
+        if let Some(posts) = &self.posts {
+            return posts.review(offer, ask).await;
+        }
         ReviewAnswer {
             outcome: ReviewOutcome::Commented,
             ..ReviewAnswer::default()
@@ -29923,6 +29967,22 @@ impl AccountLookup for CorpAccounts {
     }
 }
 
+/// How the boss knows ada's account on [`CORP`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Known {
+    /// It checks no peer's account.
+    Unchecked,
+    /// As in production, it checks them, and she proves hers, which it can check only with an
+    /// account there.
+    Proven,
+    /// It checks them, and she has no signing key to prove hers with.
+    Unproven,
+    /// She has none either, but is the owner's own, with an account the owner listed (#4770).
+    Own,
+    /// As [`Known::Own`], on a machine that isn't company-managed.
+    Personal,
+}
+
 /// A plan whose step opened acme/app#7 on [`CORP`], for a boss signed in to github.com, with
 /// peer ada there, who reviews acme/app's pull requests for the boss and approves them by
 /// asking her owner.
@@ -29938,25 +29998,30 @@ impl CorpPlan {
     /// `connected`: the boss connected the repository on [`CORP`] with its account there.
     /// `pulls`: the pull requests the boss's fake gh knows, by host.
     async fn start(gh: &Path, connected: bool, pulls: Value) -> Self {
-        Self::start_with(gh, connected.then_some("boss-corp"), false, pulls).await
+        let connected = connected.then_some("boss-corp");
+        Self::start_with(gh, connected, Known::Unchecked, pulls).await
     }
 
-    /// [`CorpPlan::start`], the repository connected with the account `connected`; `checked`: as
-    /// in production, the boss checks peers' accounts, so it asks ada only once she proved hers
-    /// on [`CORP`], which the boss can check only with an account there.
-    async fn start_with(gh: &Path, connected: Option<&str>, checked: bool, pulls: Value) -> Self {
+    /// [`CorpPlan::start`], the repository connected with the account `connected`, and ada's
+    /// account `known`. With [`Known::Own`], that account opened #7 too, and her agent posts
+    /// her reviews.
+    async fn start_with(gh: &Path, connected: Option<&str>, known: Known, pulls: Value) -> Self {
         // Work repositories, as each one on GitHub Enterprise is, stay on managed machines.
-        let managed = || proofkin::device::Facts {
+        let machine = |management| proofkin::device::Facts {
             device: Some(proofkin::device::DeviceFact {
-                management: Management::Managed,
+                management,
                 source: proofkin::device::Source::Found,
             }),
             devbox: None,
         };
+        let adas = match known {
+            Known::Personal => Management::Personal,
+            _ => Management::Managed,
+        };
         let corp = Arc::new(CorpPulls::default());
         let mut f = Fixture::with_worker(gh, env!("CARGO_PKG_VERSION"), |worker, _| {
             worker.pulls = Some(corp.clone());
-            worker.device = managed();
+            worker.device = machine(Management::Managed);
         })
         .await;
         f.state["peerPulls"] = pulls;
@@ -29998,7 +30063,15 @@ impl CorpPlan {
         allowed.name = "ada".into();
         config.trust.allow(allowed);
         let signing = SecretKey::generate();
-        if checked {
+        if matches!(known, Known::Own | Known::Personal) {
+            corp.author.set("ada-corp".into()).unwrap();
+            config.own.peers.push(ada_key.public());
+            let account = GithubAccount::new(CORP, "ada-corp").unwrap();
+            config.trust.own_accounts.push(account);
+            // As in production, it reads there which repositories are work ones.
+            config.key_profile = Some(profile.clone());
+        }
+        if known != Known::Unchecked {
             config.accounts = Some(AccountChecks {
                 lookup: Some(Arc::new(CorpAccounts {
                     boss: GithubLookup::new(profile.clone()),
@@ -30009,15 +30082,30 @@ impl CorpPlan {
         }
         f.rebind_boss_config(config).await;
 
-        let reviewer = Arc::new(CorpReviewer::default());
+        let posts = (known == Known::Own).then(|| {
+            let root = f.profile.dir.parent().unwrap();
+            let mut ada = Profile::open_in(root, "ada").unwrap();
+            ada.config.github = Some(GithubAuth::Gh {
+                user: "ada-corp".into(),
+                host: CORP.into(),
+            });
+            ada.save().unwrap();
+            ProfileReviewer::new(ada, Some(Arc::new(RequestsChanges)))
+        });
+        let reviewer = Arc::new(CorpReviewer {
+            posts,
+            ..CorpReviewer::default()
+        });
         let mut config = AgentConfig::new("ada", ada_key);
         config.network = Network::Local;
-        config.device = managed();
+        config.device = machine(adas);
         config.reviewer = Some(reviewer.clone());
-        config.accounts = Some(AccountChecks {
-            prover: Some(Arc::new(CorpProver(signing))),
-            ..AccountChecks::default()
-        });
+        if matches!(known, Known::Unchecked | Known::Proven) {
+            config.accounts = Some(AccountChecks {
+                prover: Some(Arc::new(CorpProver(signing))),
+                ..AccountChecks::default()
+            });
+        }
         let boss = ["boss".to_owned()];
         config
             .shares
@@ -30037,18 +30125,26 @@ impl CorpPlan {
         let (ada, _) = Box::pin(Agent::bind(config)).await.unwrap();
         f.boss.connect(ada.addr()).await.unwrap();
         wait_for("the boss to learn what ada reviews and approves", || {
-            let peers = if checked && connected.is_none() {
+            let unusable = matches!(known, Known::Unproven | Known::Personal)
+                || known == Known::Proven && connected.is_none();
+            let peers = if unusable {
                 f.boss.review_offers()
             } else {
                 f.boss.review_peers()
             };
+            // One the boss knows only from its owner's records approves nothing.
+            let approves = if known == Known::Own {
+                ApproveMode::Off
+            } else {
+                ApproveMode::Ask
+            };
             let offers = peers.iter().any(|(id, _, infos)| {
                 *id == ada.id()
                     && infos.iter().any(|info| {
-                        info.covers(CORP, "acme/app") && info.approve_mode() == ApproveMode::Ask
+                        info.covers(CORP, "acme/app") && info.approve_mode() == approves
                     })
             });
-            offers && f.boss.trusted().management_of("ada") == Management::Managed
+            offers && f.boss.trusted().management_of("ada") == adas
         })
         .await;
 
@@ -30131,6 +30227,33 @@ impl CorpPlan {
         assert_eq!(self.approval_asked(), None);
     }
 
+    /// The step's last update whose line for ada's review is in one of `states`, and that line.
+    async fn reviewed_as(&self, states: &[PeerReviewState]) -> (Progress, PeerReviewLine) {
+        let shown = || {
+            let updates = self.run.updates.lock().unwrap();
+            let last = updates.last()?;
+            let mut lines = last.peer_reviews.iter();
+            let line = lines.find(|line| line.peer == "ada" && states.contains(&line.state))?;
+            Some((last.clone(), line.clone()))
+        };
+        wait_for("the card to say how ada's review stands", || {
+            shown().is_some_and(|(update, _)| update.approvals.is_some())
+                || self.run.task.is_finished()
+        })
+        .await;
+        shown().expect("the step ended without its card saying how ada's review stands")
+    }
+
+    /// The calls the boss and ada made to have her review #7 on GitHub, or for her review.
+    fn calls_to(&self, endpoint: &str) -> Vec<Value> {
+        let op = format!("POST repos/acme/app/pulls/7/{endpoint}");
+        let calls = all_calls(&self.f).into_iter();
+        calls
+            .filter(|call| call["op"] == op)
+            .map(|call| call["variables"].clone())
+            .collect()
+    }
+
     /// The pull request ada's owner is asked to approve, if any.
     fn approval_asked(&self) -> Option<String> {
         self.ada
@@ -30181,7 +30304,7 @@ fn a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_a
         "a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_account",
         async |gh| {
             let pulls = json!({ CORP: corp_pull() });
-            let plan = CorpPlan::start_with(gh, Some("boss-corp"), true, pulls).await;
+            let plan = CorpPlan::start_with(gh, Some("boss-corp"), Known::Proven, pulls).await;
             plan.asked_on_corp().await;
             let root = plan.f.profile.dir.parent().unwrap();
             let lookup = GithubLookup::new(Profile::open_in(root, "boss").unwrap());
@@ -30233,7 +30356,7 @@ fn without_an_account_there_the_card_names_a_peer_the_boss_couldnt_check() {
         "without_an_account_there_the_card_names_a_peer_the_boss_couldnt_check",
         async |gh| {
             let pulls = json!({ CORP: corp_pull(), "github.com": public_pull() });
-            let plan = CorpPlan::start_with(gh, None, true, pulls).await;
+            let plan = CorpPlan::start_with(gh, None, Known::Proven, pulls).await;
             plan.asked_no_one("the boss isn't signed in to GitHub on corp.ghe.com")
                 .await;
             assert!(plan.f.boss.review_peers().is_empty());
@@ -30250,7 +30373,7 @@ fn when_gh_signed_out_the_connected_account_the_card_says_so() {
         "when_gh_signed_out_the_connected_account_the_card_says_so",
         async |gh| {
             let pulls = json!({ CORP: corp_pull(), "github.com": public_pull() });
-            let plan = CorpPlan::start_with(gh, Some("signed-out"), false, pulls).await;
+            let plan = CorpPlan::start_with(gh, Some("signed-out"), Known::Unchecked, pulls).await;
             plan.asked_no_one(
                 "the boss can't use its GitHub account on corp.ghe.com: no GitHub CLI token for \
                  signed-out on corp.ghe.com (no oauth token found); sign that account in with: \
@@ -30258,6 +30381,1108 @@ fn when_gh_signed_out_the_connected_account_the_card_says_so() {
             )
             .await;
             plan.end().await;
+        },
+    );
+}
+
+/// Issue #4770: the owner's own worker with the owner's account, which has no signing key, is
+/// asked to review a pull request that account opened. It comments, its agent named in the
+/// review, GitHub gets no review request for the author, and nothing takes the review for an
+/// approval.
+#[test]
+fn an_own_worker_with_the_authors_account_reviews_by_comments_and_approves_nothing() {
+    with_fake_gh(
+        "an_own_worker_with_the_authors_account_reviews_by_comments_and_approves_nothing",
+        async |gh| {
+            let mut pull = corp_pull();
+            pull["author"] = json!("ada-corp");
+            pull["authorToken"] = json!("fake-token");
+            let pulls = json!({ CORP: pull });
+            let plan = CorpPlan::start_with(gh, Some("boss-corp"), Known::Own, pulls).await;
+            let ended = [PeerReviewState::ChangesRequested, PeerReviewState::Failed];
+            let (update, line) = plan.reviewed_as(&ended).await;
+            assert_eq!(line.state, PeerReviewState::ChangesRequested, "{line:?}");
+            let review = format!("{CORP_PULL}#pullrequestreview-31");
+            assert_eq!(line.url.as_deref(), Some(review.as_str()));
+            assert_eq!(line.findings, 1);
+
+            let asks = plan.reviewer.asks.lock().unwrap().clone();
+            assert_eq!(asks.len(), 1, "{asks:?}");
+            assert_eq!(asks[0].head.as_deref(), Some(CORP_HEAD));
+            let posted = plan.calls_to("reviews");
+            assert_eq!(posted.len(), 1, "{posted:?}");
+            assert_eq!(posted[0]["event"], "COMMENT");
+            assert_eq!(posted[0]["comments"][0]["path"], "README.md");
+            let body = posted[0]["body"].as_str().unwrap();
+            assert!(body.starts_with("**Changes requested.**"), "{body}");
+            let by = "Reviewed by the Proofkin agent `ada`, which uses the pull request author's \
+                      account.";
+            assert_eq!(body.lines().last(), Some(by));
+
+            assert_eq!(plan.calls_to("requested_reviewers"), Vec::<Value>::new());
+            assert_eq!(plan.approval_asked(), None);
+            let approvals = update.approvals.unwrap();
+            assert_eq!(approvals.approved, Vec::<String>::new());
+            assert!(!approvals.ready);
+            let approved = |update: &Progress| {
+                let mut lines = update.peer_approvals.iter();
+                lines.any(|line| line.state == PeerApprovalState::Approved)
+            };
+            assert!(!plan.run.updates.lock().unwrap().iter().any(approved));
+            assert!(!plan.run.task.is_finished(), "the step went on unapproved");
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4770: another person's peer that proved no account isn't asked, on GitHub or itself,
+/// and the step's card names her with why and what to do.
+#[test]
+fn another_persons_peer_with_no_proven_account_isnt_asked_and_the_card_says_why() {
+    with_fake_gh(
+        "another_persons_peer_with_no_proven_account_isnt_asked_and_the_card_says_why",
+        async |gh| {
+            let pulls = json!({ CORP: corp_pull() });
+            let plan = CorpPlan::start_with(gh, Some("boss-corp"), Known::Unproven, pulls).await;
+            let any = [
+                PeerReviewState::Skipped,
+                PeerReviewState::Reviewing,
+                PeerReviewState::Commented,
+            ];
+            let (_, line) = plan.reviewed_as(&any).await;
+            assert_eq!(line.state, PeerReviewState::Skipped, "{line:?}");
+            assert_eq!(
+                line.error.as_deref(),
+                Some(
+                    "ada hasn't proven it signs in to GitHub as corp.ghe.com/ada-corp; on ada's \
+                     machine, run for its profile: proofkin github signing-key --add; then here: \
+                     proofkin peers verify ada"
+                )
+            );
+            assert!(plan.reviewer.asks.lock().unwrap().is_empty());
+            assert_eq!(plan.calls_to("requested_reviewers"), Vec::<Value>::new());
+            assert_eq!(plan.approval_asked(), None);
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4770: ada is the owner's own, but her machine isn't company-managed, so she isn't asked
+/// about a work repository's pull request. The step's card says so with the step that is missing,
+/// in the same words as her card in Peers and the plan check.
+#[test]
+fn the_card_says_what_to_do_when_a_peers_machine_keeps_a_work_repository_off() {
+    with_fake_gh(
+        "the_card_says_what_to_do_when_a_peers_machine_keeps_a_work_repository_off",
+        async |gh| {
+            let pulls = json!({ CORP: corp_pull() });
+            let plan = CorpPlan::start_with(gh, Some("boss-corp"), Known::Personal, pulls).await;
+            let any = [
+                PeerReviewState::Skipped,
+                PeerReviewState::Reviewing,
+                PeerReviewState::Commented,
+            ];
+            let (_, line) = plan.reviewed_as(&any).await;
+            assert_eq!(line.state, PeerReviewState::Skipped, "{line:?}");
+            let judged = plan.f.boss.can_review(&plan.ada.id(), CORP, "acme/app");
+            let cant = judged.unwrap_err();
+            assert!(cant.step.contains("proofkin agent device managed"));
+            assert_eq!(line.error, Some(cant.sentence()));
+            assert!(plan.reviewer.asks.lock().unwrap().is_empty());
+            assert_eq!(plan.calls_to("requested_reviewers"), Vec::<Value>::new());
+            plan.end().await;
+        },
+    );
+}
+
+/// Reviews with the account that opened the pull request, github.com's `worker`.
+struct AuthorsReviewer;
+
+#[async_trait]
+impl PeerReviewer for AuthorsReviewer {
+    fn account(&self) -> Option<(String, String)> {
+        Some(("github.com".into(), "worker".into()))
+    }
+
+    async fn review(&self, _offer: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {
+        ReviewAnswer {
+            outcome: ReviewOutcome::Commented,
+            url: Some(format!("{}#pullrequestreview-31", ask.url)),
+            ..ReviewAnswer::default()
+        }
+    }
+
+    fn hub(&self, _host: &str) -> Result<Arc<dyn ReviewHub>> {
+        bail!("ada approves nothing")
+    }
+}
+
+/// Issue #4770: the step's worker acts on the comments of a review that a peer posted with the
+/// pull request author's account, which is its own, because the boss recorded that review: they
+/// look like its own reply, as does a copy in a review the boss has no record of, which it
+/// leaves alone (its model panics on that thread).
+#[test]
+fn the_bosss_record_of_a_review_tells_its_threads_from_the_workers_own_replies() {
+    with_fake_gh(
+        "the_bosss_record_of_a_review_tells_its_threads_from_the_workers_own_replies",
+        async |gh| {
+            let of_review = |id: &str, review: u64| {
+                let mut of = thread(id, "worker", "User");
+                let url = format!("https://github.com/acme/app/pull/7#pullrequestreview-{review}");
+                of["comments"][0]["pullRequestReview"] = json!({ "url": url });
+                of["comments"][0]["body"] = json!(format!("Say what it does.\n\n{REPLY_MARKER}"));
+                of
+            };
+            let threads = vec![of_review("fix", 31), of_review("copied", 32)];
+            let mut f = Fixture::new(gh, Mode::Replies, threads).await;
+            let mut profile = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+            profile.config.github = Some(GithubAuth::Gh {
+                user: "boss".into(),
+                host: "github.com".into(),
+            });
+            profile.config.plan_merge = PlanMerge::Owner;
+            profile.save().unwrap();
+
+            let ada_key = SecretKey::generate();
+            let old = f.boss.id();
+            f.boss.shutdown().await;
+            wait_for("the worker sees the old boss gone", || {
+                f.worker.peers().iter().all(|peer| peer.id != old)
+            })
+            .await;
+            let mut config = boss_config(f.boss_key.clone(), f.worker.id(), None);
+            let mut allowed = config.trust.get(&f.worker.id()).unwrap().clone();
+            allowed.id = ada_key.public();
+            allowed.name = "ada".into();
+            config.trust.allow(allowed);
+            f.rebind_boss_config(config).await;
+            let mut config = AgentConfig::new("ada", ada_key);
+            config.network = Network::Local;
+            config.reviewer = Some(Arc::new(AuthorsReviewer));
+            let boss = ["boss".to_owned()];
+            config
+                .shares
+                .set_reviews("acme/app", true, &boss, None, None)
+                .unwrap();
+            config
+                .trust
+                .allow(f.worker.trusted().get(&f.boss.id()).unwrap().clone());
+            let (ada, _) = Box::pin(Agent::bind(config)).await.unwrap();
+            f.boss.connect(ada.addr()).await.unwrap();
+            wait_for("the boss to learn what ada reviews", || {
+                let mut peers = f.boss.review_peers().into_iter();
+                peers.any(|(id, ..)| id == ada.id())
+            })
+            .await;
+
+            let ctx = RunContext {
+                owner_profile: Some(profile),
+                run_id: Some("tells-the-worker".into()),
+                ..RunContext::default()
+            };
+            let run = f.run_merge_plan(
+                &[
+                    "track: off",
+                    "impl @worker:app Signed work",
+                    "ship after impl pr @worker:app update=off ci=off Ship it",
+                ],
+                ctx,
+            );
+            wait_for("the round on the recorded review", || {
+                !f.summaries().is_empty() || run.task.is_finished()
+            })
+            .await;
+            f.wait_polls(3).await;
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            assert_eq!(replies[0]["id"], "fix");
+            let body = replies[0]["body"].as_str().unwrap();
+            assert!(body.starts_with("Fixed in"), "{body}");
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert_ne!(f.head(), f.signed);
+
+            f.state["state"] = json!("MERGED");
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
+            ada.shutdown().await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Ada's model: gives each review it is asked for the next of its answers.
+struct AdasModel {
+    answers: Mutex<VecDeque<Value>>,
+    prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Executor for AdasModel {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, task: &LlmTask, _ctx: &TaskContext) -> Result<Ran> {
+        self.prompts.lock().unwrap().push(task.prompt.clone());
+        let Some(answer) = self.answers.lock().unwrap().pop_front() else {
+            bail!("ada's model was asked for one review too many");
+        };
+        Ok(Ran::new(answer.to_string(), Some("fake-model".into())))
+    }
+}
+
+/// Reviews as ada's agent does, with her profile's account, and keeps what she was asked. Each
+/// review takes one of `may_review`'s permits before it starts.
+struct AdasReviewer {
+    posts: ProfileReviewer,
+    asks: Mutex<Vec<ReviewAsk>>,
+    may_review: Semaphore,
+}
+
+#[async_trait]
+impl PeerReviewer for AdasReviewer {
+    fn account(&self) -> Option<(String, String)> {
+        self.posts.account()
+    }
+
+    async fn review(&self, offer: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {
+        self.asks.lock().unwrap().push(ask.clone());
+        self.may_review.acquire().await.unwrap().forget();
+        self.posts.review(offer, ask).await
+    }
+
+    fn hub(&self, host: &str) -> Result<Arc<dyn ReviewHub>> {
+        self.posts.hub(host)
+    }
+}
+
+/// A plan whose step opened acme/app#7, which peer ada reviews and whose worker answers the
+/// comments (#4770). What she comments shows on GitHub once [`FixPlan::show_findings`] says so,
+/// when the worker knows by the boss that she checks the fixes.
+struct FixPlan {
+    f: Fixture,
+    profile: Profile,
+    ada_key: SecretKey,
+    ada: Option<Agent>,
+    reviewer: Arc<AdasReviewer>,
+    model: Arc<AdasModel>,
+    run: MergePlan,
+}
+
+/// How a [`FixPlan`] whose boss's profile links acme/app merges #7 (#4770).
+struct Merges {
+    by: PlanMerge,
+    queue: PlanMergeQueue,
+    /// The limit in minutes of the setting to merge only after a worker's review, else it is off.
+    after_review: Option<u32>,
+    /// Whether ada is connected from the start.
+    ada: bool,
+}
+
+/// The boss merges on its own, only after ada's review, with the limit a repository starts with.
+const AFTER_REVIEW: Merges = Merges {
+    by: PlanMerge::Auto,
+    queue: PlanMergeQueue::Strict,
+    after_review: Some(60),
+    ada: true,
+};
+
+const MINUTE_MS: u64 = 60_000;
+
+/// Ada's review that finds nothing.
+fn finds_nothing() -> Value {
+    json!({"event": "comment", "body": "Fine.", "findings": []})
+}
+
+/// Ada's first review: changes requested, with one finding.
+fn asks_for_changes() -> Value {
+    json!({"event": "request_changes", "body": "The text is wrong.",
+        "findings": [{"path": "README.md", "line": 1, "body": "Say what it does."}]})
+}
+
+/// Her check of that finding's fix: right, or what is `missing`.
+fn checks_fix(missing: Option<&str>) -> Value {
+    json!({"event": "comment", "body": "Looked at the fix.", "findings": [],
+        "fixes": [{"thread": 1, "fixed": missing.is_none(), "missing": missing.unwrap_or("")}]})
+}
+
+impl FixPlan {
+    /// Ada signs in as `user` and gives `answers`, one for each review.
+    async fn start(gh: &Path, user: &str, answers: Vec<Value>) -> Self {
+        Self::start_with(gh, user, answers, None).await
+    }
+
+    /// The boss merges as `merges` says, and ada starts no review before [`FixPlan::let_review`].
+    async fn start_merging(gh: &Path, merges: Merges, answers: Vec<Value>) -> Self {
+        Self::start_with(gh, "writer", answers, Some(merges)).await
+    }
+
+    async fn start_with(
+        gh: &Path,
+        user: &str,
+        answers: Vec<Value>,
+        merges: Option<Merges>,
+    ) -> Self {
+        let mut f = Fixture::new(gh, Mode::Replies, Vec::new()).await;
+        f.state["hideReviews"] = json!(true);
+        if merges.is_some() {
+            f.state["mergeStateStatus"] = json!("CLEAN");
+        }
+        f.save();
+        let root = f.profile.dir.parent().unwrap().to_owned();
+        let signed_in = |name: &str, user: &str| {
+            let mut profile = Profile::open_in(&root, name).unwrap();
+            profile.config.github = Some(GithubAuth::Gh {
+                user: user.into(),
+                host: "github.com".into(),
+            });
+            profile.config.plan_merge = PlanMerge::Owner;
+            profile.save().unwrap();
+            profile
+        };
+        let mut profile = signed_in("boss", "boss");
+        if let Some(merges) = &merges {
+            profile.config.plan_merge = merges.by;
+            profile.config.plan_merge_queue = merges.queue;
+            profile.save().unwrap();
+            link_app(&f, &profile, merges.after_review);
+        }
+        let model = Arc::new(AdasModel {
+            answers: Mutex::new(answers.into()),
+            prompts: Mutex::default(),
+        });
+        let reviewer = Arc::new(AdasReviewer {
+            // Her machine's own gh: the worker's could answer her with its token.
+            posts: ProfileReviewer::new(signed_in("ada", user), Some(model.clone()))
+                .with_gh(GhCli::new().with_locks(gh.join("ada-gh-locks"))),
+            asks: Mutex::default(),
+            may_review: Semaphore::new(if merges.is_some() { 0 } else { 100 }),
+        });
+
+        let ada_key = SecretKey::generate();
+        let old = f.boss.id();
+        f.boss.shutdown().await;
+        wait_for("the worker sees the old boss gone", || {
+            f.worker.peers().iter().all(|peer| peer.id != old)
+        })
+        .await;
+        let mut config = boss_config(f.boss_key.clone(), f.worker.id(), None);
+        let mut allowed = config.trust.get(&f.worker.id()).unwrap().clone();
+        allowed.id = ada_key.public();
+        allowed.name = "ada".into();
+        config.trust.allow(allowed);
+        f.rebind_boss_config(config).await;
+        let ada = match merges.is_none_or(|merges| merges.ada) {
+            true => Some(Self::join(&f, &ada_key, &reviewer).await),
+            false => None,
+        };
+        let run = Self::run(&f, &profile);
+        Self {
+            f,
+            profile,
+            ada_key,
+            ada,
+            reviewer,
+            model,
+            run,
+        }
+    }
+
+    /// Starts ada's agent and connects it to the boss.
+    async fn join(f: &Fixture, key: &SecretKey, reviewer: &Arc<AdasReviewer>) -> Agent {
+        let mut config = AgentConfig::new("ada", key.clone());
+        config.network = Network::Local;
+        config.reviewer = Some(reviewer.clone());
+        let boss = ["boss".to_owned()];
+        config
+            .shares
+            .set_reviews("acme/app", true, &boss, None, None)
+            .unwrap();
+        config
+            .trust
+            .allow(f.worker.trusted().get(&f.boss.id()).unwrap().clone());
+        let (ada, _) = Box::pin(Agent::bind(config)).await.unwrap();
+        f.boss.connect(ada.addr()).await.unwrap();
+        wait_for("the boss to learn what ada reviews", || {
+            let mut peers = f.boss.review_peers().into_iter();
+            peers.any(|(id, ..)| id == ada.id())
+        })
+        .await;
+        ada
+    }
+
+    fn run(f: &Fixture, profile: &Profile) -> MergePlan {
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            run_id: Some("checks-fixes".into()),
+            ..RunContext::default()
+        };
+        f.run_merge_plan(
+            &[
+                "track: off",
+                "impl @worker:app Signed work",
+                "ship after impl pr @worker:app update=off ci=off Ship it",
+            ],
+            ctx,
+        )
+    }
+
+    /// Ada's line on the step's card now.
+    fn line(&self) -> Option<PeerReviewLine> {
+        let updates = self.run.updates.lock().unwrap();
+        let mut lines = updates.last()?.peer_reviews.iter();
+        lines.find(|line| line.peer == "ada").cloned()
+    }
+
+    /// Waits until the card says that ada posted her review of round `round`.
+    async fn reviewed(&self, round: u32) {
+        let running = [PeerReviewState::Reviewing, PeerReviewState::Away];
+        let ended = || {
+            self.line()
+                .filter(|line| line.round == round && !running.contains(&line.state))
+        };
+        wait_for("the card to say how ada's review ended", || {
+            ended().is_some() || self.run.task.is_finished()
+        })
+        .await;
+        let line = ended().expect("the step ended without ada's review");
+        assert!(line.url.is_some() && line.error.is_none(), "{line:?}");
+    }
+
+    async fn join_ada(&mut self) {
+        self.ada = Some(Self::join(&self.f, &self.ada_key, &self.reviewer).await);
+    }
+
+    fn show_findings(&mut self) {
+        self.f.state["hideReviews"] = json!(false);
+        self.f.save();
+    }
+
+    /// The head ada was told she had reviewed and the one to review, for each ask.
+    fn asked_heads(&self) -> Vec<(Option<String>, String)> {
+        let asks = self.reviewer.asks.lock().unwrap();
+        asks.iter()
+            .map(|ask| (ask.since.clone(), ask.head.clone().unwrap()))
+            .collect()
+    }
+
+    /// The bodies of the replies `op` posted, all of them in the thread ada opened.
+    fn replies(&self, op: &str) -> Vec<String> {
+        let replies = self.f.calls(op).into_iter();
+        replies
+            .map(|reply| {
+                assert_eq!(reply["id"], "fix", "{reply}");
+                reply["body"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// Ada resolved her thread once, as `login`, and the worker resolved none.
+    fn ada_resolved_it(&self, login: &str) {
+        assert_eq!(
+            self.f.calls("ReviewerResolveReviewThread"),
+            [json!({"id": "fix", "login": login})]
+        );
+        assert_eq!(self.f.calls("ResolveReviewThread"), Vec::<Value>::new());
+    }
+
+    async fn end(mut self) {
+        self.f.state["state"] = json!("MERGED");
+        self.f.save();
+        self.done().await;
+    }
+
+    async fn done(self) -> String {
+        let output = match self.run.finish().await {
+            StepState::Done { output, .. } => output,
+            other => panic!("{other:?}"),
+        };
+        self.reviewer.may_review.add_permits(100);
+        if let Some(ada) = self.ada {
+            ada.shutdown().await;
+        }
+        self.f.shutdown().await;
+        output
+    }
+
+    fn let_review(&self) {
+        self.reviewer.may_review.add_permits(1);
+    }
+
+    /// The step's card now.
+    fn card(&self) -> Progress {
+        self.run.updates.lock().unwrap().last().unwrap().clone()
+    }
+
+    /// How `head` waits for a worker's review, as the boss's profile keeps it.
+    fn wait_of(&self, head: &str) -> Option<Value> {
+        let path = self.profile.dir.join("peer-reviews.json");
+        if !path.exists() {
+            return None;
+        }
+        let saved: Value = serde_json::from_str(&read_shared(&path)).unwrap();
+        let mut waits = saved["waits"].as_array()?.iter();
+        waits.find(|wait| wait["head"] == head).cloned()
+    }
+
+    /// Waits until ada took the request to review `head`, and gives that head's wait.
+    async fn taken(&self, head: &str) -> Value {
+        let taken = || self.wait_of(head).filter(|wait| wait["taken"].is_object());
+        wait_for("ada to take the request", || taken().is_some()).await;
+        self.run.says("60 minutes after ada took it").await;
+        taken().unwrap()
+    }
+
+    /// Makes `head`'s wait `minutes` older: when the boss asked, or with `taken` when ada took
+    /// the request.
+    fn age(&self, head: &str, taken: bool, minutes: u64) {
+        let path = self.profile.dir.join("peer-reviews.json");
+        let mut saved: Value = serde_json::from_str(&read_shared(&path)).unwrap();
+        let mut waits = saved["waits"].as_array_mut().unwrap().iter_mut();
+        let wait = waits.find(|wait| wait["head"] == head).unwrap();
+        let at = if taken {
+            &mut wait["taken"]["at_ms"]
+        } else {
+            &mut wait["asked_ms"]
+        };
+        *at = json!(at.as_u64().unwrap() - minutes * MINUTE_MS);
+        replace_shared(&path, &saved.to_string());
+    }
+
+    /// The boss looks at the pull request a few times more and doesn't merge it.
+    async fn stays_unmerged(&self) {
+        self.f.wait_polls(3).await;
+        assert_eq!(self.f.calls("MergeAttempt"), Vec::<Value>::new());
+        assert!(!self.run.task.is_finished(), "the step ended");
+    }
+
+    /// The boss merged the pull request once, at `head`.
+    async fn merges(self, head: &str) {
+        let updates = self.run.updates.clone();
+        wait_for("the boss to merge", || {
+            !self.f.calls("Merged").is_empty() || self.run.task.is_finished()
+        })
+        .await;
+        let merged = [json!({ "head": head })];
+        assert_eq!(self.f.calls("MergeAttempt"), merged);
+        assert_eq!(self.f.calls("Merged"), merged);
+        let output = self.done().await;
+        assert!(output.contains("was merged"), "{output}");
+        let updates = updates.lock().unwrap();
+        assert!(!updates.iter().any(|card| card.merge_left));
+    }
+}
+
+/// Links acme/app in the boss's profile, whose merges wait for a worker's review for
+/// `after_review` minutes, or don't.
+fn link_app(f: &Fixture, profile: &Profile, after_review: Option<u32>) {
+    let path = f.dir.path().join("boss-clone");
+    fs::create_dir_all(&path).unwrap();
+    let repo = Repo {
+        name: "app".into(),
+        slug: "acme/app".into(),
+        host: "github.com".into(),
+        path,
+        branch: "main".into(),
+    };
+    let repos = vec![repo.clone()];
+    RepoStore { repos }.save(&profile.repos_path()).unwrap();
+    let Some(minutes) = after_review else {
+        return;
+    };
+    let by = By {
+        name: "owner".into(),
+        id: f.boss.id().to_string(),
+    };
+    // The default limit isn't given, so that a test of it covers the default.
+    MergeAfterReviewChange {
+        merge_after_peer_review: Some(true),
+        peer_review_limit_minutes: (minutes != 60).then(|| NonZeroU32::new(minutes).unwrap()),
+    }
+    .save(profile, &repo, &by, "the command line")
+    .unwrap();
+}
+
+/// Issue #4770: once a round answered ada's finding and pushed, she is asked to check the fix on
+/// that head and resolves her thread herself, which the round leaves to her. Her check is her
+/// review of that head: a boss that starts again asks her for no other, on GitHub neither.
+#[test]
+fn a_right_fix_is_checked_once_and_resolved_by_the_reviewer_that_asked_for_it() {
+    with_fake_gh(
+        "a_right_fix_is_checked_once_and_resolved_by_the_reviewer_that_asked_for_it",
+        async |gh| {
+            let answers = vec![asks_for_changes(), checks_fix(None)];
+            let mut plan = FixPlan::start(gh, "writer", answers).await;
+            plan.reviewed(0).await;
+            plan.show_findings();
+            plan.reviewed(1).await;
+
+            let (signed, fixed) = (plan.f.signed.clone(), plan.f.head());
+            assert_ne!(fixed, signed);
+            let asked = [
+                (None, signed.clone()),
+                (Some(signed.clone()), fixed.clone()),
+            ];
+            assert_eq!(plan.asked_heads(), asked);
+            let replies = plan.replies("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            assert!(replies[0].starts_with("Fixed in"), "{replies:?}");
+            plan.ada_resolved_it("writer");
+            let prompt = plan.model.prompts.lock().unwrap()[1].clone();
+            assert!(prompt.contains("Say what it does."), "{prompt}");
+            assert!(prompt.contains("Fixed in `"), "{prompt}");
+            let reviews = plan.f.calls("ReviewerReview");
+            let of: Vec<&Value> = reviews.iter().map(|review| &review["commit_id"]).collect();
+            assert_eq!(of, [&json!(signed), &json!(fixed)]);
+
+            plan.run.task.abort();
+            plan.run = FixPlan::run(&plan.f, &plan.profile);
+            plan.reviewed(0).await;
+            plan.f.wait_polls(3).await;
+            assert_eq!(plan.asked_heads(), asked);
+            assert_eq!(plan.f.calls("ReviewerReview").len(), 2);
+            assert_eq!(plan.f.calls("BossRequestReviews").len(), 1);
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4770: when the fix is incomplete, ada says in her thread what is missing, the next
+/// round answers that, and she checks the head it pushes, from the one she checked before.
+#[test]
+fn an_incomplete_fix_gets_a_reply_that_the_next_round_answers() {
+    with_fake_gh(
+        "an_incomplete_fix_gets_a_reply_that_the_next_round_answers",
+        async |gh| {
+            let missing = checks_fix(Some("Name the program too."));
+            let answers = vec![asks_for_changes(), missing, checks_fix(None)];
+            let mut plan = FixPlan::start(gh, "writer", answers).await;
+            plan.reviewed(0).await;
+            plan.show_findings();
+            plan.reviewed(2).await;
+
+            let said = plan.replies("ReviewerReplyToReviewThread");
+            assert_eq!(said, ["Not fixed yet: Name the program too."]);
+            let fixes = plan.replies("ReplyToReviewThread");
+            assert_eq!(fixes.len(), 2, "{fixes:?}");
+            assert!(fixes.iter().all(|fix| fix.starts_with("Fixed in")));
+            let asked = plan.asked_heads();
+            assert_eq!(asked.len(), 3, "{asked:?}");
+            assert_eq!(asked[1].0.as_ref(), Some(&asked[0].1));
+            assert_eq!(asked[2], (Some(asked[1].1.clone()), plan.f.head()));
+            plan.ada_resolved_it("writer");
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4770: a reviewer that signs in with the account that opened the pull request, which is
+/// the worker's too, checks its findings' fixes the same way: its reply isn't taken for the
+/// worker's own, and names its agent.
+#[test]
+fn a_reviewer_with_the_authors_account_checks_the_fixes_of_its_findings() {
+    with_fake_gh(
+        "a_reviewer_with_the_authors_account_checks_the_fixes_of_its_findings",
+        async |gh| {
+            let missing = checks_fix(Some("Name the program too."));
+            let answers = vec![asks_for_changes(), missing, checks_fix(None)];
+            let mut plan = FixPlan::start(gh, "Worker", answers).await;
+            plan.reviewed(0).await;
+            plan.show_findings();
+            plan.reviewed(2).await;
+
+            let said = plan.replies("ReviewerReplyToReviewThread");
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].starts_with("Not fixed yet: Name the program too."));
+            assert!(said[0].contains("the Proofkin agent `ada`"), "{said:?}");
+            assert_eq!(plan.replies("ReplyToReviewThread").len(), 2);
+            assert_eq!(plan.asked_heads().len(), 3);
+            plan.ada_resolved_it("worker");
+            let reviews = plan.f.calls("ReviewerReview");
+            assert_eq!(reviews.len(), 3, "{reviews:?}");
+            assert!(reviews.iter().all(|review| review["event"] == "COMMENT"));
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4770: ada reviews a later head for what changed since the one she reviewed, both of
+/// which the request names. The thread the round answered is a person's: the round resolves it
+/// as before, and ada neither gets it nor touches it.
+#[test]
+fn a_later_head_is_reviewed_for_what_changed_since_the_reviewed_one() {
+    with_fake_gh(
+        "a_later_head_is_reviewed_for_what_changed_since_the_reviewed_one",
+        async |gh| {
+            let fine = json!({"event": "comment", "body": "Fine.", "findings": []});
+            let mut plan = FixPlan::start(gh, "writer", vec![fine.clone(), fine]).await;
+            plan.reviewed(0).await;
+            plan.f.state["threads"] = json!([thread("fix", "maintainer", "User")]);
+            plan.f.save();
+            plan.reviewed(1).await;
+
+            let (signed, later) = (plan.f.signed.clone(), plan.f.head());
+            assert_ne!(later, signed);
+            assert_eq!(
+                plan.asked_heads(),
+                [
+                    (None, signed.clone()),
+                    (Some(signed.clone()), later.clone())
+                ]
+            );
+            let prompts = plan.model.prompts.lock().unwrap().clone();
+            assert!(!prompts[0].contains("-valid signed work"), "{}", prompts[0]);
+            let since = format!("You reviewed it at {signed}, and its head is now {later}.");
+            assert!(prompts[1].contains(&since), "{}", prompts[1]);
+            assert!(prompts[1].contains("-valid signed work\n+valid reviewed work"));
+            assert!(!prompts[1].contains("your review thread"), "{}", prompts[1]);
+            let resolved = plan.f.calls("ResolveReviewThread");
+            assert_eq!(resolved, [json!({"id": "fix"})]);
+            let by_ada = plan.f.calls("ReviewerResolveReviewThread");
+            assert_eq!(by_ada, Vec::<Value>::new());
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4770: while ada is away, her thread stays open and the card says that the step waits
+/// for her check; once she is back she is asked for it.
+#[test]
+fn while_the_reviewer_is_away_its_thread_stays_open_and_the_card_waits_for_it() {
+    with_fake_gh(
+        "while_the_reviewer_is_away_its_thread_stays_open_and_the_card_waits_for_it",
+        async |gh| {
+            let answers = vec![asks_for_changes(), checks_fix(None)];
+            let mut plan = FixPlan::start(gh, "writer", answers).await;
+            plan.reviewed(0).await;
+            let ada = plan.ada.take().unwrap();
+            let id = ada.id();
+            ada.shutdown().await;
+            wait_for("the boss sees ada gone", || {
+                plan.f.boss.peers().iter().all(|peer| peer.id != id)
+            })
+            .await;
+            plan.show_findings();
+            plan.run.says("ada to check the fix on `").await;
+            wait_for("the card to say that ada is away", || {
+                plan.line()
+                    .is_some_and(|line| line.state == PeerReviewState::Away)
+            })
+            .await;
+            plan.f.wait_polls(3).await;
+            assert_eq!(plan.replies("ReplyToReviewThread").len(), 1);
+            assert_eq!(plan.f.calls("ResolveReviewThread"), Vec::<Value>::new());
+            assert_eq!(plan.asked_heads().len(), 1);
+
+            plan.join_ada().await;
+            plan.reviewed(1).await;
+            let asked = plan.asked_heads();
+            assert_eq!(asked.len(), 2, "{asked:?}");
+            assert_eq!(asked[1], (Some(plan.f.signed.clone()), plan.f.head()));
+            plan.ada_resolved_it("writer");
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4770: with the repository's setting on, the boss doesn't merge a ready pull request
+/// before ada reviewed its head, and its card names her. The wait goes on as it was when the
+/// boss starts again, and her review ends it.
+#[test]
+fn a_merge_waits_for_a_workers_review_of_the_head_also_after_a_restart() {
+    with_fake_gh(
+        "a_merge_waits_for_a_workers_review_of_the_head_also_after_a_restart",
+        async |gh| {
+            let answers = vec![finds_nothing()];
+            let mut plan = FixPlan::start_merging(gh, AFTER_REVIEW, answers).await;
+            let signed = plan.f.signed.clone();
+            let taken = plan.taken(&signed).await;
+            assert_eq!(taken["taken"]["peer"], "ada");
+            let waits = "ready but for a review; waiting for ada's review of this head; the boss \
+                         goes on without it 60 minutes after ada took it";
+            plan.run.says(waits).await;
+            plan.stays_unmerged().await;
+
+            plan.run.task.abort();
+            plan.run = FixPlan::run(&plan.f, &plan.profile);
+            plan.run.says(waits).await;
+            plan.stays_unmerged().await;
+            let after = plan.wait_of(&signed).unwrap();
+            assert_eq!(after["asked_ms"], taken["asked_ms"]);
+            assert_eq!(after["taken"], taken["taken"]);
+            assert_eq!(plan.asked_heads(), [(None, signed.clone())]);
+
+            plan.let_review();
+            plan.merges(&signed).await;
+        },
+    );
+}
+
+/// Issue #4770: a pull request its owner merges isn't theirs to merge yet while it waits for a
+/// worker's review.
+#[test]
+fn a_pull_request_its_owner_merges_is_theirs_only_after_the_workers_review() {
+    with_fake_gh(
+        "a_pull_request_its_owner_merges_is_theirs_only_after_the_workers_review",
+        async |gh| {
+            let merges = Merges {
+                by: PlanMerge::Owner,
+                ..AFTER_REVIEW
+            };
+            let plan = FixPlan::start_merging(gh, merges, vec![finds_nothing()]).await;
+            plan.taken(&plan.f.signed).await;
+            plan.f.wait_polls(3).await;
+            let card = plan.card();
+            assert!(!card.merge_owner, "{}", card.text);
+            assert!(card.text.contains("ready but for a review"));
+
+            plan.let_review();
+            wait_for("the merge to be its owner's", || plan.card().merge_owner).await;
+            let card = plan.card();
+            assert!(!card.text.contains("for a review"), "{}", card.text);
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #4770: ada's review of the head is in, but the thread it opened, which the step's worker
+/// hasn't seen yet, holds the merge without leaving it to the owner. The boss merges the head
+/// that fixes it, once she reviewed that one too and resolved her thread.
+#[test]
+fn the_boss_merges_once_the_review_is_in_and_its_threads_are_resolved() {
+    with_fake_gh(
+        "the_boss_merges_once_the_review_is_in_and_its_threads_are_resolved",
+        async |gh| {
+            let answers = vec![asks_for_changes(), checks_fix(None)];
+            let mut plan = FixPlan::start_merging(gh, AFTER_REVIEW, answers).await;
+            plan.f.state["hideReviews"] = json!("worker");
+            plan.f.save();
+            plan.let_review();
+            plan.run
+                .says("the boss didn't merge: a review thread from someone with write access")
+                .await;
+            plan.stays_unmerged().await;
+
+            plan.show_findings();
+            wait_for("ada to be asked to check the fix", || {
+                plan.asked_heads().len() == 2 || plan.run.task.is_finished()
+            })
+            .await;
+            let fixed = plan.f.head();
+            assert_ne!(fixed, plan.f.signed);
+            plan.stays_unmerged().await;
+            plan.let_review();
+            wait_for("ada to resolve her thread", || {
+                !plan.f.calls("ReviewerResolveReviewThread").is_empty()
+            })
+            .await;
+            plan.ada_resolved_it("writer");
+            plan.merges(&fixed).await;
+        },
+    );
+}
+
+/// Issue #4770: ada's account can't write to the repository, so her thread isn't one of a
+/// maintainer's. It holds the merge all the same, as the boss's record says that her review
+/// opened it, until it is resolved.
+#[test]
+fn a_reviewers_thread_holds_the_merge_also_when_its_account_cant_write() {
+    with_fake_gh(
+        "a_reviewers_thread_holds_the_merge_also_when_its_account_cant_write",
+        async |gh| {
+            let answers = vec![asks_for_changes()];
+            let mut plan = FixPlan::start_merging(gh, AFTER_REVIEW, answers).await;
+            let signed = plan.f.signed.clone();
+            plan.f.state["permissions"]["writer"] = json!("read");
+            plan.f.state["hideReviews"] = json!("worker");
+            plan.f.save();
+            plan.let_review();
+            plan.run.says("a worker's review thread is open").await;
+            plan.stays_unmerged().await;
+
+            plan.f.state["hideReviews"] = json!(true);
+            plan.f.save();
+            plan.merges(&signed).await;
+        },
+    );
+}
+
+/// Issue #4770: a new head needs a review of its own. A review of the earlier head that comes
+/// late doesn't count, and neither does how long that one waited: the new head's limit starts as
+/// ada takes its own request.
+#[test]
+fn a_new_head_needs_a_new_review_and_starts_the_limit_again() {
+    with_fake_gh(
+        "a_new_head_needs_a_new_review_and_starts_the_limit_again",
+        async |gh| {
+            let answers = vec![finds_nothing()];
+            let mut plan = FixPlan::start_merging(gh, AFTER_REVIEW, answers).await;
+            let signed = plan.f.signed.clone();
+            let first = plan.taken(&signed).await;
+            plan.f.state["threads"] = json!([thread("fix", "maintainer", "User")]);
+            plan.f.save();
+            wait_for("the step to push another head", || plan.f.head() != signed).await;
+            let later = plan.f.head();
+            plan.let_review();
+            let second = plan.taken(&later).await;
+            let at = |wait: &Value| wait["taken"]["at_ms"].as_u64().unwrap();
+            assert!(second["asked_ms"].as_u64() > first["asked_ms"].as_u64());
+            assert!(at(&second) > at(&first));
+            plan.run.says("ready but for a review").await;
+
+            plan.age(&signed, false, 180);
+            plan.age(&signed, true, 120);
+            plan.stays_unmerged().await;
+            assert!(plan.card().text.contains("waiting for ada's review"));
+            plan.age(&later, true, 61);
+            plan.run
+                .says("went on without a worker's review of this head: ada took it")
+                .await;
+            plan.merges(&later).await;
+        },
+    );
+}
+
+/// Issue #4770: the limit counts from when ada takes the request, however long ago the boss
+/// asked for a review: she connects 50 minutes after that. At the limit the boss merges, and
+/// the card says why it went on.
+#[test]
+fn the_review_limit_counts_from_when_the_reviewer_takes_the_request() {
+    with_fake_gh(
+        "the_review_limit_counts_from_when_the_reviewer_takes_the_request",
+        async |gh| {
+            let merges = Merges {
+                ada: false,
+                ..AFTER_REVIEW
+            };
+            let mut plan = FixPlan::start_merging(gh, merges, Vec::new()).await;
+            let signed = plan.f.signed.clone();
+            plan.run.says("no connected peer reviews its").await;
+            plan.age(&signed, false, 50);
+            plan.stays_unmerged().await;
+
+            plan.join_ada().await;
+            plan.taken(&signed).await;
+            plan.age(&signed, false, 24 * 60);
+            plan.stays_unmerged().await;
+            plan.age(&signed, true, 61);
+            plan.run
+                .says(
+                    "; the boss went on without a worker's review of this head: ada took it and \
+                     posted none in 60 minutes",
+                )
+                .await;
+            plan.merges(&signed).await;
+        },
+    );
+}
+
+/// Issue #4770: while no peer can take the request, the card says why, and the limit counts from
+/// when the boss asked.
+#[test]
+fn the_review_limit_counts_from_the_ask_while_no_reviewer_can_take_it() {
+    with_fake_gh(
+        "the_review_limit_counts_from_the_ask_while_no_reviewer_can_take_it",
+        async |gh| {
+            let merges = Merges {
+                ada: false,
+                ..AFTER_REVIEW
+            };
+            let plan = FixPlan::start_merging(gh, merges, Vec::new()).await;
+            let signed = plan.f.signed.clone();
+            plan.run
+                .says(
+                    "waiting for a worker's review of this head: no connected peer reviews its \
+                     repository for the boss; the boss goes on without it 60 minutes after it \
+                     asked for one",
+                )
+                .await;
+            plan.stays_unmerged().await;
+            plan.age(&signed, false, 61);
+            plan.run
+                .says(
+                    "; the boss went on without a worker's review of this head: none came in 60 \
+                     minutes after it asked for one, and no connected peer reviews",
+                )
+                .await;
+            assert_eq!(plan.asked_heads(), []);
+            plan.merges(&signed).await;
+        },
+    );
+}
+
+/// Issue #4770: a repository sets its own limit, and a boss without a merge queue waits too.
+#[test]
+fn a_repository_sets_how_long_its_merges_wait_for_a_review() {
+    with_fake_gh(
+        "a_repository_sets_how_long_its_merges_wait_for_a_review",
+        async |gh| {
+            let merges = Merges {
+                queue: PlanMergeQueue::Off,
+                after_review: Some(5),
+                ..AFTER_REVIEW
+            };
+            let plan = FixPlan::start_merging(gh, merges, Vec::new()).await;
+            let signed = plan.f.signed.clone();
+            plan.run.says("5 minutes after ada took it").await;
+            plan.stays_unmerged().await;
+            plan.age(&signed, true, 6);
+            plan.run
+                .says("ada took it and posted none in 5 minutes")
+                .await;
+            plan.merges(&signed).await;
+        },
+    );
+}
+
+/// Issue #4770: the limit ends only the wait for a review. A thread a maintainer opened holds the
+/// merge past it, until it is resolved.
+#[test]
+fn an_open_thread_holds_the_merge_after_the_review_limit() {
+    with_fake_gh(
+        "an_open_thread_holds_the_merge_after_the_review_limit",
+        async |gh| {
+            let mut plan = FixPlan::start_merging(gh, AFTER_REVIEW, Vec::new()).await;
+            let signed = plan.f.signed.clone();
+            plan.f.state["bossThreads"] = json!([thread("open", "maintainer", "User")]);
+            plan.f.save();
+            plan.taken(&signed).await;
+            plan.age(&signed, true, 61);
+            plan.run
+                .says("went on without a worker's review of this head: ada took it")
+                .await;
+            plan.run
+                .says("the boss didn't merge: a review thread from someone with write access")
+                .await;
+            plan.stays_unmerged().await;
+
+            plan.f.state["bossThreads"] = json!([]);
+            plan.f.save();
+            plan.merges(&signed).await;
+        },
+    );
+}
+
+/// Issue #4770: a linked repository merges as before unless its owner turned the setting on:
+/// ada's review is still running.
+#[test]
+fn without_the_setting_a_merge_doesnt_wait_for_a_review() {
+    with_fake_gh(
+        "without_the_setting_a_merge_doesnt_wait_for_a_review",
+        async |gh| {
+            let merges = Merges {
+                after_review: None,
+                ..AFTER_REVIEW
+            };
+            let plan = FixPlan::start_merging(gh, merges, Vec::new()).await;
+            let signed = plan.f.signed.clone();
+            let updates = plan.run.updates.clone();
+            assert_eq!(plan.wait_of(&signed), None);
+            plan.merges(&signed).await;
+            let updates = updates.lock().unwrap();
+            assert!(!updates.iter().any(|card| {
+                card.text.contains("review of this head") || card.text.contains("for a review")
+            }));
         },
     );
 }

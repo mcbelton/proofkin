@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-STANDING-SAID-4770",
+      "area": "pull-requests",
+      "claim": "Whether a peer can review a repository's pull requests, or the step that is missing, is said wherever it matters, by the one rule that chooses reviewers. The boss tells each peer that offers it reviews whether it uses them, and again when the peer's account is proven or paused, in words about that offer only: they are the same whether or not the account is one of the owner's, and name none of the owner's accounts or other peers. That the boss has no account on the repository's host, or keeps a work repository off the peer's machine, it tells only the owner's own peers. `proofkin share reviews ... on` prints that answer for each peer it names, and says so when the peer isn't connected, didn't answer (as one on an earlier release) or isn't on the allowlist. Each peer in `/api/state` has `review_offers` with `repo`, `usable` and `missing`. The plan check says it for each peer a pull request step's `reviewers=` names that can't review, and when no peer that offers to review the step's repository can. The step's card says it, in the same words, for each connected peer the boss would have asked (issue #4770).",
+      "tests": [
+        "pull_reviews::the_card_says_what_to_do_when_a_peers_machine_keeps_a_work_repository_off",
+        "lib::agent::peer_reviews::an_own_workers_unproven_account_serves_reviews_only_and_other_offers_say_whats_missing",
+        "lib::agent::peer_reviews::a_peer_hears_only_of_its_own_offer_and_never_of_the_owners_accounts",
+        "lib::agent::peer_reviews::a_peers_answer_about_an_offer_is_kept_as_plain_bounded_words",
+        "lib::agent::peer_accounts::a_suspended_or_missing_account_pauses_the_peer_and_stops_its_shares",
+        "lib::plan::checking::the_plan_check_says_which_peers_cant_review_a_steps_pull_request_and_what_is_missing",
+        "lib::ui::peers::each_peers_state_says_of_its_review_offers_whether_they_are_used_or_whats_missing",
+        "control::sharing_reviews_reaches_a_connected_boss_from_the_running_agent",
+        "control::sharing_reviews_says_for_each_peer_what_is_missing_or_why_it_didnt_say",
+        "lib::agent::peer_reviews::an_offer_the_bosss_accounts_or_the_peers_machine_keep_off_says_so"
+      ]
+    }
+  ]
+}

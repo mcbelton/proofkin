@@ -1482,6 +1482,7 @@
               <p class="muted small" id="plan-merge-freeze-hint">For a release. Pull requests stay ready, and none merges until you turn this off. Pull requests held one by one stay held when you do.</p>
               <p class="form-error" id="plan-merge-freeze-error" role="alert"></p>
             </div>
+            <div id="repo-reviews" hidden></div>
             <h4 class="merge-holds-h" id="plan-merge-holds-h" tabindex="-1">Held pull requests</h4>
             <ul class="merge-holds" id="plan-merge-holds" aria-labelledby="plan-merge-holds-h"></ul>
             <p class="form-error" id="plan-merge-holds-error" role="alert"></p>
@@ -5156,6 +5157,28 @@
       <div class="dialog-actions">
         <button type="button" class="btn" id="repo-tracker-cancel">Cancel</button>
         <button type="submit" class="btn primary" id="repo-tracker-submit">Change tracker</button>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
+  <dialog id="repo-review-dialog" aria-labelledby="repo-review-h">
+  <template>
+    <form method="dialog" id="repo-review-form" novalidate>
+      <h2 id="repo-review-h">Change worker reviews</h2>
+      <div class="field">
+        <label class="check"><input type="checkbox" id="repo-review-on" aria-describedby="repo-review-on-hint"><span>Merge only after a worker reviewed the head</span></label>
+        <span class="muted small" id="repo-review-on-hint">The head is the pull request's latest commit: after a new push, a worker reviews it again before the boss merges. A review by an agent that did the work doesn't count.</span>
+      </div>
+      <div class="field" id="repo-review-limit-field" hidden>
+        <label for="repo-review-limit">Limit in minutes</label>
+        <input id="repo-review-limit" type="number" min="1" step="1" inputmode="numeric" autocomplete="off" aria-describedby="repo-review-limit-hint">
+        <span class="muted small" id="repo-review-limit-hint">How long a merge waits for the review. After that, the boss merges without one and the pull request's card says so. An open review thread still holds the merge, and so do requested changes that have no thread.</span>
+      </div>
+      <p class="form-error" id="repo-review-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="repo-review-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="repo-review-submit">Save</button>
       </div>
     </form>
   </template>

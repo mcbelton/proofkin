@@ -74,6 +74,7 @@ use crate::{Access, Executor, ExecutorConfig, Profile, Provider, SdkExecutor, Ta
 
 mod compaction;
 mod merge;
+pub mod merge_review;
 mod proposals;
 mod proven;
 pub mod release_auto;
@@ -3131,6 +3132,7 @@ pub(crate) mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 

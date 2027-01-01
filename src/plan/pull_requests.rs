@@ -1120,11 +1120,13 @@ pub(super) fn reviewers_for(
 /// What the plan check says about who pull request step `step` asks to review, each with
 /// whether it is an error: a name in its `reviewers=` (or a person signing off before it,
 /// when it names none) whose GitHub account isn't known isn't asked; a name that can't be
-/// anyone is an error.
+/// anyone is an error. It says nothing of the accounts of the peers named in `said`, of whose
+/// reviews the plan check says what matters itself.
 pub(super) fn reviewer_problems(
     plan: &Plan,
     step: &Step,
     recipients: &Recipients,
+    said: &[String],
 ) -> Vec<(bool, String)> {
     let profile = recipients
         .profile
@@ -1158,7 +1160,7 @@ pub(super) fn reviewer_problems(
                         problems.push((false, not_signed_in("reviewers= names me")));
                     }
                 } else if let Some(peer) = recipients.trust.get_by_name(name) {
-                    if recipients.peer_login(&peer.id).is_none() {
+                    if recipients.peer_login(&peer.id).is_none() && !said.contains(name) {
                         let what = format!("reviewers= names {name}");
                         problems.push((false, no_account(&what, name)));
                     }
@@ -1408,6 +1410,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let mut states: BTreeMap<String, StepState> = [
@@ -1471,6 +1474,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: Some(app()),
+            handed_on_by: Vec::new(),
         };
         let wrote = |text: &str| done(&format!("Did it.\n\n## Pull request description\n\n{text}"));
         let described = |plan: &str, states: &[(&str, StepState)]| {
@@ -1578,6 +1582,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: repo.cloned(),
+            handed_on_by: Vec::new(),
         };
         (id.to_owned(), state)
     }
@@ -1747,7 +1752,7 @@ mod tests {
         let check = |text: &str, recipients: &Recipients| {
             let plan = Plan::parse(text).unwrap();
             let step = plan.steps.iter().find(|s| s.pr).unwrap().clone();
-            reviewer_problems(&plan, &step, recipients)
+            reviewer_problems(&plan, &step, recipients, &[])
         };
         let three = "a @bob:app do\nok after a approve @carol Fine?\nd-ok after a approve @dave Fine?\nme-ok after a approve @me Fine?\np after ok,d-ok,me-ok pr @bob:app";
         assert_eq!(
@@ -1833,7 +1838,7 @@ mod tests {
             ["ada@example.com", "octocat", "BO@example.com!"]
         );
         let step = named.steps[1].clone();
-        assert!(reviewer_problems(&named, &step, &recipients).is_empty());
+        assert!(reviewer_problems(&named, &step, &recipients, &[]).is_empty());
 
         // Where its folder is a repository on GitHub, the check warns; on Azure Repos, or where
         // its peers don't say, it doesn't.
@@ -1917,7 +1922,7 @@ mod tests {
         )
         .unwrap();
         let step = plan.steps.iter().find(|s| s.pr).unwrap().clone();
-        let found = reviewer_problems(&plan, &step, &recipients);
+        let found = reviewer_problems(&plan, &step, &recipients, &[]);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
             found[0]
@@ -2063,6 +2068,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let ship = &plan.steps[3];
