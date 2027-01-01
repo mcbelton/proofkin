@@ -1081,6 +1081,44 @@ ship after fix pr #devs:app
     );
 }
 
+/// A description with no room for both what the plan doesn't wait for and why a step runs on the
+/// boss's machine is cut before both, so the steps still go where they are placed.
+#[test]
+fn with_work_kept_off_a_long_description_keeps_both_notes_and_the_steps_are_placed() {
+    with_fake_gh(
+        "with_work_kept_off_a_long_description_keeps_both_notes_and_the_steps_are_placed",
+        async |gh| {
+            // The first has room for what was left out alone, the second for neither.
+            for chars in [5_800, 6_000] {
+                let words = "x".repeat(chars - "Fix main.\n\n".len());
+                let draft = format!(
+                    "about: Fix main.\n\n  {words}
+wait: plan 5353
+find #devs:app Find which merge broke main. Change no files.
+fix after find @alice:app pin=own issue=acme/app#7 Fix it
+ship after fix pr #devs:app
+"
+                );
+                let worker = member("worker", "worker-machine", "app");
+                let text = started_with(gh, &draft, true, vec![worker]).await;
+                assert_eq!(
+                    targets(&text),
+                    ["find #devs", "fix @alice", "ship @alice"],
+                    "{chars}"
+                );
+                let about = Plan::parse(&text).unwrap().about.unwrap();
+                let notes = "x…\n\nFix main first starts this plan without waiting for plan 5353.\
+                             \n\nWork is kept off this machine, but fix runs on it (alice), \
+                             because no other member can run it: pin=own keeps fix on its peer. \
+                             The branch is made here, so ship runs here too.";
+                assert!(about.starts_with("Fix main.\n\nxx"), "{about}");
+                assert!(about.ends_with(notes), "{about}");
+                assert_eq!(about.chars().count(), 6_000);
+            }
+        },
+    );
+}
+
 /// While work is kept off the boss's machine, who can run a step is told by the model it runs
 /// on, the plan's here: a member elsewhere that offers it runs the steps, though its own default
 /// isn't offered, and with none elsewhere they go to the agent on that machine that allows it.

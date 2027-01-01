@@ -600,7 +600,7 @@ impl Intake<'_> {
                         return self.failed(repo, number, "read what its plan waits for", &e);
                     }
                 };
-                let text = self.placed(repo, number, text);
+                let text = self.placed(repo, number, text, &left_out);
                 let text = crate::plan::with_priority(&text, Priority::Urgent);
                 (text, left_out)
             }

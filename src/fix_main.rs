@@ -1965,7 +1965,7 @@ impl Intake<'_> {
                         return self.failed(repo, number, "read what its plan waits for", &e);
                     }
                 };
-                let text = self.placed(repo, number, diagnosis_unapplied(&text));
+                let text = self.placed(repo, number, diagnosis_unapplied(&text), &left_out);
                 (crate::plan::with_priority(&text, priority), left_out)
             }
             Err(e) => return self.failed(repo, number, "draft its plan", &e),
@@ -2102,11 +2102,12 @@ impl Intake<'_> {
 
     /// Drafted plan `text` for issue `number` with its steps placed off this machine while work
     /// is kept off it (see [`placing`]), or as drafted, which the feed says, when it can't be.
-    fn placed(&self, repo: &str, number: u64, text: String) -> String {
+    /// Its description keeps `left_out`, as [`Intake::unheld`] gave it.
+    fn placed(&self, repo: &str, number: u64, text: String, left_out: &str) -> String {
         let Some(members) = self.boss.members() else {
             return text;
         };
-        placing::place(&text, &members, self.profile).unwrap_or_else(|| {
+        placing::place(&text, left_out.trim_start(), &members, self.profile).unwrap_or_else(|| {
             self.boss.tell(
                 "warn",
                 &format!(

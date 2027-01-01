@@ -283,7 +283,9 @@ otherwise does. Their pull requests may conflict (see *Merging and conflicts* be
 
 The plan's description, on its card, and the boss's comment on the issue both say what was left
 out: *Fix main first starts this plan without waiting for plan 5353 and pull request #4925.* A
-description too long to take that as well is cut at its end, where it then says `…`.
+description too long to take that as well is cut at its end, where it then says `…`. When it
+also has to say [why a step runs on the boss's machine](#where-the-plans-steps-run), it is cut
+before both.
 
 Anything else the plan waits for stays. To have a fix wait for a release, it waits for the
 release's issue (`wait: #4800`): `wait:` takes an issue, a pull request or a plan, and has no form

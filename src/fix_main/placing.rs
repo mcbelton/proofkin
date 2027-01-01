@@ -154,7 +154,7 @@ impl Unheld {
         let Some(note) = self.note() else {
             return text;
         };
-        let noted = described(&with_room_for(&text, &note), &note);
+        let noted = described(&with_room_for(&text, &note, ""), &note);
         // One whose description can't take it even so stays as drafted.
         if Plan::parse_lines(&noted).1.len() > errors.len() {
             return text;
@@ -312,9 +312,15 @@ fn own_steps_only(
 }
 
 /// Drafted plan `text` with its steps placed off the boss's machine, or on it with why in its
-/// description, while work is kept off it (see the module docs); as drafted otherwise. None when
-/// the plan can't be rewritten so.
-pub(super) fn place(text: &str, members: &Members, profile: &Profile) -> Option<String> {
+/// description, while work is kept off it (see the module docs); as drafted otherwise. A
+/// description too long for that as well is cut, but for `left_out`, what it says at its end was
+/// left out (see [`Unheld::note`]), if anything. None when the plan can't be rewritten so.
+pub(super) fn place(
+    text: &str,
+    left_out: &str,
+    members: &Members,
+    profile: &Profile,
+) -> Option<String> {
     let (elsewhere, here): (Vec<&PeerInfo>, Vec<&PeerInfo>) = members
         .peers
         .iter()
@@ -400,7 +406,8 @@ pub(super) fn place(text: &str, members: &Members, profile: &Profile) -> Option<
             .filter(|(_, source)| kept.contains_key(source.id.as_str()))
             .map(|(pr, _)| pr.id.as_str())
             .collect();
-        placed = described(&placed, &note(&drafted, &kept, &with_them, &reasons));
+        let note = note(&drafted, &kept, &with_them, &reasons);
+        placed = described(&with_room_for(&placed, &note, left_out), &note);
     }
     let as_placed = Plan::parse(&placed).ok()?;
     let same = as_placed.steps.len() == drafted.steps.len()
@@ -746,20 +753,26 @@ fn about_lines(lines: &[&str]) -> Option<(usize, usize)> {
 }
 
 /// Plan `text` with the end of its description cut, and `…` there, when [`described`] would take
-/// it over the longest one with `note`.
-fn with_room_for(text: &str, note: &str) -> String {
+/// it over the longest one with `note`. An earlier note at its end, `kept`, stays whole after the
+/// cut.
+fn with_room_for(text: &str, note: &str, kept: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let about = Plan::parse_lines(text).0.about;
     let (Some(about), Some((n, next))) = (about, about_lines(&lines)) else {
         return text.to_owned();
     };
+    let kept = format!("\n\n{kept}");
+    let (about, kept) = match about.strip_suffix(&kept) {
+        Some(before) => (before, kept.as_str()),
+        None => (about.as_str(), ""),
+    };
     // The note goes under an empty line.
-    let room = MAX_ABOUT.saturating_sub(note.chars().count() + 2);
+    let room = MAX_ABOUT.saturating_sub(kept.chars().count() + note.chars().count() + 2);
     if about.chars().count() <= room {
         return text.to_owned();
     }
     let cut: String = about.chars().take(room.saturating_sub(1)).collect();
-    let cut = format!("{}…", cut.trim_end());
+    let cut = format!("{}…{kept}", cut.trim_end());
     let pad = &lines[n][..lines[n].len() - lines[n].trim_start().len()];
     let mut written = cut.lines();
     let mut about = vec![format!(
