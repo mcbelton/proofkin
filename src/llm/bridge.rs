@@ -594,7 +594,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("index.mjs");
-        std::fs::copy(root.join("bridge/index.mjs"), &script).unwrap();
+        for file in std::fs::read_dir(root.join("bridge")).unwrap() {
+            let file = file.unwrap();
+            if file.path().extension().is_some_and(|ext| ext == "mjs") {
+                std::fs::copy(file.path(), dir.path().join(file.file_name())).unwrap();
+            }
+        }
         let sdk = dir
             .path()
             .join("node_modules/@anthropic-ai/claude-agent-sdk");
