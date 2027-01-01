@@ -148,6 +148,7 @@ jobs:
         with:
           name: ux-blob-${{ matrix.shard }}
           path: e2e/blob-report/
+          overwrite: true
           retention-days: 1
           if-no-files-found: warn
       # Board items again at the two window sizes and themes where its fake GitHub's state lock
@@ -169,6 +170,7 @@ jobs:
         with:
           name: ux-board-items
           path: e2e/ux-report/board-items/
+          overwrite: true
           retention-days: 1
           if-no-files-found: ignore
 
@@ -269,6 +271,7 @@ jobs:
           path: |
             e2e/ux-report/summary.md
             e2e/ux-report/failures.json
+          overwrite: true
           retention-days: 14
           if-no-files-found: warn
       - name: Upload the screenshots and the report
@@ -277,6 +280,7 @@ jobs:
         with:
           name: ux-report
           path: e2e/ux-report/
+          overwrite: true
           retention-days: 14
           if-no-files-found: warn
       # Passes only when every shard passed, whatever the merged report says.
@@ -521,6 +525,7 @@ jobs:
           path: |
             e2e/perf-report/results.json
             e2e/perf-report/summary.md
+          overwrite: true
           retention-days: 14
           if-no-files-found: warn
       # The check's own tests (its project regressions: regressions put into the page, each
