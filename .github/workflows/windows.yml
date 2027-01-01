@@ -264,6 +264,7 @@ jobs:
         with:
           name: windows-test-times-from-main
           path: test-times/windows.json
+          overwrite: true
           if-no-files-found: error
 
   # The tests, built once for the five parts below, as ci.yml's test-build does for Linux. Each
@@ -343,6 +344,7 @@ jobs:
         with:
           name: windows-test-build
           path: ${{ runner.temp }}/windows-tests/
+          overwrite: true
           compression-level: 1
           retention-days: 7
           if-no-files-found: error
@@ -419,15 +421,17 @@ jobs:
         run: python scripts/evidence.py --no-gates --partition time:${{ matrix.part }}/5 --archive "$RUNNER_TEMP/windows-tests"
       # How long the step above took, though it failed or timed out, for test-windows's summary
       # (#4336). TIMEOUT_MINUTES is that step's timeout-minutes: tests/build_profiles.rs checks
-      # that the two agree.
+      # that the two agree. The attempt tells test-windows whether these are the part's latest
+      # results (#4950).
       - name: The part's time
         if: always() && env.TESTS_STARTED != ''
         env:
           TIMEOUT_MINUTES: 50
         run: |
           mkdir -p target/evidence
-          printf '{"seconds": %d, "timeout_minutes": %d}\n' \
-            "$(($(date +%s) - TESTS_STARTED))" "$TIMEOUT_MINUTES" | tee target/evidence/part-time.json
+          printf '{"seconds": %d, "timeout_minutes": %d, "attempt": %d}\n' \
+            "$(($(date +%s) - TESTS_STARTED))" "$TIMEOUT_MINUTES" "$GITHUB_RUN_ATTEMPT" \
+            | tee target/evidence/part-time.json
       - name: Show test failures
         if: failure() || cancelled()
         run: tail -n 120 target/evidence/logs/test.log || true
@@ -441,6 +445,7 @@ jobs:
             target/nextest/evidence/junit.xml
             target/evidence/part-time.json
             target/evidence/logs/test.log
+          overwrite: true
 
   # On a pull request or a push to a merge-queue batch branch, a check of the run that runs
   # until test-windows's is on it. GitHub adds the check run of a job that needs others only
@@ -535,7 +540,9 @@ jobs:
       cancel-in-progress: >-
         ${{ github.event_name == 'pull_request'
         || startsWith(github.ref, 'refs/heads/proofkin/queue/') }}
+    # actions: read, for the attempt that last ran each part (PART_JOB).
     permissions:
+      actions: read
       contents: read
     # On Windows, as the parts: the claims' evidence for one OS counts where it runs.
     runs-on: windows-latest
@@ -603,11 +610,14 @@ jobs:
       # fails naming each test that failed in any part, and each part that left no results.
       # With every part's results read, it saves each test's time (--save-times). The summary has
       # each part's time, and on main says when the slowest took over 80% of its timeout (#4336).
+      # A part's results from an attempt before its latest are refused, not reported (#4950).
       - name: Evidence (gates, tests, claims)
         if: env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         env:
           FMT: ${{ needs.fmt-clippy.outputs.fmt }}
           CLIPPY: ${{ needs.fmt-clippy.outputs.clippy }}
+          PART_JOB: "test-windows (part {part})"
+          GH_TOKEN: ${{ github.token }}
         run: |
           python scripts/evidence.py --no-gates --gate "fmt=$FMT" --gate "clippy=$CLIPPY" \
             --test-output target/windows-tests/windows-tests-1/nextest/evidence/junit.xml \
@@ -630,6 +640,7 @@ jobs:
         with:
           name: windows-test-times
           path: target/test-times/windows.json
+          overwrite: true
       # A job it needs that didn't pass fails it too, though its results passed, and in a
       # cancelled run.
       - name: The jobs it needs
@@ -662,6 +673,7 @@ jobs:
           path: |
             target/evidence/report.*
             target/evidence/logs/
+          overwrite: true
       # summary.md, not the whole report.md (the artifact): GitHub refuses a step summary over
       # 1024 KB, so it is cut at 1000 KB with a note, keeping a code block closed.
       - name: Evidence summary
