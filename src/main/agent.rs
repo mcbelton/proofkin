@@ -370,6 +370,14 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
             config.rust_tools = Some(Arc::new(proofkin::setup::SystemRust));
             // And the other tools its folders' checks need, on the PATH they run with (#1154).
             config.tool_path = Some(std::env::var_os("PATH").unwrap_or_default());
+            // And the tools its models' shell needs, as they start in the sandbox of the Copilot
+            // CLI's (#4895). On Windows it looks often whether there is a PowerShell 7 at all.
+            if args.providers.contains(&Provider::Copilot) {
+                config.tool_check = Some(Arc::new(proofkin::tool_check::InSandbox::default()));
+            }
+            if cfg!(windows) {
+                config.shell_tools = Some(Arc::new(|| look(&Search::here())));
+            }
             // And what GitHub answers about its linked repositories: access, single sign-on,
             // IP allow list and enterprise boundary (#1205).
             config.github_policy = Some(Arc::new(proofkin::github_policy::ProfilePolicy(
@@ -406,6 +414,10 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         executor.clone().map(|e| e as Arc<dyn Executor>),
         Duration::from_secs(2),
     );
+    // It brings the tools its models' shells need that its machine lacks (#4895).
+    if args.serve {
+        proofkin::workers::tools::spawn(agent.clone(), profile.clone());
+    }
     // Peers pick from the models its accounts offer: listed once it runs.
     if let Some(executor) = executor.clone() {
         let agent = agent.clone();

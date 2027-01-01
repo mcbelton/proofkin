@@ -2,6 +2,9 @@
 //! (#1963): kept by peer until the peer runs the model again, for placement to skip the peer
 //! for a while (see [`crate::model_refusals`]) and its Peers pane to warn of it. A provider's
 //! sign-in that failed there (#4476) is kept with them, until a task of the provider's succeeds.
+//!
+//! And this agent's own refusal of a task whose model gets a shell, on a Windows machine without
+//! a PowerShell 7 for it (#4895).
 
 use std::time::Duration;
 
@@ -9,9 +12,41 @@ use iroh::EndpointId;
 
 use super::{Agent, Event, Inner};
 use crate::factory::routing::Fallback;
-use crate::llm::Provider;
+use crate::llm::policy::tools::{NO_POWERSHELL, no_powershell};
+use crate::llm::{Access, LlmTask, Provider};
 use crate::model_refusals::{FailedSignIns, ModelRefused, Refusal};
 use crate::protocol::{Message, Progress, RoundSignIn};
+
+/// Whether a model gets a shell for `task` at `access`: the task's own, unless it only reads,
+/// or that of a pull request step's rounds, when it has any. A team step's lead and a lead turn
+/// only read; the steps of its plan are tasks of their own.
+pub(super) fn gets_shell(task: &LlmTask, access: Access) -> bool {
+    if access < Access::Full {
+        return false;
+    }
+    match &task.pull_request {
+        Some(ask) => !(ask.update_off && ask.comments_off && ask.ci_off),
+        None => task.runs_model() && !task.question_only && !task.read_only && task.lead.is_none(),
+    }
+}
+
+impl Inner {
+    /// Why this agent doesn't take `task`, which it would run with `access` (#4895): its model
+    /// would get a shell, and by what this agent tells its peers of its tools
+    /// ([`super::tool_reports`]) there is no PowerShell 7 for it. It never gets Windows
+    /// PowerShell 5.1 instead.
+    pub(super) fn shell_refusal(&self, task: &LlmTask, access: Access) -> Option<String> {
+        if !gets_shell(task, access) {
+            return None;
+        }
+        let report = self.slots.lock().unwrap().tools.report();
+        let help = no_powershell(report.as_deref())?.help();
+        let name = &self.name;
+        Some(format!(
+            "{name} refused the task: its model gets a shell, and {name} {NO_POWERSHELL}: {help}"
+        ))
+    }
+}
 
 impl Inner {
     /// Keeps `refused`, which `peer` said of a task of this agent's, as of now, and asks the
@@ -272,10 +307,109 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use iroh::SecretKey;
 
     use super::*;
-    use crate::agent::tests::local_peer;
+    use crate::agent::connections::tests::connected_peer;
+    use crate::agent::tests::{grant, local_peer};
+    use crate::agent::workspace::Leftovers;
+    use crate::agent::{ShellToolsProbe, TaskRun};
+    use crate::llm::policy::tools::{look, tests::FakeMachine};
+    use crate::shares::ShareStore;
+
+    /// Whether [`Inner::admit_task`] takes `task` of `boss`'s, and why not.
+    fn admitted(worker: &Agent, boss: &EndpointId, task: &LlmTask) -> Result<(), String> {
+        let mut run = TaskRun {
+            granted: None,
+            leftovers: Leftovers::new(),
+            counted: None,
+            sessions: None,
+            step: None,
+        };
+        let taken = worker.inner.admit_task(boss, task, &mut run);
+        taken.map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    /// Issue #4895: without a PowerShell 7 a worker refuses each task whose model gets a shell,
+    /// saying what helps, before it counts toward the hourly quota, and takes the others. A
+    /// worker that reports nothing, as off Windows, takes them all.
+    #[tokio::test]
+    async fn a_worker_without_powershell_7_takes_only_tasks_whose_model_gets_no_shell() {
+        let machine = FakeMachine::new();
+        let windows = Arc::new(AtomicBool::new(false));
+        let dir = tempfile::tempdir().unwrap();
+        let boss = SecretKey::generate().public();
+        let mut config = local_peer("worker");
+        config.shares = ShareStore::with_data(dir.path().to_path_buf());
+        config.shares.shares[0].max_access = Access::Full;
+        let mut entry = grant("boss", boss, crate::shares::DATA_SHARE);
+        entry.access = Access::Full;
+        // As many as it takes below: a refusal doesn't count.
+        entry.tasks_per_hour = 4;
+        config.trust.allow(entry);
+        let (search, on_windows) = (machine.search(true), windows.clone());
+        let probe: ShellToolsProbe =
+            Arc::new(move || look(&search).filter(|_| on_windows.load(Ordering::SeqCst)));
+        config.shell_tools = Some(probe);
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+        let mut sent = connected_peer(&worker, boss, 1);
+        let edits = LlmTask::new(Provider::Copilot, "edit");
+
+        worker.inner.find_shell_tools().await;
+        assert_eq!(admitted(&worker, &boss, &edits), Ok(()), "no report");
+        windows.store(true, Ordering::SeqCst);
+        let seven = machine.install("Program Files/PowerShell/7", "pwsh.exe", "7.6.0");
+        worker.inner.find_shell_tools().await;
+        assert_eq!(admitted(&worker, &boss, &edits), Ok(()), "it has one");
+
+        std::fs::remove_dir_all(seven).unwrap();
+        worker.inner.find_shell_tools().await;
+        let told = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::Load { tools, .. } => tools,
+                _ => None,
+            })
+            .last();
+        let missing = look(&machine.search(true));
+        assert_eq!(told, missing, "its boss learns it at once");
+        let refusal = "worker refused the task: its model gets a shell, and worker has no \
+                       PowerShell 7 that starts in the sandbox: run `winget install --id \
+                       Microsoft.PowerShell -e --source winget --installer-type wix` on it";
+        for _ in 0..3 {
+            assert_eq!(admitted(&worker, &boss, &edits), Err(refusal.to_owned()));
+        }
+        let mut reads = edits.clone();
+        reads.read_only = true;
+        assert_eq!(admitted(&worker, &boss, &reads), Ok(()));
+        let mut asks = edits.clone();
+        asks.question_only = true;
+        assert_eq!(admitted(&worker, &boss, &asks), Ok(()));
+        worker.shutdown().await;
+    }
+
+    /// Issue #4895: a pull request step's own task runs no model, but its rounds do.
+    #[test]
+    fn a_pull_request_steps_model_gets_a_shell_only_when_it_has_rounds() {
+        let pull = |off: bool| {
+            let mut task = LlmTask::new(Provider::Copilot, "follow the pull request");
+            task.pull_request = Some(Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "branch": "p2p/boss/1", "commit": "c0ffee", "title": "Ship it",
+                    "update_off": off, "comments_off": off, "ci_off": off,
+                }))
+                .unwrap(),
+            ));
+            task
+        };
+        assert!(gets_shell(&pull(false), Access::Full));
+        assert!(!gets_shell(&pull(true), Access::Full));
+        assert!(!gets_shell(&pull(false), Access::WorkspaceWrite));
+        let check = LlmTask::check_run("app", vec!["test".into()], None);
+        assert!(!gets_shell(&check, Access::Full), "no model runs");
+    }
 
     /// Issue #1963: a peer's refusal of a model is kept, once per model (the latest, skipped
     /// for the boss's wait from when it came), until the peer runs that model again; running

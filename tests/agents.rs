@@ -19739,6 +19739,70 @@ async fn squad_steps_move_to_another_member_when_theirs_refuses_them() {
     );
 }
 
+/// Issue #4895: m1 finds no PowerShell 7 any more as the step's task comes, which the boss didn't
+/// know when it placed it. m1 refuses it, no attempt of the step's, and it goes to m2, saying
+/// why. m1 still runs a step that only reads.
+#[tokio::test]
+async fn a_step_refused_for_want_of_powershell_7_moves_to_another_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    let mut m1 = Node::new("m1").serving(vec![Provider::Copilot]);
+    let mut m2 = Node::new("m2").serving(vec![Provider::Copilot]);
+    for member in [&mut m1, &mut m2] {
+        mutual(member, &mut boss);
+        member.shares.add("app", dir.path(), Access::Full).unwrap();
+        member.grant("boss", Access::Full, &["app"]);
+    }
+    // It has one when it starts, and none each time it looks again.
+    let looks = Arc::new(AtomicUsize::new(0));
+    let looked = looks.clone();
+    let (m1, _e1) = m1
+        .start_with(|config| {
+            config.shell_tools = Some(Arc::new(move || {
+                Some(vec![proofkin::protocol::ToolReport {
+                    name: "PowerShell 7".into(),
+                    ok: looked.fetch_add(1, Ordering::SeqCst) == 0,
+                    ..Default::default()
+                }])
+            }));
+        })
+        .await;
+    let (m2, _e2) = m2.start().await;
+    let (boss, _be) = boss.start().await;
+    wait_until(|| looks.load(Ordering::SeqCst) == 1).await;
+    boss.connect(m1.addr()).await.unwrap();
+    boss.connect(m2.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    let mut squads = SquadStore::default();
+    squads.set("devs", vec!["m1".into(), "m2".into()]).unwrap();
+
+    let plan =
+        Plan::parse("work #devs:app do it\nask after work #devs:app access=read look").unwrap();
+    let mut log = Vec::new();
+    let states = run_plan(&boss, &squads, &plan, |id, state| {
+        if let StepState::Running { peer, progress } = state {
+            let text = progress.as_ref().map(|p| p.text.clone());
+            log.push((id.to_owned(), peer.clone(), text.unwrap_or_default()));
+        }
+    })
+    .await;
+    let done_by = |id: &str| match &states[id] {
+        StepState::Done { peer, .. } => peer.clone(),
+        other => panic!("{id}: {other:?}"),
+    };
+    assert_eq!(
+        (done_by("work"), done_by("ask")),
+        ("m2".into(), "m1".into())
+    );
+    assert_eq!((log[0].0.as_str(), log[0].1.as_str()), ("work", "m1"));
+    assert!(
+        log.iter().any(|(id, peer, text)| id == "work"
+            && peer == "m2"
+            && text.contains("m1 skipped: it has no PowerShell 7 that starts in the sandbox")),
+        "{log:?}"
+    );
+}
+
 /// PIN-1 (#2400): a squad step w1 refused, which went on to w2, and which its owner then moves
 /// to `@w1` (w1 taking the boss's tasks again by then) is sent to w1 and done there. The
 /// members the step was tried on don't keep it off the peer it is moved to: it failed at once

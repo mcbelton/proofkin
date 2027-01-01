@@ -11742,8 +11742,9 @@ async fn combined_plan_settings_match_each_read_and_revalidate_after_a_flag_chan
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     let mut tag = etag_in(&head);
     let mut settings: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(settings.as_object().unwrap().len(), 15);
+    assert_eq!(settings.as_object().unwrap().len(), 16);
     assert_eq!(settings["install-ci-rust"]["enabled"], false);
+    assert_eq!(settings["bring-tools"]["enabled"], true);
     for key in [
         "auto-limits",
         "delegate-knowledge",
@@ -11751,6 +11752,7 @@ async fn combined_plan_settings_match_each_read_and_revalidate_after_a_flag_chan
         "keep-awake",
         "work-off",
         "install-ci-rust",
+        "bring-tools",
         "upgrade-peers",
         "install-releases",
         "cancel-ci-on-conflict",
@@ -28984,6 +28986,158 @@ fn a_peer_whose_rust_will_fail_a_folders_checks_shows_a_warning_chip() {
     );
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// What a check of a worker's tools finds in its sandbox.
+struct FoundTools(Vec<proofkin::protocol::ToolReport>);
+
+impl proofkin::tool_check::ToolCheck for FoundTools {
+    fn check(&self) -> futures_util::future::BoxFuture<'_, Vec<proofkin::protocol::ToolReport>> {
+        Box::pin(async { self.0.clone() })
+    }
+}
+
+/// #4895: the report a worker sends of its tools is in GET /api/state (`tools`), and the page
+/// draws it: why the worker takes no steps with a shell on its row, and a line a tool in its
+/// Details. A worker that sends none, as an older one, has neither
+/// (tests/peer-toolchain.test.cjs, run in node on that state).
+#[tokio::test]
+async fn a_workers_tools_reach_its_row_on_the_peers_page() {
+    use proofkin::protocol::ToolReport;
+
+    let home = tempfile::tempdir().unwrap();
+    let boss_key = SecretKey::generate();
+    let allow = |name: &str, id: iroh::EndpointId| TrustedPeer {
+        name: name.into(),
+        id,
+        addrs: Default::default(),
+        can_delegate: false,
+        can_upgrade: false,
+        can_control: false,
+        paused: false,
+        tasks_per_hour: 0,
+        access: Access::ReadOnly,
+        shares: Vec::new(),
+        m365: None,
+        own: false,
+        github: None,
+        agents: Vec::new(),
+    };
+    let ok = |name: &str, version: &str| ToolReport {
+        name: name.into(),
+        ok: true,
+        version: Some(version.into()),
+        ..ToolReport::default()
+    };
+    let blocked = ToolReport {
+        name: "PowerShell 7".into(),
+        why: Some("not found".into()),
+        failed: Some("no network".into()),
+        help: Some("install it".into()),
+        ..ToolReport::default()
+    };
+    let brought = ToolReport {
+        brought: true,
+        size: Some(256 << 20),
+        ..ok("PowerShell 7", "7.7.1")
+    };
+    let mut config = AgentConfig::new("boss", boss_key.clone());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    let mut members = Vec::new();
+    for (name, tools) in [
+        ("w1", Some(vec![blocked, ok("Git", "2.56.1")])),
+        ("w2", Some(vec![brought])),
+        ("w3", None),
+    ] {
+        let key = SecretKey::generate();
+        let mut member = AgentConfig::new(name, key.clone());
+        member.network = Network::Local;
+        member.bind = Some("127.0.0.1:0".parse().unwrap());
+        member.trust.allow(allow("boss", boss_key.public()));
+        member.tool_check = tools.map(|tools| Arc::new(FoundTools(tools)) as Arc<_>);
+        config.trust.allow(allow(name, key.public()));
+        members.push(Agent::bind(member).await.unwrap());
+    }
+    let (boss, events) = Agent::bind(config).await.unwrap();
+    for (member, _) in &members {
+        boss.connect(member.addr()).await.unwrap();
+    }
+    wait_until("the boss was told its members' tools", || {
+        boss.peers().len() == 3 && boss.peer_tools().len() == 2
+    })
+    .await;
+    let info = UiInfo {
+        profile: Profile::open_in(home.path(), "boss").unwrap(),
+        network: Network::Local,
+        serving: false,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let address = "127.0.0.1:0".parse().unwrap();
+    let server = ui::start(boss.clone(), events, info, None, address)
+        .await
+        .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let page = ChatPage {
+        agent: boss,
+        port,
+        host: format!("127.0.0.1:{port}"),
+        token: token.to_owned(),
+    };
+    let response = page.call("GET", "/api/state", None).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let state = response.json();
+    let peers = state["peers"].as_array().unwrap();
+    let peer = |name: &str| peers.iter().find(|peer| peer["name"] == name).unwrap();
+    assert_eq!(
+        peer("w1")["tools"],
+        json!([
+            {
+                "name": "PowerShell 7", "ok": false, "failed": "no network", "why": "not found",
+                "help": "install it",
+            },
+            { "name": "Git", "ok": true, "version": "2.56.1" },
+        ])
+    );
+    assert_eq!(peer("w1")["load"]["no_powershell"], "other");
+    assert_eq!(peer("w2")["load"]["no_powershell"], Value::Null);
+    assert_eq!(peer("w3")["tools"], Value::Null);
+
+    let shown = home.path().join("page-state.json");
+    std::fs::write(&shown, state.to_string()).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-toolchain.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .arg(&shown)
+        .output()
+        .expect("node must be installed to run the peer toolchain tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let drawn: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        drawn,
+        json!({
+            "w1": [
+                "Takes no steps with a shell: PowerShell 7 is missing there (Proofkin couldn't \
+                 bring it: no network)",
+                "MISS PowerShell 7 · not found · Proofkin couldn't bring it: no network · On its \
+                 machine: install it",
+                "OK Git 2.56.1",
+            ],
+            "w2": [null, "OK PowerShell 7 7.7.1 · brought by Proofkin, 256 MiB"],
+            "w3": [null],
+        })
+    );
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
 }
 
 /// #1205: a connected peer whose folder's repository GitHub refuses its account (SAML single

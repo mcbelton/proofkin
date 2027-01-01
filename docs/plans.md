@@ -65,6 +65,16 @@ report after api,tests @helper Write a one-paragraph status report
   models again, and its **Peers** card warns of the refusal (the model, since when, the
   provider's words and what to check) until the peer runs that model again
   ([A peer whose provider refuses the model](troubleshooting.md#a-peer-whose-provider-refuses-the-model)).
+- <a id="plan-powershell"></a>A step whose model gets a shell (full access in its folder, and not
+  `access=read`), or a pull request step with rounds, never goes to a Windows peer that reports
+  no PowerShell 7 that starts in the sandbox (issue #4895). A squad step goes to another member
+  (`w1 skipped: it has no PowerShell 7 that starts in the sandbox`), also when the peer refused
+  it for that, which uses up no attempt; a step pinned with `or #squad` goes to its squad. With
+  no member that has one, or pinned without a fallback, it waits, its card giving the command to
+  run on that machine or saying that Proofkin is bringing it there. It goes once that worker's
+  check in the sandbox finds one, without a restart. A peer that reports nothing, as an older
+  release or one that doesn't share its machine's readings with this boss, is sent steps as
+  before; the latter refuses one it can't take.
 - Peers using the same Proofkin home share the check slots and a random machine ID kept
   in `machine-id` there; the ID is never a host name or address. The web UI's **Peers**
   list and `/peers` show which connected peers share a machine and its running tasks,

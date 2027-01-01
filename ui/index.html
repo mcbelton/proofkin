@@ -1191,6 +1191,13 @@
             <p class="muted small setting-what" id="plan-install-ci-rust-hint">Off by default. When Rust versions differ, a CI fix can install CI's Rust toolchain on this worker with rustup and run the check with it. With this off, it leaves that check to CI.</p>
             <p class="form-error" id="plan-install-ci-rust-error" role="alert"></p>
           </section>
+          <section class="card setting" aria-labelledby="setting-bring-tools-h" data-setting="bring-tools">
+            <div class="card-head"><h3 id="setting-bring-tools-h">Tools for models' shell</h3></div>
+            <div class="setting-about"></div>
+            <button type="button" role="switch" class="merge-switch" id="plan-bring-tools" aria-checked="false" aria-describedby="plan-bring-tools-hint" disabled>Let Proofkin bring the tools a model's shell needs</button>
+            <p class="muted small setting-what" id="plan-bring-tools-hint">On by default. On Windows, when this machine lacks PowerShell 7 or Node.js as the agent starts, Proofkin downloads its own copy for its models' shell. With this off, install them yourself: without PowerShell 7, this agent takes no steps with a shell.</p>
+            <p class="form-error" id="plan-bring-tools-error" role="alert"></p>
+          </section>
           <section class="card setting" aria-labelledby="setting-auto-limits-h" data-setting="auto-limits">
             <div class="card-head"><h3 id="setting-auto-limits-h">Automatic limits</h3></div>
             <div class="setting-about"></div>

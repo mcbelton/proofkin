@@ -1628,12 +1628,26 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   toolchain** or with `proofkin machine install-ci-rust on|off --profile worker`. It is off by default
   ([CI's Rust toolchain](ci-fix-logs.md#cis-rust-toolchain-3935)). `proofkin doctor` warns
   on the same worker ([doctor](commands.md#doctor-and-rust-toolchains)).
+- <a id="peers-list-and-tools"></a>**The tools a model's shell needs**
+  ([#4895](https://github.com/mcbelton/proofkin/issues/4895)): a peer's **Details**, and a
+  connected digital worker's row in Settings, list the tools the peer reports, a line each:
+  **OK** with its version, and its size when Proofkin brought it; **Being brought** while
+  Proofkin brings it, with its size once it is there and until its check in the sandbox ends; or
+  **MISS** with why, why Proofkin couldn't bring it if it tried, and the command or the sentence
+  that helps on its machine. A peer that reports PowerShell 7 as missing takes no steps with a
+  shell: its row says so, and why, without opening **Details**. A peer that sends no report,
+  such as one on an older release or one that doesn't share its machine's readings, shows no
+  list. **Settings › This agent › Tools for models' shell** (`bring_tools`, on by default) lets
+  Proofkin download its own copy of PowerShell 7 or Node.js on Windows when the machine lacks
+  one ([the setting](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools)).
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
   composer and the tasks. The first visit to Settings builds its sections, including when
   you follow a link straight to one. They stay on the page for later visits.
   Its sections are **This agent** (name and identity, your name,
-  the ticket, pause, keep awake, limits, upgrades, **CI's Rust toolchain**, automatic resume and delegation), **Peers
+  the ticket, pause, keep awake, limits, upgrades, **CI's Rust toolchain**, **Tools for models'
+  shell** ([PowerShell 7 and Node.js on Windows](install.md#the-tools-a-models-shell-needs-on-windows)),
+  automatic resume and delegation), **Peers
   and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
   the pull request checks set with `proofkin share pull-requests`, and **Where CI's checks
@@ -1870,6 +1884,7 @@ setting's own `GET`:
 | `fix-main-first` | `GET /api/plans/fix-main-first` |
 | `work-off` | `GET /api/plans/work-off` |
 | `install-ci-rust` | `GET /api/plans/install-ci-rust` (`{"enabled": false}` by default; `PUT` the same shape to change it) |
+| `bring-tools` | `GET /api/plans/bring-tools` (`{"enabled": true}` by default; `PUT` the same shape to change it, for the agent's next start) |
 | `auto-limits` | `GET /api/plans/auto-limits` |
 | `delegate` | `GET /api/plans/delegate` |
 | `delegate-knowledge` | `GET /api/plans/delegate-knowledge` |

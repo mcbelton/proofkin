@@ -34,7 +34,8 @@ use super::m365::{
 };
 use super::placement::{
     BRANCH_HERE, FolderWait, FullMachine, IndependentWait, ModelWait, UpgradeHold, add_note,
-    folder_queue_card, pause_wait, queued_folder, signed_out, still_branch_here, waits_for_member,
+    folder_queue_card, no_shell, pause_wait, queued_folder, signed_out, still_branch_here,
+    waits_for_member,
 };
 use super::priority::RunLine;
 use super::prompts::{Earlier, NOT_DONE_NOTE, approval_text, issue_section, step_prompt_with};
@@ -815,6 +816,16 @@ fn quota_refused(result: &Result<Delivered>) -> bool {
     result
         .as_ref()
         .is_ok_and(|delivered| delivered.refused && delivered.quota_refused)
+}
+
+/// Whether `peer` refused `step`, and placement keeps the step off it now for want of a
+/// PowerShell 7 there (#4895, see [`no_shell`]).
+fn shell_refused(agent: &Agent, step: &Step, peer: &str, result: &Result<Delivered>) -> bool {
+    result.as_ref().is_ok_and(|delivered| delivered.refused)
+        && agent
+            .peers()
+            .iter()
+            .any(|info| info.name == peer && no_shell(step, info).is_some())
 }
 
 /// Whether the peer running a step in `state` is this agent or one of its owner's own: only
@@ -4705,7 +4716,9 @@ pub(crate) async fn run_plan_reporting(
                 // learned it, or the peer is too old to report it. Placement knows the limit
                 // from the refusal now: a squad step goes to a member with room, and any other
                 // step waits for a task to leave the peer's hour, saying so.
-                if quota_refused(&result) {
+                // The same for one its peer refused for want of a PowerShell 7 for its model's
+                // shell (#4895), which its load, sent before the refusal, says since.
+                if quota_refused(&result) || shell_refused(agent, step, &peer, &result) {
                     ctx.retro.moved(&id);
                     notes.remove(&id);
                     upgrade_waits.remove(&id);

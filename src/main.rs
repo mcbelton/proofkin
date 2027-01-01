@@ -10,6 +10,7 @@ use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use proofkin::audit::{AuditLog, AuditRecord, Outcome, PauseEvent};
 use proofkin::auth::{LoginMethod, ProviderTools};
 use proofkin::check_history::{now_ms, progress_line};
+use proofkin::llm::policy::tools::{Search, look};
 use proofkin::plan::{
     ANY_SQUAD, Choice, Plan, RunCancellation, SquadStore, StepState, run_plan_with,
 };
@@ -401,9 +402,10 @@ examples:
     /// Manage profiles.
     #[command(subcommand)]
     Profile(ProfileCommand),
-    /// Install the Claude/Codex bridge (Node packages) into ~/.proofkin/bridge.
-    /// Not needed for Copilot-only agents. `proofkin setup work-drive --profile P` puts a
-    /// profile's work folders where its builds run fast.
+    /// Install the Claude/Codex bridge (Node packages) into ~/.proofkin/bridge. On Windows,
+    /// first download PowerShell 7 and Node.js for models' shells if this machine has none that
+    /// will do. Copilot-only agents don't need the bridge. `proofkin setup work-drive
+    /// --profile P` puts a profile's work folders where its builds run fast.
     #[command(args_conflicts_with_subcommands = true)]
     Setup {
         #[command(subcommand)]
@@ -411,6 +413,9 @@ examples:
         /// npm registry/mirror to install from (default: your npm config, usually registry.npmjs.org).
         #[arg(long)]
         registry: Option<String>,
+        /// Don't download PowerShell 7 or Node.js: only say which this machine lacks.
+        #[arg(long)]
+        no_tools: bool,
     },
     /// Check this machine for everything agents need (CLIs, bridge, internet relay, profiles),
     /// say for each profile whether it is company-managed and how it knows, and its Dev Box,
@@ -1085,7 +1090,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Some(Command::Setup {
             command: None,
             registry,
+            no_tools,
         }) => {
+            // First: they come even where npm, which the bridge needs, is missing.
+            let machine = proofkin::brought_tools::missing::Machine::here();
+            proofkin::setup::bring_tools(&machine, !no_tools, |line| println!("{line}")).await;
             let script = proofkin::setup::install_bridge(registry.as_deref())?;
             println!("bridge installed: {}", script.display());
             println!(
@@ -1235,7 +1244,17 @@ mod tests {
             bridge.command,
             Some(Command::Setup {
                 command: None,
-                registry: Some(_)
+                registry: Some(_),
+                no_tools: false,
+            })
+        ));
+        let without = parse(&["--no-tools"]).unwrap();
+        assert!(matches!(
+            without.command,
+            Some(Command::Setup {
+                command: None,
+                no_tools: true,
+                ..
             })
         ));
         let drive = parse(&["work-drive", "--profile", "w", "--dry-run", "--size", "60"]).unwrap();
@@ -1249,6 +1268,7 @@ mod tests {
                     ..
                 }),
                 registry: None,
+                no_tools: false,
             })
         ));
         assert!(parse(&["--registry", "r", "work-drive", "--profile", "w"]).is_err());

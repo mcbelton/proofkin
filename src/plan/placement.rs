@@ -15,6 +15,7 @@ use super::forecast::{
 use super::{SquadStore, Step, Target};
 use crate::agent::{PeerGone, PeerInfo, PeerPaused, UpgradeDrain};
 use crate::check_history::{CheckHistory, sooner_text, timed_out_text};
+use crate::llm::policy::tools::{NO_POWERSHELL, NoPowershell, POWERSHELL};
 use crate::protocol::{Origin, Phase, Progress, Waiting};
 
 /// The peer [`choose_peer`] picked, and what the step's card and result say about it.
@@ -73,7 +74,8 @@ pub fn choose_peer(
 }
 
 /// A squad step waits at the boss, saying why: its members are paused, draining, full or kept
-/// off this machine, or none is on a managed machine (see [`super::managed`]).
+/// off this machine, have no PowerShell 7 for its model's shell, or none is on a managed machine
+/// (see [`super::managed`]).
 #[derive(Debug)]
 pub(super) struct PausedSquad(pub(super) String);
 
@@ -102,6 +104,8 @@ pub(crate) fn pause_wait(error: &anyhow::Error) -> Option<String> {
 /// (its provider refused it, its sign-in failed there (#4476), or its model list lacks it or is
 /// empty). A pinned step with a fallback squad goes there at once instead. One pinned to a peer
 /// whose provider's sign-in failed still goes there, and waits so once it failed there itself.
+/// A step pinned to a Windows peer without a PowerShell 7 for its model's shell waits so too
+/// (#4895).
 #[derive(Debug)]
 pub(crate) struct ModelWait {
     /// What its card says while it waits.
@@ -209,6 +213,38 @@ pub(crate) fn model_refusal(step: &Step, peer: &PeerInfo, now: u64) -> Option<St
         .iter()
         .any(|offered| offered.id.eq_ignore_ascii_case(&model)))
     .then(|| format!("its {provider} model list doesn't offer {model}"))
+}
+
+/// Why `peer` would refuse `step` for its model's shell (#4895), after "it" or its name
+/// [`NO_POWERSHELL`]: it is a Windows worker that reports no PowerShell 7, and a model would get a
+/// shell there, the step's own or, for a pull request step, its rounds'. A step that only reads,
+/// or goes to a folder without full access, has none. None as well for a peer that reports
+/// nothing, such as an older one.
+pub(super) fn no_shell(step: &Step, peer: &PeerInfo) -> Option<NoPowershell> {
+    let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+    let rounds = step.pr && !(step.update_off && step.comments_off && step.ci_off);
+    let gets_shell = (rounds || (step.runs_model() && !step.read_only))
+        && peer
+            .shares
+            .iter()
+            .any(|share| share.name == folder && share.access == crate::llm::Access::Full);
+    peer.load?.no_powershell.filter(|_| gets_shell)
+}
+
+/// Which of a squad's `members` have no PowerShell 7 for a step's shell, each with why, and what
+/// helps: nothing to do while Proofkin brings one of them its own.
+fn no_shell_anywhere(members: &[(String, NoPowershell)]) -> String {
+    let names: Vec<&str> = members.iter().map(|(name, _)| name.as_str()).collect();
+    let first = |why| members.iter().find(|(_, reason)| *reason == why);
+    let help = if let Some((name, _)) = first(NoPowershell::Bringing) {
+        format!("Proofkin is bringing it to {name}")
+    } else if first(NoPowershell::Missing).is_some() {
+        format!("on one of them, run `{}`", POWERSHELL.help)
+    } else {
+        "their tools on the Peers page say what helps".to_owned()
+    };
+    let have = if names.len() == 1 { "has" } else { "have" };
+    format!("{} {have} none; {help}", names.join(", "))
 }
 
 /// What a step pinned to `peer` says while it waits for the peer's provider to run its model
@@ -673,6 +709,17 @@ pub(super) fn choose_peer_with(
             if let Some(why) = other_refusal(peer) {
                 bail!("{why}");
             }
+            // Its model's shell would have no PowerShell 7 there (#4895).
+            if let Some(why) = no_shell(step, peer) {
+                return Err(ModelWait {
+                    text: format!(
+                        "waiting: {name} {NO_POWERSHELL}: {}, or move the step (Move to…)",
+                        why.help()
+                    ),
+                    why: format!("{name} {NO_POWERSHELL}"),
+                }
+                .into());
+            }
             // It drains to upgrade: started now, the step would hold the upgrade off (#4163).
             // A pull request step for a branch it holds still goes there (#1249).
             if (step.runs_model() || step.team.is_some())
@@ -726,6 +773,17 @@ pub(super) fn choose_peer_with(
                 None => true,
             });
             skipped.extend(model_skipped.iter().cloned());
+            // Never to a Windows member without a PowerShell 7 for its model's shell: it would
+            // refuse the step (#4895). With none that has one, the step waits.
+            let mut shell_less: Vec<(String, NoPowershell)> = Vec::new();
+            pool.retain(|p| match no_shell(step, p) {
+                Some(why) => {
+                    skipped.push(format!("{} skipped: it {NO_POWERSHELL}", p.name));
+                    shell_less.push((p.name.clone(), why));
+                    false
+                }
+                None => true,
+            });
             // Not to a peer draining so it can upgrade: the work it has goes on until it is idle.
             // A pull request step for the branch it holds (`holder`) follows that work: it still
             // takes it when no other member can (#1249), as one that work is kept off can't.
@@ -985,6 +1043,17 @@ pub(super) fn choose_peer_with(
             }
             if best.is_none() && !quota_held.is_empty() {
                 return Err(PausedSquad(quota_wait(name, &quota_held)).into());
+            }
+            if best.is_none() && !shell_less.is_empty() {
+                let mut text = format!(
+                    "waiting for a member of #{name} with a PowerShell 7 that starts in the \
+                     sandbox: {}",
+                    no_shell_anywhere(&shell_less)
+                );
+                if !model_skipped.is_empty() {
+                    text = format!("{text}; {}", model_skipped.join("; "));
+                }
+                return Err(PausedSquad(text).into());
             }
             // Every member that could run it can't run its model now (#1963): it waits here for
             // one that can, rather than fail or go back and forth between them.
@@ -1639,6 +1708,122 @@ mod tests {
             ),
             "an older peer keeps today's unbounded queue"
         );
+    }
+
+    /// Issue #4895: a Windows worker that reports no PowerShell 7 gets no step whose model gets a
+    /// shell: a squad step goes to another member, saying why, and waits when no member has one,
+    /// as one pinned there does, both with what helps. It still gets a step that only reads or
+    /// goes to a folder without full access, and a peer that reports nothing gets every step.
+    #[test]
+    fn a_step_with_a_shell_skips_a_worker_without_powershell_7_and_waits_when_none_has_it() {
+        let lacking = |why| crate::agent::PeerLoad {
+            slots: 2,
+            no_powershell: Some(why),
+            ..Default::default()
+        };
+        let mut peers = checked_peers(&["w1", "w2"]);
+        peers[0].load = Some(lacking(NoPowershell::Missing));
+        peers[1].load = Some(crate::agent::PeerLoad {
+            slots: 2,
+            ..Default::default()
+        });
+        let squads = SquadStore::default();
+        let history = CheckHistory::default();
+        let parse = |text: &str| Plan::parse(text).unwrap().steps.remove(0);
+        let any = parse("work #any:app fix it");
+        let none = "has no PowerShell 7 that starts in the sandbox";
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]),
+            ("w2".into(), Some(format!("on w2: w1 skipped: it {none}")))
+        );
+        let reads = parse("ask #any:app access=read What does it do?");
+        assert_eq!(
+            learned(&reads, &peers, &squads, &history, &[]),
+            ("w1".into(), None)
+        );
+
+        let error = |step: &Step, peers: &[PeerInfo]| {
+            choose_peer(step, peers, &squads, &HashMap::new(), None, &history)
+                .map(|choice| choice.peer.name)
+                .expect_err("it waits")
+        };
+        let waits = |step: &Step, peers: &[PeerInfo]| pause_wait(&error(step, peers)).unwrap();
+        let help = "`winget install --id Microsoft.PowerShell -e --source winget \
+                    --installer-type wix`";
+        let to_w1 = parse("work @w1:app fix it");
+        assert_eq!(
+            waits(&to_w1, &peers),
+            format!("waiting: w1 {none}: run {help} on it, or move the step (Move to…)")
+        );
+        // One with a fallback squad goes there at once, as when its peer refused its model.
+        assert_eq!(
+            error(&to_w1, &peers)
+                .downcast_ref::<ModelWait>()
+                .map(|w| w.why.clone()),
+            Some(format!("w1 {none}"))
+        );
+        peers[1].load = peers[0].load;
+        let squad = "waiting for a member of #any with a PowerShell 7 that starts in the sandbox: \
+                     w1, w2 have none";
+        assert_eq!(
+            waits(&any, &peers),
+            format!("{squad}; on one of them, run {help}")
+        );
+
+        // Nobody has to do anything while Proofkin brings it; nor does installing one help where
+        // the sandbox is what doesn't start.
+        for (why, pinned, all) in [
+            (
+                NoPowershell::Bringing,
+                "Proofkin is bringing it there",
+                "Proofkin is bringing it to w1",
+            ),
+            (
+                NoPowershell::Other,
+                "its tools on the Peers page say what helps",
+                "their tools on the Peers page say what helps",
+            ),
+        ] {
+            peers[0].load = Some(lacking(why));
+            peers[1].load = peers[0].load;
+            assert_eq!(
+                waits(&to_w1, &peers),
+                format!("waiting: w1 {none}: {pinned}, or move the step (Move to…)")
+            );
+            assert_eq!(waits(&any, &peers), format!("{squad}; {all}"));
+        }
+
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.access = Access::WorkspaceWrite;
+        }
+        assert_eq!(
+            learned(&any, &peers, &squads, &history, &[]).0,
+            "w1",
+            "its model gets no shell in a folder without full access"
+        );
+    }
+
+    /// Issue #4895: a pull request step's rounds run a model with a shell, unless all are off.
+    #[test]
+    fn a_pull_request_steps_rounds_keep_off_a_worker_without_powershell_7() {
+        let mut peers = checked_peers(&["w1"]);
+        peers[0].load = Some(crate::agent::PeerLoad {
+            slots: 2,
+            no_powershell: Some(NoPowershell::Missing),
+            ..Default::default()
+        });
+        let ship = |options: &str| {
+            Plan::parse(&format!(
+                "build @w1:app fix it\nship after build pr @w1:app {options} Ship it"
+            ))
+            .unwrap()
+            .steps
+            .remove(1)
+        };
+        assert!(no_shell(&ship(""), &peers[0]).is_some());
+        assert!(no_shell(&ship("comments=off ci=off"), &peers[0]).is_some());
+        let off = ship("update=off comments=off ci=off");
+        assert_eq!(no_shell(&off, &peers[0]), None);
     }
 
     /// A load whose hourly quota for the boss has `used` of 20 tasks, the next freeing at

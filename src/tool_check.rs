@@ -1,0 +1,525 @@
+//! Whether a model's shell has the tools it needs ([`TOOLS`], #4895), checked where it needs
+//! them: each tool says its version in a session of the Copilot CLI with a step's sandbox and
+//! `PATH` ([`StepShell`]). A tool that runs beside the sandbox may not start in it, so only an
+//! answer the CLI says came from the sandbox makes a tool OK. `proofkin doctor` prints what is
+//! found ([`doctor_lines`]), and a worker tells its boss ([`ToolCheck`]).
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use futures_util::future::BoxFuture;
+
+use crate::llm::copilot::UPDATE_CLI;
+use crate::llm::copilot::step_shell::{Answer, RUN_LIMIT, StepShell};
+use crate::llm::policy::tools::{NeededFor, Search, TOOLS, Tool, Version, version_in};
+use crate::protocol::ToolReport;
+
+/// What finds out about the tools, for a worker's report.
+pub trait ToolCheck: Send + Sync {
+    fn check(&self) -> BoxFuture<'_, Vec<ToolReport>>;
+}
+
+/// The real check, in the sandbox of a step's shell.
+#[derive(Default)]
+pub struct InSandbox {
+    /// Why no shell started at the last check, said once: it is made again while that lasts.
+    said: Mutex<Option<String>>,
+}
+
+impl ToolCheck for InSandbox {
+    fn check(&self) -> BoxFuture<'_, Vec<ToolReport>> {
+        Box::pin(async {
+            let (reports, no_shell) = check().await;
+            let why = no_shell.map(|error| format!("{error:#}"));
+            let mut said = self.said.lock().unwrap();
+            if *said != why {
+                if let Some(why) = &why {
+                    eprintln!("could not check the tools a model's shell needs: {why}");
+                }
+                *said = why;
+            }
+            reports
+        })
+    }
+}
+
+/// Why a tool is MISS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Why {
+    /// The sandbox itself didn't start, so nothing is known of the tool.
+    NoSandbox,
+    /// Its command didn't run, or ran beside the sandbox.
+    NotSandboxed,
+    Hung,
+    TooOld {
+        version: String,
+        oldest: Version,
+    },
+    NotFound,
+    /// The machine has it, but the sandbox can't read or start it.
+    CantStart,
+    NoVersion(Option<i64>),
+}
+
+impl Why {
+    /// In words, without what the tool printed: that may name the machine's folders, and the
+    /// boss gets this.
+    fn text(&self) -> String {
+        match self {
+            Why::NoSandbox => "the sandbox of a model's shell doesn't start".to_owned(),
+            Why::NotSandboxed => "its command didn't run in the sandbox".to_owned(),
+            Why::Hung => {
+                let limit = RUN_LIMIT.as_secs();
+                format!("it didn't answer in {limit} seconds and was stopped")
+            }
+            Why::TooOld { version, oldest } => {
+                let [major, minor, patch] = oldest;
+                format!("{version} is too old: it needs {major}.{minor}.{patch} or later")
+            }
+            Why::NotFound => "not found".to_owned(),
+            Why::CantStart => "it can't be started in the sandbox".to_owned(),
+            Why::NoVersion(Some(code)) => format!("it said no version (exit code {code})"),
+            Why::NoVersion(None) => "it said no version".to_owned(),
+        }
+    }
+
+    /// The one command or sentence that helps `tool`.
+    fn help(&self, tool: &Tool) -> &'static str {
+        match self {
+            Why::NoSandbox | Why::NotSandboxed if cfg!(target_os = "linux") => {
+                "install Bubblewrap (bwrap), e.g. sudo apt install bubblewrap"
+            }
+            Why::NoSandbox | Why::NotSandboxed => UPDATE_CLI,
+            _ => tool.help,
+        }
+    }
+}
+
+/// The version of `tool` by its `answer`, or why it is MISS. `on_machine`: whether one that
+/// will do was found outside the sandbox.
+fn judge(tool: &Tool, answer: &Answer, on_machine: bool) -> Result<String, Why> {
+    if answer.hung {
+        return Err(Why::Hung);
+    }
+    if !answer.sandboxed {
+        return Err(Why::NotSandboxed);
+    }
+    let said = answer.said.lines().find_map(|line| {
+        let version = line.trim().strip_prefix(tool.before_version)?;
+        let word = version.split_whitespace().next()?;
+        Some((word.to_owned(), version_in(word)?))
+    });
+    if let Some((version, numbers)) = said {
+        return match tool.oldest {
+            Some(oldest) if !tool.will_do(numbers) => Err(Why::TooOld { version, oldest }),
+            _ => Ok(version),
+        };
+    }
+    let text = answer.said.to_lowercase();
+    let says = |parts: &[&str]| parts.iter().any(|part| text.contains(part));
+    if answer.code == Some(126) || says(&["failed to run", "access is denied", "permission denied"])
+    {
+        return Err(Why::CantStart);
+    }
+    if answer.code == Some(127) || says(&["is not recognized as", "command not found"]) {
+        return Err(if on_machine {
+            Why::CantStart
+        } else {
+            Why::NotFound
+        });
+    }
+    Err(Why::NoVersion(answer.code))
+}
+
+/// What was found of a tool outside the sandbox. It never makes the tool OK.
+#[derive(Debug, Clone, Copy, Default)]
+struct Outside {
+    found: bool,
+    /// The disk space of Proofkin's copy, in bytes, if that is the one used.
+    brought: Option<u64>,
+}
+
+/// What the machine has of the tools, by name.
+fn outside() -> HashMap<&'static str, Outside> {
+    let search = Search::here();
+    let found = TOOLS.iter().filter_map(|tool| {
+        let found = tool.search(&search)?;
+        let size = || crate::resources::folder_size(&found.folder);
+        let outside = Outside {
+            found: true,
+            brought: found.brought.then(size),
+        };
+        Some((tool.name, outside))
+    });
+    found.collect()
+}
+
+/// The tools this machine's shells need.
+fn needed() -> impl Iterator<Item = &'static Tool> {
+    TOOLS
+        .into_iter()
+        .filter(|tool| cfg!(windows) || !tool.windows_only)
+}
+
+fn report(tool: &Tool, judged: Result<String, Why>, outside: Outside) -> ToolReport {
+    let (version, why) = match judged {
+        Ok(version) => (Some(version), None),
+        Err(why) => (None, Some(why)),
+    };
+    ToolReport {
+        name: tool.name.to_owned(),
+        ok: why.is_none(),
+        version,
+        brought: outside.brought.is_some(),
+        size: outside.brought,
+        help: why.as_ref().map(|why| why.help(tool).to_owned()),
+        why: why.map(|why| why.text()),
+        ..ToolReport::default()
+    }
+}
+
+/// Asks each of `tools` for its version with `run`, all at once.
+async fn ask<F: Future<Output = Answer>>(
+    tools: impl Iterator<Item = &'static Tool>,
+    outside: &HashMap<&'static str, Outside>,
+    run: impl Fn(&'static str) -> F,
+) -> Vec<ToolReport> {
+    let asked = tools.map(|tool| {
+        let answer = run(tool.version_command);
+        async move {
+            let outside = outside.get(tool.name).copied().unwrap_or_default();
+            report(tool, judge(tool, &answer.await, outside.found), outside)
+        }
+    });
+    futures_util::future::join_all(asked).await
+}
+
+/// Checks the tools in the sandbox of a step's shell. With why no shell started, if none did:
+/// each tool is MISS then.
+async fn check() -> (Vec<ToolReport>, Option<anyhow::Error>) {
+    let outside = tokio::task::spawn_blocking(outside);
+    let shell = StepShell::open().await;
+    let outside = outside.await.unwrap_or_default();
+    match shell {
+        Ok(shell) => {
+            let reports = ask(needed(), &outside, |command| shell.run(command)).await;
+            shell.close().await;
+            (reports, None)
+        }
+        Err(error) => {
+            let reports = needed().map(|tool| {
+                let outside = outside.get(tool.name).copied().unwrap_or_default();
+                report(tool, Err(Why::NoSandbox), outside)
+            });
+            (reports.collect(), Some(error))
+        }
+    }
+}
+
+/// `proofkin doctor`'s lines on the tools, and whether all work in a shell has what it needs on
+/// Windows. Elsewhere its verdict stays what it was without them.
+pub(crate) async fn doctor_lines() -> (Vec<String>, bool) {
+    let (reports, no_shell) = check().await;
+    let mut lines = Vec::new();
+    if let Some(error) = no_shell {
+        lines.push(format!("  A model's shell doesn't start here: {error:#}"));
+    }
+    lines.extend(reports.iter().map(doctor_line));
+    (lines, !cfg!(windows) || all_work_has_its_tools(&reports))
+}
+
+fn needed_for(report: &ToolReport) -> Option<NeededFor> {
+    let tool = TOOLS.iter().find(|tool| tool.name == report.name)?;
+    Some(tool.needed_for)
+}
+
+/// A tool's line: its version, or why it is missing, which work that stops, and what helps.
+fn doctor_line(report: &ToolReport) -> String {
+    let detail = if report.ok {
+        let version = report.version.as_deref().unwrap_or_default();
+        match report.size.filter(|_| report.brought) {
+            Some(size) => {
+                let size = crate::housekeeping::size_text(size);
+                format!("{version} (brought by Proofkin, {size})")
+            }
+            None => version.to_owned(),
+        }
+    } else {
+        let only = match needed_for(report) {
+            Some(NeededFor::RustWork) => " (only Rust work needs it)",
+            Some(NeededFor::NodeWork) => " (only Node.js work needs it)",
+            Some(NeededFor::AllWork) | None => "",
+        };
+        let why = report.why.as_deref().unwrap_or("missing");
+        let help = report.help.as_deref().unwrap_or_default();
+        format!("{why}{only}: {help}")
+    };
+    crate::setup::report_line(report.ok, &report.name, &detail)
+}
+
+/// Whether no tool is missing that all work in a shell needs. One that only Rust or Node.js
+/// work needs stops no other work.
+fn all_work_has_its_tools(reports: &[ToolReport]) -> bool {
+    let missing = reports.iter().filter(|report| !report.ok);
+    missing
+        .filter_map(needed_for)
+        .all(|needed| needed != NeededFor::AllWork)
+}
+
+/// The most tools a peer's report may have, and the most characters of its texts.
+const MAX_TOOLS: usize = 16;
+const MAX_NAME: usize = 40;
+const MAX_TEXT: usize = 200;
+
+/// A peer's report, kept within bounds: its words are shown to the owner.
+pub(crate) fn cleaned(reports: Vec<ToolReport>) -> Vec<ToolReport> {
+    let clean = |text: String, max: usize| {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        crate::team::clip(&text, max)
+    };
+    let kept = reports.into_iter().take(MAX_TOOLS);
+    kept.map(|report| ToolReport {
+        name: clean(report.name, MAX_NAME),
+        version: report.version.map(|text| clean(text, MAX_NAME)),
+        failed: report.failed.map(|text| clean(text, MAX_TEXT)),
+        why: report.why.map(|text| clean(text, MAX_TEXT)),
+        help: report.help.map(|text| clean(text, MAX_TEXT)),
+        ..report
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::policy::tools::{GIT, MSVC, NODE, POWERSHELL, RUST, WINDOWS_SDK};
+
+    /// What a tool printed in the sandbox, ending with `code`.
+    fn said(text: &str, code: i64) -> Answer {
+        Answer {
+            said: text.to_owned(),
+            code: Some(code),
+            sandboxed: true,
+            hung: false,
+        }
+    }
+
+    /// The reports of all tools, on any OS, of which the ones in `answers` answer so and the
+    /// others that they have a version that will do.
+    async fn reports(answers: &[(&'static Tool, Answer)]) -> Vec<ToolReport> {
+        let run = |command: &'static str| {
+            let of = |tool: &&Tool| tool.version_command == command;
+            let given = answers.iter().find(|(tool, _)| of(tool));
+            let answer = given.map(|(_, answer)| answer.clone()).unwrap_or_else(|| {
+                let tool = TOOLS.into_iter().find(|tool| of(tool)).unwrap();
+                said(&format!("{}99.1.2", tool.before_version), 0)
+            });
+            async move { answer }
+        };
+        ask(TOOLS.into_iter(), &HashMap::new(), run).await
+    }
+
+    async fn report_of(tool: &'static Tool, answer: Answer) -> ToolReport {
+        let mut reports = reports(&[(tool, answer)]).await;
+        let at = reports.iter().position(|report| report.name == tool.name);
+        reports.swap_remove(at.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_says_its_version_in_the_sandbox_is_ok_with_it() {
+        // As each tool says it on a Windows worker.
+        for (tool, text, code, version) in [
+            (&POWERSHELL, "PowerShell 7.6.11", 0, "7.6.11"),
+            (&NODE, "v24.18.0", 0, "24.18.0"),
+            (&GIT, "git version 2.56.1.vfs.0.1", 0, "2.56.1.vfs.0.1"),
+            (&RUST, "rustc 1.101.0 (0123abc 2026-10-01)", 0, "1.101.0"),
+            (
+                &MSVC,
+                "Microsoft (R) Incremental Linker Version 14.52.37032.0\r\n\r\n usage: LINK",
+                1100,
+                "14.52.37032.0",
+            ),
+            (
+                &WINDOWS_SDK,
+                "Microsoft (R) Windows (R) Resource Compiler Version 10.0.10011.16384\r\n",
+                0,
+                "10.0.10011.16384",
+            ),
+        ] {
+            let report = report_of(tool, said(text, code)).await;
+            assert!(report.ok, "{report:?}");
+            assert_eq!(report.version.as_deref(), Some(version));
+            assert_eq!((report.why, report.help), (None, None));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_cant_be_started_in_the_sandbox_is_missing_with_that_reason() {
+        let store = "ResourceUnavailable: Program 'node.exe' failed to run: An error occurred \
+                     trying to start process 'C:\\Users\\me\\node.exe'. Access is denied.";
+        for answer in [said(store, 1), said("bash: node: Permission denied", 126)] {
+            let report = report_of(&NODE, answer).await;
+            assert!(!report.ok);
+            assert_eq!(report.version, None);
+            let why = report.why.as_deref();
+            assert_eq!(why, Some("it can't be started in the sandbox"));
+            assert_eq!(report.help.as_deref(), Some(NODE.help));
+        }
+
+        // The sandbox hides a program it may not read: the machine has it all the same.
+        let hidden = said(
+            "node: The term 'node' is not recognized as a name of a cmdlet",
+            1,
+        );
+        assert_eq!(judge(&NODE, &hidden, true), Err(Why::CantStart));
+        assert_eq!(judge(&NODE, &hidden, false), Err(Why::NotFound));
+    }
+
+    #[tokio::test]
+    async fn a_run_beside_the_sandbox_is_never_ok_and_what_helps_is_the_sandboxs() {
+        let beside = Answer {
+            sandboxed: false,
+            ..said("v24.18.0", 0)
+        };
+        let ran_beside = report_of(&NODE, beside).await;
+        let found = Outside {
+            found: true,
+            brought: None,
+        };
+        let no_sandbox = report(&NODE, Err(Why::NoSandbox), found);
+        for report in [ran_beside, no_sandbox] {
+            assert!(!report.ok, "{report:?}");
+            assert_eq!(report.version, None);
+            assert!(report.why.unwrap().contains("sandbox"));
+            assert_ne!(report.help.as_deref(), Some(NODE.help));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_hung_is_missing_even_if_it_said_its_version() {
+        let hung = Answer {
+            hung: true,
+            code: None,
+            ..said("v24.18.0", 0)
+        };
+        let report = report_of(&NODE, hung).await;
+        assert!(!report.ok);
+        let why = report.why.as_deref();
+        assert_eq!(why, Some("it didn't answer in 60 seconds and was stopped"));
+    }
+
+    #[tokio::test]
+    async fn a_version_that_wont_do_is_missing_and_says_which_is_needed() {
+        // Without a `pwsh`, the shell itself is Windows PowerShell.
+        for (tool, text, expected) in [
+            (
+                &NODE,
+                "v16.20.2",
+                "16.20.2 is too old: it needs 18.0.0 or later",
+            ),
+            (
+                &POWERSHELL,
+                "PowerShell 5.1.26100.10248",
+                "5.1.26100.10248 is too old: it needs 7.4.0 or later",
+            ),
+        ] {
+            let report = report_of(tool, said(text, 0)).await;
+            assert!(!report.ok);
+            assert_eq!(report.why.as_deref(), Some(expected));
+            assert_eq!(report.help.as_deref(), Some(tool.help));
+        }
+    }
+
+    #[test]
+    fn another_program_of_a_tools_name_is_not_the_tool() {
+        let gits_link = said("link: missing operand\nTry 'link --help' for more.", 1);
+        assert_eq!(
+            judge(&MSVC, &gits_link, false),
+            Err(Why::NoVersion(Some(1)))
+        );
+        let coreutils = said("link (GNU coreutils) 8.32", 0);
+        assert_eq!(
+            judge(&MSVC, &coreutils, false),
+            Err(Why::NoVersion(Some(0)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_tool_that_only_rust_or_node_work_needs_stops_no_other_work() {
+        let missing = || said("bash: command not found", 127);
+        let reports_without = |tool| async move { reports(&[(tool, missing())]).await };
+        for tool in [&RUST, &MSVC, &WINDOWS_SDK, &NODE] {
+            let reports = reports_without(tool).await;
+            assert_eq!(reports.iter().filter(|report| !report.ok).count(), 1);
+            assert!(all_work_has_its_tools(&reports), "{}", tool.name);
+        }
+        for tool in [&POWERSHELL, &GIT] {
+            let reports = reports_without(tool).await;
+            assert!(!all_work_has_its_tools(&reports), "{}", tool.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_has_a_line_a_tool_with_its_version_or_the_one_command_that_helps() {
+        let answers = [
+            (&POWERSHELL, said("PowerShell 7.1.0", 0)),
+            (&NODE, said("v26.15.1", 0)),
+            (&RUST, said("bash: rustc: command not found", 127)),
+        ];
+        let mut reports = reports(&answers).await;
+        reports[1].brought = true;
+        reports[1].size = Some(90 << 20);
+        let lines: Vec<String> = reports.iter().map(doctor_line).collect();
+        assert_eq!(
+            lines[..4],
+            [
+                "  MISS PowerShell 7           7.1.0 is too old: it needs 7.4.0 or later: winget \
+                 install --id Microsoft.PowerShell -e --source winget --installer-type wix",
+                "  OK   Node.js                26.15.1 (brought by Proofkin, 90 MiB)",
+                "  OK   Git                    99.1.2",
+                "  MISS Rust                   not found (only Rust work needs it): install Rust \
+                 with rustup (https://rustup.rs)",
+            ]
+        );
+        assert_eq!(lines.len(), TOOLS.len());
+    }
+
+    #[test]
+    fn a_peers_report_is_kept_within_bounds() {
+        let long = Some("x\n\u{1b}".repeat(500));
+        let report = ToolReport {
+            name: "Node\u{1b}[31m.js".to_owned(),
+            version: long.clone(),
+            failed: long.clone(),
+            why: long.clone(),
+            help: long,
+            ..ToolReport::default()
+        };
+        let kept = cleaned(vec![report; 40]);
+        assert_eq!(kept.len(), MAX_TOOLS);
+        assert_eq!(kept[0].name, "Node[31m.js");
+        let ToolReport {
+            version,
+            failed,
+            why,
+            help,
+            ..
+        } = &kept[0];
+        for (text, most) in [
+            (version, MAX_NAME),
+            (failed, MAX_TEXT),
+            (why, MAX_TEXT),
+            (help, MAX_TEXT),
+        ] {
+            let text = text.as_deref().unwrap();
+            assert_eq!(text.chars().count(), most);
+            assert!(!text.contains(char::is_control), "{text:?}");
+        }
+        let help = POWERSHELL.help.to_owned();
+        let own = ToolReport {
+            help: Some(help),
+            ..ToolReport::default()
+        };
+        assert_eq!(cleaned(vec![own.clone()]), [own], "ours are kept whole");
+    }
+}

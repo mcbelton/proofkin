@@ -484,6 +484,12 @@ impl Inner {
                 bail!("{why}");
             }
         }
+        if let Some(message) = self.shell_refusal(task, access) {
+            return Err(anyhow::Error::new(crate::audit::Refusal {
+                by: "powershell",
+                message,
+            }));
+        }
         let now = Instant::now();
         let mut log = self.task_log.lock().unwrap();
         let window = log.entry(entry_id).or_default();
@@ -848,6 +854,9 @@ impl Inner {
             check_reads_only(task)?;
         }
         self.check_repo_access(id, task).await?;
+        if super::refusals::gets_shell(task, Access::Full) {
+            self.find_shell_tools().await;
+        }
         // A step pinned to a factory release runs on it or not at all (#3048).
         if let Some(release) = &task.release {
             if !release.well_formed(task.agent.as_deref()) {

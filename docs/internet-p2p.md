@@ -972,7 +972,8 @@ SEC-PEERS-1).
 
 **Machine readings by choice.** An agent sends its [machine's readings](accounts-and-profiles.md#machine-telemetry)
 to your own peers: processor use, memory, disks and the work running there, with their last
-hour. Processor use over time can show when someone is at the machine, so another person's
+hour, and which [tools its models' shell](lifecycle.md#a-windows-worker-and-its-shell) has.
+Processor use over time can show when someone is at the machine, so another person's
 peer gets only what scheduling needs: this agent's free task slots and whether there's room
 for a task now. Room means a slot is free past the tasks waiting, and by its last reading the
 machine is neither short of memory or disk nor at its task budget. Its boss places work by

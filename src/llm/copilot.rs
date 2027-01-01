@@ -4,6 +4,7 @@ pub(crate) mod fake_cli;
 mod outputs;
 mod permissions;
 pub(super) mod renewal;
+pub(crate) mod step_shell;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,17 +28,20 @@ use tokio::time::Instant;
 
 use super::activity::{CallTimeout, ModelSilent, PROBE_LIMIT};
 use super::images::{ImageFile, ImageFiles};
+use super::policy::tools::{NO_POWERSHELL, POWERSHELL};
 use super::policy::{
     BuildTools, PRIVATE_OUTPUTS, RustToolchain, SAVED_OUTPUT, Workspace, home_secret_paths,
     patch_paths, temp_folder,
 };
 use super::{Access, ActivityReporter, LlmTask, Provider, Ran, Usage};
+use crate::brought_tools::InUse;
 use crate::mcp::McpServer;
 use crate::profile::{CopilotCredentials, DEFAULT_GITHUB_HOST, Profile, github_login};
 use crate::protocol::{ActivityCheck, ActivityCheckStatus};
 
+pub(crate) use cli::UPDATE_CLI;
 pub use cli::{CliCheck, check_cli, find_copilot_cli};
-use cli::{client_options, shell_env, start_client};
+use cli::{client_options, first_powershell, shell_env, start_client};
 use outputs::{PrivateOutputs, SHOWN, cut_to, shared_folders, was_cut};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
@@ -154,17 +158,27 @@ and don't report it as your change. Shell commands run without network access or
 sign-ins, so don't try `gh`, downloads or `Get-CimInstance` in them. `read_powershell` waits \
 600 seconds at most.";
 
+/// What it is told on Windows too, where its shell is a PowerShell 7 or it gets none (#4895): the
+/// CLI calls it `powershell`, for which models write what Windows PowerShell 5.1 takes.
+const POWERSHELL_NOTE: &str = "Your shell is PowerShell 7 (`pwsh`), not Windows PowerShell 5.1: \
+`&&` and `||` work.";
+
 /// The instructions a task's model gets: its prompt, with [`TEMP_FOLDER_NOTE`] first when its
-/// shell commands get the temp folder (`shell_gets_temp`), after the rule for external content,
-/// which always leads.
-fn task_instructions(prompt: &str, shell_gets_temp: bool) -> String {
+/// shell commands get the temp folder (`shell_gets_temp`), and [`POWERSHELL_NOTE`] on `windows`,
+/// after the rule for external content, which always leads.
+fn task_instructions(prompt: &str, shell_gets_temp: bool, windows: bool) -> String {
     if !shell_gets_temp {
         return prompt.to_owned();
     }
+    let note = if windows {
+        format!("{TEMP_FOLDER_NOTE} {POWERSHELL_NOTE}")
+    } else {
+        TEMP_FOLDER_NOTE.to_owned()
+    };
     let rule = crate::boundary::DIRECTIVE;
     match prompt.strip_prefix(rule) {
-        Some(task) => format!("{rule}{TEMP_FOLDER_NOTE}\n\n{task}"),
-        None => format!("{TEMP_FOLDER_NOTE}\n\n{prompt}"),
+        Some(task) => format!("{rule}{note}\n\n{task}"),
+        None => format!("{note}\n\n{prompt}"),
     }
 }
 
@@ -225,6 +239,24 @@ enum SandboxSupport {
 }
 
 impl SandboxSupport {
+    /// What the CLI of `client` says of this host.
+    async fn of(client: &Client) -> Self {
+        match client.rpc().sandbox().get_host_support().await {
+            Ok(support) if support.supported => SandboxSupport::Supported {
+                denied_paths: support
+                    .capabilities
+                    .iter()
+                    .any(|c| c.name == "denied_paths" && c.supported),
+            },
+            Ok(support) => SandboxSupport::Unsupported(
+                support
+                    .reason
+                    .unwrap_or_else(|| "no sandbox backend on this host".into()),
+            ),
+            Err(_) => SandboxSupport::Unknown,
+        }
+    }
+
     fn denied_paths(&self) -> bool {
         match self {
             SandboxSupport::Supported { denied_paths } => *denied_paths,
@@ -246,7 +278,8 @@ impl SandboxSupport {
 /// Windows they may also read and run, not write, the folders in Visual Studio and Windows Kits
 /// of the MSVC linker and C compiler, and those the MSVC environment of a developer prompt that
 /// the Copilot CLI starts with names (`PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`),
-/// and Node.js's folder ([`BuildTools`]); no folder those variables name elsewhere.
+/// and the folders of PowerShell 7 and Node.js, the machine's or Proofkin's copies
+/// ([`super::policy::tools::TOOLS`]); no folder those variables name elsewhere.
 /// The MCP servers a task may use (its folder owner's, and the one that runs the task's
 /// checks) run outside it, with the owner's rights, as at the other access levels and as the
 /// checks after the model do. They may also read, not write, `outputs`, the session's own folder
@@ -285,12 +318,12 @@ fn sandbox_policy(
     outputs: Option<&Path>,
 ) -> SandboxConfig {
     let denied = denied_paths(secrets, rust);
-    let mut reads = tools.readable(&denied);
+    let mut readable = rust.readable_with(&denied, tools);
     if let Some(outputs) = outputs {
-        reads.extend(super::policy::named_and_real(outputs));
-        reads.dedup();
+        let named = super::policy::named_and_real(outputs);
+        readable.extend(rust.granted(named, &denied));
+        readable.dedup();
     }
-    let readable = rust.readable_with(&denied, reads);
     let mut filesystem = serde_json::Map::new();
     if !readable.is_empty() {
         filesystem.insert("readonlyPaths".to_owned(), json!(readable));
@@ -384,6 +417,18 @@ pub struct CopilotBackend {
     /// Its last call failed on that sign-in (#4476): new runs need another one, once its
     /// profile has another token.
     signed_out: AtomicBool,
+    /// The folders of the PowerShell 7 and Node.js its models' shells have, as it found them
+    /// when it started: its `PATH` is fixed since. A run on a machine that has others by now
+    /// needs another one ([`renewal`]).
+    tools: Vec<PathBuf>,
+    /// On Windows, the PowerShell 7 its `PATH` starts with, which is its models' shell. Without
+    /// one, or once it is gone, that would be Windows PowerShell 5.1: no run with a shell goes on
+    /// it then (#4895).
+    powershell: Option<PathBuf>,
+    /// Whether its models' shell needs one: on Windows.
+    needs_powershell: bool,
+    /// Keeps the copies Proofkin brought among them from being removed while its runs go on.
+    _held: Vec<InUse>,
 }
 
 /// How long a stopped session may take to abort, in awake time: a CLI that didn't answer by
@@ -414,14 +459,12 @@ impl CopilotBackend {
         if creds.host != DEFAULT_GITHUB_HOST {
             env.push(("COPILOT_GH_HOST".to_owned(), creds.host.clone().into()));
         }
-        env.extend(
-            shell_env(
-                &BuildTools::from_env(),
-                &RustToolchain::from_env(),
-                std::env::var_os("PATH"),
-            )
-            .await?,
-        );
+        let tools = BuildTools::from_env();
+        // Before it starts, so that nothing removes them in between.
+        let held = tools.hold_brought();
+        let shell = shell_env(&tools, &RustToolchain::from_env(), std::env::var_os("PATH")).await?;
+        let powershell = first_powershell(&shell, &tools);
+        env.extend(shell);
         let started =
             start_client(|program| client_options(program, &env, Some(&creds.token))).await?;
         if let Some(note) = &started.note {
@@ -429,20 +472,7 @@ impl CopilotBackend {
         }
         let client = started.client;
         let login = github_login(&creds.token, &creds.host);
-        let sandbox = match client.rpc().sandbox().get_host_support().await {
-            Ok(support) if support.supported => SandboxSupport::Supported {
-                denied_paths: support
-                    .capabilities
-                    .iter()
-                    .any(|c| c.name == "denied_paths" && c.supported),
-            },
-            Ok(support) => SandboxSupport::Unsupported(
-                support
-                    .reason
-                    .unwrap_or_else(|| "no sandbox backend on this host".into()),
-            ),
-            Err(_) => SandboxSupport::Unknown,
-        };
+        let sandbox = SandboxSupport::of(&client).await;
         Ok(Self {
             client,
             login,
@@ -453,6 +483,10 @@ impl CopilotBackend {
             frozen: Arc::default(),
             signed_in_with: (creds.token, creds.host),
             signed_out: AtomicBool::new(false),
+            tools: tools.shell_folders(),
+            powershell,
+            needs_powershell: cfg!(windows),
+            _held: held,
         })
     }
 
@@ -470,6 +504,19 @@ impl CopilotBackend {
     /// Whether its last call failed on its sign-in (see [`Self::note_sign_in`]).
     pub(super) fn is_signed_out(&self) -> bool {
         self.signed_out.load(Ordering::SeqCst)
+    }
+
+    /// Whether its models' shells have the tools in `folders`, the PowerShell 7 and Node.js the
+    /// machine has now, which is what a new session's sandbox lets them read.
+    pub(super) fn has_tools(&self, folders: &[PathBuf]) -> bool {
+        self.tools == folders
+    }
+
+    /// Whether its models' shell would be Windows PowerShell 5.1: it started without a
+    /// PowerShell 7, or that one is gone and no other CLI started since.
+    fn lacks_powershell(&self) -> bool {
+        let there = || self.powershell.as_ref().is_some_and(|pwsh| pwsh.is_file());
+        self.needs_powershell && !there()
     }
 
     /// Whether its CLI signed in with the token of `creds`.
@@ -687,6 +734,10 @@ impl CopilotBackend {
                     "  copilot: no OS sandbox on this host ({reason}); running without shell commands"
                 );
                 Access::WorkspaceWrite
+            }
+            // It would be Windows PowerShell 5.1's: the task doesn't run rather than in that.
+            (_, Access::Full) if self.lacks_powershell() && !task.question_only => {
+                return Err(no_powershell_here().into());
             }
             _ => access,
         };
@@ -950,7 +1001,8 @@ impl CopilotBackend {
             // Its session has the task and the images.
             task_message(GO_ON.to_owned(), &[])
         } else {
-            let instructions = task_instructions(&task.prompt, policy.temp.is_some());
+            let shell = policy.temp.is_some();
+            let instructions = task_instructions(&task.prompt, shell, cfg!(windows));
             task_message(instructions, images.files())
         };
         let wait = session.send_and_wait(message);
@@ -1055,6 +1107,20 @@ impl CopilotBackend {
             .with_context(context)
             .with_usage(usage))
     }
+}
+
+/// Why a task whose model gets a shell doesn't run on this machine, which has no PowerShell 7 for
+/// it (#4895). A worker says so before it takes one; a pull request step's later round, and its
+/// owner's own task, come here.
+fn no_powershell_here() -> anyhow::Error {
+    anyhow::Error::new(crate::audit::Refusal {
+        by: "powershell",
+        message: format!(
+            "the task's model gets a shell, and this machine {NO_POWERSHELL}: run `proofkin \
+             setup`, which brings one, or `{}`",
+            POWERSHELL.help
+        ),
+    })
 }
 
 /// `error`, as Copilot refusing `task`'s model when it says so and the model did no work in
@@ -2254,8 +2320,8 @@ mod tests {
                     .before_tool(shell, &command)
                     .and_then(|o| o.modified_args)
             });
-            let plain = task_instructions("Fix the build.", temp.is_some());
-            let after_rule = task_instructions(&ruled, temp.is_some());
+            let plain = task_instructions("Fix the build.", temp.is_some(), false);
+            let after_rule = task_instructions(&ruled, temp.is_some(), false);
             if access == Access::Full {
                 assert_eq!(temp, Some(temp_folder(dir.path())));
                 assert!(prefixed.iter().all(Option::is_some), "{prefixed:?}");
@@ -2270,6 +2336,19 @@ mod tests {
         }
         let question = shell_temp(Access::Full, true, dir.path());
         assert_eq!(question, None, "a chat question's model has no shell");
+    }
+
+    /// Issue #4895: the CLI calls the shell `powershell` on Windows, whichever it starts.
+    #[test]
+    fn only_a_task_with_a_shell_on_windows_is_told_that_its_shell_is_powershell_7() {
+        let says = "Your shell is PowerShell 7 (`pwsh`), not Windows PowerShell 5.1";
+        let rule = crate::boundary::DIRECTIVE;
+        let ruled = format!("{rule}Fix the build.");
+        let told = task_instructions(&ruled, true, true);
+        assert!(told.starts_with(rule) && told.contains(says), "{told}");
+        assert!(told.ends_with("\n\nFix the build."), "{told}");
+        assert!(!task_instructions(&ruled, true, false).contains(says));
+        assert_eq!(task_instructions(&ruled, false, true), ruled, "no shell");
     }
 
     #[test]
@@ -4542,8 +4621,14 @@ mod tests {
             ],
             ..Default::default()
         };
-        let path = std::env::join_paths([&git_bin, &node_dir]).unwrap();
-        let tools = BuildTools::locate(Some(found), Some(path.as_os_str()));
+        let search = crate::llm::policy::tools::Search {
+            windows: true,
+            program_files: None,
+            path: Some(std::env::join_paths([&git_bin, &node_dir]).unwrap()),
+            tools: None,
+            version: &|_| Some([24, 1, 0]),
+        };
+        let tools = BuildTools::locate(Some(found), Some(&search));
         let msvc_folders = [
             linker_bin.clone(),
             vc_lib.clone(),
@@ -4553,7 +4638,7 @@ mod tests {
             vc.clone(),
         ];
         assert_eq!(tools.msvc_folders, msvc_folders);
-        let node = tools.node.clone().expect("Node.js's folder");
+        let node = tools.node.clone().expect("Node.js").folder;
         assert_eq!(
             std::fs::canonicalize(&node).unwrap(),
             std::fs::canonicalize(&node_dir).unwrap()
@@ -4565,7 +4650,7 @@ mod tests {
         let rust = RustToolchain::default();
         let config = sandbox_policy(true, vec![ssh.clone(), token.clone()], &rust, &tools, None);
         let config = serde_json::to_value(config).unwrap();
-        let readable = [linker_bin.clone(), vc_lib, ucrt, sdk_bin, vc, node.clone()];
+        let readable = [node, linker_bin, vc_lib, ucrt, sdk_bin, vc];
         assert_eq!(policy_paths(&config, "readonlyPaths"), readable);
         assert_eq!(policy_paths(&config, "deniedPaths"), [ssh.clone(), token]);
         assert!(
@@ -4635,6 +4720,37 @@ mod tests {
                 .before_tool("view", &json!({ "path": "src" }))
                 .is_none()
         );
+    }
+
+    /// Issue #4895: the sandbox lets the shell read and run, never write, the folders of the
+    /// PowerShell 7 and Node.js the table finds, the machine's or Proofkin's copies, unless one
+    /// lies in a denied path, by its name or behind a link. Off Windows they get no grant.
+    #[test]
+    fn the_shell_may_read_and_run_the_powershell_and_node_found_outside_every_denied_path() {
+        use crate::llm::policy::tools::{NODE, POWERSHELL, tests::FakeMachine};
+        let mut machine = FakeMachine::new();
+        let (pwsh_copy, node_copy) = (machine.bring(&POWERSHELL), machine.bring(&NODE));
+        let granted = |machine: &FakeMachine, windows: bool, secret: PathBuf| {
+            let tools = BuildTools::locate(None, Some(&machine.search(windows)));
+            let rust = RustToolchain::default();
+            let config = sandbox_policy(true, vec![secret], &rust, &tools, None);
+            let config = serde_json::to_value(config).unwrap();
+            assert!(policy_paths(&config, "readwritePaths").is_empty());
+            policy_paths(&config, "readonlyPaths")
+        };
+        let ssh = machine.root.path().join("home").join(".ssh");
+        let copies = [pwsh_copy.clone(), node_copy.clone()];
+        assert_eq!(granted(&machine, true, ssh.clone()), copies);
+        assert!(granted(&machine, false, ssh.clone()).is_empty());
+        let copies = pwsh_copy.parent().unwrap().to_path_buf();
+        assert_eq!(granted(&machine, true, copies.clone()), [node_copy]);
+        let linked = machine.root.path().join("linked");
+        crate::llm::policy::tests::link_dir(&copies, &linked);
+        assert_eq!(granted(&machine, true, linked).len(), 1);
+
+        let pwsh = machine.install("Program Files/PowerShell/7", "pwsh.exe", "7.6.0");
+        let node = machine.node_on_path("nodejs", "v22.1.0");
+        assert_eq!(granted(&machine, true, ssh), [pwsh, node]);
     }
 
     /// Issue #1524: from the toolset a discovery found, which gives `PATH`, `LIB` and `INCLUDE`

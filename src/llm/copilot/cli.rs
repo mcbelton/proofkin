@@ -194,7 +194,7 @@ impl Candidates {
 }
 
 /// How to update the Copilot CLI.
-const UPDATE_CLI: &str = "update the Copilot CLI (e.g. npm install -g @github/copilot@latest or \
+pub(crate) const UPDATE_CLI: &str = "update the Copilot CLI (e.g. npm install -g @github/copilot@latest or \
                           winget upgrade GitHub.Copilot)";
 
 /// A started client of a Copilot CLI.
@@ -327,7 +327,9 @@ fn same_env_name(a: &OsStr, b: &OsStr) -> bool {
 /// for the toolset `tools` found (`PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`,
 /// #1524), and a `PATH` (the developer prompt's, else `path`) with the Node.js its `node`
 /// really runs first (#17). Where a Rust home is linked, use the targets for the CLI's
-/// toolchain discovery and put Cargo's real `bin` ahead of the link (#3343).
+/// toolchain discovery and put Cargo's real `bin` ahead of the link (#3343). Ahead of all go
+/// the folders the table of tools puts first ([`BuildTools::first_on_path`], #4895):
+/// PowerShell 7's, which the CLI then takes for its shell, and a brought Node.js's.
 /// They reach the shell only through the CLI's environment
 /// ([`env_with_overrides`]), never through a prefix of its commands: the CLI would take every
 /// folder a `$env:PATH = …` names for a path the command uses, which the shell check refuses
@@ -363,6 +365,14 @@ pub(super) async fn shell_env(
             env.push(("RUSTUP_HOME".to_owned(), rustup.into_os_string()));
         }
     }
+    let first = tools.first_on_path(&rust.readable_with(&denied, tools));
+    for folder in first.iter().rev() {
+        let rest = updated.as_deref().or(path.as_deref());
+        updated = Some(
+            prepend_path(folder, rest.into_iter().flat_map(std::env::split_paths))
+                .context("adding the shell's tools to the Copilot CLI's PATH")?,
+        );
+    }
     if let Some(real) = updated {
         match developer {
             Some(at) => env[at].1 = real,
@@ -370,6 +380,16 @@ pub(super) async fn shell_env(
         }
     }
     Ok(env)
+}
+
+/// The PowerShell 7 of `tools`, where the `PATH` of `env`, which [`shell_env`] gave for them,
+/// starts with its folder: the CLI takes the first `pwsh` on it for its models' shell, and
+/// Windows PowerShell 5.1 when there is none.
+pub(super) fn first_powershell(env: &[(String, OsString)], tools: &BuildTools) -> Option<PathBuf> {
+    let (_, path) = env.iter().find(|(name, _)| name == "PATH")?;
+    let folder = &tools.powershell.as_ref()?.folder;
+    let first = std::env::split_paths(path).next()?;
+    (first == *folder).then(|| folder.join("pwsh.exe"))
 }
 
 /// The environment the Copilot CLI starts with: `inherited`, this process's, with `overrides`
@@ -1052,6 +1072,61 @@ mod tests {
                 msvc.elsewhere[0].clone()
             ]
         );
+    }
+
+    /// Issue #4895: `PATH` starts with PowerShell 7's folder, then a brought Node.js's, ahead
+    /// of a linked Cargo's `bin`; the machine's own Node.js keeps its place, a folder the
+    /// sandbox refuses isn't put first, and off Windows nothing changes. Only a `PATH` that
+    /// starts with it makes the shell a PowerShell 7 the sandbox reads.
+    #[tokio::test]
+    async fn path_starts_with_powershell_7_then_a_brought_node_and_off_windows_stays_as_it_was() {
+        use crate::llm::policy::tests::link_dir;
+        use crate::llm::policy::tools::{NODE, tests::FakeMachine};
+
+        let mut machine = FakeMachine::new();
+        let pwsh = machine.install("Program Files/PowerShell/7", "pwsh.exe", "7.6.0");
+        let node = machine.bring(&NODE);
+        let cargo = machine.install("drive/cargo/bin", "cargo", "");
+        let home = machine.install("home", "notes", "");
+        link_dir(cargo.parent().unwrap(), &home.join(".cargo"));
+        let linked = RustToolchain::locate(None, None, Some(&home));
+        let other = machine.install("other", "notes", "");
+        // The PATH it starts with, and whether its shell is then a PowerShell 7.
+        let start = async |machine: &FakeMachine, windows: bool, rust: &RustToolchain| {
+            let tools = BuildTools::locate(None, Some(&machine.search(windows)));
+            let path = std::env::join_paths([&other, &pwsh]).unwrap();
+            let env = shell_env(&tools, rust, Some(path)).await.unwrap();
+            let seven = first_powershell(&env, &tools).is_some_and(|pwsh| pwsh.is_file());
+            let path = env.into_iter().find(|(name, _)| name == "PATH");
+            let path = path.map(|(_, path)| std::env::split_paths(&path).collect::<Vec<_>>());
+            (path, seven)
+        };
+        let none = RustToolchain::default();
+        let first = [pwsh.clone(), node.clone()];
+        let with = |rest: &[&PathBuf]| {
+            let rest = rest.iter().map(|folder| (*folder).clone());
+            Some(first.iter().cloned().chain(rest).collect::<Vec<_>>())
+        };
+        assert_eq!(start(&machine, true, &none).await, (with(&[&other]), true));
+        assert_eq!(
+            start(&machine, true, &linked).await,
+            (with(&[&cargo, &other]), true)
+        );
+        assert_eq!(start(&machine, false, &none).await, (None, false));
+
+        // A folder that holds Cargo's home isn't granted.
+        let holds = RustToolchain {
+            cargo_home: Some(machine.install("Program Files/PowerShell/7/cargo", "notes", "")),
+            rustup_home: None,
+        };
+        let refused = vec![node, other.clone(), pwsh.clone()];
+        assert_eq!(start(&machine, true, &holds).await, (Some(refused), false));
+
+        machine.node_on_path("nodejs", "v22.1.0");
+        let own = vec![pwsh.clone(), other.clone()];
+        assert_eq!(start(&machine, true, &none).await, (Some(own), true));
+        std::fs::remove_file(pwsh.join("pwsh.exe")).unwrap();
+        assert_eq!(start(&machine, true, &none).await, (None, false));
     }
 
     #[tokio::test]

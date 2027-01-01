@@ -19,6 +19,7 @@ pub mod azure_repos;
 pub mod backlog;
 pub mod boundary;
 pub mod branch_needs;
+pub mod brought_tools;
 pub mod capacity;
 mod cargo_deps;
 pub mod changed_tests;
@@ -133,6 +134,7 @@ pub mod telemetry;
 #[cfg(any(test, feature = "test-peers"))]
 #[doc(hidden)]
 pub mod test_peers;
+pub mod tool_check;
 pub mod tool_progress;
 pub mod toolchain;
 pub mod tracker;

@@ -1,0 +1,40 @@
+{
+  "claims": [
+    {
+      "id": "TOOLS-BRING-MISSING",
+      "area": "workspace",
+      "claim": "On Windows, `proofkin setup` and each start of a serving agent download PowerShell 7, and Node.js, only when the machine has none that will do; with the machine's own, and on Linux and macOS, nothing is downloaded. The first start after an upgrade brings the version the new release names, and the older one is removed once nothing holds it. A Copilot run that starts after the tools changed gets another Copilot CLI, which has them, while a run under way keeps its own (issue #4895).",
+      "tests": [
+        "lib::brought_tools::missing::the_machines_own_tools_are_used_without_a_download",
+        "lib::brought_tools::missing::node_is_brought_only_when_the_machine_has_none_that_will_do",
+        "lib::brought_tools::missing::nothing_is_brought_when_turned_off_nor_on_linux_and_macos",
+        "lib::workers::tools::the_first_start_after_an_upgrade_brings_the_new_version_and_the_old_goes_once_unused",
+        "lib::llm::policy::tools::the_copies_held_for_a_copilot_cli_stay_until_it_lets_them_go",
+        "lib::llm::copilot::renewal::runs_after_new_tools_came_get_another_cli_and_the_one_under_way_keeps_its_own"
+      ]
+    },
+    {
+      "id": "TOOLS-BRING-SAID",
+      "area": "workspace",
+      "claim": "`proofkin setup` says each tool it brought with its size and folder, or why it couldn't and what helps, and goes on. A serving agent reports each tool to the peers that get its machine's readings: while it is brought, then its version and size, or the reason it failed, without a path of the machine. One tool's failure doesn't keep the other from coming, and it is tried again at the next start (issue #4895).",
+      "tests": [
+        "lib::setup::setup_brings_what_is_missing_and_says_its_size_or_why_not",
+        "lib::workers::tools::a_tool_that_cant_be_brought_is_reported_with_the_reason_and_the_rest_still_comes",
+        "lib::brought_tools::missing::a_copy_whose_program_is_gone_is_a_failure_that_says_so",
+        "lib::agent::tool_reports::a_load_tells_the_tools_only_to_peers_that_get_the_machines_readings"
+      ]
+    },
+    {
+      "id": "TOOLS-BRING-OFF",
+      "area": "workspace",
+      "claim": "`proofkin setup --no-tools` downloads nothing and says which tools are missing and what helps. With the setting `bring_tools` off (it is on by default, and shown in Settings › This agent) an agent's start downloads nothing, nor does a digital worker's when its owner's profile has it off (issue #4895).",
+      "tests": [
+        "lib::setup::setup_brings_what_is_missing_and_says_its_size_or_why_not",
+        "lib::workers::tools::a_worker_whose_owner_turned_bring_tools_off_downloads_nothing",
+        "bin::setup_installs_the_bridge_or_sets_up_a_work_drive",
+        "ui::combined_plan_settings_match_each_read_and_revalidate_after_a_flag_changes",
+        "ui::the_settings_page_sections_show_their_settings_and_save_through_the_same_api"
+      ]
+    }
+  ]
+}

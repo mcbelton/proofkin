@@ -90,6 +90,28 @@ pub fn install_bridge(registry: Option<&str>) -> Result<PathBuf> {
     Ok(dir.join("index.mjs"))
 }
 
+/// Brings each tool a model's shell needs that `machine` has none of that will do (#4895), and
+/// `say`s so, with its size. One that can't be brought is said with the reason and what helps,
+/// and the setup goes on; so are all that are missing when it may not `bring` any.
+pub async fn bring_tools(
+    machine: &crate::brought_tools::missing::Machine,
+    bring: bool,
+    say: impl Fn(String),
+) {
+    for (tool, brought) in machine.tools() {
+        let starts = || {
+            let (name, version) = (tool.name, brought.version);
+            say(format!(
+                "bringing {name} ({version}), which this machine lacks..."
+            ));
+        };
+        let state = machine.provide(tool, bring, starts).await;
+        if let Some(text) = state.told(tool, brought) {
+            say(text);
+        }
+    }
+}
+
 fn tool_version(program: &Path, arg: &str) -> Option<String> {
     let out = Command::new(program).arg(arg).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
@@ -1717,7 +1739,8 @@ async fn gh_account_lines(
 /// too (see [`built_in_mcp_lines`]), says for each profile whether this machine is
 /// company-managed and its Dev Box (see [`machine_lines`]), says of `profile`, else of each
 /// profile, how its GitHub CLI accounts are read (see [`gh_account_lines`]), and checks its
-/// work folders for this OS (see [`work_folder_lines`]).
+/// work folders for this OS (see [`work_folder_lines`]). It says of each tool a model's shell
+/// needs whether it answers in the sandbox (see [`crate::tool_check`]).
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let profile = match profile {
         Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
@@ -1917,6 +1940,12 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             println!("{line}");
         }
     }
+    println!("  Tools a model's shell needs, as they answer in its sandbox:");
+    let (lines, has_tools) = crate::tool_check::doctor_lines().await;
+    for line in lines {
+        println!("{line}");
+    }
+    ready &= has_tools;
     if let Some(profile) = &profile {
         println!(
             "  Rust toolchains of profile {}'s folders, as rustup picks them in this shell:",
@@ -1973,6 +2002,37 @@ mod tests {
     use crate::gh_auth::expiring_gh::ExpiringGh;
     use crate::llm::policy::{RustToolchain, tests::link_dir};
     use crate::repo_account::{Connected, RepoAccounts, RepoRef};
+
+    /// What `proofkin setup` says of the tools on `fixture`'s machine.
+    async fn said(fixture: &crate::brought_tools::missing::tests::Fixture, bring: bool) -> String {
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |line| said.borrow_mut().push(line);
+        bring_tools(&fixture.machine(true), bring, say).await;
+        said.into_inner().join("\n")
+    }
+
+    #[tokio::test]
+    async fn setup_brings_what_is_missing_and_says_its_size_or_why_not() {
+        use crate::brought_tools::missing::tests::Fixture;
+        use crate::llm::policy::tools::{NODE, POWERSHELL};
+        // Its server doesn't have Node.js.
+        let fixture = Fixture::new(false).await;
+        let off = said(&fixture, false).await;
+        assert_eq!(fixture.server.asked(), 0, "--no-tools downloads nothing");
+        for tool in [&POWERSHELL, &NODE] {
+            let missing = format!("{} is missing. What helps: {}", tool.name, tool.help);
+            assert!(off.contains(&missing), "{off}");
+        }
+
+        let on = said(&fixture, true).await;
+        let version = POWERSHELL.brought.unwrap().version;
+        assert!(
+            on.contains(&format!("brought PowerShell 7 ({version}): 8 B in ")),
+            "{on}"
+        );
+        assert!(on.contains("could not bring node"), "{on}");
+        assert!(on.contains("404") && on.contains(NODE.help), "{on}");
+    }
 
     /// Issue #4634: for information, never a failure.
     #[tokio::test]
@@ -2910,7 +2970,7 @@ mod tests {
             line.contains("a model step can link and run tests"),
             "{line}"
         );
-        assert!(line.contains("no Node.js found on PATH"), "{line}");
+        assert!(line.contains("no Node.js 18 or later found"), "{line}");
     }
 
     /// Issue #1524: doctor's model linking line says OK only when the Copilot CLI starts with

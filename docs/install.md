@@ -202,16 +202,27 @@ repository are built in the tests with test keys.
 
 | You want to | Install |
 | --- | --- |
-| Run Copilot tasks | Copilot CLI: `winget install GitHub.Copilot` (or `npm install -g @github/copilot`) and a GitHub account with Copilot |
+| Run Copilot tasks | Copilot CLI: `winget install GitHub.Copilot` (or `npm install -g @github/copilot`) and a GitHub account with Copilot. On Windows, Proofkin downloads [PowerShell 7 and Node.js](#the-tools-a-models-shell-needs-on-windows) itself if the machine lacks them |
 | Sign agents in to GitHub accounts easily | GitHub CLI: `winget install GitHub.cli`, then `gh auth login` per account |
 | Run Claude or Codex tasks | Node.js 18+, then `proofkin setup` (installs the Claude Agent SDK and Codex SDK into `~/.proofkin/bridge`; add `--registry <mirror>` if public npm is blocked) |
 | Builds that run fast on a worker | `proofkin setup work-drive --profile <name>`, after `proofkin doctor --profile <name>` shows where its work folders cost the checks time: a Dev Drive on Windows, off `/mnt/` in WSL, out of Spotlight and Time Machine on macOS ([work drive](work-drive.md)) |
 | Only delegate tasks to others | Nothing else |
 
+**The tools a model's shell needs** ([#4895](https://github.com/mcbelton/proofkin/issues/4895)).
+On Windows a Copilot model's shell is PowerShell 7 (`pwsh`), never Windows PowerShell 5.1.
+`proofkin setup` and a worker's start download it, and Node.js, when the machine has none that
+will do ([when, where and how to turn it off](#the-tools-a-models-shell-needs-on-windows)).
+Git and, for Rust work, the MSVC build tools and the Windows SDK stay the machine's own:
+`proofkin doctor` says which are missing and what helps
+([the lines](commands.md#doctor-and-the-tools-a-models-shell-needs)). `install.ps1` and the
+start scripts still run in Windows PowerShell 5.1, as they start on a machine that may have
+nothing else yet. Linux and macOS don't change: nothing is brought there, and their shell is the
+one the machine has.
+
 **3. Check, sign in, connect**
 
 ```powershell
-proofkin doctor                                         # checks CLIs (Copilot's protocol too), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors), and for each linked github.com repository whether the agent listens to its GitHub events (since when, and the events heard) or looks instead and why, with `gh extension install cli/gh-webhook` when gh has no webhook extension ([GitHub events](docs/github-events.md))
+proofkin doctor                                         # checks CLIs (Copilot's protocol too), the tools a model's shell needs as they answer in its sandbox (PowerShell 7, Node.js, Git, Rust, MSVC, the Windows SDK), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors), and for each linked github.com repository whether the agent listens to its GitHub events (since when, and the events heard) or looks instead and why, with `gh extension install cli/gh-webhook` when gh has no webhook extension ([GitHub events](docs/github-events.md))
 proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, each folder's git hook setup (pre-commit, husky, lefthook or a committed core.hooksPath folder, or none) with the hook tools and pre-commit hook environments it needs that this machine lacks and how to install them, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
@@ -238,3 +249,38 @@ Building from source is described in the [development guide](develop.md).
 > allowlists and sign-ins stay the same. The wire protocol is unchanged too (tickets
 > still start with `p2pa1`), so peers on either version work together. Remove the old
 > `p2pagents` executable when you like (`%LOCALAPPDATA%\p2pagents\bin` on Windows).
+
+### The tools a model's shell needs on Windows
+
+On Windows a Copilot model's shell needs PowerShell 7.4 or later, installed for all users, and
+Node.js 18 or later (issue #4895). When the machine has none that will do, Proofkin downloads
+its own copy from the tool's official release and checks its SHA-256
+([why it is safe to trust](security-model.md#the-shell-sandbox-full)), for you only and without
+administrator rights:
+
+- **When:** at `proofkin setup`, and each time an agent with `--serve` starts, so the first
+  start after an upgrade brings the version the new release names. The agent serves meanwhile:
+  it takes no step with a shell until PowerShell 7 answers in the model's sandbox, and then
+  takes them without a restart. `proofkin setup` prints each copy's size and folder, or why it
+  failed; a serving agent prints the same in its terminal and tells its boss, whose Peers page
+  shows it.
+- **Where:** in `tools\powershell\<version>` and `tools\node\<version>` beside the installed
+  program (`%LOCALAPPDATA%\proofkin\bin\tools\…` with the installer's default folder), one copy
+  for all profiles, each with its own license. After an upgrade the older version goes once no
+  run uses it. Proofkin removes only versions it brought itself.
+- **If a download fails,** the agent starts all the same and says why. It tries again at its
+  next start. To do it yourself, use the command it prints:
+  `winget install --id Microsoft.PowerShell -e --source winget --installer-type wix` for
+  PowerShell (an install from the Microsoft Store or for one user won't do), or
+  [nodejs.org](https://nodejs.org) for Node.js. A running agent finds a new PowerShell 7 within
+  a minute; restart it after installing Node.js, as it keeps the `PATH` it started with.
+- **To turn it off:** `proofkin setup --no-tools` for that command, and **Settings › This agent ›
+  Tools for models' shell** for the agent's starts
+  ([`bring_tools`](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools)). A digital
+  worker also follows its owner's profile.
+
+Your own install always comes first, and then nothing is downloaded; nor is anything on Linux
+and macOS. Claude and Codex tasks still need a Node.js and npm of your own, on `PATH`:
+`proofkin setup` installs their bridge after the tools, so on a machine without npm it ends with
+an error though the tools are there. Codex runs its commands in its own sandbox and picks its
+shell itself; Proofkin doesn't check which.

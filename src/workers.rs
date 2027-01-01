@@ -39,6 +39,7 @@ use crate::trust::{OWN_TASKS_PER_HOUR, Ticket, TrustStore, TrustedPeer};
 pub mod follow;
 mod mcp;
 mod skills;
+pub mod tools;
 
 pub use mcp::{WorkerMcp, WorkerMcpGone, servers, servers_gone};
 pub use skills::{WorkerSkills, instructions, skills_left_out, skills_of};

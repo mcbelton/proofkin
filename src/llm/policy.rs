@@ -4,10 +4,13 @@
 
 mod patterns;
 mod shell_writes;
+pub mod tools;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use tools::{FoundTool, NODE, POWERSHELL, Search};
 
 /// Directory names whose contents are credentials or agent state. Proofkin's own profile folder
 /// isn't one of them: a repository's [`REPOSITORY_DIR`] has its name, so the profile is refused
@@ -234,17 +237,22 @@ impl RustToolchain {
     /// links followed: no grant relies on a sandbox letting a denial inside it win, or opens a
     /// credential where the sandbox can't deny paths.
     pub fn readable(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
-        self.readable_with(denied, Vec::new())
+        self.readable_with(denied, &BuildTools::default())
     }
 
-    /// Check the other build tools' grants too: one of their folders could lead to or
-    /// contain Cargo's home under a different name.
-    pub(super) fn readable_with(&self, denied: &[PathBuf], tools: Vec<PathBuf>) -> Vec<PathBuf> {
+    /// What every tool in the table ([`tools::TOOLS`]) has the sandbox read and run, this
+    /// toolchain's among them. The other tools' folders are checked in the same way: one could
+    /// lead to or contain Cargo's home under a different name.
+    pub(super) fn readable_with(&self, denied: &[PathBuf], tools: &BuildTools) -> Vec<PathBuf> {
+        self.granted(tools::folders(self, tools), denied)
+    }
+
+    /// What Rust's row of the table grants ([`Self::readable`]), before any path is refused.
+    fn own_paths(&self) -> Vec<PathBuf> {
         let mut paths = self.cargo_configs();
         paths.extend(self.cargo_sources());
         paths.extend(self.rustup_homes());
-        paths.extend(tools);
-        self.granted(paths, denied)
+        paths
     }
 
     /// Cargo's home as named, then the folder it leads to where it is a link ([`real_home`]).
@@ -305,7 +313,7 @@ impl RustToolchain {
     /// with its links followed ([`named_and_real`]), and a path in a toolchain home that is a
     /// link counts in both the home's paths ([`Self::linked_homes`]): so a path is kept by both
     /// paths or by neither, and none reaches Cargo's home or a credential store through a link.
-    fn granted(&self, mut paths: Vec<PathBuf>, denied: &[PathBuf]) -> Vec<PathBuf> {
+    pub(super) fn granted(&self, mut paths: Vec<PathBuf>, denied: &[PathBuf]) -> Vec<PathBuf> {
         let cargo_homes: Vec<PathBuf> = self
             .cargo_homes()
             .iter()
@@ -670,9 +678,6 @@ pub fn temp_folder(workspace: &Path) -> PathBuf {
     workspace.join(TEMP_DIR)
 }
 
-/// How Node.js's program is named in its folder.
-const NODE_PROGRAM: &str = if cfg!(windows) { "node.exe" } else { "node" };
-
 /// The variable of a developer prompt that names Visual C++'s folder.
 const VC_INSTALL_DIR: &str = "VCINSTALLDIR";
 
@@ -745,10 +750,11 @@ impl FoundLinker {
     }
 }
 
-/// What a model's shell runs besides the Rust toolchain to build and test a project on a
-/// Windows worker, whose sandbox grants only what it is told to: the MSVC linker and C
+/// What a model's shell runs besides the Rust toolchain on a Windows worker, whose sandbox
+/// grants only what it is told to: PowerShell 7, the shell itself, the MSVC linker and C
 /// compiler, with the MSVC environment a developer prompt has for them, the Windows SDK they
-/// use, and Node.js.
+/// use, and Node.js. The table of the tools ([`tools::TOOLS`]) says how each is found, what of
+/// it the sandbox grants and what goes on `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildTools {
     /// The MSVC linker found, if one was.
@@ -762,33 +768,38 @@ pub struct BuildTools {
     /// starts with ([`Self::developer_env`]): each of its variables (`PATH`, `LIB`, `INCLUDE`,
     /// `LIBPATH` and `VCINSTALLDIR`) that names a folder, with the folders it names in order.
     pub msvc_env: Vec<(&'static str, Vec<PathBuf>)>,
-    /// Node.js's own folder, where `node` is found on `PATH` (links followed).
-    pub node: Option<PathBuf>,
+    /// The PowerShell 7 the shell is, as [`POWERSHELL`] finds it.
+    pub powershell: Option<FoundTool>,
+    /// The Node.js the shell runs, as [`NODE`] finds it.
+    pub node: Option<FoundTool>,
 }
 
 impl BuildTools {
-    /// This machine's: on Windows, the linker and compiler the cc crate finds and the Node.js
-    /// on this process's `PATH`; elsewhere none, since the sandboxes there read system folders
-    /// anyway.
+    /// This machine's: on Windows, the linker and compiler the cc crate finds, and the
+    /// PowerShell 7 and Node.js the table finds; elsewhere none, since the sandboxes there read
+    /// system folders anyway.
     pub fn from_env() -> Self {
         #[cfg(windows)]
-        let (found, path) = (FoundLinker::discover(), std::env::var_os("PATH"));
+        let found = FoundLinker::discover();
         #[cfg(not(windows))]
-        let (found, path): (Option<FoundLinker>, Option<std::ffi::OsString>) = (None, None);
-        Self::locate(found, path.as_deref())
+        let found = None;
+        Self::locate(found, Some(&Search::here()))
     }
 
-    /// The build tools of discovery `found` and of `PATH` `path`. What discovery doesn't give
-    /// comes from the toolset found: `PATH` has the tools' own folders first, `LIBPATH` the
+    /// The build tools of discovery `found` and, on Windows, those the table finds with
+    /// `search`. What discovery doesn't give comes from the toolset found: `PATH` has the tools'
+    /// own folders first, `LIBPATH` the
     /// toolset's library folders (those on `LIB` in Visual C++'s folder), and `VCINSTALLDIR` is
     /// Visual C++'s folder (the nearest one named `VC` that holds the linker). Of the folders
     /// the tools are in and these variables name, only those in Visual Studio or Windows Kits
     /// are kept for the sandbox (a folder that lies in one named `Microsoft Visual Studio…` or
     /// `Windows Kits`): the variables hold the rest of the machine's too. Each kept folder is
     /// an existing one at an absolute path in Unicode, which a sandbox policy can name.
-    pub fn locate(found: Option<FoundLinker>, path: Option<&OsStr>) -> Self {
+    pub fn locate(found: Option<FoundLinker>, search: Option<&Search>) -> Self {
+        let search = search.filter(|search| search.windows);
         let mut tools = Self {
-            node: path.and_then(node_folder),
+            powershell: search.and_then(|search| POWERSHELL.search(search)),
+            node: search.and_then(|search| NODE.search(search)),
             ..Self::default()
         };
         let Some(found) = found else {
@@ -844,18 +855,42 @@ impl BuildTools {
             .collect()
     }
 
-    /// What a sandboxed shell may read and run of these tools, never write: their folders and
-    /// Node.js's, except one that is, holds or lies in a `denied` path.
+    /// What a sandboxed shell may read and run of these tools, never write: their folders,
+    /// except one that is, holds or lies in a `denied` path, links followed.
     pub fn readable(&self, denied: &[PathBuf]) -> Vec<PathBuf> {
-        self.msvc_folders
+        RustToolchain::default().readable_with(denied, self)
+    }
+
+    /// The folders the shell's `PATH` starts with, in the table's order: PowerShell 7's, then
+    /// that of a Node.js Proofkin brought. Only those among `granted`, what the sandbox may
+    /// read and run ([`RustToolchain::readable_with`]).
+    pub(super) fn first_on_path(&self, granted: &[PathBuf]) -> Vec<PathBuf> {
+        tools::TOOLS
             .iter()
-            .chain(&self.node)
-            .filter(|folder| {
-                !denied
-                    .iter()
-                    .any(|secret| is_within(secret, folder) || is_within(folder, secret))
-            })
+            .filter_map(|tool| (tool.first_on_path)(self))
+            .map(|found| &found.folder)
+            .filter(|folder| granted.contains(folder))
             .cloned()
+            .collect()
+    }
+
+    /// The folders of the PowerShell 7 and Node.js the shell has.
+    pub(super) fn shell_folders(&self) -> Vec<PathBuf> {
+        let found = [&self.powershell, &self.node].into_iter().flatten();
+        found.map(|tool| tool.folder.clone()).collect()
+    }
+
+    /// [`Self::shell_folders`] of this machine now.
+    pub(super) fn shell_folders_now() -> Vec<PathBuf> {
+        Self::locate(None, Some(&Search::here())).shell_folders()
+    }
+
+    /// The copies Proofkin brought among these, held for use: while this is kept, no agent
+    /// removes them.
+    pub(super) fn hold_brought(&self) -> Vec<crate::brought_tools::InUse> {
+        [(&POWERSHELL, &self.powershell), (&NODE, &self.node)]
+            .into_iter()
+            .filter_map(|(tool, found)| tool.hold(found.as_ref()?))
             .collect()
     }
 
@@ -886,10 +921,10 @@ impl BuildTools {
                 ),
             );
         }
-        let sdk = readable
+        let sdk = self
+            .msvc_folders
             .iter()
-            .filter(|folder| !self.node.as_ref().is_some_and(|node| node == *folder))
-            .any(|folder| in_folder_named(folder, |name| name == "windows kits"));
+            .any(|folder| tools::in_sdk(folder) && granted(folder));
         if !sdk {
             return (
                 false,
@@ -963,8 +998,10 @@ impl BuildTools {
             }
         }
         let node = match &self.node {
-            Some(node) if granted(node) => format!("; Node.js in {}", node.display()),
-            _ => "; no Node.js found on PATH".to_owned(),
+            Some(node) if granted(&node.folder) => {
+                format!("; Node.js in {}", node.folder.display())
+            }
+            _ => "; no Node.js 18 or later found".to_owned(),
         };
         (
             true,
@@ -1044,17 +1081,6 @@ fn in_folder_named(folder: &Path, named: impl Fn(&str) -> bool) -> bool {
 /// Whether `folder` is an existing folder at an absolute path in Unicode.
 fn nameable_folder(folder: &Path) -> bool {
     folder.is_absolute() && folder.to_str().is_some() && folder.is_dir()
-}
-
-/// Node.js's own folder: where its program is, in the first folder on `path` that has it,
-/// links followed (a version manager's link to the version it uses).
-fn node_folder(path: &OsStr) -> Option<PathBuf> {
-    let program = std::env::split_paths(path)
-        .map(|dir| dir.join(NODE_PROGRAM))
-        .find(|program| program.is_file())?;
-    let real = without_verbatim(std::fs::canonicalize(program).ok()?);
-    let folder = real.parent()?;
-    (folder.parent().is_some() && nameable_folder(folder)).then(|| folder.to_path_buf())
 }
 
 /// `path` without the `\\?\` that canonicalizing gives a path on a Windows drive.

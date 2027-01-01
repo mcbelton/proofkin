@@ -1,0 +1,494 @@
+//! The tools a model's shell needs, told between agents (#4895). A worker checks its own in the
+//! sandbox ([`crate::tool_check`]) when it starts, when Proofkin brought it one, and when its
+//! machine has another PowerShell 7. Only that check makes a tool OK: a look beside the sandbox
+//! and what its start brings ([`crate::workers::tools`]) say no more than that one isn't there.
+//! It tells its boss in its load, with its machine's readings, and by the same report refuses
+//! tasks whose model gets a shell ([`Inner::shell_refusal`]).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::EndpointId;
+
+use super::{Agent, Inner, TOOLCHAIN_POLL};
+use crate::llm::policy::tools::no_powershell;
+use crate::protocol::ToolReport;
+use crate::tool_check::ToolCheck;
+
+/// How long after a check that didn't find in the sandbox the PowerShell 7 the machine has, it
+/// is made again: what kept it from starting, such as a busy machine, may have passed. It waits
+/// twice as long each time, up to the second.
+const CHECK_AGAIN: [Duration; 2] = [Duration::from_secs(5 * 60), Duration::from_secs(60 * 60)];
+
+/// What an agent knows of the tools its models' shells need.
+#[derive(Debug, Default)]
+pub(super) struct KnownTools {
+    /// As its last check in the sandbox found them. None before the first ended.
+    checked: Option<Vec<ToolReport>>,
+    /// As it last looked for them beside the sandbox ([`super::AgentConfig::shell_tools`]).
+    found: Option<Vec<ToolReport>>,
+    /// Those Proofkin is bringing, until a check has seen them, and those it couldn't bring.
+    brought: Vec<ToolReport>,
+}
+
+impl KnownTools {
+    /// Its report to its peers, a line a tool. None while there is nothing to say of any.
+    pub(super) fn report(&self) -> Option<Vec<ToolReport>> {
+        let mut report = self.checked.clone().unwrap_or_default();
+        let gone = self.found.iter().flatten().filter(|tool| !tool.ok);
+        for tool in gone {
+            match report.iter_mut().find(|line| line.name == tool.name) {
+                Some(line) if line.ok => *line = tool.clone(),
+                Some(_) => {}
+                None => report.push(tool.clone()),
+            }
+        }
+        for tool in &self.brought {
+            match report.iter_mut().find(|line| line.name == tool.name) {
+                Some(line) if line.ok => {}
+                Some(line) => {
+                    line.bringing = tool.bringing;
+                    line.failed.clone_from(&tool.failed);
+                    line.brought = tool.brought;
+                    line.version.clone_from(&tool.version);
+                    line.size = tool.size;
+                }
+                None => report.push(tool.clone()),
+            }
+        }
+        (!report.is_empty()).then_some(report)
+    }
+
+    /// Whether the machine has a PowerShell 7 that the last check didn't find in the sandbox.
+    fn in_doubt(&self) -> bool {
+        let found = self.found.as_deref();
+        no_powershell(self.checked.as_deref()).is_some()
+            && found.is_some()
+            && no_powershell(found).is_none()
+    }
+}
+
+impl Agent {
+    /// What each connected peer last said of its tools: none for an older peer, one that hasn't
+    /// checked them yet, or one that withholds its machine's readings from this agent.
+    pub fn peer_tools(&self) -> HashMap<EndpointId, Vec<ToolReport>> {
+        let peers = self.inner.peers.lock().unwrap();
+        let told = |(id, peer): (&EndpointId, &super::PeerHandle)| Some((*id, peer.tools.clone()?));
+        peers.iter().filter_map(told).collect()
+    }
+
+    /// Notes a tool Proofkin is bringing or couldn't bring, by its line. One that is there
+    /// (`brought`) is checked in the sandbox now, and its line goes with that check's.
+    pub(crate) fn note_brought(&self, tool: ToolReport) {
+        let there = tool.brought;
+        let checks = self.inner.checks_tools;
+        self.inner.know_tools(|known| {
+            known.brought.retain(|line| line.name != tool.name);
+            // With no check, nothing says that it starts in the sandbox, nor that it doesn't.
+            if checks || !there {
+                known.brought.push(tool);
+            }
+        });
+        if there {
+            self.inner.tools_due.notify_one();
+        }
+    }
+}
+
+impl Inner {
+    /// Takes in what `learn` learned of the tools, and tells the peers when that changes the
+    /// report.
+    fn know_tools(&self, learn: impl FnOnce(&mut KnownTools)) {
+        let mut slots = self.slots.lock().unwrap();
+        let before = slots.tools.report();
+        learn(&mut slots.tools);
+        if slots.tools.report() != before {
+            self.announce_load(&slots);
+        }
+    }
+
+    /// Checks this agent's tools with `tools` now and each time that is due, until it stops.
+    pub(super) async fn watch_tools(self: Arc<Self>, tools: Arc<dyn ToolCheck>) {
+        let mut shutdown = self.shutdown.subscribe();
+        let check = async {
+            let [first, longest] = CHECK_AGAIN;
+            let mut wait = first;
+            loop {
+                self.check_tools(&*tools).await;
+                let in_doubt = self.slots.lock().unwrap().tools.in_doubt();
+                tokio::select! {
+                    () = self.tools_due.notified() => wait = first,
+                    () = tokio::time::sleep(wait), if in_doubt => wait = longest.min(wait * 2),
+                }
+            }
+        };
+        tokio::select! {
+            _ = shutdown.wait_for(|stopping| *stopping) => {}
+            () = check => {}
+        }
+    }
+
+    async fn check_tools(&self, tools: &dyn ToolCheck) {
+        // What the check finds is there, so an earlier look mustn't say that it isn't.
+        self.look_for_shell_tools().await;
+        let there: Vec<String> = {
+            let slots = self.slots.lock().unwrap();
+            let brought = slots.tools.brought.iter().filter(|tool| tool.brought);
+            brought.map(|tool| tool.name.clone()).collect()
+        };
+        let reports = tools.check().await;
+        self.know_tools(|known| {
+            known.checked = Some(reports);
+            let seen = |tool: &ToolReport| tool.brought && there.contains(&tool.name);
+            known.brought.retain(|tool| !seen(tool));
+        });
+    }
+
+    /// Looks for the tools a model's shell needs beside the sandbox. Whether it has another
+    /// PowerShell 7 than at the last look, which only a check can say to start in it.
+    async fn look_for_shell_tools(&self) -> bool {
+        let Some(probe) = &self.shell_tools else {
+            return false;
+        };
+        let looking = probe.lock().await;
+        let probe = looking.clone();
+        let Ok(found) = tokio::task::spawn_blocking(move || probe()).await else {
+            return false;
+        };
+        let mut other = false;
+        self.know_tools(|known| {
+            let there = no_powershell(found.as_deref()).is_none();
+            other = there && known.found.is_some() && known.found != found;
+            known.found = found;
+        });
+        other
+    }
+
+    /// Looks for the tools a model's shell needs, as before a task that has one is judged, and
+    /// has them checked if that is due.
+    pub(super) async fn find_shell_tools(&self) {
+        if self.look_for_shell_tools().await {
+            self.tools_due.notify_one();
+        }
+    }
+
+    /// Looks for the tools a model's shell needs at start and every [`TOOLCHAIN_POLL`]: a boss
+    /// then knows before it sends a task.
+    pub(super) async fn watch_shell_tools(self: Arc<Self>) {
+        let mut shutdown = self.shutdown.subscribe();
+        loop {
+            self.find_shell_tools().await;
+            tokio::select! {
+                _ = tokio::time::sleep(TOOLCHAIN_POLL) => {}
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures_util::future::BoxFuture;
+
+    use super::*;
+    use crate::agent::connections::tests::connected_peer;
+    use crate::agent::slots::Slots;
+    use crate::agent::tests::{grant, local_peer};
+    use crate::agent::{Message, ShellToolsProbe};
+    use crate::llm::policy::tools::POWERSHELL;
+    use crate::shares::DATA_SHARE;
+
+    /// A tool's line: OK with `version`, or not found.
+    fn line(name: &str, version: Option<&str>) -> ToolReport {
+        ToolReport {
+            name: name.to_owned(),
+            ok: version.is_some(),
+            version: version.map(str::to_owned),
+            why: version.is_none().then(|| "not found".to_owned()),
+            help: version.is_none().then(|| POWERSHELL.help.to_owned()),
+            ..ToolReport::default()
+        }
+    }
+
+    fn powershell(version: Option<&str>) -> ToolReport {
+        line("PowerShell 7", version)
+    }
+
+    /// What a machine has now: as a check in the sandbox finds it, and as a look beside it does.
+    pub(crate) struct FakeTools {
+        checked: Mutex<Vec<ToolReport>>,
+        found: Mutex<Vec<ToolReport>>,
+        checks: AtomicUsize,
+    }
+
+    impl FakeTools {
+        fn new(checked: Vec<ToolReport>, found: Vec<ToolReport>) -> Arc<Self> {
+            Arc::new(Self {
+                checked: Mutex::new(checked),
+                found: Mutex::new(found),
+                checks: AtomicUsize::new(0),
+            })
+        }
+
+        /// The machine has `found` now, of which the sandbox starts what `checked` says.
+        fn are(&self, checked: Vec<ToolReport>, found: Vec<ToolReport>) {
+            *self.checked.lock().unwrap() = checked;
+            *self.found.lock().unwrap() = found;
+        }
+
+        fn probe(self: &Arc<Self>) -> ShellToolsProbe {
+            let tools = self.clone();
+            Arc::new(move || Some(tools.found.lock().unwrap().clone()))
+        }
+    }
+
+    impl ToolCheck for FakeTools {
+        fn check(&self) -> BoxFuture<'_, Vec<ToolReport>> {
+            Box::pin(async {
+                self.checks.fetch_add(1, Ordering::SeqCst);
+                self.checked.lock().unwrap().clone()
+            })
+        }
+    }
+
+    /// Waits until `boss` was told `reports` of `worker`'s tools.
+    pub(crate) async fn told(boss: &Agent, worker: &Agent, reports: &[ToolReport]) {
+        let id = worker.id();
+        let last = || boss.peer_tools().get(&id).cloned();
+        let wait = async {
+            while last().as_deref() != Some(reports) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(20), wait).await;
+        waited.unwrap_or_else(|_| panic!("the boss was told {:?}, not {reports:?}", last()));
+    }
+
+    /// Whether `boss` takes `worker` for one without a PowerShell 7.
+    pub(crate) fn no_shell(boss: &Agent, worker: &Agent) -> bool {
+        let peers = boss.peers();
+        let peer = peers.iter().find(|peer| peer.id == worker.id()).unwrap();
+        peer.load.unwrap().no_powershell.is_some()
+    }
+
+    /// A worker that checks its tools with `check` and looks for them with `probe`, connected to
+    /// its boss.
+    pub(crate) async fn connected(
+        check: Arc<dyn ToolCheck>,
+        probe: ShellToolsProbe,
+    ) -> (Agent, Agent) {
+        let mut boss = local_peer("boss");
+        let mut worker = local_peer("worker");
+        boss.trust
+            .allow(grant("worker", worker.secret_key.public(), DATA_SHARE));
+        worker
+            .trust
+            .allow(grant("boss", boss.secret_key.public(), DATA_SHARE));
+        worker.tool_check = Some(check);
+        worker.shell_tools = Some(probe);
+        let (worker, _we) = Agent::bind(worker).await.unwrap();
+        let (boss, _be) = Agent::bind(boss).await.unwrap();
+        boss.connect(worker.addr()).await.unwrap();
+        (boss, worker)
+    }
+
+    #[tokio::test]
+    async fn a_worker_tells_its_boss_its_tools_at_its_start_and_again_when_one_was_brought() {
+        let git = line("Git", Some("2.56.1"));
+        let none = vec![powershell(None), git.clone()];
+        let tools = FakeTools::new(none.clone(), vec![powershell(None)]);
+        let (boss, worker) = connected(tools.clone(), tools.probe()).await;
+        told(&boss, &worker, &none).await;
+        assert!(no_shell(&boss, &worker));
+        assert!(worker.peer_tools().is_empty(), "the boss checks none");
+
+        // On its way, then there but not checked yet: neither is OK.
+        let bringing = ToolReport {
+            bringing: true,
+            version: Some("7.7.1".into()),
+            ..powershell(None)
+        };
+        worker.note_brought(bringing.clone());
+        told(&boss, &worker, &[bringing.clone(), git.clone()]).await;
+        assert!(no_shell(&boss, &worker));
+
+        let seven = ToolReport {
+            brought: true,
+            size: Some(256),
+            ..powershell(Some("7.7.1"))
+        };
+        tools.are(vec![seven.clone(), git.clone()], vec![seven.clone()]);
+        let there = ToolReport {
+            brought: true,
+            ..bringing
+        };
+        worker.note_brought(there);
+        told(&boss, &worker, &[seven, git]).await;
+        assert!(!no_shell(&boss, &worker));
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// From the download to what placement goes by: a worker on a Windows machine without a
+    /// PowerShell 7 refuses a task with a shell until Proofkin brought one, and takes it then,
+    /// without a restart.
+    #[tokio::test]
+    async fn a_worker_takes_tasks_with_a_shell_once_it_brought_powershell_7_without_a_restart() {
+        use crate::brought_tools::missing::tests::Fixture;
+        use crate::llm::policy::tools::{NoPowershell, Search, look};
+        use crate::llm::{Access, LlmTask, Provider};
+
+        /// A sandbox that starts each PowerShell 7 there is.
+        struct Starts(Search<'static>);
+        impl ToolCheck for Starts {
+            fn check(&self) -> BoxFuture<'_, Vec<ToolReport>> {
+                Box::pin(async { look(&self.0).unwrap() })
+            }
+        }
+
+        let fixture = Fixture::new(true).await;
+        let search = fixture.fake.search(true);
+        let check = Arc::new(Starts(search.clone()));
+        let (boss, worker) = connected(check, Arc::new(move || look(&search))).await;
+        let edit = LlmTask::new(Provider::Copilot, "edit");
+        let refusal = || worker.inner.shell_refusal(&edit, Access::Full);
+        let missing = look(&fixture.fake.search(true)).unwrap();
+        told(&boss, &worker, &missing).await;
+        let load = boss.peers()[0].load.unwrap();
+        assert_eq!(load.no_powershell, Some(NoPowershell::Missing));
+        assert!(refusal().unwrap().contains("winget install"));
+
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::open_in(home.path(), "worker").unwrap();
+        let machine = fixture.machine(true);
+        crate::workers::tools::provide(&machine, &profile, |tool| {
+            if tool.name == POWERSHELL.name && !tool.brought {
+                worker.note_brought(tool.clone());
+                let refused = refusal().unwrap();
+                assert!(
+                    refused.ends_with("Proofkin is bringing it there"),
+                    "{refused}"
+                );
+            }
+            worker.note_brought(tool);
+        })
+        .await;
+        let there = look(&fixture.fake.search(true)).unwrap();
+        assert!(there[0].ok && there[0].brought, "{there:?}");
+        let ok = |tools: &Vec<ToolReport>| tools[0] == there[0];
+        let wait = async {
+            while !boss.peer_tools().get(&worker.id()).is_some_and(ok) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(20), wait).await;
+        waited.unwrap_or_else(|_| panic!("{:?}", boss.peer_tools()));
+        assert!(!no_shell(&boss, &worker));
+        assert_eq!(refusal(), None);
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// One installed since is noticed without a restart, and one that goes at once.
+    #[tokio::test]
+    async fn another_powershell_7_is_ok_only_once_checked_in_the_sandbox_and_a_gone_one_never() {
+        let tools = FakeTools::new(vec![powershell(None)], vec![powershell(None)]);
+        let (boss, worker) = connected(tools.clone(), tools.probe()).await;
+        told(&boss, &worker, &[powershell(None)]).await;
+
+        // The machine has it, but it doesn't start in the sandbox.
+        let store = ToolReport {
+            why: Some("it can't be started in the sandbox".into()),
+            ..powershell(None)
+        };
+        tools.are(vec![store.clone()], vec![powershell(Some("7.6.0"))]);
+        worker.inner.find_shell_tools().await;
+        told(&boss, &worker, std::slice::from_ref(&store)).await;
+        assert!(no_shell(&boss, &worker));
+        let in_doubt = worker.inner.slots.lock().unwrap().tools.in_doubt();
+        assert!(in_doubt, "it is checked again later");
+
+        let seven = powershell(Some("7.7.1"));
+        tools.are(vec![seven.clone()], vec![seven.clone()]);
+        worker.inner.find_shell_tools().await;
+        told(&boss, &worker, std::slice::from_ref(&seven)).await;
+        assert!(!no_shell(&boss, &worker));
+        let checks = tools.checks.load(Ordering::SeqCst);
+        worker.inner.find_shell_tools().await;
+
+        tools.are(vec![seven], vec![powershell(None)]);
+        worker.inner.find_shell_tools().await;
+        told(&boss, &worker, &[powershell(None)]).await;
+        assert_eq!(tools.checks.load(Ordering::SeqCst), checks, "none was due");
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    #[test]
+    fn only_the_check_in_the_sandbox_makes_a_tool_ok() {
+        let mut known = KnownTools::default();
+        assert_eq!(known.report(), None);
+        known.found = Some(vec![powershell(Some("7.7.1"))]);
+        assert_eq!(known.report(), None, "it may not start in the sandbox");
+        let there = ToolReport {
+            ok: false,
+            bringing: true,
+            brought: true,
+            ..powershell(Some("7.7.1"))
+        };
+        known.brought = vec![there];
+        assert!(no_powershell(known.report().as_deref()).is_some());
+
+        // Why it couldn't be brought goes with why it isn't there.
+        let failed = ToolReport {
+            failed: Some("no network".into()),
+            ..powershell(None)
+        };
+        let git = line("Git", Some("2.56.1"));
+        known.brought = vec![failed.clone()];
+        known.checked = Some(vec![powershell(None), git.clone()]);
+        assert_eq!(known.report(), Some(vec![failed, git]));
+        // The owner installed one instead.
+        known.checked = Some(vec![powershell(Some("7.4.0"))]);
+        assert_eq!(known.report(), Some(vec![powershell(Some("7.4.0"))]));
+    }
+
+    /// Issue #1214: neither what a load is made of nor what is sent tells them.
+    #[tokio::test]
+    async fn a_load_tells_the_tools_only_to_peers_that_get_the_machines_readings() {
+        let peer = iroh::SecretKey::generate().public();
+        let mut slots = Slots::default();
+        slots.tools.checked = Some(vec![powershell(None)]);
+        let tools = |load: Message| match load {
+            Message::Load { tools, .. } => tools,
+            other => panic!("a load report: {other:?}"),
+        };
+        assert_eq!(
+            tools(slots.load_for(&peer, true, false)),
+            Some(vec![powershell(None)])
+        );
+        assert_eq!(tools(slots.load_without_machine(&peer, true, false)), None);
+
+        for withheld in [false, true] {
+            let mut worker = local_peer("worker");
+            worker.trust.allow(grant("boss", peer, DATA_SHARE));
+            worker.trust.set_other_person(peer, withheld);
+            let fake = FakeTools::new(Vec::new(), vec![powershell(None)]);
+            worker.shell_tools = Some(fake.probe());
+            let (worker, _events) = Agent::bind(worker).await.unwrap();
+            let mut sent = connected_peer(&worker, peer, 1);
+            worker.inner.find_shell_tools().await;
+            worker.inner.update_slots(|_| {});
+            let last = std::iter::from_fn(|| sent.try_recv().ok())
+                .filter(|message| matches!(message, Message::Load { .. }))
+                .last();
+            let expected = (!withheld).then(|| vec![powershell(None)]);
+            assert_eq!(tools(last.unwrap()), expected, "withheld: {withheld}");
+            worker.shutdown().await;
+        }
+    }
+}

@@ -557,6 +557,10 @@ impl FakeCli {
                 "github.com".to_owned(),
             ),
             signed_out: AtomicBool::new(false),
+            tools: Vec::new(),
+            powershell: None,
+            needs_powershell: false,
+            _held: Vec::new(),
         };
         Self {
             backend,
@@ -637,7 +641,7 @@ pub(crate) fn answer(attached: &[Value]) -> String {
 }
 
 /// A frame of the Copilot CLI's JSON-RPC, as its SDK writes them; none once it closes.
-async fn read_frame(reader: &mut tokio::io::DuplexStream) -> Option<Value> {
+pub(super) async fn read_frame(reader: &mut tokio::io::DuplexStream) -> Option<Value> {
     use tokio::io::AsyncReadExt;
     let mut header = Vec::new();
     while !header.ends_with(b"\r\n\r\n") {
@@ -655,7 +659,7 @@ async fn read_frame(reader: &mut tokio::io::DuplexStream) -> Option<Value> {
     serde_json::from_slice(&body).ok()
 }
 
-async fn write_frame(writer: &mut tokio::io::DuplexStream, value: &Value) {
+pub(super) async fn write_frame(writer: &mut tokio::io::DuplexStream, value: &Value) {
     use tokio::io::AsyncWriteExt;
     let body = serde_json::to_vec(value).unwrap();
     let header = format!("Content-Length: {}\r\n\r\n", body.len());

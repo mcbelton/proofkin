@@ -1693,6 +1693,9 @@ const installReleasesSetting = upgradeToggle("install-releases", (enabled) =>
 const workOffSetting = upgradeToggle("work-off", (enabled) =>
   enabled ? "Let work run on this machine" : "Keep work off this machine");
 const installCiRustSetting = upgradeToggle("install-ci-rust");
+// The profile's bring_tools (#4895), on by default: Proofkin brings the tools a model's shell
+// needs and the machine lacks.
+const bringToolsSetting = upgradeToggle("bring-tools");
 // Automatic limits (#1114): the boss applies its capacity proposals within the owners' ranges.
 const autoLimitsSetting = upgradeToggle("auto-limits", (enabled) =>
   enabled ? "Only propose limits" : "Apply limits within the owners' ranges");
@@ -1707,7 +1710,8 @@ const fixMainFirstSetting = upgradeToggle("fix-main-first", (enabled) =>
 
 function loadUpgradeSettings() {
   return Promise.all([upgradePeersSetting.load(), installReleasesSetting.load(), workOffSetting.load(),
-    installCiRustSetting.load(), autoLimitsSetting.load(), delegateKnowledgeSetting.load(), fixMainFirstSetting.load()]);
+    installCiRustSetting.load(), bringToolsSetting.load(), autoLimitsSetting.load(), delegateKnowledgeSetting.load(),
+    fixMainFirstSetting.load()]);
 }
 
 let keepAwake;

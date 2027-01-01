@@ -117,6 +117,8 @@ pub(super) struct Slots {
     /// What its work keeps on disk and its last cleanup, as it last measured them (#1614): its
     /// load tells them with the machine's readings.
     pub(super) housekeeping: Option<crate::housekeeping::Report>,
+    /// The tools its models' shells need, as it knows them (#4895): its load tells them likewise.
+    pub(super) tools: super::tool_reports::KnownTools,
 }
 
 impl Slots {
@@ -449,6 +451,7 @@ impl Slots {
             },
             check_holds: self.check_holds.clone(),
             quota: None,
+            tools: self.tools.report(),
         }
     }
 
@@ -498,8 +501,13 @@ impl Slots {
 
     /// What `peer` gets in place of [`Self::load_for`] when this machine's readings are
     /// withheld from it (#1214): its slots and whether there's room, without the machine, what
-    /// it holds the queue or its checks for, or what the agent's work keeps on it.
-    fn load_without_machine(&self, peer: &EndpointId, serves: bool, paused: bool) -> Message {
+    /// it holds the queue or its checks for, what the agent's work keeps on it, or its tools.
+    pub(super) fn load_without_machine(
+        &self,
+        peer: &EndpointId,
+        serves: bool,
+        paused: bool,
+    ) -> Message {
         let mut load = self.load_for(peer, serves, paused);
         if let Message::Load {
             machine,
@@ -508,6 +516,7 @@ impl Slots {
             housekeeping,
             queue_holds,
             check_holds,
+            tools,
             ..
         } = &mut load
         {
@@ -515,6 +524,7 @@ impl Slots {
             *room = Some(self.has_room(serves, paused));
             *machine_withheld = true;
             *housekeeping = None;
+            *tools = None;
             queue_holds.clear();
             check_holds.clear();
         }

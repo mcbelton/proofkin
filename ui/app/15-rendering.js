@@ -908,6 +908,7 @@ function peerCard(p, boss) {
         }) : null,
         // When it is usually away, learned from when it connected and went away (#1943).
         away ? el("span", { class: "peer-absences", title: away.title, text: ` · usually ${away.list}` }) : null),
+      peerNoShell(p),
       peerRustWarnings(p),
       el("div", { class: "peer-details", id: detailsId, hidden: !open },
         el("span", { class: "peer-id" }, "Endpoint id ",
@@ -922,6 +923,7 @@ function peerCard(p, boss) {
         peerDeviceNode(p),
         machineLine(p),
         peerToolchainWarnings(p),
+        peerTools(p),
         peerGithubWarnings(p),
         peerModelWarnings(p),
         peerSignInWarnings(p),
@@ -2114,6 +2116,40 @@ function peerToolchainWarnings(p) {
       warnings.map((w) => el("span", { class: "badge warn", text: `${w.share}: ${w.text}` }))),
     el("span", { class: "muted small",
       text: "Steps that check work there go to another member when one can pass. On its machine, proofkin doctor --profile <its profile> names the fix." }));
+}
+
+/** The tools a model's shell needs, as the peer reports them (#4895), a line each: OK with its
+ * version, and its size when Proofkin brought it; one that Proofkin is bringing there; or MISS
+ * with why, with why Proofkin couldn't bring it, and what helps on its machine. Null for a peer
+ * that sends no report, as older ones don't: that says nothing of them. */
+function peerTools(p) {
+  const tools = p.tools ?? [];
+  if (!tools.length) return null;
+  return el("ul", { class: "peer-tools", "aria-label": "Tools for its models' shell" }, tools.map((tool) => {
+    const name = [tool.name, tool.version].filter(Boolean).join(" ");
+    const size = typeof tool.size === "number" ? diskSize(tool.size) : null;
+    const line = (kind, badge, ...notes) => el("li", {},
+      el("span", { class: `badge ${kind}`, text: badge }), [` ${name}`, ...notes.filter(Boolean)].join(" · "));
+    if (tool.ok) return line("ok", "OK", tool.brought ? `brought by Proofkin${size ? `, ${size}` : ""}` : null);
+    if (tool.bringing) return line("neutral", "Being brought", size);
+    return line("warn", "MISS", tool.why, peerToolFailed(tool), tool.help ? `On its machine: ${tool.help}` : null);
+  }));
+}
+
+/** Why Proofkin couldn't bring `tool` to its peer, in the peer's words. Null when it didn't try. */
+function peerToolFailed(tool) {
+  return tool.failed ? `Proofkin couldn't bring it: ${tool.failed}` : null;
+}
+
+/** That a peer takes no steps with a shell, and why (#4895): it reports no PowerShell 7 that
+ * starts in its sandbox. Null when it takes them, or doesn't say. */
+function peerNoShell(p) {
+  const shell = p.tools?.find((tool) => tool.name === "PowerShell 7" && !tool.ok);
+  if (!shell) return null;
+  const why = peerToolFailed(shell) ?? shell.why;
+  return el("span", { class: "machine-warnings" }, el("span", { class: "badge warn", text: shell.bringing
+    ? "Takes no steps with a shell until Proofkin has brought PowerShell 7 there"
+    : `Takes no steps with a shell: PowerShell 7 is missing there${why ? ` (${why})` : ""}` }));
 }
 
 /** Different folders on the same worker can have different Rust overrides. */

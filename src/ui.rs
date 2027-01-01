@@ -1554,6 +1554,8 @@ impl Shared {
         let reviewing = self.agent.review_peers();
         // What each peer's work keeps on disk and its last cleanup (#1614).
         let housekeeping = self.agent.peer_housekeeping();
+        // The tools each peer's models' shell needs, as its sandbox starts them (#4895).
+        let tools = self.agent.peer_tools();
         // The names the owner shows peers by, and those their owners are read by (#1890).
         let names = self.shown_names();
         let display_names = self.agent.peer_display_names();
@@ -1710,6 +1712,11 @@ impl Shared {
                 });
                 // The providers whose sign-in failed there (#4476).
                 peer["sign_in_warnings"] = json!(peers::sign_in_warnings(p));
+                // The tools its models' shell needs, a line each: whether it is OK, its version,
+                // whether Proofkin brought it with its size, is bringing it or couldn't, why it
+                // is missing and what helps (#4895). None from older agents, or while it
+                // withholds its machine's readings.
+                peer["tools"] = json!(tools.get(&p.id));
                 // Pinned steps still wait during a restart or retry, after the request ends.
                 let waiting = self.agent.steps_waiting_for_upgrade(&p.name);
                 if !waiting.is_empty() {
@@ -3060,6 +3067,10 @@ async fn start_inner(
             "/api/plans/install-ci-rust",
             get_setting(settings::install_ci_rust_setting)
                 .put(settings::change_install_ci_rust_setting),
+        )
+        .route(
+            "/api/plans/bring-tools",
+            get_setting(settings::bring_tools_setting).put(settings::change_bring_tools_setting),
         )
         .route(
             "/api/plans/auto-limits",

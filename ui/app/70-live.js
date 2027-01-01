@@ -983,6 +983,7 @@ function initSettingsControls() {
   $("#plan-install-releases").addEventListener("click", installReleasesSetting.change);
   $("#plan-work-off").addEventListener("click", workOffSetting.change);
   $("#plan-install-ci-rust").addEventListener("click", installCiRustSetting.change);
+  $("#plan-bring-tools").addEventListener("click", bringToolsSetting.change);
   $("#plan-auto-limits").addEventListener("click", autoLimitsSetting.change);
   $("#plan-delegate-knowledge").addEventListener("click", delegateKnowledgeSetting.change);
   $("#plan-fix-main-first").addEventListener("click", fixMainFirstSetting.change);
