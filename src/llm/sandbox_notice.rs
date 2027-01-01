@@ -108,11 +108,15 @@ static DENIED_SOCKET: LazyLock<Regex> = LazyLock::new(|| {
 
 static BINDS: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\b(?:bind|listen)(?:ing)?\b"));
 
-/// Permission for a port below 1024, which Unix gives only to its administrator.
+/// Permission for a port below 1024, which Unix gives only to its administrator. A part of an IPv6
+/// address is no port: more of the address follows it, or it is right after a `::`.
 static PRIVILEGED_PORT: LazyLock<Regex> = LazyLock::new(|| {
-    regex(concat!(
-        r"(?i)(?:EACCES|permission denied).*:(?:[1-9]\d{0,2}|10[01]\d|102[0-3])(?:\D|$)|",
-        r":(?:[1-9]\d{0,2}|10[01]\d|102[0-3]):.*permission denied",
+    regex(&format!(
+        concat!(
+            r"(?i)(?:EACCES|permission denied).*{port}(?:[^\w:.%\]]|[:.](?:[^\w:]|$)|$)|",
+            r"{port}:(?:[^\w:]|$).*permission denied",
+        ),
+        port = r"(?:^|[^:]|::):(?:[1-9]\d{0,2}|10[01]\d|102[0-3])"
     ))
 });
 
@@ -121,6 +125,13 @@ static SOCKET_CALL: LazyLock<Regex> = LazyLock::new(|| {
     regex(
         r"\.(?:bind|connect|connect_ex|create_connection|create_server|listen)\(|\bsocket\.socket\(",
     )
+});
+/// One that connects, with the other end if the call itself has it.
+static CONNECT_CALL: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r"\.(?:connect|connect_ex|create_connection)\(",
+        r#"(?:\(?['"](?P<host>[^'"]*)['"])?"#,
+    ))
 });
 static PYTHON_DENIED: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^PermissionError: \[Errno \d+\] [A-Z][a-z ]+$"));
@@ -169,10 +180,12 @@ static UNDER_WAY: LazyLock<Regex> =
 static POINTS: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)\b(?:see|visit|help|note|documentation|information)\b"));
 
-/// A server's answer, which the sandbox has no part in.
+/// A server's answer, which the sandbox has no part in. The word `server` alone is no sign of one:
+/// the command may have been starting its own.
 static ANSWER: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
-        r"(?i)\bdenied for\b|\bserver\b|\bFATAL:|\bpublickey\b|\bremote:|",
+        r"(?i)\bdenied for\b|\b(?:error from|connection to) server\b|",
+        r"\bFATAL:|\bpublickey\b|\bremote:|",
         r"\bHTTP/\d|\b40[13] (?:Forbidden|Unauthorized)\b",
     ))
 });
@@ -404,20 +417,31 @@ fn blocked_at(lines: &[&str], at: usize) -> Option<Blocked> {
                 .find_map(host_in)
         })
     };
+    let connecting = |host: Option<String>| match host.filter(|host| !is_here(host)) {
+        Some(host) => Blocked::Network(Some(host)),
+        None => Blocked::Socket,
+    };
     let forbidden = FORBIDDEN_SOCKET.is_match(line);
     if forbidden || (DENIED_SOCKET.is_match(line) && !ANSWER.is_match(line)) {
         if BINDS.is_match(line) {
             let privileged = !forbidden && PRIVILEGED_PORT.is_match(line);
             return (!privileged).then_some(Blocked::Socket);
         }
-        return Some(match host().filter(|host| !is_here(host)) {
-            Some(host) => Blocked::Network(Some(host)),
-            None => Blocked::Socket,
-        });
+        return Some(connecting(host()));
     }
     if PYTHON_DENIED.is_match(line) {
-        let call = before().take(3).find(|l| SOCKET_CALL.is_match(l));
-        return call.map(|_| Blocked::Socket);
+        let call = before().take(3).find(|l| SOCKET_CALL.is_match(l))?;
+        let Some(connect) = CONNECT_CALL.captures(call) else {
+            return Some(Blocked::Socket);
+        };
+        return Some(connecting(match connect.name("host") {
+            // What the call itself says, which can be a socket's path, goes before the lines above.
+            Some(named) => host_in(call).or_else(|| {
+                let named = named.as_str().to_ascii_lowercase();
+                is_host(&named, true).then_some(named)
+            }),
+            None => host(),
+        }));
     }
     if NO_NETWORK.is_match(line) {
         let host = host();
@@ -943,6 +967,71 @@ mod tests {
             "PermissionError: [Errno 1] Operation not permitted",
         );
         assert_eq!(recognized(&called), Some(Blocked::Socket));
+    }
+
+    #[test]
+    fn a_part_of_an_ipv6_address_is_no_privileged_port() {
+        for address in [
+            "[::1]:8080",
+            "::1:8080",
+            ":::8080",
+            "[::1a]:8080",
+            "2001:db8:1::5:8080",
+            "[fe80::1%eth0]:8080",
+            "::ffff:127.0.0.1:8080",
+        ] {
+            for own in [
+                format!("Error: listen EACCES: permission denied {address}"),
+                format!("listen tcp {address}: bind: permission denied"),
+            ] {
+                assert_eq!(recognized(&own), Some(Blocked::Socket), "{own}");
+            }
+        }
+        for address in ["[::1]:80", "::1:80", ":::80", "127.0.0.1:1023", ":443"] {
+            for own in [
+                format!("Error: listen EACCES: permission denied {address}"),
+                format!("listen tcp {address}: bind: permission denied"),
+            ] {
+                assert_eq!(recognized(&own), None, "{own}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_that_could_not_start_here_was_blocked_and_gave_no_answer() {
+        let own = "Error starting server: listen tcp 127.0.0.1:8080: bind: permission denied";
+        assert_eq!(recognized(own), Some(Blocked::Socket));
+        let own = "Error starting server: open /etc/x: permission denied";
+        assert_eq!(recognized(own), path("/etc/x"));
+        for answer in [
+            "Error from server: open /etc/x: permission denied",
+            "psql: error: connection to server on socket \"/run/.s.PGSQL.5432\" failed: \
+             Permission denied",
+        ] {
+            assert_eq!(recognized(answer), None, "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_python_connection_names_the_other_machine_and_a_socket_here_stays_one() {
+        for (call, blocked) in [
+            ("sock.connect(address)", network("example.com")),
+            (
+                "sock.connect((\"other.example.com\", 443))",
+                network("other.example.com"),
+            ),
+            ("sock.connect(('127.0.0.1', 80))", Some(Blocked::Socket)),
+            ("sock.connect('/run/x.sock')", Some(Blocked::Socket)),
+            ("sock.bind(address)", Some(Blocked::Socket)),
+            ("sock.listen()", Some(Blocked::Socket)),
+        ] {
+            let own = format!(
+                "Downloading https://example.com/x\nTraceback (most recent call last):\n  File \
+                 \"/w/x.py\", line 3, in <module>\n    {call}\nPermissionError: [Errno 1] \
+                 Operation not permitted"
+            );
+            assert_eq!(recognized(&own), blocked, "{own}");
+        }
     }
 
     /// A shell says the same of a file that it may not write to.

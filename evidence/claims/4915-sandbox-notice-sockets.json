@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "SANDBOX-NOTICE-SOCKETS-4915",
+      "area": "sandbox",
+      "claim": "A socket that the sandbox blocked is told from other failures by what the error is about. A part of an IPv6 address is not taken for a privileged port, a command that could not start its own server is not taken for a server's answer, and a denied connection in a Python traceback names the other machine when the output has it, while a bind, a listen or a connection to this computer stays a socket here (issue #4915).",
+      "tests": [
+        "lib::llm::sandbox_notice::a_part_of_an_ipv6_address_is_no_privileged_port",
+        "lib::llm::sandbox_notice::a_server_that_could_not_start_here_was_blocked_and_gave_no_answer",
+        "lib::llm::sandbox_notice::a_python_connection_names_the_other_machine_and_a_socket_here_stays_one"
+      ]
+    }
+  ]
+}
