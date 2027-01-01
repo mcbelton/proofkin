@@ -1471,6 +1471,7 @@ impl Inner {
                     evidence: None,
                     patch: None,
                     patch_too_large: false,
+                    patch_undone: false,
                     refused: false,
                     stopped: Some(why),
                     model: None,

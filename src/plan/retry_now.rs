@@ -53,6 +53,10 @@ pub struct CutWork {
     /// Its member said it committed none of it: nothing was left, or the commit was refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub none_kept: bool,
+    /// None is kept as it undid all of the unfinished work it was given: nothing goes on from
+    /// that any more, nor from this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
     /// The versions of the earlier steps' work it was built on (see [`BuiltOn`]): once one of
     /// them was done again, nothing goes on from it. None if it was built on none, or by a run
     /// of an earlier release.
@@ -68,7 +72,11 @@ impl CutWork {
     /// Whether it made progress: work its member kept, as its reports or its answer to the stop
     /// say.
     pub fn progressed(&self) -> bool {
-        self.edits > 0 || !self.files.is_empty() || self.patch.is_some() || self.no_patch.is_some()
+        self.edits > 0
+            || !self.files.is_empty()
+            || self.patch.is_some()
+            || self.no_patch.is_some()
+            || self.undone
     }
 
     /// Whether it was built on other versions of earlier steps' work than `from`.
@@ -134,6 +142,10 @@ pub struct GoesOn {
     /// after all if that member is back and takes it as it starts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unless_back: bool,
+    /// In a resume's preview: it starts over because of where it would run now, so it may go on
+    /// from that work if it is sent to another place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
 }
 
 impl GoesOn {
@@ -144,6 +156,7 @@ impl GoesOn {
             how,
             reason,
             unless_back: false,
+            elsewhere: false,
         }
     }
 
@@ -912,20 +925,23 @@ impl RunRetries {
     /// Step `id`'s attempt its timeout cancelled did `work`. If that is nothing, or its member
     /// kept none of it, the work an earlier attempt left stays the newest, and this attempt's
     /// branch, if it has one, is still told of. Otherwise that is kept beside `work`, unless this
-    /// attempt was given it, so that `work` holds it.
+    /// attempt was given it, so that `work` holds it. One that undid all it was given is the
+    /// newest too, so that nothing goes on from that; its branches are still told of.
     pub(crate) fn cut(&self, id: &str, mut work: CutWork) {
         self.change(&[], |retries| {
             let left = work.progressed() && !work.none_kept;
-            if left {
+            if left || work.undone {
                 work.beside = match (retries.retried.get(id), retries.cut.get(id)) {
-                    (Some(retried), _) if retried.given => retried.work.beside.clone(),
+                    (Some(retried), _) if retried.given && !work.undone => {
+                        retried.work.beside.clone()
+                    }
                     (Some(Retried { work: before, .. }), _) | (None, Some(before)) => {
                         before.set_aside()
                     }
                     (None, None) => Vec::new(),
                 };
             }
-            if left || retries.kept(id).is_none_or(|kept| kept.none_kept) {
+            if left || work.undone || retries.kept(id).is_none_or(|kept| kept.none_kept) {
                 retries.cut.insert(id.to_owned(), work);
             } else if !work.none_kept {
                 let earlier = retries.earlier.entry(id.to_owned()).or_default();
@@ -978,9 +994,11 @@ impl RunRetries {
             return None;
         }
         let here = work.peer == peer;
-        let patch = work
-            .patch_in(runs_dir)
-            .and_then(|patch| refusal().map_or(Ok(patch), Err));
+        let patch = match here {
+            true => work.patch_in(runs_dir),
+            false => work.patch_elsewhere(runs_dir),
+        };
+        let patch = patch.and_then(|patch| refusal().map_or(Ok(patch), Err));
         if !here
             && let Some(GoesOn { how, reason, .. }) = now.goes_on.get(id)
             && let Err(why) = &patch
@@ -1319,6 +1337,54 @@ mod tests {
         assert_eq!(placed("w2"), (None, false));
     }
 
+    /// Issue #4837: the patch of work that may lack what an attempt before it left isn't given to
+    /// another member, which would go on without that: a resumed step starts over there and says
+    /// why, and one tried again now is told of both branches. The member that kept both gets it.
+    #[test]
+    fn a_patch_that_may_lack_earlier_work_isnt_given_to_another_member() {
+        let runs = tempfile::tempdir().unwrap();
+        let plan = Plan::parse("a #any:app timeout=1h Build it").unwrap();
+        let earlier = CutWork {
+            peer: "w1".into(),
+            task_id: Some(7),
+            edits: 1,
+            ..CutWork::default()
+        };
+        let work = CutWork {
+            task_id: Some(8),
+            patch: Some(KeptPatch::save(runs.path(), "run-1", "a patch").unwrap()),
+            beside: vec![earlier.clone()],
+            ..earlier
+        };
+        let mut resumed = Retries::default();
+        resumed.go_on(&plan.steps[0], work.clone());
+        let retries = RunRetries::new(resumed);
+        let placed = |peer: &str| retries.placed("a", peer, Some(runs.path()), || None);
+        assert!(placed("w1").is_some());
+        assert_eq!(placed("w2"), None);
+        assert_eq!(
+            retries.now().goes_on["a"].reason.as_deref(),
+            Some(
+                "w1 couldn't take it when it started, and its patch may lack what an attempt \
+                 before it left"
+            )
+        );
+
+        let again = Retried {
+            cut_at: 3600,
+            timeout: 7200,
+            work,
+            as_patch: false,
+            given: false,
+            taken_back: Vec::new(),
+        };
+        retries.retried("a", again);
+        assert_eq!(placed("w2"), None);
+        assert!(!retries.now().as_patch("a"));
+        let prompt = retries.of("a").unwrap().prompt();
+        assert!(prompt.contains("/7-<stamp>") && prompt.contains("/8-<stamp>"));
+    }
+
     /// Issue #4837: a review's kept work holds the version of the work it reviewed. Once that
     /// was done again, as for what the review found, nothing goes on from it, be it what the
     /// review went on from or what a timeout cut short since: it starts over, and says why. Its
@@ -1431,6 +1497,39 @@ mod tests {
         given.given("a", true);
         given.cut("a", work(8, 1));
         assert_eq!(kept(&given), (8, vec![]));
+    }
+
+    /// Issue #4837: once an attempt undid all of the work it was given, nothing goes on from that
+    /// again, though its branch is still told of. One that kept nothing for another reason, such
+    /// as a refused commit, leaves that work the newest.
+    #[test]
+    fn work_an_attempt_undid_isnt_gone_on_from_again() {
+        let plan = Plan::parse("a @w:app timeout=1h Build it").unwrap();
+        let work = |task_id: u64| CutWork {
+            peer: "w".into(),
+            task_id: Some(task_id),
+            edits: 1,
+            ..CutWork::default()
+        };
+        for (undone, kept) in [(false, 7), (true, 8)] {
+            let mut resumed = Retries::default();
+            resumed.go_on(&plan.steps[0], work(7));
+            let retries = RunRetries::new(resumed);
+            retries.given("a", true);
+            let left = CutWork {
+                none_kept: true,
+                undone,
+                ..work(8)
+            };
+            retries.cut("a", left);
+            let now = retries.now();
+            let newest = now.kept("a").unwrap();
+            assert_eq!((newest.task_id, newest.none_kept), (Some(kept), undone));
+            if undone {
+                let beside: Vec<_> = newest.beside.iter().map(|work| work.task_id).collect();
+                assert_eq!(beside, [Some(7)], "its branch isn't taken for replaced");
+            }
+        }
     }
 
     /// How long an ask waits for its run in these tests, and the page's own limit.

@@ -662,17 +662,18 @@ impl Inner {
         task_id: u64,
         result: Result<Delivered, String>,
     ) {
-        self.complete_or_take_left(peer, task_id, result, false);
+        let left = |patch| LeftWork::answered(patch, false);
+        self.complete_or_take_left(peer, task_id, result, left);
     }
 
-    /// [`Inner::complete_pending`], from a peer that said whether the work it kept was
-    /// `too_large` to send with its answer (#4837).
+    /// [`Inner::complete_pending`], from a peer whose answer to a stop hands on the work `left`
+    /// makes of its patch (#4837).
     fn complete_or_take_left(
         &self,
         peer: &EndpointId,
         task_id: u64,
         result: Result<Delivered, String>,
-        too_large: bool,
+        left: impl FnOnce(Option<String>) -> LeftWork,
     ) {
         let mut pending = self.pending.lock().unwrap();
         // Only the peer the task was sent to may answer it.
@@ -687,7 +688,7 @@ impl Inner {
         // The answer to a task this agent told to stop says that it has (#2620), and hands on the
         // work it kept (#4837).
         let patch = result.ok().and_then(|delivered| delivered.patch);
-        self.stop_answered(peer, task_id, LeftWork::answered(patch, too_large));
+        self.stop_answered(peer, task_id, left(patch));
     }
 
     /// What `peer` says of task `task_id`, which this agent gave it: for the task's
@@ -1010,7 +1011,9 @@ impl Inner {
             && result.is_recent(self.step_retention)
         {
             result.awaiting_replay = None;
-            return Err(handle.send_written(result.message.clone()));
+            let refusal = result.refusal.iter();
+            let msgs: Vec<Message> = refusal.chain([&result.message]).cloned().collect();
+            return Err(handle.send_written(&msgs));
         }
         if self.paused.load(Ordering::Relaxed) {
             let why = format!("{} is {}", self.name, PauseSource::Owner.reason());
@@ -1047,6 +1050,7 @@ impl Inner {
     fn finish_serving(&self, key: TaskKey, task: LlmTask, result: Message) {
         let mut served = self.served.lock().unwrap();
         let running = served.running.remove(&key).expect("reserved task");
+        let refusal = running.refusal(key.1);
         served
             .recent
             .retain(|_, result| result.is_recent(self.step_retention));
@@ -1055,6 +1059,7 @@ impl Inner {
             RecentResult {
                 task,
                 message: result,
+                refusal,
                 at: tokio::time::Instant::now(),
                 plan_step: running.plan_step,
                 repair: running.repair,
@@ -1073,14 +1078,20 @@ impl Inner {
     /// has been written and flushed to `peer`'s connection, or that connection has closed and
     /// `peer` didn't connect again soon: the task holds this agent busy until then (#3219).
     async fn answer_served(&self, peer: EndpointId, key: TaskKey, task: LlmTask, msg: Message) {
+        let refusal = {
+            let served = self.served.lock().unwrap();
+            let running = served.running.get(&key);
+            running.and_then(|running| running.refusal(key.1))
+        };
+        let msgs: Vec<Message> = refusal.into_iter().chain([msg.clone()]).collect();
         let written = {
             // Queue the real result before another thread sees this task as finished and
             // closes the connection (e.g. on standby).
             let peers = self.peers.lock().unwrap();
             let written = peers
                 .get(&peer)
-                .and_then(|handle| Some((handle.conn_id, handle.send_written(msg.clone())?)));
-            self.finish_serving(key, task, msg.clone());
+                .and_then(|handle| Some((handle.conn_id, handle.send_written(&msgs)?)));
+            self.finish_serving(key, task, msg);
             written
         };
         self.forget_rank(&key);
@@ -1094,7 +1105,7 @@ impl Inner {
                 // A connection that closed first doesn't take it to its requester, a reconnect
                 // that comes soon does: the result isn't only in this agent's memory meanwhile,
                 // for a restart to lose.
-                None => match self.deliver_written(peer, msg.clone(), closed).await {
+                None => match self.deliver_written(peer, &msgs, closed).await {
                     Some(written) => written,
                     None => return,
                 },
@@ -2297,6 +2308,7 @@ async fn run_connection(
                             evidence: None,
                             patch: None,
                             patch_too_large: false,
+                            patch_undone: false,
                             refused: true,
                             stopped: Some(peer_upgrade::UPGRADING.into()),
                             model: None,
@@ -2409,6 +2421,7 @@ async fn run_connection(
                             evidence: None,
                             patch: None,
                             patch_too_large: false,
+                            patch_undone: false,
                             refused: true,
                             stopped: None,
                             model: None,
@@ -2532,6 +2545,7 @@ async fn run_connection(
                     evidence,
                     patch,
                     patch_too_large,
+                    patch_undone,
                     refused,
                     stopped,
                     model,
@@ -2639,7 +2653,10 @@ async fn run_connection(
                                 .collect(),
                             answer,
                         }),
-                        patch_too_large,
+                        |patch| match patch_undone {
+                            true => LeftWork::Undone,
+                            false => LeftWork::answered(patch, patch_too_large),
+                        },
                     );
                     inner.upgrade_steps_changed(peer_id);
                 }
@@ -2974,10 +2991,12 @@ impl PeerHandle {
         let _ = self.tx.send(Message::TaskProgress { task_id, progress });
     }
 
-    /// Queues `msg` for this connection, with a wait that ends once it has been written and
-    /// flushed, or the connection has closed (#3219); none if the connection is gone.
-    pub(super) fn send_written(&self, msg: Message) -> Option<oneshot::Receiver<()>> {
-        self.tx.send(msg).ok()?;
+    /// Queues `msgs` for this connection, in order, with a wait that ends once they have been
+    /// written and flushed, or the connection has closed (#3219); none if the connection is gone.
+    pub(super) fn send_written(&self, msgs: &[Message]) -> Option<oneshot::Receiver<()>> {
+        for msg in msgs {
+            self.tx.send(msg.clone()).ok()?;
+        }
         let (done, written) = oneshot::channel();
         // A writer that is gone drops `done`, which ends the wait.
         let _ = self.written.send(done);
@@ -3022,6 +3041,7 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         evidence: None,
         patch: None,
         patch_too_large: false,
+        patch_undone: false,
         refused: true,
         stopped: None,
         model: None,
@@ -3060,6 +3080,7 @@ impl Inner {
                 evidence: Some(Box::new(served.evidence)),
                 patch: served.patch,
                 patch_too_large: false,
+                patch_undone: false,
                 refused: false,
                 stopped: served.stopped,
                 model: served.model,
@@ -3090,10 +3111,11 @@ impl Inner {
                     None => (None, LeftWork::None),
                 };
                 let patch_too_large = left == LeftWork::TooLarge;
+                let patch_undone = left == LeftWork::Undone;
                 let patch = match left {
                     LeftWork::Patch(patch) => Some(patch),
                     // An empty patch says so; earlier releases take it for none.
-                    LeftWork::Nothing => Some(String::new()),
+                    LeftWork::Nothing | LeftWork::Undone => Some(String::new()),
                     LeftWork::None | LeftWork::TooLarge => None,
                 };
                 Message::TaskResult {
@@ -3103,6 +3125,7 @@ impl Inner {
                     evidence: None,
                     patch,
                     patch_too_large,
+                    patch_undone,
                     refused: refused || model_refused.is_some(),
                     stopped: machine_stop.or_else(|| {
                         e.downcast_ref::<crate::github::PushRefused>()
@@ -4609,6 +4632,7 @@ pub(super) mod tests {
                     evidence: None,
                     patch: None,
                     patch_too_large: false,
+                    patch_undone: false,
                     refused: false,
                     stopped: None,
                     model: None,
@@ -4645,6 +4669,34 @@ pub(super) mod tests {
                 .begin_serving(2, (peer, 2), &task, Some(&origin))
                 .is_some()
         );
+    }
+
+    /// Issue #4837: a task that started over without the work it was handed says so with its
+    /// result, also when its requester was away for each report before and asks for it again.
+    #[tokio::test]
+    async fn a_kept_result_says_again_that_its_task_started_over() {
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let peer = SecretKey::generate().public();
+        let (_, mut answers) = register_task_peer(&worker, peer, 1);
+        let task = LlmTask::new(Provider::Copilot, "go on");
+        let key = (peer, 7);
+        let _stop = inner.begin_serving(1, key, &task, None).unwrap();
+        let why = "it conflicts with the repository";
+        let refuse = |served: &mut ServedTask| served.patch_refused = Some(why.into());
+        refuse(inner.served.lock().unwrap().running.get_mut(&key).unwrap());
+        inner.unregister(peer, 1).unwrap();
+        assert!(answers.try_recv().is_err());
+
+        inner.finish_serving(key, task.clone(), refused_task(7, "ended".into()));
+        let (_, mut answers) = register_task_peer(&worker, peer, 2);
+        assert!(inner.begin_serving(2, key, &task, None).is_none());
+        let Message::TaskProgress { task_id, progress } = answers.try_recv().unwrap() else {
+            panic!("the report comes before the result");
+        };
+        assert_eq!((task_id, progress.patch_refused.as_deref()), (7, Some(why)));
+        let result = answers.try_recv().unwrap();
+        assert!(matches!(result, Message::TaskResult { task_id: 7, .. }));
     }
 
     /// #1614: housekeeping keeps what this agent's running and resumable work uses: the model
@@ -4723,6 +4775,7 @@ pub(super) mod tests {
                 evidence: Some(Box::new(evidence)),
                 patch: None,
                 patch_too_large: false,
+                patch_undone: false,
                 refused: false,
                 stopped: None,
                 model: None,

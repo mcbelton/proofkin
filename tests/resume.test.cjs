@@ -312,6 +312,28 @@ async function keptWork() {
   await pick(over("build"), false);
   assert.strictEqual(kept("build").textContent, "Goes on from 87 edits kept on belton-devbox.");
 
+  // One that can't go on from its work where it would run now may elsewhere: once it is sent there,
+  // the dialog says so and it can start over instead.
+  await show(stopped("build", work("over", { elsewhere: true, reason: "w2 can't take it" }), { movable: true, places: ["@fast:app"] }),
+    stopped("lint", work("over", { reason: "its owner asked for it" }), { movable: true, places: ["@fast:app"] }));
+  assert.strictEqual(over("lint"), null, "starts over wherever it goes");
+  assert.strictEqual(kept("build").textContent, "Starts over, without the 87 edits kept on belton-devbox: w2 can't take it.");
+  assert.ok(over("build").disabled);
+  await on("@fast:app");
+  assert.strictEqual(kept("build").textContent,
+    "On @fast:app, it goes on from 87 edits kept on belton-devbox if it can. If not, it starts over and its card says why.");
+  assert.ok(!over("build").disabled);
+  await pick(over("build"));
+  assert.strictEqual(kept("build").textContent, "Starts over, without the 87 edits kept on belton-devbox.");
+  assert.deepStrictEqual(await resume(), { steps: { build: { how: "again", on: "@fast:app" } }, start_over: ["build"] });
+  await show(stopped("build", work("over", { elsewhere: true, reason: "w2 can't take it" }), { movable: true, places: ["@fast:app"] }));
+  await on("@fast:app");
+  await pick(over("build"));
+  await on("");
+  assert.strictEqual(kept("build").textContent, "Starts over, without the 87 edits kept on belton-devbox: w2 can't take it.");
+  assert.ok(over("build").disabled);
+  assert.deepStrictEqual(await resume(), { steps: {} });
+
   // A step whose member is only away goes on from its work if that is back in time: it may start
   // over all the same.
   await show(stopped("build", work("over", { unless_back: true, reason: "belton-devbox isn't connected" })));

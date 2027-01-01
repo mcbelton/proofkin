@@ -221,6 +221,11 @@ pub enum Message {
         /// `patch` (#4837). Older peers don't say.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         patch_too_large: bool,
+        /// Its requester stopped it, and it had undone all of the unfinished work it was handed,
+        /// so its `patch` is empty (#4837). Older peers don't say, and older requesters take
+        /// that for no work kept.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        patch_undone: bool,
         /// The task never ran: the worker refused it (or stopped before it started),
         /// so another worker may take it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3434,6 +3439,7 @@ mod tests {
             evidence: None,
             patch: None,
             patch_too_large: false,
+            patch_undone: false,
             refused: false,
             stopped: None,
             model: Some("claude-sonnet-5.5".into()),
@@ -3553,6 +3559,7 @@ mod tests {
             evidence: Some(Box::new(evidence)),
             patch: Some("diff of kept changes".into()),
             patch_too_large: false,
+            patch_undone: false,
             refused: false,
             stopped: Some(output.into()),
             model: None,

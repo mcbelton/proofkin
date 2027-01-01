@@ -43,8 +43,15 @@ impl Resumed {
                 &self.finished,
             )
         };
-        self.goes_on_from(agent, &peers, squads, &profile.runs_dir(), None, check)
-            .goes_on
+        let retries = self.goes_on_from(agent, &peers, squads, &profile.runs_dir(), None, check);
+        let mut goes_on = retries.goes_on;
+        // Work a step starts over without only as it would run now is still its newest.
+        for id in retries.cut.keys() {
+            if let Some(goes_on) = goes_on.get_mut(id) {
+                goes_on.elsewhere = true;
+            }
+        }
+        goes_on
     }
 
     /// What the new run starts with: each step that runs a model and has kept work goes on from
@@ -81,7 +88,10 @@ impl Resumed {
                 continue;
             }
             if work.none_kept {
-                let why = format!("{} committed none of it", work.peer);
+                let why = match work.undone {
+                    true => format!("{} left none of the work it was given", work.peer),
+                    false => format!("{} committed none of it", work.peer),
+                };
                 retries.drop_kept(id, work, why);
                 continue;
             }
@@ -104,7 +114,7 @@ impl Resumed {
                 continue;
             };
             // A step that joins several steps' work joins it anew.
-            let patch = work.patch_in(Some(runs_dir)).and_then(|_| {
+            let patch = work.patch_elsewhere(Some(runs_dir)).and_then(|_| {
                 let refused = none_takes_patch(step, &work.peer, peers, squads);
                 refused.map_or(Ok(()), Err)
             });
@@ -138,7 +148,8 @@ impl Resumed {
     }
 
     /// Why the member that kept `work` can't take `step` now. One a step is pinned to that is
-    /// only busy or paused can: the step waits for it.
+    /// only away, busy or paused can: the step waits for it. While it is away, a step with a
+    /// fallback squad goes there at once instead.
     fn cant_take(
         &self,
         step: &Step,
@@ -149,10 +160,11 @@ impl Resumed {
         check: impl Fn(&Plan) -> Vec<Problem>,
     ) -> Option<CantTake> {
         let member = &work.peer;
-        if let Target::Peer(name) = &step.target
-            && name != member
-        {
-            return Some(CantTake::now(format!("it runs on {name} now")));
+        if let Target::Peer(name) = &step.target {
+            if name != member {
+                return Some(CantTake::now(format!("it runs on {name} now")));
+            }
+            step.fallback.as_ref()?;
         }
         let peer = peers.iter().find(|peer| &peer.name == member);
         let Some(peer) = peer.filter(|_| agent.departure(member).is_none()) else {
@@ -243,7 +255,8 @@ mod tests {
     use crate::llm::{LlmTask, Provider, TAKEN_UP_SINCE};
     use crate::plan::testing::{boss_with, join, stand_in};
     use crate::plan::{
-        self, CutWork, Found, GoesOn, How, Plan, Rework, RunContext, SquadStore, StepState,
+        self, CutWork, Found, GoesOn, How, KeptPatch, Plan, Rework, RunContext, SquadStore,
+        StepState,
     };
     use crate::profile::Profile;
     use crate::resume::automatic::Retrier;
@@ -385,6 +398,7 @@ mod tests {
             },
             reason: over.map(Into::into),
             unless_back: false,
+            elsewhere: false,
         }
     }
 
@@ -936,8 +950,10 @@ mod tests {
         agent.shutdown().await;
     }
 
-    /// Issue #4837: a step resumed while the member that kept its work is away, with no patch of
-    /// it, goes on from its branch there once that member is back and takes the step.
+    /// Issue #4837: a step pinned to the member that kept its work, which is away as it is
+    /// resumed, waits for it, with a patch of that work or without: that is what is said of it,
+    /// and it goes on from its branch there once that member is back. One with a fallback squad
+    /// goes there at once instead.
     #[tokio::test]
     async fn a_step_whose_member_is_back_as_it_starts_goes_on_from_its_branch() {
         let home = tempfile::tempdir().unwrap();
@@ -946,28 +962,116 @@ mod tests {
         let mut away: Value = serde_json::from_str(&kept).unwrap();
         away["online"] = json!(false);
         let agent = boss_with(&format!("{},{away}", member("w2", 0, DONE, DONE))).await;
-        let text = "a @w1:app timeout=1s Build it";
-        timed_out(&profile, &agent, text, &[("a", "w1", 900_008, 5)]);
-
+        let text = "a @w1:app or #any timeout=1s Build it";
+        timed_out(&profile, &agent, text, &[("a", "w1", 900_007, 5)]);
         let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
         let why = "w1 isn't connected, and there is no patch of that work";
-        let said = ready.retries.now().goes_on["a"].clone();
         let unless_back = GoesOn {
             unless_back: true,
             ..goes_on(5, "w1", Some(why))
         };
-        assert_eq!(
-            said, unless_back,
-            "the dialog offers to start over all the same"
-        );
+        assert_eq!(ready.retries.now().goes_on["a"], unless_back);
+        drop(ready);
+
+        let text = "a @w1:app timeout=1s Build it\nb @w1:app timeout=1s Test it";
+        let steps = [("a", "w1", 900_008, 5), ("b", "w1", 900_009, 5)];
+        let mut first = timed_out(&profile, &agent, text, &steps);
+        let b = first.steps.iter_mut().find(|s| s.step.id == "b").unwrap();
+        let patch = KeptPatch::save(&profile.runs_dir(), "run-1", NEW_FILE).unwrap();
+        b.cut_work.as_mut().unwrap().patch = Some(patch);
+        first.save(&profile.runs_dir()).unwrap();
+
+        let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+        let waits = goes_on(5, "w1", None);
+        let said = ready.retries.now().goes_on;
+        assert_eq!((&said["a"], &said["b"]), (&waits, &waits));
         let back = stand_in(&kept);
         let ((second, cards), ()) = tokio::join!(finish(&agent, ready), join(&agent, &back));
         let task = last(&agent, "a");
         assert_eq!(task.peer, "w1");
         assert!(names_branch(&task, 900_008), "{}", task.prompt);
         assert!(cards.contains("goes on from 5 edits kept on w1"), "{cards}");
-        let record = step(&second, "a");
-        assert_eq!(record.kept_work, Some(goes_on(5, "w1", None)));
+        assert_eq!(step(&second, "a").kept_work, Some(waits));
+        agent.shutdown().await;
+    }
+
+    /// Issue #4837: a step in a squad whose patch another member could take doesn't go to an idle
+    /// one too old for it, where it would start over, though the other is busier. It goes there
+    /// all the same when no member can take the patch.
+    #[tokio::test]
+    async fn a_resumed_step_goes_to_a_member_that_can_take_its_patch() {
+        for (busier, how) in [(TAKEN_UP_SINCE, How::Patch), ("0.56.45", How::Over)] {
+            let home = tempfile::tempdir().unwrap();
+            let profile = profile(home.path());
+            let old = handing(&member("old", 0, DONE, DONE), "0.56.45", json!({}));
+            let busy = handing(&member("busy", 4, DONE, DONE), busier, json!({}));
+            let agent = boss(&[old, busy]).await;
+            let text = "a #any:app timeout=1s Build it";
+            let mut first = timed_out(&profile, &agent, text, &[("a", "gone", 900_007, 5)]);
+            let patch = KeptPatch::save(&profile.runs_dir(), "run-1", NEW_FILE).unwrap();
+            first.steps[0].cut_work.as_mut().unwrap().patch = Some(patch);
+            first.save(&profile.runs_dir()).unwrap();
+
+            let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+            let (second, _) = finish(&agent, ready).await;
+            let task = last(&agent, "a");
+            let to = if how == How::Patch { "busy" } else { "old" };
+            assert_eq!(task.peer, to);
+            assert_eq!(task.taken_up.is_some(), how == How::Patch);
+            assert_eq!(step(&second, "a").kept_work.as_ref().unwrap().how, how);
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4837: the preview says of a step that starts over because of where it would run now
+    /// that it may go on from its work elsewhere, and not of one whose work is gone for good.
+    #[tokio::test]
+    async fn a_preview_says_which_work_another_place_may_go_on_from() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile(home.path());
+        let agent = boss(&[member("w", 0, DONE, DONE)]).await;
+        let text = "a @w:app timeout=1s Build it\nb @w:app timeout=1s Test it";
+        let steps = [("a", "gone", 900_007, 5), ("b", "gone", 900_008, 5)];
+        let mut first = timed_out(&profile, &agent, text, &steps);
+        let b = first.steps.iter_mut().find(|s| s.step.id == "b").unwrap();
+        b.cut_work.as_mut().unwrap().none_kept = true;
+        first.save(&profile.runs_dir()).unwrap();
+
+        let boss_id = agent.id().to_string();
+        let ask = Ask::default();
+        let resumed = resume::prepare_profile(&profile, "run-1", &boss_id, &ask).unwrap();
+        let said = resumed.kept_work(&agent, &profile, &agent.squads(&profile));
+        let why = "it runs on w now, and there is no patch of that work";
+        let elsewhere = GoesOn {
+            elsewhere: true,
+            ..goes_on(5, "gone", Some(why))
+        };
+        let gone = goes_on(5, "gone", Some("gone committed none of it"));
+        assert_eq!((&said["a"], &said["b"]), (&elsewhere, &gone));
+        agent.shutdown().await;
+    }
+
+    /// Issue #4837: a step whose last attempt undid all of the work it was given starts over the
+    /// next time, and says so, instead of getting that work again.
+    #[tokio::test]
+    async fn work_an_attempt_undid_isnt_given_to_the_next() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile(home.path());
+        let undone = json!({ "patch": "", "patch_undone": true });
+        let w = handing(&member("w", 0, EDITS, DONE), TAKEN_UP_SINCE, undone);
+        let agent = boss(&[w]).await;
+        let text = "a @w:app timeout=1s Build it";
+        let mut first = timed_out(&profile, &agent, text, &[("a", "w", 900_007, 5)]);
+        let patch = KeptPatch::save(&profile.runs_dir(), "run-1", NEW_FILE).unwrap();
+        first.steps[0].cut_work.as_mut().unwrap().patch = Some(patch);
+        first.save(&profile.runs_dir()).unwrap();
+
+        let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+        let (second, _) = finish(&agent, ready).await;
+        assert!(last(&agent, "a").taken_up.is_some());
+        let ready = resume::start(&agent, &profile, &second.id, &Ask::default()).unwrap();
+        let why = "w left none of the work it was given";
+        assert_eq!(ready.retries.now().goes_on["a"], goes_on(3, "w", Some(why)));
         agent.shutdown().await;
     }
 }

@@ -1256,8 +1256,13 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   member kept, as it answers the stop, and keeps it in `runs/<id>/unfinished/` in its profile
   folder, so that member can be offline by the time of the resume. The patch goes in whole or not
   at all, and the model gets its text as external content: a skill it adds to `.proofkin/skills/`
-  isn't followed as the repository's. A step whose member was away at the resume still goes on
-  from its branch there if that member is back and gets the step when it starts. The step starts
+  isn't followed as the repository's. While the step is on a squad, it goes to a member that can
+  take the patch, if there is one, rather than to a less busy one that would start over. A step
+  whose member was away at the resume still goes on
+  from its branch there if that member is back and gets the step when it starts; one pinned to
+  that member, with no fallback squad, waits for it. When the first member was only told of the
+  branch of an attempt before its own, its patch may lack that work, so it isn't handed on. The
+  step starts
   over, and its card says why, when there is no such patch (its member went away before it
   answered, or runs an older
   Proofkin), when it is over 4 MB, isn't UTF-8 text (such as a new Latin-1 file),
@@ -1272,7 +1277,8 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   work and work that may hold Microsoft 365 content, also from the member's memory, are never
   handed on. When the member said as it stopped that it committed none of what it edited (the
   step may not change those files, say), the step goes on from an earlier attempt's kept work,
-  or starts over and says why. A step that timed out
+  or starts over and says why. When it said that the attempt undid all of the unfinished work it
+  was given, the next one starts over: that work isn't given again. A step that timed out
   with nothing done starts over without a note. Automatic, queued, web UI and command line resumes
   behave the same, and so does a step whose resume timed out again: it goes on from the newest kept
   work, or from the earlier work when that attempt did nothing. The card, the **Resume…** dialog and
@@ -1280,15 +1286,18 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   In the dialog each step that goes on from kept work has its own **Start over instead**, off by
   default, which ignores that step's kept work only. A step that would start over only because its
   member is away has it too: the dialog says that it goes on from its work if that member is back
-  in time. While you choose **Send its work back**, each step that starts over because of it says
+  in time. So does one that starts over because of where it would run now, once you choose another
+  place for it: it may go on from its work there. While you choose **Send its work back**, each step that starts over because of it says
   so and why. `proofkin runs resume --start-over STEP` does the same (repeat
   it for more), and `POST /api/runs/{id}/resume` takes `start_over`, a list of step ids such as
   `["build"]`. A step that the resume doesn't run again is refused. The run's `run.json` keeps what
   each step went on from, as `kept_work`: its `edits`, the `member` that kept them, `how` (`member`,
   `patch` when another peer was given the work, or `over` when it started over), the `reason` it
-  started over and, while that is only as its member is away, `unless_back: true`. `proofkin runs resume` prints a line for each such step as it starts (*step build:
-  Goes on from 87 edits kept on belton-devbox*, the same with "handed on as a patch", or *step
-  build: Starts over:* and why).
+  started over and, while that is only as its member is away, `unless_back: true`. `proofkin runs resume` prints a line for each such step before it is sent, so with what it depends on (*step build:
+  Goes on from 87 edits kept on belton-devbox if belton-devbox takes it*, *… handed on as a patch,
+  if that applies where it runs. If not, it starts over*, *… if belton-devbox is back in time. If
+  not, it starts over:* and why, or *step build: Starts over:* and why); the step's own lines then
+  say what came of it.
 - **A new timeout**: a step that runs again can run with another timeout than the plan
   gives it, written as the plan's `timeout=` (such as `2h`; at most 7 days), say a step that
   needs more time, whether its timeout cancelled it, it was cancelled by hand or it failed.
@@ -1369,7 +1378,9 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   waited (`timed_out`: `ran_secs` and `waited_secs`, null where its run didn't say); or
   why it can't be resumed (`refused`). In `steps`, each step with kept work has `kept_work`,
   as [its card](plan-view-data.md#each-step) has once the run is resumed: what it would go on
-  from if the run were resumed now, each step where it ran. The resume decides it again when
+  from if the run were resumed now, each step where it ran. There, `elsewhere: true` says that a
+  step starts over because of where it would run now, so it may go on from that work if it is sent
+  to another place; left out otherwise. The resume decides it again when
   it starts. Such a step also has `apply`, the steps whose work it applies, if there are any: it
   starts over if one of them runs again, as when that work is sent back.
   If `placements_pending` is true,

@@ -448,17 +448,17 @@ pub(crate) fn words(
             let Some(worker) = task.worker else {
                 continue;
             };
-            let replaces = |later: &CutTask| {
-                let beside = later.beside.contains(&(task.worker, task.task_id));
-                later.step == task.step && later.progressed && !beside
-            };
             let of_later_runs = chain[1..].iter().filter_map(|id| cut.get(id.as_str()));
             let mut later = tasks[at + 1..].iter().chain(of_later_runs.flatten());
+            // The newest work says what it may lack: what is kept beside it doesn't.
+            let newest = later.rfind(|later| later.step == task.step && later.progressed);
+            let replaced =
+                newest.is_some_and(|it| !it.beside.contains(&(task.worker, task.task_id)));
             let passed = chain.iter().find(|id| passed_in(id, &task.step));
             let ended = by_id.get(last).filter(|_| !going_ids.contains(last));
             let need = match ended.map(|run| &run.branches) {
                 _ if passed.is_some() => Need::StepPassed,
-                _ if later.any(replaces) => Need::Replaced,
+                _ if replaced => Need::Replaced,
                 None => Need::Going,
                 Some(run) if run.unreadable || !run.steps.contains_key(&task.step) => {
                     Need::NotResumable
@@ -1166,7 +1166,8 @@ pub(crate) mod tests {
     }
 
     /// Issue #4837: newer kept work that may not hold the work kept before it, as its attempt was
-    /// only told that branch, doesn't replace it: a resume may go on from either.
+    /// only told that branch, doesn't replace it: a resume may go on from either. Nor does work
+    /// between the two, which is only kept beside the newest.
     #[test]
     fn unfinished_work_newer_work_may_lack_is_still_needed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1178,23 +1179,26 @@ pub(crate) mod tests {
             ..CutWork::default()
         };
         let retries = crate::plan::RunRetries::default();
-        retries.retried(
-            "fix",
-            Retried {
-                cut_at: 60,
-                timeout: 120,
-                work: work(1),
-                as_patch: false,
-                given: false,
-                taken_back: Vec::new(),
-            },
-        );
-        retries.cut("fix", work(2));
+        let again = |work| Retried {
+            cut_at: 60,
+            timeout: 120,
+            work,
+            as_patch: false,
+            given: false,
+            taken_back: Vec::new(),
+        };
+        retries.retried("fix", again(work(1)));
         let broke = [("fix", failed())];
-        let run = timed_out("r1", (boss, worker), &broke, retries.now());
-        run.save(runs).unwrap();
-        for task_id in [1, 2] {
-            assert_eq!(word(runs, &[], boss, worker, task_id).need, UNFINISHED);
+        for newest in [2, 3] {
+            retries.cut("fix", work(newest));
+            let kept = retries.now();
+            let run = timed_out("r1", (boss, worker), &broke, kept.clone());
+            run.save(runs).unwrap();
+            for task_id in 1..=newest {
+                let need = word(runs, &[], boss, worker, task_id).need;
+                assert_eq!(need, UNFINISHED, "{task_id} of {newest}");
+            }
+            retries.retried("fix", again(kept.kept("fix").unwrap().clone()));
         }
     }
 

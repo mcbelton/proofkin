@@ -509,16 +509,25 @@ fn with_start_over(ask: proofkin::resume::Ask, steps: Vec<String>) -> proofkin::
 }
 
 /// What `proofkin runs resume` says of each of the steps `runs` with kept work, as the resume
-/// decided it in `retries` (#4837): what it goes on from, or why it starts over.
+/// decided it in `retries` (#4837): what it goes on from, or why it starts over. The step isn't
+/// sent yet, so each says on what that depends: its card and result say what came of it.
 fn kept_work_lines(runs: &[String], retries: &proofkin::plan::Retries) -> Vec<String> {
     use proofkin::plan::How;
     let said = |step: &String| {
         let work = retries.goes_on.get(step)?;
-        let said = match (work.how, &work.reason) {
-            (How::Member, _) => format!("Goes on from {}", work.kept()),
-            (How::Patch, _) => format!("Goes on from {}, handed on as a patch", work.kept()),
-            (How::Over, Some(why)) => format!("Starts over: {why}"),
-            (How::Over, None) => "Starts over".to_owned(),
+        let (kept, member) = (work.kept(), &work.member);
+        let why = work.reason.as_ref().map(|why| format!(": {why}"));
+        let why = why.unwrap_or_default();
+        let said = match work.how {
+            How::Member => format!("Goes on from {kept} if {member} takes it"),
+            How::Patch => format!(
+                "Goes on from {kept}, handed on as a patch, if that applies where it runs. If \
+                 not, it starts over"
+            ),
+            How::Over if work.unless_back => format!(
+                "Goes on from {kept} if {member} is back in time. If not, it starts over{why}"
+            ),
+            How::Over => format!("Starts over{why}"),
         };
         Some(format!("step {step}: {said}"))
     };
@@ -691,29 +700,35 @@ mod tests {
             how,
             reason: reason.map(Into::into),
             unless_back: false,
+            elsewhere: false,
+        };
+        let away = GoesOn {
+            unless_back: true,
+            ..work(5, How::Over, Some("belton-devbox isn't connected"))
         };
         let retries = Retries {
             goes_on: [
                 ("build", work(87, How::Member, None)),
                 ("docs", work(1, How::Member, None)),
                 ("api", work(87, How::Patch, None)),
-                (
-                    "test",
-                    work(5, How::Over, Some("belton-devbox isn't connected")),
-                ),
+                ("test", work(5, How::Over, Some("its owner asked for it"))),
+                ("ship", away),
             ]
             .map(|(step, work)| (step.to_owned(), work))
             .into(),
             ..Retries::default()
         };
-        let runs = ["test", "build", "lint", "docs", "api"].map(str::to_owned);
+        let runs = ["test", "build", "lint", "docs", "api", "ship"].map(str::to_owned);
         assert_eq!(
             kept_work_lines(&runs, &retries),
             [
-                "step test: Starts over: belton-devbox isn't connected",
-                "step build: Goes on from 87 edits kept on belton-devbox",
-                "step docs: Goes on from 1 edit kept on belton-devbox",
-                "step api: Goes on from 87 edits kept on belton-devbox, handed on as a patch",
+                "step test: Starts over: its owner asked for it",
+                "step build: Goes on from 87 edits kept on belton-devbox if belton-devbox takes it",
+                "step docs: Goes on from 1 edit kept on belton-devbox if belton-devbox takes it",
+                "step api: Goes on from 87 edits kept on belton-devbox, handed on as a patch, if \
+                 that applies where it runs. If not, it starts over",
+                "step ship: Goes on from 5 edits kept on belton-devbox if belton-devbox is back in \
+                 time. If not, it starts over: belton-devbox isn't connected",
             ]
         );
         assert!(kept_work_lines(&runs, &Retries::default()).is_empty());

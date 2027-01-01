@@ -5255,13 +5255,14 @@ pub(crate) async fn run_plan_reporting(
                     let left = ctx.retries.take_left(&id);
                     // Its branch is told of, too, when it has only the work it was given.
                     let committed = left.patch.is_some() || left.no_patch.is_some();
-                    if did.is_some() || committed {
+                    if did.is_some() || committed || left.undone {
                         let did = did.unwrap_or_default();
                         let made = left.made || did.progressed();
                         let work = CutWork {
                             patch: left.patch.filter(|_| made),
                             no_patch: left.no_patch.filter(|_| made),
                             none_kept: left.none_kept,
+                            undone: left.undone,
                             peer: peer.clone(),
                             task_id,
                             cut_at: Some(timed_out.timeout),

@@ -119,6 +119,10 @@ pub struct Handover {
     committed: bool,
     /// The worktree went, and its branch has no commit of its work.
     nothing: AtomicBool,
+    /// The worktree started with unfinished work handed to it.
+    took_up: AtomicBool,
+    /// The worktree went with none of that work left in it, nor any other.
+    undid: AtomicBool,
     left: StdMutex<Option<String>>,
     /// The worktree that went, when what is left in it couldn't be read.
     unread: StdMutex<Option<UnreadWorktree>>,
@@ -171,6 +175,17 @@ impl Handover {
     /// nothing was left in it, or its step may not commit that.
     pub(crate) fn committed_nothing(&self) -> bool {
         self.nothing.load(Ordering::SeqCst)
+    }
+
+    /// The worktree has the unfinished work it was handed: gone with nothing left, it undid that.
+    pub(crate) fn took_up(&self) {
+        self.took_up.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the worktree went, asked for the commit it keeps, with all of the unfinished work
+    /// it was handed undone: a commit that was refused undoes nothing.
+    pub(crate) fn undid(&self) -> bool {
+        self.undid.load(Ordering::SeqCst)
     }
 
     /// What the worktree left, once it went, for another peer: none if it wasn't asked, changed
@@ -3449,6 +3464,8 @@ impl Drop for Worktree {
                     return Ok(());
                 };
                 let left = commit_patch(&self.path, &self.hooks, &self.base)?;
+                let undid = left.is_none() && to.took_up.load(Ordering::SeqCst);
+                to.undid.store(undid, Ordering::SeqCst);
                 *to.left.lock().unwrap() = left;
                 Ok(())
             });
@@ -5351,6 +5368,42 @@ pub(crate) mod tests {
         assert!(patch.contains("+++ b/new.txt") && !patch.contains("__pycache__"));
         assert!(!handed[0].1);
         assert_eq!(handed[1..], [(None, false), (None, true), (None, true)]);
+    }
+
+    /// Issue #4837: a task handed unfinished work that undid all of it says so as it is stopped.
+    /// One that was handed none, still has some, or whose commit is refused doesn't.
+    #[tokio::test]
+    async fn a_stopped_task_says_when_it_undid_the_work_it_was_handed() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        for (branch, handed, left, undid) in [
+            ("p2p/boss/7-1", true, None, true),
+            ("p2p/boss/8-1", false, None, false),
+            ("p2p/boss/9-1", true, Some("new.txt"), false),
+            (
+                "p2p/boss/10-1",
+                true,
+                Some(".proofkin/skills/own.md"),
+                false,
+            ),
+        ] {
+            let mut wt = Worktree::create(repo.path(), root.path(), branch)
+                .await
+                .unwrap();
+            wt.limit_to_step(&[]);
+            wt.keep_unfinished("Half done (unfinished)".into());
+            let to = Arc::new(Handover::of_kept_commit());
+            wt.hand_on(to.clone());
+            if handed {
+                to.took_up();
+            }
+            if let Some(file) = left {
+                write_file(&wt.path, file, "half\n");
+            }
+            to.ask();
+            drop(wt);
+            assert_eq!(to.undid(), undid, "{branch}");
+        }
     }
 
     /// Issue #4837: work handed on whole that conflicts with the folder, or changes a file it may

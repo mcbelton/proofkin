@@ -1204,6 +1204,9 @@ type TaskKey = (EndpointId, u64);
 struct RecentResult {
     task: LlmTask,
     message: Message,
+    /// The report that it started over without the work it was handed (see
+    /// [`ServedTask::patch_refused`]), sent before `message` each time.
+    refusal: Option<Message>,
     at: tokio::time::Instant,
     plan_step: bool,
     /// A lessons repair's round (#2848): kept for its requester as long as [`REPAIR_WAIT`].
@@ -1287,6 +1290,18 @@ struct ServedTask {
 }
 
 impl ServedTask {
+    /// Its report, as task `task_id`, that it started over without the work it was handed, if it
+    /// did: sent with its result, as its requester may have missed those before (#4837).
+    fn refusal(&self, task_id: u64) -> Option<Message> {
+        let why = self.patch_refused.as_ref()?;
+        let text = format!("the patch it was handed doesn't apply here: {why}");
+        let progress = Progress {
+            patch_refused: Some(why.clone()),
+            ..Progress::new(Phase::Running, &text)
+        };
+        Some(Message::TaskProgress { task_id, progress })
+    }
+
     fn stop(&mut self, reason: TaskStop) {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(reason);
@@ -3823,16 +3838,16 @@ impl Inner {
     /// Sends `msg` to `peer` over its current connection, waiting out a brief
     /// reconnect (e.g. a duplicate connection being replaced).
     async fn deliver(&self, peer: EndpointId, msg: Message) {
-        let _ = self.deliver_written(peer, msg, None).await;
+        let _ = self.deliver_written(peer, &[msg], None).await;
     }
 
-    /// [`Self::deliver`], over a connection other than `closed`, with that connection's id and
-    /// a wait that ends once `msg` has been written and flushed to it, or it has closed
-    /// (#3219); none if it wasn't sent.
+    /// [`Self::deliver`] for all of `msgs`, in order, over a connection other than `closed`,
+    /// with that connection's id and a wait that ends once they have been written and flushed
+    /// to it, or it has closed (#3219); none if they weren't sent.
     async fn deliver_written(
         &self,
         peer: EndpointId,
-        msg: Message,
+        msgs: &[Message],
         closed: Option<u64>,
     ) -> Option<(u64, oneshot::Receiver<()>)> {
         let deadline = Instant::now() + DISCONNECT_GRACE * 2;
@@ -3843,7 +3858,7 @@ impl Inner {
                 .unwrap()
                 .get(&peer)
                 .filter(|handle| Some(handle.conn_id) != closed)
-                .and_then(|handle| Some((handle.conn_id, handle.send_written(msg.clone())?)));
+                .and_then(|handle| Some((handle.conn_id, handle.send_written(msgs)?)));
             if written.is_some() {
                 return written;
             }

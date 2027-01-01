@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::routing::edits_in_worktrees;
 use super::step_clock::TimedOut;
-use super::{CutWork, RunContext, RunRetries, Step};
+use super::{CutWork, RunContext, RunRetries, Step, Target};
 use crate::agent::{Agent, LEFT_WAIT, LeftWatch, LeftWork, PeerInfo};
 use crate::llm::{LlmTask, TAKEN_UP_SINCE};
 use crate::worktree::MAX_PATCH_BYTES;
@@ -71,41 +71,75 @@ impl CutWork {
         }
         Ok(patch)
     }
+
+    /// [`Self::patch_in`], for another member than the one that kept this work: it has no branch
+    /// of the work kept beside this, which the patch may lack.
+    pub(crate) fn patch_elsewhere(&self, runs_dir: Option<&Path>) -> Result<String, String> {
+        let patch = self.patch_in(runs_dir)?;
+        match self.beside.is_empty() {
+            true => Ok(patch),
+            false => Err("its patch may lack what an attempt before it left".into()),
+        }
+    }
 }
 
 fn has_conflicts(patch: &str) -> bool {
     patch.lines().any(|line| line.starts_with("+<<<<<<< "))
 }
 
-/// The hash of what `patch` changes, the same wherever its base moved the lines around that.
-fn changes_hash(patch: &str) -> String {
-    let around = |line: &str| {
-        line.is_empty()
-            || [" ", "@@", "index "]
-                .iter()
-                .any(|start| line.starts_with(start))
-    };
-    let changes: Vec<&str> = patch.lines().filter(|line| !around(line)).collect();
-    crate::evidence::sha256_hex(changes.join("\n").as_bytes())
+/// What a patch changes.
+#[derive(Debug)]
+struct Changes {
+    /// The hash of its lines and those next to them, but not of where they are.
+    lines: String,
+    /// Each file it changes, as git names what it was and what it is.
+    files: Vec<(String, String)>,
+}
+
+impl Changes {
+    fn of(patch: &str) -> Self {
+        let mut files = Vec::new();
+        let mut lines = Vec::new();
+        for line in patch.lines() {
+            if let Some(blobs) = line.strip_prefix("index ") {
+                let blobs = blobs.split(' ').next().unwrap_or_default();
+                let (was, is) = blobs.split_once("..").unwrap_or_default();
+                files.push((was.to_owned(), is.to_owned()));
+            } else if !line.starts_with("@@") {
+                lines.push(line);
+            }
+        }
+        Self {
+            lines: crate::evidence::sha256_hex(lines.join("\n").as_bytes()),
+            files,
+        }
+    }
+
+    /// Whether `other` changes the same, wherever a newer base has it. A change moved within its
+    /// file has other lines next to it, or makes another file of the same one.
+    fn same(&self, other: &Self) -> bool {
+        let mut files = self.files.iter().zip(&other.files);
+        self.lines == other.lines && !files.any(|(a, b)| a.0 == b.0 && a.1 != b.1)
+    }
 }
 
 /// The earlier work a step's task started from, which the patch of its unfinished work holds
 /// too. By default it isn't known.
 #[derive(Debug, Default)]
-pub(super) struct Started(Option<Vec<String>>);
+pub(super) struct Started(Option<Vec<Changes>>);
 
 impl Started {
     pub(super) fn of(task: &LlmTask) -> Self {
         let taken_up = task.taken_up.as_ref().map(|taken| taken.patch.as_str());
         let from = std::iter::once(task.patch.as_deref().unwrap_or_default()).chain(taken_up);
-        Self(Some(from.map(changes_hash).collect()))
+        Self(Some(from.map(Changes::of).collect()))
     }
 
     /// Whether `patch`, of a task that started so, has work of its own: conflicts left of
     /// merging the earlier work are none.
     fn adds(&self, patch: &str) -> bool {
-        let changes = changes_hash(patch);
-        let new = |from: &Vec<String>| !from.contains(&changes);
+        let changes = Changes::of(patch);
+        let new = |from: &Vec<Changes>| !from.iter().any(|from| from.same(&changes));
         self.0.as_ref().is_some_and(new) && !has_conflicts(patch)
     }
 
@@ -126,6 +160,8 @@ pub(super) struct Left {
     pub(super) no_patch: Option<String>,
     /// Its member said it committed none of its work.
     pub(super) none_kept: bool,
+    /// Its member said that, as it undid all of the unfinished work it was given.
+    pub(super) undone: bool,
 }
 
 /// Takes the patch of a step's work from the member it was sent to, if its timeout cuts it
@@ -188,6 +224,7 @@ impl Taking {
                 ));
             }
             LeftWork::Nothing => left.none_kept = true,
+            LeftWork::Undone => (left.none_kept, left.undone) = (true, true),
             LeftWork::None => {}
         }
         self.retries.keep_left(&self.step, left);
@@ -233,21 +270,38 @@ pub(crate) fn refusal(peer: &PeerInfo, step: &Step) -> Option<String> {
     })
 }
 
+/// The unfinished work squad `step` goes on from, if another member than the one that kept it
+/// can be given its patch: one that can't take that would start over.
+pub(super) fn handed_on(ctx: &RunContext, step: &Step) -> Option<CutWork> {
+    if !matches!(step.target, Target::Squad(_)) {
+        return None;
+    }
+    let work = ctx.retries.of(&step.id)?.work;
+    let runs_dir = ctx.recipients.runs_dir.as_deref();
+    work.patch_elsewhere(runs_dir).is_ok().then_some(work)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::llm::{Provider, TakenUp};
 
-    /// A patch adding `line` after line `at` of a file.
-    fn adding(line: &str, at: usize) -> String {
+    /// A patch adding `line` after `after`, line `at` of version `base` of a file.
+    fn adding_after(line: &str, after: &str, at: usize, base: usize) -> String {
         format!(
-            "diff --git a/a.txt b/a.txt\nindex {at}..2 100644\n--- a/a.txt\n+++ b/a.txt\n\
-             @@ -{at},1 +{at},2 @@\n line {at}\n+{line}\n"
+            "diff --git a/a.txt b/a.txt\nindex {base}..{base}{at} 100644\n--- a/a.txt\n\
+             +++ b/a.txt\n@@ -{at},1 +{at},2 @@\n {after}\n+{line}\n"
         )
     }
 
+    /// One whose base has the line it follows as line `at`.
+    fn adding(line: &str, at: usize) -> String {
+        adding_after(line, "a", at, at)
+    }
+
     /// Issue #4837: a task's unfinished work is its own only where it differs from the earlier
-    /// work the task started from, wherever its base moved that.
+    /// work the task started from, wherever its base moved that. To move that work within its
+    /// file is work of its own.
     #[test]
     fn unfinished_work_that_is_only_what_the_task_started_from_is_none() {
         let mut task = LlmTask::new(Provider::Copilot, "Build it");
@@ -267,6 +321,10 @@ mod tests {
         }
         assert!(started.adds(&adding("new", 1)) && started.adds_when_too_large());
         assert!(!started.adds(&adding("<<<<<<< ours", 1)));
+        for (after, at, base) in [("c", 3, 1), ("c", 3, 9), ("a", 5, 1)] {
+            let moved = adding_after("earlier", after, at, base);
+            assert!(started.adds(&moved), "moved to line {at}, after {after}");
+        }
 
         let unknown = Started::default();
         assert!(!unknown.adds(&adding("new", 1)) && !unknown.adds_when_too_large());

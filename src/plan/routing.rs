@@ -680,8 +680,9 @@ pub(crate) fn check_resume_members(
 /// once (#2205). Work in a work repository's folder, or carrying Microsoft 365 content or the
 /// results of a step in such a folder (`carries`), goes only to a company-managed machine
 /// (#2311, see [`super::managed`]). A fan-in on the plan's code model now, having run out of
-/// time on its light one, goes to another machine than that try's if it can (#3830). With
-/// `wakes`, for work placed to be sent, not only checked:
+/// time on its light one, goes to another machine than that try's if it can (#3830), and a squad
+/// step with unfinished work to go on from to a member that can take that if one can (#4837).
+/// With `wakes`, for work placed to be sent, not only checked:
 /// while every member that could take a squad step is full, the Dev Box of another member that
 /// could is woken, the step's card saying so, whether its work is queued on a member or waits
 /// here for one (#886, see [`super::devbox_waits`]).
@@ -823,7 +824,19 @@ pub(super) fn pick_peer(
         };
         choose(&refusal).ok()
     });
-    let chosen = match elsewhere {
+    // One that goes on from unfinished work goes where it can, if a member can (#4837).
+    let goes_on = || {
+        let work = super::left_work::handed_on(ctx, step)?;
+        let refusal = |peer: &PeerInfo| {
+            route_refusal(peer).or_else(|| {
+                (peer.name != work.peer)
+                    .then(|| super::left_work::refusal(peer, step))
+                    .flatten()
+            })
+        };
+        choose(&refusal).ok()
+    };
+    let chosen = match elsewhere.or_else(goes_on) {
         Some(choice) => Ok(choice),
         None => choose(&route_refusal),
     };

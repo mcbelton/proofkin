@@ -410,6 +410,8 @@ pub(crate) enum LeftWork {
     None,
     /// It kept none: there was nothing to commit, or its commit was refused.
     Nothing,
+    /// It kept none, as it undid all of the unfinished work it was handed.
+    Undone,
     /// The commit it kept, as a patch from the commit it started on.
     Patch(String),
     /// A patch over [`MAX_PATCH_BYTES`], so it wasn't sent.

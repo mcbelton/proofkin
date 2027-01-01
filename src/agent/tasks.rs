@@ -1861,13 +1861,14 @@ impl Inner {
                 let applied =
                     moved_rounds::apply_handed_whole(wt, &taken.patch, &taken.changes).await?;
                 let (note, took_up) = match applied {
-                    Ok(()) => (
-                        format!(
+                    Ok(()) => {
+                        left.took_up();
+                        let note = format!(
                             "goes on from the work {} kept, handed on here",
                             taken.member
-                        ),
-                        Some(taken.as_ref()),
-                    ),
+                        );
+                        (note, Some(taken.as_ref()))
+                    }
                     Err(why) => {
                         let mut served = self.served.lock().unwrap();
                         if let Some(served) = served.running.get_mut(&(*id, task_id)) {
@@ -3429,6 +3430,9 @@ Your task:
 
 /// What a stopped task's worktree handed on in `left` as it went.
 fn left_work(left: &Handover) -> LeftWork {
+    if left.undid() {
+        return LeftWork::Undone;
+    }
     if left.committed_nothing() {
         return LeftWork::Nothing;
     }
