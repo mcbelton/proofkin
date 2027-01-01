@@ -1008,8 +1008,10 @@ fn included_at(package: &Path, name: &str, rel: &str) -> Option<String> {
     let roots = [format!("tests/{name}.rs"), format!("tests/{name}/main.rs")];
     roots.iter().find_map(|root| {
         let text = std::fs::read_to_string(package.join(root)).ok()?;
-        // Reading all of a large file's code takes long, and most include nothing.
-        if !text.contains("include!") || !text.contains(rel.rsplit('/').next()?) {
+        // Reading all of a large file's code takes long, and most include nothing. The path may be
+        // in pieces, as `concat!` joins them, so only the parser can match it.
+        let mut after = text.split("include").skip(1);
+        if !after.any(|rest| rest.trim_start().starts_with('!')) {
             return None;
         }
         let mut included = included_files(root, &text).into_iter();
@@ -2832,6 +2834,11 @@ mod more;
             ("tests/ui.rs", ui),
             ("tests/cli/main.rs", "mod args;\ninclude!(\"runs.rs\");\n"),
             ("tests/web.rs", "include!(\"parts/forms.rs\");\n"),
+            ("tests/spaced.rs", "include !(\"spaced/a.rs\");\n"),
+            (
+                "tests/joined.rs",
+                "include!(concat!(\"joined/pa\", \"ges.rs\"));\n",
+            ),
         ] {
             std::fs::write(dir.path().join(file), text).unwrap();
         }
@@ -2843,6 +2850,8 @@ mod more;
             "tests/cli/runs.rs",
             "tests/cli/args.rs",
             "tests/parts/forms.rs",
+            "tests/spaced/a.rs",
+            "tests/joined/pages.rs",
         ]
         .map(|path| FileChange {
             path: path.to_owned(),
@@ -2853,7 +2862,8 @@ mod more;
         let selected: Vec<(&Target, &str)> = (selection.tests.iter())
             .map(|test| (&test.unit.target, test.name.as_str()))
             .collect();
-        let [ui, cli, web] = ["ui", "cli", "web"].map(|name| Target::Test(name.into()));
+        let [ui, cli, web, spaced, joined] =
+            ["ui", "cli", "web", "spaced", "joined"].map(|name| Target::Test(name.into()));
         assert_eq!(
             selected,
             [
@@ -2862,6 +2872,8 @@ mod more;
                 (&cli, "edited"),
                 (&cli, "args::edited"),
                 (&web, "edited"),
+                (&spaced, "edited"),
+                (&joined, "edited"),
             ]
         );
         assert_eq!(selection.unmapped, ["tests/ui/other.rs"]);
