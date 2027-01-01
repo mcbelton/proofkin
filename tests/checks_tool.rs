@@ -219,6 +219,44 @@ fn assert_has(text: &str, parts: &[&str]) {
     }
 }
 
+#[tokio::test]
+async fn module_paths_run_their_whole_integration_target_once() {
+    let fixture = Fixture::new();
+    let dir = fixture.path();
+    std::fs::create_dir_all(dir.join("tests/ui")).unwrap();
+    let ui = "#[path = \"ui/pages.rs\"] mod pages;\n#[test]\nfn root() { panic!(\"root ran\") }";
+    std::fs::write(dir.join("tests/ui.rs"), ui).unwrap();
+    std::fs::write(
+        dir.join("tests/web.rs"),
+        "#[path = \"ui/pages.rs\"] mod shared;",
+    )
+    .unwrap();
+    let pages = "mod forms;\n#[test]\nfn opens() { panic!(\"page ran\") }";
+    std::fs::write(dir.join("tests/ui/pages.rs"), pages).unwrap();
+    std::fs::write(dir.join("tests/ui/forms.rs"), "#[test]\nfn saves() {}").unwrap();
+    let mut tool = Tool::start(&fixture, &[]);
+    let (text, error) = tool
+        .call(json!({ "tests": ["tests/ui/pages.rs", "tests/ui/forms.rs"] }))
+        .await;
+    assert!(error, "{text}");
+    assert!(!text.contains("--test web"), "{text}");
+    assert_has(
+        &text,
+        &[
+            "`tests/ui/pages.rs`: failed",
+            "`tests/ui/forms.rs`: failed",
+            "root ran",
+            "page ran",
+        ],
+    );
+    assert_eq!(
+        text.matches("$ cargo test --no-fail-fast --test ui")
+            .count(),
+        1,
+        "{text}"
+    );
+}
+
 /// Issue #2781: a shared install's binary newer than the agent that starts it for a task's
 /// checks, as an upgrade by another agent of the install leaves it, refuses that agent: it
 /// exits nonzero before it answers anything, saying on stderr which versions differ and what

@@ -8,7 +8,7 @@
 //! [`super::unrelated_rerun`] acts on it.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use super::{
@@ -634,10 +634,8 @@ impl<'a> Graph<'a> {
         let above = [above, std::slice::from_ref(&file)].concat();
         let text = (self.tree.read)(&file);
         let mut unknown = text.is_none().then(|| format!("{file} can't be read"));
-        let source = Source::of(&text.unwrap_or_default());
+        let source = Source::of(&text.unwrap_or_default(), false);
         let index = self.modules.len();
-        let stem = file.strip_suffix(".rs").unwrap_or(&file);
-        let home = if owner { folder(&file) } else { stem }.to_owned();
         let declared = source.declared.clone();
         let includes = source.includes.clone();
         if source.calls_elsewhere && !includes.is_empty() {
@@ -682,25 +680,11 @@ impl<'a> Graph<'a> {
         }
         for module in declared {
             let name = &module.name;
-            let home = resolved(&home, &module.scope.join("/")).unwrap_or_default();
-            // A path in an inline module starts from that module's folder.
-            let from = if module.scope.is_empty() {
-                folder(&file)
-            } else {
-                &home
-            };
-            let mut files: Vec<(Option<String>, bool)> = (module.paths.iter())
-                .map(|path| (resolved(from, path), true))
-                .collect();
-            if module.maybe {
-                files.push((resolved(&home, &format!("{name}.rs")), false));
-                files.push((resolved(&home, &format!("{name}/mod.rs")), true));
-            }
             let mut found = false;
-            for (file, owner) in files {
-                let Some(file) = file.filter(|file| self.tree.files.contains(file)) else {
+            for (file, owner) in module.files(&file, owner) {
+                if !self.tree.files.contains(&file) {
                     continue;
-                };
+                }
                 found = true;
                 let name = std::slice::from_ref(name);
                 let path = [path.as_slice(), &module.scope, name].concat();
@@ -1149,11 +1133,51 @@ fn names(tokens: &[Toml]) -> Vec<String> {
 #[derive(Debug, Clone)]
 struct Declared {
     scope: Vec<String>,
+    /// Inline modules may name a different folder with #[path].
+    directory: String,
     name: String,
     /// The files its `path` attributes give.
     paths: Vec<String>,
     /// Its usual file counts too: it has no such attribute, or only on some systems.
     maybe: bool,
+}
+
+impl Declared {
+    /// Roots, explicit paths and mod.rs own their folder. An ordinary name.rs
+    /// looks for its children in name/, but still reads #[path] beside itself.
+    fn files(&self, file: &str, owner: bool) -> Vec<(String, bool)> {
+        let home = if owner {
+            folder(file)
+        } else {
+            file.strip_suffix(".rs").unwrap_or(file)
+        };
+        let Some(home) = module_file(home, &self.directory) else {
+            return Vec::new();
+        };
+        let from = if self.scope.is_empty() {
+            folder(file)
+        } else {
+            &home
+        };
+        let mut files: Vec<_> = self
+            .paths
+            .iter()
+            .filter_map(|path| Some((module_file(from, path)?, true)))
+            .collect();
+        if self.maybe {
+            let name = &self.name;
+            files.extend(resolved(&home, &format!("{name}.rs")).map(|file| (file, false)));
+            files.extend(resolved(&home, &format!("{name}/mod.rs")).map(|file| (file, true)));
+        }
+        files
+    }
+}
+
+fn module_file(from: &str, path: &str) -> Option<String> {
+    if path.starts_with(['/', '\\']) || path.contains(':') {
+        return None;
+    }
+    resolved(from, path)
 }
 
 /// Where the path of a file the source reads starts.
@@ -1208,29 +1232,35 @@ const BY_ANOTHER_NAME: &str = "gives what reads files or runs programs another n
 const BY_A_PROGRAM: &str = "runs another program, which can read any file";
 
 impl Source {
-    fn of(text: &str) -> Self {
+    /// For local test selection only the modules and includes matter. CI must
+    /// also follow dependencies for configurations other than this worker's.
+    fn of(text: &str, local_tests: bool) -> Self {
         let code = Code(tokens(text));
         let mut source = Self::default();
-        let mut mods: Vec<(String, usize)> = Vec::new();
+        let mut mods: Vec<(String, usize, String)> = Vec::new();
         let mut depth = 0usize;
         // The `path` attributes before the next item, and whether each is conditional.
         let mut files: Vec<(String, bool)> = Vec::new();
+        let mut disabled = false;
         // What it calls by names that a glob import may give, and whether it has one.
         let (mut called, mut globs) = (BTreeSet::new(), false);
         let mut at = 0;
         while at < code.0.len() {
             let scope = || {
                 mods.iter()
-                    .map(|(name, _)| name.clone())
+                    .map(|(name, _, _)| name.clone())
                     .collect::<Vec<_>>()
             };
+            if matches!(code.0[at], Token::Mark('{' | '}' | ';')) {
+                disabled = false;
+            }
             match &code.0[at] {
                 Token::Mark('{') => {
                     depth += 1;
                     files.clear();
                 }
                 Token::Mark('}') => {
-                    if mods.last().is_some_and(|(_, opened)| *opened == depth) {
+                    if mods.last().is_some_and(|(_, opened, _)| *opened == depth) {
                         mods.pop();
                     }
                     depth = depth.saturating_sub(1);
@@ -1241,12 +1271,30 @@ impl Source {
                     let open = at + 1 + usize::from(code.is(at + 1, '!'));
                     if code.is(open, '[') {
                         let end = code.closing(open);
+                        let mut conditional = true;
+                        if code.is(open + 2, '(') {
+                            let active = code.active(open + 3, local_tests);
+                            match (code.word(open + 1), active) {
+                                (Some("cfg"), Some(false)) => {
+                                    if code.is(at + 1, '!') && depth == 0 {
+                                        return Self::default();
+                                    }
+                                    disabled = true;
+                                }
+                                (Some("cfg_attr"), Some(false)) => {
+                                    at = end + 1;
+                                    continue;
+                                }
+                                (Some("cfg_attr"), Some(true)) => conditional = false,
+                                _ => {}
+                            }
+                        }
                         for i in open + 1..end {
                             let Some(text) = code.text(i) else {
                                 continue;
                             };
                             if code.is(i - 1, '=') && code.word(i - 2) == Some("path") {
-                                files.push((text.to_owned(), i - 2 != open + 1));
+                                files.push((text.to_owned(), conditional && i - 2 != open + 1));
                             } else if text.contains("::") {
                                 // As serde's `with = "crate::times"` names one.
                                 let path = text.split("::").map(str::to_owned).collect();
@@ -1256,13 +1304,26 @@ impl Source {
                     }
                 }
                 Token::Mark(_) => {}
+                Token::Text(_) if local_tests => {}
                 Token::Text(text) => source.text(&code, at, text),
                 Token::Word(word) => {
                     let next = code.word(at + 1);
                     match (word.as_str(), next) {
+                        ("mod", Some(_)) if disabled && code.is(at + 2, '{') => {
+                            at = code.closing(at + 2) + 1;
+                            files.clear();
+                            disabled = false;
+                            continue;
+                        }
+                        ("mod" | "include", _) if disabled => {}
                         ("mod", Some(name)) if code.is(at + 2, ';') => {
                             source.declared.push(Declared {
                                 scope: scope(),
+                                directory: mods
+                                    .iter()
+                                    .map(|(_, _, dir)| dir.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("/"),
                                 name: name.to_owned(),
                                 maybe: files.iter().all(|(_, conditional)| *conditional),
                                 paths: files.drain(..).map(|(file, _)| file).collect(),
@@ -1270,11 +1331,23 @@ impl Source {
                         }
                         ("mod", Some(name)) if code.is(at + 2, '{') => {
                             depth += 1;
-                            mods.push((name.to_owned(), depth));
-                            let path = mods.iter().map(|(name, _)| name.clone()).collect();
+                            let dir = files
+                                .iter()
+                                .find(|(_, conditional)| !conditional)
+                                .map_or(name, |(dir, _)| dir);
+                            mods.push((name.to_owned(), depth, dir.to_owned()));
+                            let path = mods.iter().map(|(name, _, _)| name.clone()).collect();
                             source.inline.push(path);
                             files.clear();
                             at += 3;
+                            continue;
+                        }
+                        ("include", _) if code.is(at + 1, '!') => {
+                            at = source.include(&code, at, scope());
+                            continue;
+                        }
+                        _ if local_tests => {
+                            at += 1;
                             continue;
                         }
                         ("use", _) if !code.is(at + 1, '<') => {
@@ -1306,7 +1379,7 @@ impl Source {
                         ("macro_rules", _) if code.is(at + 1, '!') => {
                             source.macros.extend(code.word(at + 2).map(str::to_owned));
                         }
-                        ("include" | "include_str" | "include_bytes" | "include_dir", _)
+                        ("include_str" | "include_bytes" | "include_dir", _)
                             if code.is(at + 1, '!') =>
                         {
                             at = source.include(&code, at, scope());
@@ -1469,9 +1542,53 @@ impl Source {
 /// The Rust files that `text`, the source in `file`, includes by `include!`: each one's path, from
 /// where `file`'s starts, with the path of the inline module that includes it.
 pub(crate) fn included_files(file: &str, text: &str) -> Vec<(Vec<String>, String)> {
-    (Source::of(text).includes.into_iter())
+    (Source::of(text, true).includes.into_iter())
         .filter_map(|(scope, path)| Some((scope, resolved(folder(file), &path)?)))
         .collect()
+}
+
+/// File to harness prefix for one integration target. Visit includes before
+/// modules at the same depth, and don't expand a shared or cyclic file twice.
+pub(crate) fn test_modules(
+    root: String,
+    read: &impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let mut pending = VecDeque::from([(root, Vec::<String>::new(), true)]);
+    let mut found = BTreeMap::new();
+    while let Some((file, path, owner)) = pending.pop_front() {
+        if found.contains_key(&file) {
+            continue;
+        }
+        found.insert(file.clone(), path.join("::"));
+        let Some(text) = read(&file) else { continue };
+        if !text.contains("include") && !text.contains("mod") {
+            continue;
+        }
+        let source = Source::of(&text, true);
+        let mut add = |child: String, scope: &[String], owner| {
+            if child.starts_with("tests/")
+                && !child.contains(':')
+                && path.len() + scope.len() <= 32
+                && found.len() + pending.len() < MAX_MODULES
+            {
+                pending.push_back((child, [path.as_slice(), scope].concat(), owner));
+            }
+        };
+        for (scope, include) in source.includes {
+            if let Some(child) = module_file(folder(&file), &include) {
+                add(child, &scope, true);
+            }
+        }
+        for module in source.declared {
+            let files = module.files(&file, owner);
+            let mut scope = module.scope;
+            scope.push(module.name);
+            for (child, owner) in files {
+                add(child, &scope, owner);
+            }
+        }
+    }
+    found
 }
 
 /// `text`, a format's or a glob's too, up to the first thing filled in, and whether that is all
@@ -1514,6 +1631,23 @@ impl Used {
 }
 
 impl Code {
+    /// Don't guess at feature flags or other unknown build settings.
+    fn active(&self, at: usize, local_tests: bool) -> Option<bool> {
+        match self.word(at) {
+            Some("false") => Some(false),
+            Some("true") => Some(true),
+            _ if !local_tests => None,
+            Some("test") => Some(true),
+            Some("any") if self.is(at + 1, '(') && self.is(at + 2, ')') => Some(false),
+            Some("not") if self.is(at + 1, '(') && self.is(at + 3, ')') => {
+                self.active(at + 2, true).map(|active| !active)
+            }
+            Some("windows") => Some(cfg!(windows)),
+            Some("unix") => Some(cfg!(unix)),
+            _ => None,
+        }
+    }
+
     fn is(&self, at: usize, mark: char) -> bool {
         self.0.get(at) == Some(&Token::Mark(mark))
     }
@@ -2462,6 +2596,72 @@ mod tests {
             "#[test]\nfn page_loads() { common::start(); Page; }\n",
         ),
     ];
+
+    #[test]
+    fn module_paths_stay_in_tests_and_cycles_do_not_hide_siblings() {
+        let modules = test_modules("tests/ui.rs".into(), &|file| {
+            let text = match file {
+                "tests/ui.rs" => {
+                    r#"
+                    #[path = "../outside.rs"] mod outside;
+                    #[path = "/absolute.rs"] mod absolute;
+                    #[path = "ui"] mod pages {
+                        #[cfg(false)] mod disabled { mod absent; }
+                        mod forms;
+                    }
+                "#
+                }
+                "tests/ui/forms.rs" => {
+                    r#"
+                    #[path = "../ui.rs"] mod again;
+                    #[path = "options.rs"] mod settings;
+                "#
+                }
+                "tests/ui/options.rs" => "",
+                "tests/ui/forms/mod.rs" => return None,
+                _ => panic!("unexpected read of {file}"),
+            };
+            Some(text.into())
+        });
+        assert_eq!(modules["tests/ui.rs"], "");
+        assert_eq!(modules["tests/ui/forms.rs"], "pages::forms");
+        assert_eq!(modules["tests/ui/options.rs"], "pages::forms::settings");
+    }
+
+    #[test]
+    fn an_inactive_mod_does_not_give_an_included_test_a_second_name() {
+        let logs = [log(&[
+            "TIMEOUT [ 300.012s] (7/9) app::ui pages::page_loads",
+            EXIT,
+        ])];
+        let main = main_ran(&[("ui::pages::page_loads", "ok")]);
+        let decision = decided(&logs, Some(&main), &["tests/ui/pages.rs"], &INCLUDED);
+        assert_eq!(
+            decision,
+            Decision::Model(Why::OwnFileUnknown {
+                test: "ui::pages::page_loads".into(),
+            })
+        );
+        let active = [
+            ("tests/ui.rs", "#[path = \"ui/pages.rs\"] mod pages;"),
+            INCLUDED[1],
+        ];
+        assert_eq!(
+            decided(&logs, Some(&main), &["tests/ui/pages.rs"], &active),
+            Decision::Model(Why::OwnFileChanged {
+                test: "ui::pages::page_loads".into(),
+                file: "tests/ui/pages.rs".into(),
+            })
+        );
+        let logs = [log(&[TIMEOUT, EXIT])];
+        assert_eq!(
+            decided(&logs, Some(&passed()), &["tests/ui/pages.rs"], &INCLUDED),
+            Decision::Model(Why::OwnFileChanged {
+                test: "ui::page_loads".into(),
+                file: "tests/ui/pages.rs".into(),
+            })
+        );
+    }
 
     #[test]
     fn a_test_in_an_included_file_is_found_by_the_name_it_has_where_it_is_included() {

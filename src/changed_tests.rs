@@ -39,7 +39,7 @@ use crate::check_history::{BinaryRun, BinaryTime, CheckTime, TestRun, TestTimes,
 use crate::check_slots::CheckSlots;
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
-use crate::pulls::ci::included_files;
+use crate::pulls::ci::{included_files, test_modules};
 use crate::spec::CHANGED;
 
 /// The first release whose workers run the `changed` check: a plan check refuses it on
@@ -61,6 +61,8 @@ pub const LEAVE_OVER: Duration = Duration::from_secs(10 * 60);
 pub const LEFT_TO_CI: &str = "left to CI: changed selects ";
 /// How the check's output starts when the change has no test for it to run.
 const NOTHING_TO_RUN: &str = "Nothing to run: ";
+const UNMAPPED: &str = "Not run: the tests in ";
+const NO_TARGET: &str = ", which no Cargo target is known to hold.";
 /// How the check's output starts when a merge of the base left it no test to run.
 const RAN_NO_TEST: &str = "Ran no test: ";
 /// How the check says that it selected only from what a merge of the base changed.
@@ -566,6 +568,7 @@ pub(crate) fn test_threads(env: &[(String, String)]) -> usize {
 /// holds have, besides those in hidden folders, `target` and `node_modules`.
 fn suite_size(dir: &Path) -> usize {
     let mut count = 0;
+    let mut targets = TestTargets::default();
     let mut folders = vec![String::new()];
     while let Some(folder) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(dir.join(&folder)) else {
@@ -588,7 +591,7 @@ fn suite_size(dir: &Path) -> usize {
             } else if kind.is_file()
                 && name.ends_with(".rs")
                 && package_of(dir, &path)
-                    .and_then(|(package, rel)| target_of(&dir.join(package), &rel))
+                    .and_then(|(package, rel)| target_of(&dir.join(package), &rel, &mut targets))
                     .is_some()
                 && let Ok(text) = std::fs::read_to_string(entry.path())
             {
@@ -809,6 +812,7 @@ fn after_quote(text: &str, at: usize) -> usize {
 /// other files only the test functions it adds or edits.
 pub fn select(dir: &Path, changes: &[FileChange]) -> Selection {
     let mut selection = Selection::default();
+    let mut targets = TestTargets::default();
     for change in changes {
         let Some(after) = &change.after else {
             continue;
@@ -819,7 +823,7 @@ pub fn select(dir: &Path, changes: &[FileChange]) -> Selection {
             continue;
         }
         let place = package_of(dir, &change.path).and_then(|(package, rel)| {
-            let (target, prefix, integration) = target_of(&dir.join(&package), &rel)?;
+            let (target, prefix, integration) = target_of(&dir.join(&package), &rel, &mut targets)?;
             Some((Unit { package, target }, prefix, integration))
         });
         let Some((unit, prefix, integration)) = place else {
@@ -936,6 +940,17 @@ pub(crate) fn really_passed(result: &CheckResult) -> bool {
         && !result.timed_out_to_ci
         && !result.output.starts_with(LEFT_TO_CI)
         && !result.output.starts_with(NOTHING_TO_RUN)
+        && unmapped_note(result).is_none()
+}
+
+/// Only the check's final summary line, not a test's own output. Keep it in
+/// the signed output so the card needs no new field in the evidence protocol.
+pub(crate) fn unmapped_note(result: &CheckResult) -> Option<&str> {
+    if result.name != CHANGED {
+        return None;
+    }
+    let line = result.output.lines().next_back()?;
+    (line.starts_with(UNMAPPED) && line.ends_with(NO_TARGET)).then_some(line)
 }
 
 /// The package `file` (a path in `dir`) belongs to: the nearest folder above it in `dir` with
@@ -951,21 +966,68 @@ fn package_of(dir: &Path, file: &str) -> Option<(String, String)> {
     })
 }
 
-/// The target whose tests a package's file at `rel` holds, the module path of the file in it,
-/// and whether it is an integration test's; none for a file of no target the check knows. A file
-/// in a folder of `tests/` that an integration test's root file includes by `include!` is that
-/// test's, whatever `mod` names it too.
-pub(crate) fn target_of(package: &Path, rel: &str) -> Option<(Target, String, bool)> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    let included = |name: &str| {
-        let scope = included_at(package, name, rel)?;
-        Some((Target::Test(name.to_owned()), scope, true))
+/// Read a package's integration roots once per selection or tool call. Each
+/// file has all its targets, ordered by name, each with its own harness prefix.
+type Owners = BTreeMap<String, BTreeMap<String, String>>;
+pub(crate) type TestTargets = BTreeMap<PathBuf, Owners>;
+
+fn owners(package: &Path) -> Owners {
+    let mut owners = Owners::new();
+    let Ok(package) = package.canonicalize() else {
+        return owners;
     };
-    if let ["tests", name, _, ..] = parts[..]
-        && let Some(found) = included(name)
-    {
-        return Some(found);
+    let tests = package.join("tests");
+    if !std::fs::symlink_metadata(&tests).is_ok_and(|meta| meta.is_dir()) {
+        return owners;
     }
+    let Ok(entries) = std::fs::read_dir(&tests) else {
+        return owners;
+    };
+    let read = |file: &str| {
+        let path = package.join(file);
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let real = path.canonicalize().ok()?;
+        if !real.starts_with(&tests) {
+            return None;
+        }
+        std::fs::read_to_string(real).ok()
+    };
+    for entry in entries.flatten() {
+        let (Ok(kind), Ok(file)) = (entry.file_type(), entry.file_name().into_string()) else {
+            continue;
+        };
+        let (name, root) = if kind.is_dir() && entry.path().join("main.rs").is_file() {
+            (file.as_str(), format!("tests/{file}/main.rs"))
+        } else if kind.is_file()
+            && let Some(name) = file.strip_suffix(".rs")
+        {
+            (name, format!("tests/{file}"))
+        } else {
+            continue;
+        };
+        if name.is_empty() || name.starts_with(['-', '.']) {
+            continue;
+        }
+        for (path, prefix) in test_modules(root, &read) {
+            owners
+                .entry(path)
+                .or_default()
+                .insert(name.to_owned(), prefix);
+        }
+    }
+    owners
+}
+
+/// The first target whose tests a package's file at `rel` holds, the module
+/// path of the file in it, and whether it is an integration test's.
+pub(crate) fn target_of(
+    package: &Path,
+    rel: &str,
+    targets: &mut TestTargets,
+) -> Option<(Target, String, bool)> {
+    let parts: Vec<&str> = rel.split('/').collect();
     let unit = |target, rest: &[&str]| Some((target, module_path(rest), false));
     match parts.as_slice() {
         ["src", "lib.rs"] => unit(Target::Lib, &[]),
@@ -983,41 +1045,24 @@ pub(crate) fn target_of(package: &Path, rel: &str) -> Option<(Target, String, bo
             true,
         )),
         ["tests", name, "main.rs"] => Some((Target::Test((*name).to_owned()), String::new(), true)),
-        ["tests", name, rest @ ..]
-            if package.join("tests").join(name).join("main.rs").is_file() =>
-        {
-            Some((Target::Test((*name).to_owned()), module_path(rest), true))
-        }
-        // One that the root file of a test named otherwise than its folder may include.
-        ["tests", _, _, ..] => {
-            let entries = std::fs::read_dir(package.join("tests")).ok()?;
-            let names: BTreeSet<String> = (entries.flatten())
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .map(|name| name.strip_suffix(".rs").unwrap_or(&name).to_owned())
-                .filter(|name| !name.starts_with('-'))
-                .collect();
-            names.iter().find_map(|name| included(name))
+        ["tests", name, rest @ ..] => {
+            let files = targets
+                .entry(package.to_owned())
+                .or_insert_with(|| owners(package));
+            if let Some((target, prefix)) = files.get(rel).and_then(BTreeMap::first_key_value) {
+                return Some((Target::Test(target.clone()), prefix.clone(), true));
+            }
+            // Preserve the conventional layout for a directory target even
+            // when the parser couldn't follow its declarations.
+            package
+                .join("tests")
+                .join(name)
+                .join("main.rs")
+                .is_file()
+                .then(|| (Target::Test((*name).to_owned()), module_path(rest), true))
         }
         _ => None,
     }
-}
-
-/// The module path at which integration test `name` of `package` has the file at `rel`, if its
-/// root file includes that by `include!`: empty for one included outside any inline module.
-fn included_at(package: &Path, name: &str, rel: &str) -> Option<String> {
-    let roots = [format!("tests/{name}.rs"), format!("tests/{name}/main.rs")];
-    roots.iter().find_map(|root| {
-        let text = std::fs::read_to_string(package.join(root)).ok()?;
-        // Reading all of a large file's code takes long, and most include nothing. The path may be
-        // in pieces, as `concat!` joins them, so only the parser can match it.
-        let mut after = text.split("include").skip(1);
-        if !after.any(|rest| rest.trim_start().starts_with('!')) {
-            return None;
-        }
-        let mut included = included_files(root, &text).into_iter();
-        let (scope, _) = included.find(|(_, file)| file == rel)?;
-        Some(scope.join("::"))
-    })
 }
 
 /// The module path of a file at `rest` under its target's root folder: `a::b` for `a/b.rs`
@@ -2367,12 +2412,19 @@ async fn run_limited(
     };
     let after_merge = since.is_some();
     let mut notes: Vec<String> = since.into_iter().collect();
-    if !selection.unmapped.is_empty() {
-        notes.push(format!(
-            "Not run: the tests in {}, which no Cargo target is known to hold.",
-            named(&selection.unmapped)
-        ));
-    }
+    let unmapped = (!selection.unmapped.is_empty()).then(|| {
+        let files = crate::redact::redact(&named(&selection.unmapped)).0;
+        format!("{UNMAPPED}{}{NO_TARGET}", crate::team::clip(&files, 2_000))
+    });
+    let with_warning = |mut result: CheckResult| {
+        if let Some(note) = &unmapped {
+            result.output.push('\n');
+            result.output.push_str(note);
+            result.output = crate::evidence::tail(&result.output, OUTPUT_KEPT);
+        }
+        result
+    };
+    let done = |passed, output| with_warning(done(passed, output));
     if let Some(left) = left_to_ci {
         notes.insert(0, left);
         return (done(true, notes.join("\n")), Skipped::default());
@@ -2384,7 +2436,9 @@ async fn run_limited(
         ..Skipped::default()
     };
     if tests.is_empty() {
-        let why = if after_merge {
+        let why = if !selection.unmapped.is_empty() {
+            format!("{NOTHING_TO_RUN}no selected test has a known Cargo target.")
+        } else if after_merge {
             format!("{RAN_NO_TEST}the merge of the base changed no file with the change's tests.")
         } else {
             format!(
@@ -2412,7 +2466,8 @@ async fn run_limited(
         record_times(&slots.home, CHANGED, dir, times).await;
     }
     if let Some(stopped) = ran.stopped.take() {
-        return (stopped_after(stopped, &ran, &tests, notes), skipped);
+        let result = stopped_after(stopped, &ran, &tests, notes);
+        return (with_warning(result), skipped);
     }
     let names: Vec<String> = tests.iter().map(|t| t.name.clone()).collect();
     let which = if after_merge {
@@ -2877,6 +2932,74 @@ mod more;
             ]
         );
         assert_eq!(selection.unmapped, ["tests/ui/other.rs"]);
+    }
+
+    #[test]
+    fn shared_modules_run_once_in_the_first_target_by_its_declared_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::create_dir_all(dir.join("tests/common/forms")).unwrap();
+        std::fs::create_dir(dir.join("tests/b")).unwrap();
+        let path = "tests/common/forms/login.rs";
+        let test = "#[test]\nfn opens() {}\n";
+        for (file, text) in [
+            ("Cargo.toml", ""),
+            ("tests/.hidden.rs", "mod common;"),
+            ("tests/z.rs", "mod common;"),
+            ("tests/a.rs", "#[path = \"common/mod.rs\"] pub mod shared;"),
+            (
+                "tests/b/main.rs",
+                "#[cfg_attr(test, path = \"../common/mod.rs\")] mod alternate;",
+            ),
+            ("tests/common/mod.rs", "mod forms;"),
+            ("tests/common/forms.rs", "mod login;"),
+            (path, test),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let change = FileChange {
+            path: path.into(),
+            before: None,
+            after: Some(test.into()),
+        };
+        let all = owners(dir);
+        assert_eq!(all[path].len(), 3);
+        for (target, prefix, root) in [
+            ("a", "shared", "a.rs"),
+            ("b", "alternate", "b/main.rs"),
+            ("z", "common", "z.rs"),
+        ] {
+            let selected = select(dir, std::slice::from_ref(&change));
+            assert_eq!(selected.tests.len(), 1, "{selected:?}");
+            assert_eq!(selected.tests[0].unit.target, Target::Test(target.into()));
+            assert_eq!(
+                selected.tests[0].name,
+                format!("{prefix}::forms::login::opens")
+            );
+            std::fs::remove_file(dir.join("tests").join(root)).unwrap();
+        }
+    }
+
+    #[test]
+    fn disabled_modules_do_not_own_an_include_with_a_comment_before_the_bang() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::create_dir_all(dir.join("tests/ui")).unwrap();
+        let file = "tests/ui/pages.rs";
+        let disabled = "#[cfg(false)] #[path = \"ui/pages.rs\"] mod pages;\n";
+        std::fs::write(dir.join(file), "#[test]\nfn opens() {}").unwrap();
+        std::fs::write(dir.join("tests/a.rs"), disabled).unwrap();
+        let other = "#[cfg_attr(false, path = \"ui/pages.rs\")] mod other;";
+        std::fs::write(dir.join("tests/b.rs"), other).unwrap();
+        let off = "#![cfg(false)]\nuse std::env;\ninclude!(\"ui/pages.rs\");";
+        std::fs::write(dir.join("tests/c.rs"), off).unwrap();
+        assert_eq!(target_of(dir, file, &mut TestTargets::default()), None);
+        let ui = format!("{disabled}include /* a comment */ !(\"ui/pages.rs\");");
+        std::fs::write(dir.join("tests/ui.rs"), ui).unwrap();
+        assert_eq!(
+            target_of(dir, file, &mut TestTargets::default()),
+            Some((Target::Test("ui".into()), String::new(), true))
+        );
     }
 
     /// The program of a root file holds the tests of the files that one includes, by the names
@@ -3650,6 +3773,79 @@ mod more;
         assert!(output.contains("test page_adds ... FAILED"), "{output}");
     }
 
+    #[tokio::test]
+    async fn edited_tests_in_a_path_module_and_its_child_fail_changed_by_full_name() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        package_at(dir);
+        std::fs::create_dir_all(dir.join("tests/ui")).unwrap();
+        let ui = "#[path = \"ui/pages.rs\"] mod pages;\n";
+        std::fs::write(dir.join("tests/ui.rs"), ui).unwrap();
+        std::fs::write(
+            dir.join("tests/web.rs"),
+            ui.replace("mod pages", "mod shared"),
+        )
+        .unwrap();
+        let files = [
+            ("tests/ui/pages.rs", "mod forms;\n#[test]\nfn loads() {}\n"),
+            ("tests/ui/forms.rs", "#[test]\nfn saves() {}\n"),
+        ];
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "pages"]);
+        let base = git_in(dir, &["rev-parse", "HEAD"]);
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text.replace("{}", "{ panic!() }")).unwrap();
+        }
+        let result = run_changed(dir, &base, root.path()).await;
+        let output = &result.output;
+        assert!(!result.passed, "{output}");
+        assert_eq!(result.exit_code, Some(1), "{output}");
+        assert!(output.contains("--test ui "), "{output}");
+        assert!(!output.contains("--test web "), "{output}");
+        for name in ["pages::loads", "pages::forms::saves"] {
+            assert!(
+                output.contains(&format!("test {name} ... FAILED")),
+                "{output}"
+            );
+        }
+        assert!(!output.contains("Not run"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn the_card_reports_orphan_tests_alone_and_alongside_passes_and_failures() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = package_at(dir);
+        std::fs::create_dir_all(dir.join("tests/parts")).unwrap();
+        std::fs::write(dir.join("tests/parts/helper.rs"), "fn helper() {}").unwrap();
+        let file = "tests/parts/out of memory.rs";
+        std::fs::write(dir.join(file), "#[test]\nfn lost() {}").unwrap();
+        for (body, passed) in [("", true), ("{}", true), ("{ panic!() }", false)] {
+            if !body.is_empty() {
+                let test = format!("#[test]\nfn found() {body}\n");
+                std::fs::write(dir.join("tests/ui.rs"), test).unwrap();
+            }
+            let result = run_changed(dir, &base, root.path()).await;
+            assert_eq!(result.passed, passed, "{}", result.output);
+            assert_eq!(result.stop_reason(), None, "{}", result.output);
+            assert!(!really_passed(&result));
+            if !body.is_empty() {
+                assert!(result.output.contains("`found`"), "{}", result.output);
+                assert!(!result.output.contains("Not found"), "{}", result.output);
+            }
+            let log = crate::step_activity::AttemptLog::new(None, Some(1));
+            log.check(&result, if passed { "passed" } else { "failed" });
+            let line = &log.snapshot().lines[0];
+            assert_eq!(line.ok, Some(passed));
+            assert!(line.text.contains(file), "{line:?}");
+            assert!(line.text.contains("no Cargo target"), "{line:?}");
+            assert!(!line.text.contains("helper.rs"), "{line:?}");
+        }
+    }
+
     /// Issue #1319: a test that fails with the change and on the commit the step started from
     /// too doesn't fail the `changed` check, which says so and names it; one the change made
     /// fail does.
@@ -4016,7 +4212,11 @@ mod more;
             .await
         };
 
+        std::fs::create_dir(dir.join("tests/parts")).unwrap();
+        let orphan = "tests/parts/orphan.rs";
+        std::fs::write(dir.join(orphan), "#[test] fn lost() {}").unwrap();
         let (mut hung, _) = changed(3).await;
+        assert!(unmapped_note(&hung).unwrap().contains(orphan));
         assert_eq!(
             hung.stop_reason().as_deref(),
             Some("check changed timed out after 3s building the tests"),

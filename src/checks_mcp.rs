@@ -27,7 +27,7 @@ use tokio::io::{
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::changed_tests::{Builds, Outcome, Start, Target, target_of};
+use crate::changed_tests::{Builds, Outcome, Start, Target, TestTargets, target_of};
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::mcp::McpServer;
@@ -1166,7 +1166,7 @@ pub fn test_command(checks: &BTreeMap<String, String>) -> Option<&str> {
 /// for the model to run, from CI's log say, passes this first.
 pub fn runs_named(dir: &Path, offers: &Offers, item: &str) -> bool {
     offers.named_tests
-        && match named_test(dir, item) {
+        && match named_test(dir, item, &mut TestTargets::default()) {
             Ok(Named::Rust(_)) => offers
                 .test_command
                 .as_deref()
@@ -1447,7 +1447,7 @@ const NO_TEST_COMMAND: &str = "the folder has no cargo test or cargo nextest run
 /// a test file by its path under tests/ (with `/`): a Node.js test file (`.test.cjs`,
 /// `.test.mjs`), or a file of an integration test target (`.rs`), which runs as its whole
 /// target.
-fn named_test(dir: &Path, item: &str) -> Result<Named, String> {
+fn named_test(dir: &Path, item: &str, targets: &mut TestTargets) -> Result<Named, String> {
     if item.is_empty() {
         return Err("is empty".to_owned());
     }
@@ -1496,9 +1496,9 @@ fn named_test(dir: &Path, item: &str) -> Result<Named, String> {
     let named = if item.ends_with(".test.cjs") || item.ends_with(".test.mjs") {
         Named::Node(item.to_owned())
     } else if item.ends_with(".rs") {
-        let Some((Target::Test(target), ..)) = target_of(dir, item) else {
+        let Some((Target::Test(target), ..)) = target_of(dir, item, targets) else {
             let why = "is in no test target: a target's file is tests/NAME.rs, one in \
-                       tests/NAME/ beside its main.rs, or one that either includes by include!";
+                       tests/NAME/ beside its main.rs, or one either loads by mod or include!";
             return Err(why.to_owned());
         };
         Named::Target {
@@ -1737,7 +1737,7 @@ impl Checks {
                 "Node.js test files under tests/ (.test.cjs, .test.mjs), each with node --test";
             let what = if rust {
                 format!(
-                    "Rust tests by their full names as the test harness prints them (shares::tests::keeps_ci_checks; a test in tests/NAME.rs by its name in that file), all in one run of the folder's test command (cargo test or cargo nextest run) with an exact filter; tests/NAME.rs files, each as its whole test target; and {node}"
+                    "Rust tests by their full names as the test harness prints them (shares::tests::keeps_ci_checks; a test in tests/NAME.rs by its name in that file), all in one run of the folder's test command (cargo test or cargo nextest run) with an exact filter; tests/NAME.rs files, each as its whole test target (a module or included file under tests/ also runs its first target); and {node}"
                 )
             } else {
                 node.to_owned()
@@ -1915,13 +1915,14 @@ impl Checks {
             .and_then(TestCommand::parse);
         let by_target = rust.as_ref().is_some_and(TestCommand::by_target);
         let mut named = Vec::new();
+        let mut targets = TestTargets::default();
         for item in items {
             let Some(item) = item.as_str() else {
                 return Err(refused(format!(
                     "each test must be a name or a path, as text. {NAMING}"
                 )));
             };
-            let mut test = named_test(&self.dir, item)
+            let mut test = named_test(&self.dir, item, &mut targets)
                 .map_err(|why| refused(format!("{} {why}. {NAMING}", shown(item))))?;
             if rust.is_none() && !matches!(test, Named::Node(_)) {
                 return Err(refused(format!(
@@ -2552,7 +2553,12 @@ async fn run_named(
     for (i, test) in named.iter().enumerate() {
         match (test, rust) {
             (Named::Target { target, .. }, Some(rust)) => {
-                runs.push((rust.target(target), vec![(i, None)]));
+                let argv = rust.target(target);
+                if let Some((_, tests)) = runs.iter_mut().find(|(args, _)| *args == argv) {
+                    tests.push((i, None));
+                } else {
+                    runs.push((argv, vec![(i, None)]));
+                }
             }
             (Named::Node(path), _) => {
                 let argv = ["node", "--test", path].map(str::to_owned).to_vec();
@@ -4250,7 +4256,11 @@ pub(crate) mod tests {
             ("tests/cli/args.rs", target("tests/cli/args.rs", "cli")),
             ("tests/ui/pages.rs", target("tests/ui/pages.rs", "ui")),
         ] {
-            assert_eq!(named_test(root, item), named, "{item}");
+            assert_eq!(
+                named_test(root, item, &mut TestTargets::default()),
+                named,
+                "{item}"
+            );
         }
 
         let offers = Offers {

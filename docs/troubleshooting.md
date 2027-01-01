@@ -701,7 +701,8 @@ with checks and each pull request round (review, CI fix, merge), the tool runs:
   claims, which also gets check `claims gate`:
   [a failure of the claims gate alone](ci-fix-logs.md#a-failure-of-the-claims-gate-alone));
 - up to 20 tests named in one call: Rust tests by their full names, test target files
-  `tests/NAME.rs`, and Node.js test files under `tests/` ending in `.test.cjs` or
+  `tests/NAME.rs` or their module and included files under `tests/` (the whole target),
+  and Node.js test files under `tests/` ending in `.test.cjs` or
   `.test.mjs`. A name with a space, a shell character, a backslash or a `..` segment, an
   absolute path, a path outside `tests/`, or an argument the tool doesn't take is refused
   before anything runs;

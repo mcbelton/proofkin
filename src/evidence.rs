@@ -300,9 +300,19 @@ impl CheckResult {
         )
     }
 
+    /// A changed-check warning is not worker output: a file name can even
+    /// contain a machine error like "out of memory".
+    fn worker_output(&self) -> &str {
+        let output = self.output.trim();
+        match crate::changed_tests::unmapped_note(self) {
+            Some(note) => output.trim_end_matches(note).trim_end(),
+            None => output,
+        }
+    }
+
     /// The worker's one-line timeout, without the separate claims timing measurements.
     fn timeout_message(&self) -> Option<&str> {
-        let output = self.output.trim();
+        let output = self.worker_output();
         if self.passed || self.exit_code.is_some() || output.contains('\n') {
             return None;
         }
@@ -324,7 +334,7 @@ impl CheckResult {
         if let Some(timeout) = self.timeout_message() {
             return Some(format!("check {} {timeout}", self.name));
         }
-        let output = self.output.trim().to_ascii_lowercase();
+        let output = self.worker_output().to_ascii_lowercase();
         let why = if [
             "no space left on device",
             "not enough space on the disk",

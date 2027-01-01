@@ -211,6 +211,14 @@ const results = sandbox.taskNode(step({
 }));
 assert.match(results.textContent, /check fmt failed · rustc 1\.99\.0/);
 assert.equal(results.textContent.match(/check clippy passed/g).length, 1);
+const warning = "Not run: the tests in `tests/x/y.rs`, which no Cargo target is known to hold.";
+for (const passed of [true, false]) {
+  const checks = [{ name: "changed", passed, warning }];
+  const node = sandbox.taskNode(step({ status: passed ? "done" : "failed", card: { checks } }));
+  assert.ok(node.textContent.includes(`check changed ${passed ? "passed" : "failed"}; ${warning}`));
+}
+const partial = line(10, `check changed passed; ${warning}`, { kind: "check", ok: true });
+assert.equal(sandbox.activityCheckResult(partial, ["changed"]).text, `check changed left to CI; ${warning}`);
 sandbox.state.peers = [];
 
 // ---------- the dialog ----------

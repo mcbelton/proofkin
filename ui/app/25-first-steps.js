@@ -1416,7 +1416,9 @@ function checkToolchainText(tools) {
 function signedCheckResults(checks = [], leftToCi = []) {
   const left = leftToCi.filter((name) => !checks.some((c) => c.name === name && c.timed_out_to_ci));
   const results = checks.filter((c) => c.timed_out_to_ci || !leftToCi.includes(c.name)).map((c) => ({
-    text: `${c.name} ${c.timed_out_to_ci ? "timed out on this worker; CI decides" : c.passed ? "passed" : "failed"}`,
+    text: `${c.name} ${c.timed_out_to_ci ? "timed out on this worker; CI decides" : c.passed ? "passed" : "failed"}`
+      + (c.warning ? `; ${c.warning}` : ""),
+    warning: c.warning,
     millis: c.millis,
     versions: checkToolchainText(c.toolchain),
   }));
@@ -1444,7 +1446,11 @@ function ciRustDifference(round, task) {
 function activityCheckResult(line, leftToCi) {
   if (line.kind !== "check") return line;
   const left = leftToCi?.find((name) => line.text.startsWith(`check ${name} passed`));
-  if (left) return { ...line, ok: null, text: `check ${left} left to CI`, toolchain: null };
+  if (left) {
+    const note = line.text.indexOf("; Not run: ");
+    const text = `check ${left} left to CI` + (note < 0 ? "" : line.text.slice(note));
+    return { ...line, ok: null, text, toolchain: null };
+  }
   if (!/\bleft to (?:the )?(?:pull request(?:'s)? )?CI\b/i.test(line.text)) return line;
   return { ...line, ok: null, text: line.text.replace(/^(check \S+) passed[ ,;:]*/, "$1 ") };
 }
@@ -2110,8 +2116,8 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
   if (difference) node.append(el("p", { class: "task-meta warn-text", text: difference }));
   // A signed result can outlast its entry in the three latest events.
   const signed = signedCheckResults(t.card?.checks, t.card?.left_to_ci);
-  for (const { text, versions } of signed.results) {
-    if (!versions) continue;
+  for (const { text, versions, warning } of signed.results) {
+    if (!versions && !warning) continue;
     const result = `check ${text}`;
     if (t.card.activity?.latest?.some((line) => line.kind === "check"
       && line.text.startsWith(result) && checkToolchainText(line.toolchain) === versions)) continue;
