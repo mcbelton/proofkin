@@ -23,6 +23,7 @@ use crate::github::{GithubCredentials, Repeat, Repo, retry_transient};
 use crate::llm::{Access, LlmTask};
 use crate::plan::NamedWorkItem;
 use crate::protocol::{Origin, Phase, Progress, PullRetryState, Waiting};
+use crate::pulls::approval_need::{self, ApprovalNeeded, ApprovalReport, Look};
 use crate::pulls::ci::{
     CiRerun, FlakeRerun, Looked, MainFailures, SavedFlakes, StalledCi, StalledLook,
 };
@@ -1473,6 +1474,8 @@ impl Inner {
         approvals_watch.ask_people(ask.people);
         let mut approvals: Option<crate::pulls::approvals::Approvals> = None;
         let mut approvals_sent: Option<crate::pulls::approvals::Approvals> = None;
+        // What a message that asks for an approval says of the pull request (#4783).
+        let mut approval_facts = approval_need::ReadFacts::default();
         // The review threads its card last listed for a person (#1213).
         let mut held_sent: Vec<crate::protocol::HeldReview> = Vec::new();
         // The base branch's merge rules (#2496): read once the pull request is open, and again
@@ -1675,6 +1678,7 @@ impl Inner {
             if !keeps {
                 work.set_aside();
             }
+            self.approval_not_alone(id, task_id, &asks);
             tokio::select! {
                 () = tokio::time::sleep(poll_after) => {},
                 () = retry_signal.notified() => {},
@@ -1779,6 +1783,11 @@ impl Inner {
             }
             // Each progress it reports from now on says how CI stands on the head (#1399).
             *asks.ci.lock().unwrap() = Some(now.ci());
+            // A round, a pause or a new head needs more than an approval (#4783).
+            *asks.approval.lock().unwrap() = ApprovalReport {
+                approved: now.approved,
+                ..ApprovalReport::default()
+            };
             if *paused.borrow_and_update() {
                 let paused = Actions {
                     state: Some(PullRetryState::Paused),
@@ -3371,6 +3380,91 @@ impl Inner {
                 }
                 last_wait.clear();
             }
+            // Whether only someone else's approval is missing (#4783), once the peers that
+            // approve for the boss had their turn on this head.
+            let their_turn =
+                approvals_watch.people_now(&tip.commit, crate::check_history::now_ms());
+            let mut look = Look {
+                now: &now,
+                every_check: None,
+                waiting: &waiting,
+                merge_wait: merge_wait.as_deref(),
+                approvals: approvals.as_ref(),
+                rules: base_rules.as_ref(),
+                comments_resolved: snapshot
+                    .as_ref()
+                    .is_some_and(|reviews| reviews.unresolved == 0 && reviews.open.is_empty()),
+                ci_stopped: ci_wait.is_some()
+                    || cancelled.is_some()
+                    || asks.fixing_ci.load(Ordering::SeqCst),
+            };
+            let need = now.approval.as_deref();
+            if let Some(need) = need.or_else(|| approvals_watch.need(&tip.commit))
+                && their_turn
+                && look.waits_for_approval_alone()
+            {
+                if look.needs_workflows()
+                    && has_ci.as_ref().is_none_or(|(at, _)| *at != tip.commit)
+                    && let Ok(has) = pulls.has_workflows(&share.name).await
+                {
+                    has_ci = Some((tip.commit.clone(), has));
+                }
+                let workflows = has_ci.as_ref().filter(|(at, _)| *at == tip.commit);
+                if look.needs_every_check() {
+                    let read = pulls.every_check(&share.name, opened.number, &tip.commit);
+                    match read.await {
+                        Ok(checks) => look.every_check = Some(checks),
+                        Err(error) => {
+                            *asks.approval.lock().unwrap() = ApprovalReport {
+                                unread: Some(crate::pulls::approvals::said(&error)),
+                                ..ApprovalReport::default()
+                            };
+                        }
+                    }
+                }
+                if let Some(checks_required) = look.checks_met(workflows.map(|(_, has)| *has)) {
+                    let described = now.description.as_ref().map(|d| d.text.clone());
+                    let about = ApprovalNeeded {
+                        number: opened.number,
+                        url: opened.url.clone(),
+                        head: tip.commit.clone(),
+                        title: ask.title.clone(),
+                        description: described.unwrap_or_default(),
+                        fixes: approval_need::fixed(closes, &opened.url),
+                        checks_required,
+                        boss_merges: merger.is_some(),
+                        ..ApprovalNeeded::default()
+                    };
+                    let base = now.base.as_deref().filter(|_| need.wants_owners());
+                    // GitHub's blocked merge doesn't say that a deployment is missing too.
+                    let environments = base_rules.as_ref().map(|r| &r.rules.deployments[..]);
+                    let deployed = pulls
+                        .deployment_missing(
+                            &share.name,
+                            &tip.commit,
+                            environments.unwrap_or_default(),
+                        )
+                        .await;
+                    let read = match deployed {
+                        Ok(None) => approval_facts
+                            .read(pulls, &share.name, opened.number, &tip.commit, base)
+                            .await
+                            .map_err(|error| crate::pulls::approvals::said(&error)),
+                        Ok(Some(missing)) => Err(missing),
+                        Err(error) => Err(crate::pulls::approvals::said(&error)),
+                    };
+                    *asks.approval.lock().unwrap() = match read {
+                        Ok(facts) => ApprovalReport {
+                            needed: Some(need.needed(facts, about)),
+                            ..ApprovalReport::default()
+                        },
+                        Err(why) => ApprovalReport {
+                            unread: Some(why),
+                            ..ApprovalReport::default()
+                        },
+                    };
+                }
+            }
             let announce = merge_wait.is_none()
                 && waiting.is_empty()
                 && ci_wait.is_none()
@@ -3682,6 +3776,7 @@ impl Inner {
                     || address != address_sent
                     || rule_items != rules_sent
                     || method != method_sent
+                    || *asks.approval.lock().unwrap() != *asks.approval_sent.lock().unwrap()
                 {
                     needs_sent.clone_from(&progress.needs);
                     progress.retry = actions.retry;
@@ -3820,6 +3915,21 @@ impl Inner {
                     idle,
                 )));
             }
+        }
+    }
+
+    /// Says that someone else's approval is no longer all that is missing (#4783), when the
+    /// step's last look found so and said nothing: its requester mustn't ask for it.
+    fn approval_not_alone(&self, id: &EndpointId, task_id: u64, asks: &PullAsks) {
+        let said = asks.approval_sent.lock().unwrap().needed.is_some();
+        if !said || asks.approval.lock().unwrap().needed.is_some() {
+            return;
+        }
+        let last = (self.last_progress.lock().unwrap())
+            .get(&(*id, task_id))
+            .cloned();
+        if let Some(last) = last {
+            self.send_progress(id, task_id, Progress { log: None, ..last });
         }
     }
 

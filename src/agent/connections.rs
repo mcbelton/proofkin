@@ -1593,6 +1593,9 @@ impl Inner {
                     progress.retry_state = Some(crate::protocol::PullRetryState::Running);
                 }
                 progress.pull_answer = Some(asks.answered.load(Ordering::SeqCst));
+                let approval = asks.approval.lock().unwrap().clone();
+                asks.approval_sent.lock().unwrap().clone_from(&approval);
+                progress.approval = Some(Box::new(approval));
                 // And its pull request's head, as of its last poll, never an older one's.
                 if let Some(head) = asks.head.lock().unwrap().clone() {
                     progress.head = Some(head);
@@ -1608,6 +1611,11 @@ impl Inner {
                     progress.checks_tool =
                         asks.checks_tool.lock().unwrap().as_deref().map(Into::into);
                 }
+            }
+            // Before a step's first look nothing is known to need an approval; saying so tells
+            // its boss that this agent reports it (#4783).
+            if progress.pull.is_some() && progress.approval.is_none() {
+                progress.approval = Some(Box::default());
             }
             // A step's model's missing checks tool, in all it reports after it too (#2781).
             if progress.checks_tool.is_none() {

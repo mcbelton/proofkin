@@ -1393,6 +1393,11 @@ struct PullAsks {
     /// request, or re-ran or started its CI. A lessons repair that ends with none, at the head
     /// the boss verified, whether it waits or is ready, says it acted on nothing.
     acted: AtomicBool,
+    /// Whether only someone else's approval is missing, as of its last look (#4783): each
+    /// progress it reports says so.
+    approval: Mutex<crate::pulls::approval_need::ApprovalReport>,
+    /// What its last progress said of that.
+    approval_sent: Mutex<crate::pulls::approval_need::ApprovalReport>,
     /// The events its requester's forward hears for it (#2803).
     relay: pull_requests::Relay,
 }

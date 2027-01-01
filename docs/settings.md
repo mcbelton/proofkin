@@ -44,14 +44,13 @@ specific scope for a preference, the most restrictive for a safety limit
 ([the Settings guidelines](ux-guidelines.md#settings)).
 
 **Settings › Merging › Ask code owners for approval**
-([#4783](https://github.com/mcbelton/proofkin/issues/4783), part 1) follows these rules for
+([#4783](https://github.com/mcbelton/proofkin/issues/4783)) follows these rules for
 each repository, by host, owner and name: *Ask for approval* (on, off; default **Default:
 off**), its Teams channel (default none) and *Mention the whole channel* (on, off; default off).
 Each says where its value comes from, has its own **Reset** and is kept in the change history
 (`#settings/merging/approval-messages`). Turning it on, changing the channel while it is on, or
 mentioning the whole channel, asks first; turning it off, or a Reset, applies at once. The
-settings can also be read and changed with `proofkin repo notify`, and this version sends only a
-test message to you
+settings can also be read and changed with `proofkin repo notify`
 ([details](pull-request-steps.md#asking-code-owners-for-approval-4783),
 [trust](trust.md#asking-code-owners-in-a-teams-channel)).
 

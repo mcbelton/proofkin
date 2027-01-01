@@ -3,24 +3,279 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use iroh::EndpointId;
 
+use super::away::peer_away;
 use super::checking::unable;
+use super::merges::boss_merges_on;
 use super::placement::PausedSquad;
 use super::round_moves::{RoundMember, can_take};
 use super::{
     MAX_REVIEWERS, Plan, Recipients, RunContext, SquadStore, Step, StepState, Target, ancestors,
 };
-use crate::agent::{ApprovalSteps, PeerInfo};
+use crate::agent::{Agent, ApprovalSteps, Delivered, PeerInfo};
+use crate::approval_messages::desk::{Desk, News, Said};
+use crate::approval_messages::outbox::Over;
 use crate::check_history::CheckHistory;
 use crate::llm::Provider;
 use crate::model_refusals::Refusal;
+use crate::profile::Profile;
 use crate::project::StepRepo;
+use crate::protocol::Progress;
+use crate::pulls::approval_need::ApprovalNeeded;
 use crate::pulls::body::Section;
+use crate::pulls::peer_approve::Approvers;
+use crate::pulls::retry::PullRef;
+use crate::repo_account::RepoRef;
+use crate::repo_lessons::full_commit;
 use crate::signoff::FinishedSteps;
 use crate::trust::TrustStore;
+use crate::workiq::notice::clean;
+
+/// What a plan's pull request steps tell the boss's desk of the approval each waits for
+/// (#4783), which asks for it in Teams when the repository's setting is on. A step with
+/// `tell=off` tells nothing.
+#[derive(Default)]
+pub(super) struct ApprovalNews {
+    steps: HashMap<String, Followed>,
+}
+
+/// The open pull request a step told of last.
+struct Followed {
+    desk: Arc<Desk>,
+    repo: RepoRef,
+    number: u64,
+    branch: Option<String>,
+    by: String,
+}
+
+impl Followed {
+    fn tell(&self, said: Said) {
+        self.desk.tell(News {
+            repo: self.repo.clone(),
+            number: self.number,
+            branch: self.branch.clone(),
+            by: self.by.clone(),
+            said,
+        });
+    }
+}
+
+/// How a step is named to the desk, among all the plans of its boss.
+fn named_step(run: &str, step: &Step) -> String {
+    format!("{run}/{}", step.id)
+}
+
+/// Whether no message may ever ask for the approval of `step`'s pull request, as its plan says,
+/// whatever its worker reports.
+fn never_told(step: &Step) -> bool {
+    !step.pr || step.tell_off || step.approvers == Some(Approvers::Nobody)
+}
+
+impl ApprovalNews {
+    /// Takes in what `peer` reports of `step`'s pull request, which it opens from `branch`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observe(
+        &mut self,
+        agent: &Agent,
+        ctx: &RunContext,
+        plan: &Plan,
+        peer: &str,
+        step: &Step,
+        branch: Option<&str>,
+        progress: &Progress,
+    ) {
+        let Some(profile) = ctx.owner_profile.as_ref() else {
+            return;
+        };
+        if never_told(step) {
+            return;
+        }
+        let peers = agent.peers();
+        Desk::of(profile).sees(peers.clone());
+        let peer = peers.into_iter().find(|known| known.name == peer);
+        let share = step.share.as_deref();
+        // One the boss watches alone has no peer: its repository is the one its run recorded.
+        let alone = (ctx.resume.pulls.get(&step.id)).filter(|pull| pull.on_boss);
+        let linked = match alone {
+            Some(pull) => {
+                (pull.repository().ok()).map(|repo| (repo.host.as_str(), repo.slug.as_str()))
+            }
+            None => peer.as_ref().and_then(|peer| {
+                let mut folders = peer.shares.iter();
+                let folder = folders.find(|f| Some(f.name.as_str()) == share)?;
+                folder.repo_parts()
+            }),
+        };
+        let linked = linked.map(|(host, slug)| RepoRef {
+            host: host.to_ascii_lowercase(),
+            slug: slug.to_owned(),
+        });
+        let boss_merges = || {
+            peer.as_ref()
+                .is_some_and(|peer| boss_merges_on(profile, ctx, plan, step, peer, share))
+        };
+        let run = ctx.run_id.as_deref().unwrap_or("a plan");
+        self.take(
+            profile,
+            run,
+            plan,
+            step,
+            linked,
+            branch,
+            progress,
+            boss_merges,
+        );
+    }
+
+    /// Takes in `progress` of `step`, whose folder is linked to `linked` and whose pull request
+    /// is from `branch`, if its peer says so now. The boss works out itself who merges
+    /// (`boss_merges`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn take(
+        &mut self,
+        profile: &Profile,
+        run: &str,
+        plan: &Plan,
+        step: &Step,
+        linked: Option<RepoRef>,
+        branch: Option<&str>,
+        progress: &Progress,
+        boss_merges: impl FnOnce() -> bool,
+    ) {
+        if never_told(step) {
+            return;
+        }
+        let known = self.steps.get(&step.id);
+        if peer_away(progress) {
+            if let Some(known) = known {
+                known.tell(Said::Away);
+            }
+            return;
+        }
+        let Some(pull) = &progress.pull else {
+            return;
+        };
+        let Some(repo) = linked.or_else(|| known.map(|known| known.repo.clone())) else {
+            return;
+        };
+        if known.is_none_or(|known| known.number != pull.number || known.repo != repo) {
+            let followed = Followed {
+                desk: Desk::of(profile),
+                repo: repo.clone(),
+                number: pull.number,
+                branch: branch.map(str::to_owned),
+                by: named_step(run, step),
+            };
+            if let Some(before) = self.steps.insert(step.id.clone(), followed) {
+                before.tell(Said::Ended(None));
+            }
+        }
+        let said = if progress.approval_unreported() {
+            Said::Unreported
+        } else {
+            let report = progress.approval.as_deref();
+            let needed = report.and_then(|report| report.needed.as_ref());
+            let unread = report.and_then(|report| report.unread.as_ref());
+            match (needed, unread) {
+                (Some(needed), _) => {
+                    let named = PullRef {
+                        number: needed.number,
+                        url: needed.url.clone(),
+                    };
+                    let own = |pull: &PullRef| pull.in_repo(&repo.host, &repo.slug);
+                    // A worker's link is asked for only when it is this pull request's.
+                    if named.number != pull.number || !own(&named) || !own(pull) {
+                        Said::Unread(format!(
+                            "its worker linked to something other than pull request #{} of {repo}",
+                            pull.number
+                        ))
+                    } else if !full_commit(&needed.head) {
+                        Said::Unread("its worker didn't say which commit needs it".to_owned())
+                    } else {
+                        Said::Needed {
+                            needed: Box::new(ApprovalNeeded {
+                                boss_merges: boss_merges(),
+                                ..needed.clone().bounded()
+                            }),
+                            builds_on: self.builds_on(plan, step),
+                            holds: held_by(run, plan, step),
+                        }
+                    }
+                }
+                (None, Some(why)) => Said::Unread(clean(why)),
+                (None, None) => Said::NotNeeded {
+                    approved: report.is_some_and(|report| report.approved)
+                        || progress.approvals.as_ref().is_some_and(|a| a.given()),
+                },
+            }
+        };
+        self.steps[&step.id].tell(said);
+    }
+
+    /// The open pull request of another step in the same folder that `step`'s branch has the
+    /// work of: the nearest, as that one waits for those before it.
+    fn builds_on(&self, plan: &Plan, step: &Step) -> Option<u64> {
+        let on = |pr: &Step, below: &Step| {
+            let below = pr_branch_sources(plan, below);
+            pr_branch_sources(plan, pr)
+                .iter()
+                .any(|source| below.iter().any(|below| applies(plan, source, &below.id)))
+        };
+        let below: Vec<&Step> = (plan.steps.iter())
+            .filter(|other| {
+                other.id != step.id
+                    && self.steps.contains_key(&other.id)
+                    && same_pr_folder(step, other)
+                    && on(step, other)
+            })
+            .collect();
+        let nearest = below
+            .iter()
+            .find(|candidate| !below.iter().any(|other| on(other, candidate)))?;
+        self.steps.get(&nearest.id).map(|followed| followed.number)
+    }
+
+    /// The step ended with `result`, or goes on elsewhere (none): what waits of its pull
+    /// request is dropped.
+    pub(super) fn ended(&mut self, step: &str, result: Option<&Result<Delivered>>) {
+        const CLOSED: &str = "was closed without being merged";
+        let Some(followed) = self.steps.remove(step) else {
+            return;
+        };
+        followed.tell(Said::Ended(match result {
+            Some(Ok(delivered)) if delivered.ok => Some(Over::Merged),
+            Some(Ok(delivered)) if delivered.output.contains(CLOSED) => Some(Over::Closed),
+            Some(Err(error)) if format!("{error:#}").contains(CLOSED) => Some(Over::Closed),
+            _ => None,
+        }));
+    }
+
+    /// The run ended.
+    pub(super) fn finish(&mut self) {
+        for (_, followed) in self.steps.drain() {
+            followed.tell(Said::Ended(None));
+        }
+    }
+}
+
+/// A run that is dropped before it ended follows its pull requests no longer either.
+impl Drop for ApprovalNews {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// The other pull request steps of `plan` that wait for `step`, as the desk names them.
+fn held_by(run: &str, plan: &Plan, step: &Step) -> Vec<String> {
+    (plan.steps.iter())
+        .filter(|later| later.pr && ancestors(plan, &later.id).contains(&step.id))
+        .map(|later| named_step(run, later))
+        .collect()
+}
 
 /// Earlier results and the work the approval was asked about, in plan order.
 pub(super) fn signoff_steps(
@@ -982,6 +1237,9 @@ pub(super) fn azure_reviewers_warning(step: &Step, able: &[&PeerInfo]) -> Option
         users.join(", "),
     ))
 }
+
+#[cfg(test)]
+mod approval_tests;
 
 #[cfg(test)]
 mod tests {

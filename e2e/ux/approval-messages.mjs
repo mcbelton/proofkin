@@ -1,9 +1,11 @@
-// Settings › Merging › Ask code owners for approval, and the Work IQ card's Check a channel…
-// (#4783), as the UX check walks them on the test agent. The test agent has no Work IQ and one
-// repository, so what these screens read and send goes to routes of the check's own, in the shape
-// src/ui/approval_messages.rs and src/ui/workiq.rs answer: nothing reaches Microsoft 365, and
-// nothing is saved in the agent's profile. Every other request goes to the agent.
+// Settings › Merging › Ask code owners for approval, the Work IQ card's Check a channel…, and the
+// line on a pull request step's card (#4783), as the UX check walks them on the test agent. The
+// test agent has no Work IQ and one repository, so what these screens read and send goes to routes
+// of the check's own, in the shape src/ui/approval_messages.rs and src/ui/workiq.rs answer: nothing
+// reaches Microsoft 365, and nothing is saved in the agent's profile. Every other request goes to
+// the agent.
 import { expect } from "@playwright/test";
+import { serveTasks } from "./fixtures.mjs";
 
 /** The window sizes the card and its dialogs are checked at: a laptop's and a phone's. */
 export const APPROVAL_SIZES = [
@@ -35,7 +37,7 @@ export const LIMITS = {
   budget: "the daily Work IQ budget of 100 calls is used up: raise it with `proofkin workiq budget --per-day <calls> --profile boss`, or wait until tomorrow",
 };
 
-export const NOT_HERE = "Only the owner at this machine may change messages to code owners or send a test: open Proofkin on the machine it runs on.";
+export const NOT_HERE = "Only the owner at this machine may change messages to code owners, leave a pull request out of them or send a test: open Proofkin on the machine it runs on.";
 export const OUTSIDERS = "Payments/Partners: people outside your organization can read this channel. Each message names pull requests, what they change and who can approve them.";
 const NOT_KNOWN = "Whether your tenant's Work IQ policy and the channel's own settings let Proofkin post there isn't known until a message is posted.";
 
@@ -49,7 +51,6 @@ export function agreement(row) {
     "Each message asks a pull request's code owners for their approval. It names the pull request, what it changes and who can approve it, everyone who can read the channel sees it, and it stays there until it is deleted in Teams.",
     ...(row.channel?.channel === "Partners" ? [`Warning: ${OUTSIDERS}`] : []),
     NOT_KNOWN,
-    "No plan sends these messages yet: this release only keeps the settings.",
   ];
 }
 
@@ -144,6 +145,74 @@ export async function readAgain(page) {
 /** `repo`'s row. */
 export function approvalRow(page, repo) {
   return page.locator(`#approval-messages li[data-repo="${repo}"]`);
+}
+
+/** The step whose card says what became of its pull request's message, and its line there. */
+const STEP = 990000;
+export const STEP_CARD = `#task-${STEP}`;
+export const PULL = 7;
+export const TEAMS_LINK = "https://teams.microsoft.com/l/message/19%3Areleases/1";
+
+/** What GET /api/approval-messages/pull says of a pull request, by state, in the agent's words
+ * (src/approval_messages/desk.rs). */
+export function pullCards(now = Date.now()) {
+  const why = `the approval message can't be written: for PR ${PULL}, who can approve it is missing: name someone else who may approve its files in the repository's CODEOWNERS`;
+  return {
+    none: { state: "none" },
+    waiting: { state: "waiting", at_ms: now + 300_000, to: "Payments/Releases", text: "Waiting to send: it asks for approval in Payments/Releases." },
+    sending: { state: "sending", text: "The message is being sent." },
+    sent: {
+      state: "sent", at_ms: now - 60_000, to: `Payments/${MARKUP}`, link: TEAMS_LINK, people: ["Ana Silva", "Ben Okafor"],
+      text: `Sent: asked Ana Silva and Ben Okafor for approval in Payments/${MARKUP}.`,
+    },
+    cantSend: { state: "cant-send", why, text: `Can't send: ${why}.` },
+    unsure: { state: "may-have-been-sent", at_ms: now - 60_000, text: "May have been sent: Work IQ gave no answer. Look in Payments/Releases before asking again: Proofkin doesn't send it again." },
+    unreported: { state: "unreported", text: "Its worker runs an older release of Proofkin that doesn't report when only an approval is missing, so no message asks for one: upgrade it." },
+    leftOut: { state: "left-out", text: "Left out: no message asks for this approval." },
+  };
+}
+
+/** Opens Tasks at the card of a plan's running pull request step, whose message is `card`. The
+ * step is the check's own, not the agent's. `fake.card` is what the next read answers,
+ * `fake.refusal` (a 403 in those words) refuses to leave it out, and `fake.left` are the bodies
+ * sent to. */
+export async function openApprovalStep(page, card) {
+  const fake = { card, refusal: null, left: [] };
+  const url = `https://${WEB}/pull/${PULL}`;
+  await page.route((at) => at.pathname === "/api/approval-messages/pull", (route) => {
+    const asked = new URL(route.request().url()).searchParams;
+    expect([asked.get("repo"), asked.get("number")]).toEqual([WEB, String(PULL)]);
+    return route.fulfill({ json: fake.card });
+  });
+  await page.route((at) => at.pathname === "/api/approval-messages/leave-out", (route) => {
+    fake.left.push(route.request().postDataJSON());
+    if (fake.refusal) return route.fulfill({ status: 403, json: { error: fake.refusal } });
+    fake.card = pullCards().leftOut;
+    return route.fulfill({ json: fake.card });
+  });
+  await serveTasks(page, [{
+    id: STEP, plan: STEP / 100, step: "ship", status: "running", target: "boss:web", after: [], provider: "copilot",
+    title: "Keep the cart after a reload", prompt: "Keep the cart after a reload.", pull_request: true,
+    started_ms: Date.now() - 600_000,
+    progress: {
+      phase: "pull_request", waiting: "person", text: `pull request #${PULL}: waiting for an approval (${url})`,
+      pull: { number: PULL, url }, approval: { needed: { number: PULL, url, head: "a1b2c3", title: "Keep the cart" } },
+    },
+  }]);
+  await page.reload();
+  await expect(page.locator("#me-name")).toHaveText("boss");
+  const tab = page.locator("#tasks-pane-tab");
+  if (await tab.isVisible()) await tab.click();
+  const toggle = page.locator("#tasks-pane .pane-toggle");
+  if ((await toggle.isVisible()) && (await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
+  await page.locator(STEP_CARD).scrollIntoViewIfNeeded();
+  await expect(page.locator(STEP_CARD)).toBeVisible();
+  return fake;
+}
+
+/** Reads the step's message again, as the agent's event has it read. */
+export async function readStepAgain(page) {
+  await page.evaluate(() => approvalCardsRead());
 }
 
 /** Answers the Work IQ card as signed in with an account of its own, and its check of a channel:

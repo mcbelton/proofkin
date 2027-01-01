@@ -507,7 +507,9 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `POST /api/workiq/channel-check/post`.)
 - **Ask code owners for approval**, at `#settings/merging/approval-messages`: for each
   repository, whether a Teams channel gets [messages to code owners](work-iq.md#messages-to-code-owners),
-  which channel, and where each value comes from. No plan sends these messages yet. (API:
+  which channel, where each value comes from, and the last messages, with when one was last sent
+  or why it can't be. A pull request step's card in Tasks says
+  [what became of its message](pull-request-steps.md#the-steps-card). (API:
   `/api/approval-messages`.)
 - **Tracker**: link the repository (and project board) your plan runs are tracked on, by
   default for the repositories on its host that have no tracker of their own (**Repository
@@ -2861,8 +2863,10 @@ The `approval-messages-light` and `approval-messages-dark` projects
 and the Work IQ card's **Check a channel…** at the same two window sizes: each state of the card
 and of a repository's row, the dialog's title and buttons staying in view, the confirmations
 before messages turn on or mention the whole channel, the warning about a channel people outside
-the organization can read, and setting a repository up with the keyboard alone. The
-repositories, the teams and what Work IQ answers come from routes of the check's own
+the organization can read, and setting a repository up with the keyboard alone. They also check
+the line on a pull request step's card that says what became of its message, by state, and its
+**Not this one** with the keyboard alone. The step, the repositories, the teams and what Work IQ
+answers come from routes of the check's own
 ([e2e/ux/approval-messages.mjs](../e2e/ux/approval-messages.mjs)), so nothing is posted or
 mailed.
 The `standin-messages-light` and `standin-messages-dark` projects
