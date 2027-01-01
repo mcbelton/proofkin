@@ -2083,11 +2083,11 @@ impl AuditLog {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut entries: Vec<Entry> = std::io::BufReader::new(file)
-            .lines()
-            .map_while(Result::ok)
-            .filter_map(|line| serde_json::from_str(&line).ok())
-            .collect();
+        let mut entries: Vec<Entry> = Vec::new();
+        for line in std::io::BufReader::new(file).split(b'\n') {
+            // A failed read isn't the log's end: housekeeping would delete branches by it.
+            entries.extend(serde_json::from_slice::<Entry>(&line?).ok());
+        }
         let skip = entries.len().saturating_sub(limit);
         Ok(entries.split_off(skip))
     }

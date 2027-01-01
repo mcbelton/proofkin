@@ -526,6 +526,7 @@ mod tests {
             let mut entry =
                 AuditEntry::new("boss", &boss_id, task_id, &task, access, &stopped, now);
             entry.outcome = Outcome::Cancelled;
+            entry.timed_out = true;
             entry.origin = Some(format!("step fix of run {run}"));
             log.record(&entry);
             let branch = format!("p2p/boss/{task_id}-{}", entry.ts_ms / 1000);
