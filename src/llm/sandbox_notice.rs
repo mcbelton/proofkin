@@ -5,7 +5,7 @@
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Captures, Regex};
 
 /// How the text starts. What follows differs between the runtime's releases.
 pub(crate) const FIRST_WORDS: &str = "sandbox is active and blocked this command";
@@ -34,9 +34,10 @@ pub struct Recognized {
 
 /// A command's `output` without the runtime's text, and what it says was blocked. None when the
 /// command didn't fail or no line starts with the text: the output is then the command's own.
-pub fn recognize(output: &str, failed: bool) -> Option<Recognized> {
+/// `exit_code` is the command's, if it is known.
+pub fn recognize(output: &str, failed: bool, exit_code: Option<i64>) -> Option<Recognized> {
     let output = failed.then(|| without_text(output)).flatten()?;
-    let blocked = blocked(&output);
+    let blocked = blocked(&output, exit_code);
     Some(Recognized { output, blocked })
 }
 
@@ -201,11 +202,67 @@ static PRINTED: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
+/// The start of a git diff's hunk, with how many lines it has of the old and the new file.
+static HUNK: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^@@ -\d+(?:,(?P<old>\d+))? \+\d+(?:,(?P<new>\d+))? @@"));
+/// The start of a commit as git shows it, and the fields between that and its message.
+static COMMIT: LazyLock<Regex> = LazyLock::new(|| regex(r"^commit [0-9a-f]{7,64}\b"));
+static COMMIT_FIELD: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^(?:Author|AuthorDate|Commit|CommitDate|Date|Merge|Notes):"));
+
+/// Where a Python traceback says which line of source it shows next, further in.
+static FRAME: LazyLock<Regex> = LazyLock::new(|| regex(r#"^[\s|]*File "[^"]+", line \d+"#));
+
+/// A shell's error for a file it may not run or write to: it says the same for both.
+static SHELL_DENIED: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r"(?i)^\s*(?:(?:\S*/)?(?:ba|da|k|z)?sh(?:: (?:line )?\d+)?|\S+: line \d+): ",
+        r"(?P<path>.+): permission denied\s*$",
+    ))
+});
+static SCRIPT: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\.(?:sh|bash|zsh|ksh|py|pl|rb)$"));
+/// What a shell exits with when it found a command but couldn't run it.
+const CANNOT_RUN: i64 = 126;
+
 static URL_HOST: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
-        r#"(?i)\b[a-z][a-z0-9+.-]*://(?:[^\s/@'"`<>]*@)?"#,
+        r#"(?i)\b(?P<scheme>[a-z][a-z0-9+.-]*)://(?:[^\s/@'"`<>]*@)?"#,
         r#"(?P<host>\[[0-9a-f:.]+\]|[^\s/:'"`<>()\[\]?#,;]+)"#,
     ))
+});
+/// Errors that have a host at a known place, where any valid name is one: also one without a dot,
+/// or that ends as a source file does.
+static SAID_HOST: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        (
+            r"resolve (?:host|hostname|proxy):\s+|resolve hostname\s+|UnknownHostException:\s+",
+            r"(?:\s*[;,()]|:\s|[.:]?\s*$)",
+        ),
+        (
+            r"getaddrinfo (?:ENOTFOUND|EAI_AGAIN)\s+|\bdial (?:tcp|udp)[46]?: lookup\s+",
+            r#"(?::\d{1,5})?[:,.)'"]*(?:\s|$)"#,
+        ),
+        (
+            r"\bconnect (?:EPERM|EACCES|ENETUNREACH)\s+",
+            r":\d{1,5}(?:[^\d:]|:?\s|$)",
+        ),
+        (
+            concat!(
+                r"(?:resolve host(?: address)?|translate host name|could not be resolved:|",
+                r#"\bhost=)\s*['"`‘“]"#,
+            ),
+            r#"['"`’”]"#,
+        ),
+        (r"\bconnect(?:ing)? to (?:host )?", r" port \d"),
+        (r"no such host is known\.? \(", r":\d"),
+    ]
+    .iter()
+    .map(|(before, after)| {
+        regex(&format!(
+            r"(?i)(?:{before})(?P<host>[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?){after}"
+        ))
+    })
+    .collect()
 });
 static NAMED_HOST: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
@@ -215,8 +272,13 @@ static NAMED_HOST: LazyLock<Regex> = LazyLock::new(|| {
         r"(?P<host>[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)",
     ))
 });
+/// An IPv6 address needs no brackets here: what follows its last colon is then the port.
 static HOST_AND_PORT: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?i)(?:^|[\s('])(?P<host>\[[0-9a-f:.]+\]|[a-z0-9][a-z0-9.-]*):\d{1,5}(?:[^\d:]|:?\s|$)")
+    regex(concat!(
+        r"(?i)(?:^|[\s('])(?P<host>\[[0-9a-f:.]+\]|[0-9a-f:.]*::[0-9a-f:.]*|",
+        r"(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|[a-z0-9][a-z0-9.-]*)",
+        r"(?::\d{1,5}(?:[^\d:]|:?\s|$)| port \d)",
+    ))
 });
 /// A source file before its line's number, which reads as a host before its port.
 static SOURCE_FILE: LazyLock<Regex> =
@@ -226,11 +288,15 @@ static SOURCE_FILE: LazyLock<Regex> =
 const LINES_BEFORE: usize = 6;
 
 /// What the sandbox blocked, by the errors in a failed command's own `output`. In doubt none: a
-/// refused connection to this computer, a server's answer, or an error that names no path.
-pub fn blocked(output: &str) -> Option<Blocked> {
+/// refused connection to this computer, a server's answer, an error that names no path, or a
+/// file that may only lack the permission to run.
+pub fn blocked(output: &str, exit_code: Option<i64>) -> Option<Blocked> {
     let text = crate::step_activity::without_codes(output);
     let lines = own_lines(&text);
-    let mut found = (0..lines.len()).filter_map(|at| blocked_at(&lines, at));
+    let source = traceback_source(&lines);
+    let mut found = (0..lines.len())
+        .filter(|&at| !source[at] && !may_not_run(lines[at], exit_code))
+        .filter_map(|at| blocked_at(&lines, at));
     let first = found.next()?;
     if first == Blocked::Network(None) {
         let named = found.find(|next| matches!(next, Blocked::Network(Some(_))));
@@ -239,16 +305,84 @@ pub fn blocked(output: &str) -> Option<Blocked> {
     Some(first)
 }
 
-/// The lines of `text` that can be an error: none of a diff, nor others that only show text.
+/// The lines of `text` that can be an error, or say what one is about: none of a diff or a
+/// commit's message, nor others that only show text.
 fn own_lines(text: &str) -> Vec<&str> {
-    let lines = || text.split(['\n', '\r']).filter(|l| !l.trim().is_empty());
     let changed = |line: &str| line.starts_with(['+', '-']);
-    let is_diff = lines().any(|l| l.starts_with("diff --git ") || l.starts_with("@@ -"))
-        || (lines().any(changed)
-            && lines().all(|l| changed(l) || l.starts_with(' ') || l.starts_with('<')));
-    lines()
-        .filter(|l| !changed(l) && !(is_diff && l.starts_with(' ')) && !PRINTED.is_match(l))
+    let lines: Vec<&str> = text
+        .split(['\n', '\r'])
+        .filter(|line| !line.is_empty())
+        .collect();
+    let header = lines
+        .iter()
+        .position(|l| l.starts_with("diff --git ") || l.starts_with("@@ -"));
+    // The output may start inside a hunk, whose header was cut off.
+    let start = &lines[..header.unwrap_or(lines.len())];
+    let cut = (header.is_some() || start.iter().any(|l| changed(l)))
+        && start
+            .iter()
+            .all(|l| changed(l) || l.starts_with([' ', '<']) || l.trim().is_empty());
+    let (mut old, mut new, mut message) = (0_usize, 0_usize, false);
+    let mut own = Vec::new();
+    for (at, &line) in lines.iter().enumerate() {
+        if let Some(hunk) = HUNK.captures(line) {
+            let count = |name: &str| {
+                hunk.name(name)
+                    .map_or(1, |count| count.as_str().parse().unwrap_or(usize::MAX))
+            };
+            (old, new, message) = (count("old"), count("new"), false);
+            continue;
+        }
+        if line.starts_with(' ') {
+            let in_hunk = old > 0 || new > 0;
+            old = old.saturating_sub(1);
+            new = new.saturating_sub(1);
+            if in_hunk || message || (cut && at < start.len()) {
+                continue;
+            }
+        } else if line.starts_with('-') {
+            old = old.saturating_sub(1);
+            continue;
+        } else if line.starts_with('+') {
+            new = new.saturating_sub(1);
+            continue;
+        } else if !line.starts_with('\\') {
+            // Any other line ends a hunk, which may have been cut short.
+            (old, new) = (0, 0);
+            message = COMMIT.is_match(line) || (message && COMMIT_FIELD.is_match(line));
+        }
+        if !line.trim().is_empty() && !PRINTED.is_match(line) {
+            own.push(line);
+        }
+    }
+    own
+}
+
+/// Which of `lines` a Python traceback shows of the source: they can have the words of an error
+/// that never came.
+fn traceback_source(lines: &[&str]) -> Vec<bool> {
+    let mut frame = None;
+    lines
+        .iter()
+        .map(|line| {
+            let text = line.trim_start_matches(|c: char| c.is_whitespace() || c == '|');
+            let indent = line.len() - text.len();
+            if FRAME.is_match(line) {
+                frame = Some(indent);
+            } else if frame.is_some_and(|frame| indent <= frame) {
+                frame = None;
+            }
+            frame.is_some()
+        })
         .collect()
+}
+
+/// Whether `line` is a shell's error for a file that it may only lack the permission to run: by
+/// the command's `exit_code`, or as the file is a script.
+fn may_not_run(line: &str, exit_code: Option<i64>) -> bool {
+    SHELL_DENIED
+        .captures(line)
+        .is_some_and(|denied| exit_code == Some(CANNOT_RUN) || SCRIPT.is_match(&denied["path"]))
 }
 
 /// What the error on line `at` says was blocked.
@@ -304,28 +438,39 @@ fn blocked_at(lines: &[&str], at: usize) -> Option<Blocked> {
 
 /// The other end that `line` names: a URL's host, one that an error names, or one with a port.
 fn host_in(line: &str) -> Option<String> {
-    [&*URL_HOST, &*NAMED_HOST, &*HOST_AND_PORT]
+    let host = |found: &Captures| {
+        found["host"]
+            .trim_matches(['[', ']', '.'])
+            .to_ascii_lowercase()
+    };
+    let urls = URL_HOST
+        .captures_iter(line)
+        .map(|found| (host(&found), !found["scheme"].eq_ignore_ascii_case("file")));
+    let said = SAID_HOST
+        .iter()
+        .flat_map(|hosts| hosts.captures_iter(line))
+        .map(|found| (host(&found), true));
+    let others = [&*NAMED_HOST, &*HOST_AND_PORT]
         .into_iter()
         .flat_map(|hosts| hosts.captures_iter(line))
-        .map(|found| {
-            found["host"]
-                .trim_matches(['[', ']', '.'])
-                .to_ascii_lowercase()
-        })
-        .find(|host| is_host(host))
+        .map(|found| (host(&found), false));
+    urls.chain(said)
+        .chain(others)
+        .find(|(host, said)| is_host(host, *said))
+        .map(|(host, _)| host)
 }
 
-/// Whether `host` is an address or a name with a dot, rather than a word or a source file.
-fn is_host(host: &str) -> bool {
+/// Whether `host` is an address or a name. Unless the line `said` that it is a host, a name
+/// needs a dot, and not the end of a source file: it can be any word.
+fn is_host(host: &str, said: bool) -> bool {
     if host == "localhost" || host.parse::<IpAddr>().is_ok() {
         return true;
     }
-    host.contains('.')
-        && host.contains(|c: char| c.is_ascii_alphabetic())
+    host.contains(|c: char| c.is_ascii_alphabetic())
         && host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
-        && !SOURCE_FILE.is_match(host)
+        && (said || (host.contains('.') && !SOURCE_FILE.is_match(host)))
 }
 
 /// Whether `host` is this computer.
@@ -334,6 +479,7 @@ fn is_here(host: &str) -> bool {
         || host.ends_with(".localhost")
         || host
             .parse::<IpAddr>()
+            .map(|ip| ip.to_canonical())
             .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
 }
 
@@ -448,11 +594,11 @@ mod tests {
             (format!("{TEXT}\n{own}\n{ENDED}"), kept.clone()),
             (format!("{kept}\n{TEXT}"), format!("{kept}\n")),
         ] {
-            let found = recognize(&said, true).expect("the text is found");
+            let found = recognize(&said, true, None).expect("the text is found");
             assert_eq!(found.output, kept);
-            assert_eq!(found.blocked, blocked(own), "{own}");
+            assert_eq!(found.blocked, blocked(own, None), "{own}");
         }
-        blocked(own)
+        blocked(own, None)
     }
 
     fn network(host: &str) -> Option<Blocked> {
@@ -684,6 +830,140 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv6_address_without_brackets_is_named_without_its_port() {
+        for (own, host) in [
+            ("Error: connect EPERM 2001:db8::1:443", "2001:db8::1"),
+            (
+                "Error: connect EACCES fe80::a:1:443 - Local (:::0)",
+                "fe80::a:1",
+            ),
+            (
+                "Error: connect EPERM 2001:db8:0:0:0:0:0:1:443",
+                "2001:db8:0:0:0:0:0:1",
+            ),
+            (
+                "ssh: connect to host fe80::a:1 port 22: Operation not permitted",
+                "fe80::a:1",
+            ),
+            ("Error: connect EPERM [2001:db8::1]:443", "2001:db8::1"),
+        ] {
+            assert_eq!(recognized(own), network(host), "{own}");
+        }
+        for here in ["::1", "::ffff:127.0.0.1"] {
+            let own = format!("Error: connect EPERM {here}:443 - Local (:::0)");
+            assert_eq!(recognized(&own), Some(Blocked::Socket), "{own}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_an_error_names_needs_no_dot_and_may_end_as_a_source_file_does() {
+        for host in ["artifact-proxy", "example.rs", "example.sh", "example.py"] {
+            for own in [
+                format!("curl: (6) Could not resolve host: {host}"),
+                format!("curl: (5) Could not resolve proxy: {host}"),
+                format!("ssh: Could not resolve hostname {host}: Name or service not known"),
+                format!("Error: getaddrinfo ENOTFOUND {host}"),
+                format!("dial tcp: lookup {host} on 127.0.0.53:53: no such host"),
+                format!("java.net.UnknownHostException: {host}: Name or service not known"),
+                format!("wget: unable to resolve host address ‘{host}’"),
+                format!("The remote name could not be resolved: '{host}'"),
+                format!("No such host is known. ({host}:443)"),
+                format!("Error: connect EPERM {host}:443"),
+                format!("ssh: connect to host {host} port 22: Operation not permitted"),
+                format!("curl: (7) Failed to connect to {host} port 443 after 2 ms: No route"),
+                format!("Failed to download https://{host}/x: (os error 10013)"),
+            ] {
+                assert_eq!(recognized(&own), network(host), "{own}");
+            }
+        }
+        for (own, blocked) in [
+            (
+                "Failed to connect to bus: Operation not permitted",
+                Blocked::Socket,
+            ),
+            (
+                "java.net.UnknownHostException: No address associated with hostname",
+                Blocked::Network(None),
+            ),
+            (
+                "    at lookup (resolve.js:62:5)\nerror at x.rs:12: connect\nfailed to lookup \
+                 address information",
+                Blocked::Network(None),
+            ),
+            (
+                "error: failed to fetch file://C:/x\nconnect: Network is unreachable",
+                Blocked::Network(None),
+            ),
+        ] {
+            assert_eq!(recognized(own), Some(blocked), "{own}");
+        }
+    }
+
+    #[test]
+    fn an_error_after_a_diff_is_read_and_none_in_the_diff_or_a_commits_message_is() {
+        let diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n Could not resolve \
+                    host: a.example.com\n-old\n+new\n cat: /etc/x: Permission denied";
+        let build = "error: failed to run custom build command for `x v1.0.0`\n\nCaused by:\n  \
+                     process didn't exit successfully\n  Failed to download \
+                     https://registry.npmjs.org/x: (os error 10013)";
+        let commit = "commit 0123456789abcdef\nAuthor: A <a@example.com>\nDate:   today\n\n    \
+                      Could not resolve host: b.example.com\n";
+        assert_eq!(recognized(diff), None);
+        assert_eq!(recognized(&format!("{commit}\n{diff}")), None);
+        let cut_short = diff.rsplit_once('\n').unwrap().0;
+        let without_start = diff.split_once("@@\n").unwrap().1;
+        for shown in [
+            diff.to_owned(),
+            format!("{commit}\n{diff}"),
+            cut_short.to_owned(),
+            format!("{without_start}\n{diff}"),
+        ] {
+            let own = format!("{shown}\n{build}");
+            assert_eq!(recognized(&own), network("registry.npmjs.org"), "{own}");
+        }
+        let at_once = format!("{diff}\n  curl: (6) Could not resolve host: example.com");
+        assert_eq!(recognized(&at_once), network("example.com"));
+    }
+
+    #[test]
+    fn the_source_that_a_python_traceback_shows_is_no_error_but_says_what_was_called() {
+        let trace = |source: &str, error: &str| {
+            format!(
+                "Traceback (most recent call last):\n  File \"/w/x.py\", line 3, in <module>\n    \
+                 {source}\n{error}"
+            )
+        };
+        let unprinted = trace(
+            "print(\"Could not resolve host: example.com\", missing_name)",
+            "NameError: name 'missing_name' is not defined",
+        );
+        assert_eq!(recognized(&unprinted), None);
+        let called = trace(
+            "sock.connect(address)",
+            "PermissionError: [Errno 1] Operation not permitted",
+        );
+        assert_eq!(recognized(&called), Some(Blocked::Socket));
+    }
+
+    /// A shell says the same of a file that it may not write to.
+    #[test]
+    fn a_script_that_may_only_lack_the_permission_to_run_is_no_blocked_path() {
+        for own in [
+            "bash: line 1: /workspace/run.sh: Permission denied",
+            "/usr/bin/bash: line 1: /workspace/run.py: Permission denied",
+            "sh: 1: /workspace/run.sh: Permission denied",
+            "/workspace/all.sh: line 3: /workspace/run.sh: Permission denied",
+        ] {
+            assert_eq!(recognized(own), None, "{own}");
+        }
+        let own = "bash: line 1: /workspace/run: Permission denied";
+        assert_eq!(blocked(own, Some(126)), None);
+        assert_eq!(blocked(own, Some(1)), path("/workspace/run"));
+        let read = "cat: /etc/x.sh: Permission denied";
+        assert_eq!(blocked(read, Some(126)), path("/etc/x.sh"));
+    }
+
+    #[test]
     fn the_text_is_found_by_its_first_words_whatever_follows_them() {
         for rest in [
             "",
@@ -692,7 +972,7 @@ mod tests {
         ] {
             for end in ["\n", "\r\n"] {
                 let said = format!("no luck\n{FIRST_WORDS}{rest}\n{ENDED}").replace('\n', end);
-                let found = recognize(&said, true).unwrap();
+                let found = recognize(&said, true, None).unwrap();
                 assert_eq!(found.output, format!("no luck{end}{ENDED}"));
                 assert_eq!(found.blocked, None, "the runtime's text is no reason");
             }
@@ -702,13 +982,14 @@ mod tests {
     #[test]
     fn a_command_that_succeeded_or_only_prints_the_words_in_a_line_is_left_as_it_is() {
         let said = format!("no luck\n{TEXT}\n{ENDED}");
-        assert_eq!(recognize(&said, false), None);
+        assert_eq!(recognize(&said, false, None), None);
         for line in [
             format!("+{TEXT}"),
             format!("> {TEXT}"),
             format!("x.rs:3:const T: &str = \"{TEXT}"),
         ] {
-            assert_eq!(recognize(&format!("{line}\n{ENDED}"), true), None, "{line}");
+            let said = format!("{line}\n{ENDED}");
+            assert_eq!(recognize(&said, true, None), None, "{line}");
         }
     }
 }

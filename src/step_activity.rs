@@ -151,14 +151,14 @@ impl Failure {
         let mut blocked = None;
         let mut own = |text: String| {
             let text = readable(&text);
-            match sandbox_notice::recognize(&text, true) {
+            match sandbox_notice::recognize(&text, true, exit_code) {
                 Some(found) => {
                     blocked = found.blocked;
                     found.output
                 }
                 None => {
                     if noticed {
-                        blocked = sandbox_notice::blocked(&text);
+                        blocked = sandbox_notice::blocked(&text, exit_code);
                     }
                     text
                 }
@@ -179,7 +179,7 @@ impl Failure {
         [&self.error, &self.output]
             .into_iter()
             .flatten()
-            .any(|text| sandbox_notice::recognize(text, true).is_some())
+            .any(|text| sandbox_notice::recognize(text, true, None).is_some())
     }
 
     /// How many bytes its texts take.

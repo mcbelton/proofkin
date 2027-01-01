@@ -1598,7 +1598,7 @@ fn shell_output(
     failed: bool,
 ) -> (Option<String>, bool) {
     let detailed = result["detailedContent"].as_str();
-    let without = |text: &str| recognize(text, failed).map(|found| found.output);
+    let without = |text: &str| recognize(text, failed, None).map(|found| found.output);
     let (own, own_detailed) = (without(said), detailed.and_then(without));
     let noticed = own.is_some() || own_detailed.is_some();
     let own = command_output(own.as_deref().unwrap_or(said));
