@@ -1358,6 +1358,15 @@ fn keep_to_the_release(ready: &mut Plan, progress: &PlanProgress) {
     }
 }
 
+/// `plan` as the check at its start takes it (see [`check_start`]). One Fix main first started
+/// never waits for overlapping work (#4938), also once a wait it kept, such as one for a
+/// release's issue, is over: its text can't say `wait: off` beside that wait.
+fn plan_at_start(plan: &Plan, via: Option<&str>) -> Plan {
+    let mut plan = plan.clone();
+    plan.wait_off |= via == Some(crate::fix_main::VIA);
+    plan
+}
+
 /// How long a run that goes on after a restart waits for its peers to connect again
 /// before its steps that didn't start yet are sent.
 const RESUME_WAIT: Duration = Duration::from_secs(30);
@@ -1657,10 +1666,11 @@ async fn run_plan_here(
         Some(_) => Vec::new(),
         None => plan.waits.clone(),
     };
+    let at_start = Box::new(plan_at_start(&plan, via.as_deref()));
     let watcher = tokio::spawn(watch_waits(
         shared.clone(),
         plan_id,
-        plan.clone(),
+        (*at_start).clone(),
         tracker,
         pauses.clone(),
         asked.clone(),
@@ -1673,7 +1683,7 @@ async fn run_plan_here(
         let check = Box::pin(check_start(
             &shared,
             plan_id,
-            &plan,
+            &at_start,
             &pauses,
             wait_repo.as_deref(),
         ));
@@ -3227,6 +3237,122 @@ mod tests {
         // Plan 1 still runs, and may be told to run after plan 2 now.
         assert!(plans.shared.plans.lock().unwrap()[&2].waits_for.is_empty());
         plans.stop().await;
+    }
+
+    /// Issue #4938: beside plan 1, which runs with its pull request #5 open and changes the same
+    /// file, a plan as Fix main first starts it begins at once, whatever its draft waited for. An
+    /// ordinary plan waits for plan 1, and a wait for a release's issue (#4800) holds the fix too.
+    #[tokio::test]
+    async fn a_fix_main_first_plan_starts_beside_the_work_an_ordinary_plan_waits_for() {
+        let launched = |waits: &str| {
+            let edit = "edit @worker:data Change src/x.rs";
+            let drafted = format!("{waits}{edit}");
+            let unheld = crate::fix_main::unheld(&drafted, |issue| issue.number() == 5);
+            unheld.starting().strip_suffix(edit).unwrap().to_owned()
+        };
+        for waits in [
+            "wait: plan 1\nwait: #5\nwait: overlapping\n",
+            "wait: plan 1\n",
+            "",
+        ] {
+            let mut plans = Overlapping::new(&launched(waits)).await;
+            plans.reach_start().await;
+            assert!(plans.started(), "{waits:?}: {:?}", plans.pauses.waits());
+            let ship = |t: &TaskView| t.id == 11 && t.status == "running";
+            assert!(plans.shared.tasks.lock().unwrap().iter().any(ship));
+            plans.stop().await;
+        }
+
+        for (waits, held_by) in [
+            (String::new(), "plan 1"),
+            ("wait: plan 1\n".to_owned(), "plan 1"),
+            (launched("wait: plan 1\nwait: #4800\n"), "#4800"),
+        ] {
+            let mut plans = Overlapping::new(&waits).await;
+            plans.reach_start().await;
+            until("its card says what it waits for", || {
+                plans.line().is_some_and(|line| line.text.contains(held_by))
+            })
+            .await;
+            let held: Vec<String> = plans
+                .pauses
+                .waits()
+                .iter()
+                .map(|on| on.wait.to_string())
+                .collect();
+            assert_eq!(held, [held_by]);
+            assert!(!plans.started());
+            plans.stop().await;
+        }
+    }
+
+    /// Issue #4938: a plan Fix main first starts that keeps a wait begins once that is over, beside
+    /// plan 1, which changes the same file. An ordinary plan with the same text waits for plan 1
+    /// then. Plan 2 stands in for the release's issue, as the test has no GitHub to ask.
+    #[tokio::test]
+    async fn a_fix_main_first_plan_waits_for_no_overlap_once_the_wait_it_kept_is_over() {
+        use crate::plan::testing::{join, stand_in};
+
+        for (via, starts) in [(Some(crate::fix_main::VIA), true), (None, false)] {
+            let plans = Overlapping::new("").await;
+            let s = plans.shared.clone();
+            let profile = &s.info.profile;
+            let peers = stand_in(
+                r#"{ "name": "worker", "trust": { "own": true },
+                     "hello": { "capabilities": ["copilot"],
+                                "shares": [{ "name": "data", "repo": "acme/data",
+                                             "access": "workspace-write" }] },
+                     "messages": [{ "type": "load", "running": 0, "queued": 0, "slots": 2 }],
+                     "steps": { "fix": { "result": { "output": "fixed" } } } }"#,
+            );
+            peers.allow(profile).unwrap();
+            for peer in peers.trusted().unwrap() {
+                s.agent.allow(peer);
+            }
+            join(&s.agent, &peers).await;
+            // Past the plans and tasks that run here already.
+            s.next_task_id.store(100, Ordering::Relaxed);
+            let text = "track: off\nretro: off\nwait: plan 2\nfix @worker:data Change src/x.rs";
+            let started = start_plan(&s, text.to_owned(), via).await.unwrap();
+
+            let state = StepState::Done {
+                peer: "worker".into(),
+                output: "done".into(),
+                evidence: None,
+                verified: false,
+                patch: None,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+                repo: None,
+                handed_on_by: Vec::new(),
+            };
+            let states = BTreeMap::from([("edit".to_owned(), state)]);
+            let written = "edit @worker:data Change src/x.rs";
+            let mut run = RunRecord::new("boss", "id", written, &plans.plan, &states, 1);
+            run.id = "run-2".to_owned();
+            run.plan = Some(2);
+            run.save(&profile.runs_dir()).unwrap();
+            s.starting.lock().unwrap().remove(&2);
+            s.plans.lock().unwrap().remove(&2);
+            s.changed.notify_waiters();
+
+            let said = |text: &str| {
+                let text = format!("Plan {} {text}", started.plan);
+                let feed = s.feed.lock().unwrap();
+                feed.iter().any(|item| item["text"] == text)
+            };
+            let begins = || said("starts: plan 2 is done");
+            let held = || {
+                said("doesn't start yet: it changes the same files as plan 1 (wait: overlapping)")
+            };
+            until("plan 2's end is seen", || begins() || held()).await;
+            assert_eq!((begins(), held()), (starts, !starts), "{via:?}");
+            assert!(s.plans.lock().unwrap().contains_key(&1), "plan 1 runs");
+            plans.agent.shutdown().await;
+            plans.server.stopped().await.unwrap();
+        }
     }
 
     /// Issue #4172: a `wait: plan 1` line, on a plan that changes the same file, still waits for

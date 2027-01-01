@@ -3,7 +3,8 @@
 //! an issue's author can push, a workflow's runs on the default branch and a run's attempts,
 //! whether one commit comes after another, the commit a pull request merged as, a re-run of a
 //! run's failed jobs, comments, labels, and closing an issue; and, for the plan of a real break,
-//! a run's jobs, their logs and its artifacts (see [`super::evidence`]).
+//! a run's jobs, their logs and its artifacts (see [`super::evidence`]), and whether what its
+//! plan would wait for is a pull request.
 //!
 //! What an automatic release's repair needs too (#4743) is in functions over any
 //! [`GitHub`](crate::release_publish::GitHub), so both find, open and re-run the same way.
@@ -13,7 +14,9 @@ use serde_json::{Value, json};
 
 use super::{Cancelled, P0};
 use crate::github::GithubCredentials;
+use crate::profile::Profile;
 use crate::release_publish::GitHub;
+use crate::repo_account::{Cli, RepoRef};
 use crate::tracker::GhApi;
 
 /// The most pages of an issue's comments read, 100 a page.
@@ -326,6 +329,21 @@ pub(crate) async fn open_with(api: &dyn GitHub, repo: &str, label: &str) -> Resu
         }
     }
     bail!("GitHub listed too many open {label} issues of {repo}")
+}
+
+/// Whether `number` of `repo` is a pull request, whatever its state, read with the account a plan
+/// of `tracker`'s waits for it with. An issue isn't, nor is a number GitHub has nothing for.
+pub(super) async fn is_pull(
+    profile: &Profile,
+    tracker: Option<&RepoRef>,
+    repo: &str,
+    number: u64,
+) -> Result<bool> {
+    let creds = crate::tracker::wait_credentials(profile, tracker, repo, &Cli::gh()).await?;
+    let seen = crate::plan::waits::read_issue(&GhApi::new(creds), repo, number)
+        .await
+        .with_context(|| format!("reading whether {repo}#{number} is a pull request"))?;
+    Ok(seen.is_some_and(|seen| seen.pull_request))
 }
 
 /// Issue `number` of `repo`.

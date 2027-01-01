@@ -611,7 +611,10 @@ waits for nothing, and **Run after it** replaces that line with the wait. A plan
 waits for overlapping work starts at once with **Start without waiting** on its card; an
 urgent plan's card says, in the line under its title, what it waits for and why, with that
 button. The conventions' own `wait: off` is different: it turns the overlap waits off for
-every plan of the repository.
+every plan of the repository. The plans [Fix main first](fix-main-first.md) starts never wait for
+overlapping work: they get `wait: off` from the boss, or, when they wait for something else, such
+as a release's issue, start once that is over
+([what the plan doesn't wait for](fix-main-first.md#what-the-plan-doesnt-wait-for)).
 
 ### A plan that takes over pull requests
 

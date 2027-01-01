@@ -23,7 +23,9 @@
 // those of one of its attempts with their steps, `state.annotations[job]` GitHub's annotations
 // on a job's check run (none: 404), and `state.logs[job]` the log
 // `gh run view --job` gives of a job's failed steps (none: it fails). `state.pulls[number]` is
-// the commit pull request `number` merged as (none: it is open).
+// the commit pull request `number` merged as (none: it is open). `state.open_pulls` are the
+// numbers a plan's wait finds to be open pull requests; GitHub refuses the next
+// `state.wait_fails` reads of such a number.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -95,6 +97,20 @@ if (args[1] === "graphql") {
     data = { repository: { pullRequest: commit
       ? { state: "MERGED", closedAt: null, mergeCommit: { oid: commit } }
       : { state: "OPEN", closedAt: null, mergeCommit: null } } };
+  } else if (name === "WaitIssue") {
+    if (state.wait_fails > 0) {
+      state.wait_fails -= 1;
+      fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+      console.log(JSON.stringify({
+        data: { repository: null },
+        errors: [{ type: "FORBIDDEN", message: "Resource not accessible" }],
+      }));
+      process.exit(0);
+    }
+    const issue = state.issues.find((i) => i.number === variables.number);
+    data = { repository: { issueOrPullRequest: (state.open_pulls ?? []).includes(variables.number)
+      ? { __typename: "PullRequest", title: "Other work", state: "OPEN", merged: false }
+      : issue ? { __typename: "Issue", ...node(issue) } : null } };
   } else if (query.trim().startsWith("mutation")) {
     data = {};
     for (const [, alias, field] of query.matchAll(/(m[0-9]+): (\w+)\(input: \$m[0-9]+\)/g)) {

@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-REFUSED-READS",
+      "area": "fix main first",
+      "claim": "Issue #4938: When GitHub refuses to say whether what a drafted plan of Fix main first waits for is a pull request, an approved revert's too, the feed says why once and the boss tries again 30 minutes later: no look in between has the plan drafted again.",
+      "tests": [
+        "fix_main::a_fix_is_not_drafted_at_every_look_while_github_refuses_what_it_waits_for",
+        "fix_main::a_revert_is_not_drafted_at_every_look_while_github_refuses_what_it_waits_for"
+      ]
+    }
+  ]
+}

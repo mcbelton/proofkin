@@ -13,7 +13,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use super::{Intake, Members, PlanRef, Priority, Profile, RETRY_MS, Verdict, now_ms};
+use super::{Intake, Members, NO_WAITS, PlanRef, Priority, Profile, RETRY_MS, Verdict, now_ms};
 use crate::audit::FixMainEvent;
 use crate::plan::{Plan, StepState};
 use crate::pulls::retry::{self, PullRef};
@@ -560,9 +560,10 @@ impl Intake<'_> {
     /// Drafts and starts the urgent plan that reverts pull request `pull`, which broke main as
     /// open issue `number` of `repo` says, as its owner approved, while this agent still holds
     /// the issue (see [`Intake::still_holds`]) and it still asks for a plan (see
-    /// [`Intake::gone`]), each read again right before the start: a draft or start that fails is
-    /// said once, and tried again [`RETRY_MS`] later, but a failed read of the issue or of who
-    /// holds it fails the look, and the next one tries again.
+    /// [`Intake::gone`]), each read again right before the start: a draft, a read of what it waits
+    /// for (see [`Intake::unheld`]) or a start that fails is said once, and tried again
+    /// [`RETRY_MS`] later, but a failed read of the issue or of who holds it fails the look, and
+    /// the next one tries again.
     async fn start_revert(&mut self, repo: &str, number: u64, pull: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -584,17 +585,24 @@ impl Intake<'_> {
              #{pull} on main (`git revert -m 1` of its merge commit, or `git revert` of its \
              squashed commit), run the failing tests the issue names, and open a pull request. \
              Put issue={issue} on that step, so its pull request's Closes names {issue}. Change \
-             nothing else."
+             nothing else. {NO_WAITS}"
         );
         let ask = crate::plan_draft::Ask {
             goal: Some(goal),
             issue: Some(crate::plan_draft::Subject::Issue(issue.clone())),
             ..crate::plan_draft::Ask::default()
         };
-        let text = match self.boss.draft(ask).await {
+        let (text, left_out) = match self.boss.draft(ask).await {
             Ok(text) => {
-                let text = self.placed(repo, number, text);
-                crate::plan::with_priority(&text, Priority::Urgent)
+                let (text, left_out) = match self.unheld(repo, &text).await {
+                    Ok(unheld) => unheld,
+                    Err(e) => {
+                        return self.failed(repo, number, "read what its plan waits for", &e);
+                    }
+                };
+                let text = self.placed(repo, number, text, &left_out);
+                let text = crate::plan::with_priority(&text, Priority::Urgent);
+                (text, left_out)
             }
             Err(e) => return self.failed(repo, number, "draft the revert's plan", &e),
         };
@@ -648,7 +656,7 @@ impl Intake<'_> {
                 number,
                 &format!(
                     "The owner approved reverting #{pull}: the boss started plan {plan} (run {}) \
-                     to revert it. Its pull request closes this issue.",
+                     to revert it. Its pull request closes this issue.{left_out}",
                     started.run
                 ),
             )

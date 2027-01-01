@@ -507,6 +507,32 @@ impl Placement {
     }
 }
 
+#[cfg(test)]
+impl Placement {
+    /// Issue `number` of work repository `slug` on github.com, with no tracker linked: its plan
+    /// isn't tracked, and still names it on a step (see [`Placement::unnamed`]).
+    pub(super) fn of_work(slug: &str, number: u64) -> Self {
+        let repo = RepoRef {
+            host: "github.com".into(),
+            slug: slug.into(),
+        };
+        Self {
+            issue: ResolvedIssue { repo, number },
+            reference: NamedIssue::Qualified {
+                repo: slug.into(),
+                number,
+            },
+            private: false,
+            work: true,
+            allowed: Vec::new(),
+            tracked: Err("no tracker is linked".into()),
+            default: None,
+            main: None,
+            own_host: "github.com".into(),
+        }
+    }
+}
+
 /// The open issues the drafter of `request` is told (see [`Placement::open_issues`]).
 pub(super) fn open_issues(request: &Request) -> Vec<OpenIssue> {
     match &request.placed {
