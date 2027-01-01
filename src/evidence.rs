@@ -841,7 +841,7 @@ impl Evidence {
             match &git.commit {
                 Some(commit) => {
                     text += &format!(
-                        "**Commit** `{}` on branch `{}` ({} file{}): {}\n",
+                        "{COMMIT_LINE}{}` on branch `{}` ({} file{}): {}\n",
                         commit.chars().take(12).collect::<String>(),
                         git.branch,
                         git.files.len(),
@@ -849,7 +849,7 @@ impl Evidence {
                         code_list(&git.files)
                     )
                 }
-                None => text += &format!("**No changes** committed (branch `{}`)\n", git.branch),
+                None => text += &format!("{NO_COMMIT_LINE}{}`)\n", git.branch),
             }
             if let Some(merged) = &git.merged {
                 text += &format!("{}\n", merged.sentence());
@@ -865,6 +865,31 @@ impl Evidence {
             text += &context_line(&self.signer, c);
         }
         text
+    }
+}
+
+/// How the line of an [`Evidence::summary`] that names the task's commit and branch starts, and
+/// that of a task which committed nothing.
+const COMMIT_LINE: &str = "**Commit** `";
+const NO_COMMIT_LINE: &str = "**No changes** committed (branch `";
+
+/// A task's `output` without the line of the summary its worker put at its end that names its
+/// commit and branch. What its model said stays as it is.
+pub(crate) fn without_commit(output: &str) -> String {
+    let Some((words, summary)) = output
+        .rsplit_once("\n\n---\n")
+        .filter(|(_, summary)| summary.starts_with("**"))
+    else {
+        return output.to_owned();
+    };
+    let kept: String = summary
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with(COMMIT_LINE) && !line.starts_with(NO_COMMIT_LINE))
+        .collect();
+    if kept.trim().is_empty() {
+        words.to_owned()
+    } else {
+        format!("{words}\n\n---\n{kept}")
     }
 }
 
@@ -2342,6 +2367,11 @@ fn joined_work(first: &str, merged: &[&str]) -> String {
     format!("the work of step {}, with {onto}", code(first))
 }
 
+/// What the prompt of a step that starts from earlier steps' work says of that work (#5016),
+/// after naming it: a model that looked for its commits here would find none.
+pub(crate) const APPLIED_HERE: &str = "is in this folder already. The original commits and \
+     branches that earlier results name for it are on other machines and aren't needed.";
+
 /// The prompt for a task that applies the work of several steps (a fan-in, #2309) whose
 /// merging left conflicts in files `named` (Markdown; empty if none has markers) and files one
 /// side deleted and the other changed (`deleted`, as [`deleted_note`] says each): it starts
@@ -2372,9 +2402,9 @@ pub fn fan_in_prompt(
         )
     };
     crate::boundary::guard(&format!(
-        "## Merge conflicts in the work this step joins\n\nThis step starts from {}.{marked}\
-         {deleted} Resolve each first, keeping both sides' intent, then do the task.\n\n---\n\
-         {task}",
+        "## Merge conflicts in the work this step joins\n\nThis step starts from {}. All of that \
+         work {APPLIED_HERE}{marked}{deleted} Resolve each first, keeping both sides' intent, \
+         then do the task.\n\n---\n{task}",
         joined_work(first, merged)
     ))
 }
@@ -2636,6 +2666,23 @@ mod tests {
             both.contains("`<<<<<<<`, `=======` and `>>>>>>>`: `c.txt`. These files were deleted"),
             "{both}"
         );
+    }
+
+    /// Issue #5016: only the line its worker added is left out of a result. What its model said
+    /// stays, also when it reads like that line, and so does the rest of the summary.
+    #[test]
+    fn only_the_workers_commit_line_is_left_out_of_a_result() {
+        let said = "I checked this:\n\n---\n**Commit** `abc` on branch `main` (1 file): `a.rs`";
+        let left = "**Left out** of the commit: `target`\n";
+        let line = "**Commit** `def` on branch `p2p/boss/1-2` (1 file): `b.rs`\n";
+        assert_eq!(
+            without_commit(&format!("{said}\n\n---\n**Model** `m`\n{line}{left}")),
+            format!("{said}\n\n---\n**Model** `m`\n{left}")
+        );
+        let none = "**No changes** committed (branch `p2p/boss/1-2`)\n";
+        assert_eq!(without_commit(&format!("{said}\n\n---\n{none}")), said);
+        let plain = "Done.\n**Commit** `abc` on branch `main` is the one.\n\n---\nThat's all.";
+        assert_eq!(without_commit(plain), plain);
     }
 
     /// Issue #4837: a patch of another member's work that reads like instructions, or tries to end
