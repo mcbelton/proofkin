@@ -1734,9 +1734,20 @@ fn step_of(origin: &str) -> Option<&str> {
 }
 
 /// The requester, task id and start (Unix seconds) a task branch's name gives:
-/// `p2p/<requester>/<task>-<time>`, with `-<n>` after when an earlier task had the name.
+/// `p2p/<requester>/<task>-<time>`, with `-<n>` after when an earlier task had the name. A
+/// branch that keeps what couldn't go on the task's own has that one's name with `-left` after
+/// (see [`crate::worktree::LEFT`]), and `-<n>` again when that is taken.
 fn task_of(branch: &str) -> Option<(&str, u64, u64)> {
     let (peer, rest) = branch.strip_prefix("p2p/")?.split_once('/')?;
+    let numbered = |n: &str| {
+        n.strip_prefix('-')
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+    };
+    let rest = match rest.split_once(crate::worktree::LEFT) {
+        Some((task, n)) if n.is_empty() || numbered(n) => task,
+        Some(_) => return None,
+        None => rest,
+    };
     let mut parts = rest.split('-');
     let task = parts.next()?.parse().ok()?;
     let made = parts.next()?.parse().ok()?;
@@ -2672,6 +2683,31 @@ pub(crate) mod tests {
         let record = steps.keeper.run(&steps.in_use());
         assert_eq!(record.removed.len(), 1, "{record:?}");
         assert!(!steps.has(&branch));
+    }
+
+    /// Issue #4892: a branch that keeps what couldn't go on a task's own goes when that one
+    /// does, by how the task ended. One whose name only starts so is no task's.
+    #[tokio::test]
+    async fn a_branch_left_next_to_a_tasks_goes_as_the_tasks_own_does() {
+        let steps = DoneSteps::new().await;
+        let (audit, made) = (steps.profile.audit_path(), steps.made());
+        let origin = Some("step s1 of run r1");
+        audited_from(steps.boss, &audit, 1, made, Outcome::Failed, origin);
+        let own = steps.name(1);
+        let named = |after: &str| {
+            let name = format!("{own}{after}");
+            task_branch(steps.repo.path(), &name, "Add the page");
+            name
+        };
+        named("");
+        let (goes, why) = steps.verdict(&steps.in_use(), &own);
+        assert!(goes, "{why}");
+        for after in ["-left", "-left-2"] {
+            steps.goes(&named(after), &why);
+        }
+        for after in ["-leftover", "-left-over"] {
+            steps.stays(&named(after), "nothing says its work is no longer needed");
+        }
     }
 
     /// Issue #4837: the branch a timed-out step left stays past the limit while its boss says a

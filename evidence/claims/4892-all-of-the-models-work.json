@@ -1,0 +1,39 @@
+{
+  "claims": [
+    {
+      "id": "MOVED-BASE-BRANCH-4892",
+      "area": "worktree",
+      "claim": "Bringing a finished task's work up to date with the repository's latest commit moves only the task's own branch (#4892), also when its model left HEAD on another branch, renamed the task's branch or made it a symbolic ref to another one.",
+      "tests": [
+        "lib::worktree::a_moved_base_moves_no_branch_but_the_tasks"
+      ]
+    },
+    {
+      "id": "CANCELLED-JOB-4892",
+      "area": "worktree",
+      "claim": "A worktree whose task is cancelled while a blocking job works in it waits for that job before it commits the unfinished work and is removed (#4892).",
+      "tests": [
+        "lib::worktree::a_worktree_waits_for_a_cancelled_tasks_job_before_it_goes"
+      ]
+    },
+    {
+      "id": "WORK-THE-FILES-LACK-4892",
+      "area": "worktree",
+      "claim": "A finished or cancelled task's one commit also has the model's work its files lacked (#4892): commits on the task's branch the model switched away from, commits a stopped rebase has yet to replay, and changes git put aside before a merge or rebase (autostash). They can be merged into the files before the task's checks run. What conflicts keeps conflict markers, and changes put aside that conflict are in the repository's stash list too.",
+      "tests": [
+        "lib::worktree::commits_the_model_switched_away_from_are_kept",
+        "lib::worktree::commits_a_stopped_rebase_has_yet_to_replay_are_kept",
+        "lib::worktree::changes_put_aside_by_a_merge_or_rebase_under_way_are_kept",
+        "lib::worktree::recovered_work_is_in_the_files_the_checks_see"
+      ]
+    },
+    {
+      "id": "SYMBOLIC-TASK-BRANCH-4892",
+      "area": "worktree",
+      "claim": "When a task's model made the task's branch a symbolic ref to another branch, the finished or cancelled task's commit is on the task's own branch, made a direct ref again at the task's base, and the other branch doesn't move (#4892).",
+      "tests": [
+        "lib::worktree::a_tasks_branch_made_a_symbolic_ref_moves_no_other"
+      ]
+    }
+  ]
+}

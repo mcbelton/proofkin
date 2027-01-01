@@ -1,0 +1,17 @@
+{
+  "claims": [
+    {
+      "id": "APPLIED-WORK-PROMPT-5016",
+      "area": "plans",
+      "claim": "The prompt of a step that starts from earlier steps' work (apply=, issue #5016), one step's or a join's with or without conflicts, says that the work is in its folder already and that the original commits and branches are on other machines and aren't needed. The results it shows leave out the worker's line on the commit and branch of each step whose work is there, applied itself or built on by applied work in the version it has now, and keep the rest. A result whose work isn't applied, or was done again since the applied work was built on it, keeps its commit and branch.",
+      "tests": [
+        "lib::plan::prompts::a_joins_prompt_says_its_work_is_here_and_names_no_commit_or_branch_of_it",
+        "lib::plan::prompts::a_step_that_applies_ones_work_is_told_it_is_here_and_names_no_commit_or_branch_of_it",
+        "lib::plan::prompts::only_results_whose_work_isnt_applied_keep_their_commit_and_branch",
+                "lib::plan::prompts::a_result_done_again_since_applied_work_was_built_on_it_keeps_its_commit_and_branch",
+        "lib::evidence::only_the_workers_commit_line_is_left_out_of_a_result",
+        "agents::a_conflict_between_the_work_a_fan_in_applies_is_left_for_its_model"
+      ]
+    }
+  ]
+}

@@ -21,6 +21,24 @@ const HOME_REFUSAL: &str = "shell commands may not reference the home folder: na
 pub(super) const URL_REFUSAL: &str =
     "shell commands may not access URLs: the network is off for tasks";
 
+/// What a Copilot model whose shell runs in the sandbox is told of the text that the runtime adds
+/// to a failed command's output ([`super::sandbox_notice`]), and, if its session has `run_check`,
+/// where a test that the sandbox does block runs.
+pub(super) fn sandbox_notice_note(run_check: bool) -> String {
+    let text = super::sandbox_notice::FIRST_WORDS;
+    let tests = if run_check {
+        " A test that needs a socket runs with `run_check`."
+    } else {
+        ""
+    };
+    format!(
+        "When a command fails, the Copilot runtime may add a text that starts with \"{text}\". It \
+         adds it to commands that failed for other reasons too, so read the command's own error \
+         first. Without a network, socket or access denied error, the sandbox wasn't it: go on as \
+         with any failed command.{tests}"
+    )
+}
+
 /// Directory names whose contents are credentials or agent state. Proofkin's own profile folder
 /// isn't one of them: a repository's [`REPOSITORY_DIR`] has its name, so the profile is refused
 /// by its own paths instead ([`profile_folders`]).

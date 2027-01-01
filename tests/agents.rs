@@ -8674,7 +8674,8 @@ async fn a_conflict_between_the_work_a_fan_in_applies_is_left_for_its_model() {
     let plan = Plan::parse(
         "a @worker:app put alpha in README.md\n\
          b @worker:app put beta in README.md\n\
-         join after a,b @worker:app apply=a,b show README.md",
+         join after a,b @worker:app apply=a,b show README.md\n\
+         look after a,b @worker:app apply=a say what you were told",
     )
     .unwrap();
     let states = timeout(
@@ -8688,12 +8689,27 @@ async fn a_conflict_between_the_work_a_fan_in_applies_is_left_for_its_model() {
     assert!(
         output.contains(
             "## Merge conflicts in the work this step joins\n\nThis step starts from the work of \
-             step `a`, with the work of step `b` merged onto it. These files have conflicts, \
-             marked `<<<<<<<`, `=======` and `>>>>>>>`: `README.md`. Resolve each first, keeping \
-             both sides' intent, then do the task.\n\n---\n"
+             step `a`, with the work of step `b` merged onto it. All of that work is in this \
+             folder already. The original commits and branches that earlier results name for it \
+             are on other machines and aren't needed. These files have conflicts, marked \
+             `<<<<<<<`, `=======` and `>>>>>>>`: `README.md`. Resolve each first, keeping both \
+             sides' intent, then do the task.\n\n---\n"
         ),
         "{output}"
     );
+    // Issue #5016: a step that applies only `a` is told that work is here, without its branch;
+    // the result of `b`, whose work isn't here, names its branch. Both results keep theirs.
+    let (told, _) = done_work(&states, "look");
+    assert!(
+        told.contains("\nThe work of step `a` is in this folder already."),
+        "{told}"
+    );
+    for (step, named) in [("a", false), ("b", true)] {
+        let (result, branch) = done_work(&states, step);
+        let branch = format!("on branch `{branch}`");
+        assert!(result.contains(&branch), "{step}: {result}");
+        assert_eq!(told.contains(&branch), named, "{step}: {told}");
+    }
     assert!(
         output.contains("\nREADME.md says: alpha\nbeta\n"),
         "{output}"

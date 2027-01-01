@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "FINISHED-WORK-BRANCH-4892",
+      "area": "worktree",
+      "claim": "A finished task's work is committed on the task's own branch when its model left HEAD on another branch, on the task's branch renamed, or detached (#4892): what is in the worktree, committed by the model or not, is one commit on the task's base. Every other branch stays at the commit it was on when the model ended.",
+      "tests": [
+        "lib::worktree::finished_work_goes_on_the_tasks_branch_and_moves_no_other"
+      ]
+    },
+    {
+      "id": "CHECKOUT-WITHOUT-A-BRANCH-4892",
+      "area": "worktree",
+      "claim": "A checkout made on no branch, as the one a repository skill's pull request is committed in, commits with HEAD detached (#4892): it makes no branch in the owner's repository and moves none, also not one with the checkout's name or one HEAD was switched to.",
+      "tests": [
+        "lib::worktree::a_checkout_without_a_branch_commits_on_none"
+      ]
+    },
+    {
+      "id": "WORK-DURING-A-MERGE-4892",
+      "area": "worktree",
+      "claim": "A task that finishes or is cancelled while a merge, a cherry-pick or a rebase of its model's is under way keeps the files in its worktree, in one commit on the task's own branch that isn't a merge (#4892): also when it stopped on a conflict, whose markers are kept, and with files the model hadn't committed. The operation is ended with the --quit form of its command, never --abort, and no other branch moves.",
+      "tests": [
+        "lib::worktree::a_finished_task_with_a_merge_cherry_pick_or_rebase_under_way_commits_its_files",
+        "lib::worktree::a_cancelled_task_keeps_its_files_from_a_merge_cherry_pick_or_rebase_under_way",
+        "lib::worktree::a_cancelled_task_keeps_its_files_from_a_merge_without_conflicts"
+      ]
+    }
+  ]
+}
