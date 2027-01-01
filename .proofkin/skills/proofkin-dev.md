@@ -28,9 +28,10 @@ includes with `include_str!`. Integration tests are in `tests/*.rs`, unit tests 
   `cargo test --locked --test agents <test>` for one in `tests/agents.rs`), never the whole
   suite: it takes 10 to 15 minutes, and the pull request's CI runs it.
 - After your last edit to `ui/` or `tests/*.cjs`, also in a review round or a CI fix, run
-  `node scripts/page-tests.mjs` and fix what fails: about a minute, without a build. It finds a
-  test elsewhere that expects the page as it was. It can't run those that get arguments from
-  `tests/ui.rs`: run the ones of the area you changed by name.
+  `node scripts/page-tests.mjs` and fix what fails: about two minutes, without a build. It finds
+  a test elsewhere that expects the page as it was. It can't run those that get arguments from
+  `tests/ui.rs`: run the ones of the area you changed by name. A new test that needs more than
+  node goes in the script's `NEEDS_MORE`.
 - Don't put a script or a file's text inside a shell command (no `@' ... '@ | python -`, no
   heredoc): the check of your commands reads it as paths and refuses it, with the calls sent
   beside it (#4822). Edit files with the edit tool. For a script, create

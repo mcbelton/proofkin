@@ -17,7 +17,7 @@ shared: README.md, CHANGELOG.md, docs/**, tests/settings.test.cjs
 - Implementation steps run only the tests they add or change, by name, never the whole suite. A
   step that changes `ui/` or `tests/*.cjs` also runs `node scripts/page-tests.mjs` once after its
   last edit, as does the review step: every test of the page that needs nothing but node, in
-  about a minute, without a build.
+  about two minutes, without a build.
 - New tests go in a file of their own area, not in `tests/ui.rs`, `tests/pull_reviews.rs` or
   `tests/agents.rs`, where almost every pull request meets another: a module's own tests beside
   it, a page test in its `tests/*.test.cjs`. Only the few lines that run such a file go there.
