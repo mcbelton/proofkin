@@ -4,7 +4,8 @@
 //!
 //! - Windows: on a Dev Drive, which Defender scans in performance mode, after each write. It
 //!   makes one, a dynamic VHDX formatted as a Dev Drive, with a scheduled task that does nothing
-//!   but mount it at start-up, asking for elevation once for both. The worktrees and clones move
+//!   but mount it ([`mount_task`]), asking for elevation once for both, and repairs the task an
+//!   earlier release made. The worktrees and clones move
 //!   there by the profile's work folder (see [`crate::work_dir`]), and the toolchains' caches
 //!   by their variables (CARGO_HOME, RUSTUP_HOME…) for the owner's account: no junction.
 //! - WSL: onto the distribution's own file system, by the profile's work folder.
@@ -44,12 +45,17 @@ use crate::work_folders::{
 use crate::worktree::{NumberedWorktree, numbered_worktrees};
 
 pub mod copy;
+pub(crate) mod missing;
+mod mount_task;
 mod system;
 
 pub use copy::Pace;
+pub use missing::{MissingDrive, missing_drive};
+pub(crate) use mount_task::finding;
 pub use system::SystemMachine;
 
 use copy::{BUSY_PERCENT, Copied, Event};
+use mount_task::{MOUNT_VERSION, mounted, problems, there, try_task};
 
 /// The Dev Drive's largest size the setup offers, in GB, and the least Windows makes.
 const DEFAULT_SIZE_GB: u64 = 100;
@@ -57,10 +63,8 @@ const MIN_SIZE_GB: u64 = 50;
 const GIB: u64 = 1 << 30;
 /// The Dev Drive's volume label.
 const LABEL: &str = "Proofkin";
-/// The scheduled task that mounts it when Windows starts.
+/// The scheduled task that mounts it.
 const MOUNT_TASK: &str = r"Proofkin\Mount work drive";
-/// The longest command `schtasks /TR` takes.
-const TASK_COMMAND_MAX: usize = 261;
 /// The work folder on the Dev Drive, and in WSL in the home folder.
 const WORK_FOLDER: &str = "proofkin";
 const WSL_FOLDER: &str = "proofkin-work";
@@ -164,6 +168,15 @@ pub enum Elevated {
         vhdx: PathBuf,
         letter: char,
     },
+    /// Makes the drive's scheduled task, in place of one there already, from the definition the
+    /// elevated process itself builds (see [`mount_task::definition`]).
+    MakeTask(Drive),
+    /// Runs that task once as SYSTEM and waits for what it came to (see [`try_task`]): with
+    /// `detach`, with the drive detached first, unless something uses it.
+    TryTask {
+        drive: Drive,
+        detach: bool,
+    },
     Run(OsCommand),
 }
 
@@ -193,6 +206,29 @@ impl Elevated {
                  yet",
                 vhdx.display()
             )],
+            Self::MakeTask(drive) => {
+                let mut lines = vec![format!(
+                    "make the scheduled task {}, which SYSTEM runs in Windows PowerShell when \
+                     Windows starts and when someone signs in, also on battery, reading:",
+                    drive.task
+                )];
+                lines.extend(
+                    mount_task::script_lines(drive)
+                        .into_iter()
+                        .map(|line| format!("  {line}")),
+                );
+                lines
+            }
+            Self::TryTask { drive, detach } => vec![format!(
+                "run the task {} once as SYSTEM{}, and check that {}: is a partition of {}",
+                drive.task,
+                match detach {
+                    true => ", with the drive detached first unless something uses it",
+                    false => "",
+                },
+                drive.letter,
+                drive.vhdx.display()
+            )],
             Self::Run(command) => command.lines(),
         }
     }
@@ -205,18 +241,27 @@ impl Elevated {
             Self::Diskpart { script, .. } => {
                 Some(OsCommand::new("diskpart", &["/s"]).reading(script))
             }
-            Self::CheckDrive { vhdx, letter } => Some(OsCommand::new(
-                "powershell",
-                &[
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &check_drive_script(vhdx, *letter),
-                ],
-            )),
+            Self::CheckDrive { vhdx, letter } => {
+                Some(powershell(&check_drive_script(vhdx, *letter)))
+            }
+            Self::MakeTask(drive) => Some(
+                OsCommand::new("schtasks", &["/Create", "/TN", &drive.task, "/XML", "/F"])
+                    .reading(&mount_task::script_lines(drive).join("\n")),
+            ),
+            Self::TryTask { drive, .. } => {
+                Some(OsCommand::new("schtasks", &["/Run", "/TN", &drive.task]))
+            }
             Self::Run(command) => Some(command.clone()),
         }
     }
+}
+
+/// Windows' own PowerShell, running `script`.
+fn powershell(script: &str) -> OsCommand {
+    OsCommand::new(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+    )
 }
 
 /// The PowerShell that fails, saying why, unless drive `letter` is a partition of the disk
@@ -227,7 +272,7 @@ fn check_drive_script(vhdx: &Path, letter: char) -> String {
          $image = Get-DiskImage -ImagePath {}; \
          $part = Get-Partition -DriveLetter {letter} -ErrorAction SilentlyContinue; \
          if (-not $image.Attached -or $null -eq $part -or $part.DiskNumber -ne $image.Number) \
-         {{ throw '{letter}: is not a partition of the disk image diskpart attached' }}",
+         {{ throw '{letter}: is not a partition of the disk image' }}",
         single_quoted(&vhdx.to_string_lossy())
     )
 }
@@ -248,9 +293,6 @@ pub trait Machine {
     fn drive_root(&self, letter: char) -> PathBuf;
     /// The free bytes on the volume that holds `path`, or the nearest folder above it.
     fn free_space(&self, path: &Path) -> Option<u64>;
-    /// The Windows folder, as Windows itself says rather than the environment, which the
-    /// account may change: where the start-up task's PowerShell is (Windows).
-    fn windows_folder(&self) -> Option<PathBuf>;
     /// The account's own PATH (Windows), as the registry keeps it: none when the account has
     /// none; why not, when it can't be read, or isn't text.
     fn account_path(&self) -> Result<Option<AccountPath>, String>;
@@ -355,12 +397,18 @@ struct Record {
 
 /// A Dev Drive the setup makes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Drive {
+pub struct Drive {
     vhdx: PathBuf,
     size_gb: u64,
     letter: char,
-    /// The scheduled task that mounts it at start-up.
+    /// The scheduled task that mounts it.
     task: String,
+    /// The task's [`MOUNT_VERSION`] when the setup made it: 0 for an earlier release's.
+    #[serde(default)]
+    task_version: u32,
+    /// The setup tried the task, and it couldn't mount the drive.
+    #[serde(default)]
+    task_failed: bool,
 }
 
 /// A toolchain cache the setup moves, by its variable.
@@ -417,7 +465,8 @@ struct Step {
 }
 
 enum Action {
-    /// Makes a Dev Drive and its start-up task, elevated once, and records it.
+    /// Makes a Dev Drive and its start-up task, or only the task again, elevated once, tries
+    /// the task, and records it.
     MakeDrive {
         batch: Vec<Elevated>,
         record: Record,
@@ -849,9 +898,8 @@ fn path_change(machine: &dyn Machine, moving: &PathMove) -> Result<AccountPath> 
     })
 }
 
-/// The elevated steps that make `drive` and the task that mounts it at start-up: on Windows
-/// at `system_root`.
-fn drive_batch(drive: &Drive, system_root: &Path) -> Result<Vec<Elevated>> {
+/// The elevated steps that make `drive` and the task that mounts it, and try the task.
+fn drive_batch(drive: &Drive) -> Result<Vec<Elevated>> {
     let vhdx = drive.vhdx.to_string_lossy();
     let letter = drive.letter;
     let script = format!(
@@ -864,28 +912,12 @@ fn drive_batch(drive: &Drive, system_root: &Path) -> Result<Vec<Elevated>> {
          exit\r\n",
         drive.size_gb * 1024
     );
-    let powershell = under(
-        Os::Windows,
-        system_root,
-        &["System32", "WindowsPowerShell", "v1.0", "powershell.exe"],
-    );
-    let mount = format!(
-        "{} -NoProfile -NonInteractive -Command Mount-DiskImage -ImagePath {}",
-        powershell.display(),
-        single_quoted(&vhdx)
-    );
-    ensure!(
-        mount.len() <= TASK_COMMAND_MAX,
-        "the start-up task's command would be longer than Windows takes ({} characters, at most \
-         {TASK_COMMAND_MAX}): pick a shorter place for the Dev Drive's file",
-        mount.len()
-    );
-    let folder =
-        parent_of(Os::Windows, &drive.vhdx).context("the Dev Drive's file has no folder")?;
     let volume = format!("{letter}:");
-    Ok(vec![
-        Elevated::MakeFolder(folder.clone()),
-        Elevated::Diskpart { folder, script },
+    let make = [
+        Elevated::Diskpart {
+            folder: file_folder(drive)?,
+            script,
+        },
         Elevated::CheckDrive {
             vhdx: drive.vhdx.clone(),
             letter,
@@ -898,24 +930,29 @@ fn drive_batch(drive: &Drive, system_root: &Path) -> Result<Vec<Elevated>> {
             .reading("Y\r\n"),
         ),
         Elevated::Run(OsCommand::new("fsutil", &["devdrv", "trust", &volume])),
-        Elevated::Run(OsCommand::new(
-            "schtasks",
-            &[
-                "/Create",
-                "/TN",
-                &drive.task,
-                "/SC",
-                "ONSTART",
-                "/RU",
-                "SYSTEM",
-                "/RL",
-                "HIGHEST",
-                "/F",
-                "/TR",
-                &mount,
-            ],
-        )),
+    ];
+    let mut batch = task_batch(drive, true)?;
+    batch.splice(1..1, make);
+    Ok(batch)
+}
+
+/// The elevated steps that make the task that mounts `drive` and try it, with the drive
+/// detached first if `detach`: the folder of its file is made, or checked to be the
+/// administrators', as SYSTEM mounts what is in it.
+fn task_batch(drive: &Drive, detach: bool) -> Result<Vec<Elevated>> {
+    Ok(vec![
+        Elevated::MakeFolder(file_folder(drive)?),
+        Elevated::MakeTask(drive.clone()),
+        Elevated::TryTask {
+            drive: drive.clone(),
+            detach,
+        },
     ])
+}
+
+/// The folder that holds `drive`'s file.
+fn file_folder(drive: &Drive) -> Result<PathBuf> {
+    parent_of(Os::Windows, &drive.vhdx).context("the Dev Drive's file has no folder")
 }
 
 /// `text` as a PowerShell string in single quotes: each character PowerShell ends such a string
@@ -938,7 +975,7 @@ fn single_quoted(text: &str) -> String {
 /// start-up task would read as a variable.
 const VHDX_REFUSED: &[char] = &['"', '<', '>', '|', '?', '*', '%'];
 
-/// What `path`, the Dev Drive's file or the Windows folder, has that its place in diskpart's
+/// What `path`, the Dev Drive's file, has that its place in diskpart's
 /// script and the start-up task's command can't take, if anything: a control character (such as
 /// a line break, which would start a command of diskpart's own), a character of
 /// [`VHDX_REFUSED`], or a name that isn't Unicode.
@@ -975,70 +1012,25 @@ fn decode_batch(text: &str) -> Result<Vec<Elevated>> {
     serde_json::from_slice(&bytes).context("the elevated steps aren't readable")
 }
 
-/// The Dev Drive a batch of [`drive_batch`]'s makes, and the Windows folder its start-up task's
-/// PowerShell is in, as its diskpart script and its task's command name them.
-fn batch_drive(batch: &[Elevated]) -> Option<(Drive, PathBuf)> {
-    let [
-        _,
-        Elevated::Diskpart { script, .. },
-        ..,
-        Elevated::Run(task),
-    ] = batch
-    else {
-        return None;
-    };
-    let first = script
-        .lines()
-        .next()?
-        .strip_prefix("create vdisk file=\"")?;
-    let (vhdx, rest) = first.split_once("\" maximum=")?;
-    let megabytes: u64 = rest.strip_suffix(" type=expandable")?.parse().ok()?;
-    let letter = script
-        .lines()
-        .find_map(|line| line.strip_prefix("assign letter="))?;
-    let mut letters = letter.chars();
-    let (Some(letter), None) = (letters.next(), letters.next()) else {
-        return None;
-    };
-    let (root, _) = task
-        .args
-        .last()?
-        .split_once(r"\System32\WindowsPowerShell\v1.0\powershell.exe ")?;
-    let drive = Drive {
-        vhdx: PathBuf::from(vhdx),
-        size_gb: megabytes / 1024,
-        letter,
-        task: MOUNT_TASK.to_owned(),
-    };
-    Some((drive, PathBuf::from(root)))
-}
-
 /// Refuses a batch that isn't exactly the steps [`drive_batch`] builds for a Dev Drive the
-/// setup may make, with its start-up task's PowerShell in `windows`, the Windows folder as
-/// Windows itself says (not the environment, which the account may change): the elevated
-/// process makes, formats and trusts that drive and the task that only mounts it, and runs
-/// nothing else, nothing that changes antivirus settings least of all.
-fn check_batch(batch: &[Elevated], windows: &Path) -> Result<()> {
+/// setup may make, or [`task_batch`] for its task: the elevated process makes, formats and
+/// trusts that drive, makes the task that only mounts it and tries it, and runs nothing else,
+/// nothing that changes antivirus settings least of all.
+fn check_batch(batch: &[Elevated]) -> Result<()> {
     const ONLY: &str = "the elevated process runs only the steps that make the setup's Dev Drive \
         and its start-up task, as the setup builds them";
-    let (drive, root) = batch_drive(batch).with_context(|| format!("{ONLY}: these aren't"))?;
-    for path in [&drive.vhdx, &root] {
-        if let Some(refused) = refused_in_path(path) {
-            bail!("{ONLY}: {} has {refused} in it", path.display());
-        }
+    let Some(Elevated::TryTask { drive, detach }) = batch.last() else {
+        bail!("{ONLY}: these aren't");
+    };
+    if let Some(refused) = refused_in_path(&drive.vhdx) {
+        bail!("{ONLY}: {} has {refused} in it", drive.vhdx.display());
     }
-    let system = root.to_string_lossy().to_lowercase() == windows.to_string_lossy().to_lowercase();
-    ensure!(
-        system,
-        "{ONLY}: the start-up task's PowerShell must be in the Windows folder, {}, not in {}",
-        windows.display(),
-        root.display()
-    );
-    let made = vhdx_file(&drive.vhdx)
+    let ours = vhdx_file(&drive.vhdx)
         && ('D'..='Z').contains(&drive.letter)
-        && drive.size_gb >= MIN_SIZE_GB
-        && drive_batch(&drive, &root)? == batch;
-    ensure!(made, "{ONLY}: these aren't");
+        && drive.task == MOUNT_TASK
+        && (batch == task_batch(drive, *detach)?
+            || drive.size_gb >= MIN_SIZE_GB && batch == drive_batch(drive)?);
+    ensure!(ours, "{ONLY}: these aren't");
     Ok(())
 }
 
@@ -1057,26 +1049,26 @@ pub fn run_elevated_batch(encoded: &str, report: &Path) -> Result<bool> {
     let batch = decode_batch(encoded)?;
     let windows =
         system::windows_folder().context("only Windows runs the setup's steps elevated")?;
-    run_batch(&batch, &windows, report, &mut |item| match item {
+    run_batch(&batch, report, &mut |item| match item {
         Elevated::MakeFolder(path) => system::make_private_folder(path).map(|()| String::new()),
         Elevated::Diskpart { folder, script } => system::diskpart(folder, script),
         Elevated::CheckDrive { vhdx, letter } => system::check_drive(&windows, vhdx, *letter),
-        Elevated::Run(command) => system::run(command).map_err(|error| match error {
-            ToolError::Missing => format!("{} isn't on this machine", command.program),
-            ToolError::Failed(said) => said,
-        }),
+        Elevated::MakeTask(drive) => system::make_task(&windows, drive),
+        Elevated::TryTask { drive, detach } => {
+            try_task(&system::SystemTrial(&windows), drive, *detach)
+        }
+        Elevated::Run(command) => system::run_said(command),
     })
 }
 
-/// [`run_elevated_batch`]'s steps, with `windows` as the Windows folder (see [`check_batch`]),
-/// each done by `run`: what it said, or why it failed.
+/// [`run_elevated_batch`]'s steps (see [`check_batch`]), each done by `run`: what it said, or
+/// why it failed.
 fn run_batch(
     batch: &[Elevated],
-    windows: &Path,
     report: &Path,
     run: &mut dyn FnMut(&Elevated) -> Result<String, String>,
 ) -> Result<bool> {
-    check_batch(batch, windows)?;
+    check_batch(batch)?;
     // A new file, opened before any step runs: never one, or a link, that was there before.
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -1218,6 +1210,29 @@ impl Setup<'_> {
         plan.notes.push(format!(
             "{ANTIVIRUS} On a Dev Drive, Defender scans in performance mode, after each write."
         ));
+        let record = load_record(&self.home)?;
+        if let Some(record) = &record
+            && let Some(drive) = &record.drive
+        {
+            let root = self.machine.drive_root(drive.letter);
+            let there = mounted(facts, &root, root.is_dir());
+            // To a drive `--to` names, the setup moves without one that isn't there.
+            let leaves = !there && self.options.to.is_some();
+            let problems = match leaves {
+                true => Vec::new(),
+                false => problems(facts, drive, there),
+            };
+            if !problems.is_empty() {
+                plan.steps.push(repair_step(record, drive, &problems)?);
+            }
+            if !there && !leaves {
+                plan.after.push(format!(
+                    "Run this setup again, to check the work folders on {}:.",
+                    drive.letter
+                ));
+                return Ok(plan);
+            }
+        }
         let not = match dev_drives_allowed(facts.run("fsutil", &["devdrv", "query"])) {
             Allowed::Yes => None,
             Allowed::No(said) => Some(format!(
@@ -1234,13 +1249,15 @@ impl Setup<'_> {
                  {said:?}."
             )),
         };
-        if not.is_some() {
-            plan.nothing = not;
+        if let Some(why) = not {
+            match plan.steps.is_empty() {
+                true => plan.nothing = Some(why),
+                false => plan.notes.push(why),
+            }
             return Ok(plan);
         }
         let (worktrees, clones) = self.folders();
         let found = work_folders(facts, &worktrees, &clones);
-        let record = load_record(&self.home)?;
         // On the volume of the work folder an earlier setup made or chose, a Dev Drive Windows
         // trusts: unelevated, fsutil can't open a volume on most machines, so it can't tell.
         let work_volume = record
@@ -1280,11 +1297,11 @@ impl Setup<'_> {
             }
         }
         if !folders_off && caches.is_empty() && leftover.is_empty() {
-            plan.nothing = Some(
+            plan.nothing = plan.steps.is_empty().then(|| {
                 "the worktrees, clones and toolchain caches are on Dev Drives Windows trusts \
                  already: nothing to do."
-                    .to_owned(),
-            );
+                    .to_owned()
+            });
             return Ok(plan);
         }
         // Refused before it asks anything, when the caches it moves are in use.
@@ -1310,17 +1327,14 @@ impl Setup<'_> {
             ));
         }
         if let Some(drive) = drive {
-            let root = self
-                .machine
-                .windows_folder()
-                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-            let batch = drive_batch(&drive, &root)?;
+            let batch = drive_batch(&drive)?;
             plan.steps.push(Step {
                 what: format!(
                     "Make a Dev Drive: {}, a VHDX that grows as it fills, to at most {} GB, \
                      formatted as a Dev Drive (ReFS) that Windows trusts, as {}:; and a scheduled \
-                     task, {}, that does nothing but mount it when Windows starts. Both need \
-                     elevation: Windows asks once.",
+                     task, {}, that does nothing but mount it when Windows starts and when \
+                     someone signs in, tried once with the drive detached. Both need elevation: \
+                     Windows asks once.",
                     drive.vhdx.display(),
                     drive.size_gb,
                     drive.letter,
@@ -1512,16 +1526,6 @@ impl Setup<'_> {
             return has(to.clone());
         }
         if let Some(record) = record {
-            if let Some(drive) = &record.drive {
-                ensure!(
-                    self.machine.drive_root(drive.letter).is_dir(),
-                    "the Dev Drive {}: made from {} isn't mounted: start Windows again, and the \
-                     task {} mounts it, then run this again",
-                    drive.letter,
-                    drive.vhdx.display(),
-                    drive.task
-                );
-            }
             return has(record.work_dir.clone());
         }
         if !folders_off && let Some(own) = self.profile.work_dir_with(self.env.as_deref()) {
@@ -1613,6 +1617,8 @@ impl Setup<'_> {
             size_gb,
             letter,
             task: MOUNT_TASK.to_owned(),
+            task_version: MOUNT_VERSION,
+            task_failed: false,
         })
     }
 
@@ -1928,17 +1934,47 @@ impl Setup<'_> {
             .as_ref()
             .map(|drive| drive.vhdx.display().to_string())
             .unwrap_or_default();
-        let said = self.machine.run_elevated(batch).map_err(|error| {
-            let why = match error {
-                ToolError::Missing => "they couldn't start".to_owned(),
-                ToolError::Failed(said) => said,
-            };
-            anyhow!(
-                "the steps that need elevation didn't finish: {why}\nIf they made {vhdx} before \
-                 they stopped, detach it in Disk Management and delete it before you run this \
-                 again."
-            )
-        })?;
+        let new = batch
+            .iter()
+            .any(|step| matches!(step, Elevated::Diskpart { .. }));
+        let mut batch = batch.to_vec();
+        // Another agent's folders may be on the drive, though it has no file there open now.
+        if !new
+            && self.why_not(false, true)?.is_some()
+            && let Some(Elevated::TryTask { detach, .. }) = batch.last_mut()
+        {
+            *detach = false;
+        }
+        let said = match self.machine.run_elevated(&batch) {
+            Ok(said) => said,
+            Err(error) => {
+                let why = match error {
+                    ToolError::Missing => "they couldn't start".to_owned(),
+                    ToolError::Failed(said) => said,
+                };
+                let tried = batch.last().map(|step| step.lines().remove(0));
+                if tried.is_some_and(|tried| why.contains(&format!("{tried} failed: "))) {
+                    // All but the try is done: the next setup makes and tries the task again.
+                    let mut record = record.clone();
+                    if let Some(drive) = &mut record.drive {
+                        drive.task_failed = true;
+                    }
+                    save_record(&self.home, &record)?;
+                    bail!(
+                        "the start-up task is made, but it couldn't mount {vhdx} when the setup \
+                         tried it: {why}\nOnce that is fixed, run this again."
+                    );
+                }
+                let left = match new {
+                    true => format!(
+                        "\nIf they made {vhdx} before they stopped, detach it in Disk Management \
+                         and delete it before you run this again."
+                    ),
+                    false => String::new(),
+                };
+                bail!("the steps that need elevation didn't finish: {why}{left}");
+            }
+        };
         for line in said.lines().filter(|line| !line.trim().is_empty()) {
             out(format!("  {line}"));
         }
@@ -2244,6 +2280,37 @@ impl Setup<'_> {
     }
 }
 
+/// The step that makes the task of `drive`, `record`'s, again, for its `problems`.
+fn repair_step(record: &Record, drive: &Drive, problems: &[String]) -> Result<Step> {
+    let drive = Drive {
+        task_version: MOUNT_VERSION,
+        task_failed: false,
+        ..drive.clone()
+    };
+    let batch = task_batch(&drive, true)?;
+    Ok(Step {
+        what: format!(
+            "Repair the scheduled task {}, which mounts {} as {}:, and try it: {}. It needs \
+             elevation: Windows asks once.",
+            drive.task,
+            drive.vhdx.display(),
+            drive.letter,
+            problems.join("; ")
+        ),
+        title: "repair the start-up task and try it, which takes up to 10 minutes when it fails \
+                (Windows asks for elevation)"
+            .to_owned(),
+        commands: batch.iter().flat_map(Elevated::lines).collect(),
+        action: Action::MakeDrive {
+            batch,
+            record: Record {
+                drive: Some(drive),
+                ..record.clone()
+            },
+        },
+    })
+}
+
 /// The step that removes `caches`' originals: with `leftover`, those an earlier setup moved,
 /// each once its copy is found to hold all it does.
 fn remove_step(caches: Vec<CacheMove>, leftover: bool) -> Step {
@@ -2282,7 +2349,7 @@ fn paced(event: Event, what: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
@@ -2332,6 +2399,8 @@ mod tests {
         elevated: RefCell<Vec<Vec<Elevated>>>,
         /// The commands that fail, by how they start.
         failing: Vec<String>,
+        /// The elevated batches fail at their last step, for this reason.
+        try_fails: Option<String>,
         letters: Vec<char>,
         /// Drive roots by letter, which the elevated steps make as mounting the drive would;
         /// other drives' are `L:\`.
@@ -2360,6 +2429,7 @@ mod tests {
                 ran: RefCell::default(),
                 elevated: RefCell::default(),
                 failing: Vec::new(),
+                try_fails: None,
                 letters: vec!['E', 'W'],
                 roots: Vec::new(),
                 path: RefCell::new(account_path(
@@ -2400,7 +2470,13 @@ mod tests {
             for (_, root) in &self.roots {
                 fs::create_dir_all(root).unwrap();
             }
-            Ok("done".to_owned())
+            match &self.try_fails {
+                Some(why) => Err(ToolError::Failed(format!(
+                    "{} failed: {why}",
+                    batch.last().unwrap().lines()[0]
+                ))),
+                None => Ok("done".to_owned()),
+            }
         }
 
         fn free_letters(&self) -> Vec<char> {
@@ -2421,10 +2497,6 @@ mod tests {
             Some(1 << 40)
         }
 
-        fn windows_folder(&self) -> Option<PathBuf> {
-            OsFacts::var(&self.facts, "SystemRoot").map(PathBuf::from)
-        }
-
         fn account_path(&self) -> Result<Option<AccountPath>, String> {
             self.path.borrow().clone()
         }
@@ -2443,6 +2515,32 @@ mod tests {
         fn pace(&self) -> &dyn Pace {
             &self.pace
         }
+    }
+
+    /// The Dev Drive of file `vhdx`, W:, as this release's setup records it.
+    pub(crate) fn made_drive(vhdx: &Path) -> Drive {
+        Drive {
+            vhdx: vhdx.to_path_buf(),
+            size_gb: 100,
+            letter: 'W',
+            task: MOUNT_TASK.to_owned(),
+            task_version: MOUNT_VERSION,
+            task_failed: false,
+        }
+    }
+
+    /// The setup's record of `drive`, with the work folder `work_dir` there.
+    pub(in crate::work_drive) fn recorded(drive: &Drive, work_dir: &Path) -> Record {
+        Record {
+            drive: Some(drive.clone()),
+            work_dir: work_dir.to_path_buf(),
+            caches: Vec::new(),
+        }
+    }
+
+    /// Windows refusing an account that isn't an administrator's.
+    fn denied() -> Result<&'static str, ToolError> {
+        Err(ToolError::Failed("Access is denied.".to_owned()))
     }
 
     fn text(path: &Path) -> String {
@@ -2560,8 +2658,9 @@ mod tests {
                     r"1. Make a Dev Drive: C:\ProgramData\Proofkin\work-drive.vhdx, a VHDX that ",
                     "grows as it fills, to at most 100 GB, formatted as a Dev Drive (ReFS) that ",
                     r"Windows trusts, as W:; and a scheduled task, Proofkin\Mount work drive, ",
-                    "that does nothing but mount it when Windows starts. Both need elevation: ",
-                    "Windows asks once.",
+                    "that does nothing but mount it when Windows starts and when someone signs ",
+                    "in, tried once with the drive detached. Both need elevation: Windows asks ",
+                    "once.",
                 ),
                 r"make the folder C:\ProgramData\Proofkin, which only SYSTEM and administrators may use",
                 r"diskpart /s, with a script it writes in C:\ProgramData\Proofkin, reading:",
@@ -2572,11 +2671,12 @@ mod tests {
                 "assign letter=W",
                 "format W: /DevDrv /Q /V:Proofkin, reading:",
                 "fsutil devdrv trust W:",
+                r"make the scheduled task Proofkin\Mount work drive, which SYSTEM runs",
+                r"$image = 'C:\ProgramData\Proofkin\work-drive.vhdx';",
+                "Mount-DiskImage -ImagePath $image -StorageType VHDX",
                 concat!(
-                    r#"schtasks /Create /TN "Proofkin\Mount work drive" /SC ONSTART /RU SYSTEM "#,
-                    r#"/RL HIGHEST /F /TR "C:\Windows\System32\WindowsPowerShell\v1.0\"#,
-                    "powershell.exe -NoProfile -NonInteractive -Command Mount-DiskImage ",
-                    r#"-ImagePath 'C:\ProgramData\Proofkin\work-drive.vhdx'""#,
+                    r"run the task Proofkin\Mount work drive once as SYSTEM, with the drive ",
+                    "detached first unless something uses it",
                 ),
                 concat!(
                     r"beside their new places in W:\proofkin, gently: one thread at low ",
@@ -2917,7 +3017,8 @@ mod tests {
             .volume(&text(&drive), r"W:\", "ReFS")
             .answer("fsutil devdrv query", Ok(ALLOWED))
             .answer("fsutil devdrv query C:", Ok(NOT_DEV_DRIVE))
-            .answer("fsutil devdrv query W:", Ok(TRUSTED));
+            .answer("fsutil devdrv query W:", Ok(TRUSTED))
+            .answer_prefix("schtasks /Query", denied());
         let mut machine = FakeMachine::new(facts);
         machine.letters = vec!['W'];
         machine.roots = vec![('W', drive.clone())];
@@ -3072,7 +3173,7 @@ mod tests {
             );
             for step in &plan.steps {
                 if let Action::MakeDrive { batch, .. } = &step.action {
-                    check_batch(batch, Path::new(r"C:\Windows")).unwrap();
+                    check_batch(batch).unwrap();
                 }
                 for command in step.action.os_commands() {
                     let said = command.lines().join("\n").to_lowercase();
@@ -3099,8 +3200,7 @@ mod tests {
             )),
         ];
         let mut ran = Vec::new();
-        let root = Path::new(r"C:\Windows");
-        let error = run_batch(&batch, root, &report, &mut |item| {
+        let error = run_batch(&batch, &report, &mut |item| {
             ran.push(item.clone());
             Ok(String::new())
         })
@@ -3125,30 +3225,30 @@ mod tests {
     }
 
     /// #2268: the elevated process runs a batch only when it is exactly the steps the setup
-    /// builds for a Dev Drive, its start-up task's PowerShell in the Windows folder as Windows
-    /// says, not as the account's environment may: a start-up task that runs something else, a
-    /// format of another volume, a check of another drive before the format or none, an fsutil
-    /// step more (one that changes which filters, such as Defender's, attach to Dev Drives), a
-    /// diskpart script with commands more (smuggled in by a file name with a line break) or
-    /// PowerShell from another folder is refused before it runs a thing, and never overwrites a
-    /// report that is there. The setup refuses such a file name itself, and keeps a quote in
-    /// one inside the task's PowerShell string. What it runs, it runs in order until a step
-    /// fails, and reports: no format runs once the check of its drive failed.
+    /// builds for a Dev Drive, or for its start-up task alone (#5056): a task of another name or
+    /// for another drive, a format of another volume, a check of another drive before the format
+    /// or none, an fsutil step more (one that changes which filters, such as Defender's, attach
+    /// to Dev Drives) or a diskpart script with commands more (smuggled in by a file name with a
+    /// line break) is refused before it runs a thing, and never overwrites a report that is
+    /// there. The setup refuses such a file name itself, and keeps a quote in one inside the
+    /// task's PowerShell string. What it runs, it runs in order until a step fails, and
+    /// reports: no format runs once the check of its drive failed.
     #[test]
     fn the_elevated_process_runs_only_the_setups_own_dev_drive_steps() {
         let dir = tempfile::tempdir().unwrap();
-        let root = Path::new(r"C:\Windows");
-        let drive = |vhdx: &str| Drive {
-            vhdx: PathBuf::from(vhdx),
-            size_gb: 100,
-            letter: 'W',
-            task: MOUNT_TASK.to_owned(),
-        };
-        let genuine =
-            drive_batch(&drive(r"C:\ProgramData\Proofkin\work-drive.vhdx"), root).unwrap();
-        let mut other_task = genuine.clone();
-        *step_command(&mut other_task, 5).args.last_mut().unwrap() =
-            r"C:\Windows\System32\cmd.exe /c net user mallory /add".to_owned();
+        let drive = |vhdx: &str| made_drive(Path::new(vhdx));
+        let ours = drive(r"C:\ProgramData\Proofkin\work-drive.vhdx");
+        let genuine = drive_batch(&ours).unwrap();
+        let mut other_drives = genuine.clone();
+        other_drives[5] = Elevated::MakeTask(drive(r"C:\Users\me\other.vhdx"));
+        let other_name = task_batch(
+            &Drive {
+                task: r"Microsoft\Windows\Defrag\ScheduledDefrag".to_owned(),
+                ..ours.clone()
+            },
+            true,
+        )
+        .unwrap();
         let mut other_volume = genuine.clone();
         step_command(&mut other_volume, 3).args[0] = "C:".to_owned();
         let mut other_check = genuine.clone();
@@ -3163,31 +3263,23 @@ mod tests {
             "fsutil",
             &["devdrv", "setfiltersallowed", "PrjFlt"],
         )));
-        let smuggled = drive_batch(
-            &drive(
-                "C:\\work.vhdx\" maximum=102400 type=expandable\r\nselect disk 0\r\nclean\r\n\
+        let smuggled = drive_batch(&drive(
+            "C:\\work.vhdx\" maximum=102400 type=expandable\r\nselect disk 0\r\nclean\r\n\
                  create vdisk file=\"C:\\other.vhdx",
-            ),
-            root,
-        )
-        .unwrap();
-        let elsewhere = drive_batch(
-            &drive(r"C:\ProgramData\Proofkin\work-drive.vhdx"),
-            Path::new(r"C:\Users\me\evil"),
-        )
+        ))
         .unwrap();
         let report = dir.path().join("report.json");
         for (batch, what) in [
-            (&other_task, "a task that runs something else"),
+            (&other_drives, "a task for another drive"),
+            (&other_name, "a task of another name"),
             (&other_volume, "a format of C:"),
             (&other_check, "a check of C: before the format"),
             (&no_check, "a format with no check of its drive before it"),
             (&one_more, "an fsutil step more"),
             (&smuggled, "diskpart commands smuggled in by a line break"),
-            (&elsewhere, "PowerShell from another folder"),
         ] {
             let mut ran = 0;
-            let error = run_batch(batch, root, &report, &mut |_| {
+            let error = run_batch(batch, &report, &mut |_| {
                 ran += 1;
                 Ok(String::new())
             })
@@ -3203,21 +3295,23 @@ mod tests {
         }
 
         // A quote ends a PowerShell string: the task's string keeps it, doubled.
-        let quoted = drive_batch(&drive("C:\\Dev Drives\\it\u{2019}s.vhdx"), root).unwrap();
-        let Elevated::Run(task) = &quoted[5] else {
-            panic!("{quoted:?}");
-        };
-        let mount = task.args.last().unwrap();
-        assert!(
-            mount.ends_with("-ImagePath 'C:\\Dev Drives\\it\u{2019}\u{2019}s.vhdx'"),
-            "{mount}"
-        );
-        check_batch(&quoted, root).unwrap();
+        let quoted = drive_batch(&drive("C:\\Dev Drives\\it\u{2019}s.vhdx")).unwrap();
+        let script = quoted[5].lines();
+        let image = "  $image = 'C:\\Dev Drives\\it\u{2019}\u{2019}s.vhdx';".to_owned();
+        assert!(script.contains(&image), "{script:?}");
+        check_batch(&quoted).unwrap();
+        // The task alone, with the drive detached or left, in a command line Windows takes.
+        for detach in [true, false] {
+            check_batch(&task_batch(&ours, detach).unwrap()).unwrap();
+        }
+        // With room for the report's path, as ShellExecuteEx takes about 2,000 characters.
+        let encoded = encode_batch(&genuine).unwrap();
+        assert!(encoded.len() < 1800, "{}", encoded.len());
 
         // The setup's own steps run in order until one fails, and the report says what each
         // said; a report that is there already is never written over.
         let mut ran = Vec::new();
-        let all = run_batch(&genuine, root, &report, &mut |item| {
+        let all = run_batch(&genuine, &report, &mut |item| {
             ran.push(item.clone());
             match ran.len() {
                 3 => Err("W: is not a partition of the disk image diskpart attached".to_owned()),
@@ -3241,7 +3335,7 @@ mod tests {
         );
         let mut again = 0;
         assert!(
-            run_batch(&genuine, root, &report, &mut |_| {
+            run_batch(&genuine, &report, &mut |_| {
                 again += 1;
                 Ok(String::new())
             })
@@ -3290,21 +3384,8 @@ mod tests {
         let cargo = work.join("caches").join("cargo");
         fs::create_dir_all(cargo.join("bin")).unwrap();
         fs::write(cargo.join("bin").join("cargo.exe"), "cargo").unwrap();
-        save_record(
-            &home,
-            &Record {
-                drive: Some(Drive {
-                    vhdx: PathBuf::from(r"C:\ProgramData\Proofkin\work-drive.vhdx"),
-                    size_gb: 100,
-                    letter: 'W',
-                    task: MOUNT_TASK.to_owned(),
-                }),
-                work_dir: work.clone(),
-                caches: Vec::new(),
-            },
-        )
-        .unwrap();
-        let denied = "Failed to open the volume.\nError 5: Access is denied.\n";
+        let made = made_drive(Path::new(r"C:\ProgramData\Proofkin\work-drive.vhdx"));
+        save_record(&home, &recorded(&made, &work)).unwrap();
         let facts = Fake::new(Os::Windows)
             .var("CARGO_HOME", &text(&cargo))
             .var("SystemRoot", r"C:\Windows")
@@ -3312,14 +3393,9 @@ mod tests {
             .volume(&text(root.path()), r"C:\", "NTFS")
             .volume(&text(&drive), r"W:\", "ReFS")
             .answer("fsutil devdrv query", Ok(ALLOWED))
-            .answer(
-                "fsutil devdrv query C:",
-                Err(ToolError::Failed(denied.into())),
-            )
-            .answer(
-                "fsutil devdrv query W:",
-                Err(ToolError::Failed(denied.into())),
-            );
+            .answer("fsutil devdrv query C:", denied())
+            .answer("fsutil devdrv query W:", denied())
+            .answer_prefix("schtasks /Query", denied());
         let mut machine = FakeMachine::new(facts);
         machine.roots = vec![('W', drive.clone())];
 
@@ -3336,6 +3412,93 @@ mod tests {
         assert_eq!(profile.config.work_dir.as_deref(), Some(work.as_path()));
         let moved = work.join("worktrees").join("p").join("notes");
         assert_eq!(fs::read_to_string(moved.join("todo.txt")).unwrap(), "work");
+    }
+
+    /// #5056: the setup repairs the start-up task an earlier release made, though the drive is
+    /// mounted and the folders are on it, with one elevation for the task and its try, and then
+    /// finds nothing to do; it repairs it for a drive that isn't mounted too, moving nothing,
+    /// unless `--to` names another drive, which it then looks at as before. It
+    /// leaves the drive attached while another profile's agent runs. When SYSTEM couldn't mount
+    /// it, it says why, never that the drive's file is to be deleted, and the next one tries
+    /// again.
+    #[test]
+    fn the_setup_repairs_an_earlier_releases_start_up_task_once() {
+        for there in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            let mut profile = profile_in(&home);
+            let drive = root.path().join("W");
+            let work = drive.join("proofkin");
+            profile.config.work_dir = Some(work.clone());
+            profile.save().unwrap();
+            let mut old = made_drive(Path::new(r"C:\ProgramData\Proofkin\work-drive.vhdx"));
+            old.task_version = 0;
+            save_record(&home, &recorded(&old, &work)).unwrap();
+            let facts = Fake::new(Os::Windows)
+                .exists(&[text(root.path()).as_str()])
+                .volume(&text(root.path()), r"C:\", "NTFS")
+                .volume(&text(&drive), r"W:\", "ReFS")
+                .answer("fsutil devdrv query", Ok(ALLOWED))
+                .answer_prefix("fsutil devdrv query ", denied())
+                .answer_prefix("schtasks /Query", denied());
+            let mut machine = FakeMachine::new(facts);
+            machine.roots = vec![('W', drive.clone())];
+            if there {
+                fs::create_dir_all(&work).unwrap();
+            }
+            let repair = |machine: &FakeMachine| {
+                run_setup(
+                    &profile,
+                    &Options::default(),
+                    machine,
+                    &Answers::new(&["y"]),
+                )
+            };
+
+            if !there {
+                let options = Options {
+                    to: Some(PathBuf::from(r"E:\proofkin")),
+                    dry_run: true,
+                    ..Options::default()
+                };
+                // No volume at W:, and no answer about the task: it isn't asked for.
+                let facts = Fake::new(Os::Windows)
+                    .exists(&[text(root.path()).as_str()])
+                    .answer("fsutil devdrv query", Ok(ALLOWED))
+                    .answer_prefix("fsutil devdrv query ", denied());
+                let mut gone = FakeMachine::new(facts);
+                gone.roots = vec![('W', drive.clone())];
+                let (outcome, said) = run_setup(&profile, &options, &gone, &Answers::new(&[]));
+                let error = format!("{:#}", outcome.expect_err(&said));
+                assert!(error.contains(r"whether E:\proofkin is on"), "{error}");
+            }
+
+            machine.try_fails = Some("try 20 of 20: The file is locked.".to_owned());
+            let error = format!("{:#}", repair(&machine).0.unwrap_err());
+            assert!(error.contains("20 of 20: The file is locked."), "{error}");
+            assert!(!error.contains("delete"), "{error}");
+            let failed = load_record(&home).unwrap().unwrap().drive.unwrap();
+            assert!(failed.task_failed && failed.task_version == MOUNT_VERSION);
+
+            machine.try_fails = None;
+            let other = Profile::open_in(&home.join("profiles"), "other").unwrap();
+            other.save().unwrap();
+            let running = other.hold_instance().unwrap().unwrap();
+            let (outcome, said) = repair(&machine);
+            assert_eq!(outcome.unwrap(), Outcome::Done, "{said}");
+            drop(running);
+            let made = made_drive(&old.vhdx);
+            assert_eq!(
+                *machine.elevated.borrow(),
+                [true, false].map(|detach| task_batch(&made, detach).unwrap()),
+                "one elevation each, and the drive stays attached while another agent runs"
+            );
+            assert_eq!(load_record(&home).unwrap().unwrap().drive, Some(made));
+
+            let (outcome, said) = repair(&machine);
+            assert_eq!(outcome.unwrap(), Outcome::Nothing, "{said}");
+            assert_eq!(machine.elevated.borrow().len(), 2);
+        }
     }
 
     /// #2268: when two of the profile's places hold a folder of one name (its own work folder's

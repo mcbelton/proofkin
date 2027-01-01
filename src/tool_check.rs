@@ -13,6 +13,7 @@ use crate::llm::copilot::UPDATE_CLI;
 use crate::llm::copilot::step_shell::{Answer, NoSandbox, RUN_LIMIT, StepShell};
 use crate::llm::policy::tools::{NeededFor, Search, TOOLS, Tool, Version, version_in};
 use crate::protocol::ToolReport;
+use crate::work_drive::MissingDrive;
 
 /// What finds out about the tools, for a worker's report.
 pub trait ToolCheck: Send + Sync {
@@ -261,15 +262,26 @@ async fn check() -> (Vec<ToolReport>, Option<anyhow::Error>) {
 }
 
 /// `proofkin doctor`'s lines on the tools, and whether all work in a shell has what it needs on
-/// Windows. Elsewhere its verdict stays what it was without them.
-pub(crate) async fn doctor_lines() -> (Vec<String>, bool) {
+/// Windows. Elsewhere its verdict stays what it was without them. `missing`: the work drive that
+/// isn't mounted, whose own line stands for the tools it took away.
+pub(crate) async fn doctor_lines(missing: Option<&MissingDrive>) -> (Vec<String>, bool) {
     let (reports, no_shell) = check().await;
     let mut lines = Vec::new();
     if let Some(error) = no_shell {
         lines.push(format!("  A model's shell doesn't start here: {error:#}"));
     }
-    lines.extend(reports.iter().map(doctor_line));
+    lines.extend(tool_lines(&reports, missing));
     (lines, !cfg!(windows) || all_work_has_its_tools(&reports))
+}
+
+/// The lines of `reports`, without the tools that `missing` explains. One the sandbox gave no
+/// answer of keeps its line: the drive isn't why.
+fn tool_lines(reports: &[ToolReport], missing: Option<&MissingDrive>) -> Vec<String> {
+    let explained = |report: &ToolReport| {
+        !report.ok && !report.no_answer && missing.is_some_and(|m| m.explains(&report.name))
+    };
+    let shown = reports.iter().filter(|report| !explained(report));
+    shown.map(doctor_line).collect()
 }
 
 fn needed_for(report: &ToolReport) -> Option<NeededFor> {
@@ -628,6 +640,43 @@ mod tests {
             ]
         );
         assert_eq!(lines.len(), TOOLS.len());
+    }
+
+    /// #5056: no advice to install what is on the missing work drive; the rest stays.
+    #[tokio::test]
+    async fn doctor_gives_no_advice_to_install_tools_a_missing_work_drive_took_away() {
+        use crate::work_drive::missing::tests::missing_w;
+        let not_found = || said("bash: command not found", 127);
+        let gone = [
+            (&NODE, not_found()),
+            (&RUST, not_found()),
+            (&MSVC, not_found()),
+        ];
+        let reports_gone = reports(&gone).await;
+        let missed = |reports: &[ToolReport], missing: Option<&MissingDrive>| {
+            let lines = tool_lines(reports, missing);
+            let missed = lines.iter().filter(|line| line.starts_with("  MISS"));
+            missed.cloned().collect::<Vec<_>>().join("\n")
+        };
+        let said = missed(&reports_gone, Some(&missing_w(true)));
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains(MSVC.help), "{said}");
+        let said = missed(&reports_gone, Some(&missing_w(false)));
+        assert!(
+            said.contains(NODE.help) && !said.contains(RUST.help),
+            "{said}"
+        );
+        let said = missed(&reports_gone, None);
+        for tool in [&NODE, &RUST, &MSVC] {
+            assert!(said.contains(tool.help), "{said}");
+        }
+
+        let hung = Answer {
+            hung: true,
+            ..not_found()
+        };
+        let said = missed(&reports(&[(&RUST, hung)]).await, Some(&missing_w(true)));
+        assert!(said.contains("didn't answer"), "{said}");
     }
 
     #[test]

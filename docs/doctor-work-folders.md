@@ -101,6 +101,27 @@ fsutil can't open it without elevation.
 Work folders all on trusted Dev Drives, with Defender taking little of the processors, give only
 `OK` lines.
 
+Where the setup made the machine's Dev Drive, a `work drive` line says whether it is mounted and
+whether [the task that mounts it](work-drive.md#the-mount-task) is this release's, with the
+last failure in the task's log:
+
+| Line | When | Fix |
+| --- | --- | --- |
+| `OK work drive` | The drive is mounted, and the task mounts it at start-up and sign-in. | None. |
+| `MISS work drive` | The drive isn't mounted, its task is an earlier release's, was changed or is gone, or the setup's last try of the task failed. | `proofkin setup work-drive --profile worker` repairs the task and mounts the drive. |
+
+When the drive of the work folder, or of a cache a variable puts there, isn't mounted, doctor
+says so before its other checks, and isn't ready (the line above still gives the task's state and
+last failure):
+
+```text
+  MISS work drive             The work drive W: isn't mounted: restart Windows, or run `proofkin setup work-drive --profile worker`
+```
+
+It then leaves out the tools that drive explains, which need no install: Rust when `CARGO_HOME`
+or `RUSTUP_HOME` is on it, and Node.js, Git and the tools of the folders' checks and hooks when
+`PATH` has a folder on it besides Cargo's.
+
 Defender's own line says what it takes of the processors ([how it is
 measured](#how-antivirus-is-measured)):
 

@@ -19,6 +19,7 @@ use crate::protocol::{ShareTool, ShareToolchain, ToolchainOrigin};
 use crate::repo_account::RepoAccount;
 use crate::shares::Share;
 use crate::toolchain::{CiHistory, Status as RustStatus};
+use crate::work_drive::{MissingDrive, missing_drive};
 
 /// Bridge sources compiled into the binary; `setup` writes them out and runs `npm ci`. The modules
 /// come before `index.mjs`, which imports them, so that no new one starts without them.
@@ -1399,18 +1400,24 @@ fn rust_toolchains_ready(
 /// Prints the checks of the tools besides Rust's that `profile`'s shared folders' checks
 /// need (Node and its package managers, Python, Go, the .NET SDK, Java, make), as `path` (a
 /// PATH) finds them, each problem with its fix (#1154); returns whether all passed, with what
-/// peers learn of each folder's tools.
+/// peers learn of each folder's tools. It leaves out a tool that isn't found while `missing`, a
+/// work drive that isn't mounted, explains it.
 fn check_tools_ready(
     profile: &Profile,
     path: &std::ffi::OsStr,
+    missing: Option<&MissingDrive>,
 ) -> Result<(bool, BTreeMap<String, Vec<ShareTool>>)> {
     let shares = profile.shares()?;
     let (mut ready, mut checked) = (true, false);
     let mut told = BTreeMap::new();
+    let on_drive = missing.is_some_and(MissingDrive::explains_path);
     for share in &shares.shares {
-        let found = crate::check_tools::check_tools(&share.name, &share.path, &share.checks, path);
+        let mut found =
+            crate::check_tools::check_tools(&share.name, &share.path, &share.checks, path);
+        checked |= !found.is_empty();
+        let not_found = |problem: &String| problem.contains("(not on PATH)");
+        found.retain(|check| !on_drive || !check.problems.iter().any(not_found));
         for check in &found {
-            checked = true;
             ready &= report(check.ok(), &check.what, check.detail());
         }
         told.insert(
@@ -1462,9 +1469,15 @@ fn keep_tools(
 /// Doctor's lines on the git hook setups of each of `profile`'s shared folders (see
 /// [`crate::hook_setup`]): which it has, or that it has none, and each hook tool or environment
 /// they need that this machine lacks, with how to install it. They don't make the machine
-/// unready: steps' commits don't run hooks.
-fn hook_setup_lines(profile: &Profile) -> Result<Vec<String>> {
-    use crate::hook_setup::{Line, Worker, folder_lines};
+/// unready: steps' commits don't run hooks. It leaves out a tool that isn't found while
+/// `missing`, a work drive that isn't mounted, explains it.
+fn hook_setup_lines(profile: &Profile, missing: Option<&MissingDrive>) -> Result<Vec<String>> {
+    use crate::hook_setup::{Line, Tool, Worker, folder_lines};
+    let on_drive = missing.is_some_and(MissingDrive::explains_path);
+    let lacks_tool = |text: &str| {
+        let tools = [Tool::PreCommit, Tool::Lefthook, Tool::Node];
+        tools.iter().any(|tool| text.ends_with(tool.hint()))
+    };
     let shares = profile.shares()?;
     if shares.shares.is_empty() {
         return Ok(vec![format!(
@@ -1479,6 +1492,7 @@ fn hook_setup_lines(profile: &Profile) -> Result<Vec<String>> {
         for line in folder_lines(&share.path, &worker) {
             lines.push(match &line {
                 Line::Ok(text) => report_line(true, &what, text),
+                Line::Missing(text) if on_drive && lacks_tool(text) => continue,
                 Line::Missing(text) => report_line(false, &what, text),
                 Line::Note(text) => format!("       {what:<22} {text}"),
             });
@@ -1521,6 +1535,11 @@ pub(crate) fn work_folder_lines(
     );
     let found = check(facts, &profile.name, &folders, share.as_ref());
     lines.extend(found.iter().map(crate::work_folders::Finding::line));
+    if facts.os() == crate::work_folders::Os::Windows {
+        let drive =
+            crate::work_drive::finding(home, &profile.name, facts, &|log| std::fs::read(log));
+        lines.extend(drive.map(|found| found.line()));
+    }
     lines
 }
 
@@ -1746,6 +1765,24 @@ async fn gh_account_lines(
     lines
 }
 
+/// The work drive of `profile`, else of the first profile that has one, that isn't mounted.
+fn missing_work_drive(
+    profile: Option<&Profile>,
+    facts: &dyn crate::work_folders::OsFacts,
+    home: &Path,
+) -> Result<Option<MissingDrive>> {
+    if let Some(profile) = profile {
+        return Ok(missing_drive(profile, facts, home));
+    }
+    for name in Profile::list()? {
+        let missing = missing_drive(&Profile::open(&name)?, facts, home);
+        if missing.is_some() {
+            return Ok(missing);
+        }
+    }
+    Ok(None)
+}
+
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
 /// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo,
 /// uses its self-hosted relays and lookup, asks GitHub about its linked repositories, and shows
@@ -1755,7 +1792,8 @@ async fn gh_account_lines(
 /// company-managed and its Dev Box (see [`machine_lines`]), says of `profile`, else of each
 /// profile, how its GitHub CLI accounts are read (see [`gh_account_lines`]), and checks its
 /// work folders for this OS (see [`work_folder_lines`]). It says of each tool a model's shell
-/// needs whether it answers in the sandbox (see [`crate::tool_check`]).
+/// needs whether it answers in the sandbox (see [`crate::tool_check`]). One line says that the
+/// work drive isn't mounted, in place of the tools it took away (see [`missing_drive`]).
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let profile = match profile {
         Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
@@ -1768,6 +1806,16 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         data_root()?.display()
     );
     let mut ready = true;
+    let home = std::path::absolute(data_root()?).context("resolving the Proofkin home")?;
+    let facts = crate::work_folders::SystemFacts;
+    let missing = missing_work_drive(profile.as_ref(), &facts, &home)?;
+    let missing = missing.as_ref();
+    if let Some(missing) = missing {
+        ready = report(false, "work drive", missing.to_string());
+    }
+    let explained = |tool: &crate::llm::policy::tools::Tool| {
+        missing.is_some_and(|missing| missing.explains(tool.name))
+    };
 
     ready &= match find_copilot_cli() {
         Ok(cli) => {
@@ -1795,8 +1843,11 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             "optional; easiest Copilot sign-in: winget install GitHub.cli, then gh auth login",
         ),
     };
-    match on_path("node").and_then(|node| tool_version(&node, "--version")) {
+    let node = on_path("node").and_then(|node| tool_version(&node, "--version"));
+    let node_on_drive = node.is_none() && explained(&crate::llm::policy::tools::NODE);
+    match &node {
         Some(v) => report(true, "node (claude/codex)", v),
+        None if node_on_drive => false,
         None => report(
             false,
             "node (claude/codex)",
@@ -1818,7 +1869,6 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     }
     // The built-in MCP servers: Azure Data Explorer's npx, the Azure sign-in, and the installs
     // of the Dev Box server (#886).
-    let node = on_path("node").and_then(|node| tool_version(&node, "--version"));
     let npx = on_path("npx").and_then(|npx| tool_version(&npx, "--version"));
     let account = match on_path("az") {
         Some(az) => AzAccount::check(&az).await,
@@ -1833,9 +1883,14 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         Install::of,
     );
     for line in built_in.await {
-        println!("{line}");
+        // The others say that Node.js is missing.
+        if !node_on_drive || line.contains("Azure sign-in") {
+            println!("{line}");
+        }
     }
-    ready &= e2e_ready(profile.as_ref());
+    if !node_on_drive {
+        ready &= e2e_ready(profile.as_ref());
+    }
     let bridge_ok = bridge.is_file()
         && bridge
             .parent()
@@ -1948,40 +2003,45 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             work_folders_of.push(profile);
         }
     }
-    let home = std::path::absolute(data_root()?).context("resolving the Proofkin home")?;
-    let facts = crate::work_folders::SystemFacts;
     for profile in &work_folders_of {
         for line in work_folder_lines(profile, &facts, &home) {
             println!("{line}");
         }
     }
     println!("  Tools a model's shell needs, as they answer in its sandbox:");
-    let (lines, has_tools) = crate::tool_check::doctor_lines().await;
+    let (lines, has_tools) = crate::tool_check::doctor_lines(missing).await;
     for line in lines {
         println!("{line}");
     }
     ready &= has_tools;
     if let Some(profile) = &profile {
-        println!(
-            "  Rust toolchains of profile {}'s folders, as rustup picks them in this shell:",
-            profile.name
-        );
-        let (rust_ready, toolchains) = rust_toolchains_ready(profile, &SystemRust)?;
-        ready &= rust_ready;
+        let mut toolchains = BTreeMap::new();
+        if !explained(&crate::llm::policy::tools::RUST) {
+            println!(
+                "  Rust toolchains of profile {}'s folders, as rustup picks them in this shell:",
+                profile.name
+            );
+            let (rust_ready, found) = rust_toolchains_ready(profile, &SystemRust)?;
+            ready &= rust_ready;
+            toolchains = found;
+        }
         println!(
             "  Tools of profile {}'s folders' checks, as this shell's PATH finds them:",
             profile.name
         );
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let (tools_ready, tools) = check_tools_ready(profile, &path)?;
+        let (tools_ready, tools) = check_tools_ready(profile, &path, missing)?;
         ready &= tools_ready;
-        keep_tools(profile, toolchains, tools);
+        // What a missing drive hides says nothing of the folders' fit.
+        if missing.is_none() {
+            keep_tools(profile, toolchains, tools);
+        }
         println!(
             "  Git hook setups of profile {}'s folders (steps' commits don't run them), and the \
              hook tools this machine lacks:",
             profile.name
         );
-        for line in hook_setup_lines(profile)? {
+        for line in hook_setup_lines(profile, missing)? {
             println!("{line}");
         }
         for line in work_folder_lines(profile, &facts, &home) {
@@ -3151,6 +3211,33 @@ mod tests {
         ] {
             assert!(lines[2].contains(want), "{want:?} in {}", lines[2]);
         }
+    }
+
+    /// #5056: a check's tool that isn't on PATH isn't to be installed while the work drive PATH
+    /// names isn't mounted.
+    #[test]
+    fn doctor_leaves_out_a_checks_tools_that_a_missing_work_drive_took_away() {
+        use crate::work_drive::missing::tests::missing_w;
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&home.path().join("profiles"), "p").unwrap();
+        profile.save().unwrap();
+        let app = home.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let test = checks(&[("test", "node --test")]);
+        profile
+            .update_shares(|shares| {
+                let access = crate::llm::Access::Full;
+                shares.add_with("app", &app, access, test, false).map(drop)
+            })
+            .unwrap();
+        let found = |missing: Option<MissingDrive>| {
+            let empty = std::ffi::OsStr::new("");
+            let (ready, told) = check_tools_ready(&profile, empty, missing.as_ref()).unwrap();
+            (ready, told["app"].len())
+        };
+        assert_eq!(found(Some(missing_w(true))), (true, 0));
+        assert_eq!(found(Some(missing_w(false))), (false, 1));
+        assert_eq!(found(None), (false, 1));
     }
 
     /// A fake rustup and rustc: answers each command (`rustup show active-toolchain`) by folder.

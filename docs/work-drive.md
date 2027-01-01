@@ -20,6 +20,7 @@ proofkin setup work-drive --profile worker
 
 - [Consent and a dry run](#consent-and-a-dry-run)
 - [Windows](#windows)
+- [The mount task](#the-mount-task)
 - [WSL](#wsl)
 - [macOS](#macos)
 - [Linux](#linux)
@@ -45,7 +46,7 @@ is the highest one free):
 ```text
 Work drive of profile worker on Windows:
 Steps:
-  1. Make a Dev Drive: C:\ProgramData\Proofkin\work-drive.vhdx, a VHDX that grows as it fills, to at most 100 GB, formatted as a Dev Drive (ReFS) that Windows trusts, as W:; and a scheduled task, Proofkin\Mount work drive, that does nothing but mount it when Windows starts. Both need elevation: Windows asks once.
+  1. Make a Dev Drive: C:\ProgramData\Proofkin\work-drive.vhdx, a VHDX that grows as it fills, to at most 100 GB, formatted as a Dev Drive (ReFS) that Windows trusts, as W:; and a scheduled task, Proofkin\Mount work drive, that does nothing but mount it when Windows starts and when someone signs in, tried once with the drive detached. Both need elevation: Windows asks once.
        make the folder C:\ProgramData\Proofkin, which only SYSTEM and administrators may use
        diskpart /s, with a script it writes in C:\ProgramData\Proofkin, reading:
          …
@@ -53,7 +54,9 @@ Steps:
        format W: /DevDrv /Q /V:Proofkin, reading:
          Y
        fsutil devdrv trust W:
-       schtasks /Create /TN "Proofkin\Mount work drive" /SC ONSTART /RU SYSTEM /RL HIGHEST /F /TR "…"
+       make the scheduled task Proofkin\Mount work drive, which SYSTEM runs in Windows PowerShell when Windows starts and when someone signs in, also on battery, reading:
+         …
+       run the task Proofkin\Mount work drive once as SYSTEM, with the drive detached first unless something uses it, and check that W: is a partition of C:\ProgramData\Proofkin\work-drive.vhdx
   2. Copy the worktrees (…) and the clones (…) beside their new places in W:\proofkin, gently: …
   3. Point profile worker's work folder at W:\proofkin, as proofkin profile set work-dir does: …
   4. Copy CARGO_HOME (…) to W:\proofkin\caches\cargo and RUSTUP_HOME (…) to W:\proofkin\caches\rustup gently, as above, and compare each copy with its original.
@@ -95,9 +98,10 @@ nothing. Work folders on a Dev Drive Windows trusts stay where they are.
    storage cmdlets that the drive letter is a partition of that VHDX with no file system yet,
    formats it as a Dev Drive (`format /DevDrv`), trusts it (`fsutil devdrv trust`), and gives
    it the highest free drive letter. A scheduled task, `Proofkin\Mount work drive`, run by
-   SYSTEM when Windows starts, does nothing but mount it (`Mount-DiskImage`). These steps need
-   elevation: Windows asks once, for all of them, to run this program again as an
-   administrator with only those steps.
+   SYSTEM, does nothing but mount it again and give it its letter back, at start-up and at
+   sign-in, also on battery ([the mount task](#the-mount-task)). These steps need elevation:
+   Windows asks once, for all of them, to run this program again as an administrator with only
+   those steps.
 2. **Copy the worktrees and clones** beside their new places on it, gently (see [How it
    copies](#how-it-copies)), and compare each copy with its original. It makes the work folder,
    `<drive>:\proofkin`, so that only your account, SYSTEM and administrators may use it, as
@@ -126,12 +130,15 @@ Then open a new terminal, or sign out and in, so programs see the new variables,
 the result with `proofkin doctor --profile <profile>`. Close the terminals and editors that
 run these toolchains until the setup is done: they use the old folders.
 
-The start-up task is why the work folders are there when Windows starts again: an agent whose
+The mount task is why the work folders are there when Windows starts again: an agent whose
 work folder isn't there refuses to start ([when the agent
 starts](work-folder.md#when-the-agent-starts)). If you decline the elevation, or one of its
 steps fails, the setup stops there and says what failed. If the steps made the VHDX before they
 stopped, detach it in Disk Management and delete it before you run the setup again, since the
-setup refuses a file that is there already.
+setup refuses a file that is there already. Keep it when only the try of the task failed: the
+setup recorded the drive, and its next run makes the task again, tries it and goes on.
+
+### The machine's drive
 
 The Proofkin home keeps a record of the drive (`work-drive.json`), so the setup of another
 profile on the machine uses the same Dev Drive, with no second elevation, and leaves what is on
@@ -144,6 +151,74 @@ one to use `--to`.
 The Dev Drive holds the worktrees, so the agent's disk floor, and the free disk space its
 machine line shows, count its free space too: the worktrees' volume, beside the Proofkin
 home's ([limits per agent](accounts-and-profiles.md#limits-per-agent)).
+
+## The mount task
+
+`Proofkin\Mount work drive` runs as SYSTEM and does one thing: the drive is there when an agent
+needs it. A task made with `schtasks /SC ONSTART` isn't enough on a laptop, where it doesn't run
+on battery, and doesn't run after *Shut down* with Fast Startup (the default on most laptops:
+Windows resumes from a hibernation file, and a start-up trigger doesn't fire). So the setup
+makes it from an XML definition, with:
+
+- **Two triggers:** Windows starting, with a 30-second delay for the storage to be ready, and
+  **anyone signing in**, which is what runs after Fast Startup.
+- **Battery allowed:** it starts, and goes on, when the laptop is on battery.
+- **A missed start runs** as soon as it can.
+- **Up to 20 attempts, 15 seconds apart,** of `Mount-DiskImage -StorageType VHDX`. It first asks
+  `Get-DiskImage` whether the image is attached, so one that is attached needs no mount. When
+  the partition has another drive letter than the one recorded, or none, the task gives it the
+  recorded letter back. When the drive is mounted already, with its letter, it changes nothing
+  and ends well.
+
+Each failed attempt goes, with its reason (Windows' own message), into `mount.log`, beside the
+drive's file (by default `C:\ProgramData\Proofkin\mount.log`): *2026-01-02T03:04:05Z try 2 of 20:
+…*, in UTC. After a failed try 20 the task ends with result 1, until the next start or sign-in.
+
+**The setup tests the task once.** After it made the task, and with your one administrator
+request, it detaches the drive and runs the task as SYSTEM, then checks that the drive is
+there with its letter. A machine where SYSTEM can't mount (storage that isn't ready, a
+privilege SYSTEM lacks, an image that comes up without its letter) is found then, not at the
+next start: the setup says so, with the reason from `mount.log`, attaches the drive again and
+stops. It never detaches a drive in use, or while another profile's agent, a task or a check
+runs on the machine: the task then finds the drive in place, and the setup says that SYSTEM's
+own mount of it is untried.
+
+**Doctor** (`proofkin doctor --profile <profile>`) checks the task: that its triggers, account,
+battery settings and script are the ones above, and the last failure in `mount.log` with its
+time. It says when the task was changed or, on an English Windows, isn't there. A setup of an
+earlier release made the task with `/SC ONSTART` alone. Doctor names it: *the start-up task is
+an earlier release's: it tries once, only when Windows starts, never on battery, and logs
+nothing*. To repair any of these, stop the profile's agent and run:
+
+```powershell
+proofkin setup work-drive --profile P
+```
+
+The setup finds the drive by its record and replaces the task with the one above. It doesn't
+make a second drive, asks for an administrator once, and runs the test above. With the drive
+mounted, it also goes on with any folders that still have to move. With the drive not mounted,
+it only repairs the task and mounts the drive: run it again to check the folders.
+
+### Check by hand on a laptop
+
+After the setup, on a laptop that uses Fast Startup:
+
+1. Check that Fast Startup is on (Control Panel › Power Options › Choose what the power buttons
+   do), and that the battery is charged. Stop the agent.
+2. **Shut down** the laptop (not *Restart*), disconnect the power, and start it on battery.
+3. Sign in, still on battery. Within about a minute, the drive's letter is there in File
+   Explorer.
+4. Check the task: `schtasks /Query /TN "Proofkin\Mount work drive" /V /FO LIST`. Its *Last
+   Result* should be 0.
+5. Run `proofkin doctor --profile P`: it should show the drive and the task as fine, and no last
+   failure, or one older than this start, in `mount.log`.
+6. Read the log: `Get-Content C:\ProgramData\Proofkin\mount.log`. There is none when no attempt
+   ever failed. Only failures are in it: a few from this start, with the drive there now, are
+   the retries doing their job.
+
+If the letter isn't there, `mount.log` says why. To try again without a restart, run `schtasks
+/Run /TN "Proofkin\Mount work drive"` in an administrator's terminal, or run `proofkin setup
+work-drive --profile P`.
 
 ## WSL
 
@@ -229,8 +304,7 @@ Before it shows its steps, a real run or a dry run also refuses, saying why:
   more and 1 GiB); a volume that holds the file with less room than that; no free drive letter
   (D: to Z:); a `--to` folder that isn't an absolute path on a Dev Drive Windows trusts, or one
   fsutil can't tell is (unelevated, on most machines), or has too little room for what moves
-  (`--to` can't be combined with `--vhdx` or `--size`); a Dev Drive an earlier setup made that
-  isn't mounted (start Windows again: the task mounts it); an account's own `PATH` the registry
+  (`--to` can't be combined with `--vhdx` or `--size`); an account's own `PATH` the registry
   can't give as text, when it moves `CARGO_HOME`: the PATH it wrote would lose the entries of
   the one there;
 - in WSL: a folder that isn't an absolute path, is under `/mnt/`, or has too little room for
@@ -242,9 +316,9 @@ The setup never changes antivirus exclusions, on any OS: what antivirus scans is
 organization's security decision, and the setup says so. On a Dev Drive, Defender still
 scans, in performance mode: after each write rather than during it. The elevated process the
 setup starts runs only the steps that make its Dev Drive and the start-up task, exactly as the
-setup builds them (`diskpart`, its check of the drive with Windows' own PowerShell, `format`,
-`fsutil devdrv trust` and `schtasks`, from the folder Windows says is its system folder, not
-one the environment names), and refuses anything else before it runs a thing.
+setup builds them (`diskpart`, its checks of the drive and its try of the task with Windows' own
+PowerShell, `format`, `fsutil devdrv trust` and `schtasks`, from the folder Windows says is its
+system folder, not one the environment names), and refuses anything else before it runs a thing.
 
 ## After the move
 
