@@ -20,8 +20,23 @@ use crate::repo_account::RepoAccount;
 use crate::shares::Share;
 use crate::toolchain::{CiHistory, Status as RustStatus};
 
-/// Bridge sources compiled into the binary; `setup` writes them out and runs `npm ci`.
+/// Bridge sources compiled into the binary; `setup` writes them out and runs `npm ci`. The modules
+/// come before `index.mjs`, which imports them, so that no new one starts without them.
 const BRIDGE_FILES: &[(&str, &str)] = &[
+    ("paths.mjs", include_str!("../bridge/paths.mjs")),
+    ("shell_words.mjs", include_str!("../bridge/shell_words.mjs")),
+    (
+        "shell_patterns.mjs",
+        include_str!("../bridge/shell_patterns.mjs"),
+    ),
+    (
+        "shell_writes.mjs",
+        include_str!("../bridge/shell_writes.mjs"),
+    ),
+    (
+        "shell_places.mjs",
+        include_str!("../bridge/shell_places.mjs"),
+    ),
     ("index.mjs", include_str!("../bridge/index.mjs")),
     ("package.json", include_str!("../bridge/package.json")),
     (
@@ -2032,6 +2047,22 @@ mod tests {
         );
         assert!(on.contains("could not bring node"), "{on}");
         assert!(on.contains("404") && on.contains(NODE.help), "{on}");
+    }
+
+    /// #4822: an installed bridge has every module its files import.
+    #[test]
+    fn setup_installs_every_module_the_bridge_imports() {
+        let import = regex::Regex::new(r#"from "\./([^"]+)""#).unwrap();
+        let mut imports = 0;
+        for (name, text) in BRIDGE_FILES {
+            for found in import.captures_iter(text) {
+                let module = &found[1];
+                let installed = BRIDGE_FILES.iter().any(|(file, _)| *file == module);
+                assert!(installed, "{name} imports {module}, which setup leaves out");
+                imports += 1;
+            }
+        }
+        assert!(imports > 0, "the bridge imports its modules");
     }
 
     /// Issue #4634: for information, never a failure.

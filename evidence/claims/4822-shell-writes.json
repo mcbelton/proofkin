@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-WRITTEN-TEXT-4822",
+      "area": "security",
+      "claim": "On a host whose sandbox surely denies paths, text that a Copilot task's shell command only puts in a file or prints (a here-string, a here-document, a quoted string) isn't read as the command's words, in PowerShell and in Bash. It is still refused for the home folder, a credential file, Proofkin's profiles, and a full path to something outside the workspace or on another machine, and the file it is written to is judged as any word. Text is read as before where the command hands it to a shell or an interpreter, where another part of the command may run it, where the check can't surely tell, and on every other host (issue #4822).",
+      "tests": [
+        "lib::llm::policy::shell_writes::text_a_command_only_puts_in_a_file_or_prints_is_only_written",
+        "lib::llm::policy::shell_writes::text_a_command_may_run_is_not_only_written",
+        "lib::llm::policy::shell_commands_whose_words_lead_nowhere_outside_run",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "lib::llm::copilot::permissions::a_shell_commands_listed_paths_are_judged_where_its_words_lead"
+      ]
+    }
+  ]
+}

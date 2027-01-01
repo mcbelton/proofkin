@@ -14,6 +14,7 @@ folder the worker shares. Use your own names.
 - [A worker that can't build](#a-worker-that-cant-build)
 - [A tool a model's shell needs is missing](#a-tool-a-models-shell-needs-is-missing)
 - [A test the sandbox blocked](#a-test-the-sandbox-blocked)
+- [A shell command that was refused](#a-shell-command-that-was-refused)
 - [A step or round without the checks tool](#a-step-or-round-without-the-checks-tool)
 - [A test that fails at its git clone in the sandbox](#a-test-that-fails-at-its-git-clone-in-the-sandbox)
 - [A worker short of disk space](#a-worker-short-of-disk-space)
@@ -724,6 +725,31 @@ tool](#a-step-or-round-without-the-checks-tool)).
 **Verify.** The tool's answer says how each named test went, or how a loop went. What the
 model learns from it is never evidence: the step passes or fails on the checks the runtime
 runs after the model, and only those are in its evidence.
+
+## A shell command that was refused
+
+**Symptoms.** A `full` task's model reports that Proofkin refused a shell command before it
+ran, and the message names a word of the command and why.
+
+**Cause.** The scan of a command's text stops a command that plainly names a place outside
+the workspace. A word is refused for its place only if something is there: a file or folder
+by that path exists outside the workspace, or its parent folder does and isn't the drive's
+root. A word that names nothing, such as `\r\n` in quotes, a PowerShell range or a regex, is
+not refused. What is always refused: the home folder and its variables, credential files,
+`.proofkin/profiles`, a full path that exists outside the workspace, `..` as an argument that
+leads out, and UNC and device paths. A refusal cancels the model's other calls sent with it
+([the rule](security-model.md#when-a-shell-command-is-refused)).
+
+**Fix.** Do what the refusal says:
+
+- name files in the workspace, with a relative path;
+- for a temp folder, use `$env:TEMP`, `$env:TMP`, `%TEMP%`, `%TMP%` or `$TMPDIR`: it is
+  `.proofkin-tmp` in the workspace, as when the command runs;
+- don't fetch a URL: the network is off in the sandbox.
+
+`..` counts from where the command is: after a `cd` to a folder the check can read, from that
+folder. Where the host's sandbox can't deny paths, or there is no sandbox, the stricter
+reading of written text and URLs stays.
 
 ## A step or round without the checks tool
 

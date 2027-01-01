@@ -153,8 +153,9 @@ const WORKIQ_RECALL_QUESTION_SYSTEM: &str = concat!(
 /// It sees each command with the setup that gives it the folder in front, as if it had written
 /// that setup itself, and so deleted the folder, sometimes while a build still used it (#1533).
 const TEMP_FOLDER_NOTE: &str = "Proofkin points `TMP` and `TEMP` at `.proofkin-tmp` in the \
-workspace before each shell command and removes the folder when the run ends; don't delete it, \
-and don't report it as your change. Shell commands run without network access or your owner's \
+workspace before each shell command and removes the folder when the run ends; they are set for \
+you: don't set them. Don't delete the folder, and don't report it as your change. Shell commands \
+run without network access or your owner's \
 sign-ins, so don't try `gh`, downloads or `Get-CimInstance` in them. `read_powershell` waits \
 600 seconds at most.";
 
@@ -264,6 +265,12 @@ impl SandboxSupport {
             // denied paths; Bubblewrap and Seatbelt always enforce them.
             _ => !cfg!(windows),
         }
+    }
+
+    /// Whether the CLI says that this host's sandbox denies paths, so that the check of a
+    /// command's words may leave the network to it ([`Workspace::with_sandbox`], #4822).
+    fn surely_denies(&self) -> bool {
+        matches!(self, SandboxSupport::Supported { denied_paths: true })
     }
 }
 
@@ -755,6 +762,7 @@ impl CopilotBackend {
                 &RustToolchain::from_env(),
             )
             .with_context(|| format!("opening workspace {}", workspace.display()))?
+            .with_sandbox(self.sandbox.surely_denies())
             .for_task(task),
             mcp: mcp.clone(),
             // The shell's temp folder is the model's own, in its workspace.
@@ -2302,8 +2310,9 @@ mod tests {
     fn only_a_task_whose_shell_gets_the_temp_folder_is_told_not_to_delete_it() {
         let (dir, ws) = workspace();
         let note = "Proofkin points `TMP` and `TEMP` at `.proofkin-tmp` in the workspace before \
-                    each shell command and removes the folder when the run ends; don't delete \
-                    it, and don't report it as your change. Shell commands run without network \
+                    each shell command and removes the folder when the run ends; they are set for \
+                    you: don't set them. Don't delete the folder, and don't report it as your \
+                    change. Shell commands run without network \
                     access or your owner's sign-ins, so don't try `gh`, downloads or \
                     `Get-CimInstance` in them. `read_powershell` waits 600 \
                     seconds at most.";
