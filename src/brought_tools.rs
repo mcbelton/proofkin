@@ -105,13 +105,24 @@ pub enum Reason {
     NoProgram,
 }
 
+/// How soon a running worker tries again to bring a tool that couldn't be brought.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Again {
+    Soon,
+    /// Each try may download the whole archive again.
+    Seldom,
+}
+
 impl Reason {
-    /// Whether it may pass without anybody doing anything, so that trying again can help.
-    pub(crate) fn may_pass(self) -> bool {
-        matches!(
-            self,
-            Self::NoNetwork | Self::Blocked | Self::Refused | Self::BrokenOff | Self::Busy
-        )
+    /// How soon trying again can help, if it may pass while the worker runs.
+    pub(crate) fn again(self) -> Option<Again> {
+        match self {
+            Self::NoNetwork | Self::Blocked | Self::Refused | Self::BrokenOff | Self::Busy => {
+                Some(Again::Soon)
+            }
+            Self::NoSpace | Self::NotWritable => Some(Again::Seldom),
+            Self::TooLarge | Self::WrongChecksum | Self::BadArchive | Self::NoProgram => None,
+        }
     }
 }
 

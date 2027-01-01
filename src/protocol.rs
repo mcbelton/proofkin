@@ -1766,10 +1766,10 @@ pub struct ToolReport {
     /// The disk space of a brought one, in bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// Whether Proofkin is bringing it now.
+    /// Whether Proofkin is bringing it now, or, when it is OK, a newer version of its copy.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub bringing: bool,
-    /// Why Proofkin couldn't bring it.
+    /// Why Proofkin couldn't bring it, or, when it is OK, a newer version of its copy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
     /// Why it is MISS. Older agents omit it.
@@ -1779,9 +1779,13 @@ pub struct ToolReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
     /// It is MISS only because the check got no answer of it in the sandbox, though the machine
-    /// has one that will do: no work is refused for that.
+    /// has one that will do or has no sandbox at all: no work is refused for that.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unchecked: bool,
+    /// The host has no sandbox, so its models get no shell and need none of the tools: whether
+    /// the machine has this one says nothing then. Kept on the machine itself, not sent.
+    #[serde(skip)]
+    pub no_sandbox: bool,
 }
 
 /// `a`, `a and b`, `a, b and c`.

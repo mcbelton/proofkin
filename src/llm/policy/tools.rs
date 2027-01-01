@@ -8,14 +8,17 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+
+use tokio::io::AsyncReadExt;
 
 use super::{
     BuildTools, RustToolchain, in_folder_named, is_within, nameable_folder, without_verbatim,
 };
 use crate::brought_tools::{self, InUse};
+use crate::github_events::tree::Tree;
 use crate::protocol::ToolReport;
 
 /// A version's first three numbers.
@@ -69,8 +72,8 @@ pub enum FoundBy {
         folder: &'static str,
         program: &'static str,
     },
-    /// The first program of this name on `PATH`.
-    Path(&'static str),
+    /// The first program on `PATH` with one of these names, the earlier name first in a folder.
+    Path(&'static [&'static str]),
     /// As [`RustToolchain::locate`] finds it.
     RustHomes,
     /// As [`super::FoundLinker`]'s discovery finds it.
@@ -118,6 +121,18 @@ impl Brought {
         found.brought && found.folder.file_name() != Some(OsStr::new(self.version))
     }
 }
+
+/// How Node.js is named on `PATH`: on Windows a version manager may have only a script there.
+pub(crate) const NODE_NAMES: &[&str] = if cfg!(windows) {
+    &["node.exe", "node.cmd"]
+} else {
+    &["node"]
+};
+const GIT_NAMES: &[&str] = if cfg!(windows) {
+    &["git.exe"]
+} else {
+    &["git"]
+};
 
 /// The tools, in the order their folders go on the shell's `PATH`.
 pub static TOOLS: [&Tool; 6] = [&POWERSHELL, &NODE, &GIT, &RUST, &MSVC, &WINDOWS_SDK];
@@ -170,7 +185,7 @@ pub static NODE: Tool = Tool {
     needed_for: NeededFor::NodeWork,
     windows_only: false,
     oldest: Some([18, 0, 0]),
-    found_by: FoundBy::Path("node"),
+    found_by: FoundBy::Path(NODE_NAMES),
     brought: Some(Brought {
         name: "node",
         version: "26.15.1",
@@ -206,7 +221,7 @@ pub static GIT: Tool = Tool {
     needed_for: NeededFor::AllWork,
     windows_only: false,
     oldest: None,
-    found_by: FoundBy::Path("git"),
+    found_by: FoundBy::Path(GIT_NAMES),
     brought: None,
     folders: |_, _| Vec::new(),
     first_on_path: |_| None,
@@ -384,6 +399,8 @@ pub struct Search<'a> {
     pub tools: Option<PathBuf>,
     /// What a program says of its version, if it answers.
     pub version: &'a (dyn Fn(&Path) -> Option<String> + Sync),
+    /// The program a version manager's script `node.cmd` really runs, if it says.
+    pub behind: &'a (dyn Fn(&Path) -> Option<PathBuf> + Sync),
 }
 
 impl Search<'static> {
@@ -395,6 +412,7 @@ impl Search<'static> {
             path: std::env::var_os("PATH"),
             tools: tools_folder(),
             version: &installed_version,
+            behind: &node_behind,
         }
     }
 }
@@ -436,10 +454,19 @@ impl Tool {
                 .as_deref()
                 .map(|root| for_all_users(root, folder, program))
                 .unwrap_or_default(),
-            FoundBy::Path(name) => search
+            FoundBy::Path(names) => search
                 .path
                 .as_deref()
-                .and_then(|path| on_path(path, name))
+                .and_then(|path| on_path(path, names))
+                .and_then(|program| {
+                    // The sandbox needs the folder of the one it runs, not the script's.
+                    let script = program.extension().is_some_and(|ext| ext == "cmd");
+                    Candidate::new(if script {
+                        (search.behind)(&program)?
+                    } else {
+                        program
+                    })
+                })
                 .into_iter()
                 .collect(),
             FoundBy::RustHomes | FoundBy::Msvc => return None,
@@ -546,19 +573,17 @@ fn for_all_users(program_files: &Path, folder: &str, program: &str) -> Vec<Candi
         .collect()
 }
 
-/// The first program `name` on `path`: a version manager's link leads to the version it uses. Not
-/// one in a relative folder, which is another wherever the agent starts: a shared one, say, where
+/// The first program on `path` with one of `names`, the earlier name first in a folder. Not one
+/// in a relative folder, which is another wherever the agent starts: a shared one, say, where
 /// a step could put a program for the agent to run outside the sandbox.
-fn on_path(path: &OsStr, name: &str) -> Option<Candidate> {
-    let program = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+fn on_path(path: &OsStr, names: &[&str]) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(&program))
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|program| program.is_file())
-        .and_then(Candidate::new)
 }
 
-/// How long a program may take to say its version.
+/// How long a program may take to say its version and close its output.
 const VERSION_LIMIT: Duration = Duration::from_secs(10);
 
 /// What programs said of their versions, by their files and when those changed: each session's
@@ -574,7 +599,7 @@ fn installed_version(program: &Path) -> Option<String> {
     if let Some(version) = known(&VERSIONS.lock().unwrap()) {
         return Some(version);
     }
-    let said = said_version(program)?;
+    let said = answer(program, &["--version"], VERSION_LIMIT)?;
     version_in(&said)?;
     VERSIONS
         .lock()
@@ -584,30 +609,46 @@ fn installed_version(program: &Path) -> Option<String> {
     Some(said)
 }
 
-fn said_version(program: &Path) -> Option<String> {
-    let mut child = Command::new(program)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(None) if started.elapsed() < VERSION_LIMIT => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let out = child.wait_with_output().ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+/// The Node.js that `script`, a version manager's `node.cmd`, really runs. It is asked each time:
+/// another version may be set without a change of the script.
+fn node_behind(script: &Path) -> Option<PathBuf> {
+    let said = answer(script, &["-p", "process.execPath"], VERSION_LIMIT)?;
+    let real = PathBuf::from(said.trim());
+    (real.is_absolute() && real.is_file()).then_some(real)
+}
+
+/// The most of a program's answer that is read.
+const MAX_ANSWER: u64 = 64 * 1024;
+
+/// What `program` prints with `args`, if it succeeds. None when it hasn't ended within `limit`
+/// with its output closed, which a process it started may hold open: all of them end then.
+fn answer(program: &Path, args: &[&str], limit: Duration) -> Option<String> {
+    let asked = async {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut tree = Tree::spawn(&mut command).ok()?;
+        let mut out = tree.child().stdout.take()?.take(MAX_ANSWER);
+        let mut said = Vec::new();
+        // Before it is waited for: on Unix what it started can be ended only until then.
+        out.read_to_end(&mut said).await.ok()?;
+        let ended = tree.child().wait().await.ok()?;
+        let said = String::from_utf8_lossy(&said).into_owned();
+        ended.success().then_some(said)
+    };
+    // The caller's thread may be a Tokio runtime's, which can't block on another one.
+    let ask = || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().ok()?;
+        let said = runtime.block_on(async { tokio::time::timeout(limit, asked).await });
+        // A read that nothing ends isn't waited for.
+        runtime.shutdown_background();
+        said.ok()?
+    };
+    std::thread::scope(|scope| scope.spawn(ask).join().ok()?)
 }
 
 fn version_word(said: &str) -> Option<&str> {
@@ -630,6 +671,9 @@ pub(crate) fn version_in(said: &str) -> Option<Version> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     /// `tool`, whose archive for this machine is at `url`, with the tool in its folder `root`.
@@ -715,6 +759,7 @@ pub(crate) mod tests {
                 path: Some(std::env::join_paths(&self.path).unwrap()),
                 tools: Some(root.join("proofkin").join("tools")),
                 version: &|program| std::fs::read_to_string(program).ok(),
+                behind: &node_behind,
             }
         }
 
@@ -731,8 +776,9 @@ pub(crate) mod tests {
         let mut machine = FakeMachine::new();
         let folder = machine.bring(&POWERSHELL);
         machine.node_on_path("nodejs", "v22.1.0");
-        let look = || BuildTools::locate(None, Some(&machine.search(true)));
-        let (_, held) = BuildTools::held(look).await;
+        let search = machine.search(true);
+        let look = move || BuildTools::locate(None, Some(&search));
+        let (_, held) = BuildTools::held(look).await.unwrap();
         assert_eq!(held.len(), 1, "the machine's own Node.js needs none");
         let tools = folder.parent().unwrap().parent().unwrap();
         let upgrade = || brought_tools::remove_older("powershell", "999.0.0", tools).unwrap();
@@ -753,21 +799,37 @@ pub(crate) mod tests {
             .open(going.with_file_name("7.7.1.lock"))
             .unwrap();
         lock.try_lock().unwrap();
-        let find = || BuildTools::locate(None, Some(&machine.search(true)));
-        let (tools, held) = BuildTools::held(find).await;
+        let search = machine.search(true);
+        let find = move || BuildTools::locate(None, Some(&search));
+        let (tools, held) = BuildTools::held(find.clone()).await.unwrap();
         assert!(tools.powershell.is_none() && held.is_empty());
 
-        let looks = std::cell::Cell::new(0);
-        let look = || {
-            looks.set(looks.get() + 1);
-            if looks.get() == 2 {
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = looks.clone();
+        let look = move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 1 {
                 std::fs::remove_dir_all(&going).unwrap();
             }
             find()
         };
-        let (tools, held) = BuildTools::held(look).await;
+        let (tools, held) = BuildTools::held(look).await.unwrap();
         assert_eq!(tools.powershell.map(|found| found.folder), Some(older));
-        assert_eq!((held.len(), looks.get()), (1, 2));
+        assert_eq!((held.len(), looks.load(Ordering::SeqCst)), (1, 2));
+    }
+
+    /// The look asks programs their version, which may take seconds each.
+    #[tokio::test]
+    async fn the_runtimes_other_tasks_run_while_the_tools_to_hold_are_looked_for() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let look = move || {
+            let heard = told.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            heard.expect("the runtime's one thread is free for the other task");
+            BuildTools::default()
+        };
+        tokio::spawn(async move { tell.send(()) });
+        let (tools, held) = BuildTools::held(look).await.unwrap();
+        assert_eq!((tools, held.len()), (BuildTools::default(), 0));
     }
 
     #[test]
@@ -949,17 +1011,68 @@ pub(crate) mod tests {
         assert_eq!(machine.found(&NODE), Some((first, [16, 20, 2], false)));
     }
 
+    /// A version manager may put only a script on `PATH`: the sandbox gets the folder of the
+    /// Node.js that one runs, and neither Proofkin's copy nor a later one takes its place.
+    #[cfg(windows)]
+    #[test]
+    fn a_node_cmd_on_path_is_the_machines_node_it_runs_unless_a_node_exe_is_beside_it() {
+        let mut machine = FakeMachine::new();
+        let copy = machine.bring(&NODE);
+        let real = machine.install("versions/22", "node.exe", "v22.1.0");
+        let script = format!("@echo {}\r\n", real.join("node.exe").display());
+        let shims = machine.install("shims", "node.cmd", &script);
+        machine.path.push(shims.clone());
+        machine.node_on_path("later", "v24.1.0");
+        assert_eq!(machine.found(&NODE), Some((real, [22, 1, 0], false)));
+
+        std::fs::write(shims.join("node.exe"), "v20.1.0").unwrap();
+        let beside = Some((shims.clone(), [20, 1, 0], false));
+        assert_eq!(machine.found(&NODE), beside);
+
+        // A script that runs no Node.js is none.
+        std::fs::remove_file(shims.join("node.exe")).unwrap();
+        std::fs::write(shims.join("node.cmd"), "@exit /b 1\r\n").unwrap();
+        assert_eq!(machine.found(&NODE), Some((copy, [26, 15, 1], true)));
+    }
+
+    /// As a version manager's script may that starts an updater and ends.
+    #[test]
+    fn a_program_whose_output_stays_open_has_no_version_and_what_it_started_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join(NODE_NAMES[NODE_NAMES.len() - 1]);
+        #[cfg(windows)]
+        {
+            let waits =
+                "@powershell -NoProfile -Command Start-Sleep 3\r\n@echo late>\"%~dp0late\"\r\n";
+            std::fs::write(dir.path().join("waits.cmd"), waits).unwrap();
+            let starts = "@echo v22.1.0\r\n@start /b cmd /c \"%~dp0waits.cmd\"\r\n";
+            std::fs::write(&program, starts).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let starts = "#!/bin/sh\necho v22.1.0\n(sleep 5; echo late >\"${0%/*}/late\") &\n";
+            std::fs::write(&program, starts).unwrap();
+            let runs = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&program, runs).unwrap();
+        }
+        let said = answer(&program, &["--version"], Duration::from_secs(1));
+        assert_eq!(said, None);
+        std::thread::sleep(Duration::from_secs(7));
+        assert!(!dir.path().join("late").exists(), "what it started ran on");
+    }
+
     #[test]
     fn a_program_in_a_relative_folder_on_path_is_never_the_machines() {
         // This test's own program, whose folder is known by both its paths where it was built in
         // the folder it runs in.
         let program = std::env::current_exe().unwrap();
-        let name = program.file_stem().unwrap().to_str().unwrap();
+        let name = program.file_name().unwrap().to_str().unwrap();
         let folder = program.parent().unwrap();
-        assert!(on_path(folder.as_os_str(), name).is_some());
+        assert!(on_path(folder.as_os_str(), &[name]).is_some());
         if let Ok(relative) = folder.strip_prefix(std::env::current_dir().unwrap()) {
-            assert!(relative.join(program.file_name().unwrap()).is_file());
-            assert!(on_path(relative.as_os_str(), name).is_none());
+            assert!(relative.join(name).is_file());
+            assert!(on_path(relative.as_os_str(), &[name]).is_none());
         }
     }
 
@@ -993,7 +1106,7 @@ pub(crate) mod tests {
                  cmd /d /c 'echo a note 1>&2& exit {code}' 2>&1; \
                  \"succeeded: $?, code: $LASTEXITCODE\"; exit $LASTEXITCODE"
             );
-            let out = Command::new(pwsh.folder.join("pwsh.exe"))
+            let out = std::process::Command::new(pwsh.folder.join("pwsh.exe"))
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .output()
                 .unwrap();

@@ -2119,7 +2119,8 @@ function peerToolchainWarnings(p) {
 }
 
 /** The tools a model's shell needs, as the peer reports them (#4895), a line each: OK with its
- * version, and its size when Proofkin brought it; one that Proofkin is bringing there; or MISS
+ * version, its size when Proofkin brought it, and, while that is an older copy, that a newer one
+ * is on its way or why it couldn't be brought; one that Proofkin is bringing there; or MISS
  * with why, with why Proofkin couldn't bring it, and what helps on its machine. Null for a peer
  * that sends no report, as older ones don't: that says nothing of them. */
 function peerTools(p) {
@@ -2130,7 +2131,9 @@ function peerTools(p) {
     const size = typeof tool.size === "number" ? diskSize(tool.size) : null;
     const line = (kind, badge, ...notes) => el("li", {},
       el("span", { class: `badge ${kind}`, text: badge }), [` ${name}`, ...notes.filter(Boolean)].join(" · "));
-    if (tool.ok) return line("ok", "OK", tool.brought ? `brought by Proofkin${size ? `, ${size}` : ""}` : null);
+    if (tool.ok) return line("ok", "OK", tool.brought ? `brought by Proofkin${size ? `, ${size}` : ""}` : null,
+      tool.bringing ? "a newer version is being brought" : null,
+      tool.failed ? `Proofkin couldn't bring a newer version: ${tool.failed}` : null);
     if (tool.bringing) return line("neutral", "Being brought", size);
     return line("warn", "MISS", tool.why, peerToolFailed(tool), tool.help ? `On its machine: ${tool.help}` : null);
   }));

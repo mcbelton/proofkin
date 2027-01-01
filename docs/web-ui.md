@@ -1633,7 +1633,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
 - <a id="peers-list-and-tools"></a>**The tools a model's shell needs**
   ([#4895](https://github.com/mcbelton/proofkin/issues/4895)): a peer's **Details**, and a
   connected digital worker's row in Settings, list the tools the peer reports, a line each:
-  **OK** with its version, and its size when Proofkin brought it; **Being brought** while
+  **OK** with its version, its size when Proofkin brought it, and, while an older copy of
+  Proofkin's serves, that a newer one is being brought or why it couldn't be; **Being brought** while
   Proofkin brings it, with its size once it is there and until its check in the sandbox ends; or
   **MISS** with why, why Proofkin couldn't bring it if it tried, and the command or the sentence
   that helps on its machine. A peer that reports PowerShell 7 as missing takes no Copilot steps

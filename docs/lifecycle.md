@@ -973,8 +973,10 @@ and the model is told so. Linux and macOS don't change.
   Node.js when it has none at all ([where, and how to turn it
   off](install.md#the-tools-a-models-shell-needs-on-windows)). It says so in its terminal, and
   its row on the Peers page shows **Being brought**, then **OK** with its size. An older copy
-  that will do serves until the new one is there. A download that failed for a reason that may
-  pass, such as no network, is tried again while the worker runs, at most an hour apart.
+  that will do serves until the new one is there: its row stays **OK** and says that a newer
+  version is being brought, or why it couldn't be. A download that failed for a reason that may
+  pass, such as no network, is tried again while the worker runs, at most an hour apart. So is
+  one for which the disk was full or the folder couldn't be written, once an hour.
 - **Each start checks the tools from the inside.** The worker asks each tool for its version
   in the model's sandbox and tells its boss the result, a line a tool: `OK`, or `MISS` with why
   and what helps. `proofkin doctor` shows the same lines
@@ -988,10 +990,11 @@ and the model is told so. Linux and macOS don't change.
   member, or the step waits for one when none can take it
   ([placing steps](plans.md#plan-powershell)). Once it has one, it takes them again without a
   restart.
-- **A check without an answer refuses nothing.** When the sandbox doesn't start, a command ran
-  beside it, or PowerShell hung there, the line is a `MISS`, but the worker still takes steps
-  with a shell while the machine has a PowerShell 7 that will do. On a host without a sandbox
-  they run [without the shell tool](security-model.md#the-shell-sandbox-full), as before.
+- **A check without an answer refuses nothing.** When the shell doesn't start, a command ran
+  beside the sandbox, or PowerShell hung there, the line is a `MISS`, but the worker still takes
+  steps with a shell while the machine has a PowerShell 7 that will do. On a host without a
+  sandbox it takes them with or without one: they run
+  [without the shell tool](security-model.md#the-shell-sandbox-full), as before.
 - **Other work goes on.** Steps whose model gets no shell (reading, searching, edits in a
   folder without full access) are still taken, and so are Claude's and Codex's, which don't use
   this shell, and a pull request step whose rounds one of them runs.

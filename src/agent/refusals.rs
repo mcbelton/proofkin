@@ -37,6 +37,12 @@ pub(super) fn gets_shell(task: &LlmTask, access: Access) -> bool {
     }
 }
 
+/// Whether `error` refused to run a model that gets a shell, before it was asked anything, for
+/// want of a PowerShell 7 (#4895).
+pub(super) fn no_powershell_to_run(error: &anyhow::Error) -> bool {
+    crate::audit::refused_by(error) == Some("powershell")
+}
+
 impl Inner {
     /// Why this agent doesn't take `task`, which it would run with `access` (#4895): its model
     /// would get the Copilot CLI's shell, and by what this agent tells its peers of its tools
@@ -352,22 +358,85 @@ mod tests {
 
     use super::*;
     use crate::agent::connections::tests::connected_peer;
+    use crate::agent::quota::StepKey;
     use crate::agent::tests::{grant, local_peer};
     use crate::agent::workspace::Leftovers;
     use crate::agent::{ShellToolsProbe, TaskRun};
+    use crate::evidence::{Evidence, EvidenceKind, GitCommit};
     use crate::llm::policy::tools::{look, tests::FakeMachine};
+    use crate::pulls::retry::PullRef;
+    use crate::pulls::{PullRequestAsk, PullTakeover};
     use crate::shares::ShareStore;
 
-    /// Whether [`Inner::admit_task`] takes `task` of `boss`'s, and why not.
-    fn admitted(worker: &Agent, boss: &EndpointId, task: &LlmTask) -> Result<(), String> {
-        let mut run = TaskRun {
+    /// Serves Claude and Copilot.
+    struct Serves;
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for Serves {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Claude, Provider::Copilot]
+        }
+
+        async fn execute(
+            &self,
+            _: &LlmTask,
+            _: &crate::llm::TaskContext,
+        ) -> anyhow::Result<crate::llm::Ran> {
+            unreachable!("no task runs")
+        }
+    }
+
+    /// Opens no pull request.
+    struct NoPulls;
+
+    #[async_trait::async_trait]
+    impl crate::pulls::PullRequests for NoPulls {
+        async fn open(
+            &self,
+            _: &str,
+            _: &crate::pulls::PullRequestAsk,
+            _: &[String],
+            _: &crate::pulls::Asked,
+        ) -> anyhow::Result<crate::pulls::Opened> {
+            unreachable!("none is opened")
+        }
+
+        async fn find(
+            &self,
+            _: &str,
+            _: &crate::pulls::PullRequestAsk,
+        ) -> anyhow::Result<Option<crate::pulls::Opened>> {
+            unreachable!("none is looked for")
+        }
+
+        async fn status(&self, _: &str, _: u64) -> anyhow::Result<crate::pulls::Status> {
+            unreachable!("none is followed")
+        }
+
+        async fn request_reviews(
+            &self,
+            _: &str,
+            _: u64,
+            _: &[String],
+        ) -> Vec<crate::pulls::Review> {
+            unreachable!("none is reviewed")
+        }
+    }
+
+    fn unused_run(step: Option<StepKey>) -> TaskRun {
+        TaskRun {
             granted: None,
             leftovers: Leftovers::new(),
             counted: None,
             sessions: None,
-            step: None,
-        };
-        let taken = worker.inner.admit_task(boss, task, &mut run);
+            step,
+            in_quota: None,
+        }
+    }
+
+    /// Whether [`Inner::admit_task`] takes `task` of `boss`'s, and why not.
+    fn admitted(worker: &Agent, boss: &EndpointId, task: &LlmTask) -> Result<(), String> {
+        let taken = worker.inner.admit_task(boss, task, &mut unused_run(None));
         taken.map(|_| ()).map_err(|error| error.to_string())
     }
 
@@ -433,22 +502,6 @@ mod tests {
     /// provider its rounds run on here.
     #[tokio::test]
     async fn a_worker_without_powershell_7_takes_claudes_tasks_and_rounds() {
-        struct Serves;
-        #[async_trait::async_trait]
-        impl crate::llm::Executor for Serves {
-            fn providers(&self) -> Vec<Provider> {
-                vec![Provider::Claude, Provider::Copilot]
-            }
-
-            async fn execute(
-                &self,
-                _: &LlmTask,
-                _: &crate::llm::TaskContext,
-            ) -> anyhow::Result<crate::llm::Ran> {
-                unreachable!("no task runs")
-            }
-        }
-
         let machine = FakeMachine::new();
         let dir = tempfile::tempdir().unwrap();
         let boss = SecretKey::generate().public();
@@ -484,6 +537,83 @@ mod tests {
         assert!(refused(Some(Provider::Copilot)));
         assert!(!refused(Some(Provider::Claude)));
         assert!(!refused(Some(Provider::Codex)), "Claude runs them here");
+        worker.shutdown().await;
+    }
+
+    /// Issue #4895: a pull request step whose work Copilot did is refused without a PowerShell 7
+    /// only once its signed record is read, after it was admitted: it gives its place in the
+    /// hourly quota back. A refused round of a step counted before leaves that step counted.
+    #[tokio::test]
+    async fn a_pull_request_step_refused_without_powershell_7_doesnt_count_toward_the_quota() {
+        let machine = FakeMachine::new();
+        let dir = tempfile::tempdir().unwrap();
+        let boss = SecretKey::generate().public();
+        let mut config = local_peer("worker");
+        config.shares = ShareStore::with_data(dir.path().to_path_buf());
+        let share = &mut config.shares.shares[0];
+        share.max_access = Access::Full;
+        share.worktrees = true;
+        share.pull_requests = true;
+        let mut entry = grant("boss", boss, crate::shares::DATA_SHARE);
+        entry.access = Access::Full;
+        config.trust.allow(entry);
+        config.executor = Some(Arc::new(Serves));
+        config.pulls = Some(Arc::new(NoPulls));
+        let search = machine.search(true);
+        config.shell_tools = Some(Arc::new(move || look(&search)));
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+        worker.inner.find_shell_tools().await;
+
+        // Another worker did the work, on Copilot, and followed its pull request until now.
+        let first = SecretKey::generate();
+        let mut signed = Evidence::new(EvidenceKind::Task, "first", first.public(), boss, 1);
+        signed.provider = Some(Provider::Copilot);
+        signed.git = Some(GitCommit {
+            branch: "p2p/boss/1".into(),
+            base: "ba5e".into(),
+            commit: Some("c0ffee".into()),
+            files: vec!["a.txt".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        let mut ask: PullRequestAsk = serde_json::from_value(serde_json::json!({
+            "branch": "p2p/boss/1", "commit": "c0ffee", "title": "Ship it",
+        }))
+        .unwrap();
+        ask.takeover = Some(Box::new(PullTakeover {
+            pull: PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+            },
+            signed: signed.sign("", &first),
+            from: "first".into(),
+            why: "first went offline".into(),
+            round: None,
+            workers: Vec::new(),
+        }));
+        let mut task = LlmTask::new(Provider::Copilot, "follow the pull request");
+        task.pull_request = Some(Box::new(ask.clone()));
+        let refuse = async |step: Option<StepKey>| {
+            let mut run = unused_run(step);
+            let opened = worker
+                .inner
+                .open_pull_request(&boss, "boss", 1, &task, &ask, None, &mut run);
+            let error = opened.await.err().expect("it is refused");
+            assert_eq!(crate::audit::refused_by(&error), Some("powershell"));
+            assert!(run.granted.is_none(), "its answer says it was refused");
+        };
+        let used = || worker.inner.answer_quota(&boss, None).unwrap().used;
+
+        let ship = StepKey::new(Some("r1".into()), "ship".into(), ask.branch.clone());
+        refuse(None).await;
+        refuse(Some(ship.clone())).await;
+        assert_eq!(used(), 0);
+
+        let mut counted = unused_run(Some(ship.clone()));
+        worker.inner.admit_task(&boss, &task, &mut counted).unwrap();
+        refuse(Some(ship)).await;
+        assert_eq!(used(), 1);
         worker.shutdown().await;
     }
 

@@ -83,6 +83,13 @@ assert.deepEqual(toolLines([bringing, { ...bringing, brought: true, size: 256 * 
   ["badge neutral", "Being brought PowerShell 7 7.7.1"],
   ["badge neutral", "Being brought PowerShell 7 7.7.1 · 256 MiB"],
 ], "one on its way, then with its size until its check in the sandbox ends");
+// An older copy serves while a newer one is on its way, or couldn't be brought.
+const older = { name: "PowerShell 7", ok: true, version: "7.5.0", brought: true, size: 250 * MIB };
+assert.deepEqual(toolLines([{ ...older, bringing: true }, { ...older, failed: "no network" }]), [
+  ["badge ok", "OK PowerShell 7 7.5.0 · brought by Proofkin, 250 MiB · a newer version is being brought"],
+  ["badge ok", "OK PowerShell 7 7.5.0 · brought by Proofkin, 250 MiB · Proofkin couldn't bring a newer version: no network"],
+]);
+assert.equal(vmApi.peerNoShell({ tools: [{ ...older, bringing: true }] }), null);
 // One brought that doesn't start in the sandbox isn't on its way.
 assert.deepEqual(toolLines([{ name: "Node.js", ok: false, brought: true, why: "it can't be started in the sandbox" }]),
   [["badge warn", "MISS Node.js · it can't be started in the sandbox"]]);

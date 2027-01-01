@@ -46,7 +46,7 @@ impl ToolCheck for InSandbox {
 /// Why a tool is MISS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Why {
-    /// The sandbox itself didn't start, so nothing is known of the tool.
+    /// The host has no sandbox, so nothing is known of the tool, and its models get no shell.
     NoSandbox,
     /// No shell started, for another reason: the Copilot CLI is missing or failed, say.
     NoShell,
@@ -66,6 +66,8 @@ enum Why {
     NoVersion(Option<i64>),
     /// It said its version, but its command ended with this code.
     Failed(i64),
+    /// It said its version, but the CLI didn't say how its command ended.
+    NoEnd,
 }
 
 impl Why {
@@ -99,6 +101,7 @@ impl Why {
             Why::NoVersion(Some(code)) => format!("it said no version (exit code {code})"),
             Why::NoVersion(None) => "it said no version".to_owned(),
             Why::Failed(code) => format!("it said its version but failed (exit code {code})"),
+            Why::NoEnd => "it said its version, but not whether its command succeeded".to_owned(),
         }
     }
 
@@ -106,7 +109,7 @@ impl Why {
     fn no_answer(&self) -> bool {
         matches!(
             self,
-            Why::NoSandbox | Why::NoShell | Why::NotSandboxed | Why::Hung
+            Why::NoSandbox | Why::NoShell | Why::NotSandboxed | Why::Hung | Why::NoEnd
         )
     }
 
@@ -116,7 +119,7 @@ impl Why {
             Why::NoSandbox | Why::NotSandboxed if cfg!(target_os = "linux") => {
                 "install Bubblewrap (bwrap), e.g. sudo apt install bubblewrap"
             }
-            Why::NoSandbox | Why::NotSandboxed => UPDATE_CLI,
+            Why::NoSandbox | Why::NotSandboxed | Why::NoEnd => UPDATE_CLI,
             Why::NoShell => "run `proofkin doctor` on it: it says why",
             _ => tool.help,
         }
@@ -143,6 +146,7 @@ fn judge(tool: &Tool, answer: &Answer, on_machine: bool) -> Result<String, Why> 
         return match tool.oldest {
             Some(oldest) if !tool.will_do(*numbers) => Err(Why::TooOld { version, oldest }),
             _ if tool.is_preview(&version) => Err(Why::Preview { version }),
+            _ if answer.code.is_none() => Err(Why::NoEnd),
             _ => Ok(version),
         };
     }
@@ -200,13 +204,17 @@ fn report(tool: &Tool, judged: Result<String, Why>, outside: Outside) -> ToolRep
         Ok(version) => (Some(version), None),
         Err(why) => (None, Some(why)),
     };
+    // Its models get no shell then, so their work needs no tool for one.
+    let no_sandbox = why == Some(Why::NoSandbox);
+    let no_answer = why.as_ref().is_some_and(Why::no_answer);
     ToolReport {
         name: tool.name.to_owned(),
         ok: why.is_none(),
         version,
         brought: outside.brought.is_some(),
         size: outside.brought,
-        unchecked: outside.found && why.as_ref().is_some_and(Why::no_answer),
+        unchecked: no_sandbox || outside.found && no_answer,
+        no_sandbox,
         help: why.as_ref().map(|why| why.help(tool).to_owned()),
         why: why.map(|why| why.text()),
         ..ToolReport::default()
@@ -434,8 +442,8 @@ mod tests {
         }
     }
 
-    /// A sandbox that gave no answer, for each of the three reasons, leaves PowerShell 7 MISS, but
-    /// is no reason to refuse work while the machine has one (#4895).
+    /// A check without an answer, for each of these reasons, leaves PowerShell 7 MISS, but is no
+    /// reason to refuse work while the machine has one (#4895).
     fn refuses_work(why: Why, found: bool) -> bool {
         let outside = Outside {
             found,
@@ -447,10 +455,11 @@ mod tests {
         no_powershell(Some(&[line])).is_some()
     }
 
+    /// Without a sandbox a model gets no shell, so its work needs no PowerShell 7.
     #[test]
-    fn a_sandbox_that_didnt_start_refuses_no_work_while_the_machine_has_powershell_7() {
+    fn a_host_without_a_sandbox_refuses_no_work_with_or_without_a_powershell_7() {
         assert!(!refuses_work(Why::NoSandbox, true));
-        assert!(refuses_work(Why::NoSandbox, false));
+        assert!(!refuses_work(Why::NoSandbox, false));
     }
 
     #[test]
@@ -508,6 +517,26 @@ mod tests {
             assert_eq!(report.why.as_deref(), Some(expected));
             assert_eq!(report.help.as_deref(), Some(tool.help));
         }
+    }
+
+    /// Cut short, say, or in a newer CLI's words. Of the linker too, which fails as it says it.
+    #[test]
+    fn a_version_without_how_its_command_ended_isnt_ok_and_refuses_no_work() {
+        for (tool, text) in [
+            (&POWERSHELL, "PowerShell 7.7.1"),
+            (
+                &MSVC,
+                "Microsoft (R) Incremental Linker Version 14.52.37032.0",
+            ),
+        ] {
+            let unended = Answer {
+                code: None,
+                ..said(text, 0)
+            };
+            assert_eq!(judge(tool, &unended, true), Err(Why::NoEnd));
+        }
+        assert!(!refuses_work(Why::NoEnd, true));
+        assert!(refuses_work(Why::NoEnd, false));
     }
 
     #[tokio::test]

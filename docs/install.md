@@ -273,8 +273,9 @@ administrator rights:
 - **If a download fails,** the agent starts all the same and says why. When the reason may pass
   (no network, a broken, refused or blocked download, a busy folder), it tries again while it
   runs: after 5 minutes, then after twice as long each time, up to an hour, unless `bring_tools`
-  is off by then. Otherwise it tries at its next start. To do it yourself, use the command it
-  prints:
+  is off by then. After a full disk or a folder it couldn't write, it tries once an hour, as each
+  try may download the archive again. Otherwise, as after a wrong checksum, it tries at its next
+  start. To do it yourself, use the command it prints:
   `winget install --id Microsoft.PowerShell -e --source winget --installer-type wix` for
   PowerShell (an install from the Microsoft Store or for one user won't do), or
   [nodejs.org](https://nodejs.org) for Node.js. A running agent finds a new PowerShell 7 within

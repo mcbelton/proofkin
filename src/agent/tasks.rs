@@ -11,6 +11,7 @@ use super::approvals::{ApprovalAsk, CHANGES_ASKED};
 use super::check_run::StepChecks;
 use super::pull_rounds::{CheckBaseline, checks_to_run, ci_runs_tests};
 use super::quota::{QuotaReached, StepKey};
+use super::refusals::no_powershell_to_run;
 use super::slots::WaitKind;
 use super::{Agent, Event, HOUR, Inner, Served, TaskRun, TaskStop, lead, workspace};
 use crate::audit::{AuditEntry, Outcome, QuestionFailure};
@@ -550,6 +551,7 @@ impl Inner {
         }
         if counts {
             window.admit(run.step.clone(), now);
+            run.in_quota = Some((entry_id, now));
         }
         run.counted = counted;
         drop(log);
@@ -588,6 +590,7 @@ impl Inner {
             counted: None,
             sessions: self.task_sessions(id, task_id),
             step: StepKey::of(&task, origin.as_ref()),
+            in_quota: None,
         };
         let mut stop = None;
         let mut machine_stop = None;
@@ -959,18 +962,28 @@ impl Inner {
                     return Err(e);
                 }
             }
-            self.attempt_task(
-                executor.as_ref(),
-                id,
-                from,
-                task_id,
-                task,
-                origin,
-                ctx,
-                &share,
-                &run.leftovers,
-            )
-            .await
+            let done = self
+                .attempt_task(
+                    executor.as_ref(),
+                    id,
+                    from,
+                    task_id,
+                    task,
+                    origin,
+                    ctx,
+                    &share,
+                    &run.leftovers,
+                )
+                .await;
+            if done.as_ref().is_err_and(no_powershell_to_run) {
+                // Refused after all: PowerShell 7 went while it waited. Its requester hears that
+                // before the answer, and so places it elsewhere (#4895).
+                run.granted = None;
+                self.find_shell_tools().await;
+                self.tools_due.notify_one();
+                self.uncount(id, run);
+            }
+            done
         };
         // A deployed agent's budget: no task runs longer than it allows.
         let limit = self
@@ -2460,6 +2473,17 @@ Your task:
                 Ok(ran) => ran,
                 // Questions never retry or make workspace changes. Keep the error type for audit.
                 Err(error) if task.question_only => return Err(error),
+                // There is no PowerShell 7 for its shell any more, and no model was asked: no
+                // attempt is used, and its requester places the step elsewhere (#4895).
+                Err(error)
+                    if used == 1
+                        && !resolving
+                        && !past
+                        && tried.len() == 1
+                        && no_powershell_to_run(&error) =>
+                {
+                    return Err(error);
+                }
                 // A provider failure goes on on the next route its release passed on. With
                 // none it can run on, and no switch yet, it is handled as before: retried.
                 // A silent model's attempt is a try, so it is always retried.
@@ -4251,6 +4275,7 @@ mod tests {
                 counted: None,
                 sessions: None,
                 step: None,
+                in_quota: None,
             };
             let task = LlmTask::new(crate::llm::Provider::Copilot, "edit").in_share("desk");
             let (context, _) = agent.inner.admit_task(&boss, &task, &mut run)?;

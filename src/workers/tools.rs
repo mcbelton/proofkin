@@ -3,15 +3,19 @@
 //! is on its way and why one couldn't come, and removes the older copies. Whether one that is
 //! there will do is for the agent's check in the sandbox to say ([`crate::tool_check`]). So the
 //! first start after an upgrade brings the version the new release names. A tool that couldn't
-//! be brought for a reason that may pass, such as no network, is tried again while the worker
-//! runs, the others at its next start. All of it goes on beside the worker, which serves
-//! meanwhile.
+//! be brought for a reason that may pass, such as no network or a full disk, is tried again
+//! while the worker runs, the others at its next start. All of it goes on beside the worker,
+//! which serves meanwhile.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use crate::agent::Agent;
+use crate::brought_tools::Again;
 use crate::brought_tools::missing::{Machine, State};
+use crate::llm::policy::tools::{Brought, Tool};
 use crate::profile::Profile;
 use crate::protocol::ToolReport;
 
@@ -19,7 +23,8 @@ use crate::protocol::ToolReport;
 const REMOVE_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// How long after a tool couldn't be brought for a reason that may pass it is tried again. It
-/// waits twice as long each time, up to the second.
+/// waits twice as long each time, up to the second, or that long from the start
+/// ([`Again::Seldom`]).
 const BRING_AGAIN: [Duration; 2] = [Duration::from_secs(5 * 60), Duration::from_secs(60 * 60)];
 
 /// Brings what is missing, for the worker `agent` of `profile`.
@@ -43,70 +48,89 @@ async fn keep(
     [first, longest]: [Duration; 2],
     tell: impl Fn(ToolReport),
 ) {
-    let mut wait = first;
-    let mut lacks = true;
+    let start = Instant::now();
+    // The tools still to bring: when each is tried, and how long it waits if that fails.
+    let mut due: Vec<_> = machine.tools().map(|tool| (tool, start, first)).collect();
     loop {
-        lacks = lacks && provide(machine, profile, &tell).await;
-        let older_left = remove_older(machine).await;
-        if lacks {
-            tokio::time::sleep(wait).await;
-            wait = longest.min(wait * 2);
-        } else if older_left {
-            tokio::time::sleep(REMOVE_AGAIN).await;
-        } else {
-            return;
+        let mut left = Vec::new();
+        for (tool, at, wait) in due {
+            if at > Instant::now() {
+                left.push((tool, at, wait));
+                continue;
+            }
+            match provide_tool(machine, profile, tool, &tell).await {
+                Some(Again::Soon) => {
+                    left.push((tool, Instant::now() + wait, longest.min(wait * 2)));
+                }
+                Some(Again::Seldom) => left.push((tool, Instant::now() + longest, wait)),
+                None => {}
+            }
         }
+        due = left;
+        let older_left = remove_older(machine).await;
+        let remove = older_left.then(|| Instant::now() + REMOVE_AGAIN);
+        let Some(next) = due.iter().map(|(_, at, _)| *at).chain(remove).min() else {
+            return;
+        };
+        tokio::time::sleep_until(next).await;
     }
 }
 
-/// Brings each tool `machine` lacks, unless `profile` has that turned off now, and `tell`s of
-/// each that it is on its way, then that it is there, not checked yet, or why it couldn't come.
-/// Returns whether one couldn't for a reason that may pass.
-pub(crate) async fn provide(
+/// Brings `tool` if `machine` lacks it, unless `profile` has that turned off now, and `tell`s
+/// that it is on its way, then that it is there, not checked yet, or why it couldn't come.
+/// Returns how soon to try again, if that can help.
+async fn provide_tool(
     machine: &Machine,
     profile: &Profile,
+    (tool, brought): (&'static Tool, &'static Brought),
     tell: impl Fn(ToolReport),
-) -> bool {
-    let mut again = false;
-    let bring = profile.brings_tools();
-    for (tool, brought) in machine.tools() {
-        let line = ToolReport {
-            name: tool.name.to_owned(),
-            help: Some(tool.help.to_owned()),
-            ..ToolReport::default()
-        };
-        let on_its_way = ToolReport {
-            version: Some(brought.version.to_owned()),
-            bringing: true,
-            ..line.clone()
-        };
-        let starts = || {
-            eprintln!("bringing {} ({})", tool.name, brought.version);
-            tell(on_its_way.clone());
-        };
-        let state = machine.provide(tool, bring, starts).await;
-        if let Some(text) = state.told(tool, brought) {
-            eprintln!("{text}");
-        }
-        match state {
-            State::Here {
-                size, new: true, ..
-            } => tell(ToolReport {
+) -> Option<Again> {
+    let line = ToolReport {
+        name: tool.name.to_owned(),
+        help: Some(tool.help.to_owned()),
+        ..ToolReport::default()
+    };
+    let on_its_way = ToolReport {
+        version: Some(brought.version.to_owned()),
+        bringing: true,
+        ..line.clone()
+    };
+    let starts = || {
+        eprintln!("bringing {} ({})", tool.name, brought.version);
+        tell(on_its_way.clone());
+    };
+    let state = machine.provide(tool, profile.brings_tools(), starts).await;
+    if let Some(text) = state.told(tool, brought) {
+        eprintln!("{text}");
+    }
+    match state {
+        State::Here {
+            size, new: true, ..
+        } => {
+            tell(ToolReport {
                 brought: true,
                 size,
                 ..on_its_way
-            }),
-            State::Failed(error) => {
-                again |= error.reason.may_pass();
-                tell(ToolReport {
-                    failed: Some(error.for_peers()),
-                    ..line
-                });
-            }
-            State::Here { .. } | State::Missing => {}
+            });
+            None
         }
+        State::Failed(error) => {
+            tell(ToolReport {
+                failed: Some(error.for_peers()),
+                ..line
+            });
+            error.reason.again()
+        }
+        State::Here { .. } | State::Missing => None,
     }
-    again
+}
+
+/// Brings each tool `machine` lacks, once ([`provide_tool`]).
+#[cfg(test)]
+pub(crate) async fn provide(machine: &Machine, profile: &Profile, tell: impl Fn(ToolReport)) {
+    for tool in machine.tools() {
+        provide_tool(machine, profile, tool, &tell).await;
+    }
 }
 
 /// Removes the older copies nothing uses, and says whether any is left.
@@ -130,7 +154,7 @@ mod tests {
     use super::*;
     use crate::brought_tools::hold;
     use crate::brought_tools::missing::tests::Fixture;
-    use crate::llm::policy::tools::{NODE, POWERSHELL, Tool};
+    use crate::llm::policy::tools::{NODE, POWERSHELL};
 
     /// A worker's profile.
     struct Worker {
@@ -246,6 +270,39 @@ mod tests {
         assert_eq!([starts, again], [&on_its_way(&NODE, None); 2]);
         assert_eq!(*there, on_its_way(&NODE, Some(4)));
         assert_eq!(fixture.server.asked(), 3, "PowerShell 7 came at the first");
+    }
+
+    /// A folder that can't be written, as while a virus scanner holds it, is tried again too, but
+    /// at the longest wait from the start: a try may download the archive again.
+    #[tokio::test]
+    async fn a_folder_that_cant_be_written_is_tried_again_at_the_longest_wait_from_the_start() {
+        let fixture = Fixture::new(true).await;
+        let worker = Worker::new();
+        let machine = Arc::new(fixture.machine(true));
+        let tools = fixture.fake.root.path().join("proofkin").join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let in_the_way = tools.join(POWERSHELL.brought.unwrap().name);
+        std::fs::write(&in_the_way, "").unwrap();
+        let told = RefCell::new(Vec::new());
+        let tell = |tool: ToolReport| {
+            if tool.failed.is_some() {
+                std::fs::remove_file(&in_the_way).unwrap();
+            }
+            told.borrow_mut().push(tool);
+        };
+        let waits = [Duration::from_secs(60 * 60), Duration::from_millis(1)];
+        let kept = keep(&machine, &worker.profile, waits, tell);
+        let in_time = tokio::time::timeout(Duration::from_secs(60), kept).await;
+        in_time.expect("it waits the longest wait, here the shorter one");
+        let mut told = told.into_inner();
+        told.retain(|tool| tool.name == POWERSHELL.name);
+        let [starts, failed, again, there] = &told[..] else {
+            panic!("{told:?}");
+        };
+        let why = failed.failed.as_deref();
+        assert_eq!(why, Some("its folder can't be written"));
+        assert_eq!([starts, again], [&on_its_way(&POWERSHELL, None); 2]);
+        assert_eq!(*there, on_its_way(&POWERSHELL, Some(8)));
     }
 
     /// The owner can turn it off while a worker waits to try again.

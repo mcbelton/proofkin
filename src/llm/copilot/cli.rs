@@ -7,6 +7,7 @@ use std::process::Stdio;
 use copilot_sdk::{ClientMode, ClientOptions, RuntimeConnection, SpawnedProcessOptions};
 
 use super::*;
+use crate::llm::policy::tools::NODE_NAMES;
 use crate::profile::{INHERITED_CREDENTIAL_VARS, MODEL_SHELL_VAR};
 
 /// Why there is no Copilot CLI to start.
@@ -37,13 +38,6 @@ fn default_copilot_cli() -> Option<PathBuf> {
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
         .find(|p| p.is_file())
 }
-
-/// How Node.js is named on `PATH`.
-const NODE_NAMES: &[&str] = if cfg!(windows) {
-    &["node.exe", "node.cmd"]
-} else {
-    &["node"]
-};
 
 /// `path` (a `PATH`) with the folder of the Node.js that its `node` really runs first, when
 /// that `node` is a version manager's shim (nvm for Windows, Volta): inside the model's

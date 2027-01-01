@@ -19803,6 +19803,90 @@ async fn a_step_refused_for_want_of_powershell_7_moves_to_another_member() {
     );
 }
 
+/// Finds PowerShell 7 gone each time it is to run a task, as the Copilot CLI's runs do (#4895).
+#[derive(Default)]
+struct LosesPowershell {
+    gone: AtomicBool,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl Executor for LosesPowershell {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _task: &LlmTask, _ctx: &TaskContext) -> anyhow::Result<Ran> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        self.gone.store(true, Ordering::SeqCst);
+        Err(anyhow::Error::new(proofkin::audit::Refusal {
+            by: "powershell",
+            message: "this machine has no PowerShell 7".into(),
+        }))
+    }
+}
+
+/// Issue #4895: m1's PowerShell 7 goes after m1 took the step's task, before its model starts. m1
+/// doesn't try again: it refuses the task, which doesn't count toward the boss's quota there, and
+/// the step goes to m2, saying why.
+#[tokio::test]
+async fn a_step_whose_powershell_7_went_after_it_was_taken_moves_to_another_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut boss = Node::new("boss");
+    let mut m1 = Node::new("m1");
+    let model = Arc::new(LosesPowershell::default());
+    m1.executor = Some(model.clone());
+    let mut m2 = Node::new("m2").serving(vec![Provider::Copilot]);
+    for member in [&mut m1, &mut m2] {
+        mutual(member, &mut boss);
+        member.shares.add("app", dir.path(), Access::Full).unwrap();
+        member.grant("boss", Access::Full, &["app"]);
+    }
+    let machine = model.clone();
+    let (m1, _e1) = m1
+        .start_with(|config| {
+            config.shell_tools = Some(Arc::new(move || {
+                Some(vec![proofkin::protocol::ToolReport {
+                    name: "PowerShell 7".into(),
+                    ok: !machine.gone.load(Ordering::SeqCst),
+                    ..Default::default()
+                }])
+            }));
+        })
+        .await;
+    let (m2, _e2) = m2.start().await;
+    let (boss, _be) = boss.start().await;
+    boss.connect(m1.addr()).await.unwrap();
+    boss.connect(m2.addr()).await.unwrap();
+    wait_for_peers(&boss, 2).await;
+    let mut squads = SquadStore::default();
+    squads.set("devs", vec!["m1".into(), "m2".into()]).unwrap();
+
+    let plan = Plan::parse("work #devs:app do it").unwrap();
+    let mut log = Vec::new();
+    let states = run_plan(&boss, &squads, &plan, |_, state| {
+        if let StepState::Running { peer, progress } = state {
+            let text = progress.as_ref().map(|p| p.text.clone());
+            log.push((peer.clone(), text.unwrap_or_default()));
+        }
+    })
+    .await;
+    assert!(
+        matches!(&states["work"], StepState::Done { peer, .. } if peer == "m2"),
+        "{:?}",
+        states["work"]
+    );
+    assert_eq!(model.runs.load(Ordering::SeqCst), 1);
+    assert!(
+        log.iter().any(|(peer, text)| peer == "m2"
+            && text.contains("m1 skipped: it has no PowerShell 7 that starts in the sandbox")),
+        "{log:?}"
+    );
+    let peers = boss.peers();
+    let load = peers.iter().find(|p| p.name == "m1").unwrap().load;
+    assert_eq!(load.unwrap().quota.unwrap().used, 0);
+}
+
 /// PIN-1 (#2400): a squad step w1 refused, which went on to w2, and which its owner then moves
 /// to `@w1` (w1 taking the boss's tasks again by then) is sent to w1 and done there. The
 /// members the step was tried on don't keep it off the peer it is moved to: it failed at once

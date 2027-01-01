@@ -68,8 +68,8 @@ report after api,tests @helper Write a one-paragraph status report
 - <a id="plan-powershell"></a>A Copilot step whose model gets a shell (full access in its folder,
   and not `access=read`), or a pull request step whose rounds run on Copilot there, never goes to
   a Windows peer that reports no PowerShell 7 that starts in the sandbox (issue #4895); Claude's
-  and Codex's do. Nor is a peer passed over whose check in the sandbox got no answer while its
-  machine has one. A squad step goes to another member
+  and Codex's do. Nor is a peer passed over that has no sandbox, or whose check in the sandbox got
+  no answer while its machine has one. A squad step goes to another member
   (`w1 skipped: it has no PowerShell 7 that starts in the sandbox`), also when the peer refused
   it for that, which uses up no attempt; a step pinned with `or #squad` goes to its squad. With
   no member that has one, or pinned without a fallback, it waits, its card giving the command to

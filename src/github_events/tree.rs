@@ -1,7 +1,8 @@
 //! The processes of a subscription, which end together: `gh webhook forward` runs gh's webhook
 //! extension (`gh-webhook`) as a process of its own, which holds gh's output and the
 //! repository's one forward. Killing gh alone would leave it running, so a renewed forward
-//! would fail with `Hook already exists` and the old one would go on printing events.
+//! would fail with `Hook already exists` and the old one would go on printing events. A program
+//! asked for its version ([`crate::llm::policy::tools`]) ends with what it started too.
 
 use std::io;
 
@@ -10,7 +11,7 @@ use tokio::process::{Child, Command};
 /// A started command and the processes it starts, all killed when it is dropped: on Windows
 /// those of a job object that kills them once closed, which holds the command from before it
 /// runs; on Unix its process group. Elsewhere, only the command itself.
-pub(super) struct Tree {
+pub(crate) struct Tree {
     child: Child,
     /// Closing it kills every process in it.
     #[cfg(windows)]
@@ -20,7 +21,7 @@ pub(super) struct Tree {
 impl Tree {
     /// Starts `cmd` with what it starts in its tree. On Windows it starts suspended and runs
     /// once its job holds it; one that can't have a job runs without one.
-    pub(super) fn spawn(cmd: &mut Command) -> io::Result<Self> {
+    pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Self> {
         #[cfg(windows)]
         {
             const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -41,7 +42,7 @@ impl Tree {
         }
     }
 
-    pub(super) fn child(&mut self) -> &mut Child {
+    pub(crate) fn child(&mut self) -> &mut Child {
         &mut self.child
     }
 }

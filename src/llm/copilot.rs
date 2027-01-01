@@ -465,7 +465,7 @@ impl CopilotBackend {
             env.push(("COPILOT_GH_HOST".to_owned(), creds.host.clone().into()));
         }
         // Held before it starts, so that nothing removes them in between.
-        let (tools, held) = BuildTools::held(BuildTools::from_env).await;
+        let (tools, held) = BuildTools::held(BuildTools::from_env).await?;
         let shell = shell_env(&tools, &RustToolchain::from_env(), std::env::var_os("PATH")).await?;
         let powershell = first_powershell(&shell, &tools);
         env.extend(shell);
@@ -4637,6 +4637,7 @@ mod tests {
             path: Some(std::env::join_paths([&git_bin, &node_dir]).unwrap()),
             tools: None,
             version: &|_| Some("v24.1.0".to_owned()),
+            behind: &|_| None,
         };
         let tools = BuildTools::locate(Some(found), Some(&search));
         let msvc_folders = [

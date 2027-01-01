@@ -85,7 +85,7 @@ impl StepShell {
         let started = crate::awake::timeout(START_LIMIT, async {
             let scratch = Scratch::new()?;
             let mut env = vec![("COPILOT_HOME".to_owned(), scratch.home().into_os_string())];
-            let (tools, held) = BuildTools::held(BuildTools::from_env).await;
+            let (tools, held) = BuildTools::held(BuildTools::from_env).await?;
             let path = std::env::var_os("PATH");
             env.extend(shell_env(&tools, &RustToolchain::from_env(), path).await?);
             let started = start_client(|program| client_options(program, &env, None)).await?;

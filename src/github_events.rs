@@ -36,7 +36,7 @@ use crate::repo_account::RepoHost;
 pub mod forward;
 mod payload;
 mod shown;
-mod tree;
+pub(crate) mod tree;
 
 pub use forward::{Accounts, Reached, Runner, Running, Timing, install_extension};
 

@@ -904,11 +904,16 @@ impl BuildTools {
 
     /// The tools `look` finds, with the copies Proofkin brought among them held for use: while
     /// those are kept, no agent removes them. One that an agent is removing just now is looked
-    /// for again, for another to take its place, and is left out if none does.
-    pub(super) async fn held(look: impl Fn() -> Self) -> (Self, Vec<crate::brought_tools::InUse>) {
+    /// for again, for another to take its place, and is left out if none does. `look` may block:
+    /// it asks programs their version and searches for the linker.
+    pub(super) async fn held(
+        look: impl Fn() -> Self + Send + Sync + 'static,
+    ) -> anyhow::Result<(Self, Vec<crate::brought_tools::InUse>)> {
+        let look = Arc::new(look);
         let mut tries = 1;
         loop {
-            let mut tools = look();
+            let look = look.clone();
+            let mut tools = tokio::task::spawn_blocking(move || look()).await?;
             let (mut held, mut going) = (Vec::new(), false);
             for (tool, found) in [
                 (&POWERSHELL, &mut tools.powershell),
@@ -930,7 +935,7 @@ impl BuildTools {
                 }
             }
             if !going || tries == HOLD_TRIES {
-                return (tools, held);
+                return Ok((tools, held));
             }
             tries += 1;
             tokio::time::sleep(HOLD_RETRY).await;

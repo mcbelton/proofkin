@@ -1450,6 +1450,9 @@ struct TaskRun {
     /// The pull request step it is, whose rounds count once toward its requester's hourly
     /// quota (see [`quota::StepKey`]).
     step: Option<quota::StepKey>,
+    /// The allowlist entry whose hourly quota it counted toward, and when: none for a round of a
+    /// step counted before (see [`Inner::uncount`]).
+    in_quota: Option<(EndpointId, Instant)>,
 }
 
 /// What serving a peer's task produced.

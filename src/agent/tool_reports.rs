@@ -13,13 +13,13 @@ use std::time::Duration;
 use iroh::EndpointId;
 
 use super::{Agent, Inner, TOOLCHAIN_POLL};
-use crate::llm::policy::tools::{POWERSHELL, no_powershell};
+use crate::llm::policy::tools::{POWERSHELL, TOOLS, no_powershell};
 use crate::protocol::ToolReport;
 use crate::tool_check::ToolCheck;
 
-/// How long after a check that didn't find in the sandbox the PowerShell 7 the machine has, it
-/// is made again: what kept it from starting, such as a busy machine, may have passed. It waits
-/// twice as long each time, up to the second.
+/// How long after a check that didn't find in the sandbox the PowerShell 7 the machine has, or
+/// found no sandbox, it is made again: what kept it from starting, such as a busy machine, may
+/// have passed. It waits twice as long each time, up to the second.
 const CHECK_AGAIN: [Duration; 2] = [Duration::from_secs(5 * 60), Duration::from_secs(60 * 60)];
 
 /// What an agent knows of the tools its models' shells need.
@@ -40,6 +40,7 @@ impl KnownTools {
         let gone = self.found.iter().flatten().filter(|tool| !tool.ok);
         for tool in gone {
             match report.iter_mut().find(|line| line.name == tool.name) {
+                Some(line) if line.no_sandbox => {}
                 Some(line) if line.ok || line.unchecked => *line = tool.clone(),
                 Some(_) => {}
                 None => report.push(tool.clone()),
@@ -47,7 +48,13 @@ impl KnownTools {
         }
         for tool in &self.brought {
             match report.iter_mut().find(|line| line.name == tool.name) {
-                Some(line) if line.ok => {}
+                // An older copy serves: it stays OK, with what became of the newer one.
+                Some(line) if line.ok => {
+                    if is_older_copy(line) {
+                        line.bringing = tool.bringing;
+                        line.failed.clone_from(&tool.failed);
+                    }
+                }
                 Some(line) => {
                     line.bringing = tool.bringing;
                     line.failed.clone_from(&tool.failed);
@@ -55,8 +62,8 @@ impl KnownTools {
                     line.version.clone_from(&tool.version);
                     line.size = tool.size;
                 }
-                // Until the new version is there, another copy serves.
-                None if !tool.brought && self.has(&tool.name) => {}
+                // Until a check has seen the new version, another copy serves.
+                None if self.has(&tool.name) => {}
                 None => report.push(tool.clone()),
             }
         }
@@ -69,11 +76,20 @@ impl KnownTools {
         found.any(|tool| tool.ok && tool.name == name)
     }
 
-    /// Whether the machine has a PowerShell 7 that the last check didn't find in the sandbox.
+    /// Whether the machine has a PowerShell 7 that the last check didn't find in the sandbox, or
+    /// that check found no sandbox, which an update of the Copilot CLI may bring.
     fn in_doubt(&self) -> bool {
         let mut checked = self.checked.iter().flatten();
-        checked.any(|tool| tool.name == POWERSHELL.name && !tool.ok) && self.has(POWERSHELL.name)
+        let has = self.has(POWERSHELL.name);
+        checked.any(|tool| tool.name == POWERSHELL.name && !tool.ok && (has || tool.no_sandbox))
     }
+}
+
+/// Whether `line` is of a copy Proofkin brought in another version than this release names.
+fn is_older_copy(line: &ToolReport) -> bool {
+    let tool = TOOLS.iter().find(|tool| tool.name == line.name);
+    let named = tool.and_then(|tool| tool.brought).map(|copy| copy.version);
+    line.brought && named.is_some_and(|named| line.version.as_deref() != Some(named))
 }
 
 impl Agent {
@@ -448,6 +464,7 @@ pub(crate) mod tests {
             ..powershell(Some("7.7.1"))
         };
         known.brought = vec![there];
+        known.checked = Some(vec![powershell(None)]);
         assert!(no_powershell(known.report().as_deref()).is_some());
 
         // Why it couldn't be brought goes with why it isn't there.
@@ -462,6 +479,48 @@ pub(crate) mod tests {
         // The owner installed one instead.
         known.checked = Some(vec![powershell(Some("7.4.0"))]);
         assert_eq!(known.report(), Some(vec![powershell(Some("7.4.0"))]));
+    }
+
+    /// How an upgrade goes shows beside the older copy that serves until it is there, and stops
+    /// no work that copy can do.
+    #[test]
+    fn an_older_copy_stays_ok_and_says_that_a_newer_is_on_its_way_or_why_it_didnt_come() {
+        let copy = |version: &str| ToolReport {
+            brought: true,
+            size: Some(256),
+            ..powershell(Some(version))
+        };
+        let bringing = ToolReport {
+            bringing: true,
+            version: Some("7.7.1".into()),
+            ..powershell(None)
+        };
+        let failed = ToolReport {
+            failed: Some("no network".into()),
+            ..powershell(None)
+        };
+        let report = |version: &str, tool: &ToolReport| {
+            let known = KnownTools {
+                checked: Some(vec![copy(version)]),
+                found: Some(vec![copy(version)]),
+                brought: vec![tool.clone()],
+            };
+            let report = known.report();
+            assert_eq!(no_powershell(report.as_deref()), None);
+            report.unwrap().remove(0)
+        };
+        let on_its_way = ToolReport {
+            bringing: true,
+            ..copy("7.5.0")
+        };
+        assert_eq!(report("7.5.0", &bringing), on_its_way);
+        let didnt_come = ToolReport {
+            failed: failed.failed.clone(),
+            ..copy("7.5.0")
+        };
+        assert_eq!(report("7.5.0", &failed), didnt_come);
+        // Another agent on the machine brought it since.
+        assert_eq!(report("7.7.1", &failed), copy("7.7.1"));
     }
 
     /// What the check in the sandbox couldn't ask refuses no work while the machine has it, nor
@@ -490,14 +549,46 @@ pub(crate) mod tests {
             bringing: true,
             ..powershell(None)
         };
-        known = KnownTools {
-            found: Some(vec![powershell(Some("7.7.0"))]),
-            brought: vec![bringing],
-            ..KnownTools::default()
+        // There, before the first check is done.
+        let there = ToolReport {
+            brought: true,
+            version: Some("7.7.1".into()),
+            ..bringing.clone()
         };
-        assert!(!lacks(&known));
-        known.found = Some(vec![powershell(None)]);
-        assert!(lacks(&known));
+        for brought in [bringing, there] {
+            known = KnownTools {
+                found: Some(vec![powershell(Some("7.7.0"))]),
+                brought: vec![brought],
+                ..KnownTools::default()
+            };
+            assert!(!lacks(&known), "{known:?}");
+            known.found = Some(vec![powershell(None)]);
+            assert!(lacks(&known), "{known:?}");
+        }
+    }
+
+    /// Without a sandbox a model gets no shell: that the machine has no PowerShell 7, or couldn't
+    /// be brought one, is no reason to refuse work.
+    #[test]
+    fn a_host_without_a_sandbox_takes_work_when_no_powershell_7_is_found_or_brought() {
+        let no_sandbox = ToolReport {
+            unchecked: true,
+            no_sandbox: true,
+            ..powershell(None)
+        };
+        let failed = ToolReport {
+            failed: Some("no network".into()),
+            ..powershell(None)
+        };
+        let known = KnownTools {
+            checked: Some(vec![no_sandbox]),
+            found: Some(vec![powershell(None)]),
+            brought: vec![failed],
+        };
+        let report = known.report().unwrap();
+        assert!(!report[0].ok && report[0].failed.is_some(), "{report:?}");
+        assert_eq!(no_powershell(Some(&report)), None);
+        assert!(known.in_doubt(), "it is checked again later");
     }
 
     /// A worker of another person's tells its boss no more of its tools than that PowerShell 7

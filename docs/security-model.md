@@ -1275,7 +1275,8 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   the linker's own folder and the folders on the `LIB` and `PATH` it runs with that lie in
   Visual Studio (a folder named `Microsoft Visual Studio…`) or Windows Kits, nothing else
   of that `LIB` and `PATH`; and Node.js's own folder, where the first `node` on `PATH` (its
-  link followed, and no relative folder searched) says it is version 18 or later. A folder that
+  link followed, or, for a version manager's `node.cmd`, the one that script says it runs, and no
+  relative folder searched) says it is version 18 or later. A folder that
   is, holds or lies in a credential folder or file above isn't granted, so those stay denied. On
   Linux and macOS, whose sandboxes read system folders anyway, nothing is added.
 - **PowerShell 7 for the shell, read and run only** (Copilot on Windows, issue #4895):
@@ -1298,9 +1299,12 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   no Copilot task whose model gets a shell**, a pull request step whose rounds Copilot runs among
   them, rather than run it in Windows PowerShell 5.1: it refuses it with what helps, and still
   takes tasks that only read and those in folders without full access. A check that got no answer
-  from the sandbox (it or the shell didn't start, a command ran beside it, or it hung) doesn't
-  count as no PowerShell 7 while the machine has one that will do. A run with a shell is refused too if
-  PowerShell 7 went after its task was taken. Once there is one, and its sandbox starts it, the
+  from the sandbox (the shell didn't start, a command ran beside the sandbox, or it hung) doesn't
+  count as no PowerShell 7 while the machine has one that will do. A host without a sandbox gives
+  its models no shell, so it refuses nothing for want of one. A run with a shell is refused too if
+  PowerShell 7 went after its task was taken: before its model starts the first time, the task goes
+  back to the boss as refused, which uses no attempt and doesn't count toward the hourly quota.
+  Once there is one, and its sandbox starts it, the
   worker takes such tasks without a restart. The worker's boss knows from its load, and places such steps
   elsewhere ([Placing steps](plans.md#plan-powershell)). On Linux and macOS nothing changes. This
   is about Copilot's shell only. A Windows worker without PowerShell 7 still takes Claude's and
