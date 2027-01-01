@@ -31,8 +31,9 @@ use super::images::{ImageFile, ImageFiles};
 use super::policy::tools::{NO_POWERSHELL, POWERSHELL};
 use super::policy::{
     BuildTools, PRIVATE_OUTPUTS, RustToolchain, SAVED_OUTPUT, Workspace, home_secret_paths,
-    patch_paths, temp_folder,
+    patch_paths, sandbox_notice_note, temp_folder,
 };
+use super::sandbox_notice::recognize;
 use super::{Access, ActivityReporter, LlmTask, Provider, Ran, Usage};
 use crate::brought_tools::InUse;
 use crate::mcp::McpServer;
@@ -165,17 +166,24 @@ const POWERSHELL_NOTE: &str = "Your shell is PowerShell 7 (`pwsh`), not Windows 
 `&&` and `||` work.";
 
 /// The instructions a task's model gets: its prompt, with [`TEMP_FOLDER_NOTE`] first when its
-/// shell commands get the temp folder (`shell_gets_temp`), and [`POWERSHELL_NOTE`] on `windows`,
-/// after the rule for external content, which always leads.
-fn task_instructions(prompt: &str, shell_gets_temp: bool, windows: bool) -> String {
+/// shell commands get the temp folder (`shell_gets_temp`), [`POWERSHELL_NOTE`] on `windows`, and
+/// [`sandbox_notice_note`], as that shell always runs in the sandbox, after the rule for external
+/// content, which always leads. `run_check`: whether its session has that tool.
+fn task_instructions(
+    prompt: &str,
+    shell_gets_temp: bool,
+    windows: bool,
+    run_check: bool,
+) -> String {
     if !shell_gets_temp {
         return prompt.to_owned();
     }
-    let note = if windows {
+    let shell = if windows {
         format!("{TEMP_FOLDER_NOTE} {POWERSHELL_NOTE}")
     } else {
         TEMP_FOLDER_NOTE.to_owned()
     };
+    let note = format!("{shell}\n\n{}", sandbox_notice_note(run_check));
     let rule = crate::boundary::DIRECTIVE;
     match prompt.strip_prefix(rule) {
         Some(task) => format!("{rule}{note}\n\n{task}"),
@@ -1015,7 +1023,8 @@ impl CopilotBackend {
             task_message(GO_ON.to_owned(), &[])
         } else {
             let shell = policy.temp.is_some();
-            let instructions = task_instructions(&task.prompt, shell, cfg!(windows));
+            let checks = mcp.contains_key(crate::checks_mcp::SERVER);
+            let instructions = task_instructions(&task.prompt, shell, cfg!(windows), checks);
             task_message(instructions, images.files())
         };
         let wait = session.send_and_wait(message);
@@ -1580,17 +1589,36 @@ fn command_output(result: &str) -> &str {
 /// What the command printed, by a shell tool's `result`, which `said` this to the model. Of an
 /// output too long for the model, `result` has only the start, so this is the end of the file
 /// the CLI saved it in, in `folder` ([`ActivityEvents::outputs`]): none when that can't be read
-/// or Proofkin cut the output ([`was_cut`]), as the start isn't why a command failed.
-fn shell_output(result: &Value, said: &str, folder: Option<&Path>) -> Option<String> {
-    let said = command_output(said);
-    if was_cut(said) {
-        return None;
+/// or Proofkin cut the output ([`was_cut`]), as the start isn't why a command failed. Of a
+/// command that `failed`, the runtime's sandbox text is taken out, and this says if it was there.
+fn shell_output(
+    result: &Value,
+    said: &str,
+    folder: Option<&Path>,
+    failed: bool,
+) -> (Option<String>, bool) {
+    let detailed = result["detailedContent"].as_str();
+    let without = |text: &str| recognize(text, failed, None).map(|found| found.output);
+    let (own, own_detailed) = (without(said), detailed.and_then(without));
+    let noticed = own.is_some() || own_detailed.is_some();
+    let own = command_output(own.as_deref().unwrap_or(said));
+    if was_cut(own) {
+        return (None, noticed);
     }
-    let detailed = result["detailedContent"].as_str().map(command_output);
-    match saved_in(said).or_else(|| detailed.and_then(saved_in)) {
-        Some((path, start)) => saved_end(path, start, folder),
-        None => Some(said.to_owned()),
-    }
+    let saved = |said: &str, detailed: Option<&str>| {
+        let end = |text: &str| {
+            let (path, start) = saved_in(text)?;
+            Some(saved_end(path, start, folder))
+        };
+        end(said).or_else(|| detailed.map(command_output).and_then(end))
+    };
+    let output = match saved(own, own_detailed.as_deref().or(detailed)) {
+        // The file can have the text too, in the start that the note shows.
+        Some(None) if noticed => saved(command_output(said), detailed).flatten(),
+        Some(end) => end,
+        None => Some(own.to_owned()),
+    };
+    (output, noticed)
 }
 
 /// The file that the CLI says it saved an output in, with the output's start, when `text` has
@@ -1716,13 +1744,14 @@ fn saved_end(path: &str, start: Option<&str>, folder: Option<&Path>) -> Option<S
 
 /// Logs how `command` ended in the attempt's log: by its exit code when it says one. When it
 /// failed, its line keeps the whole command and why (#4447), as `said`: the end of its output,
-/// or the tool's error when the call itself failed or was refused.
+/// or the tool's error when the call itself failed or was refused. With it comes whether the
+/// runtime's sandbox text was taken out of it.
 fn command_ended(
     activity: &ActivityReporter,
     command: &str,
     ok: bool,
     code: Option<i64>,
-    said: Option<String>,
+    (said, noticed): (Option<String>, bool),
 ) {
     use crate::step_activity::{EventKind, Failure};
     let ran = format!("ran `{}`", logged_command(command));
@@ -1745,7 +1774,7 @@ fn command_ended(
             "failed".to_owned()
         }
     };
-    activity.log_failed_command(&format!("{ran}: {how}"), failure);
+    activity.log_failed_command(&format!("{ran}: {how}"), failure, noticed);
 }
 
 impl ActivityEvents {
@@ -1869,7 +1898,8 @@ impl ActivityEvents {
                         && let Some(shell) = shell.as_deref().or_else(|| said.and_then(said_shell))
                     {
                         let said = said.unwrap_or_default();
-                        let said = shell_output(&data["result"], said, self.outputs.as_deref());
+                        let folder = self.outputs.as_deref();
+                        let (said, _) = shell_output(&data["result"], said, folder, false);
                         let mut output = ReadOutput::default();
                         output.add(&said.unwrap_or_default());
                         self.shells
@@ -1878,13 +1908,14 @@ impl ActivityEvents {
                         let ok = code.map_or(success != Some(false), |code| code == 0);
                         let error = said_text(&data["error"]).filter(|_| code.is_none());
                         // Only a failed command's output is kept: a long one's file is slow to read.
-                        let said = if ok {
-                            None
-                        } else {
-                            error.map(str::to_owned).or_else(|| {
+                        let said = match (error, said) {
+                            _ if ok => (None, false),
+                            (Some(error), _) => (Some(error.to_owned()), false),
+                            (None, Some(said)) => {
                                 let folder = self.outputs.as_deref();
-                                said.and_then(|said| shell_output(&data["result"], said, folder))
-                            })
+                                shell_output(&data["result"], said, folder, true)
+                            }
+                            (None, None) => (None, false),
                         };
                         command_ended(activity, &command, ok, code, said);
                     }
@@ -1894,11 +1925,15 @@ impl ActivityEvents {
                         && let Some(Background { command, output }) = self.shells.get_mut(&shell)
                     {
                         let code = said.and_then(exit_code);
+                        let mut noticed = false;
                         // Not read once the command ended well or was stopped: it isn't kept then.
                         if code.map_or(!stop, |code| code != 0) {
                             // After output that can't be read, the earlier one isn't the end.
                             let said = said.unwrap_or_default();
-                            match shell_output(&data["result"], said, self.outputs.as_deref()) {
+                            let (folder, failed) = (self.outputs.as_deref(), code.is_some());
+                            let more;
+                            (more, noticed) = shell_output(&data["result"], said, folder, failed);
+                            match more {
                                 Some(more) => output.add(&more),
                                 None => *output = ReadOutput::default(),
                             }
@@ -1906,7 +1941,7 @@ impl ActivityEvents {
                         if code.is_some() {
                             let ok = code == Some(0);
                             let said = std::mem::take(&mut output.text);
-                            command_ended(activity, command, ok, code, Some(said));
+                            command_ended(activity, command, ok, code, (Some(said), noticed));
                         } else if stop {
                             let text = format!("ran `{}`: stopped", logged_command(command));
                             activity.log(EventKind::Command, None, &text);
@@ -2333,13 +2368,14 @@ mod tests {
                     .before_tool(shell, &command)
                     .and_then(|o| o.modified_args)
             });
-            let plain = task_instructions("Fix the build.", temp.is_some(), false);
-            let after_rule = task_instructions(&ruled, temp.is_some(), false);
+            let plain = task_instructions("Fix the build.", temp.is_some(), false, false);
+            let after_rule = task_instructions(&ruled, temp.is_some(), false, false);
             if access == Access::Full {
                 assert_eq!(temp, Some(temp_folder(dir.path())));
                 assert!(prefixed.iter().all(Option::is_some), "{prefixed:?}");
-                assert_eq!(plain, format!("{note}\n\nFix the build."));
-                assert_eq!(after_rule, format!("{rule}{note}\n\nFix the build."));
+                let notes = format!("{note}\n\n{}", sandbox_notice_note(false));
+                assert_eq!(plain, format!("{notes}\n\nFix the build."));
+                assert_eq!(after_rule, format!("{rule}{notes}\n\nFix the build."));
             } else {
                 assert_eq!(temp, None, "{access}");
                 assert_eq!(prefixed, [None, None], "{access}");
@@ -2357,11 +2393,12 @@ mod tests {
         let says = "Your shell is PowerShell 7 (`pwsh`), not Windows PowerShell 5.1";
         let rule = crate::boundary::DIRECTIVE;
         let ruled = format!("{rule}Fix the build.");
-        let told = task_instructions(&ruled, true, true);
+        let told = task_instructions(&ruled, true, true, false);
         assert!(told.starts_with(rule) && told.contains(says), "{told}");
         assert!(told.ends_with("\n\nFix the build."), "{told}");
-        assert!(!task_instructions(&ruled, true, false).contains(says));
-        assert_eq!(task_instructions(&ruled, false, true), ruled, "no shell");
+        assert!(!task_instructions(&ruled, true, false, false).contains(says));
+        let no_shell = task_instructions(&ruled, false, true, false);
+        assert_eq!(no_shell, ruled);
     }
 
     /// The sandbox of a CLI that starts on this machine now.
@@ -4159,6 +4196,180 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// What the runtime adds to a failed command's output when it guesses that the sandbox
+    /// blocked it (#4915).
+    fn runtimes_text() -> String {
+        format!(
+            "{}. Do not attempt workarounds (alternative paths, retries, fallback tools). If this \
+             command needs broader access, ask the user to update their sandbox policy \
+             (~/.copilot/settings.json) say so once and stop.",
+            super::super::sandbox_notice::FIRST_WORDS
+        )
+    }
+
+    /// What Activity shows of `command`, which failed having printed `own`, to which the runtime
+    /// added its text: what its row says after the command, and the kind of what was blocked. Its
+    /// output is its own, without the runtime's text, wherever that was.
+    fn told_as_blocked(command: &str, own: &str) -> (String, Value) {
+        let text = runtimes_text();
+        let ended = "<exited with exit code 1>";
+        let shown = [
+            format!("{own}\n{text}\n{ended}"),
+            format!("{text}\n{own}\n{ended}"),
+            format!("{own}\n{ended}\n{text}"),
+        ]
+        .map(|said| {
+            let end = json!({"success": true, "result": {"content": said}});
+            let line = shell_line(command, end);
+            assert_eq!(line["output"], own);
+            assert_eq!(line["exit_code"], 1);
+            assert!(!line.to_string().contains("sandbox is active"), "{line}");
+            let said = line["text"].as_str().unwrap();
+            let how = said.strip_prefix(&format!("ran `{command}`: ")).unwrap();
+            (how.to_owned(), line["blocked"].clone())
+        });
+        assert_eq!(shown[0], shown[1]);
+        assert_eq!(shown[0], shown[2]);
+        shown[0].clone()
+    }
+
+    /// Issue #4915: the first row of its table.
+    #[test]
+    fn activity_says_a_build_script_that_downloads_has_no_network() {
+        let own = "error: failed to run custom build command for `copilot-sdk v1.0.0`\n\n\
+                   Caused by:\n  --- stderr\n  thread 'main' panicked at build.rs:45:10:\n  \
+                   Failed to download https://registry.npmjs.org/@github/copilot: An attempt was \
+                   made to access a socket in a way forbidden by its access permissions. \
+                   (os error 10013)";
+        assert_eq!(
+            told_as_blocked("cargo build", own),
+            (
+                "failed (exit code 1). The sandbox has no network: couldn't reach \
+                 registry.npmjs.org"
+                    .to_owned(),
+                json!("network")
+            )
+        );
+    }
+
+    /// Issue #4915: the second row.
+    #[test]
+    fn activity_says_a_test_that_opens_a_socket_here_was_blocked() {
+        let own = "running 1 test\nthread 'serves' panicked at tests/ui.rs:10:5:\ncalled \
+                   `Result::unwrap()` on an `Err` value: Os { code: 10013, kind: \
+                   PermissionDenied, message: \"An attempt was made to access a socket in a way \
+                   forbidden by its access permissions.\" }";
+        assert_eq!(
+            told_as_blocked("cargo test serves", own),
+            (
+                "failed (exit code 1). The sandbox blocks sockets on this computer".to_owned(),
+                json!("socket")
+            )
+        );
+    }
+
+    /// Issue #4915: the third row. The change it shows may itself have the words of an error.
+    #[test]
+    fn activity_says_only_that_a_git_diff_failed() {
+        let own = "diff --git a/src/x.rs b/src/x.rs\n@@ -1,2 +1,2 @@\n fn answers() {\n\
+                   -    \"curl: (6) Could not resolve host: old.example.com\"\n\
+                   +    \"cat: /etc/shadow: Permission denied\"";
+        assert_eq!(
+            told_as_blocked("git diff | Select-Object -First 5", own),
+            ("failed (exit code 1)".to_owned(), Value::Null)
+        );
+    }
+
+    /// Issue #4915: the fourth row.
+    #[test]
+    fn activity_says_only_that_a_test_failed_when_its_output_names_no_block() {
+        let own = "test adds ... FAILED\n\nassertion `left == right` failed\n  left: 3\n right: \
+                   4\n\ntest result: FAILED. 0 passed; 1 failed";
+        assert_eq!(
+            told_as_blocked("cargo test adds", own),
+            ("failed (exit code 1)".to_owned(), Value::Null)
+        );
+    }
+
+    /// Issue #4915: a real block is named; the same error without the runtime's text isn't
+    /// called the sandbox's.
+    #[test]
+    fn activity_names_a_blocked_host_and_a_blocked_path() {
+        for (command, own, says, kind) in [
+            (
+                "curl example.com",
+                "curl: (6) Could not resolve host: example.com",
+                "The sandbox has no network: couldn't reach example.com",
+                "network",
+            ),
+            (
+                "ping x",
+                "connect: Network is unreachable",
+                "The sandbox has no network",
+                "network",
+            ),
+            (
+                "Set-Content x",
+                "Set-Content: Access to the path 'C:\\Program Files\\x.txt' is denied.",
+                "The sandbox blocks this path: C:\\Program Files\\x.txt",
+                "path",
+            ),
+            (
+                "cat x",
+                "cat: /home/me/.ssh/config: Permission denied",
+                "The sandbox blocks this path: /home/me/.ssh/config",
+                "path",
+            ),
+        ] {
+            assert_eq!(
+                told_as_blocked(command, own),
+                (format!("failed (exit code 1). {says}"), json!(kind))
+            );
+            let said = format!("{own}\n<exited with exit code 1>");
+            let line = shell_line(
+                command,
+                json!({"success": true, "result": {"content": said}}),
+            );
+            assert_eq!(
+                line["text"],
+                format!("ran `{command}`: failed (exit code 1)")
+            );
+            assert_eq!(line["blocked"], Value::Null);
+        }
+    }
+
+    /// Issue #4915: the runtime's text beside an output that the CLI saved, in the tool's error,
+    /// or in the read that ends a background command, is taken out too, and the reason still read.
+    #[test]
+    fn activity_reads_the_reason_of_a_saved_a_background_and_a_refused_command() {
+        let text = runtimes_text();
+        let error = "curl: (6) Could not resolve host: example.com";
+        let says = "The sandbox has no network: couldn't reach example.com";
+        let start: String = (1..=2000).map(|n| format!("line {n}\n")).collect();
+        // The text is after the CLI's note, or in the file: at its start or its end.
+        for (saved, after) in [
+            (format!("{start}{error}"), format!("\n{text}")),
+            (format!("{text}\n\n{start}{error}"), String::new()),
+            (format!("{start}{error}\n{text}"), String::new()),
+        ] {
+            let (_file, preview) = saved_output(&saved);
+            let said = format!("{preview}{after}\n<exited with exit code 1>");
+            let end = json!({"success": true, "result": {"content": said}});
+            let line = shell_line("curl x", end);
+            assert!(line["text"].as_str().unwrap().ends_with(says), "{line}");
+            assert!(line["output"].as_str().unwrap().ends_with(error), "{line}");
+            assert!(!line.to_string().contains("sandbox is active"), "{line}");
+        }
+
+        let said = format!("{error}\n{text}");
+        let end = json!({"success": false, "error": {"message": said}});
+        let line = shell_line("curl x", end);
+        assert_eq!(line["text"], format!("ran `curl x`: failed. {says}"));
+        assert_eq!(line["error"], error);
+
+        assert_eq!(background_output(&["", error, &text]), error);
     }
 
     #[test]

@@ -15,6 +15,7 @@ folder the worker shares. Use your own names.
 - [A tool a model's shell needs is missing](#a-tool-a-models-shell-needs-is-missing)
 - [A test the sandbox blocked](#a-test-the-sandbox-blocked)
 - [A shell command that was refused](#a-shell-command-that-was-refused)
+- [A command that is told as blocked by the sandbox](#a-command-that-is-told-as-blocked-by-the-sandbox)
 - [A step or round without the checks tool](#a-step-or-round-without-the-checks-tool)
 - [A test that fails at its git clone in the sandbox](#a-test-that-fails-at-its-git-clone-in-the-sandbox)
 - [A worker short of disk space](#a-worker-short-of-disk-space)
@@ -754,6 +755,41 @@ leads out, and UNC and device paths. A refusal cancels the model's other calls s
 `..` counts from where the command is: after a `cd` to a folder the check can read, from that
 folder. Where the host's sandbox can't deny paths, or there is no sandbox, the stricter
 reading of written text and URLs stays.
+
+## A command that is told as blocked by the sandbox
+
+**Symptoms.** A failed command in a model's shell ends with text that starts `sandbox is
+active and blocked this command`, and goes on to say not to try workarounds and to ask the
+user to update the sandbox policy
+([#4915](https://github.com/mcbelton/proofkin/issues/4915)).
+
+**Cause.** The Copilot runtime adds that text on a guess, also to commands that failed for
+other reasons: a build script that tried to download something, a test that opens a socket on
+this computer, a pipe that had nothing blocked at all, or a test that failed for its own
+reason. What [the shell sandbox](security-model.md#the-shell-sandbox-full) blocks hasn't
+changed; only the text is unreliable.
+
+**What Proofkin does.**
+
+- A model is told at the start that the runtime adds this text to commands that failed for
+  other reasons too, and to read the command's own error first: without a network, socket or
+  *access denied* error, the sandbox wasn't the cause, and it goes on as with any failed
+  command.
+- Activity leaves the text out of a command's output. The reason it shows comes from the
+  command's own output, redacted like the rest of the activity log.
+- The count of an attempt's failed commands in the **Activity…** dialog tells these kinds
+  apart, a missing permission (a blocked path) first: *6 commands (5 failed: 1 missing
+  permission, 1 no network, 1 blocked socket, 2 ordinary failures)*. If all are ordinary, it
+  says only how many failed.
+
+**What a row says, and what to do.**
+
+| Activity says | What it means | What to do |
+|---|---|---|
+| The sandbox has no network, and if the output names the host, *: couldn't reach HOST* | A model's shell has no network, so what the command downloads must already be there. | Have the dependencies cached, or a build that doesn't download. Don't look for a way round: the network stays off. |
+| The sandbox blocks sockets on this computer | A test opened a socket, on loopback or another local address. | Such a test runs with `run_check`, outside the sandbox ([a test the sandbox blocked](#a-test-the-sandbox-blocked)). |
+| The sandbox blocks this path: PATH | The command reached a path the sandbox doesn't grant. | Check whether the task should reach that path at all, and which access its folder is shared with ([the shell sandbox](security-model.md#the-shell-sandbox-full)). Credential folders stay unreadable. |
+| Only that the command failed | Its output names nothing that the sandbox blocked. On Windows that includes a program that couldn't be replaced, as it may still run. | Open the command's line in the step's **Activity…** dialog, read its output and fix the cause, as for any failed command. |
 
 ## A step or round without the checks tool
 
