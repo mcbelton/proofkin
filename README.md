@@ -232,6 +232,7 @@ Every page of [docs/](docs/):
   [The lifecycle](docs/lifecycle.md), [Releases](docs/releases.md),
   [From an idea](docs/from-an-idea.md),
   [Specs and design](docs/specs-and-design.md), [Skills](docs/skills.md),
+  [Versions per project](docs/versions-per-project.md) (a design, not built yet),
   [Model picks for plan steps](docs/model-policy.md), [Your decisions](docs/owner-decisions.md)
 - The plan view: [layout](docs/plan-layout.md), [summary strip](docs/plan-summary.md),
   [table](docs/plan-table.md), [Timeline](docs/plan-timeline.md), [data](docs/plan-view-data.md)
