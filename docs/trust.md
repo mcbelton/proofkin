@@ -236,7 +236,12 @@ section is the source.
   refused keeps the first lines of the tool's error; a command that exited non-zero keeps its
   exit code and the last 30 lines of its output, at most 4 KB. All of it is redacted as the
   activity log is, and bounded at 32 KB per attempt, which its newest failed commands keep: an
-  older failed line then shows only its text, as a line from an older peer does. The whole
+  older failed line then shows only its text, as a line from an older peer does. The text
+  the Copilot runtime adds to a failed command (`sandbox is active and blocked this command`)
+  is left out, as it is a guess: the reason Activity shows comes from the command's own
+  output, with the same redaction
+  ([#4915](https://github.com/mcbelton/proofkin/issues/4915),
+  [what it means](troubleshooting.md#a-command-that-is-told-as-blocked-by-the-sandbox)). The whole
   output stays on the peer's machine, and the Activity dialog doesn't read it: it is in the
   session log, and one too long for a Copilot model is also in a file, unredacted, that
   Proofkin never sends or commits
