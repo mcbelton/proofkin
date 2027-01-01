@@ -98,6 +98,11 @@ for (const node of [
     "activity-line failed", "activity-line skipped", "activity-line skipped", "activity-line failed",
   ]);
 }
+// A command's bare -- stays on one line, as its words with a hyphen do.
+const dashed = sandbox.taskNode(step({ status: "running",
+  card: { activity: { latest: [line(1, "ran `npm test -- pass-key`: ok", { ok: true })], rounds: [] } } }));
+assert.equal(dashed.querySelector(".activity-text").textContent, "ran `npm test -- pass-key`: ok");
+assert.deepEqual(texts(dashed.querySelectorAll(".activity-text .whole-word")), ["--", "pass-key`:"]);
 // Before it logged anything, nothing shows.
 assert.equal(sandbox.taskNode(step({ status: "running", card: {} })).querySelector(".step-log"), null);
 assert.equal(sandbox.taskNode(step({ status: "running", card: undefined })).querySelector(".step-log"), null);
