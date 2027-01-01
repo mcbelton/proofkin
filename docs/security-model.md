@@ -1284,14 +1284,13 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   since the sandbox's own temp folder can be out of reach (the linker writes there). It
   needs no new grant, as the model may write in its workspace anyway; a task's commit
   always leaves it out, like a build cache, and it is removed when the model's run ends
-  unless it was there before. Each command is checked as the model sent it, so what this
-  setting names (the system temp folder the Copilot CLI takes `TMP` and `TEMP` for) doesn't
-  count against it, while a command that names that folder itself, or any other path
-  outside the workspace, is still refused (issue #1507). The model sees each command with
-  this setting in front, as if it had written it, so a full-access task's instructions tell
-  it that the folder is Proofkin's: not to delete it, and not to report it as its change
-  (issue #1533). A command that deletes it anyway doesn't break the next one, which makes
-  it again before the model's own part runs. A task's
+  unless it was there before. The check of a command reads `$env:TEMP`, `$env:TMP`, `%TEMP%`,
+  `%TMP%` and `$TMPDIR` as this folder ([the rule](#when-a-shell-command-is-refused)), while
+  a command that names the machine's temp folder by its full path is refused (issue #1507).
+  The model sees each command with this setting in front, as if it had written it, so a
+  full-access task's instructions tell it that the folder is Proofkin's: not to set the
+  variables itself, not to delete the folder, and not to report it as its change (issue #1533). A command that deletes it anyway doesn't
+  break the next one, which makes it again before the model's own part runs. A task's
   [images](web-ui.md#attachments-in-a-message) are written there too, owner-only, and go with its run.
 - **Long outputs of Copilot's tools** (issue #4836): when a tool's output is longer than
   about 20 KB, the Copilot runtime saves it in a file and answers the model with the start of
@@ -1334,83 +1333,117 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   Kits that the sandbox can't read (issue #1524). It doesn't count against **Ready.**: only
   Rust steps need it.
 
-On top of the sandbox, commands that name a URL, a path outside the workspace (other than
-the dependency sources above and the session's own long outputs), the home folder (`~`,
-`$HOME`, `$env:USERPROFILE`,
-`%APPDATA%`, `%HOMEDRIVE%%HOMEPATH%`, `[Environment]::GetFolderPath(...)`, ...; any mention
-of `USERPROFILE` counts) or a credential file are refused before they run. So is a word with
-a `.proofkin` folder anywhere in its path, unless the word starts with the workspace's own
+### When a shell command is refused
+
+The sandbox is what keeps a command in its workspace: a script handed to Python can build any
+path without Proofkin seeing it. Before a command runs, Proofkin also reads its text, and
+refuses one that plainly names a place outside the workspace, early and with a reason
+([#4822](https://github.com/mcbelton/proofkin/issues/4822)).
+
+Some words are refused whether or not something is there:
+
+- the home folder and its variables (`~`, `$HOME`, `$env:USERPROFILE`, `%APPDATA%`,
+  `[Environment]::GetFolderPath(...)`, ...), another account's (`~root/x` in a POSIX shell), and
+  a `cd` or `Set-Location` without a folder, which may go there;
+- a credential file;
+- a `.proofkin` folder other than the workspace's own, and `.proofkin/profiles` (below);
+- an argument whose `..` leads out of the workspace, also after a variable, which may hold the
+  workspace itself (`$PWD\..\x`);
+- a path on another machine (`\\server\share\x`, `file://server/share/x`, or `/dev/tcp/host/80` in
+  a POSIX shell) or of a device (`\\?\C:\x`), and one that Proofkin can't look up. On Windows,
+  slashes lead to another machine only with its name and a share's after them, so `'///'`,
+  `'//!'` and a regex's `\\target\\` don't.
+
+The rest follows these rules:
+
+- **A word is refused for its place only if something is there**: the file or folder it names
+  as a path, outside the workspace and the folders above that a command may read, or the
+  folder that would hold it, unless that is the drive's root. So `'\r\n'`, a PowerShell range
+  (`$l[($a-1)..($b-1)]`), a regex's `\|` and the `f:` of `with open(path) as f:` run. A variable
+  in a path may be any name, so `C:\Users\$name\x` is refused if anything is in `C:\Users`. What
+  a POSIX shell makes of a list in braces (`.{.,x}/y`), a variable's default (`${x:-..}/y`) or
+  numbered characters (`$'\x2e\x2e/y'`) counts as the word it gives. A variable at a word's start
+  that the command doesn't surely set before it, in the same shell, may be empty, so
+  `$x/etc/passwd` counts as `/etc/passwd` too. An assignment that comes later, may be skipped
+  (`a && x=build; ...`), is in a branch, loop or subshell that has ended, or is only in a text
+  or a comment doesn't count; one from a command (`x=$(mktemp -d); ...`) does. In a POSIX shell
+  `$PWD` is set unless the command unsets it, and `$pwd` is a variable like any other. A
+  file URL (`file:///etc/passwd`, `file:/etc/%70asswd`) counts as the path it names.
+- **A relative path counts from the folder the command is in.** After `cd`, `Push-Location` or
+  `Set-Location` to a plain folder of the workspace, `..` counts from there. A POSIX shell has
+  only `cd`, `pushd` and `popd`, in lowercase, and its commands follow a link before a `..`
+  after it, so `link/../x` must stay in the workspace both by its text and that way. Where Proofkin
+  can't follow the command, the path counts from the workspace's root and from each folder
+  the command names, and must stay in the workspace from all of them. So it does after a
+  command that may have moved the folder first (`mv ui u2; cd ui`) or changed what `cd` does
+  (an alias, a function, `CDPATH`), and for one that may move or remove the folder it went into
+  (`cd ui; mv ../ui ../../u2`; `cd ui; rm -rf dist` can't). A .NET method such as
+  `[IO.File]::ReadAllText(...)` doesn't follow a `cd`, nor does what a cast makes
+  (`[IO.StreamReader]'x'`, `([xml]'<a/>').Load('x')`), so the workspace's root counts for a
+  command that uses one, too, unless its type takes no path (`[int]`).
+- **A name right under a root is refused if a name there starts with it**, as an argument:
+  the shell may put the rest after it (`'C:\Us' + 'ers\x'`).
+- **A command that names too many places is refused**: Proofkin looks each place up once, and
+  at most 10,000 of them.
+- **`$env:TEMP`, `$env:TMP`, `%TEMP%`, `%TMP%` and `$TMPDIR` are the task's own temp folder**,
+  `.proofkin-tmp` in the workspace, unless the command may set the variable itself. `$tmp`, or
+  `$TEMP` in PowerShell, is a variable like any other. In a Copilot command, a value that names
+  another environment variable (`$env:TEMP=$env:ProgramData`) is judged by what that one holds.
+- **The words of a script aren't arguments.** In a here-string or here-document handed to
+  Python or Node, and in a quoted string of several words, a `..` that leads out follows the
+  first rule, and a `/` between two values is a division. A quoted string that is one path with
+  a blank in it (`"../a/my file.txt"`) is an argument. Text handed to a shell (`iex`, `cmd /c`,
+  `bash`, `powershell -Command`) is read as commands.
+- **Text that a command only puts in a file or prints isn't its words**, such as what
+  `Set-Content` or `cat > notes.md <<'EOF'` writes. It is refused only for the home folder,
+  a credential file, `.proofkin/profiles`, or a full path to something outside the workspace
+  or on another machine. This holds only while every command beside it is known to run nothing
+  (`echo`, `Get-Content`, `git diff`, ...), as any other may run what was written.
+- **A regex pattern isn't a path**: the pattern of `Select-String -Pattern`, `rg`, `grep`,
+  `findstr`, `git grep`, `git log -G` or `-S` and `git diff -G`, and the operand of
+  PowerShell's `-replace`, `-match`, `-notmatch` and `-split` (#3220). The files, revisions
+  and other options of those commands are still checked, and so is a pattern that a variable
+  or a splat may turn into a file.
+- **A lone `\` is the drive's root**, and refused, but not in a script, nor in quotes where it
+  escapes a `|`, `(`, `)`, `{` or `}` (#4456) and no shell runs the text.
+- **A URL is refused only where the sandbox isn't known to keep the network off.** Elsewhere
+  the command runs, and gets the sandbox's own error.
+
+A word may name a `.proofkin` folder only at its start, as the workspace's own
 (`.proofkin/plan-conventions.md`, `./.proofkin/skills`, or after a Git revision's colon, as in
-`git show HEAD:.proofkin/plan-conventions.md`) and doesn't lead into `.proofkin/profiles`:
-the shell may build the path before the folder (`%HOMEDRIVE%%HOMEPATH%\.proofkin`,
+`git show HEAD:.proofkin/plan-conventions.md`), and may not lead into `.proofkin/profiles`: the
+shell may build the path before the folder (`%HOMEDRIVE%%HOMEPATH%\.proofkin`,
 `$(...)/.proofkin`) or go to the home folder first, and reach Proofkin's profiles
-(issue #2426). For the same reason, a command with a word that names a `.proofkin` folder, the
-workspace's own too, may have no other word that leads into `profiles` (`cd .proofkin; type
-profiles\...`). That counts in any letter case, with either slash, as Windows also reads the
-name (`.proofkin.`, `.proofkin::$INDEX_ALLOCATION`, `PROOFK~1`), and for a name with a
-wildcard (`*`, `?`, `[`) that could match `.proofkin` or `profiles` (`.proofk?n`, `p*`). A
-name of only `*`s and dots (`*`, `*.*`) matches whole sets of any folder's files, so it counts
-as `.proofkin` only where the path goes on into `profiles`, and `ls src/*` still runs. Name the
+(issue #2426). For the same reason, a command that names a `.proofkin` folder, the workspace's
+own too, may have no other word that leads into `profiles` (`cd .proofkin; type profiles\...`).
+That counts in any letter case, with either slash, and as Windows also reads the name
+(`.proofkin.`, `.proofkin::$INDEX_ALLOCATION`, `PROOFK~1`). A name with a wildcard (`.proofk?n`,
+`p*`) counts if it matches such a folder that is there, a link too, or if Proofkin can't tell
+where it leads, and so does a `**` that a POSIX shell may take into every folder. Name the
 workspace's `.proofkin/` from its top, not by its absolute path.
 
-On Windows, four more kinds of word aren't taken for a path
-([#4822](https://github.com/mcbelton/proofkin/issues/4822)):
+The rules for written text and for URLs need a sandbox that surely denies paths: for Copilot
+one that reports `denied_paths`, for Claude always. Elsewhere only this check stands between
+written text and a later command that runs it, so that text is read as the command's words,
+and a URL is refused.
 
-- a quoted line end or tab (`'\r\n'`) that is a value in a script's code, as in
-  `s.replace('\r\n', '\n')` or `if '\n' in s`, while nothing by that name is at the drive's root;
-- a word that starts with an escape (`\nuse`, `\\`) in a script handed whole to Python or Node
-  (`@'` ... `'@ | python -`), while nothing by that name is there;
-- the name after Python's `as` (`with open(path) as f:`), while there is no such drive;
-- PowerShell's range operator between two groups, in the index of a variable or a group
-  (`$l[($a-1)..($b-1)]`) or first in a group or a block (`{ ($a)..($b) }`).
+The paths that the Copilot CLI lists for a command are judged as the command names them.
+Claude's commands get the same check in the Node bridge (`bridge/`), and the same tables of
+commands test both. What the bridge can't know, it refuses:
 
-Anywhere else the same words are checked: as an argument (`type '\n'`, `dir [($x)..($x)]`), after a
-backtick, a `;` or a line end, and where `cmd` joins a quoted part to what follows it
-(`"\t"emp`). A path that a command puts together as it runs isn't caught here: the sandbox is
-what keeps it out.
+- a folder of Rust or Node.js outside the workspace, which a Copilot command may read;
+- on Windows, any path on another drive of the machine, as that drive may be a share;
+- a `..` that leads out of the temp folder, as Claude's sandbox may set its own. After
+  `cd $TMPDIR` the bridge can't follow the command either;
+- on Windows, where Claude's shell is Git Bash, that shell's own folders (`/`, `/etc`, `/tmp`,
+  ...). `/c/...` is drive C.
 
-The path check skips a word that is a regex pattern: Select-String's `-Pattern` value, the
-pattern argument of `rg`, `grep` and `findstr`, the pattern of `git grep` (the value of `-e`, or
-without one its first argument that isn't an option), the `-G` and `-S` value of `git log` and
-the `-G` value of `git diff` (their revisions, paths and git's own options, such as `-C`, are
-still checked), and on Windows, where the shell is PowerShell, the operand of `-replace`,
-`-match`, `-notmatch` and `-split` (and their `-c` and `-i` forms)
-in an expression such as `$x -replace '\s+', ' '`. On Windows a word that starts with a regex
-escape (`\s`, `\S`, `\d`, `\w`, `\b`) followed by regex characters (`+](){}|^$`), with no `..`
-and no wildcard (`*`, `?`, `[`), isn't taken for a path from the drive's root either while
-nothing by that name is there (issue #3220). Nor is a word of only backslashes that a `|`, `(`,
-`)`, `{` or `}` follows inside the quoted regex (single or double quotes) of a search: the `\` of
-`'then\(\|\|'` escapes the next character (issue #4456). Besides the patterns above, that covers
-the first unnamed argument of `Select-String` and `sls`, and the `--grep`, `--author`,
-`--committer` and `--grep-reflog` values of `git log`. The files a search reads aren't covered:
-`rg . '\(x\..\Windows\win.ini'` is refused. Where a variable, splat, value in parentheses or words
-past a redirection may make the pattern a file (`rg '\(' $folder`), its `\` is skipped only if the
-pattern has no `..`. There, a path to a file or folder right in the drive's root whose name starts
-with one of those characters isn't caught.
-Outside quotes, whatever follows it, and standing alone (`Get-ChildItem \`), a lone `\` still
-names the drive's root and is refused. So is one in quotes where the check can't be sure what
-the quotes hold (a quote over several lines or in a comment, `$(...)`, a curly quote, any after
-a backtick), in a
-string of any other command, which may run it (`cmd /c '(cd \)'`, `python -c`, `npx -c`,
-`git submodule foreach`), in a git option that names a program (`git -c`, `git grep -O`), or in a
-`git grep` with a variable or a splat, which may give it that option (`git grep "$pager x"`). A
-real root path such as `\Windows\win.ini`, a wildcard such as `\w*\win.ini`, the files those
-commands search and the pattern files they read (`-f`, `/G:`) are still checked. So is every word of a command the check may read otherwise than
-its shell: one with a here-document or here-string, a quote over several lines, an escaped or
-doubled quote, an empty argument (`''`, which Windows PowerShell leaves out) in a search, an
-escaped separator, a line that goes on to the next, a redirection's target or
-its `&` (`>&rg`), a `{ ... }` handed to another command as text, an option name cut short, a
-pattern a shell may expand (`*`, `$p`), a search whose arguments a variable, splat, value in
-parentheses or words past a redirection may give other roles (`grep -m $opts x`), a search
-named in quotes rather than run (`gc @('rg', ...)`) or by a folder (`./rg`), Select-String's
-`-Pattern` after `--`, what git reads as a path past `--end-of-options` or after `(`, `)`,
-`--and` or `--not` in `git grep`, and one that names a search command or `git` as an argument, as
-`function rg`, `Set-Alias rg gc` or `Set-Alias ('git') gc` do, defines an alias or a function by a
-name the check can't read (`Set-Alias $name gc`), assigns one (`$function:rg = { ... }`,
-`$alias:git = 'gc'`),
-changes `PATH` or loads code (`. ./x.ps1`, `iex`). On Linux and macOS a
-backslash outside quotes or a wildcard that starts a word does too, and a comma stays in its
-word.
+On Windows the tables' rows for a POSIX shell are checked in the bridge as Git Bash's commands too.
+
+A refusal says what to do instead: name files in the workspace, use `.proofkin-tmp` as the
+temp folder, and remember the network is off.
+
+### Leftover processes after a task
 
 When a served task finishes, fails, is cancelled, runs out of time, or the agent stops,
 the agent ends leftover processes that started during the task and are still working in
@@ -1439,12 +1472,9 @@ Limits to know:
   you serve (or out of Git-ignored files in it).
 - **Without worktrees, the `.proofkin/` rule binds only the file tools and patches.** At
   `full`, a shell command may write any file in the workspace, as its sandbox allows: the
-  scan of its text refuses URLs, credential files and paths outside the workspace that it
-  names (not the regex pattern of `rg`, `grep`, `findstr`, `Select-String -Pattern`, `git grep`,
-  `git log -G` or `-S`, or `git diff -G`, nor on Windows that of PowerShell's `-replace`,
-  `-match` and `-split`, or a word that starts as only a regex does, such as `\s+`, or that
-  escapes a separator in a search's quoted argument, such as `'\|'`, which Windows would read
-  from the drive's root; #3220, #4456), but can't tell what it writes, and Codex writes under its own sandbox. In a
+  scan of its text ([when a command is refused](#when-a-shell-command-is-refused)) refuses
+  credential files and places outside the workspace that it plainly names, but can't tell
+  what it writes, and Codex writes under its own sandbox. In a
   `--worktrees` folder, what they wrote is checked before the task's work is committed
   ([What tasks may do](#what-tasks-may-do)); in a folder without worktrees, it stays in the
   folder with no commit to check. However a change got there, the boss leaves you the merge

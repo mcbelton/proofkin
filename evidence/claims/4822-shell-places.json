@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-WORDS-BY-PLACE-4822",
+      "area": "security",
+      "claim": "A Copilot task's shell command is refused for a word that may be a path outside the workspace only if something is where the word leads, in any of the folders the command may have gone into: a script's line ends and regexes, a range, a name on a drive that isn't there, a .. from the folder a cd went into that stays in the workspace, and a path in the step's own temp folder (unless the command sets its variable) run. A name that the shell makes from a variable, or from braces in a POSIX shell, counts as any name, and a .. that a POSIX shell makes from a list in braces, a variable's default or numbered characters as one. Refused whether or not something is there are the home folder, credential files, Proofkin's profiles, a .. that leads out of the workspace (after a variable too), another machine's path, a device's, and a path whose lookup fails. A URL is refused only on a host whose sandbox isn't known to deny paths and the network. The paths the Copilot CLI lists for the command are judged the same way, not as the CLI resolves them from another folder (issue #4822).",
+      "tests": [
+        "lib::llm::policy::shell_commands_whose_words_lead_nowhere_outside_run",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "lib::llm::copilot::permissions::a_shell_commands_listed_paths_are_judged_where_its_words_lead"
+      ]
+    }
+  ]
+}
