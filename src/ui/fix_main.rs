@@ -62,6 +62,10 @@ fn fix_progress(plan: &Plan, ids: &HashMap<String, u64>, tasks: &[TaskView]) -> 
 #[async_trait::async_trait]
 impl Boss for Hands {
     async fn draft(&self, ask: crate::plan_draft::Ask) -> Result<String> {
+        let ask = crate::plan_draft::Ask {
+            fix_main: true,
+            ..ask
+        };
         let drafted = draft_plan(&self.s, ask, fix_main::BY, false)
             .await
             .map_err(|(_, Json(body))| {
@@ -384,6 +388,29 @@ mod tests {
         .await
     }
 
+    /// The web UI of `profile`'s agent, on this machine only.
+    async fn served(profile: &Profile, root: &std::path::Path) -> (Agent, UiServer) {
+        let mut config = AgentConfig::new(&profile.name, profile.identity().unwrap());
+        config.network = Network::Local;
+        config.bind = Some("127.0.0.1:0".parse().unwrap());
+        let (agent, events) = Agent::bind(config).await.unwrap();
+        let info = UiInfo {
+            profile: profile.clone(),
+            network: Network::Local,
+            serving: false,
+            access: Access::Full,
+            workspace: root.to_path_buf(),
+            providers: Vec::new(),
+            accounts: Vec::new(),
+            workers: None,
+        };
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let server = crate::ui::start(agent.clone(), events, info, None, bind)
+            .await
+            .unwrap();
+        (agent, server)
+    }
+
     /// Issue #2435: a worker, whose allowlist lets its boss delegate to it, isn't a boss for
     /// another of the owner's agents on it that may not delegate to it, nor for the plans Fix
     /// main first starts on it: their run says it came via Fix main first while it is kept for a
@@ -403,28 +430,7 @@ mod tests {
             })
             .unwrap();
         assert!(!fix_main::on(&profile), "office doesn't make it a boss");
-        let mut config = AgentConfig::new("worker", profile.identity().unwrap());
-        config.network = Network::Local;
-        config.bind = Some("127.0.0.1:0".parse().unwrap());
-        let (agent, events) = Agent::bind(config).await.unwrap();
-        let server = crate::ui::start(
-            agent.clone(),
-            events,
-            UiInfo {
-                profile: profile.clone(),
-                network: Network::Local,
-                serving: false,
-                access: Access::Full,
-                workspace: root.path().to_path_buf(),
-                providers: Vec::new(),
-                accounts: Vec::new(),
-                workers: None,
-            },
-            None,
-            "127.0.0.1:0".parse().unwrap(),
-        )
-        .await
-        .unwrap();
+        let (agent, server) = served(&profile, root.path()).await;
         let s = server.shared.clone();
         let hands = Hands {
             s: s.clone(),

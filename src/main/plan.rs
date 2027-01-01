@@ -666,6 +666,7 @@ pub(super) async fn run_plan_command(command: PlanCommand) -> Result<()> {
                 earlier_answers: Vec::new(),
                 for_schedule: false,
                 inbox: None,
+                fix_main: false,
             };
             let drafted = proofkin::plan_draft::draft_offline(
                 &profile,

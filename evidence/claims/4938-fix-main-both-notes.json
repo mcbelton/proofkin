@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "FIX-MAIN-BOTH-NOTES",
+      "area": "fix main first",
+      "claim": "Issue #4938: While work is kept off the boss's machine, a plan of Fix main first's whose description has no room for both what it doesn't wait for and why a step runs on that machine still starts with its steps where the boss places them: the draft's own description is cut, and both notes stay whole.",
+      "tests": [
+        "fix_main::with_work_kept_off_a_long_description_keeps_both_notes_and_the_steps_are_placed"
+      ]
+    }
+  ]
+}

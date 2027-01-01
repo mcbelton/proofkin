@@ -56,6 +56,9 @@
 //! - **Where its steps run.** While work is kept off the boss's machine, the plan's steps go to
 //!   their folder's squad, not to that machine's agents by name; only those no other member can
 //!   run stay there, and the plan's description says why (see [`placing`]).
+//! - **Nothing to wait for.** Its plan starts at once: the boss leaves out of the draft every wait
+//!   for another plan, a pull request or overlapping work, and the plan's card and the issue say
+//!   which (#4938, see [`placing`]). A wait for anything else, such as a release's issue, stays.
 //! - **One plan per break.** Each plan works on its issue (`issue=` on the step that fixes it),
 //!   so its card links the issue and its pull request closes it. A new failure of a workflow
 //!   comments on its open issue, which is taken once; the plan's steps read the issue's comments
@@ -121,6 +124,7 @@ pub(crate) use github::{already_running, stopped_step};
 use merged_fix::Awaited;
 pub use merged_fix::MergedFix;
 pub use placing::Members;
+pub(crate) use placing::unheld;
 use recovered::{MainNow, recovered_answer};
 use takers::Claim;
 pub use takers::TakenByOther;
@@ -168,6 +172,11 @@ const ONLY_CANCELLED: &str = "No other job failed.";
 const MAX_TESTS: usize = 20;
 const MAX_PULLS: usize = 30;
 const MAX_TESTS_CHARS: usize = 1_500;
+/// What the drafter is told of waits. The boss leaves them out of the draft whatever it writes
+/// (see [`placing::unheld`]).
+const NO_WAITS: &str = "The plan starts at once, ahead of other work: write no wait: line, and no \
+     after, for another plan, a pull request or overlapping work, whatever the plan conventions \
+     say. Keep a wait: line only for something else the fix needs first, such as a release's issue.";
 
 /// A plan that waits or runs on the boss.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1921,9 +1930,9 @@ impl Intake<'_> {
     /// still holds the issue (see [`Intake::still_holds`]), it still asks for one (see
     /// [`Intake::gone`]), no other plan works on it (see [`Intake::other_plan`]) and, for a real
     /// one, no run tries a merged fix (see [`merged_fix`]) and main still fails, each read again
-    /// right before the start; a draft or start that fails is said once, and tried again
-    /// [`RETRY_MS`] later, but a failed read of the issue or of who holds it fails the look, and
-    /// the next one tries again.
+    /// right before the start; a draft, a read of what it waits for (see [`Intake::unheld`]) or a
+    /// start that fails is said once, and tried again [`RETRY_MS`] later, but a failed read of the
+    /// issue or of who holds it fails the look, and the next one tries again.
     async fn plan(&mut self, repo: &str, number: u64) -> Result<()> {
         let Some(taken) = self.taken(repo, number) else {
             return Ok(());
@@ -1948,10 +1957,16 @@ impl Intake<'_> {
             )),
             ..crate::plan_draft::Ask::default()
         };
-        let text = match self.boss.draft(ask).await {
+        let (text, left_out) = match self.boss.draft(ask).await {
             Ok(text) => {
-                let text = self.placed(repo, number, diagnosis_unapplied(&text));
-                crate::plan::with_priority(&text, priority)
+                let (text, left_out) = match self.unheld(repo, &text).await {
+                    Ok(unheld) => unheld,
+                    Err(e) => {
+                        return self.failed(repo, number, "read what its plan waits for", &e);
+                    }
+                };
+                let text = self.placed(repo, number, diagnosis_unapplied(&text), &left_out);
+                (crate::plan::with_priority(&text, priority), left_out)
             }
             Err(e) => return self.failed(repo, number, "draft its plan", &e),
         };
@@ -2043,19 +2058,56 @@ impl Intake<'_> {
                 number,
                 &format!(
                     "The boss started plan {plan} (run {run}) at priority {priority} for this \
-                     issue: its pull request closes it."
+                     issue: its pull request closes it.{left_out}"
                 ),
             )
             .await
     }
 
+    /// Drafted plan `text` for an issue of `repo` as it starts, waiting for no plan, pull request
+    /// or overlapping work (#4938, see [`placing::unheld`]), and what to add to the comment that
+    /// says it started: what was left out, if anything. GitHub says which of the numbers it waits
+    /// for are pull requests: a failed read counts as a failed draft (see [`Intake::failed`]), so
+    /// that no look drafts the plan again while GitHub refuses it.
+    async fn unheld(&self, repo: &str, text: &str) -> Result<(String, String)> {
+        let named = placing::waited_for(text);
+        let mut pulls = Vec::new();
+        let mut tracker = None;
+        if !named.is_empty() {
+            let plan = Plan::parse_lines(text).0;
+            let members = self.boss.members().unwrap_or_default();
+            let repos = crate::tracker::work_repositories(
+                self.profile,
+                &plan,
+                &members.peers,
+                &members.squads,
+            );
+            tracker = crate::tracker::plans_tracker(self.profile, &plan, &repos)?;
+        }
+        // A bare number is of the plans' tracker repository.
+        let bare = tracker.as_ref().map_or(repo, |on| on.slug.as_str());
+        for issue in named {
+            let on = issue.repo().unwrap_or(bare);
+            if github::is_pull(self.profile, tracker.as_ref(), on, issue.number()).await? {
+                pulls.push(issue);
+            }
+        }
+        let mut unheld = placing::unheld(text, |issue| pulls.contains(issue));
+        if !bare.eq_ignore_ascii_case(repo) {
+            unheld.name_in(bare);
+        }
+        let said = unheld.note().map(|note| format!(" {note}"));
+        Ok((unheld.starting(), said.unwrap_or_default()))
+    }
+
     /// Drafted plan `text` for issue `number` with its steps placed off this machine while work
     /// is kept off it (see [`placing`]), or as drafted, which the feed says, when it can't be.
-    fn placed(&self, repo: &str, number: u64, text: String) -> String {
+    /// Its description keeps `left_out`, as [`Intake::unheld`] gave it.
+    fn placed(&self, repo: &str, number: u64, text: String, left_out: &str) -> String {
         let Some(members) = self.boss.members() else {
             return text;
         };
-        placing::place(&text, &members, self.profile).unwrap_or_else(|| {
+        placing::place(&text, left_out.trim_start(), &members, self.profile).unwrap_or_else(|| {
             self.boss.tell(
                 "warn",
                 &format!(
@@ -2250,7 +2302,7 @@ fn goal(repo: &str, number: u64, taken: &Taken) -> Option<(String, Priority)> {
     };
     let closes = format!(
         "Put issue={issue} on the step that makes the fix, so its pull request's Closes names \
-         {issue}."
+         {issue}. {NO_WAITS}"
     );
     let comments = format!(
         "Every step reads the comments of {issue} first: the workflows comment each new failure \
@@ -2542,6 +2594,36 @@ mod tests {
                 .to_owned(),
         ] {
             assert!(!refused(&passing), "{passing}");
+        }
+    }
+
+    /// Issue #4938: every drafted plan's goal says what the plan doesn't wait for, and still fits
+    /// what a drafter takes with as many failing tests and merged pull requests as it names.
+    #[test]
+    fn every_goal_says_what_the_plan_does_not_wait_for_and_fits_the_drafter() {
+        let tests: Vec<String> = (0..60)
+            .map(|n| format!("agents::tests::{}_{n}", "a_long_name".repeat(4)))
+            .collect();
+        for verdict in ["flaky", "urgent", "real"] {
+            let taken: Taken = serde_json::from_value(serde_json::json!({
+                "title": "CI is failing on main",
+                "url": "https://github.com/acme/app/issues/7",
+                "taken_ms": 1,
+                "source": { "by": "workflow", "run": 100 },
+                "verdict": verdict,
+                "facts": {
+                    "tests": &tests[..MAX_TESTS],
+                    "run": 12_345_678_901_u64,
+                    "commit": "b".repeat(40),
+                    "passed": "a".repeat(40),
+                    "pulls": (100_000..100_000 + MAX_PULLS as u64).collect::<Vec<_>>(),
+                },
+            }))
+            .unwrap();
+            let (goal, _) = goal("a-long-organization/a-long-repository", 123_456, &taken).unwrap();
+            assert!(goal.contains(NO_WAITS), "{goal}");
+            let chars = goal.chars().count();
+            assert!(chars <= crate::plan_draft::MAX_GOAL, "{verdict}: {chars}");
         }
     }
 
