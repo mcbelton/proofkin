@@ -4807,6 +4807,8 @@ details.form-section { display: block; }
    folds the table of the places read, which scrolls sideways on its own where it is wide. */
 .standin-read-lines { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
 .standin-read-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; }
+/* When it was read goes under the name where both don't fit, and never squeezes the name. */
+.standin-read-line > .standin-grow { flex-basis: auto; }
 .standin-read-toggle { align-self: flex-start; }
 .standin-read-history { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .standin-read-table { max-width: 100%; overflow-x: auto; }
