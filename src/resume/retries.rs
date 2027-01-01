@@ -66,6 +66,11 @@ pub struct Retry {
     pub automatic_n: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automatic_of: Option<usize>,
+    /// Whether it has unfinished work a timeout cut short, which a resume goes on from (#4837),
+    /// also when it failed otherwise since: the Resume dialog offers to start over instead. Left
+    /// out when it has none.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// Whether its card offers Try again now (#2962): its timeout cancelled it after it made
     /// progress, so it can run again in this run, from its kept work, with twice the time (see
     /// [`retry_now`]). Left out when it doesn't.
@@ -152,6 +157,8 @@ pub fn of_going(profile: &Profile, id: &str) -> BTreeMap<String, Retry> {
                 next_timeout_secs,
                 automatic_n: try_number,
                 automatic_of: try_number.map(|_| AUTO_TRIES),
+                kept: step.runs_model()
+                    && (going.retries.kept(&step.id)).is_some_and(|work| !work.none_kept),
                 now: crate::plan::retry_now::eligible(
                     &plan,
                     &going.finished,
@@ -322,8 +329,9 @@ mod tests {
 
     /// Issue #2962: only a step its timeout cancelled after it made progress can be tried
     /// again now, while its run goes on. A step whose checks failed didn't time out; one its
-    /// timeout cancelled before it made an edit has no work to go on from; and a run no longer
-    /// going has ended. The one that can runs again with twice its timeout.
+    /// timeout cancelled before it made an edit has no work to go on from, nor has one whose
+    /// member kept none of its edits (#4837); and a run no longer going has ended. The one that
+    /// can runs again with twice its timeout.
     #[test]
     fn a_step_whose_checks_failed_cant_be_tried_again_now() {
         use crate::plan::NotEligible;
@@ -345,25 +353,35 @@ mod tests {
         let kept = json!({
             "run_id": "r1",
             "text": "a @w:app timeout=1h Do it\nb @w:app timeout=1h That\n\
-                     c @w:app timeout=1h This\nd @w:app Then",
-            "finished": { "a": timed_out, "b": checks, "c": timed_out },
+                     c @w:app timeout=1h This\nd @w:app Then\ne @w:app timeout=1h It",
+            "finished": { "a": timed_out, "b": checks, "c": timed_out, "e": timed_out },
             "retries": { "cut": {
                 "a": made,
                 "b": made,
                 "c": { "peer": "w", "task_id": 8, "edits": 0 },
+                "e": { "peer": "w", "task_id": 9, "edits": 3, "none_kept": true },
             } },
         });
         std::fs::write(dir.join("1.json"), kept.to_string()).unwrap();
         let a = retry_now(&profile, "r1", "a").unwrap();
         assert_eq!((a.timeout, a.doubled()), (3600, 7200));
+        // Issue #4837: a resume goes on from b's kept work all the same, so it may start over.
+        let retries = of_going(&profile, "r1");
+        let offers = |step: &str| (retries[step].now, retries[step].kept);
+        assert_eq!(offers("a"), (true, true));
+        assert_eq!(offers("b"), (false, true));
+        assert_eq!(offers("c"), (false, false));
+        assert_eq!(offers("e"), (false, false));
         assert_eq!(
             retry_now(&profile, "r1", "b").unwrap_err(),
             NotEligible::NotTimedOut
         );
-        assert_eq!(
-            retry_now(&profile, "r1", "c").unwrap_err(),
-            NotEligible::NoProgress
-        );
+        for step in ["c", "e"] {
+            assert_eq!(
+                retry_now(&profile, "r1", step).unwrap_err(),
+                NotEligible::NoProgress
+            );
+        }
         assert_eq!(
             retry_now(&profile, "r1", "d").unwrap_err(),
             NotEligible::NotTimedOut

@@ -1012,14 +1012,32 @@ pub(crate) fn preflight_resumed(
     preflight_when(plan, peers, squads, kb, skills, recipients, when)
 }
 
+/// [`preflight_resumed`] for a check that uses only its errors, as [`preflight_untimed`].
+pub(crate) fn preflight_resumed_untimed(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    kb: &KnowledgeBase,
+    skills: &Skills,
+    recipients: &Recipients,
+    finished: &BTreeMap<String, StepState>,
+) -> Vec<Problem> {
+    let when = When::ResumedUntimed { finished };
+    preflight_when(plan, peers, squads, kb, skills, recipients, when)
+}
+
 /// When the plan checked is to run: now, now with its timeouts left unchecked, on its schedule,
-/// or now with the steps of the run it resumes that it reuses, as they ended.
+/// or now with the steps of the run it resumes that it reuses, as they ended, its timeouts
+/// checked or not.
 #[derive(Clone, Copy)]
 enum When<'a> {
     Now,
     Untimed,
     Scheduled,
     Resumed {
+        finished: &'a BTreeMap<String, StepState>,
+    },
+    ResumedUntimed {
         finished: &'a BTreeMap<String, StepState>,
     },
 }
@@ -1181,7 +1199,7 @@ fn preflight_when(
     let scheduling = matches!(when, When::Scheduled);
     // The member a resumed step waits for, as only it holds the branch the step opens.
     let away_holder = |step: &Step| {
-        let When::Resumed { finished } = when else {
+        let (When::Resumed { finished } | When::ResumedUntimed { finished }) = when else {
             return None;
         };
         let holder = holder_of(plan, step, &step.target, finished, squads)?;
@@ -1341,7 +1359,8 @@ fn preflight_when(
     let unknown_peer = |name: &str| scheduling && recipients.trust.get_by_name(name).is_none();
     let offline =
         |name: &str| format!("{name} isn't connected now: each run waits up to an hour for it.");
-    let runs_dir = (recipients.runs_dir.as_ref()).filter(|_| !matches!(when, When::Untimed));
+    let untimed = matches!(when, When::Untimed | When::ResumedUntimed { .. });
+    let runs_dir = recipients.runs_dir.as_ref().filter(|_| !untimed);
     let history = runs_dir.map(|dir| {
         let wanted = marked.steps.iter().filter_map(|step| {
             step.timeout

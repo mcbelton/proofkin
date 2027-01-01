@@ -6,7 +6,7 @@
 // and `page` (#4359) draw the cards in Tasks on tests/fake-page.cjs: a paused plan and a paused
 // step say who paused them, where from when the agent says so, and when; and pausing and resuming
 // name the page they are sent from. `failed` (#4569) checks that a failed step's card says why, as
-// text.
+// text; `kept` (#4837) that a resumed step's says what unfinished work it goes on from.
 // The lines between a card's steps (#4825) are drawn on the whole page (tests/whole-page.cjs),
 // with the sizes a browser would give the chips by ui/app.css's row: `lines` checks which steps
 // they join and in which state; `row` that nine columns stay in one row, scrolled to the running
@@ -1086,6 +1086,32 @@ const cases = {
     show([{ ...step, title: "Ask it", status: "done", has_output: true }]);
     assert.equal(page.document.querySelector("#task-80 .task-why"), null);
     return "a failed step's card says why it failed, as text";
+  },
+
+  /// The card of a resumed step (#4837) says what unfinished work it goes on from, or why it
+  /// starts over, as text.
+  kept() {
+    const { show } = tasksPage();
+    const markup = "<img src=x onerror=alert(1)><b>w</b>";
+    const work = (how, more = {}) => ({ edits: 87, member: "belton-devbox", how, reason: null, ...more });
+    for (const [kept_work, said] of [
+      [work("member"), "Goes on from 87 edits kept on belton-devbox"],
+      [work("member", { edits: 1 }), "Goes on from 1 edit kept on belton-devbox"],
+      [work("patch"), "Goes on from 87 edits kept on belton-devbox, handed on as a patch"],
+      [work("over", { member: markup, reason: `${markup} is offline` }),
+        `Starts over, without the 87 edits kept on ${markup}: ${markup} is offline`],
+      [undefined, null],
+    ]) {
+      const [build, review] = pausedPlan();
+      // Where GET /api/tasks has it: on the step's card.
+      show([{ ...build, card: { ...build.card, kept_work } }, review]);
+      const lines = page.document.querySelectorAll(".step-kept");
+      assert.deepEqual(lines.map((line) => line.textContent), said ? [said] : []);
+      if (!said) continue;
+      assert.equal(lines[0].closest(".task").id, "task-70");
+      assert.equal(lines[0].querySelectorAll("*").length, 0);
+    }
+    return "a resumed step's card says what work it goes on from, or why it starts over, as text";
   },
 
   overlaps() {

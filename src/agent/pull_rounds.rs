@@ -10339,6 +10339,7 @@ mod tests {
             checks_tool: None,
             opening_warning: None,
             conflicts: None,
+            patch_refused: None,
             log: None,
             reporter: Default::default(),
             time_left: None,

@@ -61,6 +61,14 @@ impl Verdict {
 pub struct StepRecord {
     pub step: Step,
     pub state: StepState,
+    /// For a step that didn't finish: the newest work its timeout cut short, which its member
+    /// kept and a resume goes on from (#4837). Local only, as [`RunRecord::plan`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_work: Option<crate::plan::CutWork>,
+    /// In a run that resumes another, what the step went on from, if there was kept work of it
+    /// (#4837). Local only too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_work: Option<crate::plan::GoesOn>,
 }
 
 /// One wait released by hand. A single audit entry can release several waits (#3610).
@@ -176,6 +184,11 @@ pub struct RunRecord {
     /// Which waits were released by hand during this run, and by whom (#3610).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_waits: Vec<ReleasedWait>,
+    /// The work its steps' timeouts cut short, and the steps tried again from it, when it ended
+    /// (#4837): the branches holding that work are kept while it may be resumed (see
+    /// [`crate::branch_needs`]). Local only, as [`RunRecord::plan`] is.
+    #[serde(default, skip_serializing_if = "crate::plan::Retries::is_empty")]
+    pub retries: crate::plan::Retries,
     /// Where the run was started, when not by its owner in the web UI (#2435): over MCP or A2A,
     /// by a chat, a lead session or the inbox, or by Fix main first ([`crate::fix_main::VIA`]),
     /// whose runs don't make the agent one that runs plans for its owner (see
@@ -502,6 +515,7 @@ impl RunRecord {
             by_watch: false,
             holds: None,
             released_waits: Vec::new(),
+            retries: crate::plan::Retries::default(),
             via: None,
             schedule: None,
             steps: plan
@@ -520,9 +534,27 @@ impl RunRecord {
                     StepRecord {
                         step: s.clone(),
                         state,
+                        cut_work: None,
+                        kept_work: None,
                     }
                 })
                 .collect(),
+        }
+    }
+
+    /// Keeps what a resume of the run goes on from, by the run's `retries` as it ended, and what
+    /// its own steps went on from (#4837).
+    pub fn keep_retries(&mut self, retries: &crate::plan::Retries) {
+        for record in &mut self.steps {
+            let id = &record.step.id;
+            if !matches!(record.state, StepState::Done { .. }) {
+                record.cut_work = retries.kept(id).cloned();
+            }
+            let ran = matches!(
+                record.state,
+                StepState::Done { .. } | StepState::Failed { .. } | StepState::Cancelled { .. }
+            );
+            record.kept_work = retries.goes_on.get(id).filter(|_| ran).cloned();
         }
     }
 

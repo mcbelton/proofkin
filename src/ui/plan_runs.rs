@@ -273,6 +273,7 @@ pub(super) fn start_resumed(
         automatic,
         pauses,
         carried,
+        retries,
         ..
     } = ready;
     let earlier = resumed.earlier.id.clone();
@@ -304,6 +305,7 @@ pub(super) fn start_resumed(
         by_watch,
         // It holds what the run it resumes held (#2454).
         paused: pauses.now(),
+        retries: retries.now(),
         via: resumed.earlier.via.clone(),
         ..PlanProgress::default()
     };
@@ -1596,16 +1598,20 @@ async fn run_plan_here(
         let (kept, dir) = (progress.clone(), dir.clone());
         let (weak, watched) = (Arc::downgrade(&shared), run_id.clone());
         retries.set_keep(move |now: &crate::plan::Retries, again: &[String]| {
-            {
+            let kept_work: Vec<_> = {
                 let mut kept = kept.lock().unwrap();
                 kept.retried(now, again);
                 kept.save(&dir);
-            }
+                let of = |(step, id): (&String, &u64)| (*id, kept.kept_work(step).cloned());
+                kept.steps.iter().map(of).collect()
+            };
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            show_kept_work(&shared, kept_work);
             // What happens next to its failed steps changes as one is tried again: a resume
             // queued for it no longer runs it once the run stops.
-            if !again.is_empty()
-                && let Some(shared) = weak.upgrade()
-            {
+            if !again.is_empty() {
                 let profile = &shared.info.profile;
                 if let Err(e) = crate::resume::queued::without(profile, &watched, again) {
                     shared.system(
@@ -1999,7 +2005,9 @@ async fn run_plan_here(
     // The run that resumes it holds what it held (#2454); kept even when that is nothing.
     let paused = pauses.now();
     run.holds = Some(crate::plan::RunHolds::of(&paused));
+    run.keep_retries(&retries.now());
     run.released_waits = paused.released_waits;
+    run.retries = retries.now();
     run.via = via;
     run.schedule = schedule.as_ref().map(|link| link.name.clone());
     match (&resuming, &earlier) {
@@ -2309,10 +2317,36 @@ fn restore_schedule_tasks(shared: &Shared, progress: &PlanProgress, plan: &Plan,
     }
 }
 
+/// Shows what each task's step goes on from (#4837) on its card, where that changed: a step
+/// sent to another member than the one that kept its work starts over, for one.
+fn show_kept_work(shared: &Shared, now: Vec<(u64, Option<crate::plan::GoesOn>)>) {
+    for (id, kept_work) in now {
+        let changed = shared
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|t| t.id == id && t.card.kept_work != kept_work);
+        if changed {
+            shared.update_task(id, |t| t.card.kept_work = kept_work);
+        }
+    }
+}
+
 impl PlanProgress {
+    /// What step `step` goes on from in this run, which resumes another, if there was kept work
+    /// of it (#4837); none for a step that was skipped, which goes on from nothing.
+    fn kept_work(&self, step: &str) -> Option<&crate::plan::GoesOn> {
+        let skipped = matches!(self.finished.get(step), Some(StepState::Skipped { .. }));
+        self.retries.goes_on.get(step).filter(|_| !skipped)
+    }
+
     /// A takeover can run checks before its peer first reports the pull. Restore
-    /// the same link after a restart, preferring a newer pull the step reported.
+    /// the same link after a restart, preferring a newer pull the step reported. Its card says
+    /// what kept work it goes on from too.
     pub(super) fn show_continuation(&self, task: &mut TaskView, earlier_plan: Option<u64>) {
+        let step = task.step.as_deref();
+        task.card.kept_work = step.and_then(|step| self.kept_work(step)).cloned();
         if let Some(r) = &self.resumes {
             task.resumes = Some(r.run.clone());
             if r.automatic.is_some() {
@@ -2727,6 +2761,253 @@ mod tests {
                 assert!(why.contains(expected), "{via:?}: {why}");
             }
         }
+        boss.agent.shutdown().await;
+    }
+
+    /// A boss connected to stand-in w, which answers step a with `a` and any other step with
+    /// `others`. Its run run-1 of plan `text`, each of whose steps `kept` names timed out after
+    /// so many edits, kept on that member, is as it ended: not saved yet.
+    async fn timed_out(
+        [a, others]: [&str; 2],
+        text: &str,
+        kept: &[(&str, &str, u64)],
+    ) -> (super::super::images::tests::Boss, RunRecord) {
+        use crate::plan::testing::{join, stand_in};
+
+        let boss = super::super::images::tests::boss().await;
+        let s = &boss.server.shared;
+        let peers = stand_in(&format!(
+            r#"{{ "name": "w", "trust": {{ "own": true }},
+                 "hello": {{ "capabilities": ["copilot"],
+                             "shares": [{{ "name": "app", "access": "workspace-write" }}] }},
+                 "messages": [{{ "type": "load", "running": 0, "queued": 0, "slots": 8 }}],
+                 "steps": {{ "a": {a}, "b": {others}, "c": {others}, "d": {others} }} }}"#
+        ));
+        peers.allow(&s.info.profile).unwrap();
+        for peer in peers.trusted().unwrap() {
+            s.agent.allow(peer);
+        }
+        join(&s.agent, &peers).await;
+
+        let text = format!("track: off\nretro: off\n{text}");
+        let plan = Plan::parse(&text).unwrap();
+        let error = "cancelled: it took longer than its timeout=1s";
+        let states = kept.iter().map(|(step, peer, _)| {
+            let state = StepState::failed(Some((*peer).into()), error.into());
+            ((*step).to_owned(), state)
+        });
+        let id = s.agent.id().to_string();
+        let mut run = RunRecord::new("boss", &id, &text, &plan, &states.collect(), 0);
+        run.id = "run-1".into();
+        for (step, peer, edits) in kept {
+            let record = run.steps.iter_mut().find(|s| &s.step.id == step).unwrap();
+            record.cut_work = Some(crate::plan::CutWork {
+                peer: (*peer).into(),
+                task_id: Some(900_000 + edits),
+                edits: *edits,
+                cut_at: Some(1),
+                ..Default::default()
+            });
+        }
+        (boss, run)
+    }
+
+    const BUILT: &str = r#"{ "result": { "output": "built" } }"#;
+    const EDITS: &str = r#"{ "progress": { "phase": "running", "text": "Editing", "activity":
+        { "tool_calls": 4, "edits": 3, "files": ["src/lib.rs"], "idle_secs": 0 } } }"#;
+
+    /// What the card of step `step` of run `run` says it goes on from, as the page reads it.
+    async fn card_kept_work(boss: &super::super::images::tests::Boss, id: &Value) -> Value {
+        let (_, state) = boss.get("/api/state").await;
+        let tasks = state["tasks"].as_array().unwrap();
+        let task = tasks.iter().find(|t| &t["id"] == id).unwrap();
+        task["card"]["kept_work"].clone()
+    }
+
+    /// The run that resumed run-1, once it is saved.
+    async fn resumed_run(s: &AppState) -> RunRecord {
+        let runs = s.info.profile.runs_dir();
+        let next = || {
+            let runs = RunRecord::list(&runs).unwrap_or_default().into_iter();
+            runs.into_iter()
+                .find(|run| run.resumes.as_deref() == Some("run-1"))
+        };
+        until("the resumed run is saved", || next().is_some()).await;
+        RunRecord::load(&runs, &next().unwrap().id).unwrap()
+    }
+
+    /// Issue #4837: before a run is resumed, the preview says what each step with kept work goes
+    /// on from, and once it is, so does the step's card. `start_over` in the request has the one
+    /// of two steps it names start over, and a step that kept no work says nothing. One whose
+    /// member is away starts over unless that member is back, until it is sent to another.
+    #[tokio::test]
+    async fn a_resumes_preview_and_cards_say_what_each_step_goes_on_from() {
+        let text = "a @w:app timeout=1h Build it\nb @w:app timeout=1h Test it\n\
+                    c #any:app timeout=1h Check it\nd @w:app timeout=1h Write it";
+        let kept = [
+            ("a", "w", 87),
+            ("b", "w", 1),
+            ("c", "gone", 5),
+            ("d", "w", 0),
+        ];
+        let (boss, run) = timed_out([BUILT, BUILT], text, &kept).await;
+        let s = &boss.server.shared;
+        run.save(&s.info.profile.runs_dir()).unwrap();
+
+        let on_w =
+            |edits: u64| json!({ "edits": edits, "member": "w", "how": "member", "reason": null });
+        let away = json!({
+            "edits": 5, "member": "gone", "how": "over",
+            "reason": "gone isn't connected, and there is no patch of that work",
+        });
+        let mut unless_back = away.clone();
+        unless_back["unless_back"] = json!(true);
+        let (status, preview) = boss.get("/api/runs/run-1/resume-preview").await;
+        assert_eq!(status, 200, "{preview}");
+        let rows = preview["steps"].as_array().unwrap();
+        let said: Vec<_> = rows.iter().map(|row| row.get("kept_work")).collect();
+        assert_eq!(
+            said,
+            [Some(&on_w(87)), Some(&on_w(1)), Some(&unless_back), None]
+        );
+
+        let ask = json!({ "start_over": ["b"] });
+        let (status, started) = boss.post("/api/runs/run-1/resume", ask).await;
+        assert_eq!(status, 200, "{started}");
+        let over = json!({
+            "edits": 1, "member": "w", "how": "over", "reason": "its owner asked for it",
+        });
+        let cards = [
+            ("a", on_w(87)),
+            ("b", over),
+            ("c", away.clone()),
+            ("d", Value::Null),
+        ];
+        for (step, want) in &cards {
+            let mut said = card_kept_work(&boss, &started["steps"][step]).await;
+            // It may not be sent to another member yet.
+            if *step == "c" && said == unless_back {
+                said = away.clone();
+            }
+            assert_eq!(&said, want, "{step} as it starts");
+        }
+        let next = resumed_run(s).await;
+        for (record, (step, want)) in next.steps.iter().zip(&cards) {
+            assert_eq!(&json!(record.kept_work), want, "{step} in the record");
+            let said = card_kept_work(&boss, &started["steps"][step]).await;
+            assert_eq!(&said, want, "{step} once it ended");
+        }
+        let told = |step: &str| {
+            let sent = crate::test_peers::sent(s.agent.id(), step);
+            sent.last().unwrap().prompt.contains("earlier attempt")
+        };
+        assert_eq!(["a", "b", "c", "d"].map(told), [true, false, false, false]);
+        boss.agent.shutdown().await;
+    }
+
+    /// Issue #4837: the preview says whose work a step with kept work builds on, so the dialog can
+    /// tell that it starts over once its owner sends that work back. No other step's row does.
+    #[tokio::test]
+    async fn a_resumes_preview_says_whose_work_a_step_with_kept_work_builds_on() {
+        let text = "a @w:app timeout=1h Build it\nb after a @w:app apply=a timeout=1h Test it\n\
+                    c after a @w:app apply=a timeout=1h Check it";
+        let (boss, run) = timed_out([BUILT, BUILT], text, &[("b", "w", 3)]).await;
+        run.save(&boss.server.shared.info.profile.runs_dir())
+            .unwrap();
+        let (status, preview) = boss.get("/api/runs/run-1/resume-preview").await;
+        assert_eq!(status, 200, "{preview}");
+        let rows = preview["steps"].as_array().unwrap();
+        let said: Vec<_> = rows.iter().map(|row| row.get("apply")).collect();
+        assert_eq!(said, [None, Some(&json!(["a"])), None]);
+        boss.agent.shutdown().await;
+    }
+
+    /// Issue #4837: a resume queued with `start_over` has the step it names start over once it
+    /// is made, and the other goes on from its kept work.
+    #[tokio::test]
+    async fn a_queued_resume_starts_over_the_step_it_names() {
+        let text = "a @w:app timeout=1h Build it\nb @w:app timeout=1h Test it";
+        let kept = [("a", "w", 87), ("b", "w", 1)];
+        let (boss, run) = timed_out([BUILT, BUILT], text, &kept).await;
+        let s = &boss.server.shared;
+        let going = s.info.profile.runs_in_progress_dir();
+        let states = run.steps.iter();
+        PlanProgress {
+            run_id: run.id.clone(),
+            text: run.plan_text.clone(),
+            plan: 4,
+            finished: states
+                .map(|record| (record.step.id.clone(), record.state.clone()))
+                .collect(),
+            ..PlanProgress::default()
+        }
+        .keep(&going)
+        .unwrap();
+        let again = json!({ "how": "again" });
+        let ask = json!({ "steps": { "a": again, "b": again }, "start_over": ["b"] });
+        let (status, queued) = boss.post("/api/runs/run-1/queued-resume", ask).await;
+        assert_eq!(status, 200, "{queued}");
+
+        run.save(&s.info.profile.runs_dir()).unwrap();
+        std::fs::remove_file(PlanProgress::path(&going, 4)).unwrap();
+        assert!(queued_resume::run_ended(s, &run));
+        let next = resumed_run(s).await;
+        let how = |i: usize| next.steps[i].kept_work.as_ref().map(|work| work.how);
+        assert_eq!(how(0), Some(crate::plan::How::Member));
+        assert_eq!(how(1), Some(crate::plan::How::Over));
+        boss.agent.shutdown().await;
+    }
+
+    /// Issue #4837: a step's card no longer says what the resume had it go on from once it is
+    /// tried again now, from newer work, nor once it was skipped, also after a restart.
+    #[tokio::test]
+    async fn a_card_drops_what_its_step_went_on_from_once_that_no_longer_holds() {
+        let text = "a @w:app timeout=1s Build it\nb @w:app timeout=1h Test it";
+        let (boss, run) = timed_out([EDITS, EDITS], text, &[("a", "w", 87), ("b", "w", 1)]).await;
+        let s = &boss.server.shared;
+        run.save(&s.info.profile.runs_dir()).unwrap();
+        let (status, started) = boss.post("/api/runs/run-1/resume", json!({})).await;
+        assert_eq!(status, 200, "{started}");
+        let a = &started["steps"]["a"];
+        until("a times out again", || {
+            let tasks = s.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .any(|t| json!(t.id) == *a && t.retry.as_ref().is_some_and(|r| r.now))
+        })
+        .await;
+        assert_eq!(card_kept_work(&boss, a).await["edits"], 87);
+        let path = format!(
+            "/api/runs/{}/steps/a/retry-now",
+            started["run"].as_str().unwrap()
+        );
+        let (status, tried) = boss.post(&path, json!({})).await;
+        assert!(matches!(status, 200 | 202), "{tried}");
+        until("a is tried again", || {
+            let tasks = s.tasks.lock().unwrap();
+            tasks
+                .iter()
+                .any(|t| json!(t.id) == *a && t.card.kept_work.is_none())
+        })
+        .await;
+        let b = &started["steps"]["b"];
+        assert_eq!(card_kept_work(&boss, b).await["edits"], 1);
+
+        let id = b.as_u64().unwrap();
+        let find = |t: &&TaskView| t.id == id;
+        let mut task = s.tasks.lock().unwrap().iter().find(find).unwrap().clone();
+        let skipped = StepState::Skipped {
+            reason: "step a did not succeed".into(),
+        };
+        let mut progress = PlanProgress::default();
+        progress.retries.goes_on = [("b".to_owned(), task.card.kept_work.clone().unwrap())].into();
+        plan_view::show_state(&mut task, &skipped, 1, |_| None);
+        assert_eq!(task.card.kept_work, None);
+        progress.show_continuation(&mut task, None);
+        assert!(task.card.kept_work.is_some(), "it runs after the restart");
+        progress.step("b", &skipped);
+        progress.show_continuation(&mut task, None);
+        assert_eq!(task.card.kept_work, None);
         boss.agent.shutdown().await;
     }
 

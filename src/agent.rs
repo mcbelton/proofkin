@@ -69,6 +69,7 @@ pub use catalogs::Published;
 pub use chat::PrivateChat;
 use connections::{accept_loop, dial, dial_with, refused_task};
 pub use delegation::Delegation;
+pub(crate) use delegation::{LEFT_WAIT, LeftWatch, LeftWork};
 pub use devbox_wakes::DevboxWake;
 #[cfg(test)]
 pub(crate) use devbox_wakes::testing as devbox_testing;
@@ -1230,6 +1231,9 @@ type TaskKey = (EndpointId, u64);
 struct RecentResult {
     task: LlmTask,
     message: Message,
+    /// The report that it started over without the work it was handed (see
+    /// [`ServedTask::patch_refused`]), sent before `message` each time.
+    refusal: Option<Message>,
     at: tokio::time::Instant,
     plan_step: bool,
     /// A lessons repair's round (#2848): kept for its requester as long as [`REPAIR_WAIT`].
@@ -1257,6 +1261,8 @@ impl RecentResult {
 
 enum TaskStop {
     Requested,
+    /// Its requester stops it as its step reached its timeout (#4837).
+    TimedOut,
     RequesterGone,
     RequesterAbsent,
     NotReplayed,
@@ -1296,6 +1302,9 @@ struct ServedTask {
     /// How many files a fan-in's merge left conflicted (#3830): each progress it reports after
     /// that says so.
     conflicts: Option<u32>,
+    /// Why it starts over instead of going on from the work it was handed as a patch (#4837):
+    /// each progress it reports after that says so.
+    patch_refused: Option<Box<str>>,
     /// The activity log of the attempt it runs now, or of its pull request step's latest
     /// round's (#2783): each progress it reports carries it.
     log: Option<crate::step_activity::AttemptLog>,
@@ -1308,6 +1317,18 @@ struct ServedTask {
 }
 
 impl ServedTask {
+    /// Its report, as task `task_id`, that it started over without the work it was handed, if it
+    /// did: sent with its result, as its requester may have missed those before (#4837).
+    fn refusal(&self, task_id: u64) -> Option<Message> {
+        let why = self.patch_refused.as_ref()?;
+        let text = format!("the patch it was handed doesn't apply here: {why}");
+        let progress = Progress {
+            patch_refused: Some(why.clone()),
+            ..Progress::new(Phase::Running, &text)
+        };
+        Some(Message::TaskProgress { task_id, progress })
+    }
+
     fn stop(&mut self, reason: TaskStop) {
         if let Some(cancel) = self.cancel.take() {
             let _ = cancel.send(reason);
@@ -1497,6 +1518,17 @@ struct TaskRun {
     /// The allowlist entry whose hourly quota it counted toward, and when: none for a round of a
     /// step counted before (see [`Inner::uncount`]).
     in_quota: Option<(EndpointId, Instant)>,
+    /// What its worktree hands on of the work it keeps once its requester stops it (#4837).
+    left: Arc<crate::worktree::Handover>,
+}
+
+/// What a task its requester stopped hands on to it.
+#[derive(Debug)]
+enum HandedOn {
+    /// A pull request step's review or CI-fix round in progress (#1600).
+    Round(crate::pulls::MovedRound),
+    /// The work its branch keeps (#4837).
+    Work(delegation::LeftWork),
 }
 
 /// What serving a peer's task produced.
@@ -1659,6 +1691,9 @@ struct Inner {
     /// A run's steps this agent told their peers to stop, by task id, until each peer answers
     /// that it stopped (see [`Agent::stops_confirmed`], #2620).
     stopping: Mutex<HashMap<u64, delegation::Stopping>>,
+    /// What the peers of the stopped tasks this agent waits for hand on of their work, by
+    /// task (see [`Agent::watch_left`], #4837).
+    left_work: Mutex<HashMap<u64, delegation::LeftWork>>,
     /// Wakes [`Agent::stops_confirmed`] when a peer answers a stop.
     stops: watch::Sender<()>,
     worktrees_dir: PathBuf,
@@ -1970,6 +2005,7 @@ impl Agent {
             github_events: config.github_events,
             kept: Mutex::new(HashSet::new()),
             stopping: Mutex::new(HashMap::new()),
+            left_work: Mutex::new(HashMap::new()),
             stops: watch::Sender::new(()),
             worktrees_dir: config.worktrees_dir,
             approvals: Mutex::new(BTreeMap::new()),
@@ -3919,16 +3955,16 @@ impl Inner {
     /// Sends `msg` to `peer` over its current connection, waiting out a brief
     /// reconnect (e.g. a duplicate connection being replaced).
     async fn deliver(&self, peer: EndpointId, msg: Message) {
-        let _ = self.deliver_written(peer, msg, None).await;
+        let _ = self.deliver_written(peer, &[msg], None).await;
     }
 
-    /// [`Self::deliver`], over a connection other than `closed`, with that connection's id and
-    /// a wait that ends once `msg` has been written and flushed to it, or it has closed
-    /// (#3219); none if it wasn't sent.
+    /// [`Self::deliver`] for all of `msgs`, in order, over a connection other than `closed`,
+    /// with that connection's id and a wait that ends once they have been written and flushed
+    /// to it, or it has closed (#3219); none if they weren't sent.
     async fn deliver_written(
         &self,
         peer: EndpointId,
-        msg: Message,
+        msgs: &[Message],
         closed: Option<u64>,
     ) -> Option<(u64, oneshot::Receiver<()>)> {
         let deadline = Instant::now() + DISCONNECT_GRACE * 2;
@@ -3939,7 +3975,7 @@ impl Inner {
                 .unwrap()
                 .get(&peer)
                 .filter(|handle| Some(handle.conn_id) != closed)
-                .and_then(|handle| Some((handle.conn_id, handle.send_written(msg.clone())?)));
+                .and_then(|handle| Some((handle.conn_id, handle.send_written(msgs)?)));
             if written.is_some() {
                 return written;
             }

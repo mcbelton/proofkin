@@ -558,6 +558,34 @@ async fn the_checks_of_a_failed_steps_places_measure_no_step_times() {
     boss.agent.shutdown().await;
 }
 
+/// Issue #4837: whether the member with a step's kept work can take it is such a check too, so
+/// the preview that says so reads no other run's ledger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preview_of_kept_work_measures_no_step_times() {
+    let boss = crate::ui::images::tests::boss().await;
+    let s = &boss.server.shared;
+    let peers = setup(s).await;
+    save_live_run(s, &peers);
+    let text = "work #any:app timeout=1s Do it";
+    let plan = Plan::parse(text).unwrap();
+    let error = "cancelled: it took longer than its timeout=1s";
+    let timed_out = StepState::failed(Some("worker1".into()), error.into());
+    let states = BTreeMap::from([("work".to_owned(), timed_out)]);
+    let mut run = RunRecord::new("boss", &s.agent.id().to_string(), text, &plan, &states, 0);
+    run.id = "failed".into();
+    run.steps[0].cut_work = Some(crate::plan::CutWork {
+        peer: "worker1".into(),
+        edits: 3,
+        share: Some("app".into()),
+        ..Default::default()
+    });
+    run.save(&s.info.profile.runs_dir()).unwrap();
+    let (preview, _, times) = measured(&boss, "/api/runs/failed/resume-preview").await;
+    assert_eq!(preview["steps"][0]["kept_work"]["how"], "member");
+    assert_eq!(times["summary"].1.ledger_entries, 0);
+    boss.agent.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_preview_waits_for_no_more_verification_than_a_repeat_one() {
     let boss = live_boss().await;

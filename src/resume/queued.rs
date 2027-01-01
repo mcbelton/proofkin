@@ -138,6 +138,11 @@ fn check(profile: &Profile, going: &Going, ask: &Ask) -> Result<()> {
     }
     ask.note()?;
     let plan = Plan::parse(&going.text).context("the run's plan doesn't parse now")?;
+    for id in &ask.start_over {
+        if !plan.steps.iter().any(|step| &step.id == id) {
+            bail!("run {} has no step {id} to start over", going.run_id);
+        }
+    }
     let mut receipts = crate::pulls::retry::for_run(profile, &going.run_id)?;
     for (id, go_on) in &ask.steps {
         let step = plan
@@ -218,6 +223,7 @@ pub fn without(profile: &Profile, id: &str, steps: &[String]) -> Result<bool> {
     if queued.ask.steps.len() == before {
         return Ok(false);
     }
+    queued.ask.start_over.retain(|step| !steps.contains(step));
     if queued.ask.steps.is_empty() {
         return remove(profile, id);
     }
@@ -243,7 +249,16 @@ pub fn to_make(profile: &Profile, run: &RunRecord) -> Result<Option<Ask>> {
         remove(profile, &run.id)?;
         return Ok(None);
     }
-    Ok(queued(profile, &run.id)?.map(|queued| queued.ask))
+    let mut ask = queued(profile, &run.id)?.map(|queued| queued.ask);
+    if let Some(ask) = &mut ask {
+        // One that finished since it was queued has nothing left to start over (#4837).
+        let done = |id: &String| {
+            let mut steps = run.steps.iter();
+            steps.any(|s| &s.step.id == id && matches!(s.state, StepState::Done { .. }))
+        };
+        ask.start_over.retain(|id| !done(id));
+    }
+    Ok(ask)
 }
 
 /// The runs with a queued resume that ended while the boss wasn't there to make it (it
@@ -338,6 +353,14 @@ mod tests {
         assert_eq!(refused(Some("w"), back), None);
         let again = json!({ "steps": { "check": { "how": "again", "on": "@v" } } });
         assert_eq!(refused(Some("w"), again), None);
+        // Issue #4837: a step to start over that the plan doesn't have.
+        let over =
+            |step: &str| json!({ "steps": { "check": { "how": "again" } }, "start_over": [step] });
+        assert_eq!(
+            refused(Some("w"), over("chekc")).unwrap(),
+            "run r1 has no step chekc to start over"
+        );
+        assert_eq!(refused(Some("w"), over("check")), None);
     }
 
     /// Issue #2961: a queued resume stays queued after its run ends, until the run that
@@ -378,6 +401,37 @@ mod tests {
         });
         assert_eq!(to_make(&profile, &cancelled).unwrap(), None);
         assert!(!file.exists());
+    }
+
+    /// Issue #4837: a step a queued resume has start over, which finished before its run ended,
+    /// isn't asked of the resume, which would refuse it; one that didn't finish still is.
+    #[test]
+    fn a_queued_resume_starts_over_no_step_that_finished_since() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let text = "a @w:app Build it\nb @w:app Test it\nc @w:app Check it";
+        let states = json!({
+            "a": { "status": "failed", "peer": "w", "error": "it broke" },
+            "b": { "status": "done", "peer": "w", "output": "tested", "verified": false },
+        });
+        let states: BTreeMap<String, StepState> = serde_json::from_value(states).unwrap();
+        let plan = Plan::parse(text).unwrap();
+        let mut run = RunRecord::new("boss", "b", text, &plan, &states, 1);
+        run.id = "r1".into();
+        let ask = json!({
+            "steps": { "a": { "how": "again" } },
+            "start_over": ["a", "b", "c"],
+        });
+        let queued = QueuedResume {
+            run: "r1".into(),
+            ask: serde_json::from_value(ask).unwrap(),
+            queued_unix: 1,
+        };
+        let file = path(&profile, "r1");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(&queued).unwrap()).unwrap();
+        let ask = to_make(&profile, &run).unwrap().unwrap();
+        assert_eq!(ask.start_over, ["a", "c"]);
     }
 
     /// Issue #2962: a step tried again now in its run leaves the resume queued for that run,

@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "RESUME-GOES-ON-4837",
+      "area": "plans",
+      "claim": "A run that resumes a stopped one goes on from the work a step's timeout cut short, which the stopped run's record keeps (issue #4837). One decision, resume::kept_work, makes it for every resume: automatic, queued, from the page and from the command line. The step goes to the member that kept the work while that member is connected and may take it, even when another is less busy, and its prompt names the kept branch as external content. After another timeout it goes on from that attempt's work, or from the earlier work if that attempt did nothing. When the member is away, or can't take the step as it starts, and there is no patch of that work to hand on (RESUME-HANDS-ON-4837), the step starts over elsewhere and its card, result and record say why. A step that timed out with nothing done starts over with no note, and so does one of a run saved without such work, as earlier releases save it. The record keeps what each step went on from as kept_work: edits, member, how and reason. A step that sends its work back, or that runs in another folder than its kept branch's, starts over and says why. What a run going on kept in an earlier release still loads.",
+      "tests": [
+        "lib::resume::kept_work::an_automatic_resume_goes_on_from_the_work_a_timeout_cut_short",
+        "lib::resume::kept_work::every_way_to_resume_goes_on_from_the_same_kept_work",
+        "lib::resume::kept_work::a_second_timeout_goes_on_from_the_newest_kept_work",
+        "lib::resume::kept_work::a_step_that_timed_out_with_nothing_done_starts_over_without_a_note",
+        "lib::resume::kept_work::a_step_whose_member_is_away_starts_over_and_says_why",
+        "lib::plan::retry_now::a_resumed_step_sent_to_another_member_starts_over_and_keeps_the_work",
+        "lib::resume::kept_work::a_step_that_sends_its_work_back_or_changes_folder_starts_over_and_says_why",
+        "lib::plan::retry_now::retries_an_earlier_release_kept_still_load"
+      ]
+    },
+    {
+      "id": "RESUME-HANDS-ON-4837",
+      "area": "plans",
+      "claim": "When a resumed step runs on another member than the one that kept its cut-short work, the boss hands that work on as a patch (issue #4837). The patch is of the commit the first member kept, not of what its model said: that member's answer to the stop carries it, and the boss keeps it with the run, so the resume works with the first member offline, and the step's result has both parts. The new member applies it through the code that applies a moved pull request round's work, but whole or not at all: a patch that conflicts, can't be read or changes a .proofkin/ file the step may not change leaves its folder as it was. With no patch, one over the 4 MB limit, one that is gone, holds unresolved conflicts or doesn't apply, or a member too old to take it, the step starts over, and its card and record say why with how set to over. The patch's text reaches the model only as external content, redacted, even when it tries to close its envelope.",
+      "tests": [
+        "agents::a_step_whose_member_went_offline_goes_on_from_its_patch_on_another",
+        "agents::a_step_whose_patch_doesnt_apply_starts_over_with_none_of_it",
+        "lib::resume::kept_work::a_step_resumed_elsewhere_takes_its_kept_patch_along_or_says_why_not",
+        "lib::plan::retry_now::a_resumed_step_starts_over_once_its_patch_is_refused_or_has_conflicts",
+        "lib::worktree::a_stopped_tasks_kept_commit_is_what_its_worktree_hands_on",
+        "lib::worktree::a_whole_patch_that_doesnt_apply_leaves_the_folder_as_it_was",
+        "lib::evidence::a_taken_up_patch_stays_inside_the_external_content"
+      ]
+    },
+    {
+      "id": "RESUME-START-OVER-4837",
+      "area": "plans",
+      "claim": "A resume's start_over lists steps that start over without the work their timeout cut short (issue #4837): the resume ignores the kept work of each step it names, and no later resume goes on from it, while every other step goes on from its own. An id that isn't a step the resume runs again, whether the plan has no such step or the step is done, is refused with a message naming it, and a queued resume refuses at once one that the plan doesn't have. One that finished after the resume was queued is left out of it.",
+      "tests": [
+        "lib::resume::kept_work::start_over_ignores_the_kept_work_of_the_steps_it_names_only",
+        "lib::resume::kept_work::start_over_refuses_a_step_the_resume_doesnt_run",
+        "lib::resume::queued::queue_refuses_what_the_resume_would_refuse",
+        "lib::resume::queued::a_queued_resume_starts_over_no_step_that_finished_since"
+      ]
+    }
+  ]
+}

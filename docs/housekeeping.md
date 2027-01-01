@@ -79,7 +79,7 @@ A pass removes four kinds of things, each by one of [the four limits](#the-four-
 | What | It goes when | Limit (default) |
 | --- | --- | --- |
 | A model session log | It was last written longer ago than the limit. | `--keep-session-logs` (7 days) |
-| A task branch | Its commit is on the folder's base branch; or its task failed or was stopped, or a later task did the same plan step again, or its plan's run ended with its pull request merged or was superseded, longer ago than the limit ([the rules](#task-branches)). | `--keep-task-branches` (14 days) |
+| A task branch | Its commit is on the folder's base branch; or its task failed or was stopped, or a later task did the same plan step again, or its plan's run ended with its pull request merged or was superseded, longer ago than the limit ([the rules](#task-branches)). A stopped plan step's branch also waits until [no resume needs it](#a-stopped-plan-steps-branch). | `--keep-task-branches` (14 days) |
 | An idle worktree's build caches | No task took or left the worktree for the limit. They go whole. | `--keep-idle-caches` (48 hours) |
 | A worktree's largest build trees | Its build caches take more than the cap: the largest build tree goes first, then the next, until they take no more than the cap ([over its cap](#a-worktree-over-its-cap)). | `--cache-cap` (40 GiB) |
 
@@ -93,7 +93,8 @@ decides:
 2. A running pull request step follows it, or the result of a plan step that waits for its
    requester to resume names it: it stays.
 3. It holds a task's unfinished work (a commit whose subject ends with `(unfinished)`) made
-   less than the limit ago: it stays.
+   less than the limit ago: it stays. It also stays while a resume may still need it, and goes
+   once the step passed, newer kept work replaced it or the run can't be resumed.
 4. Its commit is on the folder's base branch, as the clone last fetched it (`origin/<base>`)
    or has it (`<base>`): it goes. The base branch is the linked repository's branch, else the
    one the folder's checkout is on.
@@ -107,9 +108,11 @@ decides:
    (over 4 MB), stays; any other goes only while its boss is connected and has said again that
    the run was superseded. Any branch stays until then, and in every other case.
 7. Its task failed, was stopped or was refused, or a later task did the same plan step again:
-   it goes once that was longer ago than the limit, and stays until then.
+   it goes once that was longer ago than the limit, and stays until then. The branch of a plan
+   step that its timeout stopped also stays while a resume of its run may go on
+   from it ([below](#a-stopped-plan-steps-branch)).
 8. The audit log doesn't say how its task ended: it goes if it holds unfinished work, and
-   stays otherwise.
+   stays otherwise. It stays too when the audit log can't be read.
 
 A pass deletes a branch only while it is still on the commit the pass saw, so a commit made
 meanwhile keeps it. It deletes the local branch only: it never deletes a branch on the
@@ -148,7 +151,30 @@ agent's own pass also checks then that the boss is still connected and still say
 a worker in standby too. With an older worker or an older boss, these branches stay as before.
 
 Housekeeping never deletes a branch on the repository, whatever the boss says (rule 5), and
-rules 1 to 5, 7 and 8 are as they were.
+rules 1 to 5 come first.
+
+### A stopped plan step's branch
+
+When a step's timeout stops it after it made edits, its worker keeps them on the step's task
+branch, in an `(unfinished)` commit. Trying the step again, or resuming its run, goes on from
+that branch, and it is the only copy. So the branch stays, however old, while the run or a
+resume of it goes on, and once it ended, while it may be resumed. It goes
+`--keep-task-branches` days after its task ended, once the boss says one of these:
+
+- **The step passed**, when tried again in its run or in a run that resumed it.
+- **Newer kept work replaced it:** a later attempt was stopped too, after it made edits, so a
+  resume goes on from that one's branch. If that attempt was only told of the earlier branch, not
+  given its work, its own may lack that work: then both stay. The branch of an attempt that added
+  nothing to the earlier work it was given goes too, as that earlier work is still kept.
+- **The run can't be resumed any more:** its saved plan can't be read or no longer has the step.
+
+The worker learns it from the boss in the same way as for a done step. The boss also tells it,
+as the timeout stops the step, that this is why: if the boss has said nothing more about the
+branch, it stays. An earlier attempt's branch also goes once a later attempt of the step in
+that run finished, or is itself no longer needed. A step stopped for another reason, such as by
+its owner, an upgrade or a restart, goes by the limit alone, as does one whose boss runs an
+older Proofkin or couldn't be reached as the timeout ended it, unless the boss says a resume
+may need it. So does a stopped task that was no plan step.
 
 ### A worktree over its cap
 
@@ -180,7 +206,8 @@ Whatever their age or size, a pass keeps:
   step follows or a waiting plan step's result names, one on the repository, one whose task's
   work is done and whose plan's run hasn't ended with its pull request merged or been
   superseded, or may be resumed (`pin=strict` steps and steps whose patch the run didn't keep
-  included), one holding unfinished work younger than the limit, and one nothing says is no
+  included), one with a stopped plan step's work that a resume may go on from, one holding
+  unfinished work younger than the limit, and one nothing says is no
   longer needed, its boss included ([the rules](#task-branches)).
 - **Branches outside `p2p/`, and branches on the repository.** It deletes local task branches
   only, and pushes nothing.

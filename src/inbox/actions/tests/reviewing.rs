@@ -180,6 +180,8 @@ pub(super) fn plan_ends(alice: &Alice, web: &WebUi, n: usize, state: StepState) 
         steps: vec![StepRecord {
             step: plan.steps[0].clone(),
             state,
+            cut_work: None,
+            kept_work: None,
         }],
         peer_ids: BTreeMap::new(),
         tracked: None,
@@ -192,6 +194,7 @@ pub(super) fn plan_ends(alice: &Alice, web: &WebUi, n: usize, state: StepState) 
         by_watch: false,
         holds: None,
         released_waits: Vec::new(),
+        retries: Default::default(),
         via: None,
         schedule: None,
     };

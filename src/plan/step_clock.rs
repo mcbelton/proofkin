@@ -85,6 +85,8 @@ pub(super) struct StepClock {
     /// Whether it waits for its peer to stop it, to start again there (#4360): no timeout or
     /// pause ends that wait, as its peer may still run it.
     starts_again: Arc<AtomicBool>,
+    /// Whether its timeout is up, which its member is told as the step's task is dropped (#4837).
+    ran_out: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,7 +329,13 @@ impl StepClock {
                 ..Clock::default()
             })),
             starts_again: Arc::default(),
+            ran_out: Arc::default(),
         }
+    }
+
+    /// See [`crate::agent::Delegation::timing_out`].
+    pub(super) fn ran_out(&self) -> Arc<AtomicBool> {
+        self.ran_out.clone()
     }
 
     /// Takes in whether it waits for its peer to stop it, to start again there (#4360).
@@ -387,6 +395,7 @@ impl StepClock {
             limit: Some(kept.limit),
             state: Arc::new(Mutex::new(clock)),
             starts_again: Arc::default(),
+            ran_out: Arc::default(),
         }
     }
 
@@ -410,6 +419,8 @@ impl StepClock {
                     Some(Away::Back(back)) => back < HEARD_WITHIN,
                 };
                 if left.is_zero() && !stopped && !waits && self.may_be_cut_short() {
+                    // Before the caller's `select!` drops the step's task.
+                    self.ran_out.store(true, Ordering::SeqCst);
                     return;
                 }
                 // A whole tick while it doesn't count, so one with little left doesn't wake

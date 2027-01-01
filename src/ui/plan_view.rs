@@ -90,6 +90,10 @@ pub(super) struct StepCard {
     /// boss only said it sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) placed: Option<String>,
+    /// In a run that resumes another: what it goes on from, or why it starts over, if its
+    /// timeout cut work short there (#4837). None once it was skipped or tried again now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) kept_work: Option<crate::plan::GoesOn>,
     /// For a fan-in (`apply=a,b`): how many files its merge left conflicted for its model, 0
     /// for none, once its peer said (#3830).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,7 +426,10 @@ impl StepCard {
     fn saw(&mut self, state: &StepState, pull: bool, at: u128) -> bool {
         let before = self.peer.clone();
         let wait = match state {
-            StepState::Skipped { .. } => None,
+            StepState::Skipped { .. } => {
+                self.kept_work = None;
+                None
+            }
             StepState::Waiting => {
                 self.not_sent();
                 None

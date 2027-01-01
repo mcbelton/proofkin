@@ -1114,7 +1114,12 @@ pub(crate) mod testing {
                 judged: None,
             }
         };
-        StepRecord { step, state }
+        StepRecord {
+            step,
+            state,
+            cut_work: None,
+            kept_work: None,
+        }
     }
 
     /// A pull request step `peer` followed in `folder`, finished at `at`, whose merged
