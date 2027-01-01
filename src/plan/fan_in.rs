@@ -63,6 +63,12 @@ fn work_in(plan: &Plan, id: &str) -> Vec<String> {
     found
 }
 
+/// Whether the folder of `step`'s model has the work of step `id` in it: `step` applies it, or
+/// applies work that was built on it ([`work_in`]).
+pub(super) fn holds(plan: &Plan, step: &Step, id: &str) -> bool {
+    step.runs_model() && id != step.id && work_in(plan, &step.id).iter().any(|work| work == id)
+}
+
 /// What the boss kept of the work of an earlier run's step that a step starts from
 /// (`base=RUN:STEP`, see [`super::finished_runs::base_work`]).
 pub(super) struct EarlierWork {

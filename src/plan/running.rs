@@ -2261,6 +2261,7 @@ pub(crate) async fn run_plan_reporting(
                                 .map(Step::own_text)
                                 .unwrap_or_default(),
                             output: output.as_str(),
+                            applied: fan_in::holds(plan, step, d),
                         }),
                         _ => None,
                     })

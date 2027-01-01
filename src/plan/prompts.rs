@@ -11,6 +11,9 @@ pub struct Earlier<'a> {
     /// The step's own words ([`Step::own_text`]).
     pub task: &'a str,
     pub output: &'a str,
+    /// Whether its work is in the folder of the step that gets this (`apply=`): its result then
+    /// leaves out its commit and branch, which aren't there to find (#5016).
+    pub applied: bool,
 }
 
 /// What each model step's task ends with (#4569): how its model says that it couldn't do the
@@ -99,7 +102,10 @@ pub fn step_prompt_with(step: &Step, deps: &[Earlier], work: &str) -> String {
     }
     for dep in deps {
         let (id, peer) = (dep.id, dep.peer);
-        let output = cut_text(dep.output, MAX_DEP_CHARS);
+        let output = match dep.applied {
+            true => cut_text(&crate::evidence::without_commit(dep.output), MAX_DEP_CHARS),
+            false => cut_text(dep.output, MAX_DEP_CHARS),
+        };
         // What it was asked, so a review or a follow-up knows what the result answers.
         let text = match dep.task.trim() {
             "" => output,
@@ -111,6 +117,17 @@ pub fn step_prompt_with(step: &Step, deps: &[Earlier], work: &str) -> String {
         prompt += &format!(
             "\n### Step {id} (done by {peer})\n{}\n",
             crate::boundary::wrap(&format!("step:{id} peer:{peer}"), &text)
+        );
+    }
+    let applied: Vec<String> = (deps.iter().filter(|dep| dep.applied))
+        .map(|dep| format!("`{}`", dep.id))
+        .collect();
+    if !applied.is_empty() {
+        prompt += &format!(
+            "\nThe work of step{} {} {}\n",
+            if applied.len() == 1 { "" } else { "s" },
+            applied.join(", "),
+            crate::evidence::APPLIED_HERE
         );
     }
     if !work.is_empty() {
@@ -152,6 +169,7 @@ mod tests {
                 peer: "worker",
                 task: "Find the facts",
                 output: "the facts\nsecond line",
+                applied: false,
             }],
         );
         assert!(prompt.contains("<external_content source="), "{prompt}");
@@ -194,6 +212,7 @@ mod tests {
             peer: "w",
             task: "Add the API",
             output: "done",
+            applied: false,
         };
         let both = step_prompt_with(step, &[earlier], &issue);
         assert!(
@@ -224,18 +243,21 @@ mod tests {
                     peer: "a",
                     task: answer.own_text(),
                     output: "delta",
+                    applied: false,
                 },
                 Earlier {
                     id: "long",
                     peer: "b",
                     task: &long,
                     output: "ok",
+                    applied: false,
                 },
                 Earlier {
                     id: "bare",
                     peer: "c",
                     task: " ",
                     output: "just this",
+                    applied: false,
                 },
             ],
         );
@@ -264,5 +286,113 @@ mod tests {
             prompt.ends_with("---\nYour task:\nIs it right?"),
             "{prompt}"
         );
+    }
+
+    /// The commit and branch step `id` of the tests below made.
+    fn made(id: &str) -> (String, String) {
+        let commit = crate::evidence::sha256_hex(id.as_bytes())[..40].to_owned();
+        (commit, format!("p2p/boss/{id}-17"))
+    }
+
+    /// The result of step `id`, with the summary its worker puts at its end.
+    fn result(id: &str) -> String {
+        use crate::evidence::{Evidence, EvidenceKind, GitCommit};
+        let key = crate::SecretKey::generate().public();
+        let mut evidence = Evidence::new(EvidenceKind::Task, "worker", key, key, 1);
+        let (commit, branch) = made(id);
+        evidence.git = Some(GitCommit {
+            branch,
+            base: "b".repeat(40),
+            commit: Some(commit),
+            files: vec![format!("{id}.rs")],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        let summary = evidence.summary();
+        format!("Wrote {id}.\n\n---\nIt has two parts.\n\n---\n**Model** `m` (copilot)\n{summary}")
+    }
+
+    /// The whole prompt of the last step of `plan`, whose other steps are done.
+    fn prompt_of_last(plan: &str) -> String {
+        let plan = Plan::parse(plan).unwrap();
+        let step = plan.steps.last().unwrap();
+        let results: Vec<String> = step.after.iter().map(|id| result(id)).collect();
+        let deps: Vec<Earlier> = (step.after.iter().zip(&results))
+            .map(|(id, output)| Earlier {
+                id,
+                peer: "w",
+                task: "Write it",
+                output,
+                applied: crate::plan::fan_in::holds(&plan, step, id),
+            })
+            .collect();
+        step_prompt(step, &deps)
+    }
+
+    /// `prompt` has what each step of `ids` said and its model; its commit and branch only if
+    /// `named`.
+    fn has_results(prompt: &str, ids: &[&str], named: bool) {
+        for id in ids {
+            let said = format!("Wrote {id}.\n\n---\nIt has two parts.\n\n---\n**Model** `m`");
+            assert!(prompt.contains(&said), "{id}: {prompt}");
+            let (commit, branch) = made(id);
+            assert_eq!(prompt.contains(&commit[..12]), named, "{id}: {prompt}");
+            assert_eq!(prompt.contains(&branch), named, "{id}: {prompt}");
+        }
+    }
+
+    const ORIGINALS: &str = "is in this folder already. The original commits and branches that \
+         earlier results name for it are on other machines and aren't needed.";
+
+    /// Issue #5016: a join's prompt, with and without a conflict, says that the work it joins is
+    /// in its folder, and names no commit or branch of it.
+    #[test]
+    fn a_joins_prompt_says_its_work_is_here_and_names_no_commit_or_branch_of_it() {
+        let clean = prompt_of_last(
+            "core @w:app Write it\ndocs @w:app Write it\n\
+             join after core,docs @w:app apply=core,docs Join them",
+        );
+        has_results(&clean, &["core", "docs"], false);
+        let said = format!("\nThe work of steps `core`, `docs` {ORIGINALS}\n\n---\nYour task:\n");
+        assert!(clean.contains(&said), "{clean}");
+
+        let conflicted =
+            crate::evidence::fan_in_prompt(&clean, "`core.rs`", "core", &["docs"], &[]);
+        has_results(&conflicted, &["core", "docs"], false);
+        let said = format!(
+            "with the work of step `docs` merged onto it. All of that work {ORIGINALS} These \
+             files have conflicts, marked `<<<<<<<`, `=======` and `>>>>>>>`: `core.rs`. Resolve \
+             each first, keeping both sides' intent, then do the task.\n"
+        );
+        assert!(conflicted.contains(&said), "{conflicted}");
+    }
+
+    /// Issue #5016: so does that of a step that starts from one step's work.
+    #[test]
+    fn a_step_that_applies_ones_work_is_told_it_is_here_and_names_no_commit_or_branch_of_it() {
+        let prompt =
+            prompt_of_last("impl @w:app Write it\nreview after impl @w:app apply=impl Check");
+        has_results(&prompt, &["impl"], false);
+        let said = format!("\nThe work of step `impl` {ORIGINALS}\n");
+        assert!(prompt.contains(&said), "{prompt}");
+    }
+
+    /// Issue #5016: a step keeps the commit and branch of each result whose work isn't in its
+    /// folder. Work that applied work was built on is.
+    #[test]
+    fn only_results_whose_work_isnt_applied_keep_their_commit_and_branch() {
+        let after = prompt_of_last("impl @w:app Write it\nask after impl @w:app What changed?");
+        has_results(&after, &["impl"], true);
+        assert!(!after.contains("is in this folder already"), "{after}");
+
+        let mixed = prompt_of_last(
+            "ground @w:app Write it\ncore after ground @w:app apply=ground Write it\n\
+             notes @w:app Write it\nnext after ground,core,notes @w:app apply=core Go on",
+        );
+        has_results(&mixed, &["ground", "core"], false);
+        has_results(&mixed, &["notes"], true);
+        let said = format!("\nThe work of steps `ground`, `core` {ORIGINALS}\n");
+        assert!(mixed.contains(&said), "{mixed}");
     }
 }

@@ -516,6 +516,13 @@ report after api,tests @helper Write a one-paragraph status report
   (up to 1,000 characters) and its result (up to 8,000 characters) ahead of its prompt.
   Steps without dependencies run at once. A step that needs the work of several of them
   names each in `apply=a,b`: a [fan-in](evidence-driven-development.md#fan-in-steps), which joins their work in one branch.
+  - **With `after` only, a step gets the result, not the work.** The result still names the
+    commit and branch the earlier step made, as the task may ask about them.
+  - **With `apply=`, the work is in the step's folder before its model starts** (#5016), and so
+    is the work it was built on. Proofkin brings it there as a patch, so nothing has to look up
+    the original commits and branches, which are on other machines. The prompt says so, and
+    these results leave out the lines that name their commit and branch. The run's report and
+    its signed evidence keep them.
 - If a step fails, the steps that depend on it are **skipped**; independent steps still run.
   Unknown steps, duplicate ids and dependency cycles are rejected before anything runs.
 - A delegated task uses the peer's allowlist, folder grants, hourly limit, access level
