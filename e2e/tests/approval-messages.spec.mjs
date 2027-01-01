@@ -5,16 +5,18 @@
 // fields scroll; the confirmations before messages turn on or mention the whole channel, with the
 // agent's warning about a channel people outside the organization can read; a refused save, which
 // keeps what was typed; the whole way with the keyboard alone; and the check of a channel, which
-// posts only once Post in the channel is pressed. Each state is held to the UX check's measurements and
-// to axe, as screens.spec.mjs holds a screen. What would reach Teams or a mailbox comes from
-// routes of the check's own (e2e/ux/approval-messages.mjs).
+// posts only once Post in the channel is pressed. And, on a pull request step's card, the line that
+// says what became of its message, by state, with Not this one. Each state is held to the UX
+// check's measurements and to axe, as screens.spec.mjs holds a screen. What would reach Teams or a
+// mailbox comes from routes of the check's own (e2e/ux/approval-messages.mjs).
 import { test, expect } from "../ux/fixtures.mjs";
 import { describeFailures } from "../ux/run.mjs";
 import { holdToTheCheck, tabTo } from "../ux/standin-setup.mjs";
 import { inboxRepoLayout } from "../ux/inbox-settings.mjs";
 import {
-  APPROVAL_SIZES, CARD, CHANNEL_DIALOG, DIALOG, LIMITS, MARKUP, NOT_HERE, OUTSIDERS, PARTNERS, RELEASES, SHOP, WEB,
-  approvalRow, openApprovalMessages, openWorkiqCard, readAgain, repository, routeApprovalMessages, routeChannelCheck,
+  APPROVAL_SIZES, CARD, CHANNEL_DIALOG, DIALOG, LIMITS, MARKUP, NOT_HERE, OUTSIDERS, PARTNERS, PULL, RELEASES,
+  SHOP, STEP_CARD, TEAMS_LINK, WEB, approvalRow, openApprovalMessages, openApprovalStep, openWorkiqCard, pullCards,
+  readAgain, readStepAgain, repository, routeApprovalMessages, routeChannelCheck,
 } from "../ux/approval-messages.mjs";
 
 /** Runs `walk` with a list for what the UX check finds on the way, then fails on any: the list
@@ -74,9 +76,119 @@ const ROWS = [
   },
 ];
 
+/** What a pull request step's card says of its message, by state: its text, and whether it offers
+ * Not this one or a link to the message. */
+const STEP_LINES = [
+  { name: "waiting to send", card: "waiting", says: /^Waiting to send: it asks for approval in Payments\/Releases\. It goes out at .+ or later\./, button: true },
+  { name: "being sent", card: "sending", says: /^The message is being sent\.$/ },
+  { name: "sent", card: "sent", says: /^Sent: asked Ana Silva and Ben Okafor for approval in Payments\/<img src="x" onerror="alert\(1\)"> <b>Releases<\/b>\. \(.+\)/, link: true },
+  { name: "can't send", card: "cantSend", says: /^Can't send: the approval message can't be written: for PR 7, who can approve it is missing: name someone else .+ CODEOWNERS\.$/ },
+  { name: "may have been sent", card: "unsure", says: /^May have been sent: Work IQ gave no answer\. Look in Payments\/Releases before asking again: / },
+  { name: "a worker that doesn't report", card: "unreported", says: /^Its worker runs an older release of Proofkin .* upgrade it\.$/ },
+];
+
 for (const size of APPROVAL_SIZES) {
   test.describe(`${size.width} × ${size.height} px`, () => {
     test.use({ viewport: size });
+
+    for (const { name, card, says, button = false, link = false } of STEP_LINES) {
+      test(`a pull request step's card: ${name}`, async ({ signedIn: page }, testInfo) => {
+        await heldToTheCheck(testInfo, async (found) => {
+          await openApprovalStep(page, pullCards()[card]);
+          const line = page.locator(`${STEP_CARD} .approval-line`);
+          await expect(line).toHaveCount(1);
+          await expect(line).toHaveText(says);
+          await expect(line.locator("img, b")).toHaveCount(0);
+          await expect(line.getByRole("button")).toHaveCount(button ? 1 : 0);
+          await expect(line.getByRole("link")).toHaveCount(link ? 1 : 0);
+          // What it offers is reached with the keyboard alone.
+          if (button) await tabTo(page, line.getByRole("button", { name: `Not this one pull request #${PULL}`, exact: true }), { max: 200 });
+          if (link) {
+            await expect(line.getByRole("link")).toHaveAttribute("href", TEAMS_LINK);
+            await tabTo(page, line.getByRole("link"), { max: 200 });
+          }
+          await holdToTheCheck(page, testInfo, found, `A step's message, ${name}`, { root: STEP_CARD });
+        });
+      });
+    }
+
+    test("a pull request step's card says nothing of messages while they are off", async ({ signedIn: page }) => {
+      const read = page.waitForResponse((res) => new URL(res.url()).pathname === "/api/approval-messages/pull");
+      await openApprovalStep(page, pullCards().none);
+      await read;
+      await expect(page.locator(`${STEP_CARD} .approval-card`)).toBeHidden();
+      await expect(page.locator(`${STEP_CARD} .approval-line`)).toHaveCount(0);
+    });
+
+    test("Not this one asks first, shows a refusal and leaves the pull request out, with the keyboard alone", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const fake = await openApprovalStep(page, pullCards().waiting);
+        const line = page.locator(`${STEP_CARD} p[data-focus^="approval:"]`);
+        const button = line.getByRole("button");
+        await tabTo(page, button, { max: 200 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-h")).toHaveText(`Send no message for pull request #${PULL}?`);
+        await expect(page.locator("#confirm-cancel")).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "Send no message?", { root: "#confirm-dialog" });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-dialog")).toBeHidden();
+        await expect(button).toBeFocused();
+        expect(fake.left).toEqual([]);
+
+        const leaveOut = async () => {
+          await page.keyboard.press("Enter");
+          await expect(page.locator("#confirm-cancel")).toBeFocused();
+          await tabTo(page, page.locator("#confirm-ok"), { max: 3 });
+          await page.keyboard.press("Enter");
+          await expect(page.locator("#confirm-dialog")).toBeHidden();
+        };
+        fake.refusal = NOT_HERE;
+        await leaveOut();
+        await expect(page.locator(`${STEP_CARD} .approval-card`).getByRole("alert")).toHaveText(NOT_HERE);
+        await expect(button).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "A step's message, not left out", { root: STEP_CARD });
+
+        fake.refusal = null;
+        await leaveOut();
+        await expect(line).toHaveText("Left out: no message asks for this approval.");
+        await expect(line).toBeFocused();
+        await expect(page.locator(`${STEP_CARD} .approval-card`).getByRole("alert")).toHaveCount(0);
+        expect(fake.left).toEqual([{ repo: WEB, number: PULL }, { repo: WEB, number: PULL }]);
+        await holdToTheCheck(page, testInfo, found, "A step's message, left out", { root: STEP_CARD });
+      });
+    });
+
+    test("a pull request step's card follows its message without a reload", async ({ signedIn: page }) => {
+      const fake = await openApprovalStep(page, pullCards().waiting);
+      const line = page.locator(`${STEP_CARD} .approval-line`);
+      await expect(line).toContainText("Waiting to send");
+      fake.card = pullCards().sent;
+      await readStepAgain(page);
+      await expect(line).toContainText("Sent: asked Ana Silva and Ben Okafor");
+      await expect(line.getByRole("button")).toHaveCount(0);
+    });
+
+    test("a repository's row says when its last message was sent, or why it can't send", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const { sent, cantSend } = pullCards();
+        const pulls = [{ number: PULL, url: `https://${WEB}/pull/${PULL}` }];
+        const messages = [{ ...cantSend, at_ms: Date.now(), pulls }, { ...sent, pulls }];
+        const fake = await routeApprovalMessages(page, [{ ...repository(WEB, ON), messages }]);
+        await openApprovalMessages(page);
+        const last = approvalRow(page, WEB).locator(".approval-last");
+        await expect(last.locator("p")).toHaveText(/^Last messages · last sent .+/);
+        await expect(last.getByRole("listitem").first()).toContainText(cantSend.text);
+        await expect(last.getByRole("listitem").last()).toContainText(sent.text);
+        await expect(last.locator("img, b")).toHaveCount(0);
+        await tabTo(page, last.getByRole("link", { name: /^Open in Teams/ }), { max: 20 });
+        await holdToTheCheck(page, testInfo, found, "Ask code owners, its last messages", { root: CARD });
+
+        fake.list = { ...fake.list, repos: [{ ...repository(WEB, ON), messages: messages.slice(0, 1) }] };
+        await readAgain(page);
+        await expect(last.locator("p")).toHaveText("Last messages");
+        await expect(last.getByRole("listitem")).toContainText(cantSend.text);
+      });
+    });
 
     test("the card says it loads, that it couldn't, that there is nothing and why it can't change", async ({ signedIn: page }, testInfo) => {
       await heldToTheCheck(testInfo, async (found) => {

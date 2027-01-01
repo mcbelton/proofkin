@@ -1,0 +1,768 @@
+//! The boss's desk for messages to code owners (#4783): what its pull request steps say of the
+//! approval each waits for, and the messages that ask for it.
+//!
+//! A step tells the desk its news ([`Desk::tell`]), which only notes them: one task per profile
+//! then queues what the settings let be asked for in the [`Outbox`] and sends what is due, beside
+//! the steps. A slow or failing Work IQ or GitHub never delays a step. The task ends once no step
+//! is followed. What a step reports is a worker's word: the boss reads the pull request itself
+//! just before a message asks for it ([`approval_read`]), when it has an account for its host, and
+//! asks for nothing it finds otherwise, such as one from another branch than the step's.
+
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, ensure};
+use async_trait::async_trait;
+use chrono::{Local, TimeZone};
+use serde_json::{Value, json};
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use super::message::{MAX_PEOPLE, Message, PullRequest, Rendered, listing};
+use super::outbox::{Asked, Draft, Outbox, Outcome, Over, Report, Sender, State, Still};
+use super::settings::{
+    ApprovalMessages, Connections, Effective, Limit, Place, RepoMessages, WorkIq,
+};
+use crate::agent::PeerInfo;
+use crate::inbox::repos::ChannelRef;
+use crate::profile::Profile;
+use crate::pulls::approval_need::ApprovalNeeded;
+use crate::pulls::approval_read::{self, Seen, Told};
+use crate::pulls::approvals::said as said_of;
+use crate::repo_account::RepoRef;
+use crate::repo_settings::same_repo;
+use crate::workiq::account::CLI_USER;
+use crate::workiq::audit::{Clock, SystemClock};
+use crate::workiq::context::client_for_profile;
+use crate::workiq::notice;
+use crate::workiq::write_check::Answer;
+
+/// How often what waits is looked at.
+const PACE: Duration = Duration::from_secs(30);
+/// How many of a repository's last messages are shown.
+const LAST: usize = 5;
+
+/// What a step says of its pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct News {
+    pub repo: RepoRef,
+    pub number: u64,
+    /// The branch its step opens it from, when the run knows it: another's isn't asked for.
+    pub branch: Option<String>,
+    /// The plan's run and its step.
+    pub by: String,
+    pub said: Said,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Said {
+    /// Only someone else's approval is missing.
+    Needed {
+        needed: Box<ApprovalNeeded>,
+        /// The open pull request of the plan it builds on.
+        builds_on: Option<u64>,
+        /// The plan's pull request steps that wait for it, as [`News::by`] names them.
+        holds: Vec<String>,
+    },
+    /// None is, or something else is missing too.
+    NotNeeded { approved: bool },
+    /// No message can ask for an approval it may need, and why.
+    Unread(String),
+    /// Its worker's release doesn't say.
+    Unreported,
+    /// Its worker isn't connected now: what it said last stays.
+    Away,
+    /// The step no longer follows it: it was merged or closed, or the plan goes on without it.
+    Ended(Option<Over>),
+}
+
+/// A pull request a step follows.
+#[derive(Debug, Clone)]
+struct Followed {
+    repo: RepoRef,
+    number: u64,
+    branch: Option<String>,
+    by: String,
+    said: Said,
+    away: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    followed: Vec<Followed>,
+    /// What ended since the task last looked.
+    ended: Vec<(RepoRef, u64, Option<Over>)>,
+    task: Option<JoinHandle<()>>,
+}
+
+/// See the module's documentation.
+pub struct Desk {
+    profile: Profile,
+    outbox: Outbox,
+    pace: Duration,
+    inner: Mutex<Inner>,
+    /// The peers that were connected when a step last reported.
+    peers: Mutex<Vec<PeerInfo>>,
+    news: Notify,
+}
+
+/// Each boss's desk in this process, by its profile's folder.
+static DESKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Desk>>>> = LazyLock::new(Mutex::default);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn log(error: &anyhow::Error) {
+    eprintln!("messages to code owners: {}", said_of(error));
+}
+
+impl Desk {
+    fn new(profile: &Profile, clock: Arc<dyn Clock>, pace: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            outbox: Outbox::new(&profile.dir, clock),
+            profile: profile.clone(),
+            pace,
+            inner: Mutex::default(),
+            peers: Mutex::default(),
+            news: Notify::new(),
+        })
+    }
+
+    /// `profile`'s desk, the same one for all its plans in this process.
+    pub fn of(profile: &Profile) -> Arc<Self> {
+        lock(&DESKS)
+            .entry(profile.dir.clone())
+            .or_insert_with(|| Self::new(profile, Arc::new(SystemClock), PACE))
+            .clone()
+    }
+
+    /// Gives `profile` a desk that goes by `clock` and looks at what waits every `pace`.
+    #[doc(hidden)]
+    pub fn for_tests(profile: &Profile, clock: Arc<dyn Clock>, pace: Duration) -> Arc<Self> {
+        let desk = Self::new(profile, clock, pace);
+        lock(&DESKS).insert(profile.dir.clone(), desk.clone());
+        desk
+    }
+
+    /// Takes the peers that are connected now, which tell where repositories are.
+    pub(crate) fn sees(&self, peers: Vec<PeerInfo>) {
+        *lock(&self.peers) = peers;
+    }
+
+    /// Takes a step's news. It only notes them, so the step goes on at once.
+    pub(crate) fn tell(self: &Arc<Self>, news: News) {
+        let News {
+            repo,
+            number,
+            branch,
+            by,
+            said,
+        } = news;
+        let mut inner = lock(&self.inner);
+        let at = (inner.followed.iter())
+            .position(|known| known.number == number && same_repo(&known.repo, &repo));
+        let mut changed = true;
+        match (said, at) {
+            (Said::Away, Some(at)) => {
+                inner.followed[at].away = true;
+                return;
+            }
+            (Said::Away, None) => return,
+            // Another plan's step follows it now.
+            (Said::Ended(None), Some(at)) if inner.followed[at].by != by => return,
+            (Said::Ended(why), at) => {
+                if let Some(at) = at {
+                    inner.followed.remove(at);
+                }
+                inner.ended.push((repo, number, why));
+            }
+            (said, Some(at)) => {
+                let known = &mut inner.followed[at];
+                known.branch = branch;
+                known.by = by;
+                known.away = false;
+                changed = known.said != said;
+                known.said = said;
+            }
+            (said, None) => inner.followed.push(Followed {
+                repo,
+                number,
+                branch,
+                by,
+                said,
+                away: false,
+            }),
+        }
+        // One whose runtime ended, as a command's does, is started again on this one.
+        if inner.task.as_ref().is_none_or(JoinHandle::is_finished)
+            && let Ok(runtime) = Handle::try_current()
+        {
+            inner.task = Some(runtime.spawn(self.clone().run()));
+        }
+        drop(inner);
+        if changed {
+            self.news.notify_one();
+        }
+    }
+
+    /// Queues and sends until no step is followed. Sending goes on beside the queueing, so that
+    /// an approval that comes while another message hangs still cancels its own.
+    async fn run(self: Arc<Self>) {
+        let mut sending: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
+        loop {
+            let desk = self.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || desk.queue()).await {
+                log(&error.into());
+            }
+            if sending.is_none() {
+                let desk = self.clone();
+                sending = Some(Box::pin(async move {
+                    if let Err(error) = desk.outbox.send_due(&*desk).await {
+                        log(&error);
+                    }
+                }));
+            }
+            let pace = tokio::time::sleep(self.pace);
+            tokio::pin!(pace);
+            loop {
+                tokio::select! {
+                    () = &mut pace => break,
+                    () = self.news.notified() => break,
+                    () = async {
+                        if let Some(sending) = sending.as_mut() {
+                            sending.await;
+                        }
+                    }, if sending.is_some() => sending = None,
+                }
+            }
+            if sending.is_none() {
+                let mut inner = lock(&self.inner);
+                if inner.followed.is_empty() && inner.ended.is_empty() {
+                    inner.task = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Brings the outbox up to what the steps said last and what the settings are now: what is
+    /// turned on while a pull request waits is asked for too.
+    fn queue(&self) {
+        let (ended, followed) = {
+            let mut inner = lock(&self.inner);
+            (std::mem::take(&mut inner.ended), inner.followed.clone())
+        };
+        for (repo, number, why) in ended {
+            match why {
+                Some(why) => self.over(&repo, number, why),
+                None => self.outbox.unqueue(&repo, number),
+            }
+        }
+        if followed.is_empty() {
+            return;
+        }
+        // While the settings can't be read, what waits stays: none of it is sent meanwhile.
+        let setup = match self.setup() {
+            Ok(setup) => setup,
+            Err(error) => return log(&error),
+        };
+        for followed in followed {
+            let (repo, number) = (&followed.repo, followed.number);
+            let (settings, effective) = setup.of(repo);
+            match (&followed.said, settings.channel()) {
+                (
+                    Said::Needed {
+                        needed, builds_on, ..
+                    },
+                    Some(to),
+                ) if effective.sends => {
+                    let report = report_of(repo, needed, *builds_on, to);
+                    if let Err(error) = self.outbox.report(report) {
+                        log(&error);
+                    }
+                }
+                (Said::NotNeeded { approved: true }, _) => self.over(repo, number, Over::Approved),
+                // Its worker may be back soon: what waits stays, and [`Desk::draft`] says why
+                // none of it is sent meanwhile.
+                (Said::Needed { .. }, Some(_))
+                    if settings.on()
+                        && matches!(effective.limits[..], [Limit::NotConnected { .. }]) => {}
+                _ => self.outbox.unqueue(repo, number),
+            }
+        }
+    }
+
+    fn over(&self, repo: &RepoRef, number: u64, why: Over) {
+        if let Err(error) = self.outbox.over(repo, number, why) {
+            log(&error);
+        }
+    }
+
+    /// The settings and where repositories are, as they are now.
+    fn setup(&self) -> Result<Setup> {
+        let peers = lock(&self.peers).clone();
+        let reporting = (lock(&self.inner).followed.iter())
+            .filter(|known| !known.away && !matches!(known.said, Said::Unread(_)))
+            .map(|known| known.repo.clone())
+            .collect();
+        Setup::load(&self.profile, &peers, reporting)
+    }
+
+    fn followed(&self, repo: &RepoRef, number: u64) -> Option<Followed> {
+        (lock(&self.inner).followed.iter())
+            .find(|known| known.number == number && same_repo(&known.repo, repo))
+            .cloned()
+    }
+
+    /// Leaves pull request `number` of `repo` out of every message from now on, as the owner's
+    /// Not this one asks. What is sent stays in Teams.
+    pub fn leave_out(&self, repo: &RepoRef, number: u64) -> Result<()> {
+        ensure!(number > 0, "no pull request has the number 0");
+        self.outbox.leave_out(repo, number)
+    }
+
+    /// What the card of pull request `number` of `repo` says of its message: `state` (`none`,
+    /// `unreported`, `left-out`, `waiting`, `sending`, `sent`, `cant-send` or
+    /// `may-have-been-sent`), the same in words as `text`, and what else is known of it.
+    pub fn card(&self, repo: &RepoRef, number: u64) -> Result<Value> {
+        let cant = |why: &str| {
+            let why = why.trim_end_matches('.');
+            json!({ "state": "cant-send", "text": format!("Can't send: {why}."), "why": why })
+        };
+        Ok(match self.outbox.state(repo, number)? {
+            State::LeftOut => json!({
+                "state": "left-out",
+                "text": "Left out: no message asks for this approval.",
+            }),
+            State::Waiting { at_ms } => {
+                let (settings, _) = self.setup()?.of(repo);
+                let to = settings.channel().map(ChannelRef::describe);
+                let place = to.as_deref().unwrap_or("Teams");
+                json!({
+                    "state": "waiting",
+                    "text": format!("Waiting to send: it asks for approval in {place}."),
+                    "at_ms": at_ms,
+                    "to": to,
+                })
+            }
+            State::Stopped { why } => cant(&why),
+            State::Sending => sending(),
+            State::Asked(asked) => {
+                let people = (asked.pulls.iter())
+                    .find(|pull| pull.number == number)
+                    .map(|pull| pull.people.clone())
+                    .unwrap_or_default();
+                let mut card = message_json(&asked, &people);
+                card["people"] = people.into();
+                card
+            }
+            State::NotAsked => {
+                let setup = self.setup()?;
+                let (settings, effective) = setup.of(repo);
+                match self.followed(repo, number).filter(|_| settings.on()) {
+                    Some(followed) => match followed.said {
+                        Said::Unreported => json!({
+                            "state": "unreported",
+                            "text": "Its worker runs an older release of Proofkin that doesn't \
+                                     report when only an approval is missing, so no message \
+                                     asks for one: upgrade it.",
+                        }),
+                        Said::Unread(why) => cant(&why),
+                        Said::Needed { .. } => match effective.limits.first() {
+                            Some(limit) => cant(&limit.describe()),
+                            None => json!({ "state": "none" }),
+                        },
+                        _ => json!({ "state": "none" }),
+                    },
+                    None => json!({ "state": "none" }),
+                }
+            }
+        })
+    }
+
+    /// How many more pull requests of their plans wait for those of `repo` in `pulls`, when any
+    /// does.
+    fn holding_up(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Option<usize> {
+        let inner = lock(&self.inner);
+        let asked: Vec<&Followed> = (inner.followed.iter())
+            .filter(|known| {
+                same_repo(&known.repo, repo) && pulls.iter().any(|pull| pull.number == known.number)
+            })
+            .collect();
+        let mut held = BTreeSet::new();
+        for known in &asked {
+            if let Said::Needed { holds, .. } = &known.said {
+                held.extend(holds);
+            }
+        }
+        held.retain(|step| !asked.iter().any(|known| known.by == **step));
+        Some(held.len()).filter(|&held| held > 0)
+    }
+}
+
+/// The profile's settings, where its repositories are and what Work IQ lets it send, as they are
+/// now.
+struct Setup {
+    profile: Profile,
+    settings: ApprovalMessages,
+    workiq: WorkIq,
+    connections: Connections,
+    /// The repositories of the steps whose worker reports now: it has a folder of them.
+    reporting: Vec<RepoRef>,
+}
+
+impl Setup {
+    fn load(profile: &Profile, peers: &[PeerInfo], reporting: Vec<RepoRef>) -> Result<Self> {
+        let profile = profile.reload()?;
+        Ok(Self {
+            settings: ApprovalMessages::load(&profile)?,
+            workiq: WorkIq::of(&profile, None),
+            connections: Connections::of(&profile, peers)?,
+            reporting,
+            profile,
+        })
+    }
+
+    fn of(&self, repo: &RepoRef) -> (RepoMessages, Effective) {
+        let settings = self.settings.of(repo);
+        let place = if self.reporting.iter().any(|known| same_repo(known, repo)) {
+            Place::Connected { agents: Vec::new() }
+        } else {
+            self.connections.place(repo)
+        };
+        let effective = Effective::of(&settings, &place, &self.workiq);
+        (settings, effective)
+    }
+
+    /// The channel messages about `repo` go to, or why none can be sent now.
+    fn channel(&self, repo: &RepoRef) -> Result<ChannelRef, String> {
+        let (settings, effective) = self.of(repo);
+        if !settings.on() {
+            return Err(format!("messages are off for {repo}"));
+        }
+        if let Some(limit) = effective.limits.first() {
+            return Err(limit.describe());
+        }
+        (settings.channel().cloned()).ok_or_else(|| Limit::NoChannel.describe())
+    }
+}
+
+fn report_of(
+    repo: &RepoRef,
+    needed: &ApprovalNeeded,
+    builds_on: Option<u64>,
+    to: &ChannelRef,
+) -> Report {
+    Report {
+        repo: repo.clone(),
+        head: needed.head.clone(),
+        pull: PullRequest {
+            builds_on,
+            ..needed.message()
+        },
+        to: to.clone(),
+    }
+}
+
+/// Who asks: the owner by the name their Work IQ account has, else as they sign in.
+fn asked_by(profile: &Profile) -> Result<String> {
+    let (_, account) = profile.workiq_account()?;
+    let name = notice::clean(&account.display_name);
+    Ok(if account.upn == CLI_USER {
+        match profile.github_account() {
+            Some((_, login)) => login,
+            None => profile.name.clone(),
+        }
+    } else if name.is_empty() {
+        account.upn
+    } else {
+        name
+    })
+}
+
+#[async_trait]
+impl Sender for Desk {
+    async fn still(&self, report: &Report) -> Still {
+        let (repo, number) = (&report.repo, report.pull.number);
+        let Some(Followed {
+            said: Said::Needed {
+                needed, builds_on, ..
+            },
+            branch,
+            away,
+            ..
+        }) = self.followed(repo, number)
+        else {
+            return Still::NotNow;
+        };
+        if needed.head != report.head {
+            return Still::NotNow;
+        }
+        let told = Told {
+            number,
+            url: &needed.url,
+            head: &needed.head,
+            branch: branch.as_deref(),
+            pusher: needed.pusher.as_deref(),
+            boss_merges: needed.boss_merges,
+        };
+        let found = |needed: &ApprovalNeeded| {
+            Still::Needed(Box::new(report_of(repo, needed, builds_on, &report.to)))
+        };
+        match approval_read::look(&self.profile, repo, told).await {
+            Ok(Seen::Needed(seen)) => found(&seen),
+            Ok(Seen::NoAccount(why)) if away => Still::Unknown(format!(
+                "whether the approval is still needed isn't known: {why}, and the step's worker \
+                 isn't connected"
+            )),
+            Ok(Seen::NoAccount(_)) => found(&needed),
+            Ok(Seen::NotNow) => Still::NotNow,
+            Ok(Seen::More(why)) => Still::Unknown(format!("the boss found that {why}")),
+            Ok(Seen::Approved) => Still::Over(Over::Approved),
+            Ok(Seen::Merged) => Still::Over(Over::Merged),
+            Ok(Seen::Closed) => Still::Over(Over::Closed),
+            Err(error) => Still::Unknown(format!(
+                "the boss couldn't read the pull request: {}",
+                said_of(&error)
+            )),
+        }
+    }
+
+    fn draft(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Result<Draft, String> {
+        let shown = |error: anyhow::Error| said_of(&error);
+        let setup = self.setup().map_err(shown)?;
+        let to = setup.channel(repo)?;
+        let (settings, _) = setup.of(repo);
+        Ok(Draft {
+            to,
+            message: Message {
+                host: repo.host.clone(),
+                repository: repo.slug.clone(),
+                asked_by: asked_by(&setup.profile).map_err(shown)?,
+                pulls: Vec::new(),
+                holding_up: self.holding_up(repo, pulls),
+                mention_channel: super::mentioned(&settings),
+            },
+        })
+    }
+
+    async fn send(&self, repo: &RepoRef, to: &ChannelRef, message: &Rendered) -> Answer {
+        let connect = || {
+            let profile = self.profile.reload()?;
+            let (holder, account) = profile.workiq_account()?;
+            anyhow::Ok((client_for_profile(&profile)?, holder, account))
+        };
+        let (client, holder, account) = match connect() {
+            Ok(connected) => connected,
+            Err(error) => {
+                return Answer::NotSent {
+                    why: said_of(&error),
+                    fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
+                };
+            }
+        };
+        // The client posts as the account it was made for, whatever the owner chose since.
+        let same_account = |setup: &Setup| {
+            let (now_holder, now) = setup.profile.workiq_account()?;
+            anyhow::Ok(
+                now_holder.dir == holder.dir
+                    && (&now.connection, &now.upn, &now.tenant_id)
+                        == (&account.connection, &account.upn, &account.tenant_id),
+            )
+        };
+        let still = || {
+            let now = (self.setup())
+                .map_err(|error| said_of(&error))
+                .and_then(|setup| {
+                    let channel = setup.channel(repo)?;
+                    let same = same_account(&setup).map_err(|error| said_of(&error))?;
+                    Ok((channel, setup.of(repo).0.mention_channel(), same))
+                });
+            let (why, fix) = match now {
+                Ok((_, _, false)) => (
+                    "the Work IQ account was changed before the post".to_owned(),
+                    "wait for the next try, which posts with the account used then",
+                ),
+                Ok((now, mentions, true))
+                    if (&now.team_id, &now.channel_id) == (&to.team_id, &to.channel_id) =>
+                {
+                    if mentions == message.mentions_channel() {
+                        return Ok(());
+                    }
+                    let turned = if mentions { "on" } else { "off" };
+                    (
+                        format!("mentioning the whole channel was turned {turned} before the post"),
+                        "wait for the next try, which goes by the setting then",
+                    )
+                }
+                Ok((now, _, true)) => (
+                    format!(
+                        "the channel was changed to {} before the post",
+                        now.describe()
+                    ),
+                    "wait for the next try, which goes to the channel chosen then",
+                ),
+                Err(why) => (
+                    why,
+                    "check this repository's settings of messages to code owners",
+                ),
+            };
+            Err(Answer::NotSent {
+                why,
+                fix: fix.to_owned(),
+            })
+        };
+        let body = message.teams_body();
+        notice::send_approval(&client, &holder, &account, to, body, still).await
+    }
+}
+
+fn sending() -> Value {
+    json!({ "state": "sending", "text": "The message is being sent." })
+}
+
+/// A message as JSON, without its pull requests: how it ended as `state` and in words, with the
+/// `people` it asked, where it went, and when.
+fn message_json(asked: &Asked, people: &[String]) -> Value {
+    let stop = |why: &str| why.trim_end_matches('.').to_owned();
+    let to = &asked.to;
+    let whom = match people {
+        [] => String::new(),
+        people => format!(" {}", listing(people, MAX_PEOPLE)),
+    };
+    let mut shown = match &asked.outcome {
+        Outcome::Sent { link } => json!({
+            "state": "sent",
+            "text": format!("Sent: asked{whom} for approval in {to}."),
+            "link": link,
+        }),
+        Outcome::Refused { why, who, fix, .. } => json!({
+            "state": "cant-send",
+            "text": format!("Can't send: {}. Who can change it ({who}): {}.", stop(why), stop(fix)),
+            "why": why,
+            "fix": fix,
+        }),
+        Outcome::NotSent { why, fix } => json!({
+            "state": "cant-send",
+            "text": format!(
+                "Can't send: {}. To change that: {}. It is tried again in an hour.",
+                stop(why),
+                stop(fix)
+            ),
+            "why": why,
+            "fix": fix,
+        }),
+        Outcome::MayHaveBeenSent { why } => json!({
+            "state": "may-have-been-sent",
+            "text": format!(
+                "May have been sent: {}. Look in {to} before asking again: Proofkin doesn't send \
+                 it again.",
+                stop(why.as_deref().unwrap_or(NO_ANSWER))
+            ),
+            "why": why,
+        }),
+    };
+    shown["at_ms"] = asked.at_ms.into();
+    shown["to"] = to.as_str().into();
+    shown
+}
+
+/// What is known of a message without an outcome.
+const NO_ANSWER: &str = "Teams didn't answer, or Proofkin stopped before it did";
+
+/// The last messages of a profile's repositories, for its settings.
+#[derive(Default)]
+pub struct Last {
+    messages: Vec<Asked>,
+    /// The ID of the one this process is sending now.
+    sending: Option<String>,
+}
+
+impl Last {
+    /// Those of `profile`, or none and why while they can't be read: its settings show all the
+    /// same, though nothing is sent meanwhile.
+    pub fn read(profile: &Profile) -> (Self, Option<String>) {
+        match Self::load(profile) {
+            Ok(last) => (last, None),
+            Err(error) => {
+                let why = format!("Nothing is sent now, and no last messages show: {error:#}");
+                (Self::default(), Some(why))
+            }
+        }
+    }
+
+    pub fn load(profile: &Profile) -> Result<Self> {
+        let desk = Desk::of(profile);
+        let messages = desk.outbox.messages().map_err(|error| {
+            anyhow!("the messages sent to code owners can't be read: {error:#}")
+        })?;
+        Ok(Self {
+            messages,
+            sending: desk.outbox.sending(),
+        })
+    }
+
+    /// Those of `repo`, newest first.
+    fn of<'a>(&'a self, repo: &'a RepoRef) -> impl Iterator<Item = &'a Asked> {
+        let of_repo = (self.messages.iter().rev()).filter(|m| same_repo(&m.repo, repo));
+        of_repo.take(LAST)
+    }
+
+    /// `asked` as [`message_json`] says it, with all it asked.
+    fn shown(&self, asked: &Asked) -> Value {
+        if self.sending.as_ref() == Some(&asked.id) && asked.outcome == Outcome::default() {
+            let mut shown = sending();
+            shown["at_ms"] = asked.at_ms.into();
+            shown["to"] = asked.to.as_str().into();
+            return shown;
+        }
+        let mut people: Vec<String> = Vec::new();
+        for name in asked.pulls.iter().flat_map(|pull| &pull.people) {
+            if !people.contains(name) {
+                people.push(name.clone());
+            }
+        }
+        message_json(asked, &people)
+    }
+
+    /// Those of `repo` as JSON, newest first, each with its `pulls` (`number` and `url`).
+    pub fn to_json(&self, repo: &RepoRef) -> Vec<Value> {
+        self.of(repo)
+            .map(|asked| {
+                let mut shown = self.shown(asked);
+                let pulls = asked.pulls.iter();
+                shown["pulls"] = pulls
+                    .map(|pull| json!({ "number": pull.number, "url": pull.url }))
+                    .collect();
+                shown
+            })
+            .collect()
+    }
+
+    /// Those of `repo` in lines, newest first; none when there are none.
+    pub fn describe(&self, repo: &RepoRef) -> String {
+        let mut text = String::new();
+        for asked in self.of(repo) {
+            let at = match Local.timestamp_millis_opt(asked.at_ms).single() {
+                Some(at) => at.format("%Y-%m-%d %H:%M").to_string(),
+                None => asked.at_ms.to_string(),
+            };
+            let pulls: Vec<String> = (asked.pulls.iter())
+                .map(|pull| format!("#{}", pull.number))
+                .collect();
+            let shown = self.shown(asked);
+            let ended = shown["text"].as_str().unwrap_or_default();
+            text += &format!("  {at}, {}: {ended}\n", pulls.join(", "));
+        }
+        if !text.is_empty() {
+            text.insert_str(0, "  last messages:\n");
+        }
+        text
+    }
+}

@@ -1,0 +1,65 @@
+{
+  "claims": [
+    {
+      "id": "approval-messages-sent-from-a-plans-steps",
+      "area": "integrations",
+      "claim": "While a repository's messages to code owners are on, its boss posts one message in the repository's Teams channel for the pull requests of all its plans that wait only for someone else's approval, those of a stack from the bottom, through Work IQ with the purpose approval-message in the audit. It says how many more pull requests of their plans wait for those it asks for. It mentions the whole channel only when the owner set that. With nothing set, or tell=off or approvers=none on the step, whatever its worker reports, nothing is queued or sent and Work IQ isn't started.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::nothing_is_queued_or_sent_until_the_owner_turns_messages_on_and_never_with_tell_off",
+        "lib::plan::pull_requests::approval_tests::two_plans_in_a_repository_ask_in_one_message_from_what_their_workers_report",
+        "lib::plan::pull_requests::approval_tests::a_stack_is_asked_for_from_the_bottom_and_the_channel_mentioned_only_as_set",
+        "lib::plan::pull_requests::approval_tests::a_message_says_how_many_pull_requests_wait_for_those_it_asks_for"
+      ]
+    },
+    {
+      "id": "approval-messages-only-for-what-still-waits",
+      "area": "integrations",
+      "claim": "Just before a message to code owners goes, the boss checks each of its pull requests. With an account that can see the repository it reads them itself and writes what it read, not what the worker said; without one it uses the step's facts, and only a link to that repository's pull request. An approval, a merge, a close and the owner's Not this one take a pull request out of the message, one that lacks a detail says why on its card, and the others still go. One the boss only watches for merging, as its worker is gone, isn't asked for, and its card says so.",
+      "tests": [
+        "lib::approval_messages::outbox::a_message_asks_only_for_what_still_needs_the_approval",
+        "lib::plan::pull_requests::approval_tests::an_approval_a_merge_a_close_and_not_this_one_take_a_pull_request_out_of_the_message",
+        "lib::plan::pull_requests::approval_tests::what_no_message_can_ask_for_says_why_and_the_others_still_go",
+        "pull_reviews::a_boss_asks_a_code_owner_in_teams_from_what_it_reads_itself",
+        "pull_reviews::a_boss_that_cant_see_the_repository_asks_from_the_steps_facts",
+        "pull_reviews::an_approval_only_the_boss_saw_cancels_the_message_to_code_owners",
+        "pull_reviews::a_pull_request_the_boss_watches_alone_says_why_no_message_asks_for_it"
+      ]
+    },
+    {
+      "id": "approval-messages-distrust-a-workers-report",
+      "area": "integrations",
+      "claim": "A worker's report of an approval that is missing is untrusted. While the boss has an account that can see the pull request's repository, no message goes on the worker's word alone: a pull request from another branch than the step's or with a review comment open isn't asked for (tested on GitHub and on Azure Repos), nor one the boss can't read now (on GitHub), or one at another head or that a reviewer rejected (on Azure Repos). A worker that writes an Azure Repos repository in another case doesn't hide the boss's account for it, and a report that comes during the boss's look doesn't replace what it found. Without an account, a report that links to another repository or names no commit asks for nothing, and one is cut to the length of an honest one: its text arrives as short plain text, with no link but the pull request's own, no mention, and five people at most.",
+      "tests": [
+        "pull_reviews::a_boss_with_an_account_never_asks_on_its_workers_word_alone",
+        "lib::azure_repos::the_boss_looks_itself_at_an_azure_pull_request_before_a_message_asks_for_it",
+        "lib::pulls::approval_read::a_link_in_another_case_doesnt_hide_the_boss_account_of_an_azure_repository",
+        "lib::approval_messages::outbox::a_report_during_the_last_look_never_replaces_what_the_look_found",
+        "lib::plan::pull_requests::approval_tests::what_no_message_can_ask_for_says_why_and_the_others_still_go",
+        "lib::plan::pull_requests::approval_tests::hostile_text_in_a_workers_report_arrives_as_short_plain_text",
+        "lib::pulls::approval_need::a_workers_report_is_cut_to_what_a_look_says"
+      ]
+    },
+    {
+      "id": "approval-messages-never-hold-up-a-step",
+      "area": "integrations",
+      "claim": "Messages to code owners are sent beside the pull request step: a Work IQ that never answers doesn't delay the step, which is done once its pull request is merged, and until it answers the card says that the message is being sent. A refusal says who can change it, an answer that never came says that the message may have been sent, and neither is sent again. When Work IQ can't be reached or has too many requests, nothing was posted: the card says so, and the message is tried again an hour later.",
+      "tests": [
+        "pull_reviews::a_work_iq_that_never_answers_doesnt_delay_the_pull_request_step",
+        "lib::plan::pull_requests::approval_tests::a_message_on_its_way_is_told_as_being_sent",
+        "lib::plan::pull_requests::approval_tests::a_failing_work_iq_is_told_on_the_card_and_isnt_asked_again",
+        "lib::plan::pull_requests::approval_tests::a_message_that_certainly_wasnt_posted_is_tried_again_an_hour_later"
+      ]
+    },
+    {
+      "id": "approval-messages-last-ones-shown",
+      "area": "integrations",
+      "claim": "The web UI's API gives the state of a pull request's message to code owners, on GitHub and Azure Repos, and takes Not this one only from the owner at this machine. The list in Settings and proofkin repo notify show a repository's last messages, with their pull requests and how each ended.",
+      "tests": [
+        "ui::a_pull_requests_card_gives_its_messages_state_and_takes_not_this_one",
+        "ui::messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_this_machine",
+        "ui::approval_messages_rows_show_their_state_origins_and_limits_and_reset_at_once",
+        "bin::repo_notify::repo_notify_shows_the_last_messages_of_the_repository_and_how_each_ended"
+      ]
+    }
+  ]
+}

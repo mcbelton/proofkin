@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "approval-messages-step-card",
+      "area": "integrations",
+      "claim": "The card of a plan's running pull request step says in one line what became of the Teams message that asks its code owners for their approval: waiting to send, with when and Not this one; being sent; sent, with a link to the message; can't send, with why and what fixes it; may have been sent; left out; or that its worker doesn't report it. It says nothing while messages are off, and a step that isn't a pull request's, isn't running or runs for a peer has no line and reads nothing. Names and reasons show as text, never as markup, and only an https address is a link. The line is read again when the step reports something else, on the agent's event and when the message is due, one read at a time, and no more once the step ended; a read that fails keeps what it said, with Try again, and before anything was read it shows only on a step that reports that it waits for an approval or can't tell. Not this one asks first, on Cancel, shows a refusal in the agent's words, reads what became of it when no answer came, and leaves nothing out when the message went meanwhile. The focus stays in the line. Tested on a small fake page against a fake API: that Teams delivers a message is not tested.",
+      "tests": [
+        "ui::approval_messages_card_says_what_became_of_a_pull_requests_message"
+      ]
+    }
+  ]
+}

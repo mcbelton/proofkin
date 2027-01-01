@@ -40,9 +40,9 @@ use super::placement::{
 use super::priority::RunLine;
 use super::prompts::{Earlier, NOT_DONE_NOTE, approval_text, issue_section, step_prompt_with};
 use super::pull_requests::{
-    PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci, note_finished,
-    plan_checks, pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_description, pr_sources,
-    reviewers_for, round_provider, round_signed_out, signed_out_members, signoff_steps,
+    ApprovalNews, PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci,
+    note_finished, plan_checks, pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_description,
+    pr_sources, reviewers_for, round_provider, round_signed_out, signed_out_members, signoff_steps,
     sources_rely_on_ci,
 };
 use super::release_bump::may_open;
@@ -1533,6 +1533,8 @@ pub(crate) async fn run_plan_reporting(
     let mut peer_reviewing = Box::<peer_reviews::PeerReviews>::default();
     // Peers that approve pull requests for this agent approve the plan's (#1128).
     let mut peer_approving = Box::<peer_approvals::PeerApprovals>::default();
+    // What its pull requests wait for someone else's approval for, for messages to code owners.
+    let mut approval_news = Box::<ApprovalNews>::default();
     // Which of the plan's sign-offs are approved, for the pull requests the boss watches
     // without their peers: each waits for those that hold its merge (#1510).
     let (approvals, approved) = tokio::sync::watch::channel(BTreeSet::new());
@@ -4632,6 +4634,7 @@ pub(crate) async fn run_plan_reporting(
                             merges.stop(agent, ctx, &id);
                             peer_reviewing.stop(&id);
                             peer_approving.stop(&id);
+                            approval_news.ended(&id, None);
                             routes.entry(id.clone()).or_default().moved_by =
                                 Some(format!("moved {why}"));
                         } else if by_owner {
@@ -4663,6 +4666,7 @@ pub(crate) async fn run_plan_reporting(
                 }
                 peer_reviewing.stop(&id);
                 peer_approving.stop(&id);
+                approval_news.ended(&id, Some(&result));
                 // Stopped by its owner: it starts again, alone, once resumed (#1035).
                 if result.as_ref().is_err_and(|e| e.is::<StepStopped>()) {
                     ctx.retro.moved(&id);
@@ -5425,6 +5429,8 @@ pub(crate) async fn run_plan_reporting(
                     if let Some(step) = plan.steps.iter().find(|step| step.id == id) {
                         peer_reviewing.observe(agent, ctx, plan, &states, step, &mut progress);
                         peer_approving.observe(agent, ctx, plan, &states, step, &mut progress);
+                        let branch = pull_asks.get(&id).map(|ask| ask.branch.as_str());
+                        approval_news.observe(agent, ctx, plan, peer, step, branch, &progress);
                     }
                     // Where its owner moves it once this attempt or round ends (#1600).
                     if let Some(after) = ctx.moves.after_of(&id) {
@@ -5526,6 +5532,7 @@ pub(crate) async fn run_plan_reporting(
     while closing.join_next().await.is_some() {}
     peer_reviewing.finish().await;
     peer_approving.finish().await;
+    approval_news.finish();
     for (id, state) in states.iter() {
         if let StepState::Failed { error, .. } = state
             && !ctx.resume.finished.contains_key(id)

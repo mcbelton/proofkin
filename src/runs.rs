@@ -1016,6 +1016,7 @@ impl RunRecord {
             update_off: false,
             comments_off: false,
             ci_off: false,
+            tell_off: false,
             draft: false,
             labels: Vec::new(),
             merge_owner: false,
