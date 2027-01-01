@@ -1,9 +1,13 @@
-//! Another Copilot CLI once the token of the one that runs go on is no longer GitHub's (#4634).
+//! Another Copilot CLI once the token of the one that runs go on is no longer GitHub's (#4634),
+//! or once this machine has another PowerShell 7 or Node.js for its models' shells (#4895).
 //!
 //! A CLI keeps the token it started with until it ends. The GitHub CLI says nothing of a
 //! token's expiry, but renews one that has expired or soon will before it gives it: so a token
 //! that isn't the CLI's own is the sign that new runs need another CLI. A run whose credentials
 //! are refused all the same goes on once on another CLI, in its session unless that is gone.
+//! It keeps its `PATH` too, and the sandbox of its sessions lets them read the tools on it: so a
+//! tool that came, moved or went since is such a sign as well. If no other CLI starts then, new
+//! runs go on on this one, with its own tools.
 //! Runs under way keep the CLI they are on, which ends with the last of them.
 
 use std::sync::Arc;
@@ -197,7 +201,7 @@ impl SdkExecutor {
         Ok(backend)
     }
 
-    /// Its Copilot CLI, or another one if that is frozen.
+    /// Its Copilot CLI, or another one if that is frozen or this machine's tools changed.
     async fn working_copilot(&self) -> Result<Arc<CopilotBackend>> {
         let copilot = self.copilot.as_ref().context("Copilot isn't enabled")?;
         let start = || async {
@@ -209,7 +213,34 @@ impl SdkExecutor {
             Ok(backend)
         };
         // Starting one is rare and its future large.
-        Box::pin(copilot.working(CopilotBackend::is_frozen, start)).await
+        let current = Box::pin(copilot.working(CopilotBackend::is_frozen, start)).await?;
+        let (Some(source), Some(look)) = (self.copilot_source.as_deref(), &self.shell_folders)
+        else {
+            return Ok(current);
+        };
+        let look = look.clone();
+        // It asks programs their version.
+        let folders = tokio::task::spawn_blocking(move || look()).await?;
+        let with_tools = |_| async move {
+            let started = async {
+                let creds = source.credentials().await?;
+                self.start_copilot(source, creds).await
+            };
+            match started.await {
+                Ok(backend) => {
+                    eprintln!("  copilot: started another CLI, as this machine's tools changed");
+                    Ok(Some(backend))
+                }
+                // The run goes on with its CLI's own, or, if it needs a shell and the PowerShell 7
+                // among them is gone, is refused.
+                Err(why) => {
+                    eprintln!("  copilot: no CLI started with this machine's new tools: {why:#}");
+                    Ok(None)
+                }
+            }
+        };
+        let lacks_tools = |cli: &CopilotBackend| !cli.has_tools(&folders);
+        Box::pin(copilot.renewed(lacks_tools, with_tools)).await
     }
 
     /// Its Copilot CLI for a new run: another one if it is frozen, or if the GitHub CLI gives
@@ -362,6 +393,7 @@ mod tests {
     use crate::gh_auth::GhCli;
     use crate::gh_auth::expiring_gh::ExpiringGh;
     use crate::llm::copilot::fake_cli::{FAILS_AT_LENGTH, FakeCli, GitHub, HOLDS, SEES, SEES_TOO};
+    use crate::llm::policy::tools::FoundTool;
     use crate::llm::policy::{PRIVATE_OUTPUTS, temp_folder};
     use crate::llm::{Access, Executor};
 
@@ -382,6 +414,10 @@ mod tests {
         started: Mutex<Vec<String>>,
         /// Whether none starts any more.
         broken: AtomicBool,
+        /// The folders of the tools its machine has for its models' shells now, the PowerShell 7
+        /// first: none, as off Windows, unless the agent [`Agent::on_windows`] is told of some.
+        tools: Arc<Mutex<Vec<PathBuf>>>,
+        windows: AtomicBool,
     }
 
     #[async_trait]
@@ -414,7 +450,22 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let folder = self.folder.clone();
             let cli = FakeCli::signed_in(folder, &creds.token, &self.github);
-            Ok(cli.in_home(creds.home).backend)
+            let mut backend = cli.in_home(creds.home).backend;
+            let mut tools = self.tools.lock().unwrap().clone().into_iter();
+            let mut next = || {
+                let folder = tools.next()?;
+                Some(FoundTool {
+                    folder,
+                    version: [7, 7, 1],
+                    brought: false,
+                })
+            };
+            backend.tools.powershell = next();
+            backend.tools.node = next();
+            let powershell = backend.tools.powershell.as_ref();
+            backend.powershell = powershell.map(|found| found.folder.join("pwsh.exe"));
+            backend.needs_powershell = self.windows.load(Ordering::SeqCst);
+            Ok(backend)
         }
     }
 
@@ -446,6 +497,8 @@ mod tests {
                 home: dir.path().join("copilot"),
                 started: Mutex::default(),
                 broken: AtomicBool::default(),
+                tools: Arc::default(),
+                windows: AtomicBool::default(),
             });
             let executor = SdkExecutor::with_source(source.clone()).await;
             Self {
@@ -457,13 +510,42 @@ mod tests {
             }
         }
 
+        /// One on Windows, whose runs look for the tools their models' shells need.
+        async fn on_windows() -> Self {
+            let mut agent = Self::new(None, false).await;
+            agent.source.windows.store(true, Ordering::SeqCst);
+            let tools = agent.source.tools.clone();
+            let look = move || tools.lock().unwrap().clone();
+            Arc::get_mut(&mut agent.executor).unwrap().shell_folders = Some(Arc::new(look));
+            agent
+        }
+
+        /// The machine's tools are in `folders` from now on, a PowerShell 7 in the first, and no
+        /// more where they were.
+        fn has_tools(&self, folders: &[&str]) {
+            let mut tools = self.source.tools.lock().unwrap();
+            for gone in tools.drain(..) {
+                std::fs::remove_dir_all(gone).unwrap();
+            }
+            for folder in folders {
+                let folder = self.dir.path().join(folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("pwsh.exe"), "").unwrap();
+                tools.push(folder);
+            }
+        }
+
         fn folder(&self) -> &Path {
             &self.source.folder
         }
 
         async fn run(&self, prompt: &str) -> Result<String> {
+            self.run_at(Access::ReadOnly, prompt).await
+        }
+
+        async fn run_at(&self, access: Access, prompt: &str) -> Result<String> {
             let task = LlmTask::new(Provider::Copilot, prompt);
-            let ctx = TaskContext::new(Access::ReadOnly, self.folder());
+            let ctx = TaskContext::new(access, self.folder());
             let ran = self.executor.execute(&task, &ctx).await;
             ran.map(|ran| ran.output)
         }
@@ -505,6 +587,98 @@ mod tests {
         };
         let waited = tokio::time::timeout(Duration::from_secs(60), wait).await;
         waited.expect("it never happened");
+    }
+
+    /// #4895: a CLI's `PATH` is fixed when it starts, so one from before the tools came can't
+    /// give them to a new run's shell, nor one from before they moved to a folder that the
+    /// sandbox reads instead.
+    #[tokio::test]
+    async fn runs_after_new_tools_came_get_another_cli_and_the_one_under_way_keeps_its_own() {
+        let agent = Agent::on_windows().await;
+        agent.run("nothing changed").await.unwrap();
+        assert_eq!(agent.started().len(), 1);
+
+        let prompt = format!("mend the roof {HOLDS}");
+        let meanwhile = async {
+            until(|| agent.github.asked().len() == 2).await;
+            agent.has_tools(&["tools/powershell/7.7.1"]);
+            assert_eq!(agent.run("paint the door").await.unwrap(), "done");
+            assert_eq!(agent.started().len(), 2);
+            agent.github.let_go();
+        };
+        let (ran, ()) = tokio::join!(agent.run(&prompt), meanwhile);
+        assert_eq!(ran.unwrap(), "done");
+        assert_eq!(agent.github.asked().len(), 3, "it wasn't asked again");
+        agent.run("the other one stays").await.unwrap();
+        assert_eq!(agent.started().len(), 2);
+
+        // The owner installed one for all users.
+        agent.has_tools(&["Program Files/PowerShell/7"]);
+        agent.run("sweep the yard").await.unwrap();
+        assert_eq!(agent.started().len(), 3);
+    }
+
+    /// #4895: a Copilot CLI without a `pwsh` on its `PATH` starts Windows PowerShell 5.1. No run
+    /// gets that for its shell, whatever happened since its task was taken.
+    #[tokio::test]
+    async fn a_run_with_a_shell_is_refused_without_powershell_7_and_a_read_only_one_goes_on() {
+        let agent = Agent::on_windows().await;
+        agent.has_tools(&["tools/powershell/7.7.1"]);
+        let edits = async |prompt| agent.run_at(Access::Full, prompt).await;
+        assert_eq!(edits("mend the roof").await.unwrap(), "done");
+
+        let refused = async |prompt| {
+            let asked = agent.github.asked().len();
+            let error = edits(prompt).await.unwrap_err();
+            assert_eq!(crate::audit::refused_by(&error), Some("powershell"));
+            let said = format!("{error:#}");
+            assert!(said.contains("has no PowerShell 7"), "{said}");
+            assert_eq!(agent.github.asked().len(), asked, "no model was asked");
+        };
+        // No other CLI starts as it goes: the one there is would start Windows PowerShell.
+        agent.source.broken.store(true, Ordering::SeqCst);
+        agent.has_tools(&[]);
+        refused("it is gone, and the CLI isn't").await;
+        assert_eq!(agent.started().len(), 2);
+        agent.source.broken.store(false, Ordering::SeqCst);
+        refused("it is gone").await;
+        assert_eq!(agent.started().len(), 3);
+        assert_eq!(agent.run("look at the roof").await.unwrap(), "done");
+        let edits_only = agent.run_at(Access::WorkspaceWrite, "write").await;
+        assert_eq!(edits_only.unwrap(), "done", "it has no shell");
+
+        // It is back, but no CLI starts with it.
+        agent.has_tools(&["tools/powershell/7.7.1"]);
+        agent.source.broken.store(true, Ordering::SeqCst);
+        refused("the CLI there is has none").await;
+        assert_eq!(agent.run("look again").await.unwrap(), "done");
+        agent.source.broken.store(false, Ordering::SeqCst);
+        assert_eq!(edits("mend it now").await.unwrap(), "done");
+    }
+
+    /// #4895: the sandbox lets a model's shell read the tools on its CLI's `PATH`, not newer ones
+    /// that no CLI started with.
+    #[tokio::test]
+    async fn a_run_on_a_cli_from_before_new_tools_came_is_granted_that_clis_own() {
+        let agent = Agent::on_windows().await;
+        agent.has_tools(&["tools/powershell/7.7.1"]);
+        let granted = async |prompt| {
+            let ran = agent.run_at(Access::Full, prompt).await;
+            assert_eq!(ran.unwrap(), "done");
+            let opened = agent.github.saves();
+            let sandbox = opened.last().unwrap().sandbox.to_string();
+            ["7.7.1", "7.8.0"].map(|version| sandbox.contains(version))
+        };
+        assert_eq!(granted("mend the roof").await, [true, false]);
+
+        let newer = agent.dir.path().join("PowerShell").join("7.8.0");
+        std::fs::create_dir_all(&newer).unwrap();
+        std::fs::write(newer.join("pwsh.exe"), "").unwrap();
+        *agent.source.tools.lock().unwrap() = vec![newer];
+        agent.source.broken.store(true, Ordering::SeqCst);
+        assert_eq!(granted("no other CLI starts").await, [true, false]);
+        agent.source.broken.store(false, Ordering::SeqCst);
+        assert_eq!(granted("another one starts").await, [false, true]);
     }
 
     /// #4634: the expired token's CLI gets no message, and the agent isn't restarted.

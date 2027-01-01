@@ -124,6 +124,7 @@ pub(super) fn accept_in_standby(message: &Message, tx: &mpsc::UnboundedSender<Me
             queue_holds: _,
             check_holds: _,
             quota: _,
+            tools: _,
         }
         | Message::Goodbye => true,
         // What its boss's runs need of its tasks' branches (#4182): the boss says it once on a

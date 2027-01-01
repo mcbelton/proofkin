@@ -1,5 +1,5 @@
 {
-  "$comment": "The UX check's stand-in peers (src/test_peers.rs, PROOFKIN_TEST_PEERS): coding peers with their folders, checks and machine readings (builder-one also answers chat questions, which it never finishes, and builder-two and review-bot-3 take private messages), an offline coding peer, and two Microsoft 365 digital workers. Made-up names and numbers.",
+  "$comment": "The UX check's stand-in peers (src/test_peers.rs, PROOFKIN_TEST_PEERS): coding peers with their folders, checks and machine readings (builder-one also answers chat questions, which it never finishes, and builder-two and review-bot-3 take private messages, and tell the tools of their models' shell), an offline coding peer, and two Microsoft 365 digital workers. Made-up names and numbers.",
   "peers": [
     {
       "name": "builder-one",
@@ -96,6 +96,11 @@
       },
       "messages": [
         { "type": "load", "running": 1, "queued": 0, "slots": 3, "yours": 0, "queue_limit": 10,
+          "tools": [
+            { "name": "PowerShell 7", "ok": true, "version": "7.7.1", "brought": true, "size": 268435456 },
+            { "name": "Node.js", "ok": true, "version": "24.18.0" },
+            { "name": "Git", "ok": true, "version": "2.56.1" }
+          ],
           "machine": {
             "id": "7d2b91c4-1f7e-4b0a-8c3e-0a9d6f2b5c02", "tasks_running": 2, "checks_running": 2,
             "checks_waiting": 0, "check_slots": 2,
@@ -120,6 +125,13 @@
       },
       "messages": [
         { "type": "load", "running": 0, "queued": 0, "slots": 2, "yours": 0,
+          "tools": [
+            { "name": "PowerShell 7", "ok": false, "why": "not found", "failed": "no network",
+              "help": "winget install --id Microsoft.PowerShell -e --source winget --installer-type wix" },
+            { "name": "Node.js", "ok": false, "bringing": true, "version": "26.15.1", "why": "not found",
+              "help": "install Node.js 18 or later (https://nodejs.org)" },
+            { "name": "Git", "ok": true, "version": "2.56.1" }
+          ],
           "machine": {
             "id": "0c6e7a52-6a0e-4d3c-9a51-5b1f3f0a1e01", "tasks_running": 3, "checks_running": 1,
             "checks_waiting": 2, "task_budget": 4, "check_slots": 2,

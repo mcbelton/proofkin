@@ -43,8 +43,8 @@ for (const node of [line, badges, ...badges.children, hint]) {
 assert.equal(chips({ name: "carol", github_warnings: [] }), null);
 assert.equal(chips({ name: "dave" }), null);
 
-// Each connected peer's row shows them under its toolchain warnings.
+// Each connected peer's row shows them under its toolchain warnings and its tools.
 const render = slice("function renderPeers(", "function peerRows(");
-assert.match(render, /peerToolchainWarnings\(p\),\s*peerGithubWarnings\(p\),/);
+assert.match(render, /peerToolchainWarnings\(p\),\s*peerTools\(p\),\s*peerGithubWarnings\(p\),/);
 
 console.log("ok: peer GitHub chips");

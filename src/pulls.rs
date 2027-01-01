@@ -31,6 +31,7 @@ use crate::github::{
     BatchBuild, BranchUpdate, CloneUpdate, GithubCredentials, JobRerun, LabeledChecks,
     PlanMergeCheck, Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
+use crate::llm::Provider;
 use crate::protocol::ReadyPullRequest;
 use crate::repo_account::{Cli, RepoHost};
 use crate::tracker::Api;
@@ -2377,6 +2378,13 @@ impl Updated {
         }
         Ok(Vec::new())
     }
+}
+
+/// The provider a pull request step's rounds run on at an agent that `serves` some: that of the
+/// `work` it follows, if served there, else the first.
+pub(crate) fn rounds_run_on(work: Option<Provider>, serves: &[Provider]) -> Option<Provider> {
+    work.filter(|provider| serves.contains(provider))
+        .or_else(|| serves.first().copied())
 }
 
 /// The verified original work and, on a resume only, the PR whose head this agent updated.

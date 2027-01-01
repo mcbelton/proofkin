@@ -304,6 +304,8 @@ answer("GET /api/plans/work-off", { enabled: false });
 answer("PUT /api/plans/work-off", (body) => body);
 answer("GET /api/plans/install-ci-rust", { enabled: false });
 answer("PUT /api/plans/install-ci-rust", (body) => body);
+answer("GET /api/plans/bring-tools", { enabled: true });
+answer("PUT /api/plans/bring-tools", (body) => body);
 answer("GET /api/plans/auto-limits", { enabled: false });
 answer("PUT /api/plans/auto-limits", (body) => body);
 answer("GET /api/plans/keep-awake", { mode: "plugged-in", status: "idle" });
@@ -376,7 +378,7 @@ const limitsInfo = {
 answer("GET /api/limits", () => limitsInfo);
 answer("GET /api/plans/settings", () => {
   const flags = ["auto-limits", "delegate-knowledge", "fix-main-first", "keep-awake", "work-off", "install-ci-rust",
-    "upgrade-peers", "install-releases", "cancel-ci-on-conflict", "checks", "merge-queue", "merge",
+    "bring-tools", "upgrade-peers", "install-releases", "cancel-ci-on-conflict", "checks", "merge-queue", "merge",
     "delegate", "auto-resume", "limits"];
   return Object.fromEntries(flags.map((key) => {
     const value = answers.get(key === "limits" ? "GET /api/limits" : `GET /api/plans/${key}`);
@@ -497,7 +499,7 @@ run(statement("const chatList ="), "app.js");
 run(statement("const repoSettings ="), "app.js");
 sandbox.whenSettingsReady(sandbox.initSettingsControls);
 run(wiring(["plan-auto-resume", "plan-keep-awake", "plan-delegate", "plan-merge", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases",
-  "plan-work-off", "plan-install-ci-rust", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
+  "plan-work-off", "plan-install-ci-rust", "plan-bring-tools", "plan-auto-limits", "plan-fix-main-first", "agent-limits-",
   "add-peer-btn", "add-cancel", "add-dialog", "add-form", "add-delegate", "add-access", "add-m365",
   "share-tasks-", "workiq-budget-", "confirm-dialog", "confirm-cancel", "cancel-plan-dialog", "cancel-plan-"]).join(eol), "app.js");
 const guarded = slice("for (const id of [\"#add-dialog\"", "]) guardDialog($(id));");
@@ -602,7 +604,7 @@ async function sectionsCases() {
   const expected = {
     identity: "boss · profile boss · internet", "your-name": "Ada Lovelace (your Work IQ display name)",
     "keep-awake": "Only when plugged in", limits: "3 at once · queue of 10 · set by release-boss",
-    "install-releases": "Off", "install-ci-rust": "Off",
+    "install-releases": "Off", "install-ci-rust": "Off", "bring-tools": "On",
     "upgrade-peers": "On", "auto-resume": "Off", "work-off": "Off", "auto-limits": "Off", delegate: "Off", "delegate-knowledge": "Off", "pull-request-reviews": "ada/site for alice",
     allowlist: "1 peer", squads: "None of your own",
     "shared-folders": "data, app", "pull-request-checks": "app: fmt, clippy", "ci-checks": "On the worker",
@@ -662,6 +664,25 @@ async function sectionsCases() {
     assert.equal(rust.getAttribute("aria-checked"), String(enabled));
     assert.equal(nowValue("install-ci-rust"), enabled ? "On" : "Off");
   }
+  // The tools Proofkin brings for a model's shell (#4895): on until the owner turns it off.
+  const bring = $("#plan-bring-tools");
+  assert.equal(bring.getAttribute("role"), "switch");
+  assert.equal(bring.getAttribute("aria-checked"), "true");
+  assert.match(document.getElementById(bring.getAttribute("aria-describedby")).textContent, /^On by default\. .*PowerShell 7 or Node\.js/);
+  for (const enabled of [false, true]) {
+    assert.deepEqual(await writes(() => fire(bring, "click")),
+      [{ method: "PUT", path: "/api/plans/bring-tools", body: { enabled } }]);
+    S.settingsRefresh();
+    assert.equal(bring.getAttribute("aria-checked"), String(enabled));
+    assert.equal(nowValue("bring-tools"), enabled ? "On" : "Off");
+  }
+  // A change the agent refuses says why, and the switch stays as it was.
+  answer("PUT /api/plans/bring-tools", () => {
+    throw new Error("profile.json can't be written");
+  });
+  await fire(bring, "click");
+  assert.equal(words($("#plan-bring-tools-error")), "profile.json can't be written");
+  assert.equal(bring.getAttribute("aria-checked"), "true");
   // Automatic limits (#1114): off by default; on, the boss applies proposals within ranges.
   assert.equal($("#plan-auto-limits").textContent, "Apply limits within the owners' ranges");
   assert.deepEqual(await writes(() => fire($("#plan-auto-limits"), "click")),
@@ -1130,7 +1151,7 @@ async function mainCases() {
     "tracker", "tracker-btn", "workiq", "standin", "standin-toggle", "worker-list", "add-worker-btn", "factory-list",
     "tools-summary", "tools-open", "connect", "connect-toggle", "plan-keep-awake", "plan-auto-resume", "plan-delegate",
     "plan-merge", "plan-merge-queue", "plan-cancel-ci", "plan-upgrade-peers", "plan-install-releases", "plan-work-off",
-    "plan-install-ci-rust", "plan-auto-limits", "plan-delegate-knowledge", "plan-fix-main-first",
+    "plan-install-ci-rust", "plan-bring-tools", "plan-auto-limits", "plan-delegate-knowledge", "plan-fix-main-first",
     "plan-checks-control"];
   for (const id of moved) assert.equal(document.getElementById(id), null, `#${id} waits for Settings`);
   go("#settings/peers");
@@ -3440,6 +3461,28 @@ async function workersCases() {
   answer("GET /api/workers", { ...workers, workers: [helper] });
   // Its availability menu isn't what these cases look at.
   sandbox.availabilityMenu = () => document.createElement("span");
+  await S.loadWorkers();
+  // The tools it reports for its models' shell (#4895), on the page's own elements: why it takes
+  // no steps with a shell, then a line a tool, its words as text. No report shows neither.
+  const row = () => $("#worker-list").querySelector('[data-worker="helper"]');
+  assert.equal(row().querySelector(".peer-tools"), null);
+  const before = sandbox.state.peers;
+  helper.id = "h1";
+  await S.loadWorkers();
+  sandbox.state.peers = [{ id: "h1", name: "helper", tools: [
+    { name: "PowerShell 7", ok: false, help: "install <b>PowerShell 7</b>" }, { name: "Git", ok: true, version: "2.54.0" },
+  ] }];
+  run("renderWorkers")();
+  assert.deepEqual(row().querySelectorAll(".peer-tools li").map(words),
+    ["MISS PowerShell 7 · On its machine: install <b>PowerShell 7</b>", "OK Git 2.54.0"]);
+  assert.equal(row().querySelector("b"), null);
+  assert.match(words(row()), /Takes no Copilot steps with a shell: PowerShell 7 is missing there/);
+  sandbox.state.peers = [{ id: "h1", name: "helper" }];
+  run("renderWorkers")();
+  assert.equal(row().querySelector(".peer-tools"), null);
+  assert.doesNotMatch(words(row()), /Takes no Copilot steps/);
+  sandbox.state.peers = before;
+  helper.id = null;
   await S.loadWorkers();
   // Delete is in its More… menu; that button has the focus and is busy meanwhile.
   const remove = $("#worker-more-helper");

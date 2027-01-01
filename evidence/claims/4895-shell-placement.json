@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-PLACEMENT-WORKER-4895",
+      "area": "sandbox",
+      "claim": "A Windows worker that reports no PowerShell 7 that starts in its sandbox refuses each Copilot task whose model gets a shell, a pull request step's whose rounds Copilot runs among them, with the command that installs one or saying that Proofkin is bringing it, and counts none toward the hourly quota. It still takes tasks that only read and questions, and tells its boss with its load. Once it has one that its check in the sandbox finds, it takes them without a restart. A worker that reports nothing, as on Linux and macOS, takes them all (issue #4895).",
+      "tests": [
+        "lib::agent::refusals::a_worker_without_powershell_7_takes_only_tasks_whose_model_gets_no_shell",
+        "lib::agent::refusals::a_pull_request_steps_model_gets_a_shell_only_when_it_has_rounds",
+        "lib::llm::policy::tools::a_look_beside_the_sandbox_says_only_whether_the_machine_has_a_powershell_7",
+        "lib::agent::tool_reports::a_worker_takes_tasks_with_a_shell_once_it_brought_powershell_7_without_a_restart"
+      ]
+    },
+    {
+      "id": "SHELL-NEVER-WINDOWS-POWERSHELL-4895",
+      "area": "sandbox",
+      "claim": "On Windows no Copilot run gets Windows PowerShell 5.1 for its model's shell: a run with a shell is refused before any model is asked when its Copilot CLI started with no PowerShell 7 that the sandbox grants first on its PATH, or when that one is gone since, also if no other CLI starts. Runs without a shell go on (issue #4895).",
+      "tests": [
+        "lib::llm::copilot::renewal::a_run_with_a_shell_is_refused_without_powershell_7_and_a_read_only_one_goes_on",
+        "lib::llm::copilot::cli::path_starts_with_powershell_7_then_a_brought_node_and_off_windows_stays_as_it_was"
+      ]
+    },
+    {
+      "id": "SHELL-PLACEMENT-BOSS-4895",
+      "area": "plans",
+      "claim": "The boss places no Copilot step whose model gets a shell on a worker that reports no PowerShell 7: a squad step goes to another member, one the worker refused moves there without using an attempt, and with no member that has one, or pinned to the worker, it waits, its card saying why and what helps. Steps that only read, and those in folders without full access, still go there, and a peer without a report gets every step (issue #4895).",
+      "tests": [
+        "lib::plan::placement::a_step_with_a_shell_skips_a_worker_without_powershell_7_and_waits_when_none_has_it",
+        "lib::plan::placement::a_pull_request_steps_rounds_keep_off_a_worker_without_powershell_7",
+        "agents::a_step_refused_for_want_of_powershell_7_moves_to_another_member"
+      ]
+    },
+    {
+      "id": "SHELL-PROMPT-POWERSHELL-4895",
+      "area": "sandbox",
+      "claim": "On Windows a Copilot task whose model gets a shell is told that its shell is PowerShell 7, not Windows PowerShell 5.1; elsewhere, and without a shell, it isn't (issue #4895).",
+      "tests": [
+        "lib::llm::copilot::only_a_task_with_a_shell_on_windows_is_told_that_its_shell_is_powershell_7"
+      ]
+    }
+  ]
+}

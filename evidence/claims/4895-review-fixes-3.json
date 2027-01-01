@@ -1,0 +1,47 @@
+{
+  "claims": [
+    {
+      "id": "TOOLS-UPGRADE-STATUS-4895",
+      "area": "protocol",
+      "claim": "While an older copy of PowerShell 7 or Node.js that Proofkin brought serves, its line stays OK with its own version and says that a newer version is on its way, or why it couldn't be brought, until the version this release names is there. No work is refused for that (issue #4895).",
+      "tests": [
+        "lib::agent::tool_reports::an_older_copy_stays_ok_and_says_that_a_newer_is_on_its_way_or_why_it_didnt_come"
+      ]
+    },
+    {
+      "id": "TOOLS-LOOK-BLOCKS-NOTHING-4895",
+      "area": "sandbox",
+      "claim": "The search for the tools a Copilot CLI starts with, which asks programs their version, runs off the async runtime's threads, so other tasks go on meanwhile (issue #4895).",
+      "tests": [
+        "lib::llm::policy::tools::the_runtimes_other_tasks_run_while_the_tools_to_hold_are_looked_for"
+      ]
+    },
+    {
+      "id": "TOOLS-NODE-SCRIPT-4895",
+      "area": "sandbox",
+      "claim": "On Windows, a version manager's node.cmd that is first on PATH counts as the machine's Node.js: the sandbox gets the folder of the Node.js it runs, not Proofkin's copy. A node.exe in the same folder goes before it, and a script that runs no Node.js is none (issue #4895).",
+      "tests": [
+        {
+          "test": "lib::llm::policy::tools::a_node_cmd_on_path_is_the_machines_node_it_runs_unless_a_node_exe_is_beside_it",
+          "os": "windows"
+        }
+      ]
+    },
+    {
+      "id": "TOOLS-VERSION-LIMIT-4895",
+      "area": "sandbox",
+      "claim": "A program asked for its version has one limit for its end and its output: when a process it started holds the output open past that, it has no version, and what it started ends with it (issue #4895).",
+      "tests": [
+        "lib::llm::policy::tools::a_program_whose_output_stays_open_has_no_version_and_what_it_started_ends"
+      ]
+    },
+    {
+      "id": "TOOL-CHECK-NO-END-4895",
+      "area": "sandbox",
+      "claim": "A tool that said its version in the sandbox isn't OK when the Copilot CLI doesn't say how its command ended, the linker, whose command always fails, included. For PowerShell 7 no work is refused for that while the machine has one (issue #4895).",
+      "tests": [
+        "lib::tool_check::a_version_without_how_its_command_ended_isnt_ok_and_refuses_no_work"
+      ]
+    }
+  ]
+}

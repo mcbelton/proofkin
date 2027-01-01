@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-CHECK-NO-ANSWER-4895",
+      "area": "sandbox",
+      "claim": "On a host without a sandbox or a PowerShell 7, a tool check that gets no answer, as when the Copilot CLI doesn't start, doesn't undo an earlier one that found no sandbox: the worker still takes Copilot steps with full access. When its first check gets no answer, it refuses them until a check finds no sandbox. Either way the check is made again later (issue #4895).",
+      "tests": [
+        "lib::agent::tool_reports::a_host_without_a_sandbox_still_takes_work_after_checks_that_get_no_answer",
+        "lib::agent::tool_reports::a_first_check_that_gets_no_answer_is_made_again_and_no_sandbox_then_takes_work"
+      ]
+    },
+    {
+      "id": "TOOLS-VERSION-LEFT-RUNNING-4895",
+      "area": "sandbox",
+      "claim": "On Linux and macOS, what a program asked for its version started and left running, with its output elsewhere, ends once the program has said its version and ended (issue #4895).",
+      "tests": [
+        {"test": "lib::llm::policy::tools::what_a_program_that_said_its_version_left_running_ends_with_it", "os": "unix"}
+      ]
+    },
+    {
+      "id": "TOOLS-BROUGHT-BY-ANOTHER-4895",
+      "area": "protocol",
+      "claim": "When a tool couldn't be brought and another agent of the machine brought it before the next try, that try downloads nothing and tells the tool as there, so that it is checked in the sandbox and the failure goes from the worker's report (issue #4895).",
+      "tests": [
+        "lib::workers::tools::a_tool_that_failed_and_another_agent_brought_is_told_as_there_at_the_next_try",
+        "lib::agent::tool_reports::a_tool_that_failed_and_then_is_there_is_checked_and_its_failure_goes"
+      ]
+    }
+  ]
+}

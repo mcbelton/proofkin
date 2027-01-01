@@ -694,6 +694,14 @@ impl Inner {
             )
             .await?
         };
+        // Its rounds run on the provider of that work, which only the record says for sure.
+        if let Some(message) = self.rounds_shell_refusal(task, ctx.access, signed.provider) {
+            self.uncount(id, run);
+            return Err(anyhow::Error::new(crate::audit::Refusal {
+                by: "powershell",
+                message,
+            }));
+        }
         run.granted = Some(ctx.access);
         let _awake = self.peer_task_in_progress();
         let _ = self.events.send(Event::TaskReceived {

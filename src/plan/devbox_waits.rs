@@ -13,8 +13,8 @@ use anyhow::Result;
 use super::checking::unable;
 use super::managed::{Carries, KeptOff, offline_refusal};
 use super::placement::{
-    Choice, FolderUse, FolderWait, IndependentWait, ModelWait, NoFreeSlot, PausedSquad, pause_wait,
-    waits_for_member,
+    Choice, FolderUse, FolderWait, IndependentWait, ModelWait, NoFreeSlot, PausedSquad, no_shell,
+    pause_wait, waits_for_member,
 };
 use super::{Recipients, SquadStore, Step, Target};
 use crate::agent::{Agent, DevboxWake, PeerInfo};
@@ -42,7 +42,8 @@ fn full(peer: &PeerInfo, folders: Option<&HashMap<String, FolderUse>>) -> bool {
 }
 
 /// Wakes the Dev Box of a member of squad step `step`'s squad (#886) when every member placement
-/// would put it on is full: the connected ones among `peers` it may go to, but those `kept_off`
+/// would put it on is full, or has no PowerShell 7 for its model's shell (#4895): the connected
+/// ones among `peers` it may go to, but those `kept_off`
 /// for its work (#2311), that can run it, as `refusal` lets them. The member woken isn't
 /// connected, isn't one the step tried (`tried`), isn't gone on purpose, and could take the step:
 /// its machine is company-managed when the step's work stays on managed machines, as
@@ -70,6 +71,7 @@ pub(super) fn squad_wake(
             && peer.pause().is_none()
             && unable(step, peer).is_none()
             && refusal(peer).is_none()
+            && no_shell(step, peer).is_none()
             && !full(peer, folders)
     });
     if free {

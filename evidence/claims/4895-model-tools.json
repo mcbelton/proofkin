@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "MODEL-TOOLS-SEARCH-4895",
+      "area": "sandbox",
+      "claim": "On Windows, the PowerShell a model's shell gets is the machine's newest PowerShell 7 that is installed for all users in Program Files and is 7.4 or later, else Proofkin's own copy in tools/powershell/<version> beside its program. Windows PowerShell 5.1, a preview, and an install from the Microsoft Store or for one user, even one that a link in Program Files leads to, never count. Its Node.js is the first on PATH, whatever its version, else on Windows Proofkin's own copy; a relative folder on PATH is never searched. A tool's version is the one it says itself (issue #4895).",
+      "tests": [
+        "lib::llm::policy::tools::powershell_7_is_the_machines_newest_for_all_users_that_will_do_else_proofkins_copy",
+        "lib::llm::policy::tools::a_link_in_program_files_doesnt_make_an_install_one_for_all_users",
+        "lib::llm::policy::tools::node_is_the_machines_whatever_its_version_else_on_windows_proofkins_copy",
+        "lib::llm::policy::tools::a_program_in_a_relative_folder_on_path_is_never_the_machines",
+        "lib::llm::policy::tools::a_tools_version_is_read_from_what_it_says"
+      ]
+    },
+    {
+      "id": "MODEL-TOOLS-GRANTS-4895",
+      "area": "sandbox",
+      "claim": "A Copilot model's sandboxed shell on Windows may read and run, never write, the folders of the PowerShell 7 and Node.js found for it, and gets neither when its folder is, holds or lies in a denied path. The PATH the Copilot CLI starts with has PowerShell 7's folder first, then that of a Node.js that Proofkin brought, and none that the sandbox doesn't grant. On Linux and macOS neither the grants nor PATH gain anything (issue #4895).",
+      "tests": [
+        "lib::llm::copilot::the_shell_may_read_and_run_the_powershell_and_node_found_outside_every_denied_path",
+        "lib::llm::copilot::cli::path_starts_with_powershell_7_then_a_brought_node_and_off_windows_stays_as_it_was"
+      ]
+    },
+    {
+      "id": "MODEL-TOOLS-POWERSHELL-STDERR-4895",
+      "area": "sandbox",
+      "claim": "In PowerShell 7 a program that writes to its error stream under 2>&1 succeeds when it ends with 0 and fails when it ends with 101: only its exit code decides (issue #4895).",
+      "tests": [
+        {
+          "test": "lib::llm::policy::tools::in_powershell_7_only_a_programs_exit_code_makes_it_fail_whatever_it_writes_to_stderr",
+          "os": "windows"
+        }
+      ]
+    },
+    {
+      "id": "MODEL-TOOLS-REPORT-4895",
+      "area": "protocol",
+      "claim": "The load a worker sends its boss may hold a report of its tools, one entry a tool: its name, whether it is OK, its version, whether Proofkin brought it, a brought one's size, and why it is missing and what helps then. A load without a report still reads, and one whose report can't be read keeps the rest of the load (issue #4895).",
+      "tests": [
+        "lib::protocol::a_loads_tools_report_is_optional_and_one_it_cant_read_keeps_the_load"
+      ]
+    }
+  ]
+}
