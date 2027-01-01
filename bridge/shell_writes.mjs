@@ -32,9 +32,13 @@ const PRINT_OPTIONS = ["-nonewline", "-noenumerate", "-foregroundcolor", "-backg
 // The commands that change the shell's folder.
 export const CHANGERS = ["cd", "chdir", "pushd", "popd", "push-location", "pop-location", "set-location", "sl"];
 
+// Cargo's subcommands that build, check or test what is there, and move no folder of it.
+const CARGO_BUILDS = ["build", "check", "clippy", "doc", "fmt", "nextest", "test", "b", "c", "d", "t"];
+
 /**
  * Whether the command `name`, in lowercase, with `args` surely leaves every folder that is there where
- * it is and as it is: it only reads, prints, writes a file, makes a folder or goes into one.
+ * it is and as it is: it only reads, prints, builds with cargo, writes a file, makes a folder or goes
+ * into one.
  */
 export function keepsFolders(name, args) {
   // It may make a command's name another's: `Set-Content function:cd ...`.
@@ -45,6 +49,11 @@ export function keepsFolders(name, args) {
   }
   if (name === "git") return GIT_READERS.includes(args.find((arg) => arg !== "--no-pager"));
   if (name === "rg") return !args.some((arg) => arg.startsWith("--pre"));
+  // Its own subcommands, which write in `target`: not what `cargo run` starts, nor an alias.
+  if (name === "cargo") {
+    const [subcommand] = args[0]?.startsWith("+") ? args.slice(1) : args;
+    return CARGO_BUILDS.includes(subcommand) && !args.some((arg) => arg.startsWith("--config"));
+  }
   return [
     PRINTERS, POSIX_PRINTERS, WRITERS, TAKERS, POSIX_TAKERS, READERS, POSIX_READERS, CHANGERS,
     ["mkdir", "md", "export"],

@@ -1,0 +1,63 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-POLICY-FALSE-REFUSALS-4926",
+      "area": "security",
+      "claim": "The Rust check of a worker's shell command reads these as their shell does, and lets them run: PowerShell's backslash before a closing quote, and one that an expression takes a text apart by; slashes alone that the Copilot CLI lists as a path, that echo only prints or that a script splits, joins or compares by; a .. after a cd in a list of && or after one of cargo's builds, also through a link above the workspace; and a .. after a variable that the command gives a plain text once. The same commands are refused where they lead out of the workspace, where a command takes the backslash as its argument, where another command may have moved the folder or the cd may not have run, where the variable may hold something else, and where a script may open or list the root (issue #4926).",
+      "tests": [
+        "lib::llm::policy::shell_commands_whose_words_lead_nowhere_outside_run",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        {"test": "lib::llm::policy::a_backslash_escapes_no_quote_in_powershell", "os": "windows"},
+        "lib::llm::policy::slashes_alone_that_the_cli_lists_are_no_path",
+        "lib::llm::policy::a_cd_in_a_list_or_after_a_build_is_followed",
+        "lib::llm::policy::a_cd_through_a_link_above_the_workspace_is_followed",
+        "lib::llm::policy::a_dotdot_after_a_variable_counts_from_the_text_it_was_given",
+        {"test": "lib::llm::policy::values_and_slashes_of_a_posix_shell_that_lead_nowhere_run", "os": "unix"},
+        "lib::llm::policy::patterns::a_command_surely_ran_only_where_its_list_and_shell_say_so",
+        "lib::llm::policy::patterns::a_quoted_word_is_only_printed_where_no_other_command_takes_it",
+        "lib::llm::policy::shell_places::a_backslash_takes_a_text_apart_only_in_an_expression",
+        "lib::llm::policy::shell_places::a_slash_that_a_script_works_with_is_no_path",
+        "lib::llm::policy::shell_places::a_variables_text_is_known_only_where_one_assignment_writes_it"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-VARIABLE-VALUES-4926",
+      "area": "security",
+      "claim": "In a worker's shell command, a path that starts with a variable counts from the root too, unless the command surely gives the variable a value: in each branch of an if, a case or a switch, where a test finds that it has none, as a loop's counter, as a parameter's default, or from the task's temp folder or another variable that has one. A branch without one, a part of another variable or an unset one gives it none, and one from an argument of the shell's has one only before a single name (issue #4926).",
+      "tests": [
+        "lib::llm::policy::shell_places::a_variable_has_a_value_where_every_branch_gives_it_one",
+        "lib::llm::policy::shell_places::an_argument_or_the_temp_folder_is_no_empty_value",
+        "lib::llm::policy::shell_commands_whose_words_lead_nowhere_outside_run",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-LONG-SCRIPTS-4926",
+      "area": "security",
+      "claim": "A script's words in a worker's shell command that start with no name in any folder the command may be in add no lookup each, so a script of many thousand words runs after a cd, while a word of it that leads through a link out of the workspace or names a credential file is still refused (issue #4926).",
+      "tests": [
+        "lib::llm::policy::shell_places::plain_words_of_a_long_script_add_no_lookups",
+        "lib::llm::policy::shell_places::a_long_text_in_a_command_has_each_place_looked_up_once"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-NO-CONTACT-4926",
+      "area": "security",
+      "claim": "On Windows the check of a worker's shell command refuses a path on another machine, quoted or not, before anything looks there, also in a session with programs and saved outputs of its own, and the record of refused writes doesn't look there either. A backslash and a single letter count as an escape only for the letters of regexes and line ends, and quoted texts that PowerShell joins count as the one path they make, so a folder outside whose name is split in two is refused (issue #4926).",
+      "tests": [
+        {"test": "lib::llm::policy::a_quoted_path_on_another_machine_is_refused_without_a_look_there", "os": "windows"},
+        {"test": "lib::llm::policy::shell_places::quoted_texts_that_powershell_joins_are_read_as_one", "os": "windows"},
+        "lib::llm::policy::shell_places::only_the_letters_of_regexes_and_line_ends_are_escapes"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-BRIDGE-4926",
+      "area": "security",
+      "claim": "The Claude bridge judges every row of the shell command tables as the Rust check does, in PowerShell, Git Bash and a POSIX shell, and on a machine in memory, as Windows and as Linux: it lets the commands of issue #4926 run and refuses their variants that lead outside, looks at no path on another machine before it refuses a command that names one, reads a script of 40,000 words by its folders' lists, and reads a command once for all of the paths after one variable (issue #4926).",
+      "tests": [
+        "bridge::claude_tool_policy_confines_paths_and_tools",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    }
+  ]
+}

@@ -1445,10 +1445,21 @@ impl Workspace {
     }
 
     /// Whether `path`, after resolving `..` and symlinks, is in its session's private folder
-    /// ([`Self::with_outputs`]).
+    /// ([`Self::with_outputs`]). A path on another machine isn't, without a look there, unless
+    /// that folder is on one itself and the path names it.
     fn in_outputs(&self, path: &str) -> bool {
+        self.outputs.as_ref().is_some_and(|(named, _)| {
+            let here = |path: &str| shell_places::stays_here(&self.root, path);
+            let own = Path::new(path).starts_with(named) && !path.contains("..");
+            (here(path) || (own && !here(&named.to_string_lossy())))
+                && self.holds_output(Path::new(path))
+        })
+    }
+
+    /// [`Self::in_outputs`] for a path that surely leads to no other machine.
+    fn holds_output(&self, path: &Path) -> bool {
         self.outputs.as_ref().is_some_and(|(_, folder)| {
-            resolve(&self.root, Path::new(path)).is_some_and(|path| path.starts_with(folder))
+            resolve(&self.root, path).is_some_and(|path| path.starts_with(folder))
         })
     }
 
@@ -1545,7 +1556,10 @@ impl Workspace {
         if self.refusals.is_some() {
             let text = shell_writes::blanked(text, &self.only_written(text));
             for file in shell_writes::targets(&text) {
-                self.check_write(&file);
+                // A file on another machine is none of the workspace's.
+                if shell_places::stays_here(&self.root, &file) {
+                    self.check_write(&file);
+                }
             }
         }
     }
@@ -2326,6 +2340,9 @@ fn resolve(root: &Path, path: &Path) -> Option<PathBuf> {
             other => normal.push(other),
         }
     }
+    if !may_look(&normal) {
+        return None;
+    }
     let mut existing = normal;
     let mut missing = Vec::new();
     loop {
@@ -2337,6 +2354,22 @@ fn resolve(root: &Path, path: &Path) -> Option<PathBuf> {
             return None;
         }
     }
+}
+
+/// Whether the check may look at `path` on disk: always, but in a test, which must contact no
+/// other machine, never at a path on one. Those are kept for the test to find.
+#[cfg(not(test))]
+fn may_look(_path: &Path) -> bool {
+    true
+}
+
+#[cfg(test)]
+fn may_look(path: &Path) -> bool {
+    let remote = tests::on_another_machine(path);
+    if remote {
+        tests::CONTACTED.with_borrow_mut(|contacted| contacted.push(path.to_path_buf()));
+    }
+    !remote
 }
 
 /// `path` as written, from `root` where it is relative, or from the home folder where its first
@@ -2366,6 +2399,9 @@ fn lower(name: &OsStr) -> String {
 /// finds where nothing has that name, as a shell does (`rustfmt` runs `rustfmt.exe`);
 /// elsewhere a file with an execute permission.
 fn program_file(path: &Path) -> Option<PathBuf> {
+    if !may_look(path) {
+        return None;
+    }
     let mut named = vec![path.to_path_buf()];
     if cfg!(windows) && !path.exists() {
         named.extend(PROGRAM_EXTENSIONS.iter().map(|ext| {
@@ -2435,6 +2471,22 @@ fn is_protected(rel: &Path) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// The paths on other machines that the check would have looked at ([`may_look`]).
+        pub(super) static CONTACTED: std::cell::RefCell<Vec<PathBuf>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Whether Windows looks for `path` on another machine: `\\server\share`, but not `\\?\C:\`.
+    pub(super) fn on_another_machine(path: &Path) -> bool {
+        let path = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        let Some(rest) = path.strip_prefix(r"\\").filter(|_| cfg!(windows)) else {
+            return false;
+        };
+        let device = rest.strip_prefix(r"?\").or(rest.strip_prefix(r".\"));
+        device.is_none_or(|rest| rest.starts_with(r"unc\"))
+    }
 
     /// A fake discovery: an MSVC toolset and Windows SDK in a folder, laid out as Visual Studio
     /// and Windows Kits lay them out, and folders of the rest of the machine that the variables
@@ -2712,6 +2764,9 @@ pub(crate) mod tests {
         /// The folders there that are links, and what each leads to, from `{base}`.
         #[serde(default)]
         links: std::collections::BTreeMap<String, String>,
+        /// The paths the Copilot CLI lists for the command, written as it is.
+        #[serde(default)]
+        listed: Vec<String>,
         /// Whether the host's sandbox denies paths and the network: `sandboxed`, `unsandboxed`
         /// or `any`.
         host: String,
@@ -2755,24 +2810,28 @@ pub(crate) mod tests {
                 .find(|drive| !Path::new(&format!("{drive}:\\")).exists())
                 .expect("a letter without a drive");
             let temp = std::env::temp_dir();
-            let command = self
-                .command
-                .replace("{base}", whole)
-                .replace("{rooted}", rooted)
-                .replace("{letter}", &letter)
-                .replace("{absent}", &absent.to_string())
-                .replace(
-                    "{temp}",
-                    temp.to_str().unwrap().trim_end_matches(['/', '\\']),
-                );
+            let filled = |text: &str| {
+                text.replace("{base}", whole)
+                    .replace("{rooted}", rooted)
+                    .replace("{letter}", &letter)
+                    .replace("{absent}", &absent.to_string())
+                    .replace(
+                        "{temp}",
+                        temp.to_str().unwrap().trim_end_matches(['/', '\\']),
+                    )
+            };
+            let command = filled(&self.command);
+            let listed: Vec<String> = self.listed.iter().map(|path| filled(path)).collect();
             let profile = [base.join("home").join(".proofkin").join("profiles")];
             let verdicts = hosts
                 .iter()
                 .map(|&sandboxed| {
-                    Workspace::with_profile(&base.join("workspace"), &profile)
+                    let workspace = Workspace::with_profile(&base.join("workspace"), &profile)
                         .unwrap()
-                        .with_sandbox(sandboxed)
+                        .with_sandbox(sandboxed);
+                    workspace
                         .check_command(&command)
+                        .or_else(|| workspace.check_listed_paths(&command, &listed))
                 })
                 .collect();
             Some((command, verdicts))
@@ -2823,6 +2882,238 @@ pub(crate) mod tests {
             },
         );
         assert!(wrong.is_empty(), "these should be refused:\n\n{wrong}");
+    }
+
+    /// A workspace with folders, scripts and a file, beside another folder with a file.
+    fn with_folders() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            "workspace/ui/package.json",
+            "workspace/e2e/x.js",
+            "workspace/tools/check.js",
+            "workspace/build.sh",
+            "outside/secret.txt",
+        ];
+        write_files(dir.path(), &files);
+        let workspace = Workspace::new(&dir.path().join("workspace")).unwrap();
+        (dir, workspace)
+    }
+
+    /// Checks that `w` lets each of `run` run, and refuses each of `refused` for where it leads.
+    fn assert_judged(w: &Workspace, run: &[&str], refused: &[&str]) {
+        let leads_out = |why: &str| why.contains("is outside the workspace");
+        let wrong: Vec<_> = run
+            .iter()
+            .map(|command| (command, false, w.check_command(command)))
+            .chain(refused.iter().map(|it| (it, true, w.check_command(it))))
+            .filter(|(_, refused, why)| match refused {
+                true => !why.as_deref().is_some_and(leads_out),
+                false => why.is_some(),
+            })
+            .collect();
+        assert!(wrong.is_empty(), "(command, refused, why): {wrong:#?}");
+    }
+
+    /// #4926: PowerShell's `\` escapes no quote, so what follows `'\\'` is read as the shell reads
+    /// it: an operator's text runs, and a path after it is still refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_backslash_escapes_no_quote_in_powershell() {
+        let (dir, w) = with_folders();
+        let secret = dir.path().join("outside").join("secret.txt");
+        let secret = secret.display();
+        assert_judged(
+            &w,
+            &[
+                r"$x -replace '\\','/'",
+                r"$x -replace '\\', '/' -replace 'a\\', 'b'",
+                r"$y = $x -replace '\\','/'; gc ui\package.json",
+            ],
+            &[
+                &format!(r"$x -replace '\\','/'; gc '{secret}'"),
+                &format!(r"gc 'ui\'; gc '{secret}'"),
+            ],
+        );
+    }
+
+    /// #4926: two or more slashes that the Copilot CLI lists as a path are a search's text, and
+    /// a path it lists is still judged.
+    #[test]
+    fn slashes_alone_that_the_cli_lists_are_no_path() {
+        let (dir, w) = with_folders();
+        let secret = dir.path().join("outside").join("secret.txt");
+        let listed = |text: &str, paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|it| (*it).to_owned()).collect();
+            w.check_listed_paths(text, &paths)
+        };
+        let search = match cfg!(windows) {
+            true => r"Select-String '///' tools\check.js",
+            false => "grep '///' tools/check.js",
+        };
+        assert_eq!(w.check_command(search), None);
+        assert_eq!(listed(search, &["///", "tools/check.js"]), None);
+        assert_eq!(listed("rg '//!' tools", &["//", "tools"]), None);
+        let secret = secret.to_str().unwrap();
+        assert!(listed(search, &["///", secret]).is_some());
+    }
+
+    /// #4926: a `..` counts from the folder a `cd` went into after an `&&`, and after a build that
+    /// moves no folder. After one that may, or where the `cd` may not have run, it must stay in the
+    /// workspace from every folder.
+    #[test]
+    fn a_cd_in_a_list_or_after_a_build_is_followed() {
+        let (_dir, w) = with_folders();
+        assert_judged(
+            &w,
+            &[
+                "cd ui && npm run build && cd ..",
+                "cd ui && npm run build > log.txt 2>&1 && cd .. && ls tools",
+                "cargo test; cd e2e; node ../tools/check.js",
+                "cargo build --locked && cd e2e && node ../tools/check.js",
+                "cd e2e && node ../tools/check.js",
+            ],
+            &[
+                "cd ui && npm run build && cd .. && cat ../outside/secret.txt",
+                "cd ui && npm run build && cd ..; cat ../outside/secret.txt",
+                "cargo test; cd e2e; node ../../outside/secret.txt",
+                "ls nothing && cd e2e; node ../tools/check.js",
+                "ls nothing || cd e2e; node ../tools/check.js",
+                "./build.sh; cd e2e; node ../tools/check.js",
+                "npm run build && cd e2e && node ../tools/check.js",
+                "cargo run; cd e2e; node ../tools/check.js",
+                "cargo test --config x.toml; cd e2e; node ../tools/check.js",
+                "mv e2e e3 && cd e2e && node ../tools/check.js",
+                "cd e2e && mv ../e2e ../../e3 && node ../tools/check.js",
+            ],
+        );
+    }
+
+    /// #4926: a `cd` to the workspace's full path through a link above it is followed, as macOS's
+    /// `/tmp` is one, and a `..` that leads out from there is refused.
+    #[test]
+    fn a_cd_through_a_link_above_the_workspace_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["real/ws/src/a.rs", "real/ws/notes.txt", "real/secret.txt"];
+        write_files(dir.path(), &files);
+        link_dir(&dir.path().join("real"), &dir.path().join("link"));
+        let w = Workspace::new(&dir.path().join("link").join("ws")).unwrap();
+        let through = dir.path().join("link").join("ws").join("src");
+        let through = through.display();
+        assert_judged(
+            &w,
+            &[&format!("cd {through}; cat ../notes.txt")],
+            &[&format!("cd {through}; cat ../../secret.txt")],
+        );
+    }
+
+    /// #4926: a variable that the command gives a text once counts as that text, so a `..` after
+    /// it is judged from there, and refused where it leads out.
+    #[test]
+    fn a_dotdot_after_a_variable_counts_from_the_text_it_was_given() {
+        let (_dir, w) = with_folders();
+        let (run, refused): (&[&str], &[&str]) = if cfg!(windows) {
+            (
+                &[
+                    r"$ui='ui'; node $ui\..\tools\check.js",
+                    "$ui = \"ui\"\nnode \"$ui\\..\\tools\\check.js\"",
+                ],
+                &[
+                    r"$ui='ui'; gc $ui\..\..\outside\secret.txt",
+                    r"$ui='..\outside'; gc $ui\..\outside\secret.txt",
+                    r"$ui='ui'; $ui='.'; node $ui\..\tools\check.js",
+                    r"if ($x) { $ui='ui' }; node $ui\..\tools\check.js",
+                    r"node $ui\..\tools\check.js; $ui='ui'",
+                    r"$null='ui'; node $null\..\tools\check.js",
+                ],
+            )
+        } else {
+            (
+                &[
+                    "ui=ui; node $ui/../tools/check.js",
+                    "ui='ui' && node \"$ui/../tools/check.js\"",
+                ],
+                &[
+                    "ui=ui; cat $ui/../../outside/secret.txt",
+                    "ui=../outside; cat $ui/../outside/secret.txt",
+                    "ui=ui; ui=.; node $ui/../tools/check.js",
+                    "if x; then ui=ui; fi; node $ui/../tools/check.js",
+                    "node $ui/../tools/check.js; ui=ui",
+                ],
+            )
+        };
+        assert_judged(&w, run, refused);
+    }
+
+    /// #4926: in a POSIX shell, a variable given the shell's argument or the temp folder isn't
+    /// empty, and a slash a script splits by or `echo` prints isn't the root. Each is refused where
+    /// it may be.
+    #[cfg(unix)]
+    #[test]
+    fn values_and_slashes_of_a_posix_shell_that_lead_nowhere_run() {
+        let (_dir, w) = with_folders();
+        let python = |script: &str| format!("python3 - <<'EOF'\n{script}\nEOF\n");
+        assert_judged(
+            &w,
+            &[
+                r#"d="$1"; mkdir $d/bin"#,
+                "d=$TMPDIR; mkdir $d/bin",
+                &python("print(s.split('/'))"),
+                "echo '///'",
+            ],
+            &[
+                "d=; mkdir $d/bin",
+                "d=$x; mkdir $d/bin",
+                "cat $1/etc/passwd",
+                &python("print(os.listdir('/'))"),
+                "ls '//'",
+                "echo '//' | xargs ls",
+            ],
+        );
+    }
+
+    /// #4926: a path on another machine is refused before anything looks there, also where it is
+    /// quoted and the session has programs and saved outputs of its own. The name can't exist, and
+    /// a look at it is kept from the disk and found here.
+    #[cfg(windows)]
+    #[test]
+    fn a_quoted_path_on_another_machine_is_refused_without_a_look_there() {
+        let (dir, w) = with_folders();
+        let outside = dir.path().join("outside");
+        let refusals = WriteRefusals::default();
+        let w = w
+            .with_outputs(&outside)
+            .with_programs(std::slice::from_ref(&outside))
+            .recording(&refusals);
+        CONTACTED.take();
+        for path in [
+            r"\\proofkin-test.invalid\share\x",
+            "//proofkin-test.invalid/share/x",
+            r"\\?\UNC\proofkin-test.invalid\share\x",
+            r"\\proofkin-test.invalid\share\my files\x",
+        ] {
+            for command in [
+                format!("gc '{path}'"),
+                format!("& \"{path}\""),
+                format!("Set-Content '{path}' x"),
+                format!("echo x > '{path}'"),
+            ] {
+                let why = w.check_command(&command).unwrap_or_default();
+                assert!(why.contains("is outside the workspace"), "{command}: {why}");
+                w.denied_command(&command);
+            }
+            let paths = [path.to_owned()];
+            assert!(w.check_listed_paths("gc $x", &paths).is_some(), "{path}");
+        }
+        assert_eq!(CONTACTED.take(), Vec::<PathBuf>::new());
+        // What would look there is seen.
+        assert_eq!(
+            resolve(&w.root, Path::new(r"\\proofkin-test.invalid\share\x")),
+            None
+        );
+        assert_eq!(CONTACTED.take().len(), 1);
+        // Its own saved output is still read.
+        let saved = outside.join("secret.txt");
+        assert_eq!(w.check_command(&format!("gc '{}'", saved.display())), None);
     }
 
     /// #3220: the pattern a search or a PowerShell operator takes isn't checked as a path, while

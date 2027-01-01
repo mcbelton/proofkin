@@ -2,7 +2,8 @@
 // with (`ShellRow` in src/llm/policy.rs): every row of shell_commands_run.json runs, and every row of
 // shell_commands_refused.json is refused for its reason, so the two checks can't drift apart
 // (#4822). On Windows, where Claude's shell is Git Bash, a second pass judges the `bash` and `any`
-// rows as that shell's commands. Prints each row that fails, by its pass and its `why`.
+// rows as that shell's commands. Claude lists no paths for a command, so a row's `listed` is only for
+// the Rust check. Prints each row that fails, by its pass and its `why`.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -113,9 +114,14 @@ const counts = PASSES.map(({ name, shell }) => {
   return `${name}: ${checked.run} run, ${checked.refused} refused`;
 });
 
-// A long text in a command that may be in any folder: each place is looked up once, up to a limit.
-for (const [words, wanted] of [[1_000, null], [20_000, "names too many places"]]) {
-  const script = Array.from({ length: words }, (_, n) => `(word${n}) { word${n} }\n`).join("");
+// A long text in a command that may be in any folder: its plain words are looked for in the folders'
+// lists, and a name that needs a look of its own gets one, up to a limit.
+const plainWord = (n) => `(word${n}) { word${n} }\n`;
+const climbingWord = (n) => `src/../word${n}\n`;
+for (const [words, line, wanted] of [
+  [1_000, plainWord, null], [20_000, plainWord, null], [20_000, climbingWord, "names too many places"],
+]) {
+  const script = Array.from({ length: words }, (_, n) => line(n)).join("");
   const body = WINDOWS ? `@'\n${script}'@ | Set-Content a.txt` : `cat > a.txt <<'EOF'\n${script}EOF\n`;
   const [{ reason }] = verdicts({
     why: "a long text", command: `cd $dir; ls src ui; ${body}`, there: ["workspace/src/a", "workspace/ui/a"],

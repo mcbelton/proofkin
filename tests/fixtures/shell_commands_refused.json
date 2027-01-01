@@ -1252,5 +1252,309 @@
     "links": { "workspace/link": "outside/child" },
     "host": "any",
     "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside after a backslash in quotes that PowerShell replaces",
+    "command": "$x -replace '\\\\','/'; Get-Content '{rooted}\\outside\\secret.txt'",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "\\outside\\secret.txt is outside the workspace"
+  },
+  {
+    "why": "a file outside after a quoted folder whose last backslash escapes no quote",
+    "command": "Get-Content '.\\','{rooted}\\outside\\secret.txt'",
+    "shell": "powershell",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "\\outside\\secret.txt is outside the workspace"
+  },
+  {
+    "why": "the drive's root in quotes",
+    "command": "Get-ChildItem '\\'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the root in quotes",
+    "command": "ls '/'",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the root as slashes alone that a command lists",
+    "command": "ls '///'",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. from the folder of a cd that a build's next command moved",
+    "command": "npm run build && mv ui dist; cd ui; cat ../secret.txt",
+    "shell": "bash",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. from the folder of a cd that PowerShell moved after a build",
+    "command": "cargo build; Move-Item ui dist; cd ui; Get-Content ..\\secret.txt",
+    "shell": "powershell",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "..\\secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. from the folder of a cd that a build script in one argument moved",
+    "command": "node -e \"require('fs').renameSync('ui', 'dist')\"; cd ui; cat ../secret.txt",
+    "shell": "any",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. that leads out of the folder of a cd that a build comes before",
+    "command": "cargo test; cd e2e; node ..\\..\\tools\\check.js",
+    "shell": "powershell",
+    "there": ["workspace/e2e/a.js", "tools/check.js"],
+    "host": "any",
+    "says": "..\\..\\tools\\check.js is outside the workspace"
+  },
+  {
+    "why": "a cd .. twice after a build",
+    "command": "cd ui && npm run build && cd .. && cd .. && cat secret.txt",
+    "shell": "any",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable set from one that the command sets to nothing",
+    "command": "e=; d=$e; cat $d{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable set from an argument",
+    "command": "d=\"$1\"; cat $d/../secret.txt",
+    "shell": "bash",
+    "there": ["secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. out of the step's temp folder after a variable set from its own",
+    "command": "d=$TMPDIR; cat $d/../../secret.txt",
+    "shell": "bash",
+    "there": ["secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the root in quotes in a here-document that a shell runs",
+    "command": "sh <<'EOF'\nls '/'\nEOF",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a file outside in a script that splits a text at a slash",
+    "command": "python3 - <<'EOF'\nprint('a/b'.split('/'), open('{base}/outside/secret.txt').read())\nEOF",
+    "shell": "bash",
+    "there": ["outside/secret.txt"],
+    "host": "any",
+    "says": "/outside/secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. that leads out after a variable with a folder's name as plain text",
+    "command": "$ui='ui'; node $ui\\..\\..\\tools\\check.js",
+    "shell": "powershell",
+    "there": ["workspace/ui/app.js", "tools/check.js"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that leads out after a variable with a folder's name as plain text, in a POSIX shell",
+    "command": "d=ui; cat $d/../../secret.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/app.js", "secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable that names the workspace as plain text",
+    "command": "$d='.'; Get-Content $d\\..\\secret.txt",
+    "shell": "powershell",
+    "there": ["secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable whose plain text the command replaces with an argument",
+    "command": "$ui='ui'; $ui=$args[0]; Get-Content $ui\\..\\secret.txt",
+    "shell": "powershell",
+    "there": ["workspace/ui/app.js", "secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable whose plain text a block may replace",
+    "command": "$ui='ui'; if ($x) { $ui='.' }; Get-Content $ui\\..\\secret.txt",
+    "shell": "powershell",
+    "there": ["workspace/ui/app.js", "secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. that leads out in a script after a cd",
+    "command": "cd ui; python -c \"print(open('../../secret.txt').read())\"",
+    "shell": "any",
+    "there": ["workspace/ui/app.js", "secret.txt"],
+    "host": "any",
+    "says": "../../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a credential file in a script after a cd, whether or not it is there",
+    "command": "cd ui; python -c \"print(open('config/.env').read())\"",
+    "shell": "any",
+    "there": ["workspace/ui/app.js"],
+    "host": "any",
+    "says": "may contain credentials"
+  },
+  {
+    "why": "a file on another machine in quotes, judged by its text",
+    "command": "Get-Content '\\\\server.invalid\\share\\x'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path in two parts, the first one letter that is no escape",
+    "command": "gc ('\\U' + 'sers\\Public\\x')",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path into a folder outside after a variable set from an argument, which may be none",
+    "command": "d=\"$1\"; mkdir $d{rooted}/outside/bin",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable set from a part of another, which may be none",
+    "command": "e=${x%/*}; d=$e; ls $d{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that only one branch of an if sets",
+    "command": "if [ -d a ]; then d=a; fi; ls $d{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that one branch of an if may leave empty",
+    "command": "if [ -d a ]; then d=$@; else d=b; fi; ls $d{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that is set where a test finds another one empty",
+    "command": "[ -n \"$IN\" ] || OUT=a; ls $OUT{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that no else of PowerShell's if sets",
+    "command": "if ($x) { $d = 'a' } elseif ($y) { $d = 'b' }; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that one branch of PowerShell's if may leave empty",
+    "command": "if ($x) { $d = $args[0] } else { $d = 'b' }; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after another variable than a loop's counter",
+    "command": "for ((i=0; i<3; i++)); do ls $j{rooted}/outside; done",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a parameter without a default",
+    "command": "param($d); Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "the drive's root after an option that is named like an operator",
+    "command": "rg x -replace '\\'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "\\ is outside the workspace"
+  },
+  {
+    "why": "the drive's root after a bare word that is named like a method",
+    "command": "Get-ChildItem a.Split('\\')",
+    "shell": "powershell",
+    "there": [],
+    "host": "any",
+    "says": "\\ is outside the workspace"
+  },
+  {
+    "why": "the root that echo is handed where it is a command of its own",
+    "command": "echo() { ls $1; }; echo '//'",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. from the folder of a cd after a build that may move it",
+    "command": "make; cd e2e; node ../tools/check.js",
+    "shell": "any",
+    "there": ["workspace/e2e/a.js", "workspace/tools/check.js"],
+    "host": "any",
+    "says": "../tools/check.js is outside the workspace"
+  },
+  {
+    "why": "a .. from the folder of a cd that the command may have skipped",
+    "command": "cargo test && cd e2e; cat ../secret.txt",
+    "shell": "any",
+    "there": ["secret.txt", "workspace/e2e/a.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
   }
 ]

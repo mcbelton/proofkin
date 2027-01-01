@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// PowerShell's operators whose right operand is a regex.
-const OPERATORS: &[&str] = &[
+pub(super) const OPERATORS: &[&str] = &[
     "-replace",
     "-creplace",
     "-ireplace",
@@ -267,12 +267,13 @@ struct Arg {
     lead: char,
     /// Whether an unquoted comma follows it, as between the items of a PowerShell array.
     listed: bool,
-    /// Whether a shell may split it otherwise than this reads it: an escaped (`` `' ``, `\"`)
-    /// or curly quote, one left open, a quote over several lines (a here-string, or one a
-    /// comment opens), a `"` that PowerShell may pass on unescaped (`"a"" \x ""b"` too), a
-    /// subexpression (`$(...)`, `${...}`) that runs or reads something of its own, or in a POSIX
-    /// shell a backslash outside quotes, which it takes out with what it escapes (`--fi\le`,
-    /// `x\ -e`).
+    /// Whether a shell may split it otherwise than this reads it: an escaped (`` `' ``, `\"`, and
+    /// in a POSIX shell `\'`) or curly quote, one left open, a quote over several lines (a
+    /// here-string, or one a comment opens), a `"` that PowerShell may pass on unescaped
+    /// (`"a"" \x ""b"` too), a subexpression (`$(...)`, `${...}`) that runs or reads something of
+    /// its own, or in a POSIX shell a backslash outside quotes, which it takes out with what it
+    /// escapes (`--fi\le`, `x\ -e`). PowerShell's `'\\'` and `"\\"` are two backslashes: none
+    /// escapes a quote.
     unsure: bool,
     /// Whether a shell may expand it into other words: it has a wildcard (`*`, `?`, `[`) or a
     /// variable (`$`) outside quotes.
@@ -280,8 +281,10 @@ struct Arg {
     /// Whether a shell may make it other arguments, or an option, so that the arguments of a
     /// program take other roles than this reads: a variable (`$x`, in double quotes too, which
     /// PowerShell may pass on with its quotes), a PowerShell splat or array (`@x`), an empty one
-    /// on Windows (`''`), which Windows PowerShell leaves out, or in a POSIX shell a wildcard
-    /// where it starts (`*`, `-*`), which may match a name such as `-f`.
+    /// on Windows (`''`), which Windows PowerShell leaves out, one there with a blank in it and a
+    /// backslash at its end (`'a b\'`), which escapes the quote Windows PowerShell puts after it,
+    /// or in a POSIX shell a wildcard where it starts (`*`, `-*`), which may match a name such as
+    /// `-f`.
     moves: bool,
 }
 
@@ -477,21 +480,185 @@ pub(super) struct Plain {
     pub(super) end: usize,
     /// Whether nothing before it may rename, remove or replace a folder ([`keeps_folders`]).
     pub(super) kept: bool,
+    /// Whether a command after it may run although it didn't: it follows an `&&`, and its list
+    /// isn't the last (`x && cd y; z`).
+    pub(super) skippable: bool,
 }
 
-/// The commands of the shell command `text` that surely run, one after the other: those in no
-/// group or block, that nothing before them may skip (`x && cd y`) and nothing after them puts in
-/// a shell of their own (`cd x | y`, `cd x &`). Up to the first thing that this may read
-/// otherwise than the shell: an unsure argument ([`Arg::unsure`]), a comment, a here-document or
-/// PowerShell's `--%`.
-pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
+/// What joins a part of a shell command to what comes before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Joint {
+    /// Nothing: it starts a list of commands, as the first or after a `;` or a line end.
+    Start,
+    /// A single `&`, which ends a list, or PowerShell's call operator.
+    Apart,
+    And,
+    Or,
+    Pipe,
+    /// It is a redirection's target.
+    Redirect,
+    /// A parenthesis or a brace.
+    Group,
+}
+
+/// What joins `segments[i]` to what comes before it. A line end after an `&&`, `||` or `|` goes on
+/// with it.
+fn joint(segments: &[Segment], mut i: usize) -> Joint {
+    let empty = |it: &Segment| it.args.is_empty() && !it.redirect;
+    let line_end = |it: &Segment| matches!(it.opener, Some('\n' | '\r'));
+    if line_end(&segments[i]) {
+        while i > 0 && line_end(&segments[i]) && empty(&segments[i - 1]) {
+            i -= 1;
+        }
+        if !matches!(segments[i].opener, Some('&' | '|')) {
+            return Joint::Start;
+        }
+    }
+    let segment = &segments[i];
+    let after = |c: char| {
+        let before = i.checked_sub(1).map(|i| &segments[i]);
+        before.is_some_and(|it| empty(it) && it.opener == Some(c) && it.at + 1 == segment.at)
+    };
+    match segment.opener {
+        _ if segment.redirect => Joint::Redirect,
+        None | Some(';') => Joint::Start,
+        Some('&') if after('&') => Joint::And,
+        Some('&') if after('|') => Joint::Pipe,
+        Some('&') => Joint::Apart,
+        Some('|') if after('|') => Joint::Or,
+        Some('|') => Joint::Pipe,
+        Some(_) => Joint::Group,
+    }
+}
+
+/// Whether a command ends with `segments[i]` and hands nothing on: nothing comes after it, or a
+/// `;`, a line end, `&&` or `||`.
+fn ends(segments: &[Segment], i: usize) -> bool {
+    let Some(next) = segments.get(i + 1) else {
+        return true;
+    };
+    let doubled = || {
+        next.args.is_empty()
+            && segments
+                .get(i + 2)
+                .is_some_and(|after| after.opener == next.opener && after.at == next.at + 1)
+    };
+    match next.opener {
+        None | Some(';' | '\n' | '\r') => true,
+        Some('&' | '|') => doubled(),
+        _ => false,
+    }
+}
+
+/// Whether the `&` that opens `segments[i]` puts the list before it in a shell of its own: not one
+/// of an `&&`, a `|&` or a redirection (`&>x`), nor PowerShell's call operator, which has nothing
+/// or a `=` before it.
+fn in_background(segments: &[Segment], i: usize) -> bool {
+    let [.., before, segment] = &segments[..=i] else {
+        return false;
+    };
+    let goes_on = segment.args.is_empty()
+        && segments.get(i + 1).is_some_and(|next| {
+            matches!(next.opener, Some('&' | '>')) && next.at == segment.at + 1
+        });
+    segment.opener == Some('&')
+        && !goes_on
+        && joint(segments, i) == Joint::Apart
+        && match before.args.last() {
+            Some(last) => !last.text.ends_with('='),
+            None => matches!(before.opener, Some(')' | '}')),
+        }
+}
+
+/// Where the shell command `text` has the first thing that [`segments`] may read otherwise than the
+/// shell: a comment, a here-document, PowerShell's `--%` or a curly quote. Its end if it has none.
+fn read_up_to(text: &str) -> usize {
     let unread = ["#", "<<", "--%"].iter().filter_map(|it| text.find(it));
-    let curly = text.find(CURLY_QUOTES);
-    let limit = unread.chain(curly).min().unwrap_or(text.len());
+    unread
+        .chain(text.find(CURLY_QUOTES))
+        .min()
+        .unwrap_or(text.len())
+}
+
+/// The commands of the shell command `text` that surely run, one after the other, or with all
+/// that comes before them in a list of `&&` (`x && cd y`, [`Plain::skippable`]): those in no
+/// group or block, that no `||` before them may skip and nothing after them puts in a shell of
+/// their own (`cd x | y`, `cd x &`, `cd x && y &`). Up to the first thing that this may read
+/// otherwise than the shell ([`read_up_to`], [`Arg::unsure`]).
+pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
+    let limit = read_up_to(text);
+    let segments = segments(text);
+    let mut found: Vec<Plain> = Vec::new();
+    let mut depth = 0;
+    let mut kept = true;
+    // Whether only `&&` and pipes joined the commands of this list so far, and the first of `found`
+    // in it.
+    let mut joined = true;
+    let mut list = 0;
+    // Which of `found` follow an `&&`.
+    let mut chained = Vec::new();
+    for (i, segment) in segments.iter().enumerate() {
+        match segment.opener {
+            Some('(' | '{') => depth += 1,
+            Some(')' | '}') => depth -= 1,
+            _ => {}
+        }
+        if in_background(&segments, i) {
+            found.truncate(list);
+            chained.truncate(list);
+        }
+        let Some(last) = segment.args.last() else {
+            // A `;` or a line end before a comment or the command's end.
+            joined &= !matches!(segment.opener, Some('(' | ')' | '{' | '}'));
+            continue;
+        };
+        let joint = joint(&segments, i);
+        let goes_on = matches!(joint, Joint::And | Joint::Pipe | Joint::Redirect);
+        if !goes_on {
+            found[list..].iter_mut().for_each(|it| it.skippable = true);
+            list = found.len();
+        }
+        joined = joint == Joint::Start || (joined && goes_on);
+        if last.span.end > limit || segment.args.iter().any(|arg| arg.unsure) {
+            found[list..].iter_mut().for_each(|it| it.skippable = true);
+            break;
+        }
+        let after_and = joined && joint == Joint::And;
+        let surely = joint == Joint::Start || after_and;
+        if depth == 0 && surely && ends(&segments, i) && !segment.opaque {
+            found.push(Plain {
+                words: segment.args.iter().map(|arg| arg.text.clone()).collect(),
+                end: last.span.end,
+                kept,
+                skippable: false,
+            });
+            chained.push(after_and);
+        }
+        kept &= keeps_folders(segment, text);
+    }
+    // What starts a list surely runs.
+    for (command, chained) in found.iter_mut().zip(chained) {
+        command.skippable &= chained;
+    }
+    found
+}
+
+/// Where the POSIX shell command `text` has the arguments that a command at its top only prints, and
+/// that no other command is handed: `echo '///'`, but not `echo '///' | xargs ls`,
+/// `x=$(echo '///')` or `printf -v x '///'`. Nor what it writes in a file that a command after it may
+/// read, or where `echo` may be a command of its own.
+pub(super) fn printed(text: &str) -> Vec<Range<usize>> {
+    static DEFINES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:alias|function|eval|source|enable)\b|\(\s*\)|(?:^|[;\n&|({])\s*\.\s")
+            .expect("valid regex")
+    });
+    let limit = read_up_to(text);
+    if DEFINES.is_match(&text[..limit]) {
+        return Vec::new();
+    }
     let segments = segments(text);
     let mut found = Vec::new();
     let mut depth = 0;
-    let mut kept = true;
     for (i, segment) in segments.iter().enumerate() {
         match segment.opener {
             Some('(' | '{') => depth += 1,
@@ -504,28 +671,25 @@ pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
         if last.span.end > limit || segment.args.iter().any(|arg| arg.unsure) {
             break;
         }
-        let next = segments.get(i + 1);
-        // `&&` and `||` go on in this shell; a single `&` or `|` may not.
-        let doubled = next.is_some_and(|next| {
-            next.args.is_empty()
-                && segments
-                    .get(i + 2)
-                    .is_some_and(|after| after.opener == next.opener)
-        });
-        let ends = match next.and_then(|next| next.opener) {
-            None | Some(';' | '\n' | '\r') => true,
-            Some('&' | '|') => doubled,
-            _ => false,
+        let Some(name) = invoked(segment, text).filter(|it| super::shell_writes::prints(it)) else {
+            continue;
         };
-        let starts = matches!(segment.opener, None | Some(';' | '\n' | '\r'));
-        if depth == 0 && starts && ends && !segment.opaque {
-            found.push(Plain {
-                words: segment.args.iter().map(|arg| arg.text.clone()).collect(),
-                end: last.span.end,
-                kept,
-            });
+        // Where its output goes is past its redirections: `echo x 2>/dev/null | y`.
+        let redirects = segments[i + 1..].iter().take_while(|next| next.redirect);
+        let end = i + redirects.count();
+        let file = |to: &Segment| {
+            let to = to.args.first().map(|arg| arg.text.as_str());
+            to.is_some_and(|to| !to.starts_with("/dev/") && to.parse::<u8>().is_err())
+        };
+        let read_later = segments[i + 1..=end].iter().any(file)
+            && segments[end + 1..].iter().any(|it| !it.args.is_empty());
+        let args = &segment.args[1..];
+        let sets = name == "printf" && args.first().is_some_and(|arg| arg.text.starts_with('-'));
+        let starts = matches!(joint(&segments, i), Joint::Start | Joint::And | Joint::Or);
+        let hands_on = sets || read_later || !ends(&segments, end);
+        if depth == 0 && starts && !segment.opaque && !hands_on {
+            found.extend(args.iter().map(|arg| arg.span.clone()));
         }
-        kept &= keeps_folders(segment, text);
     }
     found
 }
@@ -797,12 +961,18 @@ fn segments(text: &str) -> Vec<Segment> {
     }
     for arg in segments.iter_mut().flat_map(|segment| &mut segment.args) {
         let raw = &text[arg.span.clone()];
-        arg.moves |= cfg!(windows) && arg.text.is_empty();
+        let escapes_end = arg.text.ends_with('\\') && arg.text.contains(char::is_whitespace);
+        arg.moves |= cfg!(windows) && (arg.text.is_empty() || escapes_end);
+        // One string of PowerShell's and nothing more: `"\\"`.
+        let whole = || {
+            let inner = raw.strip_prefix('"').and_then(|it| it.strip_suffix('"'));
+            cfg!(windows) && inner.is_some_and(|it| !it.contains('"'))
+        };
         arg.unsure |= raw.contains(['`', '\n', '\r'])
             || raw.contains(CURLY_QUOTES)
-            || ["\\\"", "\\'", "$(", "${", "\"\""]
-                .iter()
-                .any(|s| raw.contains(s))
+            || (raw.contains("\\\"") && !whole())
+            || (!cfg!(windows) && raw.contains("\\'"))
+            || ["$(", "${", "\"\""].iter().any(|s| raw.contains(s))
             || arg.text.contains('"');
     }
     segments
@@ -1278,6 +1448,78 @@ mod tests {
     /// The text of each part of `text` that [`spans`] finds a pattern in.
     fn patterns(text: &str) -> Vec<&str> {
         spans(text).into_iter().map(|span| &text[span]).collect()
+    }
+
+    /// #4926: what `echo` prints to no other command is no path, as Git Bash is given `'///'`.
+    #[test]
+    fn a_quoted_word_is_only_printed_where_no_other_command_takes_it() {
+        let only_printed = |text: &str| {
+            let at = text.find("//").unwrap();
+            printed(text).iter().any(|span| span.contains(&at))
+        };
+        for text in [
+            "echo '///'",
+            "ls; echo \"//\"",
+            "ls && echo '//' || ls",
+            "echo a '///' > notes.txt",
+            "echo '//' 2>/dev/null; ls",
+        ] {
+            assert!(only_printed(text), "{text}");
+        }
+        for text in [
+            "ls '//'",
+            "./echo '//'",
+            "echo '//' | xargs ls",
+            "echo '//' 2>/dev/null | xargs ls",
+            "echo '//' > >(xargs ls)",
+            "echo a > '//'",
+            "x $(echo '//')",
+            "x=$(true; echo '//'; true); ls $x",
+            "(true; echo '//'; true) | xargs ls",
+            "{ true; echo '//'; true; } | xargs ls",
+            "echo `ls '//' a`",
+            "printf -v x '//'; ls $x",
+            "echo '//' > a.txt; xargs ls < a.txt",
+            "echo() { ls $1; }; echo '//'",
+            "alias echo=ls; echo '//'",
+            "echo a; ls '//'",
+            "# echo '//'",
+        ] {
+            assert!(!only_printed(text), "{text}");
+        }
+    }
+
+    /// #4926: which commands surely ran wherever a later one does, and in the shell itself: a line
+    /// end after an `&&` goes on with its list, and a single `&` puts all of one in another shell.
+    #[test]
+    fn a_command_surely_ran_only_where_its_list_and_shell_say_so() {
+        let surely = |text: &str| -> Vec<String> {
+            let plain = plain_commands(text).into_iter();
+            let words = plain
+                .filter(|it| !it.skippable)
+                .map(|it| it.words.join(" "));
+            words.filter(|it| it.starts_with("cd")).collect()
+        };
+        for (text, expected) in [
+            ("cd a && x && cd b", vec!["cd a", "cd b"]),
+            ("cd a && x; y", vec!["cd a"]),
+            ("x | y && cd a && z", vec!["cd a"]),
+            ("x && cd a; y", vec![]),
+            ("x && cd a || y", vec![]),
+            ("x || cd a; y", vec![]),
+            ("x &&\ncd a; y", vec![]),
+            ("x |\n\ncd a; y", vec![]),
+            ("x;\ncd a; y", vec!["cd a"]),
+            ("cd a && x & y", vec![]),
+            ("cd a && x &\ny", vec![]),
+            ("cd a; x & y", vec!["cd a"]),
+            ("cd a && x &> log; y", vec!["cd a"]),
+            ("cd a && x 2>&1; y", vec!["cd a"]),
+            ("cd a | x; y", vec![]),
+            ("(cd a); y", vec![]),
+        ] {
+            assert_eq!(surely(text), expected, "{text:?}");
+        }
     }
 
     #[test]

@@ -1,8 +1,10 @@
 // Checks the Claude tool policy in bridge/index.mjs (run by tests/bridge.rs).
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const { pathRefusal, toolRefusal, commandRefusal, runClaude, claudeSandbox, claudeMcp, externalContent, wrapToolOutput, codexConfigModel, claudeEffort, claudeUsage, codexUsage } = await import("../../bridge/index.mjs");
 
@@ -413,5 +415,13 @@ for (const kept of ["Family \u{1F468}\u200D\u{1F469}\u200D\u{1F467}", "\u2764\uF
   assert.equal(externalContent("s", kept), `<external_content source="s">\n${kept}\n</external_content>`);
 }
 assert.ok(externalContent("s", `\u{1F3F4}${smuggled}\u{E007F}`).endsWith("17 were Unicode tag characters, which can hide text.)"));
+
+// Shell commands on a machine in memory, as Windows and as Linux whatever this one is: the bridge reads
+// its platform as it loads, so each is a process of its own (#4926).
+for (const platform of ["win32", "linux"]) {
+  const fixture = fileURLToPath(new URL("./bridge_shell_leftovers.mjs", import.meta.url));
+  const { status, stderr } = spawnSync(process.execPath, [fixture, platform], { encoding: "utf8" });
+  assert.equal(status, 0, stderr);
+}
 
 console.error("bridge policy ok");

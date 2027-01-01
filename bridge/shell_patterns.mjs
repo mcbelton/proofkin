@@ -5,7 +5,7 @@
 // is `{ start, end }`, in UTF-16 units.
 
 // PowerShell's operators whose right operand is a regex.
-const OPERATORS = ["replace", "match", "notmatch", "split"].flatMap((name) => [`-${name}`, `-c${name}`, `-i${name}`]);
+export const OPERATORS = ["replace", "match", "notmatch", "split"].flatMap((name) => [`-${name}`, `-c${name}`, `-i${name}`]);
 // PowerShell's assignments, which an expression may start with (`$y = $x -replace ...`).
 const ASSIGNMENTS = ["=", "+=", "-=", "*=", "/=", "%=", "??="];
 // The commands whose pattern `spans` finds.
@@ -219,36 +219,157 @@ export function rangeOperator(text, span, strings) {
 }
 
 /**
- * The commands of the shell command `text` that surely run, one after the other, each with its
- * `words` without their quotes and where it ends: those in no group or block, that nothing before
- * them may skip and nothing after them puts in a shell of their own. Up to the first thing that this
- * may read otherwise than the shell. `kept`: whether nothing before it may rename, remove or replace
- * a folder, which `keeps(name, args)` says of a command.
+ * What joins `segments[i]` to what comes before it. "start": nothing, as it starts a list of commands, the
+ * first or after a `;` or a line end. "apart": a single `&`, which ends a list, or PowerShell's call
+ * operator. "and", "or", "pipe". "redirect": it is a redirection's target. "group": a parenthesis or a
+ * brace. A line end after an `&&`, `||` or `|` goes on with it.
+ */
+function joint(segments, i) {
+  const empty = ({ args, redirect }) => args.length === 0 && !redirect;
+  const lineEnd = ({ opener }) => opener === "\n" || opener === "\r";
+  let at = i;
+  if (lineEnd(segments[at])) {
+    while (at > 0 && lineEnd(segments[at]) && empty(segments[at - 1])) at -= 1;
+    if (!["&", "|"].includes(segments[at].opener)) return "start";
+  }
+  const { opener, redirect, at: from } = segments[at];
+  const before = segments[at - 1];
+  const after = (c) => before !== undefined && empty(before) && before.opener === c && before.at + 1 === from;
+  if (redirect) return "redirect";
+  if (opener === null || opener === ";") return "start";
+  if (opener === "&") {
+    if (after("&")) return "and";
+    return after("|") ? "pipe" : "apart";
+  }
+  if (opener === "|") return after("|") ? "or" : "pipe";
+  return "group";
+}
+
+/**
+ * Whether a command ends with `segments[i]` and hands nothing on: nothing comes after it, or a `;`, a line
+ * end, `&&` or `||`.
+ */
+function ends(segments, i) {
+  const next = segments[i + 1];
+  if (next === undefined || next.opener === null || ";\n\r".includes(next.opener)) return true;
+  const after = segments[i + 2];
+  return "&|".includes(next.opener) && next.args.length === 0
+    && after?.opener === next.opener && after.at === next.at + 1;
+}
+
+/**
+ * Whether the `&` that opens `segments[i]` puts the list before it in a shell of its own: not one of an
+ * `&&`, a `|&` or a redirection (`&>x`), nor PowerShell's call operator, which has nothing or a `=` before
+ * it.
+ */
+function inBackground(segments, i) {
+  const { args, opener, at } = segments[i];
+  const before = segments[i - 1];
+  if (opener !== "&" || before === undefined || joint(segments, i) !== "apart") return false;
+  const next = segments[i + 1];
+  if (args.length === 0 && next && "&>".includes(next.opener) && next.at === at + 1) return false;
+  const last = before.args.at(-1);
+  return last ? !last.text.endsWith("=") : [")", "}"].includes(before.opener);
+}
+
+/**
+ * Where the shell command `text` has the first thing that `split` may read otherwise than the shell: a
+ * comment, a here-document, PowerShell's `--%` or a curly quote. Its end if it has none.
+ */
+function readUpTo(text) {
+  const unread = ["#", "<<", "--%"].map((it) => text.indexOf(it));
+  return Math.min(text.length, ...[...unread, text.search(CURLY_QUOTES)].filter((at) => at !== -1));
+}
+
+/**
+ * The commands of the shell command `text` that surely run, one after the other, or with all that comes
+ * before them in a list of `&&` (`x && cd y`): those in no group or block, that no `||` before them may
+ * skip and nothing after them puts in a shell of their own (`cd x | y`, `cd x &`, `cd x && y &`). Up to the
+ * first thing that this may read otherwise than the shell. Each with its `words` without their quotes and
+ * where it ends. `kept`: whether nothing before it may rename, remove or replace a folder, which
+ * `keeps(name, args)` says of a command. `skippable`: whether a command after it may run although it didn't
+ * (`x && cd y; z`).
  */
 export function plainCommands(text, ps, keeps) {
-  const unread = ["#", "<<", "--%"].map((it) => text.indexOf(it));
-  unread.push(text.search(CURLY_QUOTES));
-  const limit = Math.min(text.length, ...unread.filter((at) => at !== -1));
+  const limit = readUpTo(text);
   const segments = split(text, ps);
   const found = [];
   let depth = 0;
   let kept = true;
-  for (let i = 0; i < segments.length; i += 1) {
-    const segment = segments[i];
-    if (segment.opener === "(" || segment.opener === "{") depth += 1;
-    else if (segment.opener === ")" || segment.opener === "}") depth -= 1;
+  // Whether only `&&` and pipes joined the commands of this list so far, and the first of `found` in it.
+  let joined = true;
+  let list = 0;
+  const endList = () => {
+    // What starts a list surely runs.
+    for (const command of found.slice(list)) command.skippable = command.chained;
+  };
+  for (const [i, segment] of segments.entries()) {
+    if ("({".includes(segment.opener ?? " ")) depth += 1;
+    else if (")}".includes(segment.opener ?? " ")) depth -= 1;
+    if (inBackground(segments, i)) found.length = list;
+    const last = segment.args.at(-1);
+    if (!last) {
+      // A `;` or a line end before a comment or the command's end.
+      if ("(){}".includes(segment.opener ?? " ")) joined = false;
+      continue;
+    }
+    const join = joint(segments, i);
+    const goesOn = ["and", "pipe", "redirect"].includes(join);
+    if (!goesOn) {
+      endList();
+      list = found.length;
+    }
+    joined = join === "start" || (joined && goesOn);
+    if (last.span.end > limit || segment.args.some((arg) => arg.unsure)) {
+      endList();
+      break;
+    }
+    const chained = joined && join === "and";
+    if (depth === 0 && (join === "start" || chained) && ends(segments, i) && !segment.opaque) {
+      const words = segment.args.map((arg) => arg.text);
+      found.push({ words, end: last.span.end, kept, chained, skippable: false });
+    }
+    kept &&= keepsFolders(segment, text, ps, keeps);
+  }
+  return found;
+}
+
+// What may make `echo` another command.
+const DEFINES = /\b(?:alias|function|eval|source|enable)\b|\(\s*\)|(?:^|[;\n&|({])\s*\.\s/;
+
+/**
+ * Where the POSIX shell command `text` has the arguments that a command at its top only prints, and that no
+ * other command is handed: `echo '///'`, but not `echo '///' | xargs ls`, `x=$(echo '///')` or
+ * `printf -v x '///'`. Nor what it writes in a file that a command after it may read, or where `echo` may be a
+ * command of its own. `prints(name)`: whether a command prints its arguments.
+ */
+export function printed(text, prints) {
+  const limit = readUpTo(text);
+  if (DEFINES.test(text.slice(0, limit))) return [];
+  const segments = split(text, false);
+  const found = [];
+  let depth = 0;
+  for (const [i, segment] of segments.entries()) {
+    if ("({".includes(segment.opener ?? " ")) depth += 1;
+    else if (")}".includes(segment.opener ?? " ")) depth -= 1;
+    const [, ...args] = segment.args;
     const last = segment.args.at(-1);
     if (!last) continue;
     if (last.span.end > limit || segment.args.some((arg) => arg.unsure)) break;
-    const next = segments[i + 1];
-    // `&&` and `||` go on in this shell; a single `&` or `|` may not.
-    const doubled = next?.args.length === 0 && segments[i + 2]?.opener === next.opener;
-    const line = (opener) => opener === null || opener === undefined || ";\n\r".includes(opener);
-    const ends = line(next?.opener) || ("&|".includes(next.opener) && doubled);
-    if (depth === 0 && line(segment.opener) && ends && !segment.opaque) {
-      found.push({ words: segment.args.map((arg) => arg.text), end: last.span.end, kept });
+    const name = invoked(segment, text);
+    if (name === null || !prints(name)) continue;
+    // Where its output goes is past its redirections: `echo x 2>/dev/null | y`.
+    let end = i;
+    while (segments[end + 1]?.redirect) end += 1;
+    const file = ({ args: [to] }) => to !== undefined && !to.text.startsWith("/dev/") && !/^[0-9]+$/.test(to.text);
+    const readLater = segments.slice(i + 1, end + 1).some(file)
+      && segments.slice(end + 1).some((it) => it.args.length > 0);
+    const sets = name === "printf" && args[0]?.text.startsWith("-");
+    const starts = ["start", "and", "or"].includes(joint(segments, i));
+    const handsOn = sets || readLater || !ends(segments, end);
+    if (depth === 0 && starts && !segment.opaque && !handsOn) {
+      found.push(...args.map((arg) => arg.span));
     }
-    kept &&= keepsFolders(segment, text, ps, keeps);
   }
   return found;
 }
@@ -414,10 +535,15 @@ function split(text, ps) {
   }
   for (const each of segments.flatMap((segment) => segment.args)) {
     const raw = text.slice(each.span.start, each.span.end);
-    each.moves ||= ps && each.text === "";
-    each.unsure ||= /[`\n\r]/.test(raw)
+    // Windows PowerShell puts a quote after an argument with a blank in it, which a backslash escapes.
+    const escapesEnd = each.text.endsWith("\\") && /\p{White_Space}/u.test(each.text);
+    each.moves ||= ps && (each.text === "" || escapesEnd);
+    // To PowerShell itself a backslash before a quote is one like any other: `'\\'`, or `"\\"` alone.
+    const escaped = ps ? raw.includes('\\"') && !/^"[^"]*"$/.test(raw) : /\\['"]/.test(raw);
+    each.unsure ||= escaped
+      || /[`\n\r]/.test(raw)
       || CURLY_QUOTES.test(raw)
-      || ['\\"', "\\'", "$(", "${", '""'].some((s) => raw.includes(s))
+      || ["$(", "${", '""'].some((s) => raw.includes(s))
       || each.text.includes('"');
   }
   return segments;
