@@ -2131,11 +2131,14 @@ delays the step.
   and classic branch protection, on github.com and GitHub Enterprise, and required reviewers on
   Azure Repos. When the policy can't be read, GitHub's `reviewDecision: REVIEW_REQUIRED`
   decides. When the policy asks for nobody else, nothing is sent.
-- **Only that approval is missing.** The pull request isn't a draft, no required check failed or
-  is still running, no review comment is unresolved, no fix round is running, and the peers that
-  approve have had their turn (`approvers=`, see *Peers that approve* above).
+- **Only that approval is missing.** The pull request isn't a draft, no required check failed,
+  is still running or never started, no review comment is unresolved, no fix round is running,
+  and the peers that approve have had their turn (`approvers=`, see *Peers that approve* above).
   On GitHub, each deployment the base branch's rules require succeeded on its head: while one
-  didn't, or it can't be read, the card says so.
+  didn't, or it can't be read, the card says so. Only rulesets tell which deployments are
+  required: when classic branch protection requires one, or the rules can't be read, none counts
+  as required. Nor does Proofkin look here whether the commits are signed as the rules require.
+  A message can then go out while that is missing too; the approval it asks for is still needed.
   With `approvers=none` nothing is sent.
 - **Only where you turned it on, and only for a pull request a `pr` step follows.** One that
   Proofkin didn't open isn't told about.

@@ -3377,8 +3377,9 @@ impl Inner {
             // approve for the boss had their turn on this head.
             let their_turn =
                 approvals_watch.people_now(&tip.commit, crate::check_history::now_ms());
-            let look = Look {
+            let mut look = Look {
                 now: &now,
+                every_check: None,
                 waiting: &waiting,
                 merge_wait: merge_wait.as_deref(),
                 approvals: approvals.as_ref(),
@@ -3402,6 +3403,18 @@ impl Inner {
                     has_ci = Some((tip.commit.clone(), has));
                 }
                 let workflows = has_ci.as_ref().filter(|(at, _)| *at == tip.commit);
+                if look.needs_every_check() {
+                    let read = pulls.every_check(&share.name, opened.number, &tip.commit);
+                    match read.await {
+                        Ok(checks) => look.every_check = Some(checks),
+                        Err(error) => {
+                            *asks.approval.lock().unwrap() = ApprovalReport {
+                                unread: Some(crate::pulls::approvals::said(&error)),
+                                ..ApprovalReport::default()
+                            };
+                        }
+                    }
+                }
                 if let Some(checks_required) = look.checks_met(workflows.map(|(_, has)| *has)) {
                     let described = now.description.as_ref().map(|d| d.text.clone());
                     let about = ApprovalNeeded {

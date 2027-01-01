@@ -2190,6 +2190,17 @@ pub trait PullRequests: Send + Sync {
         Ok(approval_need::ApprovalFacts::default())
     }
 
+    /// Every check of pull request `number`'s head `head` by name, for one whose
+    /// [`Status::head_checks`] doesn't list them all (#4783).
+    async fn every_check(
+        &self,
+        _share: &str,
+        _number: u64,
+        _head: &str,
+    ) -> Result<Vec<merge_rules::HeadCheck>> {
+        bail!("this agent doesn't list all checks of a pull request's head")
+    }
+
     /// Which of `environments`, that the base branch requires a deployment to, commit `head` of
     /// folder `share`'s repository wasn't deployed to successfully, in words (#4783); none when
     /// it was to each.
@@ -3260,6 +3271,16 @@ impl PullRequests for ProfilePulls {
         let (repo, creds) = self.linked(share).await?;
         let api = crate::tracker::GhApi::new(creds);
         approval_need::read_facts(&api, &repo.slug, number, owners_on).await
+    }
+
+    async fn every_check(
+        &self,
+        share: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Vec<merge_rules::HeadCheck>> {
+        let (repo, creds) = self.linked(share).await?;
+        creds.every_check(&repo.slug, number, head).await
     }
 
     /// On Azure Repos, none: a branch policy that needs one is unmet by itself.

@@ -680,23 +680,38 @@ async fn a_work_iq_that_hangs_at_its_start_got_no_message_and_is_tried_again() {
     assert_eq!(boss.posts().len(), 1);
 }
 
-/// What the owner sets while Work IQ is still starting holds: messages turned off, or another
-/// channel, stop the one on its way. The other channel gets it an hour later.
+/// What the owner sets while Work IQ is still starting holds: messages turned off, another
+/// channel, or the mention of the whole channel turned off or on, stop the one on its way. It
+/// goes an hour later as set then, unless messages are off.
 #[tokio::test]
 async fn a_setting_changed_while_work_iq_starts_stops_the_message_on_its_way() {
     let releases = json!({
         "team": "Payments", "team_id": "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f",
         "channel": "Releases", "channel_id": "19:releases0a1b2c@thread.tacv2",
     });
-    for (change, said, later) in [
-        (json!({ "on": false }), "messages are off", None),
+    let general = "19:paygeneral@thread.tacv2";
+    for (before, change, said, later) in [
+        (json!({}), json!({ "on": false }), "messages are off", None),
         (
+            json!({}),
             json!({ "channel": releases }),
             "the channel was changed to Payments/Releases",
-            Some("19:releases0a1b2c@thread.tacv2"),
+            Some(("19:releases0a1b2c@thread.tacv2", false)),
+        ),
+        (
+            json!({ "mention_channel": true }),
+            json!({ "mention_channel": false }),
+            "mentioning the whole channel was turned off",
+            Some((general, false)),
+        ),
+        (
+            json!({}),
+            json!({ "mention_channel": true }),
+            "mentioning the whole channel was turned on",
+            Some((general, true)),
         ),
     ] {
-        let boss = Boss::on(&json!({}));
+        let boss = Boss::on(&before);
         boss.mark("hang-start");
         let mut news = ApprovalNews::default();
         boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
@@ -711,11 +726,13 @@ async fn a_setting_changed_while_work_iq_starts_stops_the_message_on_its_way() {
         boss.wait(60);
         tokio::time::sleep(PACE * 10).await;
         boss.wait(5);
-        if let Some(id) = later {
+        if let Some((id, mentions)) = later {
             boss.shows(1, "sent").await;
             let posts = boss.posts();
             assert_eq!(posts.len(), 1, "{posts:?}");
             assert!(posts[0]["parentUrl"].as_str().unwrap().contains(id));
+            let mentioned = posts[0]["jsonBody"]["mentions"].is_array();
+            assert_eq!(mentioned, mentions, "{said}: {}", posts[0]);
         } else {
             tokio::time::sleep(PACE * 10).await;
             assert!(boss.posts().is_empty(), "{:?}", boss.posts());

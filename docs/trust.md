@@ -1067,8 +1067,9 @@ happens on the pull request's host, and nothing here changes who may approve.
   [channel check](work-iq.md#checking-a-teams-channel) posts there. A message that certainly
   wasn't posted is tried again an hour later: Work IQ couldn't be reached or didn't start in 2
   minutes, had too many requests, or needs a new sign-in, consent or billing, or the profile's
-  budget is used up. The settings are read again just before the post, so turning messages off
-  or changing the channel stops a message that is still on its way.
+  budget is used up. The settings are read again just before the post, so turning messages off,
+  changing the channel, or turning the mention of the whole channel on or off stops a message
+  that is still on its way.
   A new head sends a new message only once its checks pass, and at most every 4 hours for a pull
   request. A message that fails never fails or delays the step.
 - **What is kept of each message.** The pull requests, the people it named, the time and the

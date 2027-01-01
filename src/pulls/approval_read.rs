@@ -154,6 +154,11 @@ async fn on_github(creds: &GithubCredentials, slug: &str, told: Told<'_>) -> Res
         let otherwise = format!("GitHub has no pull request #{number}");
         bail!("{}", approvals::first_error(&reply, &otherwise));
     };
+    let mut pr = pr.clone();
+    if state == "OPEN" {
+        creds.read_whole_rollup(slug, number, &mut pr).await?;
+    }
+    let pr = &pr;
     let checks = &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
     let runs = checks["contexts"]["nodes"].as_array();
     let jobs = match runs.filter(|runs| runs.iter().any(crate::github::jobs::cancelled_run)) {
@@ -207,6 +212,7 @@ async fn on_github(creds: &GithubCredentials, slug: &str, told: Told<'_>) -> Res
     }
     let look = Look {
         now: &now,
+        every_check: None,
         waiting: &waiting,
         merge_wait: merge_wait.as_deref(),
         approvals: Some(&approvals),
@@ -263,6 +269,7 @@ pub(crate) async fn on_azure(azure: &AzureRepos, told: Told<'_>) -> Result<Seen>
     }
     let look = Look {
         now: &now,
+        every_check: None,
         waiting: &waiting,
         merge_wait: merge_wait.as_deref(),
         approvals: None,

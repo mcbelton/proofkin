@@ -330,6 +330,11 @@ pub struct AskedFor {
 }
 
 impl Rendered {
+    /// Whether it mentions the channel as a whole, which notifies everyone in it.
+    pub fn mentions_channel(&self) -> bool {
+        (self.mentions.iter()).any(|mention| mention["mentioned"]["conversation"].is_object())
+    }
+
     /// The body of the `create_entity` call that would post it in a channel.
     pub fn teams_body(&self) -> Value {
         let mut body = json!({ "body": { "contentType": "html", "content": self.html } });

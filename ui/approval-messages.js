@@ -237,8 +237,9 @@ async function approvalAgreed(ask, send, shows) {
 /// The running pull request steps whose cards were drawn, by task. Each has its pull request
 /// (`repo` as HOST/SLUG, `number`), what the agent said last of its message (`card`), why it
 /// couldn't be read (`error`), why Not this one failed (`problem`, { text, unsure }) and whether
-/// it runs (`going`), and `node`, the element of its card that says so: it changes in place, as
-/// Tasks keeps the card of a step that didn't change.
+/// it runs (`going`), whether its step reports that it waits for an approval or can't tell
+/// (`waits`), and `node`, the element of its card that says so: it changes in place, as Tasks
+/// keeps the card of a step that didn't change.
 function approvalCards() {
   approvalCards.state ??= new Map();
   return approvalCards.state;
@@ -275,17 +276,18 @@ function approvalCardNode(t) {
   if (!entry) {
     entry = {
       ...pull, id: t.id, card: null, error: null, problem: null, going: false, node: null,
-      reports: null, expects: false, tries: 0, asks: 0, reading: false, again: false, timer: null,
+      waits: false, reports: null, expects: false, tries: 0, asks: 0, reading: false, again: false, timer: null,
     };
     cards.set(t.id, entry);
   }
+  const approval = t.progress?.approval;
+  entry.waits = Boolean(approval?.needed || approval?.unread);
   entry.node = el("div", { class: "approval-card" });
   drawApprovalCard(entry);
-  const approval = t.progress?.approval;
   const reports = JSON.stringify([approval ?? null, t.progress?.approvals?.ready ?? null]);
   if (entry.reports !== reports) {
     // The boss acts on a report a moment after the page has it: with one, `none` is read again.
-    Object.assign(entry, { reports, expects: !approval || Boolean(approval.needed || approval.unread), tries: 0 });
+    Object.assign(entry, { reports, expects: !approval || entry.waits, tries: 0 });
     approvalCardRead(entry);
   }
   return entry.node;
@@ -403,7 +405,7 @@ function drawApprovalCard(entry) {
   }
   if (problem) nodes.push(el("p", { class: "form-error", role: "alert", text: problem.text }));
   // Until something was read, only a step that waits for an approval says that it couldn't be.
-  if (error && (nodes.length || (!card && entry.expects))) {
+  if (error && (nodes.length || (!card && entry.waits))) {
     nodes.push(el("p", { class: "form-error approval-line", role: "alert" },
       el("span", { text: `Couldn't read what became of the message for its approval: ${error}` }),
       el("button", {

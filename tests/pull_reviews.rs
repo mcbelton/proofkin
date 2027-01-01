@@ -915,6 +915,15 @@ impl PullRequests for FastPulls {
         self.0.approval_facts(share, number, owners_on).await
     }
 
+    async fn every_check(
+        &self,
+        share: &str,
+        number: u64,
+        head: &str,
+    ) -> Result<Vec<proofkin::pulls::merge_rules::HeadCheck>> {
+        self.0.every_check(share, number, head).await
+    }
+
     async fn deployment_missing(
         &self,
         share: &str,
@@ -11160,6 +11169,75 @@ fn a_pull_request_step_reports_when_only_a_code_owners_approval_is_missing() {
     );
 }
 
+/// The rule that the check `e2e` must pass on a pull request's head.
+fn needs_e2e() -> Value {
+    json!({"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "e2e"}]}})
+}
+
+/// Check runs called `names` that passed.
+fn passed_checks(names: &[&str]) -> Value {
+    let passed = |name: &&str| {
+        json!({"name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+            "isRequired": *name == "e2e"})
+    };
+    names.iter().map(passed).collect()
+}
+
+/// #4783: GitHub lists only the first of a head's many checks, and counts them as passed while
+/// a required one never started. The step reads them all before it says that only the approval
+/// is missing.
+#[test]
+fn a_step_reads_all_of_many_checks_before_it_says_only_the_approval_is_missing() {
+    with_fake_gh(
+        "a_step_reads_all_of_many_checks_before_it_says_only_the_approval_is_missing",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, vec![]).await;
+            *f.approvals.policy.lock().unwrap() = Some(Policy {
+                required: 1,
+                code_owners: true,
+                owned: vec![OwnedPaths {
+                    pattern: "src/".into(),
+                    owners: vec![Owner {
+                        reviewer: ApprovalReviewer::User("alice".into()),
+                        members: None,
+                    }],
+                }],
+                ..Policy::default()
+            });
+            *f.approvals.reviews.lock().unwrap() = PullReviews {
+                decision: Some("REVIEW_REQUIRED".into()),
+                author: Some("worker".into()),
+                viewer: Some("worker".into()),
+                ..PullReviews::default()
+            };
+            f.state["mergeStateStatus"] = json!("BLOCKED");
+            f.state["rules"] = json!([needs_e2e()]);
+            f.state["checkHead"] = json!(f.head());
+            f.state["checksPage"] = json!(2);
+            f.state["checks"] = passed_checks(&["lint", "unit", "docs"]);
+            let run = f.start();
+            let needed = |p: &Progress| p.approval.as_ref().and_then(|a| a.needed.clone());
+            // Two looks, of two pages each.
+            wait_for("the step to read the other checks", || {
+                f.calls("PullRequestRollupPage").len() >= 4
+            })
+            .await;
+            f.wait_polls(2).await;
+            let seen = f.seen.lock().unwrap().clone();
+            assert!(seen.iter().all(|p| needed(p).is_none()), "{seen:?}");
+
+            f.state["checks"] = passed_checks(&["lint", "unit", "docs", "e2e"]);
+            f.save();
+            let latest = || f.seen.lock().unwrap().last().and_then(needed);
+            wait_for("the report once it passed", || latest().is_some()).await;
+            assert!(latest().unwrap().checks_required);
+            f.finish(run, false).await;
+            f.shutdown().await;
+        },
+    );
+}
+
 /// A clock that runs ahead by the minutes it was told, for the messages to code owners.
 #[derive(Default)]
 struct AheadClock(AtomicU64);
@@ -11491,6 +11569,34 @@ fn a_boss_asks_for_no_approval_while_a_required_deployment_is_missing() {
             assert!(boss.posts().is_empty());
 
             boss.fixture.state["deployments"] = json!(["staging"]);
+            boss.fixture.save();
+            boss.collected();
+            boss.shows("sent").await;
+            assert_eq!(boss.posts().len(), 1);
+            boss.merges().await;
+        },
+    );
+}
+
+/// #4783: the boss, too, reads all of a head's many checks before it asks: a required one that
+/// never started isn't among them, and its worker may not know yet that it is required.
+#[test]
+fn a_boss_asks_for_no_approval_while_one_of_many_checks_is_missing() {
+    with_fake_gh(
+        "a_boss_asks_for_no_approval_while_one_of_many_checks_is_missing",
+        async |gh| {
+            let mut boss = AsksInTeams::start(gh).await;
+            boss.shows("waiting").await;
+            let rules = boss.fixture.state["rules"].as_array_mut().unwrap();
+            rules.push(needs_e2e());
+            boss.fixture.state["checksPage"] = json!(2);
+            boss.fixture.state["bossChecks"] = passed_checks(&["lint", "unit", "docs"]);
+            boss.fixture.save();
+            boss.collected();
+            boss.stops("not all its required checks passed").await;
+            assert!(boss.posts().is_empty());
+
+            boss.fixture.state["bossChecks"] = passed_checks(&["lint", "unit", "docs", "e2e"]);
             boss.fixture.save();
             boss.collected();
             boss.shows("sent").await;

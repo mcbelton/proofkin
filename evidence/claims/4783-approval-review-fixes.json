@@ -3,7 +3,7 @@
     {
       "id": "approval-messages-nothing-posted-is-tried-again",
       "area": "integrations",
-      "claim": "A Work IQ that starts and then doesn't answer within 2 minutes got no message to code owners: the card says that it can't be reached, and the message is tried again an hour later. Messages turned off, or another channel chosen, while Work IQ starts stop the message on its way, and the other channel gets it an hour later. Tested with the Work IQ fakes.",
+      "claim": "A Work IQ that starts and then doesn't answer within 2 minutes got no message to code owners: the card says that it can't be reached, and the message is tried again an hour later. Messages turned off, another channel chosen, or the mention of the whole channel turned off or on, while Work IQ starts stop the message on its way; unless messages are off, it goes an hour later as set then. Tested with the Work IQ fakes.",
       "tests": [
         "lib::plan::pull_requests::approval_tests::a_work_iq_that_hangs_at_its_start_got_no_message_and_is_tried_again",
         "lib::plan::pull_requests::approval_tests::a_setting_changed_while_work_iq_starts_stops_the_message_on_its_way"
@@ -57,11 +57,21 @@
     {
       "id": "approval-messages-a-missing-deployment-is-said",
       "area": "integrations",
-      "claim": "While a deployment that the base branch's rules require has no success on the pull request's head, or GitHub doesn't list the head's deployments, neither the pull request step nor the boss takes the approval for all that is missing: no message asks code owners for it, and the card names the environment. It is asked for once the head is deployed. Tested with a fake GitHub.",
+      "claim": "While a deployment that the base branch's rules require has no success on the pull request's head, or GitHub doesn't list the head's deployments, neither the pull request step nor the boss takes the approval for all that is missing: no message asks code owners for it, and the card names the environment. It is asked for once the head is deployed. Of a deployment's statuses from the same second, the one GitHub lists first counts. Tested with a fake GitHub.",
       "tests": [
         "lib::pulls::approval_need::a_required_deployment_is_missing_until_its_newest_one_succeeded",
         "pull_reviews::a_pull_request_step_reports_when_only_a_code_owners_approval_is_missing",
         "pull_reviews::a_boss_asks_for_no_approval_while_a_required_deployment_is_missing"
+      ]
+    },
+    {
+      "id": "approval-messages-read-all-of-many-checks",
+      "area": "integrations",
+      "claim": "On a head with more checks than GitHub lists at once, the pull request step and the boss each read them all before they take the approval for all that is missing: while a required check never started, no message asks code owners for it, though GitHub counts the head's checks as passed. It is asked for once that check passed. Tested with a fake GitHub.",
+      "tests": [
+        "lib::pulls::approval_need::a_required_check_counts_as_passed_only_once_every_check_is_listed",
+        "pull_reviews::a_step_reads_all_of_many_checks_before_it_says_only_the_approval_is_missing",
+        "pull_reviews::a_boss_asks_for_no_approval_while_one_of_many_checks_is_missing"
       ]
     },
     {

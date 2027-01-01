@@ -1053,6 +1053,19 @@ async function cardCases() {
   await pause();
   assert.deepEqual(requests, []);
   assert.equal(timers.size, 0);
+
+  // A first read that fails is said only once the step reports that it waits for an approval,
+  // or can't tell, also when it fails the same way again.
+  answers.set(READ, refuse("no such route"));
+  for (const approval of [needed, { unread: "its policy can't be read" }]) {
+    requests.length = 0;
+    await draw(step({}, { approval: undefined }));
+    assert.equal(sent(READ).length, 1);
+    assert.equal(page.querySelector(".approval-card").hidden, true);
+    assert.equal(page.querySelector(".approval-card button"), null);
+    await draw(step({}, { approval }));
+    assert.match(words(alert()), /: no such route Try again$/);
+  }
 }
 
 const CASES = {

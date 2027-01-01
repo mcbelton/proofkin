@@ -1148,6 +1148,12 @@ const page = (nodes, size = 2, after = variables.after) => {
     hasNextPage: end < nodes.length, endCursor: end < nodes.length ? String(end) : null,
   } };
 };
+// A page of a head's checks as its rollup lists them: 100, or `state.checksPage` (#4783).
+const rollupPage = (checks, after) => page(checks.map((check) =>
+  check.context === undefined
+    ? { name: check.name, status: check.status, conclusion: check.conclusion,
+      completedAt: check.completedAt, detailsUrl: check.detailsUrl, checkSuite: check.checkSuite }
+    : { context: check.context, state: check.state }), state.checksPage ?? 100, after);
 // Read each loose ref afresh, without starting Git on every poll. Git handles packed refs.
 function branchTip(branch) {
   const ref = path.join(state.origin, "refs", "heads", branch);
@@ -1311,11 +1317,7 @@ switch (op) {
     const rollup = (state.checkHead === current ? state.ciRollup : state.draftChecks)
       ?? (state.honorProofkinStatus ? proofkin?.state : undefined)
       ?? (givenChecks(current) ? undefined : ciState(current)) ?? (checks.length ? "SUCCESS" : undefined);
-    const contexts = { pageInfo: { hasNextPage: false }, nodes: checks.map((check) =>
-      check.context === undefined
-        ? { name: check.name, status: check.status, conclusion: check.conclusion,
-          completedAt: check.completedAt, detailsUrl: check.detailsUrl, checkSuite: check.checkSuite }
-        : { context: check.context, state: check.state }) };
+    const contexts = rollupPage(checks, null);
     const mergeState = state.honorProofkinStatus && state.mergeStateStatus === "CLEAN" && proofkin?.state === "FAILURE"
       ? "UNSTABLE" : state.mergeStateStatus;
     const oid = (boss && state.bossHead) || current;
@@ -1352,6 +1354,16 @@ switch (op) {
         state.headMovesAfterRead.to, oid]);
       record({ op: "HeadMovedAfterRead", variables: state.headMovesAfterRead });
     }
+    break;
+  }
+  // All checks of #7's head, page by page, when its state lists only the first (#4783).
+  case "PullRequestRollupPage": {
+    assert.ok(query.includes("contexts(first: 100, after: $after)"));
+    assert.equal(variables.number, 7);
+    const current = visibleHead();
+    const oid = (boss && state.bossHead) || current;
+    data({ repository: { pullRequest: { headRefOid: oid, commits: { nodes: [{ commit: { oid,
+      statusCheckRollup: { contexts: rollupPage(checksFor(current), variables.after) } } }] } } } });
     break;
   }
   // The commit a pull request the boss merged left main at (#3115).

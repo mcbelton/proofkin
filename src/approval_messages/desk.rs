@@ -556,12 +556,24 @@ impl Sender for Desk {
         let still = || {
             let now = (self.setup())
                 .map_err(|error| said_of(&error))
-                .and_then(|setup| setup.channel(repo));
+                .and_then(|setup| {
+                    let channel = setup.channel(repo)?;
+                    Ok((channel, setup.of(repo).0.mention_channel()))
+                });
             let (why, fix) = match now {
-                Ok(now) if (&now.team_id, &now.channel_id) == (&to.team_id, &to.channel_id) => {
-                    return Ok(());
+                Ok((now, mentions))
+                    if (&now.team_id, &now.channel_id) == (&to.team_id, &to.channel_id) =>
+                {
+                    if mentions == message.mentions_channel() {
+                        return Ok(());
+                    }
+                    let turned = if mentions { "on" } else { "off" };
+                    (
+                        format!("mentioning the whole channel was turned {turned} before the post"),
+                        "wait for the next try, which goes by the setting then",
+                    )
                 }
-                Ok(now) => (
+                Ok((now, _)) => (
                     format!(
                         "the channel was changed to {} before the post",
                         now.describe()

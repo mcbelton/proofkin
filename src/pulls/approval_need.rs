@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::Status;
 use super::approvals::{Approvals, Hub, Owner, Policy, PullReviews, Reviewer};
-use super::merge_rules::MergeRules;
+use super::merge_rules::{HeadCheck, MergeRules};
 use crate::approval_messages::message;
 use crate::protocol::Waiting;
 
@@ -38,8 +38,8 @@ pub struct ApprovalReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needed: Option<ApprovalNeeded>,
     /// Only an approval is missing, but what a message about it says couldn't be read, or
-    /// whether a deployment is missing too, or one is, and why: the step reads it again on its
-    /// next look. Or the boss watches the pull request alone, and doesn't look what it waits
+    /// whether a check or a deployment is missing too, or a deployment is, and why: the step
+    /// reads it again on its next look. Or the boss watches the pull request alone, and doesn't look what it waits
     /// for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<String>,
@@ -418,30 +418,40 @@ impl ReadFacts {
 }
 
 /// Whether the base branch requires checks, once each it requires has passed on the head; none
-/// while one hasn't. When its rules (`rules`) can't be read, all of the head's checks count,
-/// and without any the repository must have no CI workflow (`workflows`).
-fn checks_met(now: &Status, rules: Option<&MergeRules>, workflows: Option<bool>) -> Option<bool> {
+/// while one hasn't, or while not all of the head's checks (`head`) are listed: one that never
+/// started is missing from them, and GitHub counts the others as passed. When its rules
+/// (`rules`) can't be read, all of the head's checks count, and without any the repository must
+/// have no CI workflow (`workflows`).
+fn checks_met(
+    now: &Status,
+    head: Option<&[HeadCheck]>,
+    rules: Option<&MergeRules>,
+    workflows: Option<bool>,
+) -> Option<bool> {
     // Azure Repos: a blocking build that hasn't passed is an unmet policy, a wait of its own.
     if now.approval.is_some() {
-        let ran = now.head_checks.as_ref().is_some_and(|c| !c.is_empty());
+        let ran = head.is_some_and(|checks| !checks.is_empty());
         return Some(ran || rules.is_some_and(|rules| !rules.rules.checks.is_empty()));
     }
-    let readable = rules.filter(|rules| {
-        rules.rules.rules_error.is_none() && rules.rules.protection_error.is_none()
-    });
-    match readable {
-        Some(rules) if (rules.rules.checks.iter()).all(|c| c.name == super::STATUS_CONTEXT) => {
-            Some(false)
-        }
+    match rules.filter(|rules| readable(rules)) {
+        Some(rules) if !requires_checks(rules) => Some(false),
         Some(rules) => {
-            let passed = now.ci_started && !now.checks_pending_or_failed;
-            let listed = now.head_checks.is_some() || passed;
-            let unmet = rules.checks_unmet(now.head_checks.as_deref());
-            (listed && unmet.iter().all(|rule| own_check(&rule.text))).then_some(true)
+            let unmet = rules.checks_unmet(Some(head?));
+            (unmet.iter().all(|rule| own_check(&rule.text))).then_some(true)
         }
         None if now.ci_started => (!now.checks_pending_or_failed).then_some(true),
         None => (workflows == Some(false)).then_some(false),
     }
+}
+
+/// Whether all the rules that can require a check were read.
+fn readable(rules: &MergeRules) -> bool {
+    rules.rules.rules_error.is_none() && rules.rules.protection_error.is_none()
+}
+
+/// Whether `rules` require a check other than the step's own `proofkin` status.
+fn requires_checks(rules: &MergeRules) -> bool {
+    (rules.rules.checks.iter()).any(|check| check.name != super::STATUS_CONTEXT)
 }
 
 /// Whether an unmet required check (a status check on Azure Repos) is the step's own `proofkin`
@@ -455,6 +465,9 @@ fn own_check(text: &str) -> bool {
 /// What a pull request step's look found, apart from the approval.
 pub(crate) struct Look<'a> {
     pub now: &'a Status,
+    /// Every check of the head, read when `now` doesn't list them all (see
+    /// [`Look::needs_every_check`]).
+    pub every_check: Option<Vec<HeadCheck>>,
     /// What the step waits for, its approvals among it.
     pub waiting: &'a [(String, Waiting)],
     pub merge_wait: Option<&'a str>,
@@ -483,6 +496,17 @@ impl Look<'_> {
             && self.waiting.iter().all(|(why, _)| approval(why))
     }
 
+    /// Whether the base branch requires checks, and the head's aren't all listed.
+    pub(crate) fn needs_every_check(&self) -> bool {
+        self.now.approval.is_none()
+            && self.head_checks().is_none()
+            && (self.rules).is_some_and(|rules| readable(rules) && requires_checks(rules))
+    }
+
+    fn head_checks(&self) -> Option<&[HeadCheck]> {
+        (self.now.head_checks.as_deref()).or(self.every_check.as_deref())
+    }
+
     /// Whether only the repository's workflows can say that no check is required.
     pub(crate) fn needs_workflows(&self) -> bool {
         self.checks_met(None).is_none() && self.checks_met(Some(false)).is_some()
@@ -490,7 +514,7 @@ impl Look<'_> {
 
     /// See [`checks_met`].
     pub(crate) fn checks_met(&self, workflows: Option<bool>) -> Option<bool> {
-        checks_met(self.now, self.rules, workflows)
+        checks_met(self.now, self.head_checks(), self.rules, workflows)
     }
 }
 
@@ -563,14 +587,16 @@ pub(crate) async fn deployment_missing(
 }
 
 /// Whether `deployment` succeeded. GitHub makes one inactive once another commit is deployed to
-/// its environment, which doesn't undo its success.
+/// its environment, which doesn't undo its success. Of statuses from the same second, the one
+/// GitHub lists first is the newest.
 fn deployed(deployment: &Value) -> bool {
     let statuses = deployment["statuses"]["nodes"].as_array();
     statuses
         .into_iter()
         .flatten()
         .filter(|status| status["state"] != "INACTIVE")
-        .max_by_key(|status| (status["createdAt"].as_str(), status["state"] == "SUCCESS"))
+        .rev()
+        .max_by_key(|status| status["createdAt"].as_str())
         .is_some_and(|status| status["state"] == "SUCCESS")
 }
 
@@ -672,7 +698,7 @@ fn mostly(files: &[(String, u64)]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::protocol::Progress;
-    use crate::pulls::merge_rules::{CheckState, HeadCheck};
+    use crate::pulls::merge_rules::CheckState;
     use crate::repo_fit::{CheckSource, RequiredCheck};
 
     /// #4783: only the approval may be missing. A draft, an open review comment, CI that
@@ -712,6 +738,7 @@ mod tests {
         let unmet = [CheckState::Pending, CheckState::Failed].map(status);
         let look = |now, waiting| Look {
             now,
+            every_check: None,
             waiting,
             merge_wait: Some(crate::pulls::BLOCKED_WAIT),
             approvals: Some(&approvals),
@@ -751,9 +778,44 @@ mod tests {
         }
     }
 
-    /// #4783: a required deployment counts by its newest status, and a success that another
-    /// commit's deployment made inactive still does. What GitHub didn't list is an error, never
-    /// a success.
+    /// #4783: GitHub counts a head's checks as passed while a required one never started. When
+    /// it lists only some of them, that one counts as passed only once all are read.
+    #[test]
+    fn a_required_check_counts_as_passed_only_once_every_check_is_listed() {
+        let now = Status {
+            ci_started: true,
+            ..Status::default()
+        };
+        let mut rules = MergeRules::default();
+        rules.rules.checks = vec![RequiredCheck {
+            name: "e2e".into(),
+            source: CheckSource::AnySource,
+        }];
+        let met = |names: Option<&[&str]>| {
+            let passed = |name: &&str| HeadCheck {
+                name: (*name).to_owned(),
+                state: CheckState::Passed,
+            };
+            let look = Look {
+                now: &now,
+                every_check: names.map(|names| names.iter().map(passed).collect()),
+                waiting: &[],
+                merge_wait: None,
+                approvals: None,
+                rules: Some(&rules),
+                comments_resolved: true,
+                ci_stopped: false,
+            };
+            (look.needs_every_check(), look.checks_met(None))
+        };
+        assert_eq!(met(None), (true, None));
+        assert_eq!(met(Some(&["lint"])), (false, None));
+        assert_eq!(met(Some(&["lint", "e2e"])), (false, Some(true)));
+    }
+
+    /// #4783: a required deployment counts by its newest status, the first listed of those from
+    /// the same second, and a success that another commit's deployment made inactive still
+    /// does. What GitHub didn't list is an error, never a success.
     #[tokio::test]
     async fn a_required_deployment_is_missing_until_its_newest_one_succeeded() {
         use crate::tracker::Reply;
@@ -801,6 +863,18 @@ mod tests {
             let needs = "it still needs a successful deployment to `prod`";
             assert_eq!(said.as_deref(), (!met).then_some(needs), "{to}: {states:?}");
         }
+        for (newest_first, met) in [
+            (["FAILURE", "SUCCESS"], false),
+            (["SUCCESS", "PENDING"], true),
+        ] {
+            let statuses = newest_first
+                .map(|state| json!({ "state": state, "createdAt": "2026-07-01T10:00:00Z" }));
+            let deployment = json!({ "environment": "prod", "statuses": { "nodes": statuses } });
+            let data = json!({ "repository": { "object": {
+                "deployments": { "nodes": [deployment] } } } });
+            let said = missing(data).await.unwrap();
+            assert_eq!(said.is_none(), met, "{newest_first:?}");
+        }
         let unlisted = json!({ "repository": { "object": null } });
         assert!(missing(unlisted).await.is_err());
     }
@@ -809,8 +883,9 @@ mod tests {
     /// read, CI must have passed, or the repository have no CI at all.
     #[test]
     fn without_readable_rules_ci_must_have_passed_or_not_exist() {
-        let met =
-            |now: &Status, rules: Option<&MergeRules>, workflows| checks_met(now, rules, workflows);
+        let met = |now: &Status, rules: Option<&MergeRules>, workflows| {
+            checks_met(now, None, rules, workflows)
+        };
         let quiet = Status::default();
         let passed = Status {
             ci_started: true,
