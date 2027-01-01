@@ -1164,7 +1164,10 @@ mod tests {
             ),
         ] {
             let reason = judge(&request(&command, &own)).expect("refused");
-            assert!(reason.contains(named), "{command}: {reason}");
+            // A variable that may be empty leaves `/Temp`, which is there on some machines: the
+            // reason then names the path as the command does.
+            let says = reason.contains(named) || reason.contains(own[0]);
+            assert!(says, "{command}: {reason}");
         }
 
         // Another folder's prefix, or the prefix after something else: no exception.
@@ -1232,7 +1235,10 @@ mod tests {
             ),
         ] {
             let reason = judge(&request(&command, &own)).expect("refused");
-            assert!(reason.contains(named), "{command}: {reason}");
+            // A variable that may be empty leaves `/Temp`, which is there on some machines: the
+            // reason then names the path as the command does.
+            let says = reason.contains(named) || reason.contains(own[0]);
+            assert!(says, "{command}: {reason}");
         }
 
         // Another folder's prefix: no exception.
