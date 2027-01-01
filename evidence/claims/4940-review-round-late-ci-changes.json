@@ -1,0 +1,64 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-ROUND-LATE-LIMIT",
+      "area": "pull request steps",
+      "claim": "Issue #4940: When a writer's comment limits the CI fix before a review round pushes a model's work on failed tests too, the round discards that model's edits and runs it again for the comments alone.",
+      "tests": [
+        "pull_reviews::a_limit_posted_during_a_review_round_discards_its_edits_for_failed_tests",
+        "pull_reviews::a_limit_posted_before_a_delayed_push_discards_a_review_rounds_fix_of_failed_tests"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-FAILURES-BEFORE-PUSH",
+      "area": "pull request steps",
+      "claim": "Issue #4940: A review round reads CI's failed tests again right before its push, also of work whose push was delayed, and runs those that failed since its checks by name. One that fails is left to a CI fix, which comes before another review round.",
+      "tests": [
+        "pull_reviews::a_test_that_fails_in_ci_during_a_review_rounds_checks_runs_before_its_push",
+        "pull_reviews::a_delayed_push_of_a_review_round_runs_the_tests_that_failed_in_ci_meanwhile"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-TIMED-OUT-TESTS",
+      "area": "pull request steps",
+      "claim": "Issue #4940: When a review round's run of some failed tests times out, it still runs the others, and counts each test that timed out or failed as still failing.",
+      "tests": [
+        "pull_reviews::a_timed_out_run_of_failed_tests_doesnt_keep_a_review_round_from_the_others"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-HEAD-BEFORE-AFTER-GRANTS",
+      "area": "pull request steps",
+      "claim": "Issue #4940: After a restart, a review round's comment still gives the head the round started on when the comment also records files its owner granted.",
+      "tests": [
+        "lib::pulls::reviews::a_round_with_granted_files_still_gives_the_head_before_its_own_after_a_restart"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-FAILED-TESTS-WITHOUT-EDITS",
+      "area": "pull request steps",
+      "claim": "Issue #4940: A review round runs CI's failed tests by name even when its model changed nothing, and one that still fails goes back to the model. Without a fix for it, the round still answers its comments.",
+      "tests": [
+        "pull_reviews::a_test_that_fails_in_ci_during_a_review_round_without_edits_goes_back_to_the_model",
+        "pull_reviews::a_review_round_without_a_fix_for_a_failed_test_still_answers_its_comments"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-UNKNOWN-FAILURES",
+      "area": "pull request steps",
+      "claim": "Issue #4940: A review round pushes with a test still failing only when CI named every test that fails in its named run. Another one goes back to the model, and blocks the push if it still fails.",
+      "tests": [
+        "lib::agent::pull_rounds::a_review_round_says_which_of_the_failed_tests_it_ran_by_name_still_fail"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-GREEN-HEAD",
+      "area": "pull request steps",
+      "claim": "Issue #4940: A test that failed on the head before a review round's own counts until its check has a result on the new head, even while the other checks there are green.",
+      "tests": [
+        "pull_reviews::a_review_round_on_a_green_head_still_fixes_a_test_ci_hasnt_run_there",
+        "pull_reviews::a_failed_test_a_review_round_leaves_stops_going_first_once_ci_passes"
+      ]
+    }
+  ]
+}

@@ -1354,21 +1354,28 @@ ship after ok pr @alice:shop
   tests too** ([#4940](https://github.com/mcbelton/proofkin/issues/4940)). Its model gets the
   open comments together with the tests CI says failed and the part of each log a CI fix gets,
   and one push publishes both fixes. They are the failed tests of the head, and those of the
-  head just before it in checks that have no result on the new head yet. Which failed checks
-  count is the same as for a CI fix. Left out are:
+  head just before it in checks that have no result on the new head yet, even if the checks
+  that have one are green. Which failed checks count is the same as for a CI fix. Left out are:
   - a failure that main has too, a known flake, and one that passed when it ran again;
   - a failed check whose log names no test, such as a build error: a CI fix is for those;
   - every failed test while a comment in the conversation asks to leave a file alone or to wait
-    for main, as below: only a CI fix keeps to those limits.
+    for main, as below: only a CI fix keeps to those limits. If the comment comes while the
+    model works on failed tests too, or before the round pushes that work, the round discards
+    its edits and runs it again for the comments alone.
 
   The card says so, with how many tests CI had named when the round started: "review round 2
   of 3, with 2 failed tests". The round doesn't wait for CI that is still running. Before its
   checks it reads CI's results once more, and runs the failed tests by name as its
-  `failing-tests` check, those that failed meanwhile too. A test that still fails goes back to
-  the model. If it still fails in the round's last try, the round pushes its other fixes, and
-  its comment and report say "`round.test.cjs` still fails: a CI fix of it comes before another
-  review round". The next round is then that CI fix, even with another comment open and after a
-  restart. A review round goes first again once CI no longer fails the test, the CI fix had its
+  `failing-tests` check, those that failed meanwhile too, even if the model changed nothing. A
+  test that still fails goes back to the model. If it still fails in the round's last try, the
+  round pushes its other fixes, and its comment and report say "`round.test.cjs` still fails: a
+  CI fix of it comes before another review round". The next round is then that CI fix, even with
+  another comment open and after a restart. If that run also fails a test CI didn't name, the
+  round pushes nothing. A run that times out counts each of its tests as still failing, and the
+  other tests still run. Right before its push, also one that waited for GitHub, the round reads
+  CI once more and runs the tests that failed since its checks on the commit it pushes. One that
+  fails there doesn't go back to the model: it is left to a CI fix too. A review round goes first again once CI no longer fails the test, the CI
+  fix had its
   turn, no automatic CI fix can run on the head, CI doesn't start on it in time, or you use
   **Retry** or **Address review comments**. Fixing a
   failed test in a review round uses up no CI fix, and both limits stay as they are. With

@@ -32071,6 +32071,291 @@ fn a_test_that_fails_in_ci_during_a_review_round_runs_by_name_before_its_push() 
     );
 }
 
+/// Issue #4940: the test fails in CI while the model only declines a comment. It runs by name
+/// though nothing changed, and the model gets to fix it.
+#[test]
+fn a_test_that_fails_in_ci_during_a_review_round_without_edits_goes_back_to_the_model() {
+    with_fake_github(
+        "a_test_that_fails_in_ci_during_a_review_round_without_edits_goes_back_to_the_model",
+        true,
+        async |gh| {
+            let declined = vec![thread("human", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewCi, declined).await;
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.state["countPushes"] = json!(true);
+            f.reviewer.held.lock().unwrap().push(1);
+            let run = f.start();
+            wait_for("the review model at work", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            f.fail_node_tests(&["round.test.cjs"]);
+            f.reviewer.release_run.notify_one();
+            let body = f.review_rounds(1).await;
+            assert_eq!(push_attempts(gh).len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            let prompts = f.reviewer.review_prompts.lock().unwrap().clone();
+            assert!(!prompts[0].contains("round.test.cjs"), "{}", prompts[0]);
+            assert!(prompts[1].contains("round.test.cjs"), "{}", prompts[1]);
+            assert_eq!(f.file_at_head("result.cjs"), "module.exports = 'fixed';");
+            assert!(body.contains("Checks passed: `failing-tests`"), "{body}");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: a round that edits nothing and has no fix for a failed test still answers its
+/// comments, and doesn't claim a push.
+#[test]
+fn a_review_round_without_a_fix_for_a_failed_test_still_answers_its_comments() {
+    with_fake_github(
+        "a_review_round_without_a_fix_for_a_failed_test_still_answers_its_comments",
+        true,
+        async |gh| {
+            let declined = vec![thread("human", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewCi, declined).await;
+            f.reviewer.leaves_broken.store(true, Ordering::SeqCst);
+            f.fail_node_tests(&["round.test.cjs"]);
+            let run = f.start();
+            let body = f.review_rounds(1).await;
+            assert!(
+                body.contains("The round has no fix for `round.test.cjs`."),
+                "{body}"
+            );
+            assert!(!body.contains("still fails"), "{body}");
+            let replies = f.calls("ReplyToReviewThread");
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["id"], "human");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: a writer limits the CI fix while the model works on a comment and a failed test.
+/// Its edits are discarded, and it runs again for the comment alone.
+#[test]
+fn a_limit_posted_during_a_review_round_discards_its_edits_for_failed_tests() {
+    with_fake_github(
+        "a_limit_posted_during_a_review_round_discards_its_edits_for_failed_tests",
+        true,
+        async |gh| {
+            let fix = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewCi, fix).await;
+            f.state["countPushes"] = json!(true);
+            f.fail_node_tests(&["round.test.cjs"]);
+            let broken = f.file_at_head("result.cjs");
+            f.reviewer.held.lock().unwrap().push(1);
+            let run = f.start();
+            wait_for("the review model at work", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let limit = "Please don't change `result.cjs`.";
+            f.state["conversation"] = json!([ci_instruction("writer", limit)]);
+            f.save();
+            f.reviewer.release_run.notify_one();
+            let body = f.review_rounds(1).await;
+            assert_eq!(push_attempts(gh).len(), 1);
+            let prompts = f.reviewer.review_prompts.lock().unwrap().clone();
+            assert_eq!(prompts.len(), 2);
+            assert!(prompts[0].contains("## Failed tests"), "{}", prompts[0]);
+            assert!(!prompts[1].contains("ailed tests"), "{}", prompts[1]);
+            assert_eq!(f.file_at_head("result.cjs"), broken);
+            assert_eq!(f.file_at_head("README.md"), "valid reviewed work 2");
+            assert!(!body.contains("ailed tests"), "{body}");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: another check fails right after the round read CI before its own checks. Its
+/// test runs by name before the push, and is left to a CI fix.
+#[test]
+fn a_test_that_fails_in_ci_during_a_review_rounds_checks_runs_before_its_push() {
+    with_fake_github(
+        "a_test_that_fails_in_ci_during_a_review_rounds_checks_runs_before_its_push",
+        true,
+        async |gh| {
+            let fix = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewCi, fix).await;
+            f.state["countPushes"] = json!(true);
+            f.fail_node_tests(&["other.test.cjs"]);
+            f.reviewer.held.lock().unwrap().push(1);
+            let run = f.start();
+            wait_for("the review model at work", || {
+                f.reviewer.calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let read = Arc::new(StatusPause::default());
+            *f.actions.pause_failed.lock().unwrap() = Some(read.clone());
+            f.reviewer.release_run.notify_one();
+            timeout(TEST_WAIT, read.read.notified()).await.unwrap();
+            f.state["checks"] = json!([
+                actions_check("test", 42, 713, true, Some("FAILURE")),
+                actions_check("test-windows", 42, 714, true, Some("FAILURE"))
+            ]);
+            f.state["logsByJob"]["714"] = json!(node_failures(&["round.test.cjs"]));
+            f.save();
+            *f.actions.pause_failed.lock().unwrap() = None;
+            read.resume.notify_one();
+            let body = f.review_rounds(1).await;
+            assert_eq!(push_attempts(gh).len(), 1);
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(f.file_at_head("other.cjs"), "module.exports = 'fixed';");
+            assert!(
+                body.contains("Failed tests in CI since those checks: `round.test.cjs`."),
+                "{body}"
+            );
+            assert!(
+                body.contains("`round.test.cjs` still fails: a CI fix of it comes before"),
+                "{body}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: a test fails in CI while the round's checked work waits for GitHub to take its
+/// push. The next try runs it by name, without running the model again.
+#[test]
+fn a_delayed_push_of_a_review_round_runs_the_tests_that_failed_in_ci_meanwhile() {
+    with_fake_github(
+        "a_delayed_push_of_a_review_round_runs_the_tests_that_failed_in_ci_meanwhile",
+        true,
+        async |gh| {
+            let fix = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewCi, fix).await;
+            f.state["ci"] = json!("IN_PROGRESS");
+            f.push_fails(Some(PUSH_TLS_TIMEOUT));
+            let run = f.start();
+            f.says_after(0, "trying again at ").await;
+            f.fail_node_tests(&["round.test.cjs"]);
+            f.push_fails(None);
+            let body = f.review_rounds(1).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 1);
+            assert_ne!(f.head(), f.signed);
+            assert!(
+                body.contains("`round.test.cjs` still fails: a CI fix of it comes before"),
+                "{body}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: a writer limits the CI fix while the round's checked work, with a fix of a
+/// failed test, waits for GitHub to take its push. It is never pushed.
+#[test]
+fn a_limit_posted_before_a_delayed_push_discards_a_review_rounds_fix_of_failed_tests() {
+    with_fake_github(
+        "a_limit_posted_before_a_delayed_push_discards_a_review_rounds_fix_of_failed_tests",
+        true,
+        async |gh| {
+            let fix = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewCi, fix).await;
+            f.fail_node_tests(&["round.test.cjs"]);
+            let broken = f.file_at_head("result.cjs");
+            f.push_fails(Some(PUSH_TLS_TIMEOUT));
+            let run = f.start();
+            f.says_after(0, "trying again at ").await;
+            let limit = "Please don't change `result.cjs`.";
+            f.state["conversation"] = json!([ci_instruction("writer", limit)]);
+            f.push_fails(None);
+            let body = f.review_rounds(1).await;
+            let prompts = f.reviewer.review_prompts.lock().unwrap().clone();
+            assert_eq!(prompts.len(), 2);
+            assert!(!prompts[1].contains("ailed tests"), "{}", prompts[1]);
+            let (parent, readme) = f.parent_and_readme(&f.head());
+            assert_eq!(parent, f.signed);
+            assert_eq!(readme, "valid reviewed work 2");
+            assert_eq!(f.file_at_head("result.cjs"), broken);
+            assert!(!body.contains("ailed tests"), "{body}");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: the run of CI's failed Rust tests times out. The Node tests still run, and the
+/// round leaves both to a CI fix.
+#[test]
+fn a_timed_out_run_of_failed_tests_doesnt_keep_a_review_round_from_the_others() {
+    with_fake_github(
+        "a_timed_out_run_of_failed_tests_doesnt_keep_a_review_round_from_the_others",
+        true,
+        async |gh| {
+            let fix = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewCi, fix).await;
+            f.actions.check_timeout.set(Duration::from_secs(5)).unwrap();
+            let mut shares = f.worker.shares();
+            let mut checks = shares.get("app").unwrap().checks.clone();
+            checks.insert(
+                "rust".into(),
+                r#"cargo test -h && node -e "setTimeout(() => {}, 60000)""#.into(),
+            );
+            shares.set_checks("app", checks).unwrap();
+            f.worker.set_shares(shares);
+            f.reviewer.leaves_broken.store(true, Ordering::SeqCst);
+            f.fail_node_tests(&["round.test.cjs"]);
+            let log = f.state["jobLog"].as_str().unwrap().to_owned();
+            let log = format!("{log}\ntest round::hangs ... FAILED");
+            f.state["logsByJob"] = json!({ "713": log });
+            f.state["jobLog"] = json!(log);
+            f.save();
+            let run = f.start();
+            let body = f.review_rounds(1).await;
+            assert_ne!(f.head(), f.signed, "the comment's fix is pushed");
+            assert!(
+                body.contains("`round::hangs`, `round.test.cjs` still fail: a CI fix of them"),
+                "{body}"
+            );
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: the new head is green, but only an unrelated check ran there so far: the test
+/// that failed on the head before it still counts.
+#[test]
+fn a_review_round_on_a_green_head_still_fixes_a_test_ci_hasnt_run_there() {
+    with_fake_gh(
+        "a_review_round_on_a_green_head_still_fixes_a_test_ci_hasnt_run_there",
+        async |gh| {
+            let fix = vec![thread("fix", "writer", "User")];
+            let mut f = Fixture::new(gh, Mode::ReviewCi, fix).await;
+            f.state["ci"] = json!("IN_PROGRESS");
+            let before = f.head();
+            let run = f.start();
+            f.review_rounds(1).await;
+            let head = f.head();
+            assert_ne!(before, head);
+            f.state["ci"] = json!("SUCCESS");
+            f.state["commitChecks"] = json!({
+                before: [actions_check("test", 42, 713, true, Some("FAILURE"))],
+                head: [actions_check("docs", 43, 718, true, Some("SUCCESS"))],
+            });
+            f.state["logsByJob"] = json!({ "713": node_failures(&["round.test.cjs"]) });
+            f.comment_on("second");
+            let body = f.review_rounds(2).await;
+            assert!(
+                body.contains("Failed tests in CI: `round.test.cjs`."),
+                "{body}"
+            );
+            assert_eq!(f.file_at_head("result.cjs"), "module.exports = 'fixed';");
+            let prompts = f.reviewer.review_prompts.lock().unwrap().clone();
+            assert!(prompts[1].contains("failed on the head before this one"));
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
 /// A review round that pushed while `round.test.cjs` still fails, with another comment open and
 /// CI running on its head, once its step says that a CI fix goes first.
 async fn left_a_test_failing(gh: &Path) -> (Fixture, Run) {
@@ -32135,7 +32420,11 @@ fn a_failed_test_a_review_round_leaves_stops_going_first_once_ci_passes() {
         "a_failed_test_a_review_round_leaves_stops_going_first_once_ci_passes",
         async |gh| {
             let (mut f, run) = left_a_test_failing(gh).await;
-            f.state["ci"] = json!("SUCCESS");
+            let (before, head) = (f.signed.clone(), f.head());
+            f.state["commitChecks"] = json!({ before: f.state["checks"].clone() });
+            f.state["checkHead"] = json!(head);
+            f.state["checks"] = json!([actions_check("test", 43, 719, true, Some("SUCCESS"))]);
+            f.state["ciRollup"] = json!("SUCCESS");
             f.save();
             let body = f.review_rounds(2).await;
             assert!(!body.contains("Failed tests in CI"), "{body}");

@@ -21,7 +21,7 @@ use crate::model_refusals;
 use crate::protocol::{Phase, Progress, Waiting};
 use crate::pulls::ci::rust::{RustChecks, clippy_job, runs_clippy};
 use crate::pulls::ci::{
-    CiComments, CiRerun, ClaimsFix, FlakeRerun, FlakeReruns, MainFailures, MainNotReady,
+    CiComments, CiLimited, CiRerun, ClaimsFix, FlakeRerun, FlakeReruns, MainFailures, MainNotReady,
     NoCiChange, Rerun, ReviewChecks, nextest_failed, worth_judging,
 };
 use crate::pulls::claims::{Against, CLAIMS_GATE};
@@ -113,6 +113,16 @@ impl RetryRound {
         self.failures.clear();
         Ok(self.kept.take().and_then(|kept| kept.merged))
     }
+}
+
+/// What a review round found in CI right before its push (see [`Inner::run_late_failures`]).
+pub(super) enum LateFailures {
+    /// CI names no failed test that the round's checked work didn't run.
+    None,
+    /// It ran those CI named since, which took its time: GitHub may say more by now.
+    Ran,
+    /// A comment limits the CI fix now, and the round's edits are for failed tests too.
+    Limited,
 }
 
 /// A merge whose conflicts were resolved, but whose result needs a fix commit: its checks
@@ -1414,39 +1424,72 @@ fn with_named_failures(log: &str) -> String {
 }
 
 /// Which of the failed `tests` still fail, by `results` of the `commands` that ran them by
-/// name. A command that timed out, or a Node one that failed without naming a file, counts
-/// for each test it ran. An error for another failure that names no test, such as a build
-/// error: nothing says then that only those tests are broken.
+/// name. A command that timed out counts for each test it ran, as does a Node one whose
+/// failures don't all name a file it ran. An error for any failure that isn't one of a test CI
+/// named, such as a build error or another test that cargo's filter ran too: nothing says then
+/// that only those tests are broken.
 fn still_failing(
     tests: &[String],
     commands: &[String],
     results: &[CheckResult],
 ) -> Result<Vec<String>> {
-    let mut failing = Vec::new();
+    let mut failing: Vec<String> = Vec::new();
     for (result, command) in results.iter().zip(commands).filter(|(r, _)| !r.passed) {
-        let mut named = review_failures(&result.output);
-        named.extend(cargo_test_failures(&result.output).unwrap_or_default());
-        let ran = |test: &String| command.split_whitespace().any(|word| word == test);
-        let whole = result.stop_reason().is_some()
-            || (named.is_empty() && command.starts_with("node --test"));
-        if named.is_empty() && !whole {
+        let ran = |test: &&String| command.split_whitespace().any(|word| word == test.as_str());
+        if result.stop_reason().is_some() {
+            failing.extend(tests.iter().filter(ran).cloned());
+            continue;
+        }
+        if command.starts_with("node --test") {
+            let named = review_failures(&result.output);
+            let is = |test: &str, name: &str| test == name || test.ends_with(&format!("/{name}"));
+            let files: Vec<&String> = tests.iter().filter(ran).collect();
+            let all = named.is_empty()
+                || !named
+                    .iter()
+                    .all(|name| files.iter().any(|file| is(file, name)));
+            let fails = |file: &&String| all || named.iter().any(|name| is(file, name));
+            failing.extend(files.into_iter().filter(fails).cloned());
+            continue;
+        }
+        let named = match cargo_test_failures(&result.output) {
+            Some(named) => named,
+            // It counts failures that it doesn't all name.
+            None if result.output.contains("test result: FAILED.") => Vec::new(),
+            None => review_failures(&result.output),
+        };
+        if named.is_empty() {
             bail!(
-                "the tests CI said failed couldn't run: {}",
+                "the output doesn't say which tests failed: {}",
                 failed_checks(std::slice::from_ref(result), false)
             );
         }
-        failing.extend(tests.iter().filter(|test| {
-            (whole && ran(test))
-                || named.iter().any(|name| {
-                    name == *test
-                        || (!test.contains('/') && test_function(name) == test_function(test))
-                })
-        }));
+        // A log may name a test by its function alone.
+        let is = |asked: &str, name: &str| {
+            asked == name || (!asked.contains("::") && name.ends_with(&format!("::{asked}")))
+        };
+        let asked = command.split_once(" -- ").map_or("", |(_, asked)| asked);
+        let mut others = Vec::new();
+        for name in named {
+            if let Some(test) = tests.iter().find(|test| is(test, &name)) {
+                failing.push(test.clone());
+            } else if asked.split_whitespace().any(|asked| is(asked, &name)) {
+                failing.push(name);
+            } else {
+                others.push(name);
+            }
+        }
+        if !others.is_empty() {
+            bail!(
+                "tests that CI didn't name fail too: {}",
+                conflicts_named(&others)
+            );
+        }
     }
     let mut left: Vec<String> = Vec::new();
     for test in failing {
-        if !left.contains(test) {
-            left.push(test.clone());
+        if !left.contains(&test) {
+            left.push(test);
         }
     }
     Ok(left)
@@ -1751,7 +1794,11 @@ fn failing_tests_check(log: &str, share: &Share, narrows: bool) -> Option<String
 /// After a timeout give each smaller batch its own check deadline, not one deadline
 /// for a shell command chaining them all together.
 fn failing_tests_batches(log: &str, share: &Share, splits: usize) -> Vec<String> {
-    let failing = failing_tests(log);
+    failing_batches(&failing_tests(log), share, splits)
+}
+
+/// The commands that run the `failing` tests by name, in batches halved `splits` times.
+fn failing_batches(failing: &FailingTests, share: &Share, splits: usize) -> Vec<String> {
     let mut commands = Vec::new();
     let mut add = |command: &str, tests: &[String]| {
         let size = (0..splits).fold(tests.len(), |n, _| n.div_ceil(2));
@@ -3241,6 +3288,138 @@ impl Inner {
             refused: failed.refuses_commit(),
         });
         Err(failed.into())
+    }
+
+    /// Runs each of the `commands` that run failed tests by name in `dir`, as the check named
+    /// with it in `names`, and gives their results in the same order. Each has a deadline of its
+    /// own: one that times out doesn't keep the next from running, as another stop of the
+    /// machine does.
+    async fn run_failed_tests(
+        &self,
+        (id, task_id): (&EndpointId, u64),
+        dir: &Path,
+        names: &[String],
+        commands: &[String],
+        attempt: (u32, u32),
+        timeout: Duration,
+    ) -> Vec<CheckResult> {
+        let mut results = Vec::new();
+        for (name, command) in names.iter().zip(commands) {
+            let batch = [(name, Some(command))];
+            let batch = batch.as_slice();
+            let (ran, _) = on_heap(move || {
+                self.run_task_checks(id, task_id, dir, batch, attempt, timeout, None, None)
+            })
+            .await;
+            let stopped = ran
+                .iter()
+                .any(|r| r.stop_reason().is_some() && !r.timed_out());
+            results.extend(ran);
+            if stopped {
+                break;
+            }
+        }
+        results
+    }
+
+    /// Reads the failed tests again for a review round about to push its checked work `kept`
+    /// to the pull request's head, which `status` has (#4940), and runs by name those CI named
+    /// since that work's checks, on the commit it pushes. One that fails doesn't keep the work
+    /// from its push: it is left to a CI fix. An error when a test CI didn't name fails too, as
+    /// nothing says then that only CI's tests are broken.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_late_failures(
+        &self,
+        id: &EndpointId,
+        task_id: u64,
+        watch: &ReviewWatch<'_>,
+        (access, share): (Access, &Share),
+        wt: &mut Worktree,
+        (head, status): (&str, &crate::pulls::Status),
+        kept: &mut KeptRound,
+        retry: (&mut crate::pulls::ci::ReviewCi, usize),
+        timeout: Duration,
+    ) -> Result<LateFailures> {
+        let (review_ci, splits) = retry;
+        let (Some(from), Some(tip)) = (&watch.ci, kept.tip().cloned()) else {
+            return Ok(LateFailures::None);
+        };
+        let read = review_ci.refresh(
+            watch.pulls,
+            &share.name,
+            watch.number,
+            head,
+            status,
+            from,
+            review_failures,
+        );
+        match read.await {
+            Ok(true) if review_ci.asked => return Ok(LateFailures::Limited),
+            Ok(_) => {}
+            Err(error) => {
+                let why = format!("Couldn't refresh failed tests before the push: {error:#}");
+                let why = crate::redact::redact(&why).0;
+                self.log_event(id, task_id, EventKind::Tool, Some(false), &why);
+            }
+        }
+        let new = review_ci.not_run();
+        if new.is_empty() {
+            return Ok(LateFailures::None);
+        }
+        let mut failing = failing_tests(&with_named_failures(&review_ci.fix_logs()));
+        failing.cargo.retain(|test| new.contains(test));
+        failing.node.retain(|test| new.contains(test));
+        let commands = if access.min(kept.access) >= Access::Full {
+            failing_batches(&failing, share, splits)
+        } else {
+            Vec::new()
+        };
+        let mut left = Vec::new();
+        if !commands.is_empty() {
+            // A later try's worktree is at the pull request's head.
+            wt.reset_to(&tip).await?;
+            let names = failing_tests_names(share, &[], commands.len());
+            let step = (id, task_id);
+            let results = self
+                .run_failed_tests(step, &wt.path, &names, &commands, (1, 1), timeout)
+                .await;
+            wt.reset_to(&tip).await?;
+            if let Some((_, why)) = results
+                .iter()
+                .filter(|r| !r.timed_out())
+                .find_map(stopped_check)
+            {
+                return Err(MachineStop(why).into());
+            }
+            left = still_failing(review_ci.tests(), &commands, &results)?;
+        }
+        review_ci.note_run();
+        let ran = |test: &&String| {
+            let mut words = commands.iter().flat_map(|c| c.split_whitespace());
+            words.any(|word| word == test.as_str())
+        };
+        let passed: Vec<String> = new
+            .iter()
+            .filter(ran)
+            .filter(|test| !left.contains(test))
+            .cloned()
+            .collect();
+        kept.report += &format!(
+            "\n\nFailed tests in CI since those checks: {}.",
+            conflicts_named(&new)
+        );
+        if !passed.is_empty() {
+            kept.report += &format!(
+                " Run by name right before the push, {} passed.",
+                conflicts_named(&passed)
+            );
+        }
+        for test in left {
+            if !review_ci.remaining.contains(&test) {
+                review_ci.remaining.push(test);
+            }
+        }
+        Ok(LateFailures::Ran)
     }
 
     /// The account's token read again, for the same repository and clone.
@@ -5451,6 +5630,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     let saved = crate::pulls::ci::save_logs(&wt.path, &ci.logs()).await;
                     failed = ci.prompt(&saved.unwrap_or_default());
                     fixes_ci = true;
+                    retry.review_ci.asked = true;
                 }
                 (
                     reviews::prompt(threads, &guidance, in_ci, failed),
@@ -5908,6 +6088,8 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                             // A test that failed meanwhile runs before the push too (#4940).
                             if let Some(from) = &watch.ci {
                                 let head = &watch.tip.commit;
+                                // Those a stopped try or a revised round goes on from too.
+                                let asked = retry.review_ci.asked;
                                 let read = retry.review_ci.refresh(
                                     watch.pulls,
                                     &share.name,
@@ -5917,10 +6099,20 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                                     from,
                                     review_failures,
                                 );
-                                if let Err(error) = read.await {
-                                    let why = format!("Couldn't refresh failed tests: {error:#}");
-                                    let why = crate::redact::redact(&why).0;
-                                    log.push(EventKind::Tool, Some(false), &why);
+                                match read.await {
+                                    // Nothing tells its edits for the tests from the others.
+                                    Ok(true) if asked => {
+                                        wt.stage_pull_changes(&workspace, |_| true).await?;
+                                        retry.review_ci.asked = false;
+                                        return Err(CiLimited.into());
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        let why =
+                                            format!("Couldn't refresh failed tests: {error:#}");
+                                        let why = crate::redact::redact(&why).0;
+                                        log.push(EventKind::Tool, Some(false), &why);
+                                    }
                                 }
                             }
                         }
@@ -5989,35 +6181,31 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     return Err(self.check_stop(here, wt, (stopped, why), load, retry).await);
                 }
                 // The failed tests a review round fixes run by name (#4940). One that still fails
-                // in the last attempt doesn't keep the round's other fixes from its push.
+                // in the last attempt doesn't keep the round's other fixes from its push. They run
+                // without an edit too, as one may have failed since the model was asked, but not
+                // where a refused edit discarded them all: that waits for a person.
                 let mut named_results = Vec::new();
                 if matches!(work, PullTask::Reviews(..)) {
                     retry.review_ci.remaining.clear();
                     let logs = with_named_failures(&retry.review_ci.fix_logs());
-                    let commands = if access >= Access::Full && wt.changes_tree(&tree).await? {
+                    let changed = wt.changes_tree(&tree).await?;
+                    let refused = answers.iter().any(|answer| answer.refusal.is_some());
+                    let commands = if access >= Access::Full && (changed || !refused) {
                         failing_tests_batches(&logs, share, retry.failing_splits)
                     } else {
                         Vec::new()
                     };
                     let named = failing_tests_names(share, &names, commands.len());
-                    let named: Vec<_> = named.iter().zip(commands.iter().map(Some)).collect();
-                    let checked_in: &Path = &ctx.workspace;
-                    let named = named.as_slice();
-                    if !named.is_empty() {
-                        (named_results, _) = on_heap(move || {
-                            self.run_task_checks(
-                                id,
-                                task_id,
-                                checked_in,
-                                named,
-                                (used, attempts),
-                                check_timeout,
-                                None,
-                                None,
-                            )
-                        })
+                    named_results = self
+                        .run_failed_tests(
+                            (id, task_id),
+                            &ctx.workspace,
+                            &named,
+                            &commands,
+                            (used, attempts),
+                            check_timeout,
+                        )
                         .await;
-                    }
                     // A machine that stopped one stops the try, but a timeout counts as a failure.
                     if let Some((stopped, why)) = named_results
                         .iter()
@@ -6034,10 +6222,16 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     if used < attempts && again && !matches!(&left, Ok(left) if left.is_empty()) {
                         retry.failures.push(failed_checks(&named_results, false));
                         fixes_ci = true;
+                        retry.review_ci.asked = true;
                         task.prompt = retry_prompt_with_ci(&asked, &named_results, false);
                         continue;
                     }
-                    retry.review_ci.remaining = left?;
+                    retry.review_ci.remaining = match left {
+                        // There is nothing to push, so the round's answers still count.
+                        Err(_) if !changed => retry.review_ci.tests().to_vec(),
+                        left => left?,
+                    };
+                    retry.review_ci.note_run();
                 }
                 let is_ci = matches!(work, PullTask::Ci(..));
                 let compares = is_ci || matches!(work, PullTask::Reviews(..)) || update.is_some();
@@ -6267,7 +6461,13 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     details += &format!(" Failed tests in CI: {tests}.");
                 }
                 if !retry.review_ci.remaining.is_empty() {
-                    details += &format!(" {}.", left_failing_note(&retry.review_ci.remaining));
+                    let remaining = &retry.review_ci.remaining;
+                    let note = if wt.changes_tree(&tree).await? {
+                        left_failing_note(remaining)
+                    } else {
+                        format!("The round has no fix for {}", conflicts_named(remaining))
+                    };
+                    details += &format!(" {note}.");
                 }
                 for (check, tests) in &waived {
                     details += &format!(" {}", passed_in_ci_warning(check, tests));
@@ -6708,6 +6908,25 @@ mod tests {
         assert_eq!(left(one, (false, "exit 1")).unwrap(), [nextest, node]);
         let build = (false, "error: could not compile `app`");
         assert!(left(build, (true, "")).is_err());
+        // Cargo's filter also runs each test whose name only starts with the one asked for.
+        let cargo = |names: &[&str]| {
+            format!(
+                "failures:\n    {}\n\ntest result: FAILED. 3 passed; {} failed; 0 ignored\n\n\
+                 error: test failed, to rerun pass `--lib`\n",
+                names.join("\n    "),
+                names.len()
+            )
+        };
+        let other = "shares::tests::keeps_ci_checks_extra";
+        let known = cargo(&[rust, "tests::a_step_fails"]);
+        assert_eq!(left((false, &known), (true, "")).unwrap(), [rust, nextest]);
+        for names in [&[other][..], &[rust, other]] {
+            let error = left((false, &cargo(names)), (true, "")).unwrap_err();
+            assert!(error.to_string().contains(other), "{error:#}");
+        }
+        // A failure it counts but doesn't name isn't a known one either.
+        let unnamed = known.replace("2 failed", "3 failed");
+        assert!(left((false, &unnamed), (true, "")).is_err());
     }
 
     /// A worktree with Node.js test files `tests/menu.test.cjs` and `tests/ui/plan.test.mjs`,

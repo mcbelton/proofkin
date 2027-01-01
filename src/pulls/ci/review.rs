@@ -16,7 +16,9 @@ pub(crate) struct ReviewChecks<'a> {
     pub(crate) closes: &'a [String],
     /// The head's jobs that were run again, by check name.
     pub(crate) reruns: Vec<(String, CiRerun)>,
-    /// The head the pull request had just before this one.
+    /// The head it was made for, whose jobs and earlier head these are.
+    pub(crate) head: Option<String>,
+    /// The head the pull request had just before that one.
     pub(crate) previous: Option<String>,
     /// The linked repository, and whether the pull request is based on its default branch.
     pub(crate) repository: Option<(Repo, GithubCredentials, bool)>,
@@ -24,6 +26,19 @@ pub(crate) struct ReviewChecks<'a> {
     /// limits what that may change: only a CI fix keeps to those limits.
     pub(crate) keeps_limits: bool,
 }
+
+/// A comment that limits what a CI fix may change came while a review round's model was fixing
+/// failed tests too: its edits are discarded, and it goes on with the threads alone (#4940).
+#[derive(Debug)]
+pub(crate) struct CiLimited;
+
+impl std::fmt::Display for CiLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a comment limited the CI fix while the model was fixing failed tests")
+    }
+}
+
+impl std::error::Error for CiLimited {}
 
 /// The failed tests a review round fixes: those of its head, and those of the head before it
 /// that CI hasn't run again on this one. Failures main shares and known flakes aren't among
@@ -41,14 +56,19 @@ pub(crate) struct ReviewCi {
     main: MainFailures,
     flakes: KnownFlakes,
     tests: Vec<String>,
+    /// Those that ran by name on the round's checked work, or that nothing here runs.
+    ran: Vec<String>,
+    /// Whether the round's edits come from a model told to fix failed tests.
+    pub(crate) asked: bool,
     /// The tests that still fail in the round's last try, which pushes its fixes anyway.
     pub(crate) remaining: Vec<String>,
 }
 
 impl ReviewCi {
     /// Reads the failed tests as CI reports them now, with `status` read at `head`, without
-    /// waiting for any check or log. `named` gives the tests a log says failed. On an error
-    /// it stays as it was.
+    /// waiting for any check or log. `named` gives the tests a log says failed. Returns whether
+    /// a comment's limit leaves them to a CI fix, those it had before too. On an error it stays
+    /// as it was.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn refresh(
         &mut self,
@@ -59,8 +79,7 @@ impl ReviewCi {
         status: &Status,
         from: &ReviewChecks<'_>,
         named: impl Fn(&str) -> Vec<String>,
-    ) -> anyhow::Result<()> {
-        let passed = status.ci_started && !status.checks_pending_or_failed;
+    ) -> anyhow::Result<bool> {
         let mut checks = Vec::new();
         if status.checks_pending_or_failed {
             let failed = retry_transient(Repeat::Safe, || {
@@ -68,7 +87,7 @@ impl ReviewCi {
             })
             .await?;
             let Some(failed) = failed else {
-                return Ok(()); // The head moved, which the round finds before it pushes.
+                return Ok(false); // The head moved, which the round finds before it pushes.
             };
             checks.extend(failed.into_iter().filter(|check| {
                 !from
@@ -78,7 +97,13 @@ impl ReviewCi {
             }));
         }
         let own = checks.len();
-        if let Some(previous) = from.previous.as_deref().filter(|p| !passed && *p != head) {
+        // A round carried onto a merge of its base has the head it started on before this one.
+        let previous = match &from.head {
+            Some(started) if started != head => Some(started),
+            _ => from.previous.as_ref(),
+        };
+        // On a green head too: the check that failed before may not have started there yet.
+        if let Some(previous) = previous.filter(|p| *p != head) {
             let earlier = retry_transient(Repeat::Safe, || {
                 pulls.earlier_failed_checks(share, number, previous, head, from.labels)
             })
@@ -130,8 +155,9 @@ impl ReviewCi {
             at += 1;
             counts
         });
+        let mut limited = false;
         if from.keeps_limits
-            && !failures.is_empty()
+            && !(failures.is_empty() && self.tests.is_empty() && !self.asked)
             && let Some((repo, creds, _)) = &from.repository
             && let Some(tip) = &status.head
         {
@@ -139,7 +165,8 @@ impl ReviewCi {
                 Box::pin(CiComments::read(repo, creds, &tip.id, head, None))
             })
             .await?;
-            if limits.holds() {
+            limited = limits.holds();
+            if limited {
                 failures.clear();
                 own = 0;
             }
@@ -150,12 +177,23 @@ impl ReviewCi {
         self.main = main;
         self.flakes = flakes;
         self.tests = distinct(named(&self.fix_logs()));
-        Ok(())
+        Ok(limited)
     }
 
     /// The failed tests, each once.
     pub(crate) fn tests(&self) -> &[String] {
         &self.tests
+    }
+
+    /// The failed tests that CI named since the round's checked work ran the others by name.
+    pub(crate) fn not_run(&self) -> Vec<String> {
+        let ran = |test: &&String| !self.ran.contains(test);
+        self.tests.iter().filter(ran).cloned().collect()
+    }
+
+    /// Notes that the round's checked work ran each failed test by name, as far as it can.
+    pub(crate) fn note_run(&mut self) {
+        self.ran.clone_from(&self.tests);
     }
 
     /// Whether it read the log of each failed check, as far as GitHub says which failed.

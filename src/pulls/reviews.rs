@@ -2335,9 +2335,12 @@ impl ReviewRound {
             .strip_suffix(" -->")?;
         let bytes = BASE64URL_NOPAD.decode(encoded.as_bytes()).ok()?;
         let mut round: Self = serde_json::from_slice(&bytes).ok()?;
-        // Older markers kept the push only in the basis immediately before the marker.
-        let mut lines = body.lines().rev();
-        let basis = lines.nth(2).unwrap_or_default();
+        // Older markers kept the push only in the basis, the last line before the markers: this
+        // one, and the one of the files the owner granted if there are any.
+        let mut lines = body.lines().rev().skip(1);
+        let basis = lines
+            .find(|line| !line.is_empty() && !line.starts_with(GRANTS_MARKER))
+            .unwrap_or_default();
         if let Some((base, pushed)) = basis
             .strip_prefix("Based on commit `")
             .and_then(|line| line.split_once("`. Pushed commit `"))
@@ -4545,6 +4548,33 @@ mod tests {
             rounds.ci_pushed();
             assert_eq!(rounds.ci_goes_first(&later), None);
         }
+    }
+
+    /// Issue #4940: the record of the files the owner granted comes between the basis and the
+    /// round's marker, and a model's text before the basis isn't taken for it.
+    #[test]
+    fn a_round_with_granted_files_still_gives_the_head_before_its_own_after_a_restart() {
+        let [base, head, other] = ["a", "b", "c"].map(|c| c.repeat(40));
+        let thread = thread_by("fix", &[Some("writer")]);
+        let mut live = MaintenanceRounds::default();
+        live.sync(&ReviewThreads::default());
+        let marker = live.start(&[&thread], Some(head.clone()), false).marker();
+        let grants = grants_marker("pr", &["ci.yml".to_owned()], &SecretKey::generate()).unwrap();
+        let said = format!("Based on commit `{other}`. Pushed commit `{head}`.");
+        let previous = |body: &str| {
+            let mut restored = MaintenanceRounds::default();
+            restored.sync(&ReviewThreads {
+                rounds: vec![ReviewRound::from_comment(body).unwrap()],
+                ..ReviewThreads::default()
+            });
+            restored.see_head(&head);
+            restored.previous_head().map(str::to_owned)
+        };
+        let basis = format!("Based on commit `{base}`. Pushed commit `{head}`.");
+        let body = format!("{said}\n\n{basis}\n\n{grants}\n\n{marker}");
+        assert_eq!(previous(&body), Some(base));
+        let body = format!("{said}\n\nNo basis.\n\n{grants}\n\n{marker}");
+        assert_eq!(previous(&body), None);
     }
 
     /// Issue #1680: after both budgets are spent, a person's Retry starts one CI fix.

@@ -971,6 +971,7 @@ impl RetryRound {
     pub(crate) fn discard_review_work(&mut self) {
         self.kept = None;
         self.review_refusals = None;
+        self.review_ci.asked = false;
         self.review.edits = None;
         self.review.continued.clear();
         self.review.left = ThreadChanges::default();
