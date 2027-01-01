@@ -3025,9 +3025,10 @@ updates run as they do in a tab someone is looking at. Through the DevTools prot
 ([e2e/perf/measure.mjs](../e2e/perf/measure.mjs)) it measures:
 
 - **Cold load**: the page opened from its link with nothing cached. Before each load, and not
-  measured, a separate page draws a few lines in the web UI's fonts and closes, so the first
-  load doesn't also pay for a newly started browser finding the system's fonts. That page asks
-  the agent for nothing. Just before tracing, the fixture probes `GET /api/state` outside
+  measured, a separate page draws the web UI's HTML and CSS without its scripts, and a few lines
+  in its fonts, and closes, so the first load doesn't also pay for a newly started browser
+  finding the system's fonts. That page asks the agent for nothing, and the measured page still
+  does its own layout in full. Just before tracing, the fixture probes `GET /api/state` outside
   the browser until a read sees no refresh at either end and spends no time waiting for one.
   It fails if the boss hasn't settled within 15 seconds. The report shows the time spent
   checking and whether the first probe caught a refresh, even one it waited out (#4152).
